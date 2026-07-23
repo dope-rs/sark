@@ -24,9 +24,11 @@ sark_gen::define_route! {
     }
 }
 
-fn requires_pin<'d>(scope: sark::fiber::FiberScope<'d>) {
+fn requires_pin() {
+    let timer = sark::Timer::with_capacity(1);
     let mut app = App::new(
-        (),
+        &(),
+        &timer,
         sark::app::Config {
             timer_capacity: 1,
             task_capacity: 1,
@@ -36,7 +38,6 @@ fn requires_pin<'d>(scope: sark::fiber::FiberScope<'d>) {
     let mut conn = sark::dispatch::conn_state::ConnState::default();
     Routing::try_consume(
         &mut app,
-        scope,
         sark::dispatch::conn_state::DispatchPermit::new(),
         b"GET / HTTP/1.1\r\n\r\n",
         &mut write,
