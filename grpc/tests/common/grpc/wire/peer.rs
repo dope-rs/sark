@@ -4,22 +4,21 @@ use std::{
     time::Duration,
 };
 
+use dope::runtime::executor;
+use dope_test::fibers;
 use o3::alloc::VecExt;
 use sark_core::manifold::stream::Boundary;
-use sark_grpc::{
-    client::{io::Session as _, session},
-    protocol::section,
-};
+use sark_grpc::client::session;
 use sark_h2::{
-    ClientRole, ServerRole, client,
+    ClientRole, ServerRole,
     conn::{config, event, machine::Connection},
     frame::numbers::ErrorCode,
     stream,
 };
-use sark_http::field::{self, Entry, Lower, Pseudo, Value};
+use sark_http::field::{self, Entry, Lower, Value};
 
 use crate::common::grpc::{
-    session::fairness::Client as _,
+    session::fairness::{Client as _, Fairness},
     wire::{Failure, transfer},
 };
 
@@ -29,9 +28,43 @@ pub struct Peer {
     input: [u8; 4096],
 }
 
+pub struct Live<'a, A> {
+    socket: &'a TcpStream,
+    app: &'a mut A,
+}
+
+impl<'a, A> Live<'a, A> {
+    pub fn try_new(socket: &'a TcpStream, app: &'a mut A) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        Ok(Self { socket, app })
+    }
+}
+
+impl<'app, 'life, 'd, D, Q> Read for Live<'_, executor::session::App<'app, 'life, 'd, D, Q>>
+where
+    D: executor::raw::App<'d>,
+    Q: executor::Startup,
+{
+    fn read(&mut self, input: &mut [u8]) -> io::Result<usize> {
+        let mut socket = self.socket;
+        fibers::TEST
+            .try_run(self.app, dope_fiber::fiber!('_ => async move {
+                loop {
+                    match socket.read(input) {
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            fibers::Yield::new().await;
+                        }
+                        result => return result,
+                    }
+                }
+            }))
+            .expect("drive server until peer read")
+    }
+}
+
 impl Peer {
     pub fn try_server(
-        client: &mut session::Session<'_, client::Plan<section::Plan>>,
+        client: &mut session::Session<'_>,
     ) -> Result<(Connection<ServerRole>, Vec<stream::Key>), Failure> {
         let mut server = Connection::<ServerRole>::try_new().map_err(Failure::Config)?;
         let request = client.outbound();
@@ -49,7 +82,7 @@ impl Peer {
     }
 
     pub fn try_reset(
-        client: &mut session::Session<'_, client::Plan<section::Plan>>,
+        client: &mut session::Session<'_>,
     ) -> Result<usize, Failure> {
         let (mut server, streams) = Self::try_server(client)?;
         let count = streams.len();
@@ -139,30 +172,12 @@ impl Peer {
             .ingest(&self.input[..read])
             .map_err(Failure::Protocol)
     }
-}
 
-impl Peer {
-    pub(in crate::common) fn try_headers(path: &[u8]) -> Result<[Entry<'_>; 7], field::Error> {
-        Ok([
-            Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"POST"))),
-            Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"http"))),
-            Entry::pseudo(Pseudo::Path, Value::try_bytes(path)?),
-            Entry::pseudo(
-                Pseudo::Authority,
-                field::literal!(Value::try_bytes(b"localhost")),
-            ),
-            Entry::new(
-                field::literal!(Lower::try_bytes(b"content-type")),
-                field::literal!(Value::try_bytes(b"application/grpc+proto")),
-            ),
-            Entry::new(
-                field::literal!(Lower::try_bytes(b"te")),
-                field::literal!(Value::try_bytes(b"trailers")),
-            ),
-            Entry::new(
-                field::literal!(Lower::try_bytes(b"x-owner-request")),
-                field::literal!(Value::try_bytes(b"retained-through-response")),
-            ),
-        ])
+    pub(in crate::common) fn try_headers(path: &[u8]) -> Result<impl field::Source, field::Error> {
+        const OWNER: &[Entry<'static>; 1] = &[Entry::new(
+            field::literal!(Lower::try_bytes(b"x-owner-request")),
+            field::literal!(Value::try_bytes(b"retained-through-response")),
+        )];
+        Ok((Fairness::try_headers(path)?, OWNER))
     }
 }

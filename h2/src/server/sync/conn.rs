@@ -17,7 +17,7 @@ use crate::{
 ///
 /// The retained payload domain cannot be widened after construction.
 ///
-pub struct Conn<'endpoint, 'd: 'endpoint, R: decode::Decode> {
+pub struct Conn<'endpoint, 'd: 'endpoint, R: decode::Decode<'d>> {
     endpoint: &'endpoint Endpoint<R>,
     machine: machine::Connection<
         crate::ServerRole,
@@ -31,7 +31,7 @@ pub struct Conn<'endpoint, 'd: 'endpoint, R: decode::Decode> {
 
 impl<'endpoint, 'd: 'endpoint, R> Conn<'endpoint, 'd, R>
 where
-    R: decode::Decode,
+    R: decode::Decode<'d>,
 {
     pub fn ingress(
         &mut self,
@@ -109,13 +109,14 @@ where
     }
 
     pub fn pump(&mut self) -> schedule::Report {
-        self.endpoint.router().pump::<false, _>(
+        self.endpoint.router().pump::<false, _, _, _>(
             &mut self.book,
             &mut self.machine,
             self.endpoint.limits(),
             schedule::Egress::Released,
-            || Some(()),
-            drop,
+            (),
+            (),
+            &mut dope::manifold::network::listener::handler::failures::Close,
         )
     }
 

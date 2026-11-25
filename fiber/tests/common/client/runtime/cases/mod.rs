@@ -1,4 +1,4 @@
-use sark_fiber::client::config::Config;
+use sark_client::config::Config;
 use std::net::SocketAddr;
 
 mod batch;

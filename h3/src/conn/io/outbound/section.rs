@@ -54,42 +54,7 @@ impl<'q, 'd> Section<'q, 'd> {
         boundary: Boundary,
     ) -> Result<(Self, C), conn::Error> {
         let (section, mut qpack, identity) = prepared.into_parts();
-        let prefix = (|| {
-            let lead_len = match lead {
-                Some(value) => usize::from(value.encoded_len()),
-                None => 0,
-            };
-            let fields = section.encoded_len();
-            let len = lead_len
-                .checked_add(fields)
-                .ok_or(conn::Error::SectionLength {
-                    leading: lead_len,
-                    fields,
-                })?;
-            let fields = fields - section.lines().len();
-            let head_len = lead_len
-                .checked_add(fields)
-                .ok_or(conn::Error::SectionPrefix {
-                    leading: lead_len,
-                    fields,
-                })?;
-            let header = frame::Header::for_payload(kind, len).map_err(conn::Error::Parse)?;
-            let cap =
-                header
-                    .header_len
-                    .checked_add(head_len)
-                    .ok_or(conn::Error::PrefixOverflow {
-                        len: header.header_len,
-                        additional: head_len,
-                    })?;
-            output::WritePrefix::try_write(cap, |writer| {
-                writer.extend([header.kind.pack().as_ref(), header.length.pack().as_ref()]);
-                if let Some(value) = lead {
-                    writer.extend([value.pack().as_ref()]);
-                }
-                section.write_prefix(writer);
-            })
-        })();
+        let prefix = Self::encode_prefix(&section, kind, lead);
         let mut prefix = match prefix {
             Ok(prefix) => prefix,
             Err(error) => {
@@ -115,4 +80,39 @@ impl<'q, 'd> Section<'q, 'd> {
             identity,
         ))
     }
+    fn encode_prefix(
+        section: &crate::qpack::Section,
+        kind: varint::VarInt,
+        lead: Option<varint::VarInt>,
+    ) -> Result<output::WritePrefix, conn::Error> {
+        let lead_len = match lead {
+            Some(value) => usize::from(value.encoded_len()),
+            None => 0,
+        };
+        let fields = section.encoded_len();
+        let len = lead_len.checked_add(fields).ok_or(conn::Error::SectionLength {
+            leading: lead_len, fields,
+        })?;
+        let fields = fields - section.lines().len();
+        let head_len = lead_len.checked_add(fields).ok_or(conn::Error::SectionPrefix {
+            leading: lead_len, fields,
+        })?;
+        let header = frame::Header::for_payload(kind, len).map_err(conn::Error::Parse)?;
+        let cap = header.header_len.checked_add(head_len).ok_or(conn::Error::PrefixOverflow {
+            len: header.header_len, additional: head_len,
+        })?;
+        let mut prefix = output::WritePrefix::new(cap);
+        let mut writer = prefix.writer(cap)?;
+        writer.extend([header.kind.pack().as_ref(), header.length.pack().as_ref()]);
+        if let Some(value) = lead {
+            writer.extend([value.pack().as_ref()]);
+        }
+        match section.try_prefix(&mut writer) {
+            Ok(()) => {}
+            Err(never) => match never {},
+        }
+        writer.finish()?;
+        Ok(prefix)
+    }
+
 }

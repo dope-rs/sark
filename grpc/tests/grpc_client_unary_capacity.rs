@@ -11,9 +11,7 @@ use o3::buffer::segments;
 use sark_grpc::{
     Code,
     client::{
-        call::unary,
         config::{Input, Limits},
-        io::ingress::Session as _,
         session::Session,
     },
     details::Diagnostic,
@@ -31,7 +29,7 @@ fn isolates_held_budget() {
             .expect("two calls")
             .try_input(input)
             .expect("client limits");
-        Session::with_limits(
+        Session::<o3::buffer::storage::Shared>::with_limits(
             client::Plan::<section::Plan>::new(limits.calls()).expect("client plan"),
             limits,
             |mut client| {
@@ -45,7 +43,7 @@ fn isolates_held_budget() {
                 transfer::try_response(&mut client, &mut server)
                     .expect("call capacity does not fail the connection");
 
-                let error = unary::Session::try_poll(&mut client, &calls[1])
+                let error = client.try_poll(&calls[1])
                     .err()
                     .expect("blocked call fails without waiting for first trailers");
                 assert_eq!(error.code(), Code::ResourceExhausted);
@@ -56,7 +54,7 @@ fn isolates_held_budget() {
                 .expect("exact capacity diagnostic");
                 assert_eq!(actual, reason);
                 assert_eq!(parts, expected);
-                let response = unary::Session::try_poll(&mut client, &calls[0])
+                let response = client.try_poll(&calls[0])
                     .expect("first call remains valid")
                     .expect("first trailers progress past rejected data");
                 assert_eq!(
@@ -80,7 +78,7 @@ fn isolates_held_segments() {
         .expect("two calls")
         .try_input(input)
         .expect("client limits");
-    Session::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("client plan"),
         limits,
         |mut client| {
@@ -94,7 +92,7 @@ fn isolates_held_segments() {
             transfer::try_response(&mut client, &mut server)
                 .expect("segment capacity does not fail the connection");
 
-            let error = unary::Session::try_poll(&mut client, &calls[1])
+            let error = client.try_poll(&calls[1])
                 .err()
                 .expect("blocked call fails without waiting for first trailers");
             assert_eq!(error.code(), Code::ResourceExhausted);
@@ -107,7 +105,7 @@ fn isolates_held_segments() {
                 ),
                 "unexpected segment error: {error:?}"
             );
-            let response = unary::Session::try_poll(&mut client, &calls[0])
+            let response = client.try_poll(&calls[0])
                 .expect("first call remains valid")
                 .expect("first trailers progress past rejected data");
             assert_eq!(
@@ -130,7 +128,7 @@ fn consumed_payload_blocks() {
         .expect("two calls")
         .try_input(input)
         .expect("client limits");
-    Session::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("client plan"),
         limits,
         |mut client| {
@@ -148,20 +146,20 @@ fn consumed_payload_blocks() {
             transfer::try_response(&mut client, &mut server)
                 .expect("completed response applies backpressure");
 
-            let held = unary::Session::try_poll(&mut client, &calls[0])
+            let held = client.try_poll(&calls[0])
                 .expect("first call lookup")
                 .expect("first response is complete")
                 .into_payload()
                 .expect("successful first response");
             assert_eq!(held.contiguous(), Some(FIRST_RESPONSE));
             assert!(
-                unary::Session::try_poll(&mut client, &calls[1])
+                client.try_poll(&calls[1])
                     .expect("caller can still release the retained segment")
                     .is_none()
             );
             drop(held);
             client.resume().expect("returned segment resumes ingress");
-            let response = unary::Session::try_poll(&mut client, &calls[1])
+            let response = client.try_poll(&calls[1])
                 .expect("second call lookup")
                 .expect("second response resumes after payload release");
             assert_eq!(

@@ -45,7 +45,7 @@ impl Handler for Echo<'_> {
         Self: 'req,
         'd: 'req;
 
-    fn handle<'req, 'd, 'id>(&'req self, request: Request<'req, 'd, 'id>) -> Self::Output<'req, 'd>
+    fn handle<'req, 'd>(&'req self, request: Request<'req, 'd>) -> Self::Output<'req, 'd>
     where
         'd: 'req,
     {

@@ -8,7 +8,7 @@ use slot::Slot;
 use crate::payload::compress::dynamic::{hash, index, insert, table::slot};
 
 /// A statically selected dynamic-table layout.
-pub trait Kind: Private {}
+pub trait Kind: Private + Copy {}
 
 /// Complete fields committed directly by HPACK and QPACK encoders.
 #[derive(Clone, Copy, PartialEq, Eq)]

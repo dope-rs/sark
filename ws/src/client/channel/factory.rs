@@ -1,22 +1,15 @@
 use core::marker::PhantomData;
 use std::time;
 
-use dope::{
-    core::driver::{
-        route::{Identity, KeyTag},
-        settings,
-        settings::{claim, errors},
-        storage,
-    },
-    manifold::{
-        client::{port, session::ingress},
-        network::client::topology::plan,
-        service::health,
-    },
-    net::link::{egress, egress::metadata::arena},
-};
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::core::driver::{settings, storage};
+use dope::core::driver::settings::{claim, errors};
+use dope::manifold::client::port;
+use dope::manifold::network::client::topology::plan;
+use dope::manifold::network::connection::egress::metadata::arena;
+use dope::manifold::service::health;
 use dope_fiber::wait;
-use o3::{alloc, depot::capacity};
+use o3::{alloc, buffer::storage::Shared};
 
 use crate::client::{
     self, Config,
@@ -26,8 +19,8 @@ use crate::client::{
 
 pub struct Factory<ID: Identity = KeyTag<0>> {
     pub(super) codec: protocol::Codec,
-    pub(super) staging: port::Plan<()>,
-    pub(super) egress: egress::Config,
+    pub(super) staging: port::Plan<Shared>,
+    pub(super) egress: dope::net::link::egress::Config,
     waiter_capacity: wait::Capacity,
     route: PhantomData<fn() -> ID>,
 }
@@ -50,7 +43,7 @@ impl<ID: Identity> Factory<ID> {
 
     pub(super) fn spec(
         config: &Config,
-        egress: egress::Config,
+        egress: dope::net::link::egress::Config,
         base: time::Duration,
         max: time::Duration,
     ) -> Result<plan::Spec, health::Error> {
@@ -70,53 +63,47 @@ impl<ID: Identity> settings::Resource for Factory<ID> {
 
 impl<ID: Identity> storage::Plan for Factory<ID> {
     type Output<'p, 'd>
-        = channel::Port<'p, 'd, ID>
+        = channel::Port<'d, ID>
     where
         Self: 'd,
         'd: 'p;
 }
 
 impl<ID: Identity> storage::Build for Factory<ID> {
+    type Error = alloc::Error;
     type Store<'d>
+        = ()
+    where
+        Self: 'd;
+    type Owned<'d>
         = arena::Store<'d>
     where
         Self: 'd;
-    type Error = alloc::Error;
 
-    fn try_store<'d>(&self) -> Result<Self::Store<'d>, Self::Error>
+    fn try_store<'d>(&self) -> Result<(Self::Store<'d>, Self::Owned<'d>), Self::Error>
     where
         Self: 'd,
     {
-        arena::Store::try_lanes(self.staging.retained(), self.staging.capacity())
+        let owned = arena::Store::try_lanes(self.staging.retained(), self.staging.capacity())?;
+        Ok(((), owned))
     }
 
-    /// Direct delivery drops each accepted `Head` before decoding again.
-    /// Retry admission precedes retention; one temporary source account can be live.
     fn try_build<'p, 'd>(
         self,
-        backing: &'p mut Self::Store<'d>,
+        owned: Self::Owned<'d>,
+        _: &'p mut Self::Store<'d>,
         store: storage::Context<'_, 'd>,
     ) -> Result<Self::Output<'p, 'd>, Self::Error>
     where
         Self: 'd,
         'd: 'p,
     {
-        let shared = channel::SharedState::new(self.waiter_capacity, store.driver());
-        let retained = self
-            .codec
-            .staging
-            .ceiling()
-            .max(store.receive().buffer_len().into_nonzero());
-        let ingress = ingress::Plan::local(
-            ingress::Bytes::new(retained.get() as usize),
-            capacity::Count::new(1),
-        );
+        let io = port::Port::try_new(owned, store.region())?;
         Ok(channel::Port {
             codec: self.codec,
-            ingress,
             egress: self.egress,
-            shared,
-            io: port::Port::try_new(backing, store.region())?,
+            shared: channel::SharedState::new(self.waiter_capacity, store.driver()),
+            io,
         })
     }
 }

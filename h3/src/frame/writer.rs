@@ -5,40 +5,29 @@ use o3::buffer::{
     write::{self, Sink, consume},
 };
 
-pub(crate) enum Output<'a> {
-    Inline(inline::Append<'a>),
-    Owned(write::Reserved<'a>),
-}
-
-impl Output<'_> {
-    pub(crate) fn try_write(self, encode: impl FnOnce(&mut Writer<'_>)) -> Result<(), WriteError> {
-        match self {
-            Self::Inline(output) => {
-                output.try_write(|output| Writer::slice(output).try_write(encode))
-            }
-            Self::Owned(output) => Writer::vector(output.into_staged()).try_write(encode),
-        }
-    }
-}
-
-/// Retains each admitted suffix and its initialized progress until publication.
-#[repr(C)]
+#[repr(u8)]
 enum Target<'a> {
-    Inline(write::Slice<'a>),
+    Inline { used: u8, output: inline::Append<'a> },
     Owned(write::Staged<'a, usize>),
 }
 
 impl Target<'_> {
-    fn remaining(&self) -> usize {
+    fn remaining(&mut self) -> usize {
         match self {
-            Self::Inline(output) => output.remaining(),
+            Self::Inline { used, output } => output.as_mut().len() - usize::from(*used),
             Self::Owned(output) => output.capacity() - output.len(),
         }
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), consume::Error> {
         match self {
-            Self::Inline(output) => output.write_slice(bytes),
+            Self::Inline { used, output } => {
+                let mut writer = write::Slice::new(&mut output.as_mut()[usize::from(*used)..]);
+                writer.write_slice(bytes)?;
+                // The original Append has a u8 length and admits this whole suffix.
+                *used += writer.finish() as u8;
+                Ok(())
+            }
             Self::Owned(output) => output.write_slice(bytes),
         }
     }
@@ -63,27 +52,20 @@ pub(crate) enum WriteError {
 }
 
 impl<'a> Writer<'a> {
-    fn slice(output: &'a mut [u8]) -> Self {
-        Self {
-            target: Target::Inline(write::Slice::new(output)),
-            failed: None,
-        }
+    pub(crate) fn inline(output: inline::Append<'a>) -> Self {
+        Self { target: Target::Inline { used: 0, output }, failed: None }
     }
 
-    fn vector(output: write::Staged<'a, usize>) -> Self {
-        Self {
-            target: Target::Owned(output),
-            failed: None,
-        }
+    pub(crate) fn owned(output: write::Staged<'a, usize>) -> Self {
+        Self { target: Target::Owned(output), failed: None }
     }
 
-    fn try_write(mut self, encode: impl FnOnce(&mut Self)) -> Result<(), WriteError> {
-        encode(&mut self);
+    pub(crate) fn finish(self) -> Result<(), WriteError> {
         match self.target {
-            Target::Inline(output) => {
-                let left = output.remaining();
-                let written = output.finish();
-                Self::check(left + written, written, self.failed)
+            Target::Inline { used, mut output } => {
+                Self::check(output.as_mut().len(), usize::from(used), self.failed)?;
+                output.commit();
+                Ok(())
             }
             Target::Owned(output) => {
                 Self::check(output.capacity(), output.len(), self.failed)?;
@@ -111,7 +93,6 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Preserves byte-wise extension's partial write and first failing byte.
     fn write_prefix(&mut self, bytes: &[u8]) {
         if self.failed.is_some() {
             return;
@@ -165,7 +146,4 @@ impl Sink for Writer<'_> {
     }
 }
 
-const _: () = {
-    assert!(size_of::<Output<'_>>() == size_of::<inline::Append<'_>>());
-    assert!(size_of::<Writer<'_>>() == 5 * size_of::<usize>());
-};
+const _: () = assert!(size_of::<Writer<'_>>() == 5 * size_of::<usize>());

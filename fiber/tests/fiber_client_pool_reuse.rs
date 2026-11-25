@@ -10,7 +10,7 @@ use common::client::{
     pool::{self, SATURATION_LAST_RESPONSE as CLOSE, SATURATION_RESPONSE as OK},
     runtime::cases::Flavor,
 };
-use sark_fiber::client::config::Config;
+use sark_client::config::Config;
 
 #[test]
 fn survives_peer_close() {
@@ -34,6 +34,7 @@ fn survives_peer_close() {
                         paths,
                         &[],
                         None,
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("client scenario");
                 assert_eq!(codes.len(), paths.len());
@@ -65,6 +66,7 @@ fn reuses_one_slot() {
                     &["/first", "/second"],
                     &[],
                     None,
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("client scenario");
             assert_eq!(codes, [200, 200]);
@@ -109,6 +111,7 @@ fn rejects_excess_response_before_reusing_one_slot() {
                         .expect("sequential requests")
                 },
                 assert_shutdown,
+                |cause| panic!("{cause:?}"),
             )
             .expect("client scenario");
             assert_eq!(codes, [200, 201]);
@@ -140,6 +143,7 @@ fn http10_needs_persistence() {
                             paths,
                             &[],
                             None,
+                            |cause| panic!("{cause:?}"),
                         )
                         .expect("client scenario");
                     assert_eq!(codes, [200, 200]);
@@ -166,6 +170,7 @@ fn bounds_peer_timeout() {
                 &["/first"],
                 &["/second"],
                 Some(Duration::from_millis(300)),
+                |cause| panic!("{cause:?}"),
             )
             .expect("client scenario");
             assert_eq!(codes, [200, 200]);
@@ -191,6 +196,7 @@ fn clock_governs_reuse() {
                             .timeout(Duration::from_secs(1))
                             .idle_timeout(Duration::from_secs(10)),
                         gap,
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("client scenario");
                 assert_eq!(codes, [200, 200]);
@@ -216,6 +222,7 @@ fn zero_disables_reuse() {
                     &["/first", "/second"],
                     &[],
                     None,
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("client scenario");
             assert_eq!(codes, [200, 200]);
@@ -247,6 +254,7 @@ fn missing_hint_resets() {
                         &["/hint", "/reset"],
                         &["/after-gap"],
                         Some(Duration::from_millis(1_200)),
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("client scenario");
                 assert_eq!(codes, [200, 200, 200]);
@@ -270,6 +278,7 @@ fn recovers_silent_close() {
                 &["/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8"],
                 &[],
                 None,
+                |cause| panic!("{cause:?}"),
             )
             .expect("client scenario");
         assert_eq!(codes, [200; 8]);

@@ -1,10 +1,13 @@
-use dope::net::link::egress;
+use dope::manifold::network::connection::egress;
 use o3::buffer::{
     storage::{self, Shared},
     write::Slice,
 };
 
-use crate::server::{ConnState, Error, Phase, Response, app::Sink};
+use crate::{
+    fragment, inbound,
+    server::{ConnState, Error, Message, Phase, Response, app::Sink},
+};
 
 pub(super) struct Output<'a> {
     pub(super) response: Response<'a>,
@@ -19,16 +22,17 @@ impl<'a> Output<'a> {
         }
     }
 
-    pub(super) fn try_message(
+    pub(super) fn try_message<H: Sink>(
         &mut self,
         required: usize,
-        commit: impl FnOnce(&mut Response<'_>) -> Result<Phase, Error>,
+        message: inbound::Message<'_, '_, inbound::ClientPeer>,
+        user: &H,
     ) -> Result<Option<Phase>, Error> {
         if required <= self.response.user {
             let room = self.response.user;
             let before = self.response.written;
             self.response.user = required;
-            let result = commit(&mut self.response);
+            let result = Self::dispatch(user, message.commit(), &mut self.response);
             self.response.user = room - (self.response.written - before);
             return result.map(Some);
         }
@@ -37,22 +41,29 @@ impl<'a> Output<'a> {
         }
         let mut owner = storage::Owned::try_with(required).map_err(Error::Allocate)?;
         let mut response = Response::owned(&mut owner);
-        let result = commit(&mut response);
+        let result = Self::dispatch(user, message.commit(), &mut response);
         if !owner.is_empty() {
             self.body = Some(owner.freeze());
         }
         result.map(Some)
     }
 
-    pub(super) fn finish<H: Sink>(self, state: &mut ConnState, user: &H) -> bool {
-        match self.try_finish(state) {
-            Ok(()) => true,
-            Err(error) => {
-                user.failed(error);
-                state.phase = Phase::Closed;
-                false
-            }
-        }
+    fn dispatch<H: Sink>(
+        user: &H,
+        message: fragment::Message<'_>,
+        out: &mut Response<'_>,
+    ) -> Result<Phase, Error> {
+        let view = match &message {
+            fragment::Message::WholeText(text) => Message::Text(text),
+            fragment::Message::WholeBinary(data) => Message::Binary(data),
+            fragment::Message::JoinedText(text) => Message::Text(text),
+            fragment::Message::JoinedBinary(data) => Message::Binary(data),
+        };
+        Ok(if user.message(view, out)?.is_break() {
+            Phase::Closed
+        } else {
+            Phase::Active
+        })
     }
 
     /// Completes the EOF transition before separating the output owners.
@@ -69,12 +80,29 @@ impl<'a> Output<'a> {
         }
         self.body
     }
+}
 
-    fn try_finish(self, state: &mut ConnState) -> Result<(), Error> {
-        let body = self.into_parts(state);
-        if let Some(owner) = body {
-            state.pending = Some(egress::NonEmpty::try_new(owner).map_err(Error::Egress)?);
+mod raw {
+    use super::*;
+
+    impl Output<'_> {
+        pub(in crate::server) fn finish<H: Sink>(self, state: &mut ConnState, user: &H) -> bool {
+            if let Some(owner) = self.into_parts(state) {
+                match egress::NonEmpty::try_new(owner) {
+                    Ok(value) => {
+                        // SAFETY: direct input requires empty pending; pump drained it first.
+                        // Both private callers keep that field vacant through this output.
+                        unsafe { std::ptr::write(&mut state.pending, Some((value, ()))) };
+                    }
+                    Err(rejected) => {
+                        let (_, cause) = rejected.into_parts();
+                        user.failed(Error::Egress(cause));
+                        state.phase = Phase::Closed;
+                        return false;
+                    }
+                }
+            }
+            true
         }
-        Ok(())
     }
 }

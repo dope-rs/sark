@@ -31,38 +31,21 @@ impl App {
         })
     }
 
-    fn prepare(&mut self, paths: &Paths) -> (scope::Scope, proc_macro2::TokenStream) {
-        let scope = scope::Scope::new(paths, &mut self.spec);
-        let schema = self
-            .spec
-            .route_plan
-            .check_schema(paths, &self.spec.route_specs);
-        (scope, schema)
-    }
-
     pub(super) fn expand(
         mut self,
         paths: &Paths,
         h1: crate::runtime::H1,
     ) -> proc_macro2::TokenStream {
-        use quote::quote;
-
-        let (scope, schema) = self.prepare(paths);
+        let scope = scope::Scope::new(paths, &mut self.spec);
         let tokens = serve::build(paths, &self.spec, h1);
-        scope.finish(quote! {
-            #schema
-            #tokens
-        })
+        scope.finish(tokens)
     }
 
     pub(super) fn router(mut self, paths: &Paths) -> proc_macro2::TokenStream {
         use self::serve::handle::router;
 
-        let (scope, schema) = self.prepare(paths);
+        let scope = scope::Scope::new(paths, &mut self.spec);
         let handle = router::build(paths, &self.spec);
-        scope.finish(quote::quote! {
-            #schema
-            #handle
-        })
+        scope.finish(handle)
     }
 }

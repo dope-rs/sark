@@ -1,6 +1,5 @@
 use std::{convert::Infallible, ops::Range};
 
-use dope_core::driver::life::recovery;
 use dope_test::scope;
 use o3::{
     buffer::storage::{self, range},
@@ -9,20 +8,17 @@ use o3::{
 use sark_core::{
     body::{
         self, Body, Discarded,
-        admit::{self, Length, Retention, Stream},
+        admit::{self, Length, Retention},
     },
     request::{self, BindError, Head, Retained, View, frame::proof},
     route,
-    route::field::{header, query},
+    route::field::query,
 };
 use sark_http::{
     method::Method,
     payload::owned,
     request::{Error, Form, Id, Layout, Seq, Target, span},
 };
-
-mod segments;
-pub use segments::Segments;
 
 pub const WIRE: &[u8] = b"POST /items HTTP/1.1\r\n\r\nbody";
 pub const HEAD_LEN: usize = WIRE.len() - 4;
@@ -49,7 +45,7 @@ pub const FIELDS: &[[(&[u8], Range<usize>); 2]] = &[
 
 pub fn ids<R>(
     run: impl for<'d> FnOnce(Seq<'d>),
-    policy: impl recovery::Observe,
+    policy: impl FnMut(dope_core::io::Reclaimed),
     finish: impl for<'owner> FnOnce(Result<(), scope::Error<'owner, ()>>) -> R,
 ) -> R {
     use std::num::NonZero;
@@ -96,14 +92,39 @@ pub fn shorten<'short>(request: View<'static, 'static>, _: &'short ()) -> View<'
 
 pub struct Schema;
 
-impl route::Schema for Schema {
-    type Header = header::Discard;
-    type Query = query::Discard;
+impl sark_http::request::Fields for Schema {
+    type Header = sark_http::request::Discard;
     type RawHeaders = ();
     type Error = Infallible;
+
+    fn prefix(_: &[u8]) -> sark_http::request::Prefix<Self::Header> {
+        sark_http::request::Prefix::Miss(0)
+    }
+
+    fn slice(_: &[u8]) -> Option<Self::Header> {
+        None
+    }
+
+    fn span(_: sark_http::field::metadata::map::record::Span<'_>) -> Option<Self::Header> {
+        None
+    }
+
+    fn set(
+        _: &mut (),
+        slot: Self::Header,
+        _: &[u8],
+        _: sark_http::request::span::Span,
+    ) -> Result<(), Infallible> {
+        match slot {}
+    }
+}
+
+impl route::Schema for Schema {
+    type Query = query::Discard;
     type RawParams = ();
     type Body = Discarded;
     type Frame = proof::Maybe;
+    type Head = request::raw::Wire;
 }
 
 #[derive(Debug)]
@@ -133,6 +154,6 @@ pub trait Plan {
 
 impl Plan for Retention {
     fn plan(self, len: usize) -> admit::Plan {
-        admit::Plan::new(self, len, Length::Known(len), Stream::Buffered)
+        admit::Plan::new(self, len, Length::Known(len))
     }
 }

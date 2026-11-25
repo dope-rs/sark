@@ -1,7 +1,7 @@
 use std::convert;
 
 use o3::{
-    buffer::{self, hold, pool, pool::owners, segments, storage},
+    buffer::{self, hold, pool, pool::owners, resident, segments, storage},
     mem,
 };
 use sark_core::{
@@ -149,6 +149,26 @@ impl Evidence for Ignore {
     }
 }
 
+pub trait Receipt<C: session::Storage>: Sized {
+    fn new(stream: stream::Key, bytes: usize, body: &C) -> Self;
+}
+
+impl<C: session::Storage> Receipt<C> for () {
+    fn new(_: stream::Key, _: usize, _: &C) {}
+}
+
+impl<C: session::Storage> Receipt<C> for (stream::Key, usize) {
+    fn new(stream: stream::Key, bytes: usize, _: &C) -> Self {
+        (stream, bytes)
+    }
+}
+
+impl<C: session::Storage> Receipt<C> for Retirement {
+    fn new(stream: stream::Key, _: usize, body: &C) -> Self {
+        Self::from_body(stream, body)
+    }
+}
+
 impl Retirement {
     pub(crate) fn from_body<C: session::Storage>(stream: stream::Key, body: &C) -> Self {
         Self {
@@ -244,5 +264,12 @@ impl<C: session::Storage> Payload<C> for DataPayload<C> {
 
     fn into_parts(self) -> (segments::Chain<C>, Self::Permit) {
         (self.segments, self.permit)
+    }
+}
+
+impl<'d> From<DataPayload<resident::Shared<'d>>> for segments::Shape<resident::Shared<'d>> {
+    fn from(data: DataPayload<resident::Shared<'d>>) -> Self {
+        let (segments, _) = data.into_parts();
+        segments.into_shape()
     }
 }

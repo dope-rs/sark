@@ -1,20 +1,24 @@
-mod batch;
 mod section;
 
-use o3::depot::{capacity, queue::ring};
+use o3::{buffer::hold, depot::{capacity, queue::ring}, mem::slot};
+use sark_core::manifold::stream::Boundary;
 use sark_http::field::metadata::section::{rules, state::Selected};
 
-pub use batch::Batch;
 pub(in crate::conn) use section::Section;
 
 use crate::{
     conn,
-    conn::io::{ingress::stream::table::Outgoing, write},
-    conn::output,
+    conn::{
+        io::{
+            ingress::stream::table::Outgoing,
+            replies,
+            write::{self, Entry, Permit, Stage as _, budget},
+        },
+        output,
+    },
     stream,
 };
 
-#[must_use = "a prepared response is invisible until committed"]
 pub struct Prepared<'a, 'd, P: rules::Policy = rules::RetainRaw> {
     fields: Section<'a, 'd>,
     queues: &'a mut write::Queues<'d, Selected<P>, P::Block>,
@@ -33,41 +37,156 @@ impl<'a, 'd, P: rules::Policy> Prepared<'a, 'd, P> {
         pending_encoder: &'a mut Option<ring::Fifo<(output::WritePrefix, u64)>>,
         encoder_capacity: capacity::Count,
     ) -> Self {
-        Self {
-            fields,
-            queues,
-            qpack,
-            outgoing,
-            pending_encoder,
-            encoder_capacity,
+        Self { fields, queues, qpack, outgoing, pending_encoder, encoder_capacity }
+    }
+
+    fn trailing(&mut self, body: Option<replies::Data<'d>>, boundary: Boundary) -> Option<Entry<'d>> {
+        match body {
+            Some(body) => Some(Entry::planned(budget::WriteClass::Regular, body.plan, boundary)),
+            None => {
+                if matches!(boundary, Boundary::End) { self.fields.entry.finish(); }
+                None
+            }
         }
     }
 
-    pub fn open(self) -> Batch<'a, 'd, P> {
-        Batch {
-            pending: self,
-            trailing: None,
+    pub fn commit(
+        mut self,
+        body: Option<replies::Data<'d>>,
+        boundary: Boundary,
+    ) -> Result<hold::Charge, conn::Error> {
+        let trailing = self.trailing(body, boundary);
+        let qpack = match self.encode_qpack() {
+            Ok(qpack) => qpack,
+            Err(error) => { self.discard(); return Err(error); }
+        };
+        if let Some(entry) = trailing.as_ref()
+            && self.fields.entry.charge().try_add(entry.charge()).is_err()
+            && let Err(error) = self.fields.entry.retained().try_add(entry.retained())
+        {
+            self.discard();
+            return Err(conn::Error::Retention(error));
         }
+        let qpack = qpack.map(|(target, prefix)| (
+            target, Entry::single(budget::WriteClass::Critical, prefix, Boundary::More),
+        ));
+        let Self { fields, queues, outgoing, .. } = self;
+        let Section { target, entry: fields, qpack: commit } = fields;
+        let retained = match (qpack, trailing) {
+            (None, None) => match Permit::new(queues, [(target, fields)]) {
+                Ok(permit) => { commit.clear(); permit.commit::<hold::evidence::On>() }
+                Err(rejected) => {
+                    let error = rejected.discard();
+                    commit.discard();
+                    return Err(error);
+                }
+            },
+            (Some(qpack), None) => match Permit::new(queues, [qpack, (target, fields)]) {
+                Ok(permit) => { commit.clear(); permit.commit::<hold::evidence::On>() }
+                Err(rejected) => {
+                    let error = rejected.discard();
+                    commit.discard();
+                    return Err(error);
+                }
+            },
+            (None, Some(trailing)) => match Permit::new(queues, [(target, fields), (target, trailing)]) {
+                Ok(permit) => { commit.clear(); permit.commit::<hold::evidence::On>() }
+                Err(rejected) => {
+                    let error = rejected.discard();
+                    commit.discard();
+                    return Err(error);
+                }
+            },
+            (Some(qpack), Some(trailing)) => match Permit::new(queues, [qpack, (target, fields), (target, trailing)]) {
+                Ok(permit) => { commit.clear(); permit.commit::<hold::evidence::On>() }
+                Err(rejected) => {
+                    let error = rejected.discard();
+                    commit.discard();
+                    return Err(error);
+                }
+            },
+        };
+        if let Some(outgoing) = outgoing { outgoing.commit(); }
+        Ok(retained)
     }
 
-    pub fn finish(mut self) -> Batch<'a, 'd, P> {
-        self.fields.entry.finish();
-        self.open()
+    pub(crate) fn defer<'s>(
+        mut self,
+        body: Option<replies::Data<'d>>,
+        boundary: Boundary,
+        target: slot::Vacant<'s, replies::Pending<'d>>,
+    ) -> Result<slot::Occupied<'s, replies::Pending<'d>>, conn::Error> {
+        let trailing = self.trailing(body, boundary);
+        if let Err(error) = self.stage(&trailing) {
+            self.discard();
+            return Err(error);
+        }
+        let Section { entry, qpack, .. } = self.fields;
+        qpack.defer();
+        Ok(target.insert(replies::Pending::new(entry, trailing)))
     }
 
-    pub(crate) fn discard(self) {
-        self.fields.discard();
+    pub(crate) fn discard(self) { self.fields.discard(); }
+
+    fn stage(&mut self, trailing: &Option<Entry<'d>>) -> Result<(), conn::Error> {
+        let mut charge = self.fields.entry.charge();
+        let count = if let Some(trailing) = trailing {
+            charge = budget::WriteClass::Regular.try_add(charge, trailing.charge())?;
+            2
+        } else { 1 };
+        if count > self.queues.regular_write_limit {
+            return Err(conn::Error::QueueRegular {
+                queued: 0, additional: count, limit: self.queues.regular_write_limit,
+            });
+        }
+        self.queues.write_budget.check_pending(charge, budget::WriteClass::Regular)?;
+        let Some((target, mut prefix)) = self.encode_qpack()? else { return Ok(()); };
+        if self.pending_encoder.as_ref().is_none_or(ring::Fifo::is_empty) {
+            let rejected = match Permit::new(self.queues, [(target, prefix)]) {
+                Ok(permit) => { permit.commit::<hold::evidence::Off>(); return Ok(()); }
+                Err(rejected) => rejected,
+            };
+            let ([(_, owner)], error) = rejected.into_parts();
+            if !self.queues.is_pressure(&error) { return Err(error); }
+            prefix = owner;
+        }
+        self.queues.write_budget.check_pending(prefix.charge(), budget::WriteClass::Critical)?;
+        let queue = match &mut *self.pending_encoder {
+            Some(queue) => queue,
+            empty @ None => empty.insert(
+                ring::Fifo::try_new(self.encoder_capacity)
+                    .map_err(|error| conn::Error::Encode(crate::qpack::encoder::Error::Allocation(error)))?,
+            ),
+        };
+        // Every queued prefix protects a distinct unreceived insertion. This
+        // same encoder admitted at least one more; none can be evicted below its
+        // known-received floor. The FIFO uses that table's maximum / 32 extent.
+        raw::defer(queue, prefix, self.fields.qpack.base());
+        Ok(())
     }
 
     fn encode_qpack(&self) -> Result<Option<(stream::Target, output::WritePrefix)>, conn::Error> {
         let len = self.fields.qpack.wire_len();
-        if len == 0 {
-            return Ok(None);
-        }
+        if len == 0 { return Ok(None); }
         let target = self.qpack.ok_or(conn::Error::EncoderMissing)?;
-        let prefix = output::WritePrefix::try_write(len, |writer| {
-            self.fields.qpack.encode_wire(writer);
-        })?;
+        let mut prefix = output::WritePrefix::new(len);
+        let mut writer = prefix.writer(len)?;
+        self.fields.qpack.encode_wire(&mut writer);
+        writer.finish()?;
         Ok(Some((target, prefix)))
+    }
+}
+
+mod raw {
+    use super::*;
+
+    pub(super) fn defer(
+        queue: &mut ring::Fifo<(output::WritePrefix, u64)>,
+        prefix: output::WritePrefix,
+        base: u64,
+    ) {
+        // Called only by the exact encoder/FIFO pair after the new journal has
+        // admitted a nonempty insertion batch while all queued batches are pinned.
+        unsafe { o3::depot::raw::RingEdit::vacant_raw(queue) }.push_back((prefix, base));
     }
 }

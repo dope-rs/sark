@@ -1,9 +1,7 @@
 pub mod common;
 
-use std::convert::Infallible;
 
 use common::server::h3::{proof::request::Spec, sessions::Scenario};
-use dope::core::driver::life::recovery::Recovery;
 use sark_core::{life::session::Disabled, manifold::stream::Boundary};
 use sark_h3::manifold::server::deadline;
 
@@ -38,7 +36,6 @@ fn head_response_paths() {
         None,
         Disabled,
         deadline::Disabled,
-        |error: Recovery<'_, '_>| -> Infallible { panic!("{:?}", error.cause()) },
         |cause| eprintln!("lifecycle diagnostic: {cause:?}"),
         sark_core::life::mode::Observed::new,
         |outcome| outcome.expect("HEAD sync, task and guard responses"),
@@ -159,7 +156,6 @@ fn pending_response_head_ownership() {
             NonZero::new(700),
             Disabled,
             deadline,
-            |error: Recovery<'_, '_>| -> Infallible { panic!("{:?}", error.cause()) },
             |cause| diagnostics.push(format!("{cause:?}")),
             qpack_pressure,
             |outcome| {

@@ -2,7 +2,7 @@ use sark_http::field::literal;
 
 use crate::common::{
     conn::{
-        Connection as _, next_event,
+        next_event, request,
         payload::{Capture, Data as _, Owned as _, Write as _},
     },
     field::entry,
@@ -178,10 +178,8 @@ fn owned_event_keeps_alloc() {
     let stream = Id::ZERO;
     let mut sender =
         Connection::with_role(Role::Client).expect("fixed owned-payload scenario must succeed");
-    let (mut receiver, charge, actual, event) =
-        Connection::try_request(stream).expect("request fixture");
-    assert_eq!(actual, Some(charge));
-    assert!(event == Some(Id::ZERO.into()));
+    let mut receiver = Connection::with_role(Role::Server).expect("request server");
+    request(&mut sender, &mut receiver);
 
     Send::new(&mut sender)
         .data(stream, b"transport-owned", Boundary::More)
@@ -217,10 +215,12 @@ fn owned_event_keeps_alloc() {
 #[test]
 fn fragment_keeps_alloc() {
     let stream = Id::ZERO;
-    let (mut receiver, charge, actual, event) =
-        Connection::try_request(stream).expect("request fixture");
-    assert_eq!(actual, Some(charge));
-    assert!(event == Some(Id::ZERO.into()));
+    let mut receiver;
+    {
+        let mut sender = Connection::with_role(Role::Client).expect("request client");
+        receiver = Connection::with_role(Role::Server).expect("request server");
+        request(&mut sender, &mut receiver);
+    }
     let mut wire = Vec::with_capacity(128);
     Payload::encode(TYPE_DATA, b"fragmented-body", &mut wire)
         .expect("fixed owned-payload scenario must succeed");
@@ -263,10 +263,12 @@ fn fragment_keeps_alloc() {
 #[test]
 fn adjacent_events_share() {
     let stream = Id::ZERO;
-    let (mut receiver, charge, actual, event) =
-        Connection::try_request(stream).expect("request fixture");
-    assert_eq!(actual, Some(charge));
-    assert!(event == Some(Id::ZERO.into()));
+    let mut receiver;
+    {
+        let mut sender = Connection::with_role(Role::Client).expect("request client");
+        receiver = Connection::with_role(Role::Server).expect("request server");
+        request(&mut sender, &mut receiver);
+    }
     let first = vec![b'a'; 300];
     let second = vec![b'b'; 300];
     let mut wire = Vec::with_capacity(640);

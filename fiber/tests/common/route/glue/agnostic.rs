@@ -7,8 +7,8 @@ pub struct Reply<'d> {
     pub body: fixed::Body<'d>,
 }
 
-#[sark_fiber::handler(pub)]
-fn plain_h() -> Reply<'d> {
+#[sark_fiber::handler]
+pub fn plain_h() -> Reply<'d> {
     Reply {
         status: status::Code::OK,
         body: fixed::Body::new(b"ok"),
@@ -26,8 +26,8 @@ pub struct PairReq {
     pub encoding: Option<sark_http::field::head::AcceptEncoding>,
 }
 
-#[sark_fiber::handler(pub)]
-fn pair_h(req: PairReq) -> Reply<'d> {
+#[sark_fiber::handler]
+pub fn pair_h(req: PairReq) -> Reply<'d> {
     Reply {
         status: if req.__sark_m == b"alpha" && req.req == b"beta" {
             status::Code::IM_A_TEAPOT

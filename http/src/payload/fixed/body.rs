@@ -1,4 +1,6 @@
-use o3::buffer::bytes::scope;
+use std::{borrow::BorrowMut, ops::ControlFlow};
+
+use o3::buffer::{bytes::scope, write::Slice};
 
 use crate::{
     owner::{handoff, handoff::stage},
@@ -33,6 +35,9 @@ impl<'body_d, 'd> response::Body<'d> for Body<'body_d>
 where
     'body_d: 'd,
 {
+    type Bound = o3::buffer::resident::bound::AtMost<0>;
+    type Selected<S, B> = handoff::Selection<'d, S, B>;
+
     const INLINE: bool = true;
 
     fn len(&self) -> usize {
@@ -46,8 +51,21 @@ where
     fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
         self,
         slot: &handoff::Slot<'req, 'd, H, O>,
-    ) -> Result<handoff::Plan<'req, 'd, H::Selection, O>, owned::Error> {
+    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
         Ok(slot.fixed(self))
+    }
+
+    fn try_resolve_into<'req, H: scope::Source, O: stage::Body<'req, 'd>, L: BorrowMut<usize>>(
+        self,
+        slot: &handoff::Slot<'req, 'd, H, O>,
+        out: &mut Slice<'_, L>,
+    ) -> Result<ControlFlow<usize, handoff::Selection<'d, H::Selection, O>>, owned::Error> {
+        if !self.is_empty()
+            && let Some(written) = handoff::copy::into(out, self.bytes)
+        {
+            return Ok(ControlFlow::Break(written));
+        }
+        Ok(ControlFlow::Continue(slot.fixed(self)))
     }
 }
 

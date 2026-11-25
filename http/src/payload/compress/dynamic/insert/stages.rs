@@ -102,8 +102,7 @@ impl Name {
         }
     }
 
-    pub fn discard(mut self) -> Ready {
-        self.0.rollback();
+    pub fn discard(self) -> Ready {
         Ready(self.0)
     }
 }
@@ -174,8 +173,7 @@ impl Value {
         Ready(self.0)
     }
 
-    pub fn discard(mut self) -> Ready {
-        self.0.rollback();
+    pub fn discard(self) -> Ready {
         Ready(self.0)
     }
 }
@@ -231,7 +229,6 @@ impl<R, N, V> Owner<R, N, V> {
     }
 
     pub fn reset(&mut self, phase: R) {
-        self.table.rollback();
         self.phase = View::Ready(phase);
     }
 

@@ -8,7 +8,7 @@ use common::{
     },
 };
 use sark_grpc::{
-    client::{call::response, io::ingress::Session as _, receive, session::Session},
+    client::{receive, session::Session},
     metadata::Metadata,
     protocol::section,
 };
@@ -20,16 +20,14 @@ fn only_own_pending() {
         let limits = Settings::new(Some(2), Some(1), Some(1), Some(2))
             .try_build()
             .expect("client limits");
-        Session::<_>::with_limits(
+        Session::<o3::buffer::storage::Shared>::with_limits(
             client::Plan::<section::Plan>::new(limits.calls()).expect("H2 plan"),
             limits,
             |mut client| {
                 let mut server = Connection::<ServerRole>::try_new().expect("H2 server");
                 let metadata = Metadata::new();
                 let [cancel, retained] = [(); 2].map(|()| {
-                    response::Session::try_start(
-                        &mut client,
-                        b"/proof/Watch",
+                    client.try_stream(b"/proof/Watch",
                         None,
                         &metadata,
                         &mut Bytes,
@@ -54,12 +52,12 @@ fn only_own_pending() {
                 transfer::try_response(&mut client, &mut server)
                     .expect("responses");
                 assert!(client.is_blocked());
-                response::Session::cancel(&mut client, cancel);
+                client.cancel_stream(cancel);
                 assert!(matches!(
-                    response::Session::try_poll(&mut client, &retained).expect("other header"),
+                    client.poll_stream(&retained).expect("other header"),
                     Some(receive::Response::Headers { .. })
                 ));
-                let event = response::Session::try_poll(&mut client, &retained)
+                let event = client.poll_stream(&retained)
                     .expect("other message")
                     .expect("message available");
                 let message = match event {
@@ -69,7 +67,7 @@ fn only_own_pending() {
                 .expect("message event");
                 assert_eq!(message.payload.contiguous(), Some(b"retained".as_slice()));
                 assert!(matches!(
-                    response::Session::try_poll(&mut client, &retained).expect("other trailers"),
+                    client.poll_stream(&retained).expect("other trailers"),
                     Some(receive::Response::Trailers { .. })
                 ));
             },

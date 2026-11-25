@@ -7,7 +7,8 @@ use crate::{
     runtime::paths::Paths,
 };
 
-mod body;
+pub(super) mod body;
+pub(super) use body::Body;
 mod finish;
 mod open;
 mod route;
@@ -21,10 +22,11 @@ pub(super) fn build(
     disp: &dispatch::Dispatch,
     decode: &decode::Decode,
     tasks: &tasks::Tasks,
+    body: &Body,
 ) -> proc_macro2::TokenStream {
     let [f_core, f_tasks] = ["core", "tasks"].map(local);
     let symbols = &ctx.plan.spec.state_generics;
-    let [n_body, n_build] = symbols.locals(["__body", "__build"]);
+    let n_body = symbols.local("__body");
     let [n_driver, n_error] = symbols.locals(["__driver", "__error"]);
     let [n_hand, n_owner] = symbols.locals(["__handoff", "__owner"]);
     let [n_parent, n_prep] = symbols.locals(["__parent", "__prepared"]);
@@ -35,7 +37,7 @@ pub(super) fn build(
     let l_turn = ctx.plan.spec.state_generics.lifetime("__turn");
     let [g_b, g_h, g_e] = ctx.plan.spec.state_generics.idents(["__B", "__H", "__E"]);
     let g_brand = ctx.plan.spec.state_generics.lifetime("brand");
-    let [g_target, g_id, g_store] = ctx.plan.spec.state_generics.idents(["__C", "__ID", "__P"]);
+    let [g_target, g_id] = ctx.plan.spec.state_generics.idents(["__C", "__ID"]);
     use quote::quote;
 
     let ns_core = &paths.core;
@@ -50,16 +52,10 @@ pub(super) fn build(
     let pdef = &disp.shape.protocol_generic_def;
     let args = &disp.shape.generic_use;
     let mux = &disp.shape.multiplexed_generic_use;
-    let opens = open::generate(paths, ctx, &decode.prepared);
-    let route = route::generate(paths, ctx, &decode.prepared);
-    let body::Body {
-        ident: build,
-        definition: bdef,
-        reject_step: rstep,
-        reject_push: rpush,
-        start_body: begin,
-        built_body: choose,
-    } = body::build(paths, ctx, &decode.prepared);
+    let opens = open::generate(paths, ctx, &decode.prepared_ident);
+    let route = route::generate(paths, ctx, &decode.prepared_ident);
+    let bdef = &body.definition;
+    let body_runtime = &body.runtime;
     let duplex = &ctx.plan.duplex;
     let raw = duplex.ty(paths, true);
     let ext = match duplex.connect() {
@@ -68,7 +64,7 @@ pub(super) fn build(
     };
     let never = quote!(::core::convert::Infallible);
     let drive = &tasks.drive_body;
-    let emit = &tasks.emit_body;
+    let consume = &tasks.consume_body;
     let resume = &tasks.resume_body;
     let work = &tasks.task_work_body;
     let probe = &tasks.try_wake_body;
@@ -82,16 +78,7 @@ pub(super) fn build(
         .filter(|(_, fiber)| !fiber.stream)
         .collect();
     let ident = quote::format_ident!("__{}Fixed", spec.name);
-    let fixed_def = finish::define(paths, symbols, &fixed_fibers, &ident);
-    let fixed = if !fixed_fibers.is_empty() {
-        let state = spec.state.ty();
-        let payloads = fixed_fibers
-            .iter()
-            .map(|(task, _)| task.fiber_output(paths, state));
-        quote!(#ident<#( #payloads ),*>)
-    } else {
-        never.clone()
-    };
+    let (fixed_def, fixed) = finish::define(paths, spec, &fixed_fibers, &ident);
     let make = if fibers { quote!(#n_make) } else { quote!(_) };
     let failure = if fibers {
         quote!(#ns_fiber::dope_fiber::task::storage::fixed::schedule::queue::Error<#g_target>)
@@ -117,12 +104,7 @@ pub(super) fn build(
     } else {
         quote!(match *#n_error {})
     };
-    let policy = fibers.then(|| {
-        quote! {
-            #g_store: #ns_fiber::manifold::runtime::Runnable,
-        }
-    });
-    let decoder = decode.implement(paths, def, quote!(#name #args where #policy #base));
+    let decoder = decode.implement(paths, def, quote!(#name #args where #base));
     let [reg, retire] = [quote!(register), quote!(try_retire)].map(|method| {
         if fibers {
             quote! {
@@ -168,7 +150,6 @@ pub(super) fn build(
 
         impl #def #ns_core::duplex::Application<'d> for #name #args
         where
-            #policy
             #base
         {
             type Duplex = #raw;
@@ -202,23 +183,14 @@ pub(super) fn build(
         {
             type Task = #task<#g_brand, 'd, #g_id>;
             type Fixed = #fixed;
-            type Build = #build<'d>;
             type Target = #g_target;
             type Admission = #failure;
             type OwnerCause = #own;
             type RetireCause = #ret;
 
-            fn reject_step(
-                #n_error: <Self::Build as #ns_core::body::Build<'d>>::StepError,
-            ) -> #ns_core::route::Reject {
-                #rstep
-            }
+            #body_runtime
 
-            fn reject_push(
-                #n_error: <Self::Build as #ns_core::body::Push<'d>>::Error,
-            ) -> #ns_core::route::Reject {
-                #rpush
-            }
+
 
             fn rejection(
                 #n_error: &#ns_core::manifold::task::Error<Self::Admission>,
@@ -257,7 +229,9 @@ pub(super) fn build(
                 #n_req: #ns_core::decode::request::Admitted<
                     #ns_core::decode::exec::Task,
                     Self::Prepared,
-                    #ns_core::body::Body<#ns_http::payload::owned::Segments<'d>>,
+                    #ns_core::body::Body<
+                        #ns_http::o3::buffer::segments::Shape<#ns_http::o3::buffer::resident::Shared<'d>>,
+                    >,
                 >,
                 #n_target: Self::Target,
                 #n_owner: #ns_fiber::dope::core::driver::schedule::ready::task::owner::Owner<
@@ -273,35 +247,9 @@ pub(super) fn build(
                 #route
             }
 
-            fn try_start(
-                &self,
-                #n_prep: Self::Prepared,
-            ) -> ::core::result::Result<
-                Self::Build,
-                #ns_core::decode::dispatch::Error<
-                    #never,
-                    #never,
-                    #ns_core::route::Reject,
-                >,
-            > {
-                #begin
-            }
 
-            fn try_built(
-                self: ::core::pin::Pin<&mut Self>,
-                #n_build: <Self::Build as #ns_core::body::Build<'d>>::Output,
-                #n_target: Self::Target,
-                #n_owner: #ns_fiber::dope::core::driver::schedule::ready::task::owner::Owner<
-                    Self::Target,
-                >,
-                #n_parent: #ns_fiber::dope::core::driver::schedule::ready::Target<'d>,
-            ) -> ::core::result::Result<
-                Self::Task,
-                #ns_core::manifold::task::Error<Self::Admission>,
-            > {
-                let #n_parent = #ns_fiber::context::wake::RootWaker::from(#n_parent);
-                #choose
-            }
+
+
 
             fn drive<
                 #l_turn,
@@ -322,14 +270,12 @@ pub(super) fn build(
                 #drive
             }
 
-            fn emit<#g_e: #ns_core::decode::Streaming<'d, 'd>>(
+            fn consume<#g_e: #ns_core::manifold::task::response::Destination<'d>>(
                 self: ::core::pin::Pin<&mut Self>,
                 #n_task: &Self::Task,
-                #make: impl ::core::ops::FnOnce(#ns_http::request::Id<'d>) -> #g_e,
-            ) -> #ns_core::manifold::task::response::Access<
-                #ns_core::manifold::task::response::Prepared<'d, #g_e>,
-            > {
-                #emit
+                #make: #g_e,
+            ) -> #ns_core::manifold::task::response::Access<#g_e::Done> {
+                #consume
             }
 
             fn resume(

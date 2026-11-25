@@ -1,6 +1,6 @@
 use std::str;
 
-use crate::field::{Entry, Lower, Name, Value, metadata::map::record, storage};
+use crate::field::{Entry, Name, Value, metadata::map::record, storage};
 
 pub(in crate::field) fn name(name: Name<&[u8]>) -> &str {
     // SAFETY: a Name admits only ASCII HTTP token bytes; its immutable borrow
@@ -20,14 +20,6 @@ impl<T: storage::Bytes> Admit<T> for Name<T> {
     /// These exact immutable bytes must already prove a nonempty HTTP token.
     unsafe fn from_raw(owner: T) -> Self {
         Self(owner)
-    }
-}
-
-impl<T: storage::Bytes> Admit<T> for Lower<T> {
-    /// # Safety
-    /// These exact immutable bytes must already prove a nonempty lowercase HTTP token.
-    unsafe fn from_raw(owner: T) -> Self {
-        Self::from_token(owner)
     }
 }
 

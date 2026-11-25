@@ -30,13 +30,25 @@ fn generic_decode_paths() {
     let source = br#"{"text":"alpha"}"#;
     let plain = <Plain as Request>::decode(source).expect("plain borrowed decode");
     assert_eq!(plain.text, b"alpha");
+
+    for source in [b"[{},]".as_slice(), b"[{}]x"] {
+        assert!(matches!(
+            <Vec<Selective> as Decode>::decode_ref(source),
+            Err(sark_json::parsing::Error::Parse(sark_json::Error::Invalid))
+        ));
+    }
+    assert!(matches!(
+        <Vec<Selective> as Decode>::decode_ref(b"[{}]"),
+        Err(sark_json::parsing::Error::Missing("text"))
+    ));
 }
 
 #[test]
 fn field_span_ownership() {
-    let one = Shared::try_copy(br#"{"text":"alpha"}"#).expect("the literal segment must allocate");
-    let expected = one.as_slice()[9..].as_ptr();
-    let decoded = <Plain as Decode>::decode(one).expect("the complete literal must yield a value");
+    let one = Shared::try_copy(br#"[{"text":"alpha"}]"#).expect("the literal segment must allocate");
+    let expected = one.as_slice()[10..].as_ptr();
+    let decoded = <Vec<Plain> as Decode>::decode(one).expect("the complete array must yield values");
+    let decoded = decoded.into_iter().next().expect("one root value");
     assert_eq!(decoded.text.as_slice(), b"alpha");
     assert_eq!(decoded.text.as_slice().as_ptr(), expected);
 
@@ -84,10 +96,7 @@ fn skips_discarded_values_before_end() {
         let skipped = ignored.as_slice().len();
         let mut decoder = segment::Decoder::<Selective>::try_stream().expect("decoder");
         for owner in [selected, ignored] {
-            let segment::Transfer::Accepted(state) = decoder.push(owner.into()) else {
-                panic!("input owner rejected");
-            };
-            decoder = state;
+            assert!(decoder.try_push(owner.into()).is_ok(), "input owner rejected");
         }
         let mut turns = 0;
         let mut released = 0;
@@ -109,10 +118,8 @@ fn skips_discarded_values_before_end() {
         assert_eq!(decoder.take_chunks().into_raw(), 0);
         assert!(turns >= 32);
         let end = Shared::try_copy(VALUE_END).expect("closing owner");
-        let segment::Transfer::Accepted(state) = decoder.push(end.into()) else {
-            panic!("closing owner rejected");
-        };
-        let mut decoder = state.close();
+        assert!(decoder.try_push(end.into()).is_ok(), "closing owner rejected");
+        decoder.close();
         let decoded = loop {
             if let Some(decoded) = ready(decoder.poll(NonZero::<usize>::MIN.saturating_add(1023))) {
                 break decoded;

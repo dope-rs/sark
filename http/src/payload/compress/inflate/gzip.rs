@@ -1,5 +1,6 @@
 use std::{convert::Infallible, mem};
 
+use dope_core::driver::schedule::clock;
 use miniz_oxide::inflate::{TINFLStatus, core::DecompressorOxide};
 use o3::buffer::{
     resident,
@@ -24,32 +25,24 @@ const _: () = assert!(
 );
 
 impl Gzip {
-    /// Validates a member header using this decoder's retained CPU admission.
-    pub fn try_plan<'a, I: Iterator<Item = &'a [u8]>>(
-        &self,
-        segments: I,
-        hint: usize,
-    ) -> Result<Plan<'a, I>, Failure> {
-        Plan::try_header::<false, Infallible>(segments, hint, Some(&self.1), &mut || Ok(()))
-            .map_err(Checked::into_work)
-    }
-
     /// Admits the header with checkpoints during bounded scans and CRC updates.
-    pub fn plan_with<'a, I: Iterator<Item = &'a [u8]>, E>(
+    pub fn try_plan<'a, const N: usize, I: Iterator<Item = &'a [u8]>, E: Copy>(
         &self,
         segments: I,
         hint: usize,
-        mut check: impl FnMut() -> Result<(), E>,
+        checks: &[clock::Check<'_, E>; N],
     ) -> Result<Plan<'a, I>, Checked<Failure, E>> {
-        check().map_err(Checked::Check)?;
-        Plan::try_header::<true, E>(segments, hint, Some(&self.1), &mut check)
+        for check in checks {
+            check.check().map_err(Checked::Check)?;
+        }
+        Plan::try_header::<N, E>(segments, hint, Some(&self.1), checks)
     }
 
     pub fn decode<'a, I>(&mut self, segments: I, output: write::Spare<'_>) -> Result<(), Failure>
     where
         I: Iterator<Item = &'a [u8]>,
     {
-        let plan = self.try_plan(segments, 0)?;
+        let plan = self.try_plan::<0, _, Infallible>(segments, 0, &[]).map_err(Checked::into_work)?;
         self.decode_exact(plan, output)
     }
 
@@ -79,7 +72,7 @@ impl Gzip {
         I: Iterator<Item = &'a [u8]>,
     {
         let written = self
-            .decode_input::<false, _, _, Failure, Infallible, _>(
+            .decode_input::<0, _, _, Failure, Infallible>(
                 plan,
                 &mut output.as_mut_slice(),
                 |output, _| {
@@ -93,7 +86,7 @@ impl Gzip {
                     )
                     .into())
                 },
-                &mut || Ok(()),
+                &[],
             )
             .map_err(Checked::into_work)?;
         if written != output.len() {
@@ -109,18 +102,17 @@ impl Gzip {
         Ok(())
     }
 
-    fn decode_input<'a, const CHECK: bool, I, B, D, E, F>(
+    fn decode_input<'a, 'clock, const N: usize, I, B, D, E: Copy>(
         &mut self,
         plan: Plan<'a, I>,
         output: &mut B,
-        mut grow: impl FnMut(&mut B, &mut F) -> Result<(), Checked<D, E>>,
-        check: &mut F,
+        mut grow: impl FnMut(&mut B, &[clock::Check<'clock, E>; N]) -> Result<(), Checked<D, E>>,
+        checks: &[clock::Check<'clock, E>; N],
     ) -> Result<usize, Checked<D, E>>
     where
         I: Iterator<Item = &'a [u8]>,
         B: AsMut<[u8]>,
         D: From<Failure>,
-        F: FnMut() -> Result<(), E>,
     {
         let mut segments = plan.segments;
         let mut input = plan.input;
@@ -132,12 +124,12 @@ impl Gzip {
             let mut trailer = {
                 let mut cursor = input;
                 loop {
-                    if CHECK {
-                        check().map_err(Checked::Check)?;
+                    for check in checks {
+                        check.check().map_err(Checked::Check)?;
                     }
                     let step =
-                        Chunk::next::<CHECK, E>(cursor, &mut segments, check).map_err(|error| {
-                            error.map_work(|cause| D::from(Failure::new(cause, written)))
+                        Chunk::next::<N, E>(cursor, &mut segments, checks).map_err(|error| {
+                            error.failed::<D>(written)
                         })?;
                     let chunk = match step {
                         Step::Chunk(chunk) => chunk,
@@ -151,7 +143,7 @@ impl Gzip {
                     // start <= written <= bytes.len().
                     let member = unsafe { bytes.get_unchecked_mut(start..) };
                     let (next, status, read, wrote) =
-                        chunk.inflate::<CHECK>(&mut self.0, member, written - start);
+                        chunk.inflate::<N>(&mut self.0, member, written - start);
                     cursor = next;
                     let end = written + wrote;
                     // SAFETY: inflate admits wrote <= bytes.len() - written for this owner.
@@ -163,7 +155,7 @@ impl Gzip {
                         TINFLStatus::NeedsMoreInput if read != 0 || wrote != 0 => {}
                         TINFLStatus::HasMoreOutput if read != 0 || wrote != 0 => {}
                         TINFLStatus::HasMoreOutput => {
-                            grow(output, check)?;
+                            grow(output, checks)?;
                         }
                         cause => {
                             let error = Error::Inflate {
@@ -178,8 +170,8 @@ impl Gzip {
             };
 
             let crc = trailer
-                .u32::<CHECK, E>(&mut segments, Part::Trailer, check)
-                .map_err(|error| error.map_work(|cause| D::from(Failure::new(cause, written))))?;
+                .u32::<N, E>(&mut segments, Part::Trailer, checks)
+                .map_err(|error| error.failed::<D>(written))?;
             let actual = checksum.finalize();
             if actual != crc {
                 let error = Error::Checksum {
@@ -190,8 +182,8 @@ impl Gzip {
             }
 
             let expected = trailer
-                .u32::<CHECK, E>(&mut segments, Part::Trailer, check)
-                .map_err(|error| error.map_work(|cause| D::from(Failure::new(cause, written))))?;
+                .u32::<N, E>(&mut segments, Part::Trailer, checks)
+                .map_err(|error| error.failed::<D>(written))?;
             let expected = expected as usize;
             let length = written - start;
             if length as u32 != expected as u32 {
@@ -202,8 +194,8 @@ impl Gzip {
                 return Err(Failure::new(error, written).into());
             }
 
-            let step = Chunk::next::<CHECK, E>(trailer, &mut segments, check)
-                .map_err(|error| error.map_work(|cause| D::from(Failure::new(cause, written))))?;
+            let step = Chunk::next::<N, E>(trailer, &mut segments, checks)
+                .map_err(|error| error.failed::<D>(written))?;
             match step {
                 Step::End(_) => return Ok(written),
                 Step::Chunk(chunk) => {
@@ -211,17 +203,17 @@ impl Gzip {
                     input = chunk.into_source();
                     if first != 0x1f {
                         let bytes = input
-                            .remaining::<CHECK, E>(&mut segments, check)
+                            .remaining::<N, E>(&mut segments, checks)
                             .map_err(Checked::Check)?;
                         return Err(Failure::new(Error::Trailing { bytes }, written).into());
                     }
-                    if CHECK {
-                        check().map_err(Checked::Check)?;
+                    for check in checks {
+                        check.check().map_err(Checked::Check)?;
                     }
                     input
-                        .header::<CHECK, E>(&mut segments, Some(&self.1), check)
+                        .header::<N, E>(&mut segments, Some(&self.1), checks)
                         .map_err(|error| {
-                            error.map_work(|cause| D::from(Failure::new(cause, written)))
+                            error.failed::<D>(written)
                         })?;
                 }
             }
@@ -229,40 +221,18 @@ impl Gzip {
         }
     }
 
-    /// Decodes all members into one exclusively owned, bounded resident allocation.
-    pub fn decode_owned<'a, 'd, I: Iterator<Item = &'a [u8]>>(
+    /// Decodes into one owned allocation; checkpoints bound each work chunk to 64 KiB.
+    pub fn decode_owned<'a, 'd, const N: usize, I: Iterator<Item = &'a [u8]>, E: Copy>(
         &mut self,
         plan: Plan<'a, I>,
         limit: usize,
         budget: &resident::Budget<'d>,
-    ) -> Result<Owned<resident::Budget<'d>>, DecodeError> {
-        let plan = plan.try_limit(limit)?;
-        self.owned::<false, _, Infallible>(plan, limit, budget, &mut || Ok(()))
-            .map_err(Checked::into_work)
-    }
-
-    /// Bounds each input, output, CRC, and initialization chunk to 64 KiB.
-    /// Allocation and reallocation remain indivisible. A checkpoint may interrupt
-    /// collection of a trailing-byte count; completed work errors take precedence.
-    pub fn owned_with<'a, 'd, I: Iterator<Item = &'a [u8]>, E>(
-        &mut self,
-        plan: Plan<'a, I>,
-        limit: usize,
-        budget: &resident::Budget<'d>,
-        mut check: impl FnMut() -> Result<(), E>,
+        checks: &[clock::Check<'_, E>; N],
     ) -> Result<Owned<resident::Budget<'d>>, Checked<DecodeError, E>> {
         let plan = plan.try_limit(limit).map_err(Checked::Work)?;
-        check().map_err(Checked::Check)?;
-        self.owned::<true, _, E>(plan, limit, budget, &mut check)
-    }
-
-    fn owned<'a, 'd, const CHECK: bool, I: Iterator<Item = &'a [u8]>, E>(
-        &mut self,
-        plan: Plan<'a, I>,
-        limit: usize,
-        budget: &resident::Budget<'d>,
-        check: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Owned<resident::Budget<'d>>, Checked<DecodeError, E>> {
+        for check in checks {
+            check.check().map_err(Checked::Check)?;
+        }
         let free = budget.available();
         let seed = plan.size_hint.min(STEP);
         let mut output = Owned::try_allocate(budget, seed).map_err(|cause| {
@@ -272,11 +242,11 @@ impl Gzip {
                 cause,
             })
         })?;
-        fill::<CHECK, E>(&mut output, check).map_err(Checked::Check)?;
-        let written = self.decode_input::<CHECK, _, _, DecodeError, E, _>(
+        fill::<N, E>(&mut output, checks).map_err(Checked::Check)?;
+        let written = self.decode_input::<N, _, _, DecodeError, E>(
             plan,
             &mut output,
-            |output, check| {
+            |output, checks| {
                 let current = output.len();
                 if current == limit {
                     return Err(Checked::Work(DecodeError::SizeLimit {
@@ -285,8 +255,8 @@ impl Gzip {
                     }));
                 }
                 if current == output.capacity() {
-                    if CHECK {
-                        check().map_err(Checked::Check)?;
+                    for check in checks {
+                        check.check().map_err(Checked::Check)?;
                     }
                     let free = budget.available();
                     let target = current
@@ -302,26 +272,28 @@ impl Gzip {
                         })
                     })?;
                 }
-                fill::<CHECK, E>(output, check).map_err(Checked::Check)
+                fill::<N, E>(output, checks).map_err(Checked::Check)
             },
-            check,
+            checks,
         )?;
         output.truncate(written);
-        if CHECK {
-            check().map_err(Checked::Check)?;
+        for check in checks {
+            check.check().map_err(Checked::Check)?;
         }
         Ok(output)
     }
 }
 
-fn fill<const CHECK: bool, E>(
+fn fill<const N: usize, E: Copy>(
     output: &mut Owned<resident::Budget<'_>>,
-    check: &mut impl FnMut() -> Result<(), E>,
+    checks: &[clock::Check<'_, E>; N],
 ) -> Result<(), E> {
     static ZERO: [u8; STEP] = [0; STEP];
     let mut spare = output.spare();
-    if CHECK && spare.remaining() != 0 {
-        check()?;
+    if N != 0 && spare.remaining() != 0 {
+        for check in checks {
+            check.check()?;
+        }
     }
     spare.write(&ZERO);
     spare.commit();

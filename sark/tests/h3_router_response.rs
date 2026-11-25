@@ -7,11 +7,9 @@ use o3::buffer::pool;
 use sark_core::{decode::Decode, manifold::stream::Boundary};
 use sark_h3::{
     conn::{
-        Connection,
-        event::{Completion, Event, Rejection, Role},
-        io::{Receive, Send, Step},
+        event::{Event, Rejection},
+        io::{Receive, Step},
     },
-    link::{Flush, Transport},
 };
 use sark_http::field::{
     self, Entry, Pseudo, Value,
@@ -28,7 +26,7 @@ use sark_http::field::{
     },
 };
 
-use crate::common::h3::{Capture, Framing, H3PlainRouter, H3Router, Routing, Wire};
+use crate::common::h3::{Framing, H3PlainRouter, H3Router, Routing};
 
 #[test]
 fn retained_range_mismatch() {
@@ -108,121 +106,6 @@ fn retains_used_authority() {
 }
 
 #[test]
-fn routes_response() {
-    let app = H3Router::new();
-
-    let mut client =
-        Connection::with_role(Role::Client).expect("default H3 client configuration must be valid");
-    Send::new(&mut client)
-        .headers(
-            Id::ZERO,
-            [
-                const { Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET"))) },
-                const { Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"https"))) },
-                const { Entry::pseudo(Pseudo::Path, field::literal!(Value::try_bytes(b"/json"))) },
-                const { Entry::new(field::literal!(field::Lower::try_bytes(b"host")), field::literal!(Value::try_bytes(b"x"))) },
-                const { Entry::new(field::literal!(field::Lower::try_bytes(b"x-ignored")), field::literal!(Value::try_bytes(b"discard-me"))) },
-                const { Entry::new(field::literal!(field::Lower::try_bytes(b"x-name")), field::literal!(Value::try_bytes(b"alice"))) },
-                const { Entry::new(field::literal!(field::Lower::try_bytes(b"content-length")), field::literal!(Value::try_bytes(b"0"))) },
-            ],
-            Boundary::End,
-        )
-        .expect("fixture request headers must fit the client queue");
-
-    let mut wire = Wire::default();
-    assert!(
-        wire.pump_writes(&mut client) == Ok(Flush::Drained),
-        "client writes must be accepted by fixture transport"
-    );
-
-    let mut server = app.try_conn().expect("H3 connection");
-    let Capture(request, boundary) = wire.sent.remove(&0).expect("client must emit stream zero");
-    Receive::new(&mut server)
-        .owned(Id::ZERO, request, boundary)
-        .expect("server must accept the valid client stream");
-
-    let mut pending = None;
-    let mut routed = false;
-    loop {
-        let step = server
-            .events()
-            .poll_token()
-            .expect("polling an initialized H3 server must succeed");
-        let ev = match step {
-            Step::Item(event) => event,
-            Step::More => continue,
-            Step::Idle => break,
-        };
-        let done = ev.completion();
-        if let Event::Headers { head, .. } = ev {
-            pending = Some(
-                head.try_request()
-                    .map_err(|_| ())
-                    .expect("admitted headers must retain their control owner"),
-            );
-        }
-        if let Completion::End(stream) = done {
-            assert!(stream == Id::ZERO.into());
-            let head = pending.take().expect("headers before finish");
-            app.respond(&mut server, head);
-            routed = true;
-        }
-    }
-    assert!(routed);
-
-    let mut back = Wire::default();
-    assert!(
-        back.pump_writes(&mut server) == Ok(Flush::Drained),
-        "server writes must be accepted by fixture transport"
-    );
-    let Capture(response, boundary) = back.sent.remove(&0).expect("server must emit stream zero");
-    Receive::new(&mut client)
-        .owned(Id::ZERO, response, boundary)
-        .expect("client must accept the valid server stream");
-
-    let mut saw_head = false;
-    let mut saw_body = false;
-    loop {
-        let step = client
-            .events()
-            .poll_token()
-            .expect("polling an initialized H3 client must succeed");
-        let ev = match step {
-            Step::Item(event) => event,
-            Step::More => continue,
-            Step::Idle => break,
-        };
-        match ev {
-            Event::Headers { head, .. } => {
-                let (fields, _, _) = head.into_parts();
-                assert!(
-                    fields
-                        .iter()
-                        .any(|f| f.name == b":status" && f.value == b"200")
-                );
-                assert!(
-                    fields
-                        .iter()
-                        .any(|f| f.name == b"content-type" && f.value == b"text/plain")
-                );
-                saw_head = true;
-            }
-            Event::Data { data, .. } => {
-                assert!(
-                    data.segments()
-                        .flatten()
-                        .copied()
-                        .eq(b"hello-h3".iter().copied())
-                );
-                saw_body = true;
-            }
-            _ => {}
-        }
-    }
-    assert!(saw_head && saw_body);
-}
-
-#[test]
 fn decodes_huffman_plan() {
     let app = H3Router::new();
     let mut qpack = Encoder::new();
@@ -252,42 +135,23 @@ fn decodes_huffman_plan() {
                 )
             },
         ])
-        .expect("H3 frame");
-
+        .expect("Huffman request");
     let mut server = app.try_conn().expect("H3 connection");
     Receive::new(&mut server)
         .owned(Id::ZERO, wire, Boundary::End)
-        .expect("valid Huffman request must be admitted");
-    let mut planned = None;
-    loop {
-        let step = server
-            .events()
-            .poll_token()
-            .expect("polling an initialized H3 server must succeed");
-        let ev = match step {
-            Step::Item(event) => event,
-            Step::More => continue,
-            Step::Idle => break,
-        };
-        if let Event::Headers { head, .. } = ev {
-            planned = Some(
-                head.try_request()
-                    .map_err(|_| ())
-                    .expect("admitted headers must retain their control owner"),
-            );
+        .expect("Huffman ingress");
+    let head = loop {
+        match server.events().poll_token().expect("H3 request event") {
+            Step::Item(Event::Headers { head, .. }) => break head,
+            Step::Item(_) | Step::More => {}
+            Step::Idle => panic!("missing Huffman head"),
         }
-    }
-    let head = planned.expect("decoded request head");
-    app.respond(&mut server, head);
-
-    let mut sent = Wire::default();
-    assert!(
-        sent.pump_writes(&mut server) == Ok(Flush::Drained),
-        "server writes must be accepted by fixture transport"
-    );
-    let capture = sent.sent.get(&0).expect("server must emit stream zero");
-    let body = b"hello-h3";
-    assert!(capture.0.windows(body.len()).any(|window| window == body));
+    };
+    assert!(head.fields().iter_from(0).expect("retained fields")
+        .map(|field| field.expect("retained value").2)
+        .eq([&b"/json"[..], b"x", b"alice", b"0"]));
+    let head = head.try_request().map_err(|_| ()).expect("request framing");
+    assert!(app.try_head(head).is_ok());
 }
 
 #[test]

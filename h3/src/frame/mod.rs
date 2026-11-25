@@ -24,7 +24,7 @@ pub(crate) use decode::{Decoder, Read};
 pub use settings::Settings;
 pub(crate) use stream::Stream;
 pub(crate) use wire::Wire;
-pub(crate) use writer::{Output, WriteError, Writer};
+pub(crate) use writer::{WriteError, Writer};
 
 pub const TYPE_DATA: varint::VarInt = varint::VarInt::from_u8(0x00);
 pub const TYPE_HEADERS: varint::VarInt = varint::VarInt::from_u8(0x01);
@@ -143,7 +143,8 @@ impl Header {
         })
     }
 
-    pub fn encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
+    pub fn 
+    encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
         out.write_slices([self.kind.pack().as_ref(), self.length.pack().as_ref()])
     }
 }

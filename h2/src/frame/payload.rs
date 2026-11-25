@@ -60,11 +60,7 @@ impl<'a> PushPromise<'a> {
             stream: header.stream_id,
             promised,
         })?;
-        let chain = if header.flags.contains(numbers::Flags::END_HEADERS) {
-            frame::Block::End
-        } else {
-            frame::Block::More
-        };
+        let chain = frame::Block::from_flags(header.flags);
         Self::from(stream, promised, chain, &unpadded[4..]).ok_or(numbers::ParseError::FrameLimit {
             kind: numbers::Type::PushPromise,
             actual: unpadded.len(),
@@ -73,14 +69,10 @@ impl<'a> PushPromise<'a> {
     }
 
     pub fn encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
-        let flags = match self.chain {
-            frame::Block::More => 0,
-            frame::Block::End => numbers::Flags::END_HEADERS,
-        };
         let header = layout::Header {
             length: self.length,
             kind: numbers::Type::PushPromise,
-            flags: numbers::Flags::new(flags),
+            flags: numbers::Flags::new(self.chain.flags()),
             stream_id: self.stream.get(),
         }
         .wire_bytes();
@@ -287,11 +279,7 @@ impl<'a> Continuation<'a> {
     }
 
     pub fn parse(header: layout::Header, payload: &'a [u8]) -> Result<Self, numbers::ParseError> {
-        let chain = if header.flags.contains(numbers::Flags::END_HEADERS) {
-            frame::Block::End
-        } else {
-            frame::Block::More
-        };
+        let chain = frame::Block::from_flags(header.flags);
         Self::from(header.try_stream()?, chain, payload).ok_or(numbers::ParseError::FrameLimit {
             kind: numbers::Type::Continuation,
             actual: payload.len(),
@@ -300,14 +288,10 @@ impl<'a> Continuation<'a> {
     }
 
     pub fn encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
-        let flags = match self.chain {
-            frame::Block::More => 0,
-            frame::Block::End => numbers::Flags::END_HEADERS,
-        };
         let header = layout::Header {
             length: self.length,
             kind: numbers::Type::Continuation,
-            flags: numbers::Flags::new(flags),
+            flags: numbers::Flags::new(self.chain.flags()),
             stream_id: self.stream.get(),
         }
         .wire_bytes();

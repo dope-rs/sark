@@ -10,7 +10,7 @@ use sark_http::field::metadata::{
     lower::plain,
     packed,
     packed::prefix::{self, Prefix},
-    section::storage::{self, Block as _, Scope as _},
+    section::storage::{self, Block as _},
 };
 
 #[test]
@@ -49,27 +49,30 @@ fn rejects_short_payload() {
 fn commits_complete_records() {
     let lease = pool::Span::try_new(32).expect("allocate");
     let mut writer = storage::Writer::<packed::Decoded>::try_new(lease).expect("prefix");
-    let rejected = writer.try_write::<plain::Error>(|output| {
-        let foreign = Box::leak(
-            alloc::BoxExt::try_new(pool::Span::try_new(32).expect("foreign field storage"))
-                .expect("foreign field owner"),
-        );
-        let spare = Box::leak(alloc::BoxExt::try_new(foreign.spare()).expect("foreign spare"));
-        *output = spare.bounded();
-        output.write_slice(b"nv").map_err(plain::Error::Write)?;
-        Ok(1)
-    });
+    let mut field = writer.try_field().expect("record");
+    let mut output = field.payload();
+    let foreign = Box::leak(
+        alloc::BoxExt::try_new(pool::Span::try_new(32).expect("foreign field storage"))
+            .expect("foreign field owner"),
+    );
+    let spare = Box::leak(alloc::BoxExt::try_new(foreign.spare()).expect("foreign spare"));
+    std::mem::swap(&mut output, &mut spare.bounded());
+    output.write_slice(b"nv").expect("foreign payload");
+    output.commit();
+    let rejected = field.finish(1, sark_http::field::Indexing::Allowed);
     assert!(matches!(rejected, Err(plain::Error::Layout([0, 1, 0]))));
-    let rejected = writer.try_write::<plain::Error>(|output| {
-        output.write_slice(b"x").map_err(plain::Error::Write)?;
-        Ok(2)
-    });
+    let mut field = writer.try_field().expect("record");
+    let mut output = field.payload();
+    output.write_slice(b"x").expect("payload");
+    output.commit();
+    let rejected = field.finish(2, sark_http::field::Indexing::Allowed);
     assert!(matches!(rejected, Err(plain::Error::Layout([0, 2, 1]))));
-    writer
-        .try_write::<plain::Error>(|output| {
-            output.write_slice(b"nv").map_err(plain::Error::Write)?;
-            Ok(1)
-        })
+    let mut field = writer.try_field().expect("record");
+    let mut output = field.payload();
+    output.write_slice(b"nv").expect("payload");
+    output.commit();
+    field
+        .finish(1, sark_http::field::Indexing::Allowed)
         .expect("complete field");
     let decoded = <packed::Decoded as storage::Block>::from(writer.finish());
     let mut fields = decoded.iter();
@@ -91,11 +94,12 @@ fn retains_prefixed_owner_through_consumption_and_freeze() {
         let lease = pool.acquire().expect("exclusive header slot");
         let address = lease.as_ref().as_ptr();
         let mut writer = storage::Writer::<Kept>::try_new(lease).expect("seal prefix");
-        writer
-            .try_write::<plain::Error>(|output| {
-                output.write_slice(b"nv").map_err(plain::Error::Write)?;
-                Ok(1)
-            })
+        let mut field = writer.try_field().expect("record");
+        let mut output = field.payload();
+        output.write_slice(b"nv").expect("payload");
+        output.commit();
+        field
+            .finish(1, sark_http::field::Indexing::Allowed)
             .expect("field");
         let decoded = <Kept as storage::Block>::from(writer.finish());
         let (field, range) = decoded.ranges().next().expect("retained field");
@@ -111,7 +115,9 @@ fn retains_prefixed_owner_through_consumption_and_freeze() {
             }
             1 => decoded.into(),
             2 => decoded.into_bytes().into(),
-            _ => decoded.scope(|head| {
+            _ => o3::buffer::bytes::scope::Owner::with((), |identity| {
+                let head = decoded.freeze().bind(identity);
+                assert_eq!(head.borrow().get(b"n"), Some(b"v".as_slice()));
                 let owner: o3::buffer::bytes::scope::Owner<'_, Shared> = head.into();
                 owner.into_inner()
             }),

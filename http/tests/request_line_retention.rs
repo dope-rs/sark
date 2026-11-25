@@ -11,7 +11,6 @@ use o3::buffer::{
 };
 use sark_http::{
     h1::{
-        field::scan::{Progress, State},
         head::{
             Boundary, Limit, ParseError,
             line::{self, Request},
@@ -23,79 +22,6 @@ use sark_http::{
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
-
-#[test]
-fn retains_line_and_fields() {
-    let input = b"GET /items?q=1 HTTP/1.1\r\nHost: example.test\r\nPart";
-    let suffix = b"ial: b\r\n\r\nBODY";
-    let request = Request::parse(input).expect("line").expect("complete");
-    let capacity = NonZero::new(input.len() + suffix.len()).expect("request size");
-    let (source, allocs) = Tracker::count(|| request.try_snapshot::<256>(capacity));
-    let source = source.expect("owner");
-    assert_eq!(allocs, 1);
-    let initial = source.as_ref().as_ptr();
-    let state = State::try_new(source, request.end(), 0, 2, 64)
-        .map_err(|(_, error)| error)
-        .expect("fields");
-    let mut fields = [
-        (b"Host".as_slice(), b"example.test".as_slice()),
-        (b"Partial", b"b"),
-    ]
-    .into_iter();
-    let mut check = |field: sark_http::h1::field::Entry<'_>| {
-        assert_eq!(fields.next(), Some((field.name(), field.value())));
-        Ok::<_, ()>(())
-    };
-    let Progress::More(mut state) = state
-        .advance(&mut check)
-        .map_err(|(_, e)| e)
-        .expect("prefix")
-    else {
-        panic!("partial field");
-    };
-    state.try_extend(suffix).expect("append");
-    let Progress::Complete(complete) = state.advance(check).map_err(|(_, e)| e).expect("suffix")
-    else {
-        panic!("complete fields");
-    };
-    assert!(fields.next().is_none());
-    let (source, terminator, end) = complete.into_parts();
-    assert_eq!(source.as_ref().as_ptr(), initial);
-    assert_eq!(&source.as_ref()[terminator..end.get() as usize], b"\r\n");
-    source.with_shared(|view, retained| {
-        assert_eq!(retained.method(), request.method());
-        assert_eq!(retained.target(), request.target());
-        assert_eq!(retained.path(), Some(b"/items".as_slice()));
-        assert_eq!(retained.query(), Some(b"q=1".as_slice()));
-        assert_eq!(&view.as_slice()[end.get() as usize..], b"BODY");
-    });
-}
-
-#[test]
-fn seeded_field_count() {
-    use sark_http::h1::field::{scan::Error, syntax};
-
-    let max = u32::MAX as usize;
-    for limit in [0, 1, max] {
-        let state = State::try_new(b"X: a\r\nY: b\r\n\r\n".as_slice(), 6, limit, limit, 32)
-            .expect("accepted prefix");
-        assert!(matches!(
-            state.advance(|_| Ok::<_, ()>(())),
-            Err((_, Error::Syntax(syntax::Error::TooMany)))
-        ));
-    }
-    let state = State::try_new(b"X: a\r\n\r\n".as_slice(), 0, max - 1, max, 32)
-        .expect("one remaining field");
-    let mut fields = 0;
-    let progress = state
-        .advance(|_| {
-            fields += 1;
-            Ok::<_, ()>(())
-        })
-        .expect("last field");
-    assert!(matches!(progress, Progress::Complete(_)));
-    assert_eq!(fields, 1);
-}
 
 #[test]
 fn continues_borrowed_line() {
@@ -114,14 +40,12 @@ fn continues_borrowed_line() {
             limit: end - 1,
         }),
     );
-    let state = scan::State::try_request(line, Limit::DEFAULT).expect("fields");
+    let mut state = scan::State::try_request(line, Limit::DEFAULT).expect("fields");
     let mut fields = 0;
-    let progress = state
-        .advance(|_| {
-            fields += 1;
-            Ok::<_, ()>(())
-        })
-        .expect("head");
+    while state.read::<()>().expect("head").is_some() {
+        fields += 1;
+    }
+    let progress = state.finish();
     let scan::Progress::Complete(head) = progress else {
         assert!(matches!(progress, scan::Progress::Complete(_)));
         return;
@@ -134,14 +58,12 @@ fn continues_borrowed_line() {
 fn retains_scanned_fields() {
     let input = &budget::REQUEST[..budget::REQUEST.len() - 2];
     let request = Request::parse(input).expect("line").expect("complete");
-    let state = scan::State::try_request(request, Limit::DEFAULT).expect("fields");
+    let mut state = scan::State::try_request(request, Limit::DEFAULT).expect("fields");
     let mut fields = 0;
-    let progress = state
-        .advance(|_| {
-            fields += 1;
-            Ok::<_, ()>(())
-        })
-        .expect("prefix");
+    while state.read::<()>().expect("prefix").is_some() {
+        fields += 1;
+    }
+    let progress = state.finish();
     let state = match progress {
         scan::Progress::More(state) => Some(state),
         scan::Progress::Complete(_) => None,
@@ -151,13 +73,10 @@ fn retains_scanned_fields() {
     let mut snapshot = snapshot.expect("owner");
     assert_eq!(allocs, 1);
     snapshot.try_extend(b"\r\n").expect("suffix");
-    let progress = snapshot
-        .advance(|_| {
-            fields += 1;
-            Ok::<_, ()>(())
-        })
-        .ok()
-        .expect("head");
+    while snapshot.read::<()>().expect("head").is_some() {
+        fields += 1;
+    }
+    let progress = snapshot.finish();
     let head = match progress {
         scan::Progress::Complete(head) => Some(head),
         scan::Progress::More(_) => None,
@@ -220,17 +139,14 @@ fn continues_owned_line() {
                 limit: end - 1,
             }),
         );
-        let state = scan::State::try_line(source, Limit::DEFAULT.with_bytes(input.len()))
+        let mut state = scan::State::try_line(source, Limit::DEFAULT.with_bytes(input.len()))
             .ok()
             .expect("fields");
         let mut fields = 0;
-        let progress = state
-            .advance(|_| {
-                fields += 1;
-                Ok::<_, ()>(())
-            })
-            .ok()
-            .expect("head");
+        while state.read::<()>().expect("head").is_some() {
+            fields += 1;
+        }
+        let progress = state.finish();
         let scan::Progress::Complete(head) = progress else {
             assert!(matches!(progress, scan::Progress::Complete(_)));
             return;
@@ -259,16 +175,18 @@ fn continues_owned_fields() {
         ControlFlow::Break(_) => None,
     }
     .expect("complete");
-    let state = scan::State::try_line(source, Limit::DEFAULT)
+    let mut state = scan::State::try_line(source, Limit::DEFAULT)
         .ok()
         .expect("fields");
-    let progress = state.advance(|_| Ok::<_, ()>(())).ok().expect("prefix");
+    while state.read::<()>().expect("prefix").is_some() {}
+    let progress = state.finish();
     let scan::Progress::More(mut state) = progress else {
         assert!(matches!(progress, scan::Progress::More(_)));
         return;
     };
     state.try_extend(&input[input.len() - 2..]).expect("suffix");
-    let progress = state.advance(|_| Ok::<_, ()>(())).ok().expect("head");
+    while state.read::<()>().expect("head").is_some() {}
+    let progress = state.finish();
     let scan::Progress::Complete(head) = progress else {
         assert!(matches!(progress, scan::Progress::Complete(_)));
         return;

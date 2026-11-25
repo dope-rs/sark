@@ -7,6 +7,43 @@ use common::{
     server::{Plan, peer::Endpoint as _},
 };
 
+const FULL_HEAD_PREFIX: &[u8] =
+    b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nContent-Length: 2\r\nServer: sark\r\nDate: ";
+
+#[test]
+fn declared_pipeline_resumes_at_the_first_incomplete_request() {
+    use std::{io::{Read, Write}, time::Duration};
+
+    const REQUEST: &[u8] = b"GET /full HTTP/1.1\r\nHost: x\r\nConnection: other\r\n\r\n";
+    const LEAN: &[u8] = b"GET /lean HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n";
+    const LEAN_RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\ncontent-type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+    const CLOSE: &[u8] = b"GET /full HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    Plan::serve::<SkipDispatch>(|addr| {
+        let mut peer = TcpStream::connect(addr).expect("connect");
+        peer.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+        let split = CLOSE.len() - 1;
+        let mut input = REQUEST.repeat(33);
+        input.extend_from_slice(&LEAN.repeat(2));
+        input.extend_from_slice(&CLOSE[..split]);
+        peer.write_all(&input).expect("write pipeline and partial request");
+        let mut replies = [0; 33 * 117];
+        peer.read_exact(&mut replies).expect("all complete replies across the turn limit");
+        for reply in replies.chunks_exact(117) {
+            assert!(reply.starts_with(FULL_HEAD_PREFIX) && reply.ends_with(b"\r\n\r\nok"));
+        }
+        let mut lean = [0; 2 * LEAN_RESPONSE.len()];
+        peer.read_exact(&mut lean).expect("different route and undated batch");
+        assert_eq!(lean, LEAN_RESPONSE.repeat(2).as_slice());
+        let mut tail = CLOSE[split..].to_vec();
+        tail.extend_from_slice(REQUEST);
+        peer.write_all(&tail).expect("finish close request");
+        let mut last = String::new();
+        peer.read_to_string(&mut last).expect("read to EOF");
+        assert_eq!(last.matches("HTTP/1.1 ").count(), 1);
+        assert!(last.contains("Connection: close\r\n") && last.ends_with("\r\n\r\nok"));
+    });
+}
+
 #[test]
 fn selects_requested_fields() {
     Plan::serve::<SelectiveDispatch>(|addr| {
@@ -77,6 +114,16 @@ fn selects_requested_fields() {
 
 #[test]
 fn skip_shapes_headers() {
+    use common::server::peer::request_to_eof;
+    use o3::buffer::{storage, write::SpareExt as _};
+    use sark_http::{
+        h1::{
+            framing::ResponseBody,
+            head::{Limit, response},
+        },
+        payload::{compress::inflate, response::Method},
+    };
+
     Plan::serve::<SkipDispatch>(|bind| {
         let lean = String::from_utf8(bind.try_get("/lean").expect("lean response")).expect("utf8");
         assert!(lean.starts_with("HTTP/1.1 200 "), "lean status: {lean:?}");
@@ -95,20 +142,34 @@ fn skip_shapes_headers() {
             "lean keeps content-type: {lean:?}"
         );
 
-        let full = String::from_utf8(bind.try_get("/full").expect("full response")).expect("utf8");
-        assert!(
-            full.contains("Server: sark\r\n"),
-            "full keeps Server: {full:?}"
-        );
-        assert!(full.contains("Date: "), "full keeps Date: {full:?}");
-        assert!(
-            !full.contains("Mon, 01 Jan 2000"),
-            "full must emit the live Date: {full:?}"
-        );
-        assert!(
-            full.ends_with("\r\n\r\nok"),
-            "full body must arrive: {full:?}"
-        );
+        let pipeline = b"GET /full HTTP/1.1\r\nHost: x\r\n\r\n\
+            GET /full HTTP/1.1\r\nHost: x\r\nAccept-Encoding: identity;q=0, gzip\r\nConnection: close\r\n\r\n";
+        let wire = request_to_eof(bind, pipeline, std::time::Duration::from_secs(2))
+            .expect("both responses and EOF");
+        let (full, gzip) = wire.split_at(117);
+        let date = full
+            .strip_prefix(FULL_HEAD_PREFIX)
+            .and_then(|tail| tail.strip_suffix(b"\r\n\r\nok"))
+            .expect("complete identity response");
+        assert!(!date.starts_with(b"Mon, 01 Jan 2000"), "live Date");
+
+        let head = response::Parts::scan(gzip, Method::Other, Limit::RESPONSE)
+            .expect("gzip head")
+            .expect("complete head")
+            .admit()
+            .expect("gzip framing");
+        let body = &gzip[head.wire_len().get() as usize..];
+        assert_eq!(head.status().as_u16(), 200);
+        assert_eq!(head.coding(), response::Coding::Gzip);
+        assert!(head.body() == ResponseBody::Fixed(body.len()));
+        assert!(!head.control().is_reusable());
+        let mut decoded = storage::Owned::try_with(2).expect("decoded body");
+        let mut spare = decoded.spare();
+        spare.fill(0);
+        inflate::Gzip::default()
+            .decode(std::iter::once(body), spare)
+            .expect("valid gzip body");
+        assert_eq!(decoded.as_slice(), b"ok");
 
         let no_srv = String::from_utf8(bind.try_get("/no-server").expect("no-server response"))
             .expect("utf8");

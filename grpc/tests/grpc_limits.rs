@@ -8,14 +8,12 @@ pub mod common;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     client::{
-        call::bidi::Session as _,
         config::{Input, Limits},
-        io::{Session as _, ingress::Session as _},
         session::Session,
     },
     message::Compression,
     metadata::Metadata,
-    protocol::{Block, section},
+    protocol::{response, section},
 };
 use sark_h2::{
     ServerRole, client,
@@ -40,12 +38,12 @@ fn live_buffer() {
         .expect("one-mebibyte message limit")
         .try_input(input)
         .expect("bounded client input layout");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
             let stream = client
-                .open(b"/svc/Method", None, &Metadata::new())
+                .open_bidi(b"/svc/Method", None, &Metadata::new())
                 .expect("start stream");
             let req = client.outbound().to_vec();
             client
@@ -65,11 +63,14 @@ fn live_buffer() {
                 })
                 .expect("request stream id");
 
-            let head = Block::response(&Metadata::new()).expect("response headers");
             server
                 .streams()
                 .headers()
-                .respond(id, &head, Boundary::More)
+                .respond(
+                    id,
+                    response::Fields::new(&Metadata::new()),
+                    Boundary::More,
+                )
                 .expect("send response headers");
 
             let body = Bytes::try_frames(15, 100, Compression::Plain, 7).expect("framed fixture");
@@ -90,7 +91,7 @@ fn live_buffer() {
             let mut messages = 0;
             let mut trailers = 0;
             while let Some(event) = client
-                .try_poll(&stream)
+                .poll_bidi(&stream)
                 .expect("poll bounded bidi response")
             {
                 match event {

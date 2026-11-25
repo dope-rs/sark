@@ -17,24 +17,24 @@ pub struct Reply<'d> {
     body: fixed::Body<'d>,
 }
 
-#[sark_fiber::handler(pub)]
-fn minimal() -> Reply<'d> {
+#[sark_fiber::handler]
+pub fn minimal() -> Reply<'d> {
     Reply {
         status: status::Code::OK,
         body: fixed::Body::new(b"minimal"),
     }
 }
 
-#[sark_fiber::handler(pub, request = FullReq)]
-fn full() -> Reply<'d> {
+#[sark_fiber::handler(request = FullReq)]
+pub fn full() -> Reply<'d> {
     Reply {
         status: status::Code::OK,
         body: fixed::Body::new(b"full"),
     }
 }
 
-#[sark_fiber::handler(pub)]
-fn routed(req: RoutedReq) -> Reply<'d> {
+#[sark_fiber::handler]
+pub fn routed(req: RoutedReq) -> Reply<'d> {
     Reply {
         status: if req.id == b"42" && req.tag == b"rust" {
             status::Code::IM_A_TEAPOT

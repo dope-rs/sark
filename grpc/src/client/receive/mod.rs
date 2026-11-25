@@ -1,8 +1,5 @@
 //! Client response values and receive-side assembly.
-use std::marker;
-
 use o3::{
-    base::num::bounded,
     buffer::{self, storage},
     depot::arena::slab::key,
 };
@@ -17,38 +14,6 @@ pub(in crate::client) mod policies;
 mod turn;
 
 pub(super) use assemble::Assembler;
-use dope::core::driver::schedule::ready::wake::table;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub(in crate::client) struct Scope<'scope>(table::Scope<'scope>);
-
-impl<'scope> Scope<'scope> {
-    pub(in crate::client) const fn new(scope: table::Scope<'scope>) -> Self {
-        Self(scope)
-    }
-
-    const fn slot(self, index: Index) -> Slot<'scope> {
-        Slot {
-            index,
-            scope: marker::PhantomData,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub(in crate::client) struct Slot<'scope> {
-    index: Index,
-    scope: marker::PhantomData<Scope<'scope>>,
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<Scope<'static>>() == 0);
-    assert!(core::mem::size_of::<Slot<'static>>() == core::mem::size_of::<usize>());
-    assert!(core::mem::align_of::<Slot<'static>>() == core::mem::align_of::<usize>());
-};
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub(in crate::client) struct Index(usize);
@@ -91,22 +56,16 @@ pub struct UnaryResult<C: buffer::raw::Segment = storage::Shared> {
 
 impl<C: buffer::raw::Segment> UnaryResult<C> {
     pub fn into_payload(self) -> Result<message::Payload<C>, crate::Status> {
-        self.try_map(|message| Ok(message.payload))
+        Ok(self.into_frame()?.payload)
     }
 
-    pub(in crate::client) fn try_map<T>(
-        self,
-        map: impl FnOnce(message::Frame<C>) -> Result<T, crate::Status>,
-    ) -> Result<T, crate::Status> {
-        let input = (self, map);
-        if input.0.status.code() != crate::Code::Ok {
-            return Err(input.0.status);
+    fn into_frame(self) -> Result<message::Frame<C>, crate::Status> {
+        if self.status.code() != crate::Code::Ok {
+            return Err(self.status);
         }
-        let message = input
-            .0
-            .message
-            .ok_or_else(|| crate::Status::new(crate::Code::Internal, Reason::UnaryResponse))?;
-        input.1(message)
+        self.message.ok_or_else(|| {
+            crate::Status::new(crate::Code::Internal, Reason::UnaryResponse)
+        })
     }
 }
 
@@ -125,7 +84,7 @@ impl<C: buffer::raw::Segment> Unary for UnaryResult<C> {
     type Decoded<D: crate::Codec> = D::Owned<C>;
 
     fn into_decoded<D: crate::Codec>(self, codec: &mut D) -> Result<D::Owned<C>, crate::Status> {
-        self.try_map(|message| codec.decode_frame(message))
+        codec.decode_frame(self.into_frame()?)
     }
 }
 
@@ -175,7 +134,7 @@ pub(crate) enum UnaryTag {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub(super) struct UnaryKey(key::Handle<UnaryTag>);
+pub struct UnaryKey(key::Handle<UnaryTag>);
 
 impl UnaryKey {
     pub(in crate::client) const fn slot(self) -> Index {
@@ -188,7 +147,7 @@ pub(crate) enum StreamTag {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub(super) struct StreamKey(key::Handle<StreamTag>);
+pub struct StreamKey(key::Handle<StreamTag>);
 
 impl StreamKey {
     pub(in crate::client) const fn slot(self, offset: usize) -> Index {
@@ -242,14 +201,3 @@ const _: () = {
     assert!(core::mem::align_of::<StreamKey>() == core::mem::align_of::<key::Handle<StreamTag>>());
 };
 
-// SAFETY: only Notify brands an index, after the receiving claims admitted its
-// key. The scope comes from channel::Access, which retains the same State and
-// completion table built from that State's immutable protocol limits. Neither
-// the slot nor its invariant scope can escape that source operation.
-unsafe impl<'scope> table::raw::Index<'scope> for Slot<'scope> {
-    fn index(self) -> bounded::U32<0, { u32::MAX - 1 }> {
-        // SAFETY: the table constructor admitted the common extent as a compact
-        // capacity, and the scoped receive index lies strictly below it.
-        unsafe { bounded::raw::u32(self.index.index() as u32) }
-    }
-}

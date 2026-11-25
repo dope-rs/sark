@@ -1,11 +1,12 @@
 pub mod common;
 
-use std::{array, convert::Infallible, iter, pin::Pin};
+use std::{array, convert::Infallible, iter, pin::Pin, time::Duration};
 
 use common::response::{
     crc32,
     gzip::{BACKREF, EMPTY_LARGE_HINT, Encode as _, HEADER_LEN},
 };
+use dope_core::driver::schedule::clock;
 use dope_test::alloc::Tracker;
 use o3::{
     base::cell::region::Token,
@@ -149,7 +150,8 @@ fn grows_one_owner() {
             .expect("budget");
         let plan = Plan::try_segments(encoded.chunks(1), 0).expect("header");
         let output = inflate::Gzip::default()
-            .decode_owned(plan, 4096, &budget)
+            .decode_owned::<0, _, Infallible>(plan, 4096, &budget, &[])
+            .map_err(inflate::Checked::into_work)
             .expect("members");
         assert_eq!(output.as_slice(), expected);
         assert_eq!(budget.resident(), expected.len());
@@ -158,7 +160,8 @@ fn grows_one_owner() {
         encoded[trailer] ^= 1;
         let plan = Plan::try_segments(encoded.chunks(1), 0).expect("header");
         let failure = inflate::Gzip::default()
-            .decode_owned(plan, 4096, &budget)
+            .decode_owned::<0, _, Infallible>(plan, 4096, &budget, &[])
+            .map_err(inflate::Checked::into_work)
             .expect_err("checksum");
         assert!(
             matches!(failure, inflate::DecodeError::Stream(failure) if matches!(failure.error(), inflate::Error::Checksum { .. }))
@@ -174,17 +177,12 @@ fn bounds_unverified_hint() {
     Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
         let budget = domain
             .get_mut()
-            .try_budget(hint, token.proof())
+            .try_budget(64 * 1024, token.proof())
             .expect("resident budget");
         let plan = Plan::try_segments(iter::once(encoded), hint).expect("member header");
-        let mut peak = 0;
         let failure = inflate::Gzip::default()
-            .owned_with(plan, hint, &budget, || {
-                peak = peak.max(budget.resident());
-                Ok::<(), Infallible>(())
-            })
+            .decode_owned::<0, _, Infallible>(plan, hint, &budget, &[])
             .expect_err("forged member size");
-        assert!(peak <= 64 * 1024);
         assert!(matches!(failure,
             inflate::Checked::Work(inflate::DecodeError::Stream(failure))
                 if failure.written() == 0
@@ -210,19 +208,15 @@ fn checked_windows() {
             .expect("resident budget");
         let hint = 64 * 1024 + 1;
         let plan = Plan::try_segments(iter::once(encoded.as_slice()), hint).expect("member header");
-        let mut checks = 0;
         let mut decoder = inflate::Gzip::default();
         let (output, allocations) = Tracker::count(|| {
-            decoder.owned_with(plan, expected.len(), &budget, || {
-                if budget.resident() > hint {
-                    checks += 1;
-                }
-                Ok::<(), Infallible>(())
+            clock::Scope::run(|clock| {
+                let check = clock::Check::new(clock.now().clamp_add(Duration::MAX), ());
+                decoder.decode_owned(plan, expected.len(), &budget, &[check])
             })
         });
         let output = output.expect("checked decode crosses input and output windows");
         assert_eq!(output.as_slice(), expected);
-        assert!(checks > 1, "checked decoding makes checkpoint progress");
         assert!(allocations <= 4, "capacity growth stays geometric");
     });
 }

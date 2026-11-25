@@ -56,8 +56,11 @@ fn retains_split_and_whole_requests() {
                     .expect("head")
                     + 4;
                 let (head, body) = first.split_at(end);
-                peer.socket.write_all(head).expect("write first head");
-                thread::sleep(Duration::from_millis(15));
+                let (prefix, rest) = head.split_at(b"POST /echo/".len());
+                for part in [prefix, rest] {
+                    peer.socket.write_all(part).expect("write first head");
+                    thread::sleep(Duration::from_millis(15));
+                }
                 body
             } else {
                 first.as_slice()

@@ -125,7 +125,9 @@ where
             }
             this.client
                 .at(clock)
-                .with_conn(handle, |mut conn| match action {
+                .with_conn(handle, |conn| {
+                    let mut conn = conn.map_err(Failure::Access)?;
+                    let result = match action {
                     CancelAction::RequestCancelled => {
                         cancel_stream(&mut conn, stream, frame::ErrorCode::RequestCancelled)
                     }
@@ -143,11 +145,11 @@ where
                             // start_scope opens client control stream 2, then decoder stream 6.
                             streams.view().resolve_send(
                                 dope_quic::wire::stream::Id::new(6)
-                                    .ok_or(dope_quic::conn::stream::Error::InvalidStream)?,
-                            )?
+                                    .ok_or(dope_quic::conn::stream::Error::InvalidStream).map_err(Failure::Stream)?,
+                            ).map_err(Failure::Stream)?
                         } else {
                             wire.push(frame::STREAM_TYPE_QPACK_DECODER.get() as u8);
-                            streams.send().open_uni()?
+                            streams.send().open_uni().map_err(Failure::Stream)?
                         };
                         let instruction = match action {
                             CancelAction::QpackAcknowledgment => {
@@ -162,7 +164,7 @@ where
                                 stream_id: stream.get(),
                             },
                         };
-                        instruction.encode(&mut wire);
+                        instruction.try_encode(&mut wire).map_err(Failure::Allocation)?;
                         streams.send().send(decoder, &wire)
                     }
                     CancelAction::KeyClose => {
@@ -170,9 +172,9 @@ where
                             .close(Code::ZERO, b"public H3 cancellation proof".to_vec());
                         Ok(())
                     }
-                })
-                .map_err(Failure::Access)?
-                .map_err(Failure::Stream)?;
+                };
+                    result.map_err(Failure::Stream)
+                })?;
             proof.write()?.cancel.issued = true;
         }
         let followup = {

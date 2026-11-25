@@ -1,20 +1,17 @@
 use core::{convert::Infallible, num::NonZero};
-
-use o3::buffer::segments::Count;
+use o3::buffer::{resident, segments::{Count, Shape}};
 use sark_http::request::Id;
 
-use super::{Built, Own, Project, Reject, Schema, Streaming, TaskBuild, field};
+use super::{Own, Project, Reject, Schema, Streaming, TaskBuild, field};
 use crate::{
-    body::{self, credit::Amount},
+    body::{self, admit, credit::Amount, flow::Construction, stream::Stream},
     manifold::stream::Boundary,
-    request::{Head, Parts, Retained, frame::proof, raw::Parsed},
+    request::{frame::proof, raw::Values},
 };
 
 impl Schema for () {
-    type Header = field::header::Discard;
+    type Head = Values<()>;
     type Query = field::query::Discard;
-    type RawHeaders = ();
-    type Error = Infallible;
     type RawParams = ();
     type Body = body::Discarded;
     type Frame = proof::Maybe;
@@ -22,98 +19,75 @@ impl Schema for () {
 
 impl Project for () {
     type Error<'req> = Infallible;
-    type View<'req, 'd>
-        = ()
-    where
-        'd: 'req;
+    type View<'req, 'd> = () where 'd: 'req;
 
     fn reject<'req>(error: <Self as Project>::Error<'req>) -> Reject {
         match error {}
     }
 
-    fn try_view<'req, 'body: 'req, 'd: 'body>(
-        _: &Parsed<Head<&'req [u8], Self::Frame>, Self>,
-        _: body::Scoped<'body, 'd, Self::Body>,
+    fn try_view<'req, 'head: 'req, 'body: 'req, 'd: 'body>(
+        _: &(),
+        _: <Self::Body as body::Policy>::Ready<'body, 'd>,
     ) -> Result<Self::View<'req, 'd>, <Self as Project>::Error<'body>> {
         Ok(())
     }
 }
 
-fn completed_id<'d>(request: Parsed<Retained<'d>, ()>) -> Id<'d> {
-    let (head, body) = request.into_parts();
-    drop(body);
-    head.owner().id()
-}
-
-impl<'d> From<Parsed<Retained<'d>, ()>> for Built<'d, ()> {
-    fn from(request: Parsed<Retained<'d>, ()>) -> Self {
-        Self::new(completed_id(request), ())
-    }
-}
-
 impl Own for () {
     type Mode = Streaming;
-    type Task<'d> = ();
-    type Input<'d> = Built<'d, ()>;
+    type Ready<'d> = ();
+    type Input<'d> = ();
     type Error<'d> = Infallible;
-    type TaskBuilder<'d> = Builder<'d>;
+    type TaskBuilder<'d> = ();
+    type Receiver<'d> = Stream<Construction<'d, ()>>;
 
-    fn empty_task<'d>(id: Id<'d>) -> Option<Built<'d, ()>> {
-        Some(Built::new(id, ()))
+    fn empty_task<'d>() -> Option<Self::Ready<'d>> {
+        Some(())
     }
 
-    fn reject<'d>(error: <Self as Own>::Error<'d>) -> Reject {
+    fn reject<'d>(error: Infallible) -> Reject {
         match error {}
     }
 
-    fn start_task<'d>(request: Parsed<Retained<'d>, Self>) -> Result<Builder<'d>, Infallible> {
-        Ok(Builder {
-            id: completed_id(request),
-            boundary: Boundary::End,
-        })
+    fn buffered<'d>(_: (), _: Id<'d>, _: body::Body<Shape<resident::Shared<'d>>>) {}
+
+    fn start_task<'d>(
+        _: (),
+        _: Id<'d>,
+        _: body::Body<Shape<resident::Shared<'d>>>,
+    ) -> Result<(), Infallible> {
+        Ok(())
     }
 
-    fn start_stream<'d>(request: Parsed<Parts<'d>, Self>) -> Result<Builder<'d>, Infallible> {
-        Ok(Builder {
-            id: request.owner().id(),
-            boundary: Boundary::More,
-        })
+    fn start_stream<'d>(_: (), _: Id<'d>) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn start_receive<'d>(
+        _: (),
+        _: Id<'d>,
+        open: admit::Track<admit::Open>,
+    ) -> Result<Self::Receiver<'d>, Infallible> {
+        Ok(Stream::new(open, Construction::new(())))
     }
 }
 
-pub struct Builder<'d> {
-    id: Id<'d>,
-    boundary: Boundary,
-}
-
-impl<'d> TaskBuild<'d> for Builder<'d> {
-    type Task = ();
+impl<'d> TaskBuild<'d> for () {
+    type Part = ();
+    type Output = ();
+    type StepError = Infallible;
 
     fn reject(error: Infallible) -> Reject {
         match error {}
     }
-}
 
-impl<'d> body::Build<'d> for Builder<'d> {
-    type Output = Built<'d, ()>;
-    type StepError = Infallible;
-
-    fn finish_input(mut self, _: usize) -> Self {
-        self.boundary = Boundary::End;
-        self
-    }
-
-    fn step(self, _: NonZero<usize>) -> body::Step<Self, Self::Output, Infallible> {
+    fn poll(&mut self, _: NonZero<usize>, input: Boundary) -> body::Step<(), Infallible> {
         let released = Amount::new(0, Count::EMPTY);
-        match self.boundary {
-            Boundary::More => body::Step::NeedInput {
-                build: self,
-                released,
-            },
-            Boundary::End => body::Step::Ready {
-                output: Built::new(self.id, ()),
-                released,
-            },
+        match input {
+            Boundary::More => body::Step::NeedInput { released },
+            Boundary::End => body::Step::Ready { output: (), released },
         }
     }
+
+    fn finish(self, _: ()) {}
 }

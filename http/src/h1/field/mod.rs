@@ -1,5 +1,6 @@
 //! HTTP/1 field syntax and borrow-free field state.
 
+use super::head::line::Version;
 use crate::field::{
     self,
     text::{Ascii, IntError},
@@ -7,23 +8,24 @@ use crate::field::{
 
 mod cursor;
 mod entry;
+mod read;
 pub mod expect;
-pub mod scan;
 pub mod syntax;
 mod transfer;
 pub mod value;
 
-pub(in crate::h1) use cursor::{Cursor, End};
+pub use cursor::{Cursor, End, Line};
+pub use read::{apply, read};
 pub use entry::Entry;
 pub use transfer::Transfer;
 
-pub(in crate::h1) enum Progress<'owner> {
-    Field(Entry<'owner>),
+pub enum Progress {
+    Field(cursor::Line),
     More,
     End(End),
 }
 
-const _: () = assert!(core::mem::size_of::<Progress<'_>>() == 64);
+const _: () = assert!(core::mem::size_of::<Progress>() == 16);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::h1) struct Limit {
@@ -112,6 +114,10 @@ impl Connection {
 
     pub const fn is_keep(self) -> bool {
         self.0 & Self::KEEP_ALIVE.0 != 0
+    }
+
+    pub const fn is_persistent(self, version: Version) -> bool {
+        !self.is_close() && (matches!(version, Version::Eleven) || self.is_keep())
     }
 
     pub const fn is_upgrade(self) -> bool {

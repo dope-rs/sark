@@ -85,11 +85,11 @@ impl<D> Error<D> {
         Self { mode, next }
     }
 
-    pub(crate) const fn mode(&self) -> Mode {
+    pub const fn mode(&self) -> Mode {
         self.mode
     }
 
-    pub(crate) const fn attempted(&self) -> Kind {
+    pub const fn attempted(&self) -> Kind {
         self.next.kind
     }
 }

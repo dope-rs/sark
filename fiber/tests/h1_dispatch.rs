@@ -192,6 +192,7 @@ fn guard_integration() {
                         "Content-Length: 1048577\r\nExpect: 100-continue\r\n\r\n",
                         413,
                     ),
+                    ("HEAD", "Connection: upgrade\r\n\r\n", 400),
                     ("HEAD", "Content-Length: 0\r\n\r\n", 200),
                 ] {
                     let request = format!(

@@ -11,7 +11,7 @@ fn empty_payload_transfer() {
     let client = Pair::try_config()
         .expect("transport options")
         .into_builder()
-        .streams(|streams| streams.resident(64))
+        .resident(64)
         .try_build()
         .expect("resident budget");
     let error = Cell::new(None);

@@ -10,9 +10,9 @@ pub(crate) use commit::Commit;
 pub use encoder::Encoder;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
+pub enum Error<E = alloc::Error> {
     Dynamic(delta::Fault),
-    Allocation(alloc::Error),
+    Write(E),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

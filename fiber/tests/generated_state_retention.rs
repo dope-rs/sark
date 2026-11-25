@@ -6,11 +6,16 @@ use common::{
     route::glue::task::{self, generics},
     server::{self, peer::request_to_eof},
 };
-use dope::{
-    net::wire::{self, domain},
-    runtime::executor::session,
-};
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::domain;
+use dope::runtime::executor::session;
 use dope_fiber::task::storage::scope::Brand;
+use dope::{
+    core::driver::life::{creation::Attempt, domain::Teardown},
+    manifold::{network::listener as native, timing::interval::Interval},
+    runtime::{executor::{self, Build as _}, random::HashState},
+};
+use dope_test::scope::Run;
 use dope_test::harness::server::Pair;
 use sark_fiber::Config;
 
@@ -59,15 +64,14 @@ fn retains_scoped_body() {
             |context, listener| {
                 let mut reports =
                     server::Plan::try_reports(&plan).expect("server descriptor claims");
-                let prepared = plan
-                    .with_bound(listener)
-                    .prepare(())
-                    .expect("server resources");
+                let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("server resources");
                 let mut finish = session::Completion::new();
-                prepared.enter_with(
-                    context,
-                    |worker| {
-                        worker.lend(|plan, stage| {
+                let mut attempt = Attempt::new();
+                let generation = context.try_build(&mut attempt, layout).expect("driver creation");
+                let mut teardown = Teardown::default();
+                let result = executor::enter(
+                    generation, &mut teardown, (),
+                    Run::new(|_, mut session| {
                             let first = String::from("scoped ");
                             let second = String::from("response");
                             let encoded = Cell::new(0);
@@ -81,41 +85,31 @@ fn retains_scoped_body() {
                                     encoded: &encoded,
                                 },
                             };
-                            let report = &mut finish;
-                            let result = {
-                                let (wire, state, config, report) = (
-                                    domain::Local::new(wire::Identity),
-                                    &state,
-                                    Config::new(server::MAX_CONNECTIONS),
-                                    &mut *report,
-                                );
-                                Brand::with(|brand| {
-                                    let app = generics::ScopedApp::new(brand, state, config);
-                                    plan.install(stage, wire, app, |root, _wait, stage| {
-                                        let result = stage.request(report, root);
-                                        result
-                                            .as_ref()
-                                            .map_err(|error| error.cause())
-                                            .expect("session");
-                                        result.ok().expect("checked session").expect("drive")
-                                    })
-                                })
+                        Brand::with(|brand| {
+                            let (install, deadline) = plan.into_install(domain::Local::new(wire::Identity));
+                            let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
+                            let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
+                            let binding = prepared.binding(session.driver().driver_ref());
+                            let app = generics::ScopedApp::try_new(
+                                brand, &state, Config::new(server::MAX_CONNECTIONS), binding, deadline, &clock,
+                            ).expect("scoped app");
+                            let mut watch = native::Watch::new();
+                            let (watch_ref, wait) = watch.split();
+                            let listener = prepared.build(app, watch_ref, &mut session.driver()).expect("listener build");
+                            let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
+                            let root = sark_h1::server::run::Root::new(listener, &clock, date);
+                            let completed = match session.admit(None) {
+                                Ok(session) => session.drive_until::<_, _, Infallible, _>(root, wait),
+                                Err(failed) => failed.complete(),
                             };
-                            assert_eq!(encoded.get(), 1);
-                            assert_eq!(state.observed.get(), Some("independent"));
-                            result
-                        })
-                    },
+                            watch.finish(completed.finish(&mut finish)).expect("session").expect("drive");
+                        });
+                        assert_eq!(encoded.get(), 1);
+                        assert_eq!(state.observed.get(), Some("independent"));
+                    }),
                     server::reporting(&mut reports),
-                    |result| {
-                        result
-                            .as_ref()
-                            .map_err(|error| error.kind().map(|output| output.as_ref().map(|_| ())))
-                            .expect("topology")
-                            .as_ref()
-                            .expect("worker");
-                    },
                 );
+                result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
                 server::reclaimed(&reports);
                 Ok::<(), Infallible>(())
             },

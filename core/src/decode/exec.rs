@@ -1,4 +1,4 @@
-use crate::decode::state;
+use crate::{body, decode::{request, state}};
 
 #[derive(Debug)]
 pub enum Sync {}
@@ -21,37 +21,37 @@ impl Set for Unsupported {}
 impl Set for Mixed {}
 
 impl Kind for Sync {
-    type Open<F: state::Set> = F::SyncOpen;
-    type Finished<F: state::Set> = F::SyncFinished;
+    type Open<F: state::Set, B: body::Policy> = F::SyncOpen<B>;
+    type Finished<F: state::Set, B: body::Policy> = F::SyncFinished<B>;
 }
 
 impl Kind for Task {
-    type Open<F: state::Set> = F::TaskOpen;
-    type Finished<F: state::Set> = F::TaskFinished;
+    type Open<F: state::Set, B: body::Policy> = F::TaskOpen;
+    type Finished<F: state::Set, B: body::Policy> = F::TaskFinished;
 }
 
 impl Kind for Duplex {
-    type Open<F: state::Set> = F::DuplexOpen;
-    type Finished<F: state::Set> = F::DuplexFinished;
+    type Open<F: state::Set, B: body::Policy> = F::DuplexOpen;
+    type Finished<F: state::Set, B: body::Policy> = F::DuplexFinished;
 }
 
 impl Kind for Unsupported {
-    type Open<F: state::Set> = F::UnsupportedOpen;
-    type Finished<F: state::Set> = F::UnsupportedFinished;
+    type Open<F: state::Set, B: body::Policy> = F::UnsupportedOpen;
+    type Finished<F: state::Set, B: body::Policy> = F::UnsupportedFinished;
 }
 
 /// Terminal consumer for a route family proven to have one execution kind.
-pub trait Fold<P, F: state::Set, K: Kind>: Sized {
+pub trait Fold<'d, P: request::Prepared<'d>, F: state::Set, K: Kind>: Sized {
     type Output;
 
-    fn open<S: state::Slot<P>>(self, slot: S, body: K::Open<F>) -> Self::Output;
+    fn open<S: state::Slot<'d, P, Kind = K>>(self, slot: S, body: K::Open<F, S::Body>) -> Self::Output;
 
-    fn finished<S: state::Slot<P>>(self, slot: S, body: K::Finished<F>) -> Self::Output;
+    fn finished<S: state::Slot<'d, P, Kind = K>>(self, slot: S, body: K::Finished<F, S::Body>) -> Self::Output;
 }
 
 /// Uniform execution selected without a runtime execution tag.
 #[doc(hidden)]
 pub trait Kind: Set + Sized {
-    type Open<F: state::Set>;
-    type Finished<F: state::Set>;
+    type Open<F: state::Set, B: body::Policy>;
+    type Finished<F: state::Set, B: body::Policy>;
 }

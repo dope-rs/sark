@@ -1,6 +1,6 @@
 use std::mem::size_of;
 
-use dope::{core::driver::schedule::ready::wake::queue, net::link::egress};
+use dope::core::driver::schedule::ready::wake::queue;
 use dope_fiber::reply::{order, usage};
 use o3::buffer::{segments, write::consume};
 
@@ -10,7 +10,7 @@ use o3::buffer::{segments, write::consume};
 #[derive(Debug)]
 pub enum Error {
     RequestBuffer,
-    RequestEgress(egress::Rejection),
+    RequestEgress(dope::net::link::egress::Rejection),
     RequestBytes(consume::Error),
     Waiter(queue::Error),
     FailureReport,
@@ -26,7 +26,7 @@ pub enum Error {
 
 const _: () = {
     const BACKPRESSURE: usize = size_of::<usage::Backpressure>();
-    const EGRESS: usize = size_of::<egress::Rejection>();
+    const EGRESS: usize = size_of::<dope::net::link::egress::Rejection>();
     const PAYLOAD: usize = if BACKPRESSURE > EGRESS {
         BACKPRESSURE
     } else {

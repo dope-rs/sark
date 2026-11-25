@@ -13,12 +13,6 @@ pub(crate) struct Output {
     lines: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
-enum Offset {
-    Before(u64),
-    After(u64),
-}
-
 impl Output {
     pub(crate) const fn new(lines: Vec<u8>) -> Self {
         Self { lines }
@@ -26,7 +20,9 @@ impl Output {
 
     pub(crate) fn use_static(&mut self, index: statics::Index) -> Result<(), encoder::Error> {
         let index = integer::PrefixedInt::<6>::new(index.get());
-        self.write(index.encoded_len().get(), |out| index.encode(0xc0, out))
+        let mut out = self.writer(index.encoded_len().get())?;
+        index.encode(0xc0, &mut out);
+        out.finish().map_err(Into::into)
     }
 
     pub(crate) fn use_dynamic(
@@ -37,10 +33,14 @@ impl Output {
         let absolute = index.absolute();
         if absolute < base {
             let index = integer::PrefixedInt::<6>::new(base - absolute - 1);
-            self.write(index.encoded_len().get(), |out| index.encode(0x80, out))
+            let mut out = self.writer(index.encoded_len().get())?;
+            index.encode(0x80, &mut out);
+            out.finish().map_err(Into::into)
         } else {
             let index = integer::PrefixedInt::<4>::new(absolute - base);
-            self.write(index.encoded_len().get(), |out| index.encode(0x10, out))
+            let mut out = self.writer(index.encoded_len().get())?;
+            index.encode(0x10, &mut out);
+            out.finish().map_err(Into::into)
         }
     }
 
@@ -53,10 +53,10 @@ impl Output {
         let name_len = literal_len::<3>(&name)?;
         let value = literal::Raw::try_new(field.value, encoding)?;
         let size = literal_len::<7>(&value)?;
-        self.write(sum(name_len, size)?, |out| {
-            name.encode::<3>(literal_prefix(field.indexing), out);
-            value.encode::<7>(0, out);
-        })
+        let mut out = self.writer(sum(name_len, size)?)?;
+        name.encode::<3>(literal_prefix(field.indexing), &mut out);
+        value.encode::<7>(0, &mut out);
+        out.finish().map_err(Into::into)
     }
 
     pub(crate) fn copy_static(
@@ -65,13 +65,7 @@ impl Output {
         value: &[u8],
         encoding: strings::Encoding,
     ) -> Result<(), encoder::Error> {
-        let index = integer::PrefixedInt::<4>::new(index.get());
-        let value = literal::Raw::try_new(value, encoding)?;
-        let size = literal_len::<7>(&value)?;
-        self.write(sum(index.encoded_len().get(), size)?, |out| {
-            index.encode(0x50, out);
-            value.encode::<7>(0, out);
-        })
+        self.referenced_value::<4>(0x50, index.get(), value, encoding)
     }
 
     pub(crate) fn copy_dynamic(
@@ -82,28 +76,30 @@ impl Output {
         encoding: strings::Encoding,
     ) -> Result<(), encoder::Error> {
         let absolute = index.absolute();
-        let offset = if absolute < base {
-            Offset::Before(base - absolute - 1)
+        if absolute < base {
+            self.referenced_value::<4>(0x40, base - absolute - 1, value, encoding)
         } else {
-            Offset::After(absolute - base)
-        };
-        let width = match offset {
-            Offset::Before(index) => integer::PrefixedInt::<4>::new(index).encoded_len().get(),
-            Offset::After(index) => integer::PrefixedInt::<3>::new(index).encoded_len().get(),
-        };
+            self.referenced_value::<3>(0, absolute - base, value, encoding)
+        }
+    }
+
+    fn referenced_value<const BITS: u8>(
+        &mut self,
+        prefix: u8,
+        index: u64,
+        value: &[u8],
+        encoding: strings::Encoding,
+    ) -> Result<(), encoder::Error>
+    where
+        integer::PrefixedInt<BITS>: integer::Width,
+    {
+        let index = integer::PrefixedInt::<BITS>::new(index);
         let value = literal::Raw::try_new(value, encoding)?;
         let size = literal_len::<7>(&value)?;
-        self.write(sum(width, size)?, |out| {
-            match offset {
-                Offset::Before(index) => {
-                    integer::PrefixedInt::<4>::new(index).encode(0x40, out);
-                }
-                Offset::After(index) => {
-                    integer::PrefixedInt::<3>::new(index).encode(0, out);
-                }
-            }
-            value.encode::<7>(0, out);
-        })
+        let mut out = self.writer(sum(index.encoded_len().get(), size)?)?;
+        index.encode(prefix, &mut out);
+        value.encode::<7>(0, &mut out);
+        out.finish().map_err(Into::into)
     }
 
     pub(crate) fn name(
@@ -113,14 +109,16 @@ impl Output {
         indexing: field::Indexing,
     ) -> Result<(), encoder::Error> {
         let name = literal::Raw::try_new(name, encoding)?;
-        self.write(literal_len::<3>(&name)?, |out| {
-            name.encode::<3>(literal_prefix(indexing), out);
-        })
+        let mut out = self.writer(literal_len::<3>(&name)?)?;
+        name.encode::<3>(literal_prefix(indexing), &mut out);
+        out.finish().map_err(Into::into)
     }
 
     pub(crate) fn static_name(&mut self, index: statics::Index) -> Result<(), encoder::Error> {
         let index = integer::PrefixedInt::<4>::new(index.get());
-        self.write(index.encoded_len().get(), |out| index.encode(0x50, out))
+        let mut out = self.writer(index.encoded_len().get())?;
+        index.encode(0x50, &mut out);
+        out.finish().map_err(Into::into)
     }
 
     pub(crate) fn dynamic_name(
@@ -131,21 +129,21 @@ impl Output {
         let absolute = index.absolute();
         if absolute < base {
             let index = integer::PrefixedInt::<4>::new(base - absolute - 1);
-            self.write(index.encoded_len().get(), |out| index.encode(0x40, out))
+            let mut out = self.writer(index.encoded_len().get())?;
+            index.encode(0x40, &mut out);
+            out.finish().map_err(Into::into)
         } else {
             let index = integer::PrefixedInt::<3>::new(absolute - base);
-            self.write(index.encoded_len().get(), |out| index.encode(0, out))
+            let mut out = self.writer(index.encoded_len().get())?;
+            index.encode(0, &mut out);
+            out.finish().map_err(Into::into)
         }
     }
 
-    fn write(
-        &mut self,
-        len: usize,
-        encode: impl FnOnce(&mut frame::Writer<'_>),
-    ) -> Result<(), encoder::Error> {
-        frame::Output::Owned(Reserved::try_grow(&mut self.lines, len)?)
-            .try_write(encode)
-            .map_err(Into::into)
+    fn writer(&mut self, len: usize) -> Result<frame::Writer<'_>, encoder::Error> {
+        Ok(frame::Writer::owned(
+            Reserved::try_grow(&mut self.lines, len)?.into_staged(),
+        ))
     }
 
     pub(crate) fn encoded<E: field::Encode>(
@@ -159,7 +157,7 @@ impl Output {
         let mut writer = Staged::try_grow(&mut self.lines, expected)?;
         writer
             .write_slice(prefix.as_ref())
-            .and_then(|()| value.try_write(|bytes| writer.write_slice(bytes)))
+            .and_then(|()| value.try_write(&mut writer))
             .map_err(|error| {
                 let (required, room) = error.into_parts();
                 encoder::Error::WireWrite {

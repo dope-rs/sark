@@ -1,16 +1,11 @@
-use std::slice;
-
 use delta::buffer::{self, Storage};
 use dope::core::random;
 use dynamic::{hash, mode, plan, table};
-use o3::{
-    alloc,
-    buffer::write::{self, Sink as _},
-};
+use o3::buffer::write;
 use sark_http::{
     self,
     field::{
-        self, Writer,
+        self,
         metadata::{
             block::Connect,
             integer,
@@ -33,11 +28,6 @@ pub struct Encoder {
     max_size_setting: usize,
     pending_minimum: Option<usize>,
     pub(in crate::hpack::encode) mode: Mode,
-}
-
-struct Output<'a> {
-    append: write::Append<'a>,
-    result: Result<(), alloc::Error>,
 }
 
 impl Encoder {
@@ -109,20 +99,27 @@ impl Encoder {
         I: IntoIterator<Item = Entry<'a>>,
     {
         let mode = self.mode;
-        let mut out = Output {
-            append: write::Append::new(out),
-            result: Ok(()),
+        let mut out = write::Append::new(out);
+        let prefix = self.prefix(&mut out);
+        let mut draft =
+            delta::Draft::new(delta::Borrow::new(&mut self.dyn_table, &mut self.buffer));
+        let result = match prefix {
+            Err(cause) => {
+                drop(headers);
+                Err(Error::Write(cause))
+            }
+            Ok(()) => 'fields: {
+                for header in headers {
+                    if let Err(cause) = Self::encode_field(&mut draft, header, &mut out, mode) {
+                        break 'fields Err(cause);
+                    }
+                }
+                Ok(())
+            }
         };
-        let mut draft = self.begin_block(&mut out);
-        let result = out.result.map_err(Error::Allocation).and_then(|()| {
-            headers.into_iter().try_for_each(|header| {
-                Self::encode_field(&mut draft, header, &mut out, mode).map_err(Error::Dynamic)?;
-                out.result.map_err(Error::Allocation)
-            })
-        });
         if let Err(cause) = result {
             draft.rollback();
-            out.append.rollback();
+            out.rollback();
             return Err(cause);
         }
         draft.finish().apply();
@@ -130,22 +127,18 @@ impl Encoder {
         Ok(())
     }
 
-    pub(in crate::hpack::encode) fn begin_block(
-        &mut self,
-        out: &mut impl Extend<u8>,
-    ) -> delta::Draft<delta::Borrow<'_>> {
-        self.prefix(out);
-        delta::Draft::new(delta::Borrow::new(&mut self.dyn_table, &mut self.buffer))
-    }
-
-    pub(in crate::hpack::encode) fn prefix(&self, out: &mut impl Extend<u8>) {
+    pub(in crate::hpack::encode) fn prefix<W: write::Sink>(
+        &self,
+        out: &mut W,
+    ) -> Result<(), W::Error> {
         if let Some(minimum) = self.pending_minimum {
             let n = self.max_size_setting;
             if minimum != n {
-                integer::PrefixedInt::<5>::new(minimum as u64).encode(0x20, out);
+                integer::PrefixedInt::<5>::new(minimum as u64).try_encode(0x20, out)?;
             }
-            integer::PrefixedInt::<5>::new(n as u64).encode(0x20, out);
+            integer::PrefixedInt::<5>::new(n as u64).try_encode(0x20, out)?;
         }
+        Ok(())
     }
 
     pub(in crate::hpack::encode) fn finish_block(&mut self) {
@@ -159,10 +152,10 @@ impl Encoder {
         limit: usize,
         connect: Connect,
         method: Option<&mut response::Method>,
-    ) -> (Result<(), fields::Error>, Commit)
+    ) -> (Result<(), fields::Error<W::Error>>, Commit)
     where
         S: field::Source,
-        W: Extend<u8> + Writer,
+        W: write::Sink,
     {
         let mut sink = fields::Sink::new(self, out, limit, connect, method);
         source.emit(&mut sink);
@@ -174,18 +167,20 @@ impl Encoder {
         header: Entry<'_>,
         out: &mut W,
         mode: Mode,
-    ) -> Result<(), delta::Fault>
+    ) -> Result<(), Error<W::Error>>
     where
-        W: Extend<u8> + Writer,
+        W: write::Sink,
     {
         if header.indexing == field::Indexing::Never {
-            Self::encode_name(draft, header.name, header.indexing, out, mode);
-            literal::encode(header.value, mode, out);
-            return Ok(());
+            Self::encode_name(draft, header.name, header.indexing, out, mode)
+                .map_err(Error::Write)?;
+            return literal::encode(header.value, mode, out).map_err(Error::Write);
         }
         let fixed = statics::TABLE.lookup(header.name, header.value);
         if let Some(index) = fixed.as_ref().and_then(|found| found.exact) {
-            integer::PrefixedInt::<7>::new(index as u64).encode(0x80, out);
+            integer::PrefixedInt::<7>::new(index as u64)
+                .try_encode(0x80, out)
+                .map_err(Error::Write)?;
             return Ok(());
         }
         let mut query = (draft.max_size() != 0).then(|| draft.query(header));
@@ -199,7 +194,9 @@ impl Encoder {
         };
         if let Some(index) = dynamic.exact {
             let absolute = statics::TABLE.len() + 1 + index;
-            integer::PrefixedInt::<7>::new(absolute as u64).encode(0x80, out);
+            integer::PrefixedInt::<7>::new(absolute as u64)
+                .try_encode(0x80, out)
+                .map_err(Error::Write)?;
             return Ok(());
         }
         let name_id = match fixed {
@@ -217,23 +214,27 @@ impl Encoder {
                 | delta::Failure::Entries { .. }
                 | delta::Failure::Bytes { .. },
             )) => false,
-            Some(Err(delta::Failure::Fault(cause))) => return Err(cause),
+            Some(Err(delta::Failure::Fault(cause))) => return Err(Error::Dynamic(cause)),
         };
         match name_id {
             Some(index) => {
                 if indexed {
-                    integer::PrefixedInt::<6>::new(index as u64).encode(0x40, out);
+                    integer::PrefixedInt::<6>::new(index as u64)
+                        .try_encode(0x40, out)
+                        .map_err(Error::Write)?;
                 } else {
-                    integer::PrefixedInt::<4>::new(index as u64).encode(0, out);
+                    integer::PrefixedInt::<4>::new(index as u64)
+                        .try_encode(0, out)
+                        .map_err(Error::Write)?;
                 }
             }
             None => {
-                out.write_byte(if indexed { 0x40 } else { 0 });
-                literal::encode(header.name, mode, out);
+                out.write_byte(if indexed { 0x40 } else { 0 })
+                    .map_err(Error::Write)?;
+                literal::encode(header.name, mode, out).map_err(Error::Write)?;
             }
         }
-        literal::encode(header.value, mode, out);
-        Ok(())
+        literal::encode(header.value, mode, out).map_err(Error::Write)
     }
 
     pub(in crate::hpack::encode) fn encode_name<W, T: delta::raw::Source>(
@@ -242,8 +243,9 @@ impl Encoder {
         indexing: field::Indexing,
         out: &mut W,
         mode: Mode,
-    ) where
-        W: Extend<u8> + Writer,
+    ) -> Result<(), W::Error>
+    where
+        W: write::Sink,
     {
         let name_id = match statics::TABLE.lookup(name, &[]) {
             Some(found) => Some(found.name),
@@ -257,33 +259,11 @@ impl Encoder {
             field::Indexing::Never => 0x10,
         };
         match name_id {
-            Some(index) => integer::PrefixedInt::<4>::new(index as u64).encode(prefix, out),
+            Some(index) => integer::PrefixedInt::<4>::new(index as u64).try_encode(prefix, out),
             None => {
-                out.write_byte(prefix);
-                literal::encode(name, mode, out);
+                out.write_byte(prefix)?;
+                literal::encode(name, mode, out)
             }
-        }
-    }
-}
-
-impl Writer for Output<'_> {
-    fn write_byte(&mut self, byte: u8) {
-        self.write_slice(slice::from_ref(&byte));
-    }
-
-    fn write_slice(&mut self, bytes: &[u8]) {
-        if self.result.is_ok() {
-            self.result = self.append.write_slice(bytes);
-        }
-    }
-}
-
-impl Extend<u8> for Output<'_> {
-    fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
-        if self.result.is_ok() {
-            self.result = iter
-                .into_iter()
-                .try_for_each(|byte| self.append.write_byte(byte));
         }
     }
 }

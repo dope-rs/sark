@@ -1,12 +1,10 @@
 pub mod common;
 
-use std::convert::Infallible;
 
 use common::server::h3::{
     proof::{Dispatch, request::Spec},
     sessions::Scenario,
 };
-use dope::core::driver::life::recovery::Recovery;
 use o3::base::time::Positive;
 use sark_core::{
     deadline::{Phase, config::Config},
@@ -42,7 +40,6 @@ fn handler_deadline() {
             None,
             Disabled,
             Config::new(phase, Positive::from_secs::<1>()),
-            |error: Recovery<'_, '_>| -> Infallible { panic!("{:?}", error.cause()) },
             |cause| eprintln!("lifecycle diagnostic: {cause:?}"),
             sark_core::life::mode::Observed::new,
             |outcome| outcome.expect("handler deadline and same-connection follow-up"),

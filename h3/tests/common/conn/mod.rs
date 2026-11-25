@@ -5,7 +5,6 @@ pub mod native;
 pub mod payload;
 
 use dope_quic::wire::stream::Id;
-use o3::buffer::hold;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::conn::{
     self,
@@ -38,9 +37,6 @@ pub trait Connection: Sized {
     fn try_qpack(role: Role) -> Result<Self, options::Error>;
     fn try_validate(connect: Connect) -> Result<Self, options::Error>;
     fn try_bounded() -> Result<Self, options::Error>;
-    fn try_request(
-        stream: Id,
-    ) -> Result<(Self, hold::Charge, Option<hold::Charge>, Option<Token>), Request>;
 }
 
 impl<'d> Connection for conn::Connection<'d> {
@@ -67,43 +63,35 @@ impl<'d> Connection for conn::Connection<'d> {
     fn try_bounded() -> Result<Self, options::Error> {
         Self::with_config(Role::Server, Config::single())
     }
-    fn try_request(
-        stream: Id,
-    ) -> Result<(Self, hold::Charge, Option<hold::Charge>, Option<Token>), Request> {
-        let mut sender = Self::with_role(Role::Client).map_err(Request::Config)?;
-        let mut receiver = Self::with_role(Role::Server).map_err(Request::Config)?;
-        let charge = Send::new(&mut sender)
-            .headers(
-                stream,
-                [
-                    literal!(entry(b":method", b"POST")),
-                    literal!(entry(b":scheme", b"https")),
-                    literal!(entry(b":authority", b"example.test")),
-                    literal!(entry(b":path", b"/upload")),
-                ],
-                Boundary::More,
-            )
-            .map_err(Request::Connection)?;
-        let write = sender
-            .events()
-            .poll_write()
-            .map_err(Request::Connection)?
-            .ok_or(Request::Write)?;
-        let actual = write.charge();
-        Receive::new(&mut receiver)
-            .owned(stream, write.into_bytes(), Boundary::More)
-            .map_err(Request::Connection)?;
-        let event = match next_event(&mut receiver).map_err(Request::Connection)? {
-            Some(Event::Headers { message, .. }) => Some(message.stream_id()),
-            _ => None,
-        };
-        Ok((receiver, charge, actual, event))
-    }
 }
 
-#[derive(Debug)]
-pub enum Request {
-    Config(options::Error),
-    Connection(conn::Error),
-    Write,
+pub fn request(sender: &mut conn::Connection<'_>, receiver: &mut conn::Connection<'_>) {
+    let stream = Id::ZERO;
+    let charge = Send::new(sender)
+        .headers(
+            stream,
+            [
+                literal!(entry(b":method", b"POST")),
+                literal!(entry(b":scheme", b"https")),
+                literal!(entry(b":authority", b"example.test")),
+                literal!(entry(b":path", b"/upload")),
+            ],
+            Boundary::More,
+        )
+        .expect("send request headers");
+    let write = sender
+        .events()
+        .poll_write()
+        .expect("poll request write")
+        .expect("request write");
+    let actual = write.charge();
+    Receive::new(receiver)
+        .owned(stream, write.into_bytes(), Boundary::More)
+        .expect("receive request headers");
+    let request_headers = matches!(
+        next_event(receiver).expect("poll request event"),
+        Some(Event::Headers { message, .. }) if message.stream_id() == stream.into()
+    );
+    assert_eq!(actual, Some(charge));
+    assert!(request_headers);
 }

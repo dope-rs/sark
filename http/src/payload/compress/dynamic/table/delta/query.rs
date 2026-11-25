@@ -15,43 +15,57 @@ pub struct Query<'a, 'field, T: delta::raw::Source> {
 
 impl<'a, 'field, T: delta::raw::Source> Query<'a, 'field, T> {
     pub(super) fn new(draft: &'a mut Draft<T>, field: Entry<'field>) -> Self {
-        Self {
-            probe: draft.owner.parts().0.probe(field),
-            draft,
-        }
+        Self { probe: draft.owner.parts().0.probe(field), draft }
     }
 
-    pub fn both<I: Copy>(&self, map: impl FnMut(delta::Position) -> Option<I>) -> Match<I> {
-        let (table, pending) = self.draft.owner.parts();
-        self.draft.change.both(table, pending, self.probe, map)
+    pub fn staged_exact(&self) -> impl Iterator<Item = usize> + '_ {
+        let (_, pending) = self.draft.owner.parts();
+        pending.exact(self.probe, self.draft.change.evicted.staged as usize)
     }
 
-    pub fn exact<I: Copy>(&self, map: impl FnMut(delta::Position) -> Option<I>) -> Option<I> {
-        let (table, pending) = self.draft.owner.parts();
-        self.draft.change.exact(table, pending, self.probe, map)
+    pub fn staged_name(&self) -> impl Iterator<Item = usize> + '_ {
+        let (_, pending) = self.draft.owner.parts();
+        pending.needle(self.probe.needle(), self.draft.change.evicted.staged as usize)
     }
 
-    pub fn name<I: Copy>(&self, map: impl FnMut(delta::Position) -> Option<I>) -> Option<I> {
-        let (table, pending) = self.draft.owner.parts();
-        self.draft
-            .change
-            .needle(table, pending, self.probe.needle(), map)
+    pub fn base_exact(&self) -> impl Iterator<Item = usize> + '_ {
+        let (table, _) = self.draft.owner.parts();
+        table.view().exact(self.probe, match self.draft.change.base_len(table) { Some(len) => len, None => 0 })
+    }
+
+    pub fn base_name(&self) -> impl Iterator<Item = usize> + '_ {
+        let (table, _) = self.draft.owner.parts();
+        table.view().needle(self.probe.needle(), match self.draft.change.base_len(table) { Some(len) => len, None => 0 })
     }
 
     pub fn both_index(&self) -> Match<usize> {
-        let change = &self.draft.change;
-        let (table, pending) = self.draft.owner.parts();
-        change.both(table, pending, self.probe, |position| {
-            change.relative(pending, position)
-        })
+        if let Some(exact) = self.staged_exact().min() {
+            return Match { exact: Some(exact), name: Some(exact) };
+        }
+        let name = self.staged_name().min();
+        let (_, pending) = self.draft.owner.parts();
+        let exact = self.base_exact().min()
+            .and_then(|relative| self.draft.change.relative(pending, relative));
+        let name = match name {
+            Some(name) => Some(name),
+            None => match exact {
+                Some(exact) => Some(exact),
+                None => self.base_name().min().and_then(|relative| {
+                    self.draft.change.relative(pending, relative)
+                }),
+            },
+        };
+        Match { exact, name }
     }
 
     pub fn exact_index(&self) -> Option<usize> {
-        let change = &self.draft.change;
-        let (table, pending) = self.draft.owner.parts();
-        change.exact(table, pending, self.probe, |position| {
-            change.relative(pending, position)
-        })
+        match self.staged_exact().min() {
+            Some(relative) => Some(relative),
+            None => {
+                let (_, pending) = self.draft.owner.parts();
+                self.draft.change.relative(pending, self.base_exact().min()?)
+            }
+        }
     }
 
     pub fn try_insert(&mut self) -> Result<(), delta::Failure> {
@@ -63,15 +77,9 @@ impl<'a, 'field, T: delta::raw::Source> Query<'a, 'field, T> {
         Ok(())
     }
 
-    pub fn try_admit(
-        &mut self,
-        accept: impl FnMut(delta::Position) -> bool,
-    ) -> Result<(), delta::Error> {
+    pub fn try_admit(&mut self, protected: delta::Position) -> Result<(), delta::Error> {
         let (table, pending) = self.draft.owner.parts_mut();
-        let insert = self
-            .draft
-            .change
-            .try_admit(table, pending, self.probe, accept)?;
+        let insert = self.draft.change.try_admit(table, pending, self.probe, protected)?;
         let append: buffer::Append<'_> = pending.append();
         let ready = append.try_prepare(self.probe, insert.size, insert.proof)?;
         insert.commit(ready);

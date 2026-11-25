@@ -2,10 +2,11 @@ pub mod common;
 
 use std::{cell::Cell, hint, num};
 
-use dope::{
-    core::driver::{self, route::KeyTag, schedule::ready::task::owner, settings},
-    net::wire,
-};
+use dope::core::driver;
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::schedule::ready::task::owner;
+use dope::core::driver::settings;
+use dope::manifold::network::wire;
 use dope_fiber::task::storage::scope::Brand;
 use dope_test::alloc::Tracker;
 use o3::alloc;

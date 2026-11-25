@@ -1,22 +1,26 @@
-use core::convert::Infallible;
-use sark_core::manifold::{schedule::typed, task::response::State};
-use sark_http::payload::response::status::Code;
+use o3::buffer::resident;
+use sark_core::{
+    decode::{request, state},
+    duplex::{self, input::PushError},
+    life::{self, exchange},
+    manifold::{schedule, stream::Boundary},
+};
+use sark_http::{field::metadata::section::rules, owner::cause, payload::response::status::Code};
 
-use crate::{conn, frame::numbers};
+use crate::{
+    conn::{self, event},
+    server::{
+        payload,
+        response::{Head, Pending},
+    },
+    stream,
+};
 
-pub(super) type Stored<'d, P, D, X> =
-    o3::depot::queue::indexed::lanes::typed::Value<Response<'d, P, D, X>, Data<'d, D>, Infallible>;
-
-type Progress<'d, R> = Result<
-    typed::Control<
-        super::Reply<'d, R>,
-        super::Data<'d, R>,
-        Infallible,
-        conn::DataBlock,
-        numbers::ErrorCode,
-    >,
-    numbers::ErrorCode,
->;
+pub(super) type Stored<'d, P, D, X> = Response<'d, P, D, X>;
+pub(super) type Entry<'a, 'd, P, D, X> =
+    schedule::Entry<'a, stream::Key, Response<'d, P, D, X>>;
+pub(super) type Vacancy<'a, 'd, P, D, X> =
+    schedule::Vacancy<'a, stream::Key, Response<'d, P, D, X>>;
 
 pub(super) mod deadline;
 mod driver;
@@ -26,163 +30,89 @@ mod opening;
 pub(super) mod raw;
 pub(super) use driver::Driver;
 
-pub(super) enum Count {
-    Pending,
-    Settled,
-}
-
 pub(super) enum Duplex<I, E = PushError<I, payload::Error>> {
     Other(I),
     Applied(Result<(), E>),
 }
 
-use o3::buffer::resident;
-use sark_core::{
-    body::Body,
-    decode::{exec, request},
-    duplex::{self, input::PushError},
-    life::{self, exchange},
-    manifold::stream::Boundary,
-};
-use sark_http::{field::metadata::section::rules, owner::cause, payload::owned};
-
-use crate::{
-    conn::event,
-    server::{
-        payload,
-        response::{Head, Pending},
-    },
-};
-
-pub(super) enum Response<'d, P, D: duplex::Session<'d>, X> {
+#[repr(u8)]
+pub(super) enum Response<'d, P: request::Prepared<'d>, D: duplex::Session<'d>, X> {
     Status(Code),
-    Sync(request::Admitted<exec::Sync, P, Body<owned::Segments<'d>>>),
-    Fixed(X),
+    Sync(state::Ready<'d, P>),
+    Fixed { id: sark_http::request::Id<'d>, output: X },
     Task,
     End,
-    Head {
-        head: Head<'d>,
-        state: State,
-        count: Count,
-    },
-    DuplexOpen {
-        request: input::Request<'d, P>,
-    },
-    DuplexHead {
-        head: Head<'d>,
-        input: input::Input<'d, D>,
-    },
-}
-
-pub(super) enum Data<'d, D: duplex::Session<'d>> {
-    Body { pending: Pending<'d>, state: State },
+    Head(Head<'d>),
+    Body { pending: Pending<'d>, state: sark_core::manifold::task::response::State } = raw::BODY,
+    DuplexOpen { request: input::Request<'d, P> },
+    DuplexHead { input: input::Input<'d, D> },
     Duplex { input: input::Input<'d, D> },
 }
 
-impl<'d, P, D, X> Response<'d, P, D, X>
-where
-    D: duplex::Session<'d>,
-{
-    pub(in crate::server::task) fn push(
-        self,
-        data: event::DataPayload<resident::Shared<'d>>,
-        boundary: Boundary,
-    ) -> (Self, Duplex<event::DataPayload<resident::Shared<'d>>>) {
-        match self {
-            Self::DuplexOpen { mut request } => match boundary {
-                Boundary::More => {
-                    let result = request.append(data).map_err(PushError::Buffer);
-                    (Self::DuplexOpen { request }, Duplex::Applied(result))
-                }
-                Boundary::End => {
-                    let (request, result) = match request.try_end(data) {
-                        Ok(request) => (request, Ok(())),
-                        Err((rejected, request)) => (request, Err(PushError::Buffer(rejected))),
-                    };
-                    (Self::DuplexOpen { request }, Duplex::Applied(result))
-                }
-            },
-            Self::DuplexHead { head, mut input } => {
-                let result = input.push(data, boundary);
-                (Self::DuplexHead { head, input }, Duplex::Applied(result))
-            }
-            other => (other, Duplex::Other(data)),
-        }
-    }
-
-    pub(in crate::server::task) fn finish(self) -> (Self, Duplex<(), input::Error>) {
-        match self {
-            Self::DuplexOpen { request } => {
-                let (request, result) = match request.try_finish() {
-                    Ok(request) => (request, Ok(())),
-                    Err(rejected) => {
-                        let (request, error) = rejected.into_parts();
-                        (request, Err(input::Error::Input(error)))
-                    }
-                };
-                (Self::DuplexOpen { request }, Duplex::Applied(result))
-            }
-            Self::DuplexHead { head, mut input } => {
-                let result = input.finish().map_err(input::Error::Machine);
-                (Self::DuplexHead { head, input }, Duplex::Applied(result))
-            }
-            other => (other, Duplex::Other(())),
-        }
-    }
-}
-
-impl<'d, D: duplex::Session<'d>> Data<'d, D> {
+impl<'d, P: request::Prepared<'d>, D: duplex::Session<'d>, X> Response<'d, P, D, X> {
     pub(in crate::server::task) fn push(
         &mut self,
         data: event::DataPayload<resident::Shared<'d>>,
         boundary: Boundary,
     ) -> Duplex<event::DataPayload<resident::Shared<'d>>> {
         match self {
-            Self::Duplex { input } => Duplex::Applied(input.push(data, boundary)),
-            Self::Body { .. } => Duplex::Other(data),
+            Self::DuplexOpen { request } => Duplex::Applied(match boundary {
+                Boundary::More => request.append(data).map_err(PushError::Buffer),
+                Boundary::End => request.try_end(data).map_err(PushError::Buffer),
+            }),
+            Self::DuplexHead { input, .. } | Self::Duplex { input } =>
+                Duplex::Applied(input.push(data, boundary)),
+            _ => Duplex::Other(data),
         }
     }
 
     pub(in crate::server::task) fn finish(&mut self) -> Duplex<(), input::Error> {
         match self {
-            Self::Duplex { input } => {
-                Duplex::Applied(input.finish().map_err(input::Error::Machine))
-            }
-            Self::Body { .. } => Duplex::Other(()),
+            Self::DuplexOpen { request } =>
+                Duplex::Applied(request.try_finish().map_err(input::Error::Input)),
+            Self::DuplexHead { input, .. } | Self::Duplex { input } =>
+                Duplex::Applied(input.finish().map_err(input::Error::Machine)),
+            _ => Duplex::Other(()),
         }
     }
 }
 
-/// Releases one queued response without deciding the exchange's terminal outcome.
 pub(in crate::server::task) fn discard<'d, C, P, D, F, M, X>(
-    value: Stored<'d, P, D, X>,
+    mut value: o3::mem::slot::Occupied<'_, Stored<'d, P, D, X>>,
     connection: &mut conn::machine::Connection<crate::ServerRole, F, resident::Shared<'d>>,
-    exchange: exchange::Id<C, crate::stream::Key>,
+    exchange: exchange::Id<C, stream::Key>,
     mode: &mut M,
     cause: cause::Staging,
 ) where
     C: Copy,
+    P: request::Prepared<'d>,
     D: duplex::Session<'d>,
     F: rules::Policy,
-    M: life::Mode<C, crate::stream::Key>,
+    M: life::Mode<C, stream::Key>,
 {
-    use o3::depot::queue::indexed::lanes::typed::Value;
-    match value {
-        Value::Data(Data::Body { pending, .. }) => {
-            super::release_pending(mode, exchange, pending, cause);
+    match value.get_mut() {
+        Response::Body { pending, .. } => {
+            let charge = if M::ENABLED { pending.retention() } else { o3::buffer::hold::Charge::default() };
+            drop(value);
+            if M::ENABLED {
+                life::owners::Projection::new(mode).apply(sark_http::owner::Effect::new(
+                    exchange, charge, sark_http::owner::Change::StagingReleased(cause),
+                ));
+            }
         }
-        Value::Control(Response::Head { head, .. }) => {
-            head.discard(connection);
+        Response::Head(_) => {
+            connection.streams().headers().discard(exchange.stream());
+            drop(value);
         }
-        Value::Control(Response::DuplexHead { head, input }) => {
-            head.discard(connection);
-            drop(input);
+        Response::DuplexHead { .. } => {
+            connection.streams().headers().discard(exchange.stream());
+            drop(value);
             connection.release_duplex(exchange.stream());
         }
-        Value::Data(Data::Duplex { input }) => {
-            drop(input);
+        Response::Duplex { .. } => {
+            drop(value);
             connection.release_duplex(exchange.stream());
         }
-        _ => {}
+        _ => drop(value),
     }
 }

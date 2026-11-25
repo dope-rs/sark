@@ -8,6 +8,8 @@ pub mod head;
 pub mod switch;
 pub mod target;
 
+pub const CONTENT_LENGTH: &[u8] = b"Content-Length: ";
+
 /// Canonical response for an admitted `100-continue` expectation.
 pub const CONTINUE_100: &[u8; 25] = b"HTTP/1.1 100 Continue\r\n\r\n";
 

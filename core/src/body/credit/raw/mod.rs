@@ -1,11 +1,17 @@
+use core::{
+    mem::{self, MaybeUninit},
+    ptr::{self, NonNull},
+};
+
 use o3::{
     base::{cell::region, marker::ThreadBound},
     buffer::segments,
+    mem::slot,
 };
 
 use crate::body::{
     buffered,
-    credit::{Amount, Origin},
+    credit::{Amount, Loan, Origin},
 };
 
 mod bind;
@@ -78,17 +84,11 @@ impl<O: Origin> Ledger<'_, O> {
         unsafe { value.bind(self.origin) }
     }
 
-    /// Lends a persisted buffer without moving its storage or generated carrier.
+    /// Lends a persisted owner under this account's identity.
     /// # Safety
-    /// This exact account carrier must own the buffer throughout its charged lifetime.
-    pub unsafe fn bind_mut<'a, S>(
-        &self,
-        state: &'a mut buffered::State<S>,
-    ) -> buffered::Loan<'a, S, O> {
-        buffered::Loan {
-            state,
-            _origin: self.origin,
-        }
+    /// This exact account carrier must own the value throughout its charged lifetime.
+    pub unsafe fn bind_mut<'a, T>(&self, value: &'a mut T) -> Loan<&'a mut T, O> {
+        Loan { value, origin: self.origin }
     }
 
     /// Returns an operation-bound owner to its exact persistent carrier.
@@ -105,6 +105,53 @@ impl<O: Origin> Ledger<'_, O> {
 
     pub(in crate::body) fn amount(&mut self) -> &mut Amount {
         self.retained
+    }
+}
+
+impl<'a, T, O: Origin> Loan<&'a mut T, O> {
+    pub fn as_mut_ptr(&mut self) -> NonNull<T> {
+        NonNull::from(&mut *self.value)
+    }
+
+    pub fn reborrow(&mut self) -> Loan<&mut T, O> {
+        Loan { value: &mut *self.value, origin: self.origin }
+    }
+
+    /// # Safety
+    /// The consumed loan must authenticate this exact unchanged selected owner.
+    pub unsafe fn project<U>(self, pointer: NonNull<U>) -> Loan<&'a mut U, O> {
+        Loan { value: unsafe { &mut *pointer.as_ptr() }, origin: self.origin }
+    }
+
+    /// # Safety
+    /// Retire this exact field's parent destructor before transferring its sole custody.
+    pub unsafe fn into_slot(self) -> Loan<slot::Occupied<'a, T>, O> {
+        let pointer = ptr::from_mut(self.value);
+        Loan {
+            value: unsafe {
+                slot::Vacant::new(&mut *pointer.cast::<MaybeUninit<T>>()).assume_init()
+            },
+            origin: self.origin,
+        }
+    }
+}
+
+impl<'a, T, O: Origin> Loan<slot::Occupied<'a, T>, O> {
+    pub fn as_mut_ptr(&mut self) -> NonNull<T> {
+        NonNull::from(self.value.get_mut())
+    }
+
+    /// # Safety
+    /// This is the same selected sole field; all other live fields are already consumed.
+    pub unsafe fn project<U>(self, pointer: NonNull<U>) -> Loan<slot::Occupied<'a, U>, O> {
+        let Loan { value, origin } = self;
+        mem::forget(value.into_uninit());
+        Loan {
+            value: unsafe {
+                slot::Vacant::new(&mut *pointer.as_ptr().cast::<MaybeUninit<U>>()).assume_init()
+            },
+            origin,
+        }
     }
 }
 
@@ -126,7 +173,7 @@ const _: () = {
     assert!(size_of::<Account>() == size_of::<Amount>());
     assert!(size_of::<Ledger<'static, region::Identity<'static>>>() == size_of::<&mut Amount>());
     assert!(
-        size_of::<buffered::Loan<'static, (), region::Identity<'static>>>()
+        size_of::<Loan<&'static mut buffered::State<()>, region::Identity<'static>>>()
             == size_of::<&mut buffered::State<()>>()
     );
 };

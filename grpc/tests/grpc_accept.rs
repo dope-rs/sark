@@ -13,7 +13,7 @@ use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     message,
     metadata::Metadata,
-    protocol::Block,
+    protocol::request,
     server::config::{
         Input, Limits, Output,
         error::{Error, Field, Operation},
@@ -110,8 +110,7 @@ fn accept_capacity() {
                         Accept(&mut accepted),
                         context,
                         listener,
-                        common::recover,
-                        |result| result.expect("gRPC runtime"),
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("gRPC readiness bank");
                 assert!(
@@ -130,7 +129,8 @@ fn accept_capacity() {
                     .expect("capacity-test read deadline");
                 let mut client =
                     Connection::<ClientRole>::try_new().expect("construct capacity-test H2 client");
-                let headers = Block::request(b"/svc/Method", None, &Metadata::new())
+                let metadata = Metadata::new();
+                let headers = request::Fields::new(b"/svc/Method", None, &metadata)
                     .expect("valid capacity-test request headers");
                 assert_eq!(
                     client

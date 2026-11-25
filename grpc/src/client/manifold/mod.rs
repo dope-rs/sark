@@ -1,6 +1,5 @@
 //! Generation-bound, driver-local gRPC client capabilities.
 
-pub mod api;
 pub mod channel;
 #[doc(hidden)]
 pub mod conn;

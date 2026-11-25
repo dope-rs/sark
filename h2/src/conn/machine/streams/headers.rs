@@ -171,11 +171,6 @@ where
         }
     }
 
-    pub(crate) fn commit(&mut self, key: stream::Key) -> Result<(), conn::Error> {
-        let result = self.try_commit(key)?;
-        self.finish(key, result)
-    }
-
     fn finish(
         &mut self,
         key: stream::Key,

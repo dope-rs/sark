@@ -1,7 +1,6 @@
 use std::{mem, num::NonZero, task::Poll};
 
 use o3::buffer::{resident, segments};
-use sark_http::payload::owned;
 
 use crate::segment::{
     Admitted, Document, Field, Order, Push, ScanProgress, input, is_overlap,
@@ -76,6 +75,9 @@ impl Stream {
     }
     /// Each field comparison or empty owner advances within the same budget.
     /// No parser or materializer mutates the fields while this walk is pending.
+    /// Records the bytes and the one chunk released by a segment. Released
+    /// bytes are a subset of the input length, which the input constructor
+    /// proved fits `usize`, and chunks are a subset of its table.
     fn reap(
         &mut self,
         input: &mut input::Input<'_>,
@@ -89,11 +91,11 @@ impl Stream {
             if *budget == 0 {
                 return Poll::Pending;
             }
-            if part.is_empty() {
+            let Some(bytes) = NonZero::new(part.len()) else {
                 *budget -= 1;
                 self.advance();
                 continue;
-            }
+            };
             let range = part.range();
             if let Pin::Range(ref pin) = pin
                 && is_overlap(pin, &range)
@@ -120,20 +122,13 @@ impl Stream {
                     return Poll::Pending;
                 }
                 *budget -= 1;
-                self.record(part.take());
+                part.clear();
+                self.bytes += bytes.get();
+                self.chunks = segments::Count::new(self.chunks.into_raw() + 1);
             }
             self.advance();
         }
         Poll::Ready(())
-    }
-    /// Records the bytes and the one chunk released by a segment. Released
-    /// bytes are a subset of the input length, which the input constructor
-    /// proved fits `usize`, and chunks are a subset of its table.
-    fn record(&mut self, bytes: usize) {
-        if bytes != 0 {
-            self.chunks = segments::Count::new(self.chunks.into_raw() + 1);
-        }
-        self.bytes += bytes;
     }
     pub(super) fn drain(&mut self) -> Released {
         Released {
@@ -168,7 +163,7 @@ impl<'d> Scanner<'d> {
         )))
     }
     pub(super) fn try_new(
-        owners: owned::Segments<'d>,
+        owners: segments::Shape<resident::Shared<'d>>,
         fields: &'d [Field<'d>],
         order: Order,
     ) -> Result<Self, crate::segment::Create> {

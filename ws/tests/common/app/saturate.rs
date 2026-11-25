@@ -10,12 +10,12 @@ pub struct Saturating<'a> {
     pub ping: signals::Gate,
     pub close: signals::Gate,
     pub reason: Rc<Trace<client::Closed, 1>>,
-    pub open: &'a dyn Fn(&mut Sender<'_, '_, '_, '_>),
+    pub open: &'a dyn Fn(&mut Sender<'_, '_>),
     pub message: &'a dyn Fn(Message<'_>),
 }
 
 impl<'d> client::Egress<'d> for Saturating<'_> {
-    fn open(&mut self, send: &mut Sender<'_, '_, '_, 'd>) {
+    fn open(&mut self, send: &mut Sender<'_, 'd>) {
         (self.open)(send);
     }
 

@@ -110,7 +110,7 @@ impl<'d> Pair<'d> {
             .try_build()
             .map_err(Build::Params)?;
         options::Options::builder()
-            .transport(|path| path.params(params))
+            .params(params)
             .try_build()
             .map_err(Build::Options)
     }
@@ -169,7 +169,7 @@ impl<'d> Pair<'d> {
         let params = params.map_err(Build::Params)?;
         config
             .into_builder()
-            .transport(|options| options.params(params))
+            .params(params)
             .try_build()
             .map_err(Build::Options)
     }

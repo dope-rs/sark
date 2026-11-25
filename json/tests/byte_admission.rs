@@ -5,7 +5,7 @@ use std::num::NonZero;
 use common::values::{ESCAPED_TEXT, INVALID_PLAIN, INVALID_RAW, INVALID_TEXT, RAW_TEXT};
 use dope_test::alloc::Tracker;
 use o3::buffer::write;
-use sark_json::{Plain, PlainError, Raw, Text, writing::Writer};
+use sark_json::{Plain, PlainError, Raw, Text, writing::Write as _};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -91,7 +91,7 @@ fn admitted_writes_no_alloc() {
         .expect("UTF-8");
     let mut output = [0; ESCAPED_TEXT.len()];
     let mut sink = write::Slice::new(&mut output);
-    let (complete, usage) = Tracker::usage(|| Writer::new(&mut sink).put_str(&value).is_continue());
+    let (complete, usage) = Tracker::usage(|| sink.put_str(&value).is_ok());
     assert!(complete);
     assert_eq!(usage, (0, 0));
     assert_eq!(output.as_slice(), ESCAPED_TEXT);

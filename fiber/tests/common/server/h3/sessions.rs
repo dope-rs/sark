@@ -1,6 +1,5 @@
 use std::{
     cell::Cell,
-    convert::Infallible,
     fmt, io, mem,
     net::{SocketAddr, UdpSocket},
     num,
@@ -8,23 +7,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dope::{
-    core::{
-        Errno,
-        driver::{
-            life::recovery,
-            route::{KeyTag, Tag},
-            settings::{demands, errors},
-        },
-        io::{Reclaimed, event::batch::Flow},
-    },
-    manifold::timing,
-    net::wire,
-    runtime::{
-        executor::{session, session::Completion},
-        topology::{self, error, lending::Stage},
-    },
-};
+use dope::core::Errno;
+use dope::core::driver::route::{KeyTag, Tag};
+use dope::core::driver::{settings, storage, life::domain};
+use dope::core::driver::settings::claim::Needs;
+use dope::core::driver::settings::{demands, errors};
+use dope::core::io::Reclaimed;
+use dope::core::io::event::batch::Flow;
+use dope::manifold::timing;
+use dope::manifold::network::wire;
+use dope::runtime::executor::{self, session};
+use dope::runtime::executor::session::Completion;
 use dope_fiber::task::storage::{fixed::schedule::queue, scope::Brand};
 use dope_quic::{
     conn::life::{options::Options, tls::clients::Authority},
@@ -44,6 +37,7 @@ use dope_test::{
     fibers,
     harness::{GUARD, observe::VecCellExt as _},
     reclaim,
+    scope::{self, Driver},
 };
 use sark_core::life;
 use sark_h3::{
@@ -94,7 +88,7 @@ pub enum Error<'a> {
     Session(session::Error<'a, std::result::Result<(), fibers::Run>>),
     Run(fibers::Run),
     Enter {
-        cause: error::Cause<'a, Infallible>,
+        cause: scope::Cause<'a>,
         output: Option<&'a Result<'a, ()>>,
     },
     Reclaim(&'a reclaim::Error),
@@ -107,6 +101,92 @@ pub enum Error<'a> {
         actual: &'a [u8],
         expected: &'a [u8],
     },
+}
+
+struct Run<'g, 'a, 'report, Q: routing::LocalRoute, P, L, E, D, F> {
+    topology: RunPlan<'g, 'a, Q, P>,
+    lifetime: L,
+    policy: E,
+    diagnose: D,
+    observe: F,
+    finish: &'report mut Completion,
+}
+
+impl<'g, 'a, 'report, Q, P, L, E, D, F, O> executor::Op<StoragePlan, ()>
+    for Run<'g, 'a, 'report, Q, P, L, E, D, F>
+where
+    Q: routing::LocalRoute,
+    L: for<'d> rotation::Policy<'d>,
+    E: for<'d> deadline::Policy<'d>,
+    D: Fn(&dyn fmt::Debug),
+    F: FnOnce(Probe<'a, D>) -> O,
+    O: for<'d> server::Mode<'d, LISTENER> + failure::Packet,
+{
+    type Output = Result<'report, ()>;
+
+    fn run<'i, 'life, 'p, 'd>(
+        self,
+        storage: storage::Loan<'life, 'p, 'd, StoragePlan>,
+        mut session: session::Session<'i, 'life, 'd, ()>,
+    ) -> Self::Output
+    where
+        'd: 'p,
+        'p: 'life,
+        'life: 'i,
+        Self: 'd,
+        StoragePlan: 'd,
+    {
+        let Self { topology, lifetime, policy, diagnose, observe, finish } = self;
+        Brand::with(|brand| {
+            let RunPlan {
+                plan,
+                proof,
+                client,
+                reservation: port,
+                task_capacity: capacity,
+            } = topology;
+            drop(port);
+            let seed =
+                hash::Seed::new(session.driver().driver_ref().random_seed());
+            let deadline = session
+                .driver()
+                .driver_ref()
+                .clock()
+                .deadline_at(proof.read().map_err(Error::Proof)?.network.deadline);
+            let observer = observe(Probe(Rc::clone(&proof), diagnose));
+            let startup::Plan { endpoint, config } = plan;
+            let binding = endpoint.binding(session.driver().driver_ref());
+            let socket = endpoint
+                .prepare::<server::Handler<'_, _, _, _, _>>(&mut session.driver())
+                .map_err(startup::BindError::Endpoint).map_err(Error::Bind)?;
+            let router = SrvApp::try_multiplexed::<wire::Identity, KeyTag<LISTENER>, _>(
+                brand, storage.pinned().get_ref(),
+                sark_fiber::Config::new(capacity.count().get()), binding,
+            ).map_err(startup::BindError::Application).map_err(Error::Bind)?;
+            let handler = server::Handler::new(
+                router, config, observer, lifetime, policy, seed.clone(),
+            );
+            let server = endpoint::Endpoint::new(
+                socket, handler, endpoint::Run::<_, Silent>::new(server::Tasks::new()),
+            );
+            let client = client
+                .bind(
+                    Client::new(seed, Rc::clone(&proof)),
+                    &mut session.driver(),
+                )
+                .map_err(Error::Dialer)?;
+            let runtime = AsyncRuntime {
+                server,
+                client,
+                deadline,
+            };
+            session.with_quiesce(finish, runtime, GUARD, |mut app| {
+                proof.failures.try_wait(&mut app)
+            })
+            .map_err(Error::Session)?
+            .map_err(Error::Run)
+        })
+    }
 }
 
 pub struct Scenario<'a> {
@@ -128,7 +208,9 @@ impl<'a> Scenario<'a> {
     ) -> Result<
         '_,
         (
-            topology::Prepared<StoragePlan, RunPlan<'g, 'a, Q, P>>,
+            settings::Config,
+            StoragePlan,
+            RunPlan<'g, 'a, Q, P>,
             Rc<Shared<'a>>,
         ),
     > {
@@ -222,17 +304,15 @@ impl<'a> Scenario<'a> {
             reservation,
             task_capacity: self.task_capacity.try_into().map_err(Error::Capacity)?,
         };
-        let prepared = topology::Plan::new(
-            StoragePlan {
-                cancel_dropped: drops,
-                errors,
-                stream,
-            },
-            topology,
-        )
-        .for_install::<timing::Balanced>()
-        .map_err(Error::Claims)?;
-        Ok((prepared, proof))
+        let storage = StoragePlan {
+            cancel_dropped: drops,
+            errors,
+            stream,
+        };
+        let layout = Needs::from_tree(&topology)
+            .and_then(|needs| needs.resolve::<timing::Balanced>())
+            .map_err(Error::Claims)?;
+        Ok((layout, storage, topology, proof))
     }
 
     pub fn try_run_with<'g, Q: routing::LocalRoute, P, L, D, O, Out>(
@@ -242,7 +322,6 @@ impl<'a> Scenario<'a> {
         send_bytes: Option<num::NonZero<usize>>,
         lifetime: L,
         policy: impl for<'d> deadline::Policy<'d>,
-        recover: impl recovery::Recover,
         diagnose: D,
         observe: impl FnOnce(Probe<'a, D>) -> O,
         done: impl for<'error> FnOnce(Result<'error, Proof<'a>>) -> Out,
@@ -256,7 +335,7 @@ impl<'a> Scenario<'a> {
             dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'static>, LISTENER>,
             dope_quic::wire::stream::Id,
         >>::ENABLED;
-        let (prepared, proof) = match self.try_prepare(protocol, send_bytes, make) {
+        let (layout, storage, topology, proof) = match self.try_prepare(protocol, send_bytes, make) {
             Ok(prepared) => prepared,
             Err(error) => return done(Err(error)),
         };
@@ -265,70 +344,29 @@ impl<'a> Scenario<'a> {
             <KeyTag<DIALER> as Tag>::ROUTE,
         ];
         let reports = Cell::new(Vec::new());
-        let mut reclaim = reclaim::Reports::<_>::new(prepared.layout(), routes);
+        let mut reclaim = reclaim::Reports::<_>::new(layout, routes);
         let mut finish = Completion::new();
-        prepared.enter_with(
-            (),
-            |scope| {
-                scope.lend(|topology, stage| {
-                    Brand::with(|brand| {
-                        let RunPlan {
-                            plan,
-                            proof,
-                            client,
-                            reservation: port,
-                            task_capacity: capacity,
-                        } = topology;
-                        drop(port);
-                        let router = SrvApp::multiplexed::<wire::Identity, KeyTag<LISTENER>, _>(
-                            brand,
-                            stage.storage(),
-                            sark_fiber::Config::new(capacity.count().get()),
-                        );
-                        let seed =
-                            hash::Seed::new(stage.driver().driver_ref().random_seed());
-                        let deadline = stage
-                            .driver()
-                            .driver_ref()
-                            .clock()
-                            .deadline_at(proof.read().map_err(Error::Proof)?.network.deadline);
-                        let server = plan
-                            .try_with::<Silent, _, _, _, _, _>(
-                                router,
-                                observe(Probe(Rc::clone(&proof), diagnose)),
-                                lifetime,
-                                policy,
-                                server::Tasks::new(),
-                                &mut stage.driver(),
-                            )
-                            .map_err(Error::Bind)?;
-                        let client = client
-                            .bind(
-                                Client::new(seed, Rc::clone(&proof)),
-                                &mut stage.driver(),
-                            )
-                            .map_err(Error::Dialer)?;
-                        let runtime = AsyncRuntime {
-                            server,
-                            client,
-                            deadline,
-                        };
-                        Stage::with_quiesce(stage, &mut finish, runtime, GUARD, |mut app| {
-                            proof.failures.try_wait(&mut app)
-                        })
-                        .map_err(Error::Session)?
-                        .map_err(Error::Run)
-                    })
-                })
+        Driver::new(layout).run(
+            storage,
+            Run {
+                topology, lifetime, policy, diagnose, observe,
+                finish: &mut finish,
             },
-            recovery::Policy::new(|report| reports.push(report), recover),
+            |report| reports.push(report),
             |outcome| {
                 match outcome {
                     Ok(Ok(())) => {},
                     Ok(Err(error)) => return done(Err(error)),
-                    Err(error) => return done(Err(Error::Enter {
-                        cause: error.cause(), output: error.output(),
-                    })),
+                    Err(error) => {
+                        let output = match &error {
+                            scope::Error::Create(_) => None,
+                            scope::Error::Close(domain::Error::Storage(cause)) => match *cause {},
+                            scope::Error::Close(domain::Error::Close(closing)) => {
+                                closing.result().as_ref().ok()
+                            },
+                        };
+                        return done(Err(Error::Enter { cause: error.cause(), output }));
+                    },
                 }
                 for report in reports.take() {
                     reclaim.push(report);

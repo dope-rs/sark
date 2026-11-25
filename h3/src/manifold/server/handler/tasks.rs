@@ -28,7 +28,7 @@ use sark_core::{
 use task::ingress::{item::Item, turn};
 
 use crate::manifold::{
-    owners, server,
+    server,
     server::{deadline, deadline::state::State, failure, rotation, task},
 };
 
@@ -74,20 +74,27 @@ where
         );
     }
 
-    fn complete(self, target: server::Handle<'d, ID>, output: F) -> Self::Ready {
-        (target, task::Output::Fixed(output))
-    }
-
-    fn ready<E: fmt::Debug>(
+    fn complete(
         self,
         target: server::Handle<'d, ID>,
-        event: response::Event<'d, E>,
+        id: sark_http::request::Id<'d>,
+        value: F,
     ) -> Self::Ready {
-        let output = match event {
-            response::Event::Head => task::Output::Head,
-            response::Event::Chunk(chunk) => task::Output::Body(Some(chunk)),
-            response::Event::End => task::Output::Body(None),
-            response::Event::Failed(error) => {
+        (target, task::Output::Fixed { id, value })
+    }
+
+    fn head(self, target: server::Handle<'d, ID>) -> Self::Ready {
+        (target, task::Output::Head)
+    }
+
+    fn chunk<E: fmt::Debug>(
+        self,
+        target: server::Handle<'d, ID>,
+        result: Result<sark_http::payload::response::dispatch::chunk::Chunk<'d>, E>,
+    ) -> Self::Ready {
+        let output = match result {
+            Ok(chunk) => task::Output::Body(Some(chunk)),
+            Err(error) => {
                 failure::Sink::failure(
                     self.0,
                     failure::Event::Response {
@@ -101,6 +108,11 @@ where
         };
         (target, output)
     }
+
+    fn end(self, target: server::Handle<'d, ID>) -> Self::Ready {
+        (target, task::Output::Body(None))
+    }
+
 }
 
 impl<'d, R, O, L, E, Q, const ID: u8, B>
@@ -110,7 +122,7 @@ where
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + endpoint::Mode<id::Domain<id::Driver<'d>, ID>, net::Owner<id::Driver<'d>, ID>>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     L: rotation::Policy<'d>,
     E: deadline::Policy<'d>,
     E::State: State<'d>,

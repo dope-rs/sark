@@ -46,8 +46,12 @@ pub(super) fn build(
     value: &syn::Ident,
     names: &crate::types::Generics,
 ) -> proc_macro2::TokenStream {
-    if vars.is_empty() && fixed.is_empty() {
-        return quote::quote!(());
+    if vars.is_empty() {
+        return if fixed.is_empty() {
+            quote::quote!(())
+        } else {
+            group(paths, name, fixed, names)
+        };
     }
     let ns_http = &paths.http;
     let sink = names.ident("sink");
@@ -66,35 +70,13 @@ pub(super) fn build(
         });
     }
 
-    let mut fields = Vec::with_capacity(fixed.len());
-    let mut wire = Vec::new();
-    for (name, value) in fixed {
-        let key = super::name(paths, name);
-        let bytes = name.value().to_ascii_lowercase();
-        let value = syn::LitByteStr::new(value.value().as_bytes(), value.span());
-        let content = quote::quote_spanned! {value.span()=>
-            #ns_http::field::literal!(#ns_http::field::Value::try_bytes(#value))
-        };
-        wire.extend_from_slice(bytes.as_bytes());
-        wire.extend_from_slice(b": ");
-        wire.extend_from_slice(&value.value());
-        wire.extend_from_slice(b"\r\n");
-        fields.push(quote::quote! {
-            #ns_http::payload::response::headers::Entry::new(#key, #content)
-        });
-    }
-    let writes = if fields.is_empty() {
+    let writes = if fixed.is_empty() {
         quote::quote!()
     } else {
-        let wire = syn::LitByteStr::new(&wire, name.span());
-        let entries = names.ident("__SARK_FIELDS");
+        let fields = group(paths, name, fixed, names);
         let group = names.ident("__SARK_GROUP");
         quote::quote! {
-            const #entries: &[#ns_http::payload::response::headers::Entry<'static>] = &[#(#fields),*];
-            const #group: #ns_http::payload::response::headers::Group<'static> =
-                #ns_http::field::literal!(
-                    #ns_http::payload::response::headers::Group::try_new(#entries, #wire)
-                );
+            const #group: #ns_http::payload::response::headers::Group<'static> = #fields;
             #sink.group(&#group);
         }
     };
@@ -123,4 +105,77 @@ pub(super) fn build(
         }
         #source(#(#values,)*)
     }}
+}
+
+pub(super) fn group(
+    paths: &Paths,
+    name: &syn::Ident,
+    fixed: &[(syn::LitStr, syn::LitStr)],
+    names: &crate::types::Generics,
+) -> proc_macro2::TokenStream {
+    let ns_http = &paths.http;
+    let mut fields = Vec::with_capacity(fixed.len());
+    let mut wire = Vec::new();
+    for (name, value) in fixed {
+        let key = super::name(paths, name);
+        let bytes = name.value().to_ascii_lowercase();
+        let value = syn::LitByteStr::new(value.value().as_bytes(), value.span());
+        let content = quote::quote_spanned! {value.span()=>
+            #ns_http::field::literal!(#ns_http::field::Value::try_bytes(#value))
+        };
+        wire.extend_from_slice(bytes.as_bytes());
+        wire.extend_from_slice(b": ");
+        wire.extend_from_slice(&value.value());
+        wire.extend_from_slice(b"\r\n");
+        fields.push(quote::quote! {
+            #ns_http::payload::response::headers::Entry::new(#key, #content)
+        });
+    }
+    let wire = syn::LitByteStr::new(&wire, name.span());
+    let entries = names.ident("__SARK_FIELDS");
+    quote::quote! {{
+        const #entries: &[#ns_http::payload::response::headers::Entry<'static>] = &[#(#fields),*];
+        #ns_http::field::literal!(
+            #ns_http::payload::response::headers::Group::try_new(#entries, #wire)
+        )
+    }}
+}
+
+pub(super) fn status(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::Expr>> {
+    let mut status = None;
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("status")) {
+        if status.is_some() {
+            return Err(syn::Error::new_spanned(attr, "duplicate #[status(...)]"));
+        }
+        status = Some(attr.parse_args::<syn::Expr>()?);
+    }
+    Ok(status)
+}
+
+pub(crate) fn success(
+    paths: &Paths,
+    name: &syn::Ident,
+    attrs: &mut Vec<syn::Attribute>,
+    names: &crate::types::Generics,
+) -> syn::Result<Option<proc_macro2::TokenStream>> {
+    let status = status(attrs)?;
+    let fixed = statics(attrs)?;
+    let Some(status) = status else {
+        if let Some((name, _)) = fixed.first() {
+            return Err(syn::Error::new_spanned(name, "handler headers require #[status(...)]"));
+        }
+        return Ok(None);
+    };
+    attrs.retain(|attr| {
+        let path = attr.path();
+        !path.is_ident("status") && !path.is_ident("header") && !path.is_ident("header_static")
+    });
+    let fields = group(paths, name, &fixed, names);
+    let http = &paths.http;
+    Ok(Some(quote::quote! {
+        impl #http::payload::response::dispatch::Success for #name {
+            const STATUS: #http::payload::response::status::Code = #status;
+            const FIELDS: #http::payload::response::headers::Group<'static> = #fields;
+        }
+    }))
 }

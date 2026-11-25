@@ -4,10 +4,9 @@ use o3::buffer::{
     resident,
     write::{Sink as _, Slice},
 };
-use sark_http::payload::owned;
 pub mod common;
 use sark_core::{
-    duplex::{admit, input, machine},
+    duplex::{input, machine},
     manifold::stream::Boundary,
 };
 
@@ -31,8 +30,7 @@ fn orders_input_and_fin() {
         input::Feed::Idle,
         input::Feed::Idle,
     ] {
-        let turn = input.transact(Session::admit);
-        let (step, used) = turn.into_parts();
+        let (step, used) = feed(&mut input);
         assert!(matches!(step, machine::Transaction::Committed { .. }));
         assert!(used == want);
     }
@@ -66,7 +64,7 @@ fn cancellation_returns_queued_input() {
     let mut input = input::State::open(Session(&events), Buf(VecDeque::new()));
     input.push(b"first", Boundary::More).expect("first input");
     input.push(b"second", Boundary::End).expect("queued input");
-    let (step, used) = input.transact(Session::admit).into_parts();
+    let (step, used) = feed(&mut input);
     assert!(matches!(step, machine::Transaction::Committed { .. }));
     assert!(matches!(used, input::Feed::Consumed(5)));
 
@@ -86,7 +84,7 @@ fn finished_empty_input_becomes_idle() {
 
     for after in [machine::After::Turn, machine::After::Idle] {
         assert!(matches!(input.work(), input::Work::Ready));
-        let (step, used) = input.transact(Idle::admit).into_parts();
+        let (step, used) = feed(&mut input);
         assert!(matches!(
             step,
             machine::Transaction::Committed { after: actual, .. } if actual == after
@@ -96,7 +94,7 @@ fn finished_empty_input_becomes_idle() {
 
     assert!(matches!(input.work(), input::Work::Idle));
     assert_eq!(input.finish(), Err(machine::FinishError::Finished));
-    let (step, used) = input.transact(Idle::admit).into_parts();
+    let (step, used) = feed(&mut input);
     assert!(matches!(step, machine::Transaction::Idle));
     assert!(matches!(used, input::Feed::Idle));
     assert_eq!(events.take().as_slice(), [Event::Activate, Event::Finished]);
@@ -105,7 +103,7 @@ fn finished_empty_input_becomes_idle() {
 #[test]
 fn rejects_late_input() {
     let mut input = input::State::open(Terminal, Buf(VecDeque::new()));
-    let step = input.transact(Terminal::admit).into_parts().0;
+    let step = feed(&mut input).0;
     assert!(matches!(
         step,
         machine::Transaction::Committed {
@@ -132,34 +130,32 @@ fn fin_preempts_reactivation_and_waits_for_admission() {
     let events = Cell::new(Vec::new());
     let mut machine = machine::Machine::new(Ending(&events));
     assert!(matches!(
-        machine.transact(
-            Slice::new(&mut []).reborrow(),
-            &mut Vec::new(),
-            Ending::admit
-        ),
+        commit(machine.prepare(Slice::new(&mut []).stage(), &mut Vec::new())),
         machine::Transaction::Committed { .. }
     ));
     machine.finish(()).expect("first input finish").0.commit();
 
     for pending in [true, true, false] {
-        let turn = machine.transact(Slice::new(&mut []).reborrow(), &mut Vec::new(), |emit| {
-            let (payload, end, after) = emit.into_parts();
-            assert!(matches!(end, machine::End::FinishOutput));
-            assert!(matches!(after, machine::After::Finished));
-            match payload {
-                admit::Payload::Present { output, permit } if pending => {
-                    permit.pending::<(), ()>(output, ())
-                }
-                admit::Payload::Present { output, permit } => {
-                    {
-                        let output = owned::Segments::from(output);
-                        assert_eq!(output.contiguous(), Some(b"end".as_slice()));
+        let mut bytes = [];
+        let mut output = Slice::new(&mut bytes);
+        let turn = match machine.prepare(output.stage(), &mut Vec::new()) {
+            Ok(Some(emit)) => {
+                let (payload, end) = emit.into_parts();
+                assert!(matches!(end, machine::End::FinishOutput));
+                match payload {
+                    machine::Payload::Present { output, permit } if pending =>
+                        permit.pending::<(), ()>(output, ()),
+                    machine::Payload::Present { output, permit } => {
+                        assert_eq!(output.into_shape().contiguous(), Some(b"end".as_slice()));
+                        machine::Transaction::Committed { receipt: (), after: permit.commit() }
                     }
-                    permit.commit(())
+                    machine::Payload::Vacant(permit) =>
+                        machine::Transaction::Rejected(permit.reject(())),
                 }
-                admit::Payload::Vacant(permit) => permit.reject(()),
             }
-        });
+            Ok(None) => machine::Transaction::Idle,
+            Err(error) => machine::Transaction::Violation(error),
+        };
         if pending {
             assert!(matches!(turn, machine::Transaction::Pending { .. }));
             assert!(matches!(machine.hold(), machine::Hold::Held));
@@ -199,14 +195,35 @@ fn late_input_finish_does_not_repeat_output_fin() {
         if finish {
             machine.finish(()).expect("late input finish").0.commit();
         }
-        let turn = machine.transact(Slice::new(&mut []).reborrow(), &mut Vec::new(), |emit| {
-            let (payload, actual, _) = emit.into_parts();
-            assert!(actual == end);
-            match payload {
-                admit::Payload::Vacant(permit) => permit.commit::<_, ()>(()),
-                admit::Payload::Present { .. } => panic!("unexpected output"),
+        let turn = match machine.prepare_output(&mut Vec::new()) {
+            std::ops::ControlFlow::Break(result) => {
+                assert!(finish);
+                match result {
+                    Ok(after) => machine::Transaction::Committed { receipt: (), after },
+                    Err(error) => machine::Transaction::Violation(error),
+                }
             }
-        });
+            std::ops::ControlFlow::Continue(machine) => {
+                let mut bytes = [];
+                let mut output = Slice::new(&mut bytes);
+                match machine.prepare(output.stage(), &mut Vec::new()) {
+                    Ok(Some(emit)) => {
+                        let (payload, actual) = emit.into_parts();
+                        assert!(actual == end);
+                        match payload {
+                            machine::Payload::Vacant(permit) =>
+                                machine::Transaction::Committed {
+                                    receipt: (), after: permit.commit(),
+                                },
+                            machine::Payload::Present { output, permit } =>
+                                machine::Transaction::Rejected(permit.returned((), output)),
+                        }
+                    }
+                    Ok(None) => machine::Transaction::Idle,
+                    Err(error) => machine::Transaction::Violation(error),
+                }
+            }
+        };
         assert!(matches!(
             turn,
             machine::Transaction::Committed { after: actual, .. } if actual == after
@@ -224,11 +241,7 @@ fn rejects_output_after_finish_before_admission() {
         body: false,
     });
     assert!(matches!(
-        machine.transact(
-            Slice::new(&mut []).reborrow(),
-            &mut Vec::new(),
-            Prefix::admit
-        ),
+        commit(machine.prepare(Slice::new(&mut []).stage(), &mut Vec::new())),
         machine::Transaction::Committed { .. }
     ));
     let machine::Access::Vacant(input) = machine.input() else {
@@ -238,9 +251,7 @@ fn rejects_output_after_finish_before_admission() {
     let mut bytes = [0; 2];
     let mut output = Slice::new(&mut bytes);
     output.write_byte(b'q').expect("prior prefix");
-    let turn = machine.transact::<(), ()>(output.reborrow(), &mut Vec::new(), |_| {
-        panic!("invalid prefix admitted")
-    });
+    let turn = commit(machine.prepare(output.stage(), &mut Vec::new()));
     assert!(matches!(
         turn,
         machine::Transaction::Violation(machine::Violation::OutputAfterFinish)
@@ -249,9 +260,7 @@ fn rejects_output_after_finish_before_admission() {
     assert_eq!(calls.get(), 1);
     assert!(matches!(machine.progress(), machine::Progress::Finished));
     assert!(matches!(
-        machine.transact::<(), ()>(Slice::new(&mut []).reborrow(), &mut Vec::new(), |_| panic!(
-            "retired callback"
-        )),
+        commit(machine.prepare(Slice::new(&mut []).stage(), &mut Vec::new())),
         machine::Transaction::Idle
     ));
 }
@@ -272,14 +281,19 @@ fn prefix_cannot_be_pending_or_blocked() {
         machine.finish(()).expect("input finish").0.commit();
         let mut bytes = [0];
         let mut output = Slice::new(&mut bytes);
-        let turn = machine.transact(output.reborrow(), &mut Vec::new(), |emit| {
-            let (payload, end, _) = emit.into_parts();
-            assert!(matches!(end, machine::End::FinishOutput));
-            match payload {
-                admit::Payload::Present { output, permit } => permit.pending::<(), ()>(output, ()),
-                admit::Payload::Vacant(permit) => permit.blocked::<(), ()>(()),
+        let turn = match machine.prepare(output.stage(), &mut Vec::new()) {
+            Ok(Some(emit)) => {
+                let (payload, end) = emit.into_parts();
+                assert!(matches!(end, machine::End::FinishOutput));
+                match payload {
+                    machine::Payload::Present { output, permit } =>
+                        permit.pending::<(), ()>(output, ()),
+                    machine::Payload::Vacant(permit) => permit.blocked::<(), ()>(()),
+                }
             }
-        });
+            Ok(None) => machine::Transaction::Idle,
+            Err(error) => machine::Transaction::Violation(error),
+        };
         assert!(matches!(
             turn,
             machine::Transaction::Violation(machine::Violation::PrefixPending)
@@ -291,11 +305,7 @@ fn prefix_cannot_be_pending_or_blocked() {
         assert!(matches!(machine.progress(), machine::Progress::Finished));
         machine.retire();
         assert!(matches!(
-            machine.transact::<(), ()>(
-                Slice::new(&mut []).reborrow(),
-                &mut Vec::new(),
-                |_| panic!("retired callback")
-            ),
+            commit(machine.prepare(Slice::new(&mut []).stage(), &mut Vec::new())),
             machine::Transaction::Idle
         ));
     }

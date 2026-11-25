@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
     sync::Arc,
@@ -6,8 +7,12 @@ use std::{
 };
 
 use dope_tls::rustls::{self, ClientConnection, StreamOwned, pki_types::ServerName};
-use o3::base::marker::ThreadBound;
-use sark_h2::{ClientRole, conn::machine::Connection};
+use o3::{base::marker::ThreadBound, buffer::resident::bound};
+use sark_h2::{
+    ClientRole, conn::machine::Connection,
+    server::service::{Handler, Request},
+};
+use sark_http::payload::{fixed::Body, response::{Static, headers::Entry, status::Code}};
 
 pub const SEED: [u8; 32] = [11; 32];
 pub const RECORDS: usize = 65;
@@ -15,6 +20,26 @@ pub const CHUNK: [u8; 512] = [b'x'; 512];
 pub const BODY_LEN: usize = RECORDS * CHUNK.len();
 pub const PING: [u8; 8] = *b"retain65";
 pub const RESPONSE: &[u8] = b"retained";
+
+pub struct Retained<'a>(pub &'a Cell<usize>);
+
+impl Handler for Retained<'_> {
+    type Egress<'d> = bound::Unbounded;
+    type Output<'req, 'd> = Static<'d, [Entry<'req>; 0]>
+    where
+        Self: 'req,
+        'd: 'req;
+
+    fn handle<'req, 'd>(&'req self, request: Request<'req, 'd>) -> Self::Output<'req, 'd>
+    where
+        'd: 'req,
+    {
+        assert_eq!(request.body_len(), BODY_LEN);
+        assert!(request.body().segments().flatten().all(|byte| *byte == b'x'));
+        self.0.set(self.0.get() + 1);
+        Static::new(Code::OK, [], Body::new(RESPONSE))
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -140,4 +165,102 @@ pub fn padded(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     bytes.extend_from_slice(&[255, 0, 0, 0, 0, 0]);
     bytes.resize(16384, 0);
     Some(bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unexpected {
+    Response,
+    Open,
+    Wire,
+    Construction,
+    Output,
+    Input,
+}
+
+pub struct Diagnostic<'a>(pub &'a Cell<Result<usize, Unexpected>>);
+
+impl<'d> sark_h2::server::app::Response<
+    dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
+> for Diagnostic<'_> {
+    fn response(
+        &mut self,
+        _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
+        _: sark_h2::stream::Key,
+        _: &dyn std::fmt::Debug,
+    ) {
+        self.0.set(self.0.get().and(Err(Unexpected::Response)));
+    }
+}
+
+impl<'d> sark_h2::server::app::Diagnostic<
+    std::convert::Infallible,
+    dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
+> for Diagnostic<'_> {
+    fn diagnostic(
+        &mut self,
+        _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
+        cause: sark_h2::server::app::Error<std::convert::Infallible>,
+    ) {
+        assert!(matches!(
+            cause,
+            sark_h2::server::app::Error::Connection(
+                sark_h2::conn::Error::HeaderEncode(sark_h2::hpack::encode::fields::Error::List {
+                    used: 0, name: 7, value: 3, limit: 1,
+                })
+            )
+        ));
+        self.0.set(match self.0.get() {
+            Ok(count) => Ok(count + 1),
+            error @ Err(_) => error,
+        });
+    }
+}
+
+impl<'d> sark_h2::server::runtime::app::Fault<
+    'd,
+    dope_tls::tls::Tls<dope_tls::tls::roles::Server>,
+    std::convert::Infallible,
+    dope::core::driver::route::KeyTag<0>,
+    sark_h2::server::runtime::Build<o3::alloc::Error>,
+> for Diagnostic<'_> {
+    fn open<'w>(
+        &mut self,
+        _: dope::manifold::network::wire::open::Error<
+            'w, dope_tls::tls::Tls<dope_tls::tls::roles::Server>,
+        >,
+    ) where 'd: 'w {
+        self.0.set(self.0.get().and(Err(Unexpected::Open)));
+    }
+
+    fn wire<'w>(
+        &mut self,
+        _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
+        _: dope::manifold::network::wire::terminal::Error<
+            'w, dope_tls::tls::Tls<dope_tls::tls::roles::Server>,
+        >,
+    ) where 'd: 'w {
+        self.0.set(self.0.get().and(Err(Unexpected::Wire)));
+    }
+
+    fn construction(&mut self, _: sark_h2::server::runtime::Build<o3::alloc::Error>) {
+        self.0.set(self.0.get().and(Err(Unexpected::Construction)));
+    }
+
+    fn output(
+        &mut self,
+        _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
+        _: sark_h2::server::runtime::output::Failure,
+    ) {
+        self.0.set(self.0.get().and(Err(Unexpected::Output)));
+    }
+
+    fn failed(
+        &mut self,
+        _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
+        cause: sark_h2::server::app::Error<std::convert::Infallible>,
+    ) -> sark_h2::frame::numbers::ErrorCode {
+        let code = sark_h2::frame::numbers::ErrorCode::from(&cause);
+        self.0.set(self.0.get().and(Err(Unexpected::Input)));
+        code
+    }
 }

@@ -10,7 +10,7 @@ use common::client::{
 use dope_fiber::task::time::budget;
 use dope_test::harness::peer::TcpAcceptor;
 use sark_client::{Error, Safety, timeout};
-use sark_fiber::client::config::{Config, Stage};
+use sark_client::config::{Config, Stage};
 
 #[test]
 fn dispatch_before_submit() {
@@ -29,7 +29,9 @@ fn dispatch_before_submit() {
                         && error.elapsed() == budget::Elapsed::Limit));
                 assert_eq!(failure.attempt(), 1);
                 assert_eq!(failure.safety(), Safety::BeforeSubmit);
-            })
+            },
+                |cause| panic!("{cause:?}"),
+            )
             .expect("dispatch request execution");
         peer::empty(&mut acceptor).expect("no request bytes published");
     }

@@ -2,27 +2,15 @@
 
 use std::net::SocketAddr;
 
-use dope::core::driver::{
-    self, settings,
-    settings::{claim, errors},
-};
+use dope::core::driver::settings::{self, claim, errors};
 use dope_quic::{
     conn::life::options,
-    proto::datagram,
-    runtime::{
-        endpoint::{Endpoint, Run, config, owner::Owned, server},
-        mux::app,
-        receive, routing,
-    },
+    runtime::{endpoint::{config, server}, receive, routing},
     rustls::ServerConfig,
-    stream::Retain,
 };
-use o3::buffer::resident;
-use sark_core::manifold::task::app::Bind;
-use sark_http::payload::compress::dynamic::hash;
 
 use crate::manifold::server::{
-    Config, ConfigError, Handle, Handler, Mode, Setup, deadline, failure, rotation, startup,
+    Config, ConfigError, Setup, startup,
 };
 
 /// Validated H3 and QUIC startup authority for one driver route.
@@ -33,8 +21,8 @@ pub struct Plan<
     R: receive::Policy = receive::Retained,
     Q: routing::LocalRoute = routing::Plain,
 > {
-    endpoint: server::Plan<'g, ID, R, Q>,
-    config: Setup,
+    pub endpoint: server::Plan<'g, ID, R, Q>,
+    pub config: Setup,
 }
 
 impl<const ID: u8> Plan<'static, ID> {
@@ -61,58 +49,6 @@ impl<'g, const ID: u8, R: receive::Policy, Q: routing::LocalRoute> Plan<'g, ID, 
         Ok(Self {
             endpoint,
             config: Setup::try_new(app)?,
-        })
-    }
-
-    /// Binds caller-selected observation, lifetime, deadline and task policies once.
-    pub fn try_with<'pool, 'd, C, T, O, L, E, A>(
-        self,
-        router: T,
-        observer: O,
-        lifetime: L,
-        deadline: E,
-        tasks: A,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<
-        Endpoint<
-            'd,
-            ID,
-            Handler<'d, T::Runtime, O, L, E>,
-            R::Buffer<'d>,
-            Run<A, C>,
-            Owned<Q>,
-            datagram::Sealed<'pool>,
-        >,
-        startup::BindError<T::Error>,
-    >
-    where
-        'g: 'd,
-        T: Bind<'d, Target = Handle<'d, ID>>,
-        O: Mode<'d, ID> + failure::Packet,
-        L: rotation::Policy<'d>,
-        E: deadline::Policy<'d>,
-        R::Buffer<'d>: Retain<'d>,
-        A: app::Driver<
-                'd,
-                Handler<'d, T::Runtime, O, L, E>,
-                ID,
-                R::Buffer<'d>,
-                resident::Shared<'d>,
-            >,
-        C: app::Receipt<
-                'd,
-                Handler<'d, T::Runtime, O, L, E>,
-                ID,
-                R::Buffer<'d>,
-                resident::Shared<'d>,
-                A,
-            >,
-    {
-        let Self { endpoint, config } = self;
-        let seed = hash::Seed::new(driver.driver_ref().random_seed());
-        endpoint.bind_with::<C, _, _, _, _>(driver, |binding| {
-            Handler::try_bind(binding, router, config, observer, lifetime, deadline, seed)
-                .map(|handler| (handler, tasks))
         })
     }
 }

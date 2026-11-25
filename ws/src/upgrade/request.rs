@@ -1,24 +1,22 @@
 use sark_http::{
     field,
-    h1::{codec::decode::fields, field::Connection, framing},
+    h1::{field::Connection, framing},
     request::span::Span,
 };
 
 use crate::upgrade::{Error, Header, Key, Need, state};
 
 #[derive(Clone, Copy, Default)]
-pub struct Admission {
+pub struct Admission<T = Span> {
     upgrade: state::State,
     version: bool,
     key: Option<Key>,
-    origin: Option<Span>,
-    cookie: Option<Span>,
+    origin: Option<T>,
+    cookie: Option<T>,
 }
 
-impl<'input> fields::Sink<'input> for Admission {
-    type Error = Error;
-
-    fn push(&mut self, name: &'input [u8], value: &'input [u8]) -> Result<(), Self::Error> {
+impl<T: Copy> Admission<T> {
+    pub fn push(&mut self, name: &[u8], value: &[u8]) -> Result<(), Error> {
         if name.eq_ignore_ascii_case(b"upgrade") {
             self.upgrade.push(value)?;
         } else if name.eq_ignore_ascii_case(b"sec-websocket-version") {
@@ -42,30 +40,27 @@ impl<'input> fields::Sink<'input> for Admission {
         }
         Ok(())
     }
-}
 
-impl Admission {
-    /// Retains one admitted field's span into its unchanged request owner.
-    pub fn field(&mut self, name: &[u8], value: &[u8], span: Span) -> Result<(), Error> {
+    pub fn field(&mut self, name: &[u8], value: &[u8], source: T) -> Result<(), Error> {
         let (slot, header) = if name.eq_ignore_ascii_case(b"origin") {
             (&mut self.origin, Header::Origin)
         } else if name.eq_ignore_ascii_case(b"cookie") {
             (&mut self.cookie, Header::Cookie)
         } else {
-            return fields::Sink::push(self, name, value);
+            return self.push(name, value);
         };
-        if slot.replace(span).is_some() {
+        if slot.replace(source).is_some() {
             Err(Error::Duplicate(header))
         } else {
             Ok(())
         }
     }
 
-    pub const fn origin(&self) -> Option<Span> {
+    pub const fn origin(&self) -> Option<T> {
         self.origin
     }
 
-    pub const fn cookie(&self) -> Option<Span> {
+    pub const fn cookie(&self) -> Option<T> {
         self.cookie
     }
 
@@ -73,7 +68,7 @@ impl Admission {
         self,
         method: &[u8],
         target: &[u8],
-        wire: u8,
+        wire: super::Version,
         body: framing::RequestBody,
         conn: Connection,
         path: &[u8],
@@ -85,9 +80,7 @@ impl Admission {
                 want,
             });
         }
-        if wire != 1 {
-            return Err(Error::Version { actual: wire });
-        }
+        super::require_http11(wire)?;
         if !path.is_empty()
             && let Some((offset, actual, want)) = mismatch(target, path)
         {
@@ -132,3 +125,35 @@ fn mismatch(actual: &[u8], want: &[u8]) -> Option<(usize, Option<u8>, Option<u8>
 }
 
 const _: () = assert!(core::mem::size_of::<Admission>() <= 48);
+
+impl sark_http::h1::head::Admission for Admission {
+    type Input<'a> = &'a sark_http::h1::head::line::Request<'a>;
+    type Admitted = ([u8; 28], Option<Span>, Option<Span>);
+    type Error = Error;
+
+    const MAX_BYTES: usize = 16 * 1024;
+
+    fn field(&mut self, name: &[u8], value: &[u8], span: Span) -> Result<(), Error> {
+        Self::field(self, name, value, span)
+    }
+
+    fn finish<'a>(
+        self,
+        request: Self::Input<'a>,
+        fields: &sark_http::h1::head::request::Fields,
+        body: framing::RequestBody,
+    ) -> Result<Self::Admitted, Error> {
+        Ok((
+            self.finish(
+                request.method(),
+                request.target(),
+                request.version(),
+                body,
+                fields.routing.connection(),
+                b"",
+            )?,
+            self.origin(),
+            self.cookie(),
+        ))
+    }
+}

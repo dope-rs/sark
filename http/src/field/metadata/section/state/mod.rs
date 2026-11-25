@@ -417,16 +417,6 @@ impl<P: rules::Plan> Decoder<P> {
         }
     }
 
-    pub fn discard<A: rules::Push>(
-        &mut self,
-        known: head::Name,
-        field: record::View<'_>,
-        retained: &[u8],
-        scratch: &[u8],
-    ) {
-        self.core.check::<A>(known, field, retained, scratch);
-    }
-
     pub fn inspect<A: rules::Push>(
         &mut self,
         token: P::Inspect,

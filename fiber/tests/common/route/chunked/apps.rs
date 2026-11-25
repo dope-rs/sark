@@ -1,12 +1,8 @@
 use std::time::Duration;
 
-use dope::core::driver::schedule::clock::timer::Timer;
 use dope_test::harness::observe::VecCellExt as _;
-use o3::{
-    buffer::{segments, storage},
-    mem::rc,
-};
-use sark_core::request::{BindError, Head};
+use o3::buffer::{segments, storage};
+use sark_core::{request::raw, route::{Own, Schema}};
 use sark_fiber::request::BodyLen;
 use sark_http::{
     payload::response::{Body as _, status},
@@ -26,62 +22,30 @@ pub struct SegmentedReq {
 
 #[sark_fiber::request]
 pub struct WholeReq {
+    #[query("offset", default = "0")]
+    pub offset: usize,
     #[raw_body]
     pub payload: Shared,
 }
 
-#[derive(Debug)]
-pub enum WholeError {
-    Layout(request::Error),
-    Storage(storage::AllocError),
-    Bind(BindError),
-    Retain(rc::Error),
-}
-
 impl<'d> WholeReq<'d> {
-    pub fn try_builder(id: request::Id<'d>) -> Result<WholeReqTaskBuilder<'d>, WholeError> {
-        use sark_core::{
-            request::raw,
-            route::{Input, Own as _},
-        };
-        let head = try_head()?;
-        // SAFETY: WholeReq has no path or header fields, so both field sets are empty.
-        let parsed = unsafe { raw::Parsed::<_, WholeReq>::new(head, (), Default::default()) };
-        WholeReq::start_stream(parsed.with_id(id)).map_err(|error| match error {
-            Input::Params(error) | Input::Body(error) => match error {},
-            Input::Retain(error) => WholeError::Retain(error),
-        })
+    pub fn try_builder(id: request::Id<'d>) -> Result<
+        WholeReqTaskBuilder<'d>, <WholeReq<'static> as Own>::Error<'d>,
+    > {
+        let head = <<WholeReq<'static> as Schema>::Head as raw::Read<WholeReq<'static>>>
+            ::read::<storage::Shared>(Default::default());
+        WholeReq::start_stream(head, id)
     }
 }
 
 impl<'d> SegmentedReq<'d> {
-    pub fn try_builder(id: request::Id<'d>) -> Result<SegmentedReqTaskBuilder<'d>, WholeError> {
-        use sark_core::{
-            request::raw,
-            route::{Input, Own as _},
-        };
-        let head = try_head()?;
-        // SAFETY: SegmentedReq has no path or header fields, so both field sets are empty.
-        let parsed = unsafe { raw::Parsed::<_, SegmentedReq>::new(head, (), Default::default()) };
-        SegmentedReq::start_stream(parsed.with_id(id)).map_err(|error| match error {
-            Input::Params(error) | Input::Body(error) => match error {},
-            Input::Retain(error) => WholeError::Retain(error),
-        })
+    pub fn try_builder(id: request::Id<'d>) -> Result<
+        SegmentedReqTaskBuilder<'d>, <SegmentedReq<'static> as Own>::Error<'d>,
+    > {
+        let head = <<SegmentedReq<'static> as Schema>::Head as raw::Read<SegmentedReq<'static>>>
+            ::read::<storage::Shared>(Default::default());
+        SegmentedReq::start_stream(head, id)
     }
-}
-
-fn try_head() -> Result<Head<storage::Shared>, WholeError> {
-    use sark_http::request::{Form, Layout, Target, span::Span};
-
-    let path = Span::checked(0, 1)
-        .map_err(request::Error::Span)
-        .map_err(WholeError::Layout)?;
-    let target = Target::from_span(Form::Path, path).map_err(WholeError::Layout)?;
-    Head::bind(
-        storage::Shared::try_copy(b"/").map_err(WholeError::Storage)?,
-        Layout::new(target, None, Some(path)),
-    )
-    .map_err(WholeError::Bind)
 }
 
 #[sark_json::json(ordered)]
@@ -111,8 +75,8 @@ pub struct HeldReply<'d> {
     pub body: Bytes<'d>,
 }
 
-#[sark_fiber::handler(pub)]
-fn sync_segments<'state>(request: SegmentedReq, state: &State<'state>) -> Borrowed<'req, 'd> {
+#[sark_fiber::handler]
+pub fn sync_segments<'state>(request: SegmentedReq, state: &State<'state>) -> Borrowed<'req, 'd> {
     if request.payload.count() != segments::Count::TWO
         || request.payload.segment(0) != Some(b"abc".as_slice())
         || request.payload.segment(1) != Some(b"defg".as_slice())
@@ -131,8 +95,8 @@ fn sync_segments<'state>(request: SegmentedReq, state: &State<'state>) -> Borrow
     }
 }
 
-#[sark_fiber::handler(pub)]
-async fn async_segments<'state>(
+#[sark_fiber::handler]
+pub async fn async_segments<'state>(
     request: SegmentedReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -167,8 +131,8 @@ async fn async_segments<'state>(
     }
 }
 
-#[sark_fiber::handler(pub)]
-async fn async_whole<'state>(
+#[sark_fiber::handler]
+pub async fn async_whole<'state>(
     request: WholeReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -182,8 +146,8 @@ async fn async_whole<'state>(
     }
 }
 
-#[sark_fiber::handler(pub)]
-async fn async_json<'d, 'state>(
+#[sark_fiber::handler]
+pub async fn async_json<'d, 'state>(
     request: JsonReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -197,8 +161,8 @@ async fn async_json<'d, 'state>(
     }
 }
 
-#[sark_fiber::handler(pub)]
-async fn async_discard<'state>(
+#[sark_fiber::handler]
+pub async fn async_discard<'state>(
     request: DiscardReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -210,34 +174,38 @@ async fn async_discard<'state>(
     }
 }
 
-#[sark_fiber::handler(pub)]
-fn discard(request: DiscardReq) -> OwnedReply {
+#[sark_fiber::handler]
+pub fn discard(request: DiscardReq) -> OwnedReply {
     OwnedReply {
         status: status::Code::OK,
         body: request.len.len().to_string().into_bytes(),
     }
 }
 
-#[sark_fiber::handler(pub)]
+#[sark_fiber::handler]
 #[max_body(super::wire::LARGE_BODY_LEN)]
-fn large_discard(_request: DiscardReq) -> OwnedReply {
+pub fn large_discard(_request: DiscardReq) -> OwnedReply {
     OwnedReply {
         status: status::Code::OK,
         body: vec![b'x'; super::wire::LARGE_BODY_LEN],
     }
 }
 
-#[sark_fiber::handler(pub)]
-fn fixed_echo(request: WholeReq) -> OwnedReply {
+#[sark_fiber::handler]
+pub fn fixed_echo(request: WholeReq) -> OwnedReply {
     OwnedReply {
         status: status::Code::OK,
-        body: request.payload.to_vec(),
+        body: request
+            .payload
+            .get(request.offset..)
+            .unwrap_or_default()
+            .to_vec(),
     }
 }
 
-#[sark_fiber::handler(pub)]
+#[sark_fiber::handler]
 #[max_body(5)]
-fn limited(request: DiscardReq) -> OwnedReply {
+pub fn limited(request: DiscardReq) -> OwnedReply {
     OwnedReply {
         status: status::Code::OK,
         body: request.len.len().to_string().into_bytes(),
@@ -248,15 +216,15 @@ sark_fiber::define_route! {
     pub ChunkedDispatch<'state>: State<'state> => {
         POST "/sync" => sync_segments,
         POST "/async/segments" => async(capacity = 8, body = segmented) async_segments,
-        POST "/async/contiguous" => async(capacity = 8, body = contiguous) async_whole,
+        POST "/async/contiguous" => request(query) async(capacity = 8, body = contiguous) async_whole,
         POST "/async/json" => async(capacity = 8, body = json) async_json,
         POST "/inspect" => request(header) async(capacity = 1, body = discarded) crate::common::route::glue::empty::inspect,
         POST "/async/discard" => async(capacity = 8, body = discarded) async_discard,
         POST "/discard" => discard,
         POST "/discard/large" => large_discard,
-        POST "/expect" => fixed_echo,
+        POST "/expect" => request(query) fixed_echo,
         POST "/limited" => limited,
         GET "/ping" => crate::common::route::body::ping,
-        POST "/public/expect" => fixed_echo,
+        POST "/public/expect" => request(query) fixed_echo,
     }
 }

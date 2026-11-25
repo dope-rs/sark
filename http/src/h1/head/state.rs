@@ -27,7 +27,7 @@ pub(super) trait Kind: Clone + Copy {
     ) -> Result<Self::Parts, ParseError<E>>;
 }
 
-/// Owner-free progress returned only after a successful parsing transition.
+/// Parsing progress without input ownership.
 #[derive(Clone)]
 pub(super) struct State<K: Kind> {
     phase: Phase<K>,
@@ -60,29 +60,27 @@ impl<K: Kind> State<K> {
         }
     }
 
-    pub(super) fn parse<'owner, E>(
-        self,
+    pub(super) fn read<'owner, E>(
+        &mut self,
         owner: &'owner [u8],
-        mut sink: impl FnMut(field::Entry<'owner>) -> Result<(), E>,
-    ) -> Result<(Self, Option<K::Parts>), ParseError<E>> {
-        let mut phase = self.phase;
+    ) -> Result<Option<field::Entry<'owner>>, ParseError<E>> {
         loop {
-            match &mut phase {
+            match &mut self.phase {
                 Phase::Start { kind, limit } => {
                     let bounded = owner.len().min(limit.bytes());
                     let progress = kind.start(&owner[..bounded])?;
                     match progress {
                         line::Progress::Complete(start) => {
-                            phase = Self::fields(start, *limit).phase;
+                            self.phase = Self::fields(start, *limit).phase;
                         }
                         line::Progress::Partial(cursor) => {
-                            phase = Phase::Line {
+                            self.phase = Phase::Line {
                                 kind: *kind,
                                 cursor,
                                 limit: *limit,
                             };
                             if owner.len() == bounded {
-                                break;
+                                return Ok(None);
                             }
                         }
                     }
@@ -95,15 +93,15 @@ impl<K: Kind> State<K> {
                     let (next, end) = cursor
                         .scan(owner, limit.bytes())
                         .map_err(ParseError::Boundary)?;
-                    *cursor = next;
                     let Some(prefix) = end else {
-                        break;
+                        *cursor = next;
+                        return Ok(None);
                     };
                     let progress = kind.start(prefix)?;
                     let line::Progress::Complete(start) = progress else {
                         return Err(ParseError::invalid());
                     };
-                    phase = Self::fields(start, *limit).phase;
+                    self.phase = Self::fields(start, *limit).phase;
                 }
                 Phase::Fields {
                     cursor,
@@ -112,40 +110,57 @@ impl<K: Kind> State<K> {
                     bytes,
                 } => {
                     let bounded = &owner[..owner.len().min(*bytes)];
-                    let progress = cursor.advance(bounded).map_err(ParseError::Field)?;
-                    let end = match progress {
-                        field::Progress::End(end) => end,
-                        field::Progress::Field(field) => {
-                            let next =
+                    let unread = match bounded.get(cursor.next()..) {
+                        Some(bytes) => bytes,
+                        None => &[],
+                    };
+                    let mut next = *cursor;
+                    match next.read(unread).map_err(ParseError::Field)? {
+                        field::Progress::Field(line) => {
+                            let token = bounded
+                                .get(line.start()..)
+                                .ok_or(ParseError::Field(field::syntax::Error::Invalid))?;
+                            let field = line.bind(token).map_err(ParseError::Field)?;
+                            let admitted =
                                 K::observe(start, *fields, &field).map_err(ParseError::Semantic)?;
-                            sink(field).map_err(ParseError::Sink)?;
-                            *fields = next;
-                            continue;
+                            *cursor = next;
+                            *fields = admitted;
+                            return Ok(Some(field));
                         }
                         field::Progress::More if owner.len() > *bytes => {
                             return Err(ParseError::too_large(owner.len(), *bytes));
                         }
-                        field::Progress::More => break,
-                    };
-                    let tail = Tail::new(K::fields(*start), end).map_err(ParseError::Boundary)?;
-                    phase = Phase::Done(K::finish(*fields, *start, tail)?);
-                    break;
+                        field::Progress::More => {
+                            *cursor = next;
+                            return Ok(None);
+                        }
+                        field::Progress::End(end) => {
+                            let tail =
+                                Tail::new(K::fields(*start), end).map_err(ParseError::Boundary)?;
+                            self.phase = Phase::Done(K::finish(*fields, *start, tail)?);
+                            return Ok(None);
+                        }
+                    }
                 }
-                Phase::Done(_) => break,
+                Phase::Done(_) => return Ok(None),
             }
         }
-        let parts = match phase {
+    }
+
+    pub(super) fn parts(&self) -> Option<K::Parts> {
+        match self.phase {
             Phase::Done(parts) => Some(parts),
             _ => None,
-        };
-        Ok((Self { phase }, parts))
+        }
     }
 
     pub(super) fn scan(
-        self,
+        mut self,
         owner: &[u8],
     ) -> Result<(Self, Option<K::Parts>), ParseError<Infallible>> {
-        self.parse(owner, |_| Ok(()))
+        while self.read::<Infallible>(owner)?.is_some() {}
+        let parts = self.parts();
+        Ok((self, parts))
     }
 
     pub(super) fn fields(start: K::Start, limit: Limit) -> Self {

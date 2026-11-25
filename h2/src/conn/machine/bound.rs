@@ -18,16 +18,14 @@ where
         self.write.is_drained()
     }
 
-    pub(crate) fn commit_with<W: write::Sink, T>(
+    pub(crate) fn commit<W: write::Sink, E: event::Receipt<C>>(
         self,
         prefix: &mut W,
-        evidence: impl FnOnce(crate::stream::Key, usize) -> T,
-    ) -> Result<event::Write<T, C>, W::Error> {
-        let Self { state, write: head } = self;
-        head.commit_to(prefix, |write, tail| {
-            let output = state.finish_write(write, |stream, bytes, _| evidence(stream, bytes));
-            state.flush_resets(tail);
-            output
-        })
+    ) -> Result<event::Write<E, C>, W::Error> {
+        let Self { state, write } = self;
+        let (write, mut tail) = write.commit_to(prefix)?;
+        let output = state.finish_write::<C, E>(write);
+        state.flush_resets(&mut tail);
+        Ok(output)
     }
 }

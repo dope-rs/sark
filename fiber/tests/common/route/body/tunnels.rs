@@ -1,14 +1,11 @@
-use dope::{
-    core::driver::{route::Identity, schedule::clock::timer::Timer},
-    manifold::network::listener::conn,
-    net::wire::{open, terminal},
-};
+use dope::core::driver::route::Identity;
+use dope::manifold::network::listener::conn;
+use dope::manifold::network::wire::{open, terminal};
 use dope_tls::tls::Tls;
-use o3::buffer::write::Slice;
-use o3::buffer::{resident, write::Sink as _};
+use o3::buffer::{resident, segments::Shape, write::{Slice, Sink as _}};
 use sark_core::duplex;
 use sark_h1::server::listener::failure::Policy;
-use sark_http::payload::{owned, response::status::Code};
+use sark_http::payload::response::status::Code;
 use sark_ws::{frame, server as ws};
 
 use crate::common::{retained, server};
@@ -29,7 +26,7 @@ pub struct Echo<'state> {
 impl<'d> duplex::Session<'d> for Echo<'_> {
     fn receive(
         &mut self,
-        input: owned::Segments<'d>,
+        input: Shape<resident::Shared<'d>>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {
@@ -73,8 +70,8 @@ impl<'d> duplex::Session<'d> for Echo<'_> {
 #[sark_fiber::request]
 pub struct Connect {}
 
-#[sark_fiber::duplex(pub)]
-fn echo<'state>(_: Connect, state: &'state State<'_>) -> Echo<'state> {
+#[sark_fiber::duplex]
+pub fn echo<'state>(_: Connect, state: &'state State<'_>) -> Echo<'state> {
     Echo {
         counters: state.counters,
         finish_output_on_input: state.finish_output_on_input,
@@ -126,8 +123,8 @@ impl Drop for Websocket<'_> {
     }
 }
 
-#[sark_fiber::duplex(pub)]
-fn websocket<'state>(_: Connect, state: &'state State<'_>) -> ws::Session<Websocket<'state>> {
+#[sark_fiber::duplex]
+pub fn websocket<'state>(_: Connect, state: &'state State<'_>) -> ws::Session<Websocket<'state>> {
     ws::Session::new(Websocket(state.counters), 16 * 1024, 16 * 1024)
 }
 
@@ -135,8 +132,8 @@ pub const WEBSOCKET_OPENING: &[u8] = b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection
 pub const WEBSOCKET_FRAMES: &[u8] = b"\x81\x84\0\0\0\0echo\x88\x80\0\0\0\0";
 pub const WEBSOCKET_REPLY: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x04echo\x88\x00";
 
-#[sark_fiber::handler(pub)]
-async fn wait<'state>(state: &State<'state>, timer: Timer<'_>) -> super::OwnedReply {
+#[sark_fiber::handler]
+pub async fn wait<'state>(state: &State<'state>, timer: Timer<'_>) -> super::OwnedReply {
     retained::State(&state.counters.timer_failures)
         .delay(timer, Duration::from_millis(50))
         .await;
@@ -148,6 +145,8 @@ async fn wait<'state>(state: &State<'state>, timer: Timer<'_>) -> super::OwnedRe
 
 sark_fiber::define_cleartext_route! {
     pub ConnectDispatch<'state>: State<'state> => {
+        GET "/ping" => super::ping,
+        GET "/no-date" => async(capacity = 1, body = discarded) crate::common::route::skip::no_date,
         CONNECT "*" => echo,
         WS "/ws" => websocket,
         GET "/wait" => async(capacity = 1, body = discarded) wait,

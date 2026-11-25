@@ -13,10 +13,9 @@ use common::client::{
 use dope_test::harness::{
     GUARD,
     peer::TcpAcceptor,
-    scenario::run::{self, Task as _},
 };
 use sark_client::{Error, RequestError, Safety, protocol::redirect};
-use sark_fiber::client::config::Config;
+use sark_client::config::Config;
 use sark_http::{method::Known, payload::response::status};
 
 const TO_B: &[u8] =
@@ -50,7 +49,9 @@ fn follows_same_origin_redirects() {
         let path = routes[0].0;
         peer::with_get(routes, MISSING, |addr| {
             for flavor in FLAVORS {
-                let response = flavor.get(addr, path).collect();
+                let response = flavor.get(addr, path).collect(
+                    |cause| panic!("{cause:?}"),
+                );
                 assert_eq!(response.status(), status::Code::OK, "{path}");
                 assert_eq!(response.body().as_slice(), expected, "{path}");
             }
@@ -72,7 +73,9 @@ fn redirect_loop_rejected() {
                         failure.cause(),
                         Error::Redirect(redirect::Error::Loop)
                     ));
-                })
+                },
+                    |cause| panic!("{cause:?}"),
+                )
                 .expect("HTTP request execution");
         }
     });
@@ -92,7 +95,9 @@ fn rejects_cross_origin() {
                     failure.cause(),
                     Error::Request(RequestError::CrossOrigin)
                 ));
-            })
+            },
+                |cause| panic!("{cause:?}"),
+            )
             .expect("HTTP request execution");
     });
 }
@@ -103,13 +108,15 @@ fn accepts_terminal_304() {
         let mut acceptor =
             TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("terminal listener");
         let addr = acceptor.local_addr().expect("listener address");
-        let (served, ()) = run::Entry(move || {
+        let (served, ()) = dope::core::platform::thread::raw::scope(move || {
             let response = flavor
                 .get(addr, "/start")
-                .collect();
+                .collect(
+                    |cause| panic!("{cause:?}"),
+                );
             assert_eq!(response.status(), status::Code::NOT_MODIFIED);
-        })
-        .with(|| {
+        }, dope::runtime::process::STACK, |join| {
+            let result = (|| {
             let accepted = acceptor.accept_for(GUARD)?.expect("terminal connection");
             accepted.read_wait(Some(GUARD))?;
             accepted.write_wait(Some(GUARD))?;
@@ -119,6 +126,8 @@ fn accepts_terminal_304() {
             assert_eq!(request.target(), "/start");
             conn.write_all(TERMINAL)?;
             peer::closed(&mut conn)
+        })();
+            (result, join.finish())
         })
         .expect("client worker");
         served.expect("terminal connection closes");
@@ -149,7 +158,7 @@ fn preserves_method_policy() {
             let mut acceptor =
                 TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("policy listener");
             let addr = acceptor.local_addr().expect("listener address");
-            let (served, ()) = run::Entry(move || {
+            let (served, ()) = dope::core::platform::thread::raw::scope(move || {
                 let response = Request::new(
                     flavor,
                     addr,
@@ -159,10 +168,12 @@ fn preserves_method_policy() {
                     &headers,
                     b"payload",
                 )
-                .collect();
+                .collect(
+                    |cause| panic!("{cause:?}"),
+                );
                 assert_eq!(response.status(), status::Code::OK);
-            })
-            .with(|| {
+            }, dope::runtime::process::STACK, |join| {
+                let result = (|| {
                 let first_reply = format!("HTTP/1.1 {status} Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
                 let mut count = 0;
                 loop {
@@ -198,6 +209,8 @@ fn preserves_method_policy() {
                         }
                     }
                 }
+            })();
+                (result, join.finish())
             })
             .expect("client worker");
             served.expect("redirect policy must finish");

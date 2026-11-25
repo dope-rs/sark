@@ -5,7 +5,7 @@ use dope::{
     runtime::executor::{self, session},
 };
 use dope_fiber::{BlockOn, task::done};
-use sark_fiber::client::{Ready, Request, config::Config};
+use sark_client::{Ready, Request, config::Config};
 use sark_http::method::Method;
 
 use crate::common::client::{
@@ -67,6 +67,7 @@ impl Flavor {
         first: &[&str],
         second: &[&str],
         gap: Option<Duration>,
+        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<Vec<u16>, Error> {
         match self {
             Self::Fixed => pools::Plan::new(addr, config, capacity.get(), 1)
@@ -85,6 +86,7 @@ impl Flavor {
                         Ok(codes)
                     },
                     assert_shutdown,
+                    terminal,
                 )
                 .map_err(Error::Fixed)?,
             Self::OnDemand => origins::Plan::new(config, 1, 1, 1)
@@ -102,6 +104,7 @@ impl Flavor {
                         Ok(codes)
                     },
                     assert_shutdown,
+                    terminal,
                 )
                 .map_err(Error::Dynamic)?,
         }
@@ -113,6 +116,7 @@ impl Flavor {
         addr: SocketAddr,
         config: Config,
         gap: Duration,
+        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<[u16; 2], Error> {
         let offset = Duration::from_millis(1);
         match self {
@@ -129,6 +133,7 @@ impl Flavor {
                         timed_pair(&mut app.app, &app.handle, app.start, gap)
                     },
                     assert_shutdown,
+                    terminal,
                 )
                 .map_err(Error::Fixed)?,
             Self::OnDemand => origins::Plan::new(config, 1, 1, 1)
@@ -137,6 +142,7 @@ impl Flavor {
                     offset,
                     |mut app| timed_pair(&mut app.app, &app.handle, app.start, gap),
                     assert_shutdown,
+                    terminal,
                 )
                 .map_err(Error::Dynamic)?,
         }

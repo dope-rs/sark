@@ -8,7 +8,7 @@ use common::{
 };
 use sark_h2::conn::event::Event;
 
-use crate::common::headers::entry;
+use crate::common::headers;
 pub mod common;
 
 use sark_core::manifold::stream::Boundary;
@@ -24,7 +24,7 @@ use sark_h2::{
     stream,
     stream::Id,
 };
-use sark_http::field::{self, metadata::map::record::Entry};
+use sark_http::field::metadata::map::record::Entry;
 
 use crate::common::protocol::session::Authority;
 
@@ -44,15 +44,7 @@ fn accepts_push_before_ack() {
 
     conn.streams()
         .headers()
-        .request(
-            [
-                field::literal!(entry(b":method", b"GET")),
-                field::literal!(entry(b":scheme", b"http")),
-                field::literal!(entry(b":path", b"/")),
-                field::literal!(entry(b":authority", b"x")),
-            ],
-            Boundary::End,
-        )
+        .request(headers::GET, Boundary::End)
         .expect("protocol scenario precondition");
     conn.transfer().drain(usize::MAX);
     let block = Fields::new(&[
@@ -111,15 +103,7 @@ fn rejects_push_after_ack() {
 
     conn.streams()
         .headers()
-        .request(
-            [
-                field::literal!(entry(b":method", b"GET")),
-                field::literal!(entry(b":scheme", b"http")),
-                field::literal!(entry(b":path", b"/")),
-                field::literal!(entry(b":authority", b"x")),
-            ],
-            Boundary::End,
-        )
+        .request(headers::GET, Boundary::End)
         .expect("protocol scenario precondition");
     conn.transfer().drain(usize::MAX);
     let block = Fields::new(&[
@@ -164,15 +148,7 @@ fn push_respects_capacity() {
         .expect("protocol fixture");
     conn.streams()
         .headers()
-        .request(
-            [
-                field::literal!(entry(b":method", b"GET")),
-                field::literal!(entry(b":scheme", b"http")),
-                field::literal!(entry(b":path", b"/")),
-                field::literal!(entry(b":authority", b"x")),
-            ],
-            Boundary::End,
-        )
+        .request(headers::GET, Boundary::End)
         .expect("protocol scenario precondition");
     conn.transfer().drain(usize::MAX);
 

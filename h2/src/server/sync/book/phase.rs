@@ -1,29 +1,19 @@
-use sark_core::{
-    body::Body,
-    decode::{self, exec, request},
-};
-use sark_http::payload::owned;
+use sark_core::{decode, manifold::schedule};
+use sark_http::payload::response::status::Code;
 
-use crate::server::{payload, response, state::exchange::Deferred, sync::book::Delayed};
+use crate::{server::{response, sync::book::{Delayed, Receiving}}, stream};
 
-pub(in crate::server::sync) enum Phase<'d, R: decode::Decode> {
+pub(super) const BODY: u8 = 4;
+
+#[repr(u8)]
+pub(in crate::server::sync) enum Phase<'d, R: decode::Decode<'d>> {
     Routed(Delayed<'d, R>),
-    Request(request::Admitted<exec::Sync, R::Prepared, Body<owned::Segments<'d>>>),
-    Status(response::Status),
+    Request(sark_core::decode::state::Ready<'d, R::Prepared>),
+    Status(Code),
     Head(response::Head<'d>),
+    Body(response::Pending<'d>) = BODY,
+    Receiving(Receiving<'d, R>),
 }
 
-impl<'d, R: decode::Decode> Phase<'d, R>
-where
-    Delayed<'d, R>: Deferred<'d, R::Prepared, R::Routes>,
-{
-    pub(super) fn try_finish(self) -> (Self, Option<Result<(), payload::Error>>) {
-        match self {
-            Self::Routed(routed) => match Deferred::try_finish(routed) {
-                Ok(routed) => (Self::Routed(routed), Some(Ok(()))),
-                Err((error, routed)) => (Self::Routed(routed), Some(Err(error))),
-            },
-            phase => (phase, None),
-        }
-    }
-}
+pub(super) type Entry<'a, 'd, R> = schedule::Entry<'a, stream::Key, Phase<'d, R>>;
+pub(super) type Vacancy<'a, 'd, R> = schedule::Vacancy<'a, stream::Key, Phase<'d, R>>;

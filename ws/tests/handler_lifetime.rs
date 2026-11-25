@@ -4,13 +4,15 @@ use std::{
 };
 
 use dope::{
-    core::{driver::settings, io::socket::Backlog},
+    core::{driver::{route::KeyTag, settings::{self, claim::Needs}}, io::socket::Backlog},
     manifold,
-    manifold::{app::env::quota, timing},
-    runtime::topology,
+    manifold::{app::{env::quota, receive}, network::listener::topology::Layout, timing},
 };
 use dope_test::alloc::Tracker;
-use sark_ws::server::{Config, Message, Plan};
+use sark_ws::server::Config;
+
+pub mod common;
+use common::app::Reader;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -22,7 +24,7 @@ fn plan_borrows_handler() {
     let mut path = String::with_capacity(32);
     path.push('/');
     let layout = {
-        let prepared = Plan::new(Config {
+        let config = Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             max_connections: 1,
             per_ip: Some(quota::PerIp::fixed::<1>()),
@@ -30,33 +32,22 @@ fn plan_borrows_handler() {
             path,
             max_frame_payload: 1024,
             max_message_size: 16 * 1024 * 1024,
-        });
-        assert!(prepared.is_ok(), "nonzero connection capacity");
-        let prepared = prepared.expect("nonzero connection capacity");
+        };
         let (root, allocs) = Tracker::usage(|| {
             Tracker::fail_after(0, || {
-                prepared.with_reader(
-                    |message| {
-                        let bytes = match message {
-                            Message::Text(text) => text.len(),
-                            Message::Binary(bytes) => bytes.len(),
-                        };
-                        count.set(bytes);
-                    },
-                    |error| failures.borrow_mut().push(error),
-                )
+                config.prepare(Reader {
+                    messages: &count,
+                    failures: &failures,
+                })
             })
         });
         assert_eq!(allocs, (0, 0));
-        let planned = topology::Plan::new((), root).for_install::<timing::Throughput>();
-        assert!(
-            planned.is_ok(),
-            "listener resources fit the throughput profile"
-        );
-        let plan = planned.expect("listener resources fit the throughput profile");
-
+        let (config, _app) = root.expect("nonzero connection capacity");
+        let layout = Needs::from_tree(&Layout::<KeyTag<0>, receive::Coupled>::new(config.connections()))
+            .and_then(|needs| needs.resolve::<timing::Throughput>())
+            .expect("listener resources fit the throughput profile");
         assert_eq!(count.get(), 0);
-        plan.layout()
+        layout
     };
     assert!(
         (layout.queue_layout()) == (<manifold::timing::Throughput as settings::Profile>::QUEUES)

@@ -163,15 +163,11 @@ fn insertion_schedules_data() {
 #[test]
 fn reject_before_build() {
     let mut run = Runtime::<Handle, usize, Blocked>::try_new().expect("bounded runtime fixture");
-    assert!(matches!(run.try_store(Handle::key(0), || 7), Ok(())));
-    let mut made = 0;
+    run.try_vacant(Handle::key(0)).ok().expect("vacant owner").store(7, None);
     for index in [0, 1, 4] {
         let error = run
-            .try_store(Handle::key(index), || {
-                made += 1;
-                11
-            })
-            .expect_err("reject the unavailable storage position");
+            .try_vacant(Handle::key(index))
+            .err().expect("reject the unavailable storage position");
         assert!(match error {
             schedule::Insert::Occupied {
                 stream,
@@ -192,22 +188,15 @@ fn reject_before_build() {
             } => index == 4 && stream == Handle::key(4) && (actual, capacity) == (4, 4),
         });
     }
-    assert_eq!(made, 0);
     assert_eq!(run.get(Handle::key(0)), Some(&7));
 }
 
 #[test]
 fn store_idle_without_alloc() {
     let mut run = Runtime::<Handle, usize, Blocked>::try_new().expect("bounded runtime fixture");
-    let mut made = 0;
-    let (result, allocs) = Tracker::count(|| {
-        run.try_store(Handle::key(0), || {
-            made += 1;
-            7
-        })
+    let ((), allocs) = Tracker::count(|| {
+        run.try_vacant(Handle::key(0)).ok().expect("vacant owner").store(7, None);
     });
-    assert!(matches!(result, Ok(())));
-    assert_eq!(made, 1);
     assert_eq!(allocs, 0);
     assert!(!run.has_runnable());
     assert!(!run.has_work());

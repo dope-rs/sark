@@ -1,323 +1,735 @@
-use crate::{
-    app::{
-        inputs,
-        serve::{
-            self, handle,
-            handle::h1::{admit, terminal, types},
-        },
-    },
-    macros::tokens::local,
-    runtime::paths::Paths,
-};
+use proc_macro2::TokenStream;
+use quote::quote;
 
-pub(super) fn complete(
-    index: usize,
-    generics: &crate::types::Generics,
-) -> proc_macro2::TokenStream {
-    let [n_shead, v_turn, v_prior, v_date] =
-        generics.locals(["__sark_head", "turn", "prior", "date"]);
-    let method = quote::format_ident!("__complete_head_{index}");
-    quote::quote! {
-        Self::#method(#n_shead, #v_date, #v_turn, #v_prior)
+use crate::{runtime::paths::Paths, types::Generics};
+
+pub(super) fn line_type(
+    paths: &Paths,
+    request: &TokenStream,
+    line_required: bool,
+) -> TokenStream {
+    let core = &paths.core;
+    let h1 = &paths.h1;
+    let http = &paths.http;
+    if line_required {
+        quote!(#h1::wire::head::Source)
+    } else {
+        quote!(
+            <<#request as #core::route::Schema>::Query
+                as #core::route::field::query::Fields<#request>>::Input<
+                    #h1::wire::head::Source,
+                    #http::h1::head::line::Parts
+                >
+        )
     }
 }
 
-pub(super) fn start(
+pub(super) fn projection(
     paths: &Paths,
-    ctx: &handle::Context<'_, '_, '_>,
-    h1: &handle::H1Plan<'_, '_>,
-    index: usize,
-    parts: proc_macro2::TokenStream,
-    owned: bool,
-) -> proc_macro2::TokenStream {
-    use quote::quote;
-    let spec = ctx.plan.spec;
-    let symbols = &spec.state_generics;
-    let [n_raw, n_shead, v_turn] = symbols.locals(["__raw", "__sark_head", "turn"]);
-    let [v_error, v_parsed] = symbols.locals(["error", "parsed"]);
-    let [v_result, v_wait] = symbols.locals(["outcome", "pending"]);
-    let ns_core = &paths.core;
-    let ns_h1 = &paths.h1;
+    request: &TokenStream,
+    upgrade: bool,
+) -> TokenStream {
+    let core = &paths.core;
+    if upgrade {
+        quote!(#core::request::raw::Wire)
+    } else {
+        quote!(<#request as #core::route::Schema>::Head)
+    }
+}
 
-    let route = &ctx.plan.entries[index].entry.route;
-    let operation = h1.operations[index];
-    let heads = &h1.head;
-    let head = &ctx.plan.entries[operation].prepared;
-    let complete = complete(operation, symbols);
-    let parsed = if owned {
-        quote!(#v_parsed)
-    } else {
-        quote!(&#v_parsed)
-    };
-    let found = if spec.route_plan.has_params(index) {
-        quote! {{
-            let #n_raw = <<<#route as #ns_core::route::Spec>::Request
-                as #ns_core::route::Schema>::RawParams
-                as #ns_core::route::Params>::from_match(#parts);
-            // SAFETY: these captures matched this route against this unchanged head.
-            unsafe { #ns_h1::wire::parsing::raw::Bound::<_, #route>::new(#parsed, #n_raw) }
-        }}
-    } else {
-        quote!(#ns_h1::wire::parsing::raw::Bound::<_, #route>::empty(#parsed))
-    };
-    let (start, binding, finish) = if owned {
-        (
-            quote!(#ns_h1::wire::parsing::framing::PendingHead::try_start(#found, |#n_shead| #complete)),
-            &v_result,
-            quote!(#v_result),
-        )
-    } else {
-        (
-            quote!(#ns_h1::wire::parsing::framing::Head::start(#found)),
-            &n_shead,
-            complete,
-        )
-    };
+pub(super) fn storage(
+    paths: &Paths,
+    request: &TokenStream,
+    line: &TokenStream,
+    projection: &TokenStream,
+) -> TokenStream {
+    let h1 = &paths.h1;
+    quote!(<#projection as #h1::wire::head::Storage<#request, #line>>)
+}
+
+pub(super) fn ty(
+    paths: &Paths,
+    name: &TokenStream,
+    request: &TokenStream,
+    storage: &TokenStream,
+    admission: &TokenStream,
+) -> TokenStream {
+    let core = &paths.core;
+    let http = &paths.http;
+    quote!(
+        #name<
+            #storage::Source,
+            #storage::Token,
+            <#request as #http::request::Fields>::RawHeaders,
+            #admission,
+            <#request as #core::route::Schema>::RawParams,
+            #http::field::head::Flags
+        >
+    )
+}
+
+// The fragments below are inserted into the one generated request arm.
+// Error/More/End fragments are code-generation tokens, not runtime callables.
+pub(super) fn fresh(
+    paths: &Paths,
+    names: &Generics,
+    request: &TokenStream,
+    storage: &TokenStream,
+    admission_ty: &TokenStream,
+    negotiate: &TokenStream,
+    more: TokenStream,
+    failed: TokenStream,
+    complete: TokenStream,
+) -> TokenStream {
+    let h1 = &paths.h1;
+    let http = &paths.http;
+    let head_error = quote!(#http::h1::head::Error::<
+        <#request as #http::request::Fields>::Error,
+        <#admission_ty as #http::h1::head::Admission>::Error
+    >);
+    let [input, line, raw, admission, canonical, flags, cursor, source, token, end, error] =
+        names.locals(["input", "line", "raw", "admission", "canonical", "flags",
+            "cursor", "source", "token", "end", "error"]);
+    let [capacity, method] = names.locals(["capacity", "method"]);
     quote! {
-        return match #start {
-            ::core::result::Result::Ok(::core::ops::ControlFlow::Continue(#binding)) => #finish,
-            ::core::result::Result::Ok(::core::ops::ControlFlow::Break(#v_wait)) => {
-                #v_turn.await_head(#heads::#head(#v_wait))
-            }
-            ::core::result::Result::Err(#v_error) => #v_turn.reject_head(#v_error.into_rejection()),
-        };
-    }
-}
-
-pub(super) fn methods<'view, 'source, 'spec>(
-    paths: &Paths,
-    ctx: &handle::Context<'view, 'source, 'spec>,
-    h1: &handle::H1Plan<'source, 'spec>,
-    types: &types::Types<'_>,
-) -> proc_macro2::TokenStream {
-    use quote::quote;
-    let [f_state, f_life, f_gzip] = ["state", "lifecycle", "gzip"].map(local);
-    let [f_ids, f_time, f_makers, f_tasks] = ["ids", "timer", "task_producers", "tasks"].map(local);
-    let symbols = &ctx.plan.spec.state_generics;
-    let [n_shead, v_conn] = symbols.locals(["__sark_head", "conn"]);
-    let [v_link, v_date] = symbols.locals(["connection", "date"]);
-    let [v_state, v_this, v_write] = symbols.locals(["state", "this", "write"]);
-    let [v_expect, v_make] = symbols.locals(["expectation", "producer"]);
-    let [v_sess, v_timer, v_value] = symbols.locals(["session", "timer", "value"]);
-    let [n_id, n_resp, n_seq, n_tasks] =
-        symbols.locals(["__id", "__response", "__sark_id", "__tasks"]);
-    let [v_exch, v_result, v_wait] = symbols.locals(["exchange", "outcome", "pending"]);
-    let l_env = symbols.lifetime("env");
-    let [v_turn, v_prior, v_used, v_reply] = symbols.locals(["turn", "prior", "used", "reply"]);
-    let ns_core = &paths.core;
-    let ns_fiber = &paths.fiber;
-    let ns_h1 = &paths.h1;
-    let ns_http = &paths.http;
-    let state = ctx.plan.spec.state.ty();
-    let wait = &types.protocol.connections.pending;
-    let policy = &types.protocol.transition_policy;
-    let continuation = &h1.continuation;
-    let pending = &h1.route;
-    let runtime = &types.routing.runtime;
-    let open = terminal::open(paths, symbols);
-    let [head_lt, req_lt] = symbols.lives(["__sark_head", "__sark_request"]);
-    let methods = h1.heads().map(|(index, plan)| {
-        let method = quote::format_ident!("__complete_head_{index}");
-        let route = &plan.entry.route;
-        let head = &plan.prepared;
-        let admission = plan
-            .entry
-            .upgrade
-            .then(|| quote!(, #ns_h1::route::duplex::Upgrade));
-        let guard = terminal::guard(paths, symbols, plan.entry, state);
-        let write = (plan.entry.upgrade || guard.is_some() || matches!(plan.mode, serve::Mode::Sync | serve::Mode::Stream { .. }))
-            .then(|| quote!(let #v_write = #v_turn.output.reborrow();));
-        let context = (guard.is_some() || matches!(plan.mode, serve::Mode::Sync))
-            .then(|| quote!(let #n_resp = #n_shead.response();));
-        let body = if plan.entry.upgrade {
-            quote!(match #v_wait {})
-        } else {
-            quote! {
-                #v_turn.await_body(
-                    #v_state, #v_expect, #continuation {
-                        exchange: #v_exch,
-                        route: #pending::#head(#v_wait),
-                    }, #v_prior,
-                )
+        let mut #raw = <#request as #http::request::Fields>::RawHeaders::default();
+        let mut #admission = <#admission_ty as ::core::default::Default>::default();
+        let mut #canonical = #http::h1::head::request::Fields::default();
+        let mut #flags = #http::field::head::Flags::default();
+        let mut #cursor = match #http::h1::field::Cursor::after(&#line, 128) {
+            ::core::result::Result::Ok(cursor) => cursor,
+            ::core::result::Result::Err(cause) => {
+                let #error = #head_error::Syntax(cause);
+                #failed
             }
         };
-        let (prepare, invoke) = match &plan.mode {
-            serve::Mode::Duplex { family } => {
-                let wrap = h1.duplex.wrap(*family, false, quote!(#v_sess));
-                let (method, write) = if plan.entry.upgrade {
-                    (
-                        quote!(upgrade_websocket::<#route, #state, _, _>),
-                        quote!(#v_write,),
+        let #method = #h1::wire::head::method(&#line);
+        match #http::h1::field::read::<#request, #admission_ty, { #negotiate }>(
+            &mut #raw, &mut #admission, &mut #canonical, &mut #flags,
+            &mut #cursor, #input.as_slice(), #line.version(),
+        ) {
+            ::core::result::Result::Err(#error) => { #failed }
+            ::core::result::Result::Ok(::core::option::Option::None) => {
+                let #capacity = match ::core::num::NonZero::new(#input.as_slice().len()) {
+                    ::core::option::Option::Some(capacity) => capacity,
+                    ::core::option::Option::None => ::core::num::NonZero::<usize>::MIN,
+                };
+                let #source = match #storage::capture(#line, #capacity) {
+                    ::core::result::Result::Ok(source) => source,
+                    ::core::result::Result::Err(cause) => {
+                        ::core::mem::drop(#admission);
+                        let #error = #head_error::from(cause);
+                        #failed
+                    }
+                };
+                let mut #token = <#storage::Token as ::core::default::Default>::default();
+                if let ::core::result::Result::Err(#error) =
+                    #storage::pending::<<#admission_ty as #http::h1::head::Admission>::Error>(
+                        &mut #token, #input.as_slice(), 0, #cursor.field_start(),
                     )
-                } else {
-                    (quote!(dispatch_connect::<#route, #state, _, _>), quote!())
-                };
-                (
-                    quote!(),
-                    quote! {
-                        #v_conn.#method(
-                            #n_shead,
-                            #v_state,
-                            #write
-                            |#v_sess| #wrap,
-                            #ns_core::life::Mode::body(#v_this.#f_life, #v_exch),
-                        )
-                    },
-                )
-            }
-            serve::Mode::Sync => {
-                let args = quote!(&mut #v_value, #v_state, #ns_h1::wire::output::Egress::new(#v_write, #v_date, #n_resp), #v_this.#f_gzip);
-                let (frame, complete, pending) = if plan.empty_sync() {
-                    (quote!(#n_shead.sync_empty(#args)), quote!((#v_used, #v_reply)), None)
-                } else {
-                    (
-                        quote!(#n_shead.sync(&mut #v_conn.ingress, #args)),
-                        quote!(#ns_h1::wire::parsing::framing::Progress::Complete((#v_used, #v_reply))),
-                        Some(quote! {
-                            ::core::result::Result::Ok(#ns_h1::wire::parsing::framing::Progress::Pending(#v_wait)) => {
-                                let (#v_state, #v_expect, #v_wait) = #v_wait.retain(&mut #v_conn.ingress, #v_value);
-                                return #body;
-                            }
-                        }),
-                    )
-                };
-                (quote!(), quote! {{
-                    let mut #v_value = #ns_core::life::Mode::body(#v_this.#f_life, #v_exch);
-                    match #frame {
-                        ::core::result::Result::Ok(#complete) => {
-                            ::core::mem::drop(#v_value);
-                            #v_reply.finish::<true, _, _>(#v_this.#f_life, #v_conn.async_state.session_mut(), #v_exch);
-                            return #v_turn.complete(#v_used, #v_reply, #n_resp.connection(), #v_prior);
-                        }
-                        #pending
-                        ::core::result::Result::Err(#v_result) => #v_result.into_rejection(),
-                    }
-                }})
-            }
-            serve::Mode::Fiber { task, fiber } => {
-                let task = serve::Task::new(plan, task);
-                let index = syn::Index::from(fiber.slot);
-                let source = admit::fiber(
-                    paths,
-                    ctx,
-                    task,
-                    runtime,
-                    quote!(#v_state),
-                    quote!(#v_timer),
-                    quote!(#v_make),
-                );
-                let feed = match fiber.body {
-                    inputs::Body::Discarded => {
-                        quote!(#ns_h1::route::task::Pending::<'d, #route>::try_discard)
-                    }
-                    inputs::Body::Json | inputs::Body::Segmented | inputs::Body::Contiguous => {
-                        quote!(#ns_h1::route::task::Pending::<'d, #route>::try_retain)
-                    }
-                };
-                (
-                    quote! {
-                        let #n_seq = match #v_this.#f_ids.try_next() {
-                            ::core::result::Result::Ok(#n_id) => #n_id,
-                            ::core::result::Result::Err(
-                                #ns_fiber::dope::core::driver::schedule::sequence::Exhausted,
-                            ) => {
-                                #open
-                                #ns_core::life::sequence::Mode::reject(
-                                    #v_this.#f_life,
-                                    #v_exch,
-                                );
-                                return #v_turn.close(#ns_http::h1::codec::canned::SERVICE_UNAVAILABLE);
-                            }
-                        };
-                    },
-                    quote! {
-                        {
-                            let mut #n_tasks = #v_this.#f_tasks.as_mut().scope();
-                            let #v_timer = <#ns_fiber::manifold::runtime::Direct as
-                                #ns_fiber::manifold::runtime::Runnable
-                            >::handle(#v_this.#f_time);
-                            let #v_make = #v_this.#f_makers.#index;
-                            #v_conn.dispatch_task::<#route, _, _, _>(
-                                #n_seq,
-                                #n_shead,
-                                #source,
-                                #feed,
-                                #ns_core::life::Mode::body(
-                                    #v_this.#f_life,
-                                    #v_exch,
-                                ),
-                            )
-                        }
-                    },
-                )
-            }
-            serve::Mode::Stream { task } => {
-                let task = serve::Task::new(plan, task);
-                let source = admit::stream(paths, ctx, task, runtime);
-                let invoke = quote! {
-                    {
-                        let mut #n_tasks = #v_this.#f_tasks.as_mut().scope();
-                        #v_conn.dispatch_stream::<#route, #state, _, _, _>(
-                            #n_shead,
-                            #v_state,
-                            #v_write,
-                            #v_date,
-                            #source,
-                            #ns_core::life::Mode::body(
-                                #v_this.#f_life,
-                                #v_exch,
-                            ),
-                        )
-                    }
-                };
-                (quote!(), invoke)
-            }
-        };
-        let invoke = if matches!(plan.mode, serve::Mode::Sync) || plan.entry.upgrade {
-            invoke
-        } else {
-            quote! {
-                match #invoke {
-                    #ns_h1::session::RouteOutcome::Outcome(#v_value) => #v_value,
-                    #ns_h1::session::RouteOutcome::AwaitBody { state: #v_state, expectation: #v_expect, pending: #v_wait } => return #body,
+                {
+                    ::core::mem::drop(#source);
+                    ::core::mem::drop(#token);
+                    ::core::mem::drop(#admission);
+                    #failed
                 }
+                #more
             }
-        };
-        let finish = if matches!(plan.mode, serve::Mode::Sync) {
-            quote! {
-                #ns_core::life::sequence::Mode::reject(#v_this.#f_life, #v_exch);
-                #v_turn.rejected(#v_result)
-            }
-        } else {
-            quote! {
-                #v_result.settle::<true, _, _>(#v_this.#f_life, #v_conn.async_state.session_mut(), #v_exch);
-                #v_turn.apply(#v_result, #v_prior)
-            }
-        };
-        quote! {
-            #[inline(always)]
-            fn #method<#head_lt, #req_lt>(
-                #n_shead: #ns_h1::wire::parsing::framing::Head<
-                    #head_lt, #req_lt, #route #admission,
-                >,
-                #v_date: &[::core::primitive::u8; 29],
-                #v_turn: &mut #ns_h1::session::Turn<'_, '_, 'd, #runtime, #wait, #policy, Self>,
-                #v_prior: ::core::primitive::usize,
-            ) -> #ns_h1::session::Flow {
-                let #v_conn = &mut *#v_turn.conn;
-                #write
-                let #v_this = #v_turn.router.as_mut().get_mut();
-                let #v_link = #v_this.id;
-                let mut #v_this = #v_this.app.as_mut().project();
-                let #v_state: &#l_env #state = *#v_this.#f_state;
-                #context
-                #prepare
-                #guard
-                #open
-                let #v_result = #invoke;
-                #finish
+            ::core::result::Result::Ok(::core::option::Option::Some(#end)) => {
+                #complete
             }
         }
-    });
-    quote!(#(#methods)*)
+    }
+}
+
+pub(super) fn initialize(
+    names: &Generics,
+    header: &TokenStream,
+) -> TokenStream {
+    let [source, token, raw, admission, canonical, flags, cursor, params, method] =
+        names.locals(["source", "token", "raw", "admission", "canonical", "flags",
+            "cursor", "params", "method"]);
+    quote!(#header {
+        source: #source, token: #token, raw: #raw, admission: #admission,
+        canonical: #canonical, flags: #flags, cursor: #cursor,
+        params: #params, method: #method,
+    })
+}
+
+pub(super) fn after_line(
+    names: &Generics,
+    storage: &TokenStream,
+    admission_ty: &TokenStream,
+    failed: TokenStream,
+    ready: TokenStream,
+) -> TokenStream {
+    let [source, params, header, error] = names.locals(["source", "params", "header", "error"]);
+    quote! {
+        let #header = match #storage::try_header::<#admission_ty>(#source, #params) {
+            Ok(header) => header,
+            Err(#error) => { #failed }
+        };
+        #ready
+    }
+}
+
+pub(super) fn resume(
+    names: &Generics,
+    storage: &TokenStream,
+    admission_ty: &TokenStream,
+    negotiate: &TokenStream,
+    more: TokenStream,
+    failed: TokenStream,
+    complete: TokenStream,
+) -> TokenStream {
+    let [input, header, base, end, error] =
+        names.locals(["input", "header", "base", "end", "error"]);
+    quote! {
+        let #base = #header.cursor.next();
+        match #storage::resume::<#admission_ty, { #negotiate }>(
+            #header, #input.as_slice(), #base,
+        ) {
+            Err(#error) => { #failed }
+            Ok(None) => { #more }
+            Ok(Some(#end)) => {
+                #input.consume_max(#end.wire_len().get() as usize - #base);
+                #complete
+            }
+        }
+    }
+}
+
+pub(super) fn take_fields(names: &Generics, header_ty: &TokenStream) -> TokenStream {
+    let [header, source, token, raw, admission, canonical, params, method] =
+        names.locals(["header", "source", "token", "raw", "admission", "canonical",
+            "params", "method"]);
+    quote! {
+        let #header_ty {
+            source: #source, token: #token, raw: mut #raw,
+            admission: #admission, canonical: #canonical,
+            flags: _, cursor: _, params: #params, method: #method,
+        } = #header;
+        ::core::mem::drop(#token);
+    }
+}
+
+pub(super) fn finish(
+    paths: &Paths,
+    names: &Generics,
+    request: &TokenStream,
+    admission_ty: &TokenStream,
+    metadata: TokenStream,
+    admission_input: TokenStream,
+    failed: TokenStream,
+    complete: TokenStream,
+) -> TokenStream {
+    let h1 = &paths.h1;
+    let http = &paths.http;
+    let head_error = quote!(#http::h1::head::Error::<
+        <#request as #http::request::Fields>::Error,
+        <#admission_ty as #http::h1::head::Admission>::Error
+    >);
+    let [parts, canonical, method, admission, admitted, layout, head_connection, response, body,
+        expectation, end, error, head_framing, head_len] =
+        names.locals(["parts", "canonical", "method", "admission", "admitted",
+            "layout", "head_connection", "response", "body", "expectation", "end", "error", "head_framing", "head_len"]);
+    quote! {
+        let #parts = #metadata;
+        let (#head_framing, #layout) = match #h1::wire::head::admit::<
+            <#request as #http::request::Fields>::Error,
+            <#admission_ty as #http::h1::head::Admission>::Error,
+        >(&#parts, &#canonical, #method) {
+            Ok(value) => value,
+            Err(#error) => { #failed }
+        };
+        let #head_connection = if #canonical.routing.connection().is_persistent(#parts.version()) {
+            #h1::wire::head::Connection::KeepAlive
+        } else {
+            #h1::wire::head::Connection::Close
+        };
+        let #body = #head_framing.body();
+        let #expectation = #head_framing.expectation();
+        let #admitted = match <#admission_ty as #http::h1::head::Admission>::finish(
+            #admission, #admission_input, &#canonical, #body
+        ) {
+            ::core::result::Result::Ok(value) => value,
+            ::core::result::Result::Err(cause) => {
+                let #error = #head_error::Admission(cause);
+                #failed
+            }
+        };
+        let #response = #h1::wire::response::Context::new(#method, #parts.version())
+            .with_connection(#head_connection)
+            .with_coding(#canonical.message.coding());
+        let #head_len = #end.wire_len();
+        #complete
+    }
+}
+
+pub(super) fn query(
+    paths: &Paths,
+    names: &Generics,
+    request: &TokenStream,
+    line: &TokenStream,
+    fresh: bool,
+    line_required: bool,
+) -> TokenStream {
+    let core = &paths.core;
+    let h1 = &paths.h1;
+    let [raw, source, parsed_line] = names.locals(["raw", "source", "line"]);
+    let query = quote!(<#request as #core::route::Schema>::Query);
+    if fresh {
+        quote!(
+            <#query as #core::route::field::query::Fields<#request>>::parse_line(
+                &mut #raw, &#parsed_line
+            )
+        )
+    } else if line_required {
+        quote!(
+            <#query as #core::route::field::query::Fields<#request>>::parse_line(
+                &mut #raw,
+                &::core::borrow::Borrow::<#h1::wire::head::Source>::borrow(&#source).request(),
+            )
+        )
+    } else {
+        quote!(
+            <#query as #core::route::field::query::Fields<#request>>::parse_input::<{
+                #h1::wire::recv::BODY_CAPACITY
+            }>(&mut #raw, ::core::borrow::Borrow::<#line>::borrow(&#source))
+        )
+    }
+}
+
+
+pub(super) fn line_owner(paths: &Paths) -> TokenStream {
+    let core = &paths.core;
+    let h1 = &paths.h1;
+    quote!(#core::o3::buffer::bytes::window::Snapshot<{ #h1::wire::recv::BODY_CAPACITY }>)
+}
+
+pub(super) fn line_start(
+    paths: &Paths,
+    names: &Generics,
+    failed: TokenStream,
+    more: TokenStream,
+) -> TokenStream {
+    let h1 = &paths.h1;
+    let [input, source, error] = names.locals(["input", "source", "error"]);
+    quote! {
+        let #source = match #h1::wire::head::start(#input.as_slice()) {
+            Ok(source) => source,
+            Err(#error) => { #failed }
+        };
+        #more
+    }
+}
+
+fn line_fragment(
+    paths: &Paths,
+    names: &Generics,
+    prior: TokenStream,
+    failed: TokenStream,
+) -> TokenStream {
+    let h1 = &paths.h1;
+    let [input, fragment, error] = names.locals(["input", "fragment", "error"]);
+    quote! {
+        let #fragment = match #h1::wire::head::fragment(#prior, #input.as_slice()) {
+            Ok(fragment) => fragment,
+            Err(#error) => { #failed }
+        };
+    }
+}
+
+fn line_extend(
+    paths: &Paths,
+    names: &Generics,
+    receiver: TokenStream,
+    failed: TokenStream,
+    more: TokenStream,
+    complete: TokenStream,
+) -> TokenStream {
+    let h1 = &paths.h1;
+    let [fragment, error] = names.locals(["fragment", "error"]);
+    quote! {
+        match #h1::wire::head::extend(#receiver, #fragment) {
+            Err(#error) => { #failed }
+            Ok(true) => { #complete }
+            Ok(false) => { #more }
+        }
+    }
+}
+
+pub(super) fn line_resume(
+    paths: &Paths,
+    names: &Generics,
+    failed: TokenStream,
+    more: TokenStream,
+    complete: TokenStream,
+) -> TokenStream {
+    let source = names.local("source");
+    let fragment = line_fragment(paths, names, quote!(#source.as_ref()), failed.clone());
+    let extend = line_extend(paths, names, quote!(#source), failed, more, complete);
+    quote! {
+        #fragment
+        #extend
+    }
+}
+
+pub(super) fn line_complete(
+    paths: &Paths,
+    names: &Generics,
+    methods: &TokenStream,
+    failed: TokenStream,
+    ready: TokenStream,
+) -> TokenStream {
+    let h1 = &paths.h1;
+    let [input, source, fragment, error] =
+        names.locals(["input", "source", "fragment", "error"]);
+    quote! {
+        let #source = match #h1::wire::head::parse(#source, #methods) {
+            Ok(source) => source,
+            Err(#error) => { #failed }
+        };
+        #input.consume_max(#fragment.len());
+        #ready
+    }
+}
+
+pub(super) fn line_prefixed(
+    paths: &Paths,
+    names: &Generics,
+    failed: TokenStream,
+    more: TokenStream,
+    complete: TokenStream,
+) -> TokenStream {
+    let h1 = &paths.h1;
+    let http = &paths.http;
+    let [prefix, prefix_bytes, source, capacity, fragment, error] =
+        names.locals(["prefix", "prefix_bytes", "source", "capacity", "fragment", "error"]);
+    let owner = line_owner(paths);
+    let fragment_code = line_fragment(paths, names, quote!(#prefix_bytes), failed.clone());
+    let owned_failed = quote! {
+        ::core::mem::drop(#source);
+        #failed
+    };
+    let extend = line_extend(paths, names, quote!(&mut #source), owned_failed, more, complete);
+    quote! {
+        let #prefix_bytes = #prefix.as_ref();
+        if #http::h1::head::line::Request::try_partial(#prefix_bytes).is_err() {
+            let #error = #h1::wire::parsing::Rejection::Close(
+                #http::h1::codec::canned::BAD_REQUEST
+            );
+            #failed
+        }
+        #fragment_code
+        let #capacity = match ::core::num::NonZero::new(
+            #prefix_bytes.len() + #fragment.len()
+        ) {
+            ::core::option::Option::Some(capacity) => capacity,
+            ::core::option::Option::None => ::core::num::NonZero::<usize>::MIN,
+        };
+        let mut #source = match <#owner>::try_copy(#prefix_bytes, #capacity) {
+            ::core::result::Result::Ok(source) => source,
+            ::core::result::Result::Err(cause) => {
+                let #error = #h1::wire::parsing::Rejection::Failed(
+                    #h1::wire::Failure::Input(#h1::wire::InputError::Storage(cause))
+                );
+                #failed
+            }
+        };
+        #extend
+    }
+}
+
+
+pub(super) fn cold_type(paths: &Paths, name: &TokenStream) -> TokenStream {
+    let core = &paths.core;
+    let h1 = &paths.h1;
+    let http = &paths.http;
+    quote!(#name<
+        #http::h1::head::line::Parts,
+        <#core::request::raw::Values<()> as #h1::wire::head::Storage<
+            (), #http::h1::head::line::Parts
+        >>::Token,
+        (), (), (), ()
+    >)
+}
+
+pub(super) fn cold_start(
+    paths: &Paths,
+    names: &Generics,
+    name: &TokenStream,
+    line_value: TokenStream,
+    release_line: TokenStream,
+    failed: TokenStream,
+    ready: TokenStream,
+) -> TokenStream {
+    let [line, header, error] = names.locals(["line", "header", "error"]);
+    let ty = cold_type(paths, name);
+    quote! {
+        let #line = #line_value;
+        let mut #header: #ty = match #name::try_cold(&#line) {
+            Ok(header) => header,
+            Err(#error) => { #release_line #failed }
+        };
+        #release_line
+        #ready
+    }
+}
+
+pub(super) fn cold_fields(
+    names: &Generics,
+    fresh: bool,
+    more: TokenStream,
+    failed: TokenStream,
+    complete: TokenStream,
+) -> TokenStream {
+    let [input, header, end, error] =
+        names.locals(["input", "header", "end", "error"]);
+    let base = if fresh { quote!(0usize) } else { quote!(#header.cursor.next()) };
+    quote! {
+        match #header.read(#input.as_slice(), #base) {
+            Err(#error) => { #failed }
+            Ok(None) => { #more }
+            Ok(Some(#end)) => { #complete }
+        }
+    }
+}
+
+pub(super) fn cold_finish(
+    paths: &Paths,
+    names: &Generics,
+    failed: TokenStream,
+    complete: TokenStream,
+) -> TokenStream {
+    let h1 = &paths.h1;
+    let [source, canonical, method, error] =
+        names.locals(["source", "canonical", "method", "error"]);
+    quote! {
+        if let Err(#error) = #h1::wire::head::finish_cold(&#source, &#canonical, #method) {
+            #failed
+        }
+        #complete
+    }
+}
+
+pub(super) fn cold_rejection(paths: &Paths, names: &Generics) -> TokenStream {
+    let h1 = &paths.h1;
+    let error = names.local("error");
+    quote!(#h1::wire::parsing::Rejection::cold(#error))
+}
+
+pub(super) fn pause(paths: &Paths, names: &Generics) -> TokenStream {
+    let h1 = &paths.h1;
+    let [input, native, checkpoint, head_progress] =
+        names.locals(["input", "native", "checkpoint", "head_progress"]);
+    quote! {
+        #input.consume_max(::core::primitive::usize::MAX);
+        #native.get_mut().truncate(#checkpoint);
+        *#head_progress = #h1::server::deadline::Head::Pending;
+        return ::core::ops::ControlFlow::Break(#h1::session::drive::Finish::Idle(#native));
+    }
+}
+
+pub(super) fn line_arm(
+    paths: &Paths,
+    names: &Generics,
+    state: &super::plan::State,
+    methods: &TokenStream,
+    failed: TokenStream,
+    routed: TokenStream,
+) -> TokenStream {
+    let [input, rest, source] = names.locals(["input", "rest", "source"]);
+    let state_name = &state.name;
+    let project = state.value(paths, names, &line_owner(paths), &source);
+    let release = super::plan::State::drop(names, &source);
+    let take = super::plan::State::take(names, &source);
+    let ready = line_complete(paths, names, methods, failed.clone(), routed);
+    let more = pause(paths, names);
+    let read = line_resume(
+        paths, names,
+        quote! { #release #failed },
+        more,
+        quote! { #take #ready },
+    );
+    quote! {
+        #state_name::Line { .. } => {
+            let #input = &mut *#rest;
+            #project
+            #read
+        },
+    }
+}
+
+pub(super) fn prefix_arm(
+    paths: &Paths,
+    names: &Generics,
+    state: &super::plan::State,
+    methods: &TokenStream,
+    failed: TokenStream,
+    routed: TokenStream,
+) -> TokenStream {
+    let [input, rest, request, prefix, source] =
+        names.locals(["input", "rest", "request", "prefix", "source"]);
+    let state_name = &state.name;
+    let ready = line_complete(paths, names, methods, failed.clone(), routed);
+    let failed = quote! {
+        *#request = #state_name::Empty;
+        #failed
+    };
+    let pause = pause(paths, names);
+    let read = line_prefixed(
+        paths, names, failed,
+        quote! {
+            *#request = #state_name::Line { source: #source };
+            #pause
+        },
+        quote! {
+            *#request = #state_name::Empty;
+            #ready
+        },
+    );
+    quote! {
+        #state_name::Prefix { prefix: #prefix } => {
+            let #input = &mut *#rest;
+            #read
+        },
+    }
+}
+
+pub(super) fn stored_head(
+    paths: &Paths,
+    names: &Generics,
+    state: &super::plan::State,
+    request: &TokenStream,
+    storage: &TokenStream,
+    admission: &TokenStream,
+    negotiate: &TokenStream,
+    failed: TokenStream,
+    complete: TokenStream,
+) -> TokenStream {
+    let header = names.local("header");
+    let header_type = ty(paths, &state.header, request, storage, admission);
+    let project = state.value(paths, names, &header_type, &header);
+    let release = super::plan::State::drop(names, &header);
+    let take = super::plan::State::take(names, &header);
+    let fields = take_fields(names, &state.header);
+    let input = names.local("input");
+    let read = resume(
+        names, storage, admission, negotiate,
+        pause(paths, names),
+        quote! { #release #failed },
+        quote! {
+            #take
+            #fields
+            let #input = *#input;
+            #complete
+        },
+    );
+    quote! { #project #read }
+}
+
+pub(super) fn head_arm(
+    paths: &Paths,
+    names: &Generics,
+    state: &super::plan::State,
+    index: usize,
+    request: &TokenStream,
+    storage: &TokenStream,
+    admission: &TokenStream,
+    negotiate: &TokenStream,
+    failed: TokenStream,
+    complete: TokenStream,
+) -> TokenStream {
+    let [input, rest] = names.locals(["input", "rest"]);
+    let state_name = &state.name;
+    let variant = super::plan::State::head(index);
+    let read = stored_head(
+        paths, names, state, request, storage, admission, negotiate, failed, complete,
+    );
+    quote! {
+        #state_name::#variant { .. } => {
+            let #input = &mut *#rest;
+            #read
+        },
+    }
+}
+
+pub(super) fn enter_head(
+    paths: &Paths,
+    names: &Generics,
+    state: &super::plan::State,
+    index: usize,
+    request_type: &TokenStream,
+    storage: &TokenStream,
+    admission: &TokenStream,
+    negotiate: &TokenStream,
+    failed: TokenStream,
+    complete: TokenStream,
+) -> TokenStream {
+    let request = names.local("request");
+    let state_name = &state.name;
+    let variant = super::plan::State::head(index);
+    let header = names.local("header");
+    let read = stored_head(
+        paths, names, state, request_type, storage, admission, negotiate, failed, complete,
+    );
+    quote! {
+        *#request = #state_name::#variant { header: #header };
+        #read
+    }
+}
+
+pub(super) fn cold_arm(
+    paths: &Paths,
+    names: &Generics,
+    state: &super::plan::State,
+    failed: TokenStream,
+    complete: TokenStream,
+) -> TokenStream {
+    let [input, rest, header] = names.locals(["input", "rest", "header"]);
+    let state_name = &state.name;
+    let project = state.value(paths, names, &cold_type(paths, &state.header), &header);
+    let release = super::plan::State::drop(names, &header);
+    let take = super::plan::State::take(names, &header);
+    let fields = take_fields(names, &state.header);
+    let read = cold_fields(
+        names, false, pause(paths, names),
+        quote! { #release #failed },
+        quote! { #take #fields #complete },
+    );
+    quote! {
+        #state_name::Unrouted { .. } => {
+            let #input = &mut *#rest;
+            #project
+            #read
+        },
+    }
+}
+
+pub(super) fn rejection(
+    paths: &Paths,
+    names: &Generics,
+    upgrade: bool,
+) -> TokenStream {
+    let h1 = &paths.h1;
+    let http = &paths.http;
+    let [error, cause] = names.locals(["error", "cause"]);
+    let admission = if upgrade {
+        quote!(#h1::wire::parsing::Rejection::Failed(#h1::wire::Failure::Upgrade(#cause)))
+    } else { quote!(match #cause {}) };
+    quote!(match #error {
+        #http::h1::head::Error::Storage(#cause) =>
+            #h1::wire::parsing::Rejection::Failed(
+                #h1::wire::Failure::Input(#h1::wire::InputError::Storage(#cause)),
+            ),
+        #http::h1::head::Error::Admission(#cause) => #admission,
+        #http::h1::head::Error::UnsupportedTransferEncoding =>
+            #h1::wire::parsing::Rejection::Close(
+                #http::h1::codec::canned::NOT_IMPLEMENTED,
+            ),
+        _ => #h1::wire::parsing::Rejection::Close(
+            #http::h1::codec::canned::BAD_REQUEST,
+        ),
+    })
 }

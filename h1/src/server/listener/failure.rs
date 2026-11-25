@@ -1,4 +1,6 @@
-use dope::{core::driver::route::Identity, manifold::network::listener::conn, net::wire};
+use dope::core::driver::route::Identity;
+use dope::manifold::network::listener::conn;
+use dope::manifold::network::wire;
 use wire::{open, terminal};
 
 /// Final application consumer of failures from the original wire owner.

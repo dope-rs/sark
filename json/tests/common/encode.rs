@@ -1,7 +1,7 @@
-use std::{cell::Cell, iter, ops::ControlFlow};
+use std::{cell::Cell, iter};
 
 use o3::buffer::write::Sink;
-use sark_json::writing::{Failure, Size, TryEncode, Writer};
+use sark_json::writing::{Size, TryEncode};
 
 pub const ADJACENT: (&str, &[u8]) = (
     "\0\u{8}\u{c}\n\r\t\"\\\u{1f}é",
@@ -52,11 +52,8 @@ impl<const N: usize> Size for Length<N> {
 }
 
 impl<const N: usize> TryEncode for Length<N> {
-    fn try_write<'a, W: Sink>(
-        &self,
-        writer: Writer<'a, W>,
-    ) -> ControlFlow<Failure<'a, W>, Writer<'a, W>> {
-        writer.put(b"x")
+    fn try_write<W: Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
+        writer.write_slice(b"x")
     }
 }
 
@@ -74,11 +71,8 @@ impl Size for Value<'_> {
 }
 
 impl TryEncode for Value<'_> {
-    fn try_write<'a, W: Sink>(
-        &self,
-        out: Writer<'a, W>,
-    ) -> ControlFlow<Failure<'a, W>, Writer<'a, W>> {
-        out.put(b"true")
+    fn try_write<W: Sink>(&self, out: &mut W) -> Result<(), W::Error> {
+        out.write_slice(b"true")
     }
 }
 

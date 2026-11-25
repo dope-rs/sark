@@ -292,7 +292,7 @@ fn field_paths_are_packed() {
         .expect("fixed QPACK test contract must hold");
     let line_ptr = section.lines().as_ptr();
     let mut split = Vec::new();
-    section.write_prefix(&mut split);
+    assert!(section.try_prefix(&mut split).is_ok());
     split.extend_from_slice(section.lines());
     let lines = section.into_lines();
     let mut flat = Vec::new();

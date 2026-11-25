@@ -384,8 +384,6 @@ fn start_uni_stream<P: rules::Policy, A: rules::Push>(
     target: stream::Target,
     stream: frame::Stream<'_>,
 ) -> Result<(), Error> {
-    use write::budget::WriteClass;
-
     let id = target.stream_id();
     if matches!(id.direction(), Direction::Bidi) {
         return Err(Error::StreamKind {
@@ -393,10 +391,7 @@ fn start_uni_stream<P: rules::Policy, A: rules::Push>(
         });
     }
     let prefix = output::WritePrefix::try_encode(&stream)?;
-    state.queues.enqueue(
-        target,
-        write::Entry::single(WriteClass::Critical, prefix, Boundary::More),
-    )
+    state.queues.enqueue(target, prefix)
 }
 
 fn frame_prefix(kind: varint::VarInt, length: varint::VarInt) -> output::WritePrefix {

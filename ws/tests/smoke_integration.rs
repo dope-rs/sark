@@ -7,18 +7,12 @@ use common::{
 use dope::{
     core::{
         driver::{
-            life::recovery,
             route::{FrameworkTag, Tag, kind},
         },
         io::{Reclaimed, socket::Backlog},
     },
-    manifold::{app::env::quota, timing},
-    runtime::{
-        executor::session::Completion,
-        topology::{Plan, lending},
-    },
+    manifold::app::env::quota,
 };
-use dope_test::harness::scenario::run::{Entry, Task as _};
 use dope_test::{alloc::Tracker, harness::server::Pair, reclaim};
 use sark_ws::{
     client,
@@ -39,7 +33,7 @@ fn opening_has_one_owner() {
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind allocation probe");
         let addr = sock.local_addr().expect("allocation probe address");
-        let (proof, request_len) = Entry(move || {
+        let (proof, request_len) = dope::core::platform::thread::raw::scope(move || {
             let (mut stream, _) = sock.accept().expect("accept allocation probe");
             let req = app::Upgrade::new(&stream)
                 .try_head()
@@ -53,8 +47,8 @@ fn opening_has_one_owner() {
                 .expect("WebSocket operation");
             while stream.read(&mut [0; 64]).expect("client close") != 0 {}
             req.len()
-        })
-        .with(|| {
+        }, dope::runtime::process::STACK, |join| {
+            let result = (|| {
             let proof = rc::Rc::new(cell::Cell::new(None));
             let sink = rc::Rc::clone(&proof);
             let auth = headers::Field::new("Authorization", String::from("Bearer token"))
@@ -62,8 +56,6 @@ fn opening_has_one_owner() {
             let config = client::Config::new("127.0.0.1", "/ws");
             let config = config.expect("WebSocket configuration");
             let opened = topology::Plan::new(addr, config, 1, 16).enter(
-                move |domain| {
-                    domain.run(
                         channel::App::<_, mode::Observe>::new(Meter { proof: sink, auth }),
                         |mut app| {
                             app.wait()?
@@ -72,10 +64,7 @@ fn opening_has_one_owner() {
                                 .expect("WebSocket wait");
                             Ok::<_, topology::WaitError>(())
                         },
-                    )
-                },
-                recovery::Policy::new(|event| retired.push(event), common::recover),
-                |result| result.expect("WebSocket execution"),
+                |event| retired.push(event),
             );
             opened
                 .as_ref()
@@ -83,6 +72,8 @@ fn opening_has_one_owner() {
                 .as_ref()
                 .expect("WebSocket operation");
             proof.take().expect("handshake allocation proof")
+        })();
+            (result, join.finish())
         })
         .expect("allocation probe server");
 
@@ -101,7 +92,7 @@ fn opening_has_one_owner() {
 }
 
 #[test]
-fn codec_round_trip() {
+fn codec_round_trip() -> Result<(), common::client::Failure> {
     {
         let rig = Pair::bind().expect("harness");
         let addr = rig.addr();
@@ -119,37 +110,17 @@ fn codec_round_trip() {
             |ctx, sock| {
                 let failures = cell::RefCell::new(Vec::new());
                 let failed = |error| failures.borrow_mut().push(error);
-                let install = server::Plan::new(cfg)
-                    .expect("WebSocket listener plan")
-                    .with_bound(Some(sock))
-                    .with_handler(Reply {
-                        text: "pong",
-                        _pin: PhantomPinned,
-                        failed: &failed,
-                    });
-                let prepared = Plan::new((), install)
-                    .for_install::<timing::Throughput>()
-                    .expect("WebSocket layout");
+                let (config, app, layout) = common::server::try_new(
+                    cfg,
+                    Reply { text: "pong", _pin: PhantomPinned, failed: &failed },
+                ).expect("WebSocket layout");
                 let mut reports = reclaim::Reports::new(
-                    prepared.layout(),
-                    [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+                    layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE],
                 );
-                prepared.enter_with(
-                    ctx,
-                    |worker| {
-                        let mut finish = Completion::new();
-                        let result = worker.with(lending::Clean(&mut finish));
-                        result
-                            .expect("WebSocket installation")
-                            .expect("WebSocket session");
-                    },
-                    recovery::Policy::new(|event| reports.push(event), common::recover),
-                    |outcome| {
-                        outcome
-                            .as_ref()
-                            .map_err(|error| error.cause())
-                            .expect("WebSocket topology");
-                    },
+                common::server::run(
+                    config, app, sock, layout, ctx,
+                    |app, wait| { app.drive_until(wait).expect("WebSocket drive"); },
+                    |event| reports.push(event),
                 );
                 assert!(
                     failures.borrow().is_empty(),
@@ -168,8 +139,8 @@ fn codec_round_trip() {
                 let config = config.expect("WebSocket configuration");
                 let seen = Probe::new(addr, config).run(
                     common::client::Goal::Echo("ping"),
-                    recovery::Policy::new(|event| retired.push(event), common::recover),
-                );
+                    |event| retired.push(event),
+                )?;
                 assert_eq!(seen.reply(), Some("pong"));
                 assert!(
                     retired
@@ -177,8 +148,10 @@ fn codec_round_trip() {
                         .all(|event| matches!(event, Reclaimed::Shutdown)),
                     "unexpected reports WebSocket client completion: {retired:?}"
                 );
+                Ok::<_, common::client::Failure>(())
             },
         )
-        .expect("harness");
+        .expect("harness")?;
     };
+    Ok(())
 }

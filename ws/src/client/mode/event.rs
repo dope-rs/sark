@@ -15,14 +15,14 @@ pub(in crate::client) trait Event<'d, H, ID: Identity> {
 
     fn open(
         handler: &mut H,
-        port: &channel::Port<'_, 'd, ID>,
-        parts: &mut turns::Parts<'_, '_, 'd, protocol::Connection, storage::Shared, ID>,
+        port: &channel::Port<'d, ID>,
+        parts: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
     );
 
     fn message(
         handler: &mut H,
         msg: client::Message<'_>,
-        parts: &mut turns::Parts<'_, '_, 'd, protocol::Connection, storage::Shared, ID>,
+        parts: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
     );
 
     fn close(
@@ -43,8 +43,8 @@ impl<'d, H: client::Handler<'d>, ID: Identity> Event<'d, H, ID> for mode::Local 
 
     fn open(
         handler: &mut H,
-        _: &channel::Port<'_, 'd, ID>,
-        parts: &mut turns::Parts<'_, '_, 'd, protocol::Connection, storage::Shared, ID>,
+        _: &channel::Port<'d, ID>,
+        parts: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
     ) {
         handler.open(Access::new(parts.driver.region_token()));
     }
@@ -52,7 +52,7 @@ impl<'d, H: client::Handler<'d>, ID: Identity> Event<'d, H, ID> for mode::Local 
     fn message(
         handler: &mut H,
         msg: client::Message<'_>,
-        parts: &mut turns::Parts<'_, '_, 'd, protocol::Connection, storage::Shared, ID>,
+        parts: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
     ) {
         handler.message(msg, Access::new(parts.driver.region_token()));
     }
@@ -77,8 +77,8 @@ impl<'d, H: client::Observer, ID: Identity> Event<'d, H, ID> for mode::Observe {
 
     fn open(
         handler: &mut H,
-        _: &channel::Port<'_, 'd, ID>,
-        _: &mut turns::Parts<'_, '_, 'd, protocol::Connection, storage::Shared, ID>,
+        _: &channel::Port<'d, ID>,
+        _: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
     ) {
         handler.open();
     }
@@ -86,7 +86,7 @@ impl<'d, H: client::Observer, ID: Identity> Event<'d, H, ID> for mode::Observe {
     fn message(
         handler: &mut H,
         msg: client::Message<'_>,
-        _: &mut turns::Parts<'_, '_, 'd, protocol::Connection, storage::Shared, ID>,
+        _: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
     ) {
         handler.message(msg);
     }
@@ -107,12 +107,12 @@ impl<'d, H: client::Egress<'d, ID>, ID: Identity> Event<'d, H, ID> for mode::Egr
 
     fn open(
         handler: &mut H,
-        port: &channel::Port<'_, 'd, ID>,
-        parts: &mut turns::Parts<'_, '_, 'd, protocol::Connection, storage::Shared, ID>,
+        port: &channel::Port<'d, ID>,
+        parts: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
     ) {
         let mut sender = send::Sender::new(
             parts.conn_id,
-            parts.sink.reborrow(),
+            parts.sink,
             port,
             parts.driver.region_token(),
         );
@@ -122,7 +122,7 @@ impl<'d, H: client::Egress<'d, ID>, ID: Identity> Event<'d, H, ID> for mode::Egr
     fn message(
         handler: &mut H,
         msg: client::Message<'_>,
-        _: &mut turns::Parts<'_, '_, 'd, protocol::Connection, storage::Shared, ID>,
+        _: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
     ) {
         handler.message(msg);
     }

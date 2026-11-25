@@ -70,49 +70,44 @@ impl TaskSpec<'_> {
     }
 }
 
-impl Fiber<'_> {
-    fn body_bound(&self, paths: &Paths, route: &syn::TypePath) -> proc_macro2::TokenStream {
-        let ns_core = &paths.core;
-        let ns_http = &paths.http;
-        let ns_json = &paths.json;
-        let (push, step) = match self.body {
-            inputs::Body::Discarded => {
-                return quote::quote! {
-                    <<#route as #ns_core::route::Spec>::Request as
-                        #ns_core::route::Own>::TaskBuilder<'d>:
-                        #ns_core::route::TaskBuild<
-                            'd,
-                            StepError = ::core::convert::Infallible,
-                        >,
-                };
-            }
-            inputs::Body::Json => (
-                quote::quote!(#ns_json::segment::Push<'d>),
-                quote::quote!(#ns_json::parsing::Error<'d>),
-            ),
-            inputs::Body::Segmented => (
-                quote::quote!((
-                    #ns_http::payload::owned::Segment<'d>,
-                    #ns_http::payload::owned::flatten::Error,
-                )),
-                quote::quote!(::core::convert::Infallible),
-            ),
-            inputs::Body::Contiguous => (
-                quote::quote!((
-                    #ns_http::payload::owned::Segment<'d>,
-                    #ns_http::payload::owned::flatten::Error,
-                )),
-                quote::quote!(#ns_http::o3::buffer::storage::AllocError),
-            ),
-        };
-        quote::quote! {
-            <<#route as #ns_core::route::Spec>::Request as
-                #ns_core::route::Own>::TaskBuilder<'d>:
-                #ns_core::route::TaskBuild<
-                    'd,
-                    StepError = #step,
-                > + #ns_core::route::Push<'d, Error = #push>,
-        }
+pub(in crate::app) fn body_bound(
+    paths: &Paths,
+    body: &inputs::Body,
+    schema: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let ns_core = &paths.core;
+    let ns_http = &paths.http;
+    let ns_json = &paths.json;
+    let (push, step) = match body {
+        inputs::Body::Discarded => (
+            None,
+            quote::quote!(::core::convert::Infallible),
+        ),
+        inputs::Body::Json => (
+            Some(quote::quote!(#ns_json::segment::Push<'d>)),
+            quote::quote!(#ns_json::parsing::Error<'d>),
+        ),
+        inputs::Body::Segmented => (
+            Some(quote::quote!(#ns_http::o3::mem::Rejected<
+                #ns_http::o3::buffer::segments::Shape<#ns_http::o3::buffer::resident::Shared<'d>>,
+                #ns_http::o3::buffer::segments::assembly::Error,
+            >)),
+            quote::quote!(::core::convert::Infallible),
+        ),
+        inputs::Body::Contiguous => (
+            Some(quote::quote!(#ns_http::o3::mem::Rejected<
+                #ns_http::o3::buffer::segments::Shape<#ns_http::o3::buffer::resident::Shared<'d>>,
+                #ns_http::o3::buffer::segments::flatten::Error,
+            >)),
+            quote::quote!(#ns_http::o3::buffer::storage::AllocError),
+        ),
+    };
+    let push = push.map(|error| quote::quote!(+ #ns_core::route::Push<'d, Error = #error>));
+    quote::quote! {
+        <#schema as #ns_core::route::Own>::TaskBuilder<'d>:
+            #ns_core::route::TaskBuild<'d, StepError = #step> #push,
+        <<#schema as #ns_core::route::Own>::Mode as #ns_core::route::Mode>::Native<#step>:
+            ::core::fmt::Debug,
     }
 }
 
@@ -143,17 +138,15 @@ impl<'a, 'spec> Execution<'a, 'spec> {
                 Mode::Fiber { task: spec, fiber } => {
                     let task = Task::new(route, spec);
                     let bound = task.fiber_bound(paths, fiber, state_ty);
-                    let route = task.route();
                     let future = &fiber.future;
                     let maker = &fiber.maker;
-                    let builder = fiber.body_bound(paths, route);
+                    let schema = task.route.entry.schema(paths, state_ty, &l_env);
                     producer_bounds.push(quote::quote! {
-                        #builder
                         #future: #l_env,
                         #maker: ::core::marker::Copy
                             + #l_env
                             + ::core::ops::FnOnce((
-                                <<#route as #ns_core::route::Spec>::Request as #ns_core::route::Own>::Input<'d>,
+                                <#schema as #ns_core::route::Own>::Input<'d>,
                                 &#l_env #state_ty,
                                 #ns_fiber::driver::schedule::clock::timer::Timer<'d>,
                             )) -> #future,
@@ -163,7 +156,7 @@ impl<'a, 'spec> Execution<'a, 'spec> {
                 }
                 Mode::Stream { task: spec } => {
                     let task = Task::new(route, spec);
-                    let (_, bound) = task.store_stream(paths);
+                    let (_, bound) = spec::store_stream(paths, task.route(), state_ty);
                     (task, bound)
                 }
                 Mode::Sync | Mode::Duplex { .. } => continue,

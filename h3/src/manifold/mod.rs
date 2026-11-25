@@ -131,7 +131,7 @@ pub(in crate::manifold) struct BoundNote<'conn> {
 }
 
 pub(in crate::manifold) struct Delivery<'conn, 'd, P: section::Policy> {
-    event: event::Event<'d, Selected<P>, P::Block>,
+    event: event::Event<'d, Selected<P>, P::Block, Id, std::convert::Infallible>,
     resident: Resident<'conn>,
 }
 

@@ -50,6 +50,19 @@ pub fn release<T: Decode<C>, C: Copy>(values: &mut Vec<T>, budget: &mut usize) -
     Poll::Ready(())
 }
 
+impl<T: Decode> crate::parsing::Decode for Vec<T> {
+    fn decode<'a>(input: storage::Shared) -> Result<Self, crate::parsing::Error<'a>> {
+        let mut decoder = Nested::<T>::with_input(Input::try_json(input)?, ());
+        loop {
+            match decoder.step(NonZero::<usize>::MAX) {
+                Outcome::Pending(next) => decoder = next,
+                Outcome::Ready(values) => return Ok(values),
+                Outcome::Failed(error) => return Err(error),
+            }
+        }
+    }
+}
+
 impl<'d, T: Decode> Nested<'d, T> {
     pub fn one(input: storage::Shared) -> crate::Result<Self> {
         Self::new(iter::once(input))
@@ -192,7 +205,7 @@ impl<'d, T: Decode<C>, C: Copy> Nested<'d, T, C> {
                     Progress::Pending => return Ok(ControlFlow::Continue(())),
                     Progress::Ready(value) => {
                         // SAFETY: Group reserved this slot; projection and decoding preserve it.
-                        (unsafe { alloc::raw::VecExt::vacancy(&mut self.values) })(value);
+                        (unsafe { alloc::raw::Vacant::new(&mut self.values) }).insert(value);
                         self.state = State::Delimiter;
                         return Ok(ControlFlow::Continue(()));
                     }

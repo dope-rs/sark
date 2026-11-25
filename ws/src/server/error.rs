@@ -1,6 +1,5 @@
 use std::time;
 
-use dope::net::link::egress::load;
 use o3::{
     alloc,
     buffer::{storage, write::consume},
@@ -29,7 +28,7 @@ pub enum Error {
     Capacity(consume::Error),
     Allocate(storage::AllocError),
     Reserve(alloc::Error),
-    Egress(load::Error),
+    Egress(dope::net::link::egress::load::Error),
 }
 
 impl From<consume::Error> for Error {

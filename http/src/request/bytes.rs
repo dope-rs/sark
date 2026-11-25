@@ -4,6 +4,7 @@ use o3::{
     buffer::{
         bytes::scope,
         resident,
+        segments::Shape,
         storage::{self, range},
     },
     mem::Rejected,
@@ -12,7 +13,7 @@ use o3::{
 use crate::{
     owner::{handoff, handoff::stage},
     payload::{owned, response},
-    request::{Id, Segments},
+    request::Id,
 };
 
 /// Contiguous bytes derived from one exact request.
@@ -50,6 +51,10 @@ impl<'d> Bytes<'d> {
         self.owner.is_empty()
     }
 
+    pub fn into_inner(self) -> resident::Shared<'d> {
+        self.owner
+    }
+
     /// Narrows this request owner, retaining its identity on success and rejection.
     pub fn project(self, visible: ops::Range<usize>) -> Result<Self, Rejected<Self, range::Error>> {
         let Self { owner, id } = self;
@@ -64,13 +69,12 @@ impl<'d> Bytes<'d> {
         self.id
     }
 
-    #[doc(hidden)]
-    pub fn into_body(self) -> Segments<'d> {
-        Segments::new(self.id, owned::Segments::from(self.owner))
-    }
 }
 
 impl<'d> response::Body<'d> for Bytes<'d> {
+    type Bound = resident::bound::Unbounded;
+    type Selected<S, B> = handoff::Selection<'d, S, B>;
+
     fn len(&self) -> usize {
         self.owner.len()
     }
@@ -82,8 +86,9 @@ impl<'d> response::Body<'d> for Bytes<'d> {
     fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
         self,
         slot: &handoff::Slot<'req, 'd, H, O>,
-    ) -> Result<handoff::Plan<'req, 'd, H::Selection, O>, owned::Error> {
-        Ok(slot.request(self.into_body()))
+    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
+        let Self { owner, id } = self;
+        Ok(slot.request(id, Shape::from(owner)))
     }
 }
 

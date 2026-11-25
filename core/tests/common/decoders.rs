@@ -2,7 +2,7 @@ use o3::mem::Rejected;
 use sark_core::{
     body::{
         self,
-        admit::{self, Length, Plan, Retention, Stream},
+        admit::{self, Length, Plan, Retention},
     },
     decode::{exec, request, state},
     manifold::stream::Boundary,
@@ -16,8 +16,8 @@ pub struct Prepared {
 pub enum Buffered {}
 
 impl state::Set for Buffered {
-    type SyncOpen = usize;
-    type SyncFinished = usize;
+    type SyncOpen<P: body::Policy> = usize;
+    type SyncFinished<P: body::Policy> = usize;
     type TaskOpen = usize;
     type TaskFinished = usize;
     type DuplexOpen = usize;
@@ -26,30 +26,17 @@ impl state::Set for Buffered {
     type UnsupportedFinished = usize;
 }
 
-impl state::Finish for Buffered {
-    fn sync(body: usize) -> usize {
-        body
-    }
-
-    fn task(body: usize) -> usize {
-        body
-    }
-
-    fn duplex(body: usize) -> usize {
-        body
-    }
-
-    fn reject(body: usize) -> usize {
-        body
-    }
+impl state::admit::Bodies for Buffered {}
+impl state::admit::End for Buffered {
+    fn sync<P: body::Policy>(body: usize) -> usize { body }
 }
 
-impl request::Prepared for Prepared {
+impl<'d> request::Prepared<'d> for Prepared {
     type Execution = exec::Sync;
     type Family = state::Uniforms<Self>;
 }
 
-impl request::Head for Prepared {
+impl<'d> request::Head<'d> for Prepared {
     type Prepared = Self;
     type Start = request::Plain<state::Uniform<Self, state::Routed>>;
 
@@ -58,12 +45,7 @@ impl request::Head for Prepared {
         limit: usize,
         boundary: Boundary,
     ) -> Result<Self::Start, Rejected<Self, body::Error>> {
-        let body = Plan::new(
-            Retention::Retained,
-            self.len,
-            Length::Known(self.len),
-            Stream::Buffered,
-        );
+        let body = Plan::new(Retention::Retained, self.len, Length::Known(self.len));
         match body.try_start(limit, boundary) {
             Ok(admit::Start::Open(body)) => Ok(request::Plain::new(state::Uniform::new(
                 self,
@@ -78,25 +60,27 @@ impl request::Head for Prepared {
     }
 }
 
-pub fn try_admit(
+pub fn try_admit<'d>(
     prepared: Prepared,
 ) -> Result<state::Uniform<Prepared, state::Admitted>, Rejected<Prepared, body::Error>> {
-    let routed = request::Head::try_start(prepared, usize::MAX, Boundary::More)?;
-    Ok(state::Admission::<state::Admitted>::admit(
+    let routed = <Prepared as request::Head<'d>>::try_start(prepared, usize::MAX, Boundary::More)?;
+    Ok(state::Admission::<'d, Prepared, state::Admitted>::admit(
         routed.into_state(),
     ))
 }
 
 pub struct Take;
 
-impl<P> exec::Fold<P, Buffered, exec::Sync> for Take {
-    type Output = (P, usize, bool);
+impl<'d, P: request::Prepared<'d>> exec::Fold<'d, P, Buffered, exec::Sync> for Take {
+    type Output = (usize, bool);
 
-    fn open<S: state::Slot<P>>(self, slot: S, body: usize) -> Self::Output {
-        (slot.prepare(), body, false)
+    fn open<S: state::Slot<'d, P, Kind = exec::Sync>>(self, slot: S, body: usize) -> Self::Output {
+        drop(slot);
+        (body, false)
     }
 
-    fn finished<S: state::Slot<P>>(self, slot: S, body: usize) -> Self::Output {
-        (slot.prepare(), body, true)
+    fn finished<S: state::Slot<'d, P, Kind = exec::Sync>>(self, slot: S, body: usize) -> Self::Output {
+        drop(slot);
+        (body, true)
     }
 }

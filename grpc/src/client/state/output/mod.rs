@@ -1,47 +1,36 @@
-use o3::{
-    alloc,
-    buffer::{pool, storage},
-};
+use o3::{buffer::storage, depot::{arena::linked::slots, raw::Proof}};
 use sark_core::{
     life::session,
     manifold::{
-        client::{
-            self, Connection,
-            domain::{self, Plan},
-            event::Reset,
-            io,
-        },
         schedule,
         stream::Boundary,
     },
 };
 use sark_h2::{conn, stream};
 
-use crate::Reason;
+use crate::{
+    Reason,
+    client::{call, receive::policies, state::State},
+    message,
+};
 
 mod buffer;
 mod driver;
 
 use buffer::Buffer;
-pub(super) use driver::{Driver, Pending, Tag};
-use state::calls;
-
-use crate::{
-    client::{call, config, state},
-    details::RequestError,
-    message,
-};
+pub(super) use driver::Pending;
 
 pub(in crate::client) trait RequestBody: AsRef<[u8]> + Sized {
-    fn try_send<C: client::Connection>(
-        &self,
-        conn: &mut C,
-        key: C::Key,
+    fn try_send<C: session::Storage>(
+        &mut self,
+        conn: &mut crate::client::state::Connection<C>,
+        key: stream::Key,
         header: &[u8; message::HEADER_LEN],
         boundary: Boundary,
-    ) -> Result<io::Outcome<C::Block>, C::Error>;
-    fn try_advance(&mut self, total: usize, used: usize) -> Result<usize, RequestError>;
-    fn into_pending(
+    ) -> Result<conn::DataOutcome, conn::Error>;
+    /// # Safety
+    /// `total` and `used` describe this same body's exact H2-admitted prefix.
+    unsafe fn into_pending(
         self,
         header: [u8; message::HEADER_LEN],
         total: usize,
@@ -51,21 +40,17 @@ pub(in crate::client) trait RequestBody: AsRef<[u8]> + Sized {
 }
 
 impl RequestBody for storage::Shared {
-    fn try_send<C: client::Connection>(
-        &self,
-        conn: &mut C,
-        key: C::Key,
+    fn try_send<C: session::Storage>(
+        &mut self,
+        conn: &mut crate::client::state::Connection<C>,
+        key: stream::Key,
         header: &[u8; message::HEADER_LEN],
         boundary: Boundary,
-    ) -> Result<io::Outcome<C::Block>, C::Error> {
-        conn.send_owned(key, header, self, 0, boundary)
+    ) -> Result<conn::DataOutcome, conn::Error> {
+        conn.streams().retained().try_parts(key, header, self, 0, boundary)
     }
 
-    fn try_advance(&mut self, total: usize, used: usize) -> Result<usize, RequestError> {
-        driver::advance(0, total, used)
-    }
-
-    fn into_pending(
+    unsafe fn into_pending(
         self,
         header: [u8; message::HEADER_LEN],
         total: usize,
@@ -78,26 +63,16 @@ impl RequestBody for storage::Shared {
     }
 }
 
-pub(in crate::client) struct Output {
-    request_pool: pool::Pool,
-    max_message_len: usize,
-}
-
-impl Output {
-    pub(in crate::client) fn try_new(limits: config::Limits) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            request_pool: pool::Pool::try_from(limits.layout())?,
-            max_message_len: limits.bytes(),
-        })
-    }
-
-    /// Admits and initializes one actual request before opening its stream.
-    pub(in crate::client) fn reserve<C: crate::Codec>(
+impl<C> State<C>
+where
+    C: session::Storage,
+{
+    pub(in crate::client) fn reserve<D: crate::Codec>(
         &self,
-        codec: &mut C,
-        value: &C::Encode,
+        codec: &mut D,
+        value: &D::Encode,
     ) -> call::Admission<storage::Shared> {
-        let Some(lease) = self.request_pool.acquire() else {
+        let Some(lease) = self.egress.acquire() else {
             return call::Admission::Pending;
         };
         match codec.encode(value, lease) {
@@ -106,174 +81,122 @@ impl Output {
         }
     }
 
-    pub(in crate::client) fn available(&self) -> usize {
-        self.request_pool.available()
-    }
-
-    pub(in crate::client) fn finish<P, C>(
+    pub(super) fn finish_request<R: policies::Policy>(
         &mut self,
-        calls: &mut calls::Store<P, C>,
-        conn: &mut P::Connection,
-        stream: P::Key,
-        retire: &mut impl FnMut(calls::Record<C>),
-    ) -> Result<(), crate::Status>
-    where
-        C: session::Storage,
-        P: Plan<C, Key = stream::Key, Connection: Connection<Error = conn::Error>>,
-    {
-        let result = calls.transaction(
-            stream,
-            |record, space| {
-                if matches!(record.boundary, Boundary::End) {
-                    return Ok((domain::Activation::Keep, driver::Commit::Idle));
-                }
-                let space = match space.tail(&record.requests) {
-                    calls::Tail::Empty(space) => space,
-                    calls::Tail::Pending(tail) => {
-                        return Ok((
-                            domain::Activation::Data(None),
-                            driver::Commit::Close { tail },
-                        ));
-                    }
-                };
-
-                match conn.send(stream, &[], &[], 0, Boundary::End) {
-                    Ok(io::Outcome::Written(used)) => {
-                        driver::advance(0, 0, used)?;
-                        Ok((
-                            domain::Activation::Keep,
-                            driver::Commit::Direct {
-                                boundary: Boundary::End,
-                            },
-                        ))
-                    }
-                    Ok(io::Outcome::Blocked(block)) => {
-                        let permit = space.try_permit()?;
-                        let item = driver::Pending::End;
-                        Ok((
-                            domain::Activation::Data(Some(block)),
-                            driver::Commit::queued(
-                                permit,
-                                item,
-                                Boundary::End,
-                                driver::Drive::Idle,
-                            ),
-                        ))
-                    }
-                    Err(error) => Err(crate::Status::from(error)),
-                }
-            },
-            |record, commit| commit.apply(record),
-        );
-        let drive = driver::Commit::resolve(result)?;
-        if let driver::Drive::Ready = drive {
-            calls.drive(conn, schedule::Egress::Unchanged, retire)?;
+        stream: stream::Key,
+        policy: &R,
+    ) -> Result<(), crate::Status> {
+        let mut entry = self.calls.records.entry(stream).ok_or_else(|| {
+            crate::Status::new(crate::Code::Internal, Reason::RequestUnknown)
+        })?;
+        let record = entry.get_mut();
+        if matches!(record.boundary, Boundary::End) {
+            if record.response.is_none() && record.requests.is_empty() {
+                entry.discard();
+            }
+            return Ok(());
         }
-        calls.reclaim(stream)
+        if let Some(back) = record.requests.back() {
+            unsafe { self.calls.requests.back_mut(back) }.finish();
+            record.boundary = Boundary::End;
+            entry.activate(schedule::Activation::data(None));
+            self.calls.drive(
+                &mut self.connection, schedule::Egress::Unchanged, &mut self.ingress, policy,
+            )?;
+            return Ok(());
+        }
+        match self.connection.streams().try_to(stream, &[], &[], Boundary::End, conn::machine::streams::Limit::QUANTUM) {
+            Ok(conn::DataOutcome::Ended | conn::DataOutcome::Sent(_)) => {
+                record.boundary = Boundary::End;
+                if record.response.is_none() {
+                    entry.discard();
+                }
+            }
+            Ok(conn::DataOutcome::Blocked(block)) => {
+                let permit = self.calls.requests.permit().ok_or_else(|| {
+                    crate::Status::new(crate::Code::ResourceExhausted, Reason::PendingRequests)
+                })?;
+                let claim = permit.claim(Pending::End);
+                slots::Live::push_back(unsafe { Proof::new((claim, &mut record.requests)) });
+                record.boundary = Boundary::End;
+                entry.activate(schedule::Activation::data(Some(block)));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
     }
 
-    pub(in crate::client) fn send_bytes<P, C>(
-        &self,
-        calls: &mut calls::Store<P, C>,
-        conn: &mut P::Connection,
-        stream: P::Key,
+    pub(in crate::client) fn send_bytes<R: policies::Policy>(
+        &mut self,
+        stream: stream::Key,
         body: &[u8],
         boundary: Boundary,
-        retire: &mut impl FnMut(calls::Record<C>),
-    ) -> Result<(), crate::Status>
-    where
-        C: session::Storage,
-        P: Plan<C, Key = stream::Key, Connection: Connection<Error = conn::Error>>,
-    {
-        self.send(
-            calls,
-            conn,
-            stream,
-            Buffer::new(body, &self.request_pool),
-            boundary,
-            retire,
-        )
+        policy: &R,
+    ) -> Result<(), crate::Status> {
+        let result = Self::send_body(
+            &mut self.calls, &mut self.connection, &mut self.ingress,
+            stream, Buffer::new(body, &self.egress), boundary, policy,
+        );
+        if result.is_err() {
+            self.cancel(stream, policy);
+        }
+        result
     }
 
-    pub(in crate::client) fn send<P, C, B>(
-        &self,
-        calls: &mut calls::Store<P, C>,
-        conn: &mut P::Connection,
-        stream: P::Key,
+    pub(in crate::client) fn send_body<B: RequestBody, R: policies::Policy>(
+        calls: &mut super::calls::Store<C>,
+        conn: &mut crate::client::state::Connection<C>,
+        input: &mut crate::client::receive::Assembler<C>,
+        stream: stream::Key,
         mut body: B,
         boundary: Boundary,
-        retire: &mut impl FnMut(calls::Record<C>),
-    ) -> Result<(), crate::Status>
-    where
-        B: RequestBody,
-        C: session::Storage,
-        P: Plan<C, Key = stream::Key, Connection: Connection<Error = conn::Error>>,
-    {
+        policy: &R,
+    ) -> Result<(), crate::Status> {
         let len = body.as_ref().len();
-        if len > self.max_message_len {
-            return Err(Self::exhausted(Reason::MessageLarge));
+        if len > calls.max_message_len {
+            return Err(crate::Status::new(crate::Code::ResourceExhausted, Reason::MessageLarge));
         }
         let header = message::Frame::header(message::Compression::Plain, len as u32);
         let total = header.len() + len;
-        let force = calls.has_work();
-        let result = calls.transaction(
-            stream,
-            |record, space| {
-                if matches!(record.boundary, Boundary::End) {
-                    return Err(crate::Status::new(
-                        crate::Code::Internal,
-                        Reason::RequestClosed,
-                    ));
-                }
-                let (used, wait, drive) = if !record.requests.is_empty() || force {
-                    (0, None, driver::Drive::Ready)
-                } else {
-                    let (used, wait) = match body.try_send(conn, stream, &header, boundary) {
-                        Ok(io::Outcome::Written(used)) if used == total => {
-                            return Ok((
-                                domain::Activation::Keep,
-                                driver::Commit::Direct { boundary },
-                            ));
-                        }
-                        Ok(io::Outcome::Written(used)) => (body.try_advance(total, used)?, None),
-                        Ok(io::Outcome::Blocked(block)) => (0, Some(block)),
-                        Err(error) => return Err(crate::Status::from(error)),
-                    };
-                    (used, wait, driver::Drive::Idle)
-                };
-
-                let permit = space.try_permit()?;
-                let item = body.into_pending(header, total, used, boundary)?;
-                Ok((
-                    domain::Activation::Data(wait),
-                    driver::Commit::queued(permit, item, boundary, drive),
-                ))
-            },
-            |record, commit| commit.apply(record),
-        );
-        let drive = driver::Commit::resolve(result)?;
-        if let driver::Drive::Ready = drive {
-            calls.drive(conn, schedule::Egress::Unchanged, retire)?;
+        let force = calls.records.has_work();
+        let mut entry = calls.records.entry(stream).ok_or_else(|| {
+            crate::Status::new(crate::Code::Internal, Reason::RequestUnknown)
+        })?;
+        let record = entry.get_mut();
+        if matches!(record.boundary, Boundary::End) {
+            return Err(crate::Status::new(crate::Code::Internal, Reason::RequestClosed));
         }
-        calls.reclaim(stream)
-    }
-
-    pub(in crate::client) fn cancel<P, C>(
-        &mut self,
-        calls: &mut calls::Store<P, C>,
-        conn: &mut P::Connection,
-        stream: P::Key,
-    ) -> Option<calls::Record<C>>
-    where
-        C: session::Storage,
-        P: Plan<C, Connection: Connection<Error = conn::Error>>,
-    {
-        calls.get(stream)?;
-        conn.cancel(stream, Reset::Cancelled);
-        calls.remove(stream)
-    }
-
-    fn exhausted(reason: crate::Reason) -> crate::Status {
-        crate::Status::new(crate::Code::ResourceExhausted, reason)
+        let queued = !record.requests.is_empty() || force;
+        let (used, wait) = if queued {
+            (0, None)
+        } else {
+            match body.try_send(conn, stream, &header, boundary) {
+                Ok(conn::DataOutcome::Sent(used)) if used.get() == total => {
+                    record.boundary = boundary;
+                    if record.response.is_none() && matches!(boundary, Boundary::End) {
+                        entry.discard();
+                    }
+                    return Ok(());
+                }
+                Ok(conn::DataOutcome::Sent(used)) => (used.get(), None),
+                Ok(conn::DataOutcome::Ended) => (0, None),
+                Ok(conn::DataOutcome::Blocked(block)) => (0, Some(block)),
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let permit = calls.requests.permit().ok_or_else(|| {
+            crate::Status::new(crate::Code::ResourceExhausted, Reason::PendingRequests)
+        })?;
+        // The same H2 attempt admitted exactly `used` bytes of this body,
+        // or the unchanged queued/blocked path supplies zero.
+        let item = unsafe { body.into_pending(header, total, used, boundary) }?;
+        let claim = permit.claim(item);
+        slots::Live::push_back(unsafe { Proof::new((claim, &mut record.requests)) });
+        record.boundary = boundary;
+        entry.activate(schedule::Activation::data(wait));
+        if queued {
+            calls.drive(conn, schedule::Egress::Unchanged, input, policy)?;
+        }
+        Ok(())
     }
 }

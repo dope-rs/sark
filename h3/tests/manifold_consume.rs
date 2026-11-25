@@ -33,7 +33,7 @@ fn qpack_cancellation_stops_response_owner() {
         let options = Pair::try_config()
             .expect("server options")
             .into_builder()
-            .streams(|streams| streams.send_bytes(1027))
+            .send_bytes(1027)
             .try_build()
             .expect("bounded output");
         let Pair {
@@ -104,10 +104,9 @@ fn qpack_cancellation_stops_response_owner() {
 
         let mut feedback = vec![frame::STREAM_TYPE_QPACK_DECODER.get() as u8];
         for cancelled in [control, id] {
-            Instruction::StreamCancellation {
+            assert!(Instruction::StreamCancellation {
                 stream_id: cancelled.get(),
-            }
-            .encode(&mut feedback);
+            }.try_encode(&mut feedback).is_ok());
         }
         client.with_scope(|mut scope| {
             let mut streams = scope.streams();

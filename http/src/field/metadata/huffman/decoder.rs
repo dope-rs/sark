@@ -60,20 +60,6 @@ impl Decoder {
         }
     }
 
-    pub fn feed<E, F>(self, input: &[u8], mut sink: F) -> Result<Output<F>, Failure<F, E>>
-    where
-        F: FnMut(u8) -> Result<(), E>,
-    {
-        match self.transduce(input, &mut sink) {
-            Ok((decoder, progress)) => Ok(Output::new(decoder, sink, progress.decoded)),
-            Err((cause, progress)) => Err(Failure {
-                sink,
-                cause,
-                progress,
-            }),
-        }
-    }
-
     pub fn feed_count(mut self, input: &[u8]) -> Result<(Self, usize), Error> {
         let mut state = self.state as usize;
         let mut tail = self.tail;
@@ -93,56 +79,52 @@ impl Decoder {
     }
 
     pub fn feed_into<W: Sink>(
-        self,
+        mut self,
         input: &[u8],
         mut sink: W,
     ) -> Result<Output<W>, Failure<W, W::Error>> {
-        let result = self.transduce(input, |byte| sink.write_byte(byte));
-        let (next, progress) = match result {
-            Ok(output) => output,
-            Err((cause, progress)) => {
-                return Err(Failure {
-                    sink,
-                    cause,
-                    progress,
-                });
-            }
-        };
-        Ok(Output::new(next, sink, progress.decoded))
-    }
-
-    fn transduce<E>(
-        mut self,
-        input: &[u8],
-        mut emit: impl FnMut(u8) -> Result<(), E>,
-    ) -> Result<(Self, Progress), (DecodeError<E>, Progress)> {
         let mut state = self.state as usize;
         let mut tail = self.tail;
         let mut progress = Progress {
             consumed: 0,
             decoded: 0,
         };
-        for &byte in input {
-            let entry = BYTE_TABLE[state][byte as usize];
-            if entry.flags & BYTE_ERROR != 0 {
-                return Err((DecodeError::InvalidEncoding(Error), progress));
+        let cause = 'decode: {
+            for &byte in input {
+                let entry = BYTE_TABLE[state][byte as usize];
+                if entry.flags & BYTE_ERROR != 0 {
+                    break 'decode DecodeError::InvalidEncoding(Error);
+                }
+                let count = entry.flags & BYTE_DECODE_MASK;
+                if count != 0 {
+                    if let Err(cause) = sink.write_byte(entry.first) {
+                        break 'decode DecodeError::Sink(cause);
+                    }
+                    progress.decoded += 1;
+                }
+                if count == 2 {
+                    if let Err(cause) = sink.write_byte(entry.second) {
+                        break 'decode DecodeError::Sink(cause);
+                    }
+                    progress.decoded += 1;
+                }
+                state = entry.next_state as usize;
+                tail = Tail::from_flags(entry.flags);
+                progress.consumed += 1;
             }
-            let count = entry.flags & BYTE_DECODE_MASK;
-            if count != 0 {
-                emit(entry.first).map_err(|cause| (DecodeError::Sink(cause), progress))?;
-                progress.decoded += 1;
-            }
-            if count == 2 {
-                emit(entry.second).map_err(|cause| (DecodeError::Sink(cause), progress))?;
-                progress.decoded += 1;
-            }
-            state = entry.next_state as usize;
-            tail = Tail::from_flags(entry.flags);
-            progress.consumed += 1;
-        }
-        self.state = state as u8;
-        self.tail = tail;
-        Ok((self, progress))
+            self.state = state as u8;
+            self.tail = tail;
+            return Ok(Output {
+                decoder: self,
+                sink,
+                decoded: progress.decoded,
+            });
+        };
+        Err(Failure {
+            sink,
+            cause,
+            progress,
+        })
     }
 
     pub fn finish(self) -> Result<(), Error> {
@@ -160,14 +142,6 @@ impl Default for Decoder {
 }
 
 impl<W> Output<W> {
-    fn new(decoder: Decoder, sink: W, decoded: usize) -> Self {
-        Self {
-            decoder,
-            sink,
-            decoded,
-        }
-    }
-
     pub fn into_parts(self) -> (Decoder, W, usize) {
         (self.decoder, self.sink, self.decoded)
     }

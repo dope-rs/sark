@@ -2,10 +2,10 @@ use core::{mem, num};
 
 use sark_core::body::admit::Retention;
 
-use crate::wire::body::{ingress, shape::Shape};
+use crate::wire::body::{Fragments, ingress, shape::Shape};
 
 #[derive(Clone, Copy)]
-pub(crate) struct Complete {
+pub struct Complete {
     pub consumed: usize,
     pub body_len: usize,
 }
@@ -26,7 +26,7 @@ impl From<ingress::Error> for Error {
 /// boundary. Only one staging page is retained by the protocol; complete pages
 /// move immediately into the routed continuation.
 #[derive(Default)]
-pub(crate) enum Fixed {
+pub enum Fixed {
     #[default]
     Vacant,
     Active {
@@ -42,6 +42,7 @@ impl Fixed {
         head: usize,
         total: usize,
         keep: Retention,
+        fragments: &mut impl Fragments,
         store: &mut ingress::Ingress<'_>,
     ) -> Result<usize, Error> {
         if !matches!(self, Self::Vacant) {
@@ -49,9 +50,8 @@ impl Fixed {
         }
         let source = input.as_slice();
         let bytes = source.len();
-        if bytes < head || bytes >= total {
-            return Err(Error::Bad);
-        }
+        let Some(data) = source.get(head..) else { return Err(Error::Bad); };
+        if bytes >= total { return Err(Error::Bad); }
         let body_len = num::NonZero::<usize>::MIN.saturating_add(total - head - 1);
         let left = num::NonZero::<usize>::MIN.saturating_add(total - bytes - 1);
         store.start(keep, Shape::Flat);
@@ -59,7 +59,8 @@ impl Fixed {
             remaining: body_len,
             body_len,
         };
-        store.push_flat(&source[head..], body_len)?;
+        store.push_flat(data, body_len)?;
+        fragments.push(data);
         *self = Self::Active {
             remaining: left,
             body_len,
@@ -70,6 +71,7 @@ impl Fixed {
     pub(crate) fn resume(
         &mut self,
         wire: &[u8],
+        fragments: &mut impl Fragments,
         store: &mut ingress::Ingress<'_>,
     ) -> Result<Option<Complete>, Error> {
         let Self::Active {
@@ -79,8 +81,13 @@ impl Fixed {
         else {
             return Err(Error::Bad);
         };
-        let used = wire.len().min(left.get());
-        store.push_flat(&wire[..used], body_len)?;
+        let data = match wire.get(..left.get()) {
+            Some(data) => data,
+            None => wire,
+        };
+        let used = data.len();
+        store.push_flat(data, body_len)?;
+        fragments.push(data);
         if let Some(left) = num::NonZero::new(left.get() - used) {
             *self = Self::Active {
                 remaining: left,

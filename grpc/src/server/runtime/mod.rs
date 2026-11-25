@@ -4,8 +4,6 @@ pub mod direct;
 pub(in crate::server) mod executor;
 /// Server dispatch contracts.
 pub mod policy;
-/// Request preparation.
-pub mod prepare;
 /// Connection service execution.
 pub mod run;
 /// Scoped task scheduling contracts.

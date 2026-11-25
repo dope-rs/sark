@@ -1,7 +1,6 @@
 use core::{convert::Infallible, marker::PhantomData};
 
 use o3::mem::Rejected;
-use sark_http::{method::Method, owner::handoff::input, payload::owned};
 
 use crate::{
     body,
@@ -73,18 +72,6 @@ impl<P, B> Admitted<exec::Task, P, B> {
     }
 }
 
-impl<'d, P> Admitted<exec::Sync, P, body::Body<owned::Segments<'d>>> {
-    /// Keeps response selection and the matching final owner in one generative scope.
-    pub fn with_input<T>(
-        self,
-        run: impl for<'owner> FnOnce(P, body::Input<input::Input<'owner, 'd>>) -> T,
-    ) -> T {
-        let Self { prepared, body, .. } = self;
-        let (source, len) = body.into_parts();
-        input::Input::with(source, |source| run(prepared, body::Input { source, len }))
-    }
-}
-
 /// Failed body transformation that returns the exact selected request owner.
 #[must_use]
 #[derive(Debug)]
@@ -141,29 +128,20 @@ impl<T> Plain<T> {
 #[must_use]
 pub struct Guarded<T> {
     state: T,
-    method: Method,
 }
 
 impl<T> Guarded<T> {
     #[doc(hidden)]
-    pub const fn new(state: T, method: Method) -> Self {
-        Self { state, method }
-    }
-
-    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Guarded<U> {
-        Guarded::new(f(self.state), self.method)
-    }
-
-    pub fn fold<U>(self, f: impl FnOnce(T) -> U) -> U {
-        f(self.state)
+    pub const fn new(state: T) -> Self {
+        Self { state }
     }
 
     pub fn state_mut(&mut self) -> &mut T {
         &mut self.state
     }
 
-    pub fn into_parts(self) -> (T, Method) {
-        (self.state, self.method)
+    pub fn into_state(self) -> T {
+        self.state
     }
 }
 
@@ -182,49 +160,35 @@ impl<U, G> Start<U, G> {
     }
 
     #[doc(hidden)]
-    pub const fn guarded(state: G, method: Method) -> Self {
-        Self::Guarded(Guarded::new(state, method))
+    pub const fn guarded(state: G) -> Self {
+        Self::Guarded(Guarded::new(state))
     }
 }
 
-/// Generated route family that owns a selected guarded request.
-pub trait Selection<P> {
-    type Guard: state::Family<P>;
-    type Routed: state::Flow<P, state::Routed, Family = Self::Guard>;
+pub trait Selection {
+    type Routed;
     type Deferred<T>;
 }
 
-impl<P, U> Selection<P> for Plain<U>
-where
-    U: state::Flow<P, state::Routed>,
-{
-    type Guard = U::Family;
-    type Routed = U;
+impl<U> Selection for Plain<U> {
+    type Routed = Infallible;
     type Deferred<T> = Infallible;
 }
 
-impl<P, G> Selection<P> for Guarded<G>
-where
-    G: state::Flow<P, state::Routed>,
-{
-    type Guard = G::Family;
+impl<G> Selection for Guarded<G> {
     type Routed = G;
     type Deferred<T> = T;
 }
 
-impl<P, U, G> Selection<P> for Start<U, G>
-where
-    G: state::Flow<P, state::Routed>,
-{
-    type Guard = G::Family;
+impl<U, G> Selection for Start<U, G> {
     type Routed = G;
     type Deferred<T> = T;
 }
 
 /// Selected head that consumes its body plan into an executable request.
-pub trait Head: Sized {
-    type Prepared: Prepared;
-    type Start: Selection<Self::Prepared>;
+pub trait Head<'d>: Sized {
+    type Prepared: Prepared<'d>;
+    type Start: Selection;
 
     fn try_start(
         self,
@@ -234,27 +198,27 @@ pub trait Head: Sized {
 }
 
 /// Request facts that remain after body-plan admission.
-pub trait Prepared: Sized {
+pub trait Prepared<'d>: Sized {
     type Execution: exec::Set;
-    type Family: state::Family<Self>;
+    type Family: state::Family<'d, Self>;
 }
 
 /// A prepared request whose generated family contains only synchronous arms.
-pub trait Synchronous:
-    Prepared<Execution = exec::Sync, Family: state::Homogeneous<Self, exec::Sync>>
+pub trait Synchronous<'d>:
+    Prepared<'d, Execution = exec::Sync, Family: state::Homogeneous<'d, Self, exec::Sync>>
 {
 }
 
-impl<P> Synchronous for P
+impl<'d, P> Synchronous<'d> for P
 where
-    P: Prepared<Execution = exec::Sync>,
-    P::Family: state::Homogeneous<P, exec::Sync>,
+    P: Prepared<'d, Execution = exec::Sync>,
+    P::Family: state::Homogeneous<'d, P, exec::Sync>,
 {
 }
 
 const _: () = {
     type Body = body::Body<()>;
-    type Completed = Admitted<exec::Sync, (), Body>;
+    type Completed = Admitted<exec::Task, (), Body>;
     assert!(core::mem::size_of::<Completed>() == core::mem::size_of::<Body>());
     assert!(core::mem::align_of::<Completed>() == core::mem::align_of::<Body>());
     assert!(

@@ -1,7 +1,7 @@
 use dope::core::driver::route::KeyTag;
 use dope_test::alloc::Tracker;
 use o3::depot::capacity::Count;
-use sark_fiber::client::{
+use sark_client::{
     config::{
         Config,
         report::{Class, Never, Policy},
@@ -27,7 +27,7 @@ fn authority_moves_free() {
     let peer = String::from("[2001:db8::1]:8080");
 
     let (fixed, f_alloc) = Tracker::usage(|| {
-        use sark_fiber::client::channel::{Plan, Topology};
+        use sark_client::channel::{Plan, Topology};
 
         Plan::<KeyTag<0>>::new(Config::new(host).failures(usize::MAX), Topology::new(1, 1))
     });
@@ -60,7 +60,7 @@ fn never_allocates_reports() {
 
 #[test]
 fn accepts_https_origin() {
-    use sark_fiber::client::channel::{Plan, Topology};
+    use sark_client::channel::{Plan, Topology};
 
     for origin in [
         "https://stgapi.betradar.com",
@@ -80,7 +80,7 @@ fn accepts_https_origin() {
 fn origin_allocation_fails() {
     use o3::alloc;
     use sark_client::OriginError;
-    use sark_fiber::client::dynamic::origin::Origin;
+    use sark_client::dynamic::origin::Origin;
     use sark_http::uri::target::Target;
 
     let target = Target::parse("http://EXAMPLE.test:8080/").expect("origin fixture");
@@ -99,7 +99,7 @@ fn origin_allocation_fails() {
 #[test]
 fn origin_port_overflow() {
     use sark_client::OriginError;
-    use sark_fiber::client::dynamic::origin::Origin;
+    use sark_client::dynamic::origin::Origin;
     use sark_http::uri::{self, target::Target};
 
     let target = Target::parse("http://127.0.0.1:99999/").expect("decimal URI port");

@@ -168,12 +168,7 @@ impl Section {
         self.prefix_len() + self.field_lines.len()
     }
 
-    pub fn write_prefix(&self, out: &mut impl Extend<u8>) {
-        self.encoded_required_insert_count.encode(0, out);
-        self.delta_base.encode(self.sign(), out);
-    }
-
-    pub(crate) fn try_prefix<W: Sink>(&self, out: &mut W) -> Result<(), W::Error> {
+    pub fn try_prefix<W: Sink>(&self, out: &mut W) -> Result<(), W::Error> {
         self.encoded_required_insert_count.try_encode(0, out)?;
         self.delta_base.try_encode(self.sign(), out)
     }

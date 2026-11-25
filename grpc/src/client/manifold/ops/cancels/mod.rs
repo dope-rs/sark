@@ -3,7 +3,8 @@ use std::{cell, mem, ops, ptr};
 use dope::core::driver::route::Identity;
 use o3::{depot, depot::arena::linked::fifo::ends};
 
-use crate::client::receive::policies::Notify;
+
+use super::send::Upload;
 
 mod raw;
 
@@ -12,14 +13,14 @@ use o3::{
     alloc::{self, BoxSliceExt as _},
     buffer::resident,
 };
-use sark_h2::{client, stream};
+use sark_h2::stream;
 
 use crate::{
     client::{
         call::{bidi, request, response, unary},
+        manifold::handle,
         receive, session,
     },
-    protocol::section,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,18 @@ pub(in crate::client::manifold) enum Key {
     Unary(receive::UnaryKey),
     Stream(receive::StreamKey),
     Call(stream::Key),
+}
+
+impl From<receive::UnaryKey> for Key {
+    fn from(value: receive::UnaryKey) -> Self {
+        Self::Unary(value)
+    }
+}
+
+impl From<receive::StreamKey> for Key {
+    fn from(value: receive::StreamKey) -> Self {
+        Self::Stream(value)
+    }
 }
 
 impl Key {
@@ -39,22 +52,47 @@ impl Key {
     }
 }
 
-pub(in crate::client::manifold) enum Call<'d> {
-    Unary(unary::Handle<'d, stream::Key>),
-    Request(request::Stream<'d, stream::Key>),
-    Response(response::Stream<'d, stream::Key>),
-    Bidi(bidi::Stream<'d, stream::Key>),
-    Send(bidi::Send<'d, stream::Key>),
+pub enum Call<'d> {
+    Unary(unary::Handle<'d>),
+    Response(response::Stream<'d>),
+    Bidi(bidi::Stream<'d>),
+    Send(bidi::Send<'d>),
+}
+
+impl<'d> From<unary::Handle<'d>> for Call<'d> {
+    fn from(value: unary::Handle<'d>) -> Self {
+        Self::Unary(value)
+    }
+}
+
+impl<'d> From<request::Stream<'d>> for Call<'d> {
+    fn from(value: request::Stream<'d>) -> Self {
+        Self::Unary(value.response)
+    }
+}
+
+impl<'d> From<response::Stream<'d>> for Call<'d> {
+    fn from(value: response::Stream<'d>) -> Self {
+        Self::Response(value)
+    }
+}
+
+impl<'d> From<bidi::Stream<'d>> for Call<'d> {
+    fn from(value: bidi::Stream<'d>) -> Self {
+        Self::Bidi(value)
+    }
+}
+
+impl<'d> From<bidi::Send<'d>> for Call<'d> {
+    fn from(value: bidi::Send<'d>) -> Self {
+        Self::Send(value)
+    }
 }
 
 impl<'d> Call<'d> {
     fn keys(&self) -> (Key, stream::Key) {
         match self {
             Self::Unary(call) => (Key::Unary(call.completion), call.stream),
-            Self::Request(stream) => (
-                Key::Unary(stream.response.completion),
-                stream.response.stream,
-            ),
             Self::Response(stream) => (Key::Stream(stream.completion), stream.stream),
             Self::Bidi(stream) => (
                 Key::Stream(stream.response.completion),
@@ -76,14 +114,14 @@ impl<'d> Call<'d> {
         }
     }
 
-    pub(in crate::client::manifold) fn cancel<'scope>(
+    pub(in crate::client::manifold) fn cancel<R: receive::policies::Policy>(
         self,
-        session: &mut session::Session<'d, client::Plan<section::Plan>, resident::Shared<'d>>,
-        done: &mut Notify<'scope, '_, '_>,
+        session: &mut session::Session<'d, resident::Shared<'d>>,
+        done: &R,
     ) {
         let state = &mut session.state;
         match self {
-            Self::Unary(call) | Self::Request(request::Stream { response: call }) => {
+            Self::Unary(call) => {
                 state.cancel_unary(call.stream, call.completion, done);
             }
             Self::Response(stream) | Self::Bidi(bidi::Stream { response: stream }) => {
@@ -99,19 +137,82 @@ impl<'d> Call<'d> {
 /// The original affine call, admitted together with its cancellation positions.
 /// Transitions keep its native keys; no separate index or allocation is stored.
 #[repr(transparent)]
-pub(in crate::client::manifold) struct Registered<T>(T);
+pub struct Registered<T>(T);
 
 impl<T> Registered<T> {
-    pub(in crate::client::manifold) fn map<U>(self, change: impl FnOnce(T) -> U) -> Registered<U> {
-        Registered(change(self.0))
+    pub(in crate::client::manifold) fn into_call<'d>(self) -> Registered<Call<'d>>
+    where
+        T: Into<Call<'d>>,
+    {
+        Registered(self.0.into())
+    }
+}
+
+impl<'d> Upload<'d> for request::Stream<'d> {
+    type Finished<'app, 'life, P: ?Sized + 'app, ID: Identity>
+        = handle::Unary<'app, 'life, 'd, P, ID>
+    where
+        'd: 'app + 'life,
+        ID: 'life;
+    const CONSUMED: crate::Reason = crate::Reason::RequestConsumed;
+
+    fn key(&self) -> stream::Key {
+        self.response.stream
     }
 
-    pub(in crate::client::manifold) fn try_map<U, E>(
-        self,
-        change: impl FnOnce(T) -> Result<U, E>,
-    ) -> Result<Registered<U>, E> {
-        change(self.0).map(Registered)
+    fn into_finished<'app, 'life, P: ?Sized + 'app, ID: Identity>(
+        stream: Registered<Self>,
+        scope: handle::Scope<'app, 'life, 'd, P, ID>,
+    ) -> Self::Finished<'app, 'life, P, ID>
+    where
+        'd: 'app,
+    {
+        handle::Unary::new(scope, Registered(stream.0.response))
     }
+}
+
+impl<'d> Upload<'d> for bidi::Stream<'d> {
+    type Finished<'app, 'life, P: ?Sized + 'app, ID: Identity>
+        = handle::Response<'app, 'life, 'd, P, ID>
+    where
+        'd: 'app + 'life,
+        ID: 'life;
+    const CONSUMED: crate::Reason = crate::Reason::BidiConsumed;
+
+    fn key(&self) -> stream::Key {
+        self.response.stream
+    }
+
+    fn into_finished<'app, 'life, P: ?Sized + 'app, ID: Identity>(
+        stream: Registered<Self>,
+        scope: handle::Scope<'app, 'life, 'd, P, ID>,
+    ) -> Self::Finished<'app, 'life, P, ID>
+    where
+        'd: 'app,
+    {
+        handle::Response::new(scope, Registered(stream.0.response))
+    }
+}
+
+impl<'d> Upload<'d> for bidi::Send<'d> {
+    type Finished<'app, 'life, P: ?Sized + 'app, ID: Identity>
+        = ()
+    where
+        'd: 'app + 'life,
+        ID: 'life;
+    const CONSUMED: crate::Reason = crate::Reason::BidiSendConsumed;
+
+    fn key(&self) -> stream::Key {
+        self.stream
+    }
+
+    fn into_finished<'app, 'life, P: ?Sized + 'app, ID: Identity>(
+        _stream: Registered<Self>,
+        _scope: handle::Scope<'app, 'life, 'd, P, ID>,
+    ) -> Self::Finished<'app, 'life, P, ID>
+    where
+        'd: 'app,
+    {}
 }
 
 impl<T> ops::Deref for Registered<T> {
@@ -121,18 +222,12 @@ impl<T> ops::Deref for Registered<T> {
     }
 }
 
-impl<T> ops::DerefMut for Registered<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.0
-    }
-}
-
-impl<'d> Registered<bidi::Stream<'d, stream::Key>> {
+impl<'d> Registered<bidi::Stream<'d>> {
     pub(in crate::client::manifold) fn split(
         self,
     ) -> (
-        Registered<bidi::Send<'d, stream::Key>>,
-        Registered<response::Stream<'d, stream::Key>>,
+        Registered<bidi::Send<'d>>,
+        Registered<response::Stream<'d>>,
     ) {
         let (send, response) = self.0.split();
         (Registered(send), Registered(response))
@@ -157,7 +252,7 @@ impl<'d, ID: Identity> Empty<'_, 'd, ID> {
         value: T,
     ) -> Registered<T> {
         for key in [key, Key::Call(stream)] {
-            // SAFETY: Access supplies this queue's final empty-front result and
+            // SAFETY: Shared supplies this queue's final empty-front result and
             // a native call admitted by the State that sized its fixed region.
             let entry = unsafe { self.0.entry(key) };
             unsafe { entry.register(conn, key) };
@@ -203,16 +298,12 @@ impl<'d, ID: Identity> Queue<'d, ID> {
         // owns this detached registered position. Initialization precedes publish.
         unsafe { entry.enqueue(call) };
         let index = ptr::NonNull::from(entry);
-        let publish = |previous: Option<ptr::NonNull<raw::Entry<'d, ID>>>| {
-            if let Some(previous) = previous {
-                // SAFETY: this queue's unchanged tail retains an initialized
-                // queued entry in the same fixed allocation.
-                unsafe { previous.as_ref() }.next.set(Some(index));
-            }
-        };
-        // SAFETY: this exact queued payload is detached, has no successor, and
-        // publish changes only the existing tail's link without calling out.
-        ends::Cell::push_back(unsafe { depot::raw::Proof::new((&self.ends, index, publish)) });
+        let previous = self.ends.back();
+        if let Some(previous) = previous {
+            // The unchanged tail belongs to this fixed initialized queue.
+            unsafe { previous.as_ref() }.next.set(Some(index));
+        }
+        ends::Cell::push_back(unsafe { depot::raw::Proof::new((&self.ends, index, previous)) });
     }
 
     pub(in crate::client::manifold) fn push(
@@ -253,19 +344,13 @@ impl<'d, ID: Identity> Queue<'d, ID> {
     pub(in crate::client::manifold) fn pop(
         &self,
     ) -> Result<(conn::Id<'d, ID>, Call<'d>), Empty<'_, 'd, ID>> {
-        let take = |front: ptr::NonNull<raw::Entry<'d, ID>>, ()| {
-            // SAFETY: the native head was published only after owner and call
-            // initialization; links retain the same stable Box allocation.
-            let entry = unsafe { front.as_ref() };
-            let value = unsafe { entry.take() };
-            (entry.next.take(), value)
-        };
-        // SAFETY: the callback consumes this queue's initialized front and
-        // preserves its exact successor; no application callback runs here.
-        match ends::Cell::pop_front(unsafe { depot::raw::Proof::new((&self.ends, (), take)) }) {
-            Some(call) => Ok(call),
-            None => Err(Empty(self)),
-        }
+        let Some(front) = self.ends.head() else { return Err(Empty(self)); };
+        // The initialized front and its successor belong to this unchanged queue.
+        let entry = unsafe { front.as_ref() };
+        let value = unsafe { entry.take() };
+        let next = entry.next.take();
+        unsafe { depot::raw::EndsPop::advance(&self.ends, next) };
+        Ok(value)
     }
 }
 

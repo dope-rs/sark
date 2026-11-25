@@ -215,7 +215,6 @@ impl Plan<'_> {
         let names = types::Generics::new(st.generics.clone());
         let first = names.ident("__FIRST");
         let names = encoding::Names::new(&st.generics);
-        let lifetime = &names.input;
         let sink = &names.sink;
         let writer = &names.writer;
         let size = &names.size;
@@ -230,15 +229,13 @@ impl Plan<'_> {
                     ::core::result::Result::Ok(#size)
                 }
 
-                fn try_members<#lifetime, #sink: #ns_json::o3::buffer::write::Sink, const #first: ::core::primitive::bool>(
+                fn try_members<#sink: #ns_json::o3::buffer::write::Sink, const #first: ::core::primitive::bool>(
                     &self,
-                    mut #writer: #ns_json::writing::Writer<#lifetime, #sink>,
-                ) -> ::core::ops::ControlFlow<
-                    #ns_json::writing::Failure<#lifetime, #sink>,
-                    #ns_json::writing::Writer<#lifetime, #sink>,
-                > {
+                    #writer: &mut #sink,
+                ) -> ::core::result::Result<(), <#sink as #ns_json::o3::buffer::write::Sink>::Error> {
+                    use #ns_json::writing::Write as _;
                     #( #writes )*
-                    ::core::ops::ControlFlow::Continue(#writer)
+                    ::core::result::Result::Ok(())
                 }
             }
         })
@@ -301,10 +298,10 @@ impl JsonField {
         };
         let head = self.head(prefix);
         let head_len = head.value().len();
-        let put = encoding::call(names, quote!(put), quote!(#head));
+        let put = encoding::call(names, quote!(write_slice), quote!(#head));
         let put = if let (0, Scope::Members(first)) = (index, scope) {
             let comma = self.head(b",");
-            let comma = encoding::call(names, quote!(put), quote!(#comma));
+            let comma = encoding::call(names, quote!(write_slice), quote!(#comma));
             quote! { if #first { #put } else { #comma } }
         } else {
             put
@@ -333,7 +330,7 @@ impl JsonField {
         let writer = &names.writer;
         let (prefix, first, extra) = match (index, scope) {
             (0, Scope::Object) => (
-                encoding::call(names, quote!(put), quote!(b"{")),
+                encoding::call(names, quote!(write_slice), quote!(b"{")),
                 quote!(true),
                 1usize,
             ),
@@ -347,7 +344,7 @@ impl JsonField {
             )?),
             write: quote! {
                 #prefix
-                #writer = #ns_json::writing::Members::try_members::<_, #first>(&self.#ident, #writer)?;
+                #ns_json::writing::Members::try_members::<_, #first>(&self.#ident, #writer)?;
             },
         }
     }

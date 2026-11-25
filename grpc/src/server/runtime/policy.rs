@@ -107,9 +107,9 @@ where
     type Storage<T>;
     type Target: Copy;
     type Timer: state::Timing<'d>;
+    type Completion: Copy;
 
     const TASKS: bool;
-    const COMPLETES: bool = false;
     const BUFFERED: bool = true;
 
     fn start<W: Write>(
@@ -182,15 +182,16 @@ where
 
     fn wake_tasks(&mut self);
 
+    fn completion() -> Option<Self::Completion>;
+
     fn publish<W: Write>(
         &mut self,
-        _: O,
-        _: Self::Target,
-        _: &mut call::Handler<Self::Call, Self::State>,
-        _: &mut service::Response<'_, W>,
-    ) -> handler::RequestState {
-        unreachable!("completion")
-    }
+        permission: Self::Completion,
+        owner: O,
+        target: Self::Target,
+        call: &mut call::Handler<Self::Call, Self::State>,
+        output: &mut service::Response<'_, W>,
+    ) -> handler::RequestState;
 
     fn cancel(&mut self, _: O, _: Self::Target, call: &mut call::Handler<Self::Call, Self::State>) {
         *call.split().1 = Self::State::default();

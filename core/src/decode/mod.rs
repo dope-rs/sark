@@ -2,7 +2,10 @@
 use core::convert::Infallible;
 use std::ops::ControlFlow;
 
-use o3::buffer::{bytes::scope, pool, resident::bound, storage::Shared};
+use o3::buffer::{
+    pool,
+    resident::bound,
+};
 use sark_http::{
     field::{
         metadata::{
@@ -16,94 +19,17 @@ use sark_http::{
         text,
     },
     method,
-    owner::handoff::{self, input::Bound, stage},
-    payload::response::{
-        dispatch::{Accept, Sink},
-        status::Code,
-    },
+    payload::response::status::Code,
 };
 
-use crate::{body, decode::state::admit, request::frame::proof, route, route::field::header};
+use crate::{decode::state::admit, route};
+use sark_http::request as header;
 
-mod call;
+
 pub mod dispatch;
 pub mod exec;
 pub mod request;
 pub mod state;
-
-pub use call::Call;
-
-/// Projected request coupled to the lifetime of its body borrow.
-#[repr(C)]
-pub struct Scoped<'req, 'd: 'req, D: Decode + ?Sized, Q: stage::Proof = ()>(
-    D::Projected<'req, 'd>,
-    handoff::Slot<'req, 'd, (), Bound<'req, 'd, Q>>,
-);
-
-impl<'req, 'd: 'req, D: Decode + ?Sized, Q: stage::Proof> Scoped<'req, 'd, D, Q> {
-    #[doc(hidden)]
-    pub const fn new(
-        value: D::Projected<'req, 'd>,
-        source: handoff::Slot<'req, 'd, (), Bound<'req, 'd, Q>>,
-    ) -> Self {
-        Self(value, source)
-    }
-
-    pub fn into_inner(self) -> D::Projected<'req, 'd> {
-        self.0
-    }
-
-    pub fn into_parts(
-        self,
-    ) -> (
-        D::Projected<'req, 'd>,
-        handoff::Slot<'req, 'd, (), Bound<'req, 'd, Q>>,
-    ) {
-        (self.0, self.1)
-    }
-}
-
-/// Ownership of request-head storage while a response body may retain it.
-pub trait Lineage<'id>: Sized {
-    type Output;
-
-    fn resolve_head<O: Into<scope::Owner<'id, Shared>>, P: proof::Proof>(
-        self,
-        head: crate::request::Head<O, P>,
-    ) -> Self::Output;
-}
-
-/// Ends response preparation and returns its exact failure target.
-pub trait Cancel {
-    type Target;
-
-    fn cancel(self) -> Self::Target;
-}
-
-pub trait Encode<'req, 'd: 'req>:
-    Cancel
-    + Accept<
-        'd,
-        Output = <Self as Encode<'req, 'd>>::Prepared,
-        Error = (<Self as Encode<'req, 'd>>::Error, Self::Target),
-    >
-{
-    type Error;
-    type Prepared;
-    type Pending<'id>: Lineage<'id, Output = Self::Prepared>;
-    type Head<'a, 'id>: Accept<
-            'd,
-            Output = Self::Pending<'id>,
-            Error = (<Self as Encode<'req, 'd>>::Error, Self::Target),
-        > + Cancel<Target = Self::Target>;
-
-    fn begin_head<'a, 'id>(self, head: scope::View<'a, 'id>) -> Self::Head<'a, 'id>;
-}
-
-/// Separates an encoded head from the body retained by a streaming task.
-pub trait Streaming<'req, 'd: 'req>: Encode<'req, 'd> + Sink<'d> {
-    fn split_stream<S>(output: Self::Stream<S>) -> (Self::Prepared, Option<S>);
-}
 
 /// Terminal semantic failure while preparing a request head.
 #[derive(PartialEq, Eq)]
@@ -136,28 +62,29 @@ impl<C> HeadError<C> {
     }
 }
 
-pub trait Decode {
-    type Prepared: request::Prepared;
-    type Routes: state::Family<Self::Prepared>;
-    type Head: request::Head<
+pub trait Decode<'d> {
+    type Prepared: request::Prepared<'d>;
+    type Guarded<F: state::Set>: state::body::Flow<F>;
+    type Head: request::Head<'d,
             Prepared = Self::Prepared,
-            Start: request::Selection<
-                Self::Prepared,
-                Guard = Self::Routes,
-                Routed = <Self::Routes as state::Family<Self::Prepared>>::State<state::Routed>,
-            >,
+            Start: request::Selection<Routed = Self::Guarded<state::Routed>>,
         >;
     type Plan: rules::Policy;
     type Cause;
     type Error<'req>;
-    type Projected<'req, 'd>
-    where
-        'd: 'req;
 
     /// Response backing bound; executable adapters require it to outlive their driver.
-    type Egress<'d>: bound::Bound;
+    type Egress: bound::Bound;
 
     fn reject<'req>(error: Self::Error<'req>) -> route::Reject;
+
+    fn defer_guarded<G: admit::Payload>(
+        request: Self::Guarded<state::Routed>,
+    ) -> Self::Guarded<G>;
+
+    fn finish_guarded<F: admit::End>(
+        request: Self::Guarded<F>,
+    ) -> Result<Self::Guarded<F>, Self::Guarded<F>>;
 
     /// Routes an admitted request while retaining every decoded field.
     fn try_full(
@@ -170,27 +97,15 @@ pub trait Decode {
         head: RetainedHead<<Self::Plan as section::Policy>::Block, Selected<Self::Plan>>,
     ) -> Result<Self::Head, HeadError<Self::Cause>>;
 
-    fn try_project<'d, I, T, F>(
+    fn try_dispatch<D: dispatch::Destination<'d>>(
         &self,
-        prepared: Self::Prepared,
-        body: body::Input<I>,
-        project: F,
-    ) -> body::Projection<T, I::Owner, (Self::Prepared, body::Input<I>)>
-    where
-        I: handoff::Project<'d>,
-        F: for<'req> FnOnce(Scoped<'req, 'd, Self, I::Proof>) -> T;
-
-    fn try_dispatch<'req, 'd, E: Encode<'req, 'd>>(
-        &self,
-        request: Self::Projected<'req, 'd>,
-        encoder: E,
-    ) -> Dispatched<'req, 'd, E, Self::Error<'req>>
-    where
-        'd: 'req;
+        ready: state::Ready<'d, Self::Prepared>,
+        destination: D,
+    ) -> Result<D::Output, D::Failure>;
 }
 
 /// Routes a native raw head while preserving its compile-time storage prefix.
-pub trait Full: Decode {
+pub trait Full<'d>: Decode<'d> {
     fn try_prefixed<const PREFIX: usize>(
         &self,
         head: RetainedHead<packed::Decoded<pool::Span, PREFIX>, Selected<rules::RetainRaw<PREFIX>>>,
@@ -198,30 +113,23 @@ pub trait Full: Decode {
 }
 
 /// Decoder capability implemented only by applications with guarded routes.
-pub trait Guarded: Decode {
-    fn try_admit<'req, 'd: 'req, E, F, G>(
+pub trait Guarded<'d>: Decode<'d> {
+    fn try_admit<E, F, G>(
         &self,
-        request: request::Guarded<<Self::Routes as state::Family<Self::Prepared>>::State<F>>,
+        request: request::Guarded<Self::Guarded<F>>,
         encoder: E,
-    ) -> Admission<'req, 'd, Self, E, F, G>
+    ) -> Admission<'d, Self, E, F, G>
     where
-        E: Encode<'req, 'd>,
+        E: dispatch::Destination<'d>,
         F: admit::Bodies,
         G: admit::Resolve<F>;
 }
 
-type Dispatched<'req, 'd, E, F> = Result<
-    <E as Encode<'req, 'd>>::Prepared,
-    (
-        dispatch::Error<<E as Encode<'req, 'd>>::Error, Infallible, F>,
-        <E as Cancel>::Target,
-    ),
->;
-
 #[doc(hidden)]
-pub type Admission<'req, 'd, D, E, F, G> = ControlFlow<
-    <G as admit::Resolve<F>>::Stopped<request::admit::Encoded<'req, 'd, E>>,
-    <<<D as Decode>::Prepared as request::Prepared>::Family as state::Family<
-        <D as Decode>::Prepared,
+pub type Admission<'d, D, E, F, G> = ControlFlow<
+    <G as admit::Resolve<F>>::Stopped<request::admit::Encoded<'d, E>>,
+    <<<D as Decode<'d>>::Prepared as request::Prepared<'d>>::Family as state::Family<
+        'd,
+        <D as Decode<'d>>::Prepared,
     >>::State<G>,
 >;

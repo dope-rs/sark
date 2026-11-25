@@ -109,12 +109,8 @@ impl<'a> Response<'a> {
             .saturating_sub(frame::MAX_SERVER_CONTROL_WIRE);
     }
 
-    pub(super) fn reply<'reply, 'payload>(
-        &mut self,
-        reply: inbound::Request<'reply, 'payload>,
-    ) -> Result<inbound::Receipt<'reply, 'payload>, consume::Error> {
-        self.put(reply.opcode(), reply.payload(), self.available())?;
-        Ok(reply.admit())
+    pub(crate) fn reply(&mut self, reply: inbound::Reply<'_>) -> Result<(), consume::Error> {
+        self.put(reply.opcode(), reply.payload(), self.available())
     }
 
     pub(super) fn close_code(&mut self, code: u16) -> Result<(), consume::Error> {

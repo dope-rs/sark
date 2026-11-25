@@ -7,14 +7,12 @@ pub mod common;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     client::{
-        call::{bidi, request, response, unary},
-        io::ingress::Session as _,
         session::Session,
     },
     details::{Action, Claim, Diagnostic},
     message::{Compression, Frame},
     metadata::Metadata,
-    protocol::{Block, section},
+    protocol::{response as fields, section},
 };
 use sark_h2::{
     ServerRole, client,
@@ -32,22 +30,22 @@ fn split_bidi_retires_claim() {
     let limits = Settings::new(Some(1), None, Some(1), None)
         .try_build()
         .expect("gRPC fixture limits");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
             let metadata = Metadata::new();
-            let stream = bidi::Session::open(&mut client, b"/proof/Chat", None, &metadata)
+            let stream = client.open_bidi(b"/proof/Chat", None, &metadata)
                 .expect("split bidi identity");
             let (send, response) = stream.split();
-            bidi::Session::cancel_half(&mut client, send);
+            client.cancel_half(send);
             assert!(
-                response::Session::try_poll(&mut client, &response).is_err(),
+                client.poll_stream(&response).is_err(),
                 "the response capability cannot remain pending after its request owner is retired"
             );
-            let next = bidi::Session::open(&mut client, b"/proof/Chat", None, &metadata)
+            let next = client.open_bidi(b"/proof/Chat", None, &metadata)
                 .expect("retirement returns the exact response and call capacity");
-            bidi::Session::cancel(&mut client, next);
+            client.cancel_bidi(next);
         },
     )
     .expect("one-call split-bidi client");
@@ -58,16 +56,14 @@ fn missing_status_retires() {
     let limits = Settings::new(Some(1), Some(1), None, Some(1))
         .try_build()
         .expect("gRPC fixture limits");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
             let mut server = Connection::<ServerRole>::try_new().expect("valid H2 server plan");
             let metadata = Metadata::new();
             let request = b"request".to_vec();
-            let call = unary::Session::try_start(
-                &mut client,
-                b"/proof/Unary",
+            let call = client.try_start(b"/proof/Unary",
                 None,
                 &metadata,
                 &mut Bytes,
@@ -80,11 +76,14 @@ fn missing_status_retires() {
             assert_eq!(streams.len(), 1);
             let id = streams[0];
 
-            let headers = Block::response(&Metadata::new()).expect("response headers");
             server
                 .streams()
                 .headers()
-                .respond(id, &headers, Boundary::More)
+                .respond(
+                    id,
+                    fields::Fields::new(&Metadata::new()),
+                    Boundary::More,
+                )
                 .expect("response head");
             let prefix = Frame::try_header(Compression::Plain, 3).expect("message header");
             let sent = server
@@ -97,7 +96,7 @@ fn missing_status_retires() {
             client
                 .ingest(&wire)
                 .expect("missing status remains per-call");
-            let result = unary::Session::try_poll(&mut client, &call)
+            let result = client.try_poll(&call)
                 .expect("completed unary lookup")
                 .expect("missing-status completion");
             assert_eq!(result.status.code(), Code::Unknown);
@@ -105,7 +104,7 @@ fn missing_status_retires() {
                 Diagnostic::from(&result.status),
                 Diagnostic::HttpStatus(status::Code::OK)
             ));
-            let failure = unary::Session::try_poll(&mut client, &call)
+            let failure = client.try_poll(&call)
                 .err()
                 .expect("retired unary completion");
             let (index, epoch, actual) = match Diagnostic::from(&failure) {
@@ -119,9 +118,7 @@ fn missing_status_retires() {
             }
             .expect("free unary completion");
 
-            let next = unary::Session::try_start(
-                &mut client,
-                b"/proof/Unary",
+            let next = client.try_start(b"/proof/Unary",
                 None,
                 &metadata,
                 &mut Bytes,
@@ -129,7 +126,7 @@ fn missing_status_retires() {
             )
             .into_result()
             .expect("terminal failure returns call and completion capacity");
-            let failure = unary::Session::try_poll(&mut client, &call)
+            let failure = client.try_poll(&call)
                 .err()
                 .expect("stale unary completion");
             assert!(matches!(
@@ -141,7 +138,7 @@ fn missing_status_retires() {
                     observation: key::Observation::Generation { actual: current },
                 }) if observed == index && queried == epoch && current == actual
             ));
-            unary::Session::cancel(&mut client, next);
+            client.cancel_unary(next);
         },
     )
     .expect("one-call unary client");
@@ -153,13 +150,13 @@ fn early_reply_reclaims() {
         let limits = Settings::new(Some(1), Some(1), None, None)
             .try_build()
             .expect("gRPC fixture limits");
-        Session::<_>::with_limits(
+        Session::<o3::buffer::storage::Shared>::with_limits(
             client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
             limits,
             |mut client| {
                 let mut server = Connection::<ServerRole>::try_new().expect("valid H2 server plan");
                 let metadata = Metadata::new();
-                let stream = request::Session::open(&mut client, b"/proof/Upload", None, &metadata)
+                let stream = client.open_request(b"/proof/Upload", None, &metadata)
                     .expect("first upload identity");
                 let streams = transfer::try_request(&mut client, &mut server)
                     .expect("gRPC request transfer");
@@ -172,16 +169,16 @@ fn early_reply_reclaims() {
                 transfer::try_response(&mut client, &mut server)
                     .expect("gRPC response transfer");
                 if closed {
-                    let call = request::Session::finish(&mut client, stream)
+                    let call = client.finish(stream)
                         .expect("close request after its response completes");
-                    unary::Session::cancel(&mut client, call);
+                    client.cancel_unary(call);
                 } else {
-                    request::Session::cancel(&mut client, stream);
+                    client.cancel_request(stream);
                 }
 
-                let next = request::Session::open(&mut client, b"/proof/Upload", None, &metadata)
+                let next = client.open_request(b"/proof/Upload", None, &metadata)
                     .expect("early unary response and open request are reclaimed together");
-                request::Session::cancel(&mut client, next);
+                client.cancel_request(next);
             },
         )
         .expect("one-call client-streaming client");

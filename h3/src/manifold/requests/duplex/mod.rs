@@ -10,7 +10,7 @@ pub(in crate::manifold) enum Response {
     Sent,
 }
 
-pub(super) struct State<'d, D: duplex::Session<'d>> {
+pub(in crate::manifold) struct State<'d, D: duplex::Session<'d>> {
     pub(super) input: input::Input<'d, D>,
     pub(super) response: Response,
 }

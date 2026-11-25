@@ -1,47 +1,40 @@
-use core::{mem, ops};
-
-use o3::buffer::resident;
-use sark_http::field::metadata::section::rules;
+use o3::{
+    buffer::{hold, resident},
+};
+use sark_core::{
+    life::{self, exchange},
+    manifold::task::response::State,
+};
+use sark_http::{
+    field::metadata::section::rules,
+    owner::{evidence, evidence::Sink as _},
+};
 
 use crate::{
-    conn::{self, event, machine},
-    server::response::Receipt,
+    conn::{event, machine},
+    server::{response::Pending, state::Transitions},
     stream,
 };
 
-#[doc(hidden)]
-pub struct Head<'d> {
-    stream: stream::Key,
-    receipt: Receipt<'d>,
+pub(in crate::server) enum Count {
+    Pending,
+    Settled,
 }
 
-/// Owns the staged headers while their exact connection remains borrowed.
-pub(super) struct Staged<'a, 'd, F: rules::Policy, E: event::Evidence> {
-    pub(super) connection: &'a mut machine::Connection<
-        crate::ServerRole,
-        F,
-        resident::Shared<'d>,
-        rules::RejectPush,
-        E,
+#[repr(C)]
+pub(in crate::server) struct Head<'d> {
+    pub(in crate::server) pending: Pending<'d>,
+    pub(in crate::server) state: State,
+    pub(in crate::server) linked: hold::Charge,
+    pub(in crate::server) copied: bool,
+    pub(in crate::server) count: Count,
+}
+
+pub(in crate::server) struct Staged<'a, 'd, F: rules::Policy, E: event::Evidence> {
+    pub(in crate::server) connection: &'a mut machine::Connection<
+        crate::ServerRole, F, resident::Shared<'d>, rules::RejectPush, E,
     >,
-    pub(super) stream: stream::Key,
-}
-
-impl<'d, F: rules::Policy, E: event::Evidence> Staged<'_, 'd, F, E> {
-    pub(super) fn commit(self) -> Result<(), conn::Error> {
-        self.connection.streams().headers().commit(self.stream)?;
-        mem::forget(self);
-        Ok(())
-    }
-
-    pub(super) fn defer(
-        self,
-        receipt: Receipt<'d>,
-    ) -> Result<ops::ControlFlow<Head<'d>, Receipt<'d>>, conn::Error> {
-        let outcome = Head::new(self.stream, receipt).drive(&mut *self.connection)?;
-        mem::forget(self);
-        Ok(outcome)
-    }
+    pub(in crate::server) stream: stream::Key,
 }
 
 impl<F: rules::Policy, E: event::Evidence> Drop for Staged<'_, '_, F, E> {
@@ -51,54 +44,28 @@ impl<F: rules::Policy, E: event::Evidence> Drop for Staged<'_, '_, F, E> {
 }
 
 impl<'d> Head<'d> {
-    pub(super) fn empty(stream: stream::Key) -> Self {
-        Self {
-            stream,
-            receipt: Receipt::empty(),
-        }
-    }
-
-    pub(super) fn new(stream: stream::Key, receipt: Receipt<'d>) -> Self {
-        Self { stream, receipt }
-    }
-
-    pub(crate) fn drive<F: rules::Policy, E: event::Evidence>(
-        self,
-        conn: &mut machine::Connection<
-            crate::ServerRole,
-            F,
-            resident::Shared<'d>,
-            rules::RejectPush,
-            E,
-        >,
-    ) -> Result<ops::ControlFlow<Self, Receipt<'d>>, conn::Error> {
-        match conn.streams().headers().try_commit(self.stream)? {
-            ops::ControlFlow::Continue(()) => Ok(ops::ControlFlow::Continue(self.receipt)),
-            ops::ControlFlow::Break(_) => Ok(ops::ControlFlow::Break(self)),
-        }
-    }
-
-    pub(crate) fn discard<F: rules::Policy, E: event::Evidence>(
-        self,
-        conn: &mut machine::Connection<
-            crate::ServerRole,
-            F,
-            resident::Shared<'d>,
-            rules::RejectPush,
-            E,
-        >,
+    pub(in crate::server) fn observe<C: Copy, M: Transitions<C>>(
+        &self,
+        mode: &mut M,
+        exchange: exchange::Id<C, stream::Key>,
     ) {
-        conn.streams().headers().discard(self.stream);
+        if self.copied {
+            life::response::Sink::new(mode, exchange)
+                .copied(evidence::Copy::borrowed(self.pending.len()));
+        }
+        if M::ENABLED || M::EXCHANGE_DEADLINES {
+            let charge = if M::ENABLED {
+                self.pending.retention()
+            } else {
+                hold::Charge::default()
+            };
+            mode.observe(life::Event::ResponseCommitted {
+                exchange,
+                body_bytes: charge.logical_bytes,
+                charge,
+                linked: self.linked,
+            });
+        }
     }
 }
 
-const _: () = {
-    assert!(
-        mem::size_of::<Staged<'static, 'static, rules::RetainRaw, event::Retirement>>()
-            == 2 * mem::size_of::<usize>()
-    );
-    let fields = mem::size_of::<stream::Key>() + mem::size_of::<Receipt<'_>>();
-    assert!(mem::size_of::<Head<'_>>() >= fields);
-    assert!(mem::size_of::<Head<'_>>() < fields + mem::align_of::<Head<'_>>());
-    assert!(mem::align_of::<Head<'_>>() == mem::align_of::<usize>());
-};

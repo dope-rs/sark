@@ -1,11 +1,10 @@
 use std::{convert::Infallible, ops};
 
-use o3::mem::Rejected;
 use sark_core::{
-    body,
     body::admit::Length,
     decode,
-    decode::{dispatch, state::Uniforms},
+    decode::{dispatch, state as decode_state},
+    manifold,
     request::{BindError, Head},
     route,
 };
@@ -17,11 +16,10 @@ use sark_http::{
         },
         text::IntError,
     },
-    owner::handoff,
-    request::{self, body::Error},
+    request,
 };
 
-use crate::server::service::{Handler, Prepared, Request, Selected};
+use crate::server::service::{Handler, Prepared, Selected};
 
 /// A manual handler represented as the canonical protocol-neutral decoder.
 pub struct Route<H> {
@@ -45,8 +43,6 @@ enum Path {
     },
 }
 
-const _: () = assert!(std::mem::size_of::<Path>() == 4 * std::mem::size_of::<usize>());
-
 impl<H> Route<H> {
     pub const fn new(handler: H) -> Self {
         Self { handler }
@@ -57,22 +53,29 @@ impl<H> Route<H> {
     }
 }
 
-impl<H: Handler> decode::Decode for Route<H> {
+impl<'d, H: Handler> decode::Decode<'d> for Route<H> {
     type Head = Selected;
     type Prepared = Prepared;
-    type Routes = Uniforms<Prepared>;
+    type Guarded<F: decode_state::Set> = Infallible;
     type Plan = rules::RetainRaw;
     type Cause = Infallible;
     type Error<'req> = Infallible;
-    type Projected<'req, 'd>
-        = decode::Call<Prepared, body::Scoped<'req, 'd, body::Segmented>>
-    where
-        'd: 'req;
-
-    type Egress<'d> = H::Egress<'d>;
+    type Egress = H::Egress<'d>;
 
     fn reject<'req>(error: Self::Error<'req>) -> route::Reject {
         match error {}
+    }
+
+    fn defer_guarded<G: decode_state::admit::Payload>(
+        request: Self::Guarded<decode_state::Routed>,
+    ) -> Self::Guarded<G> {
+        match request {}
+    }
+
+    fn finish_guarded<F: decode_state::admit::End>(
+        request: Self::Guarded<F>,
+    ) -> Result<Self::Guarded<F>, Self::Guarded<F>> {
+        match request {}
     }
 
     fn try_full(
@@ -91,50 +94,34 @@ impl<H: Handler> decode::Decode for Route<H> {
         unsafe { fields.bind(head) }
     }
 
-    fn try_project<'d, B, T, F>(
+    fn try_dispatch<D: dispatch::Destination<'d>>(
         &self,
-        prepared: Self::Prepared,
-        body: body::Input<B>,
-        project: F,
-    ) -> Result<(T, B::Owner), Rejected<(Self::Prepared, body::Input<B>), Error>>
-    where
-        B: handoff::Project<'d>,
-        F: for<'req> FnOnce(decode::Scoped<'req, 'd, Self, B::Proof>) -> T,
-    {
-        match <body::Segmented as body::Project>::try_input(body, prepared, |scope| {
-            let (prepared, body, slot) = scope.into_source();
-            project(decode::Scoped::new(decode::Call::new(prepared, body), slot))
-        }) {
-            Ok(output) => Ok(output),
-            Err(failure) => {
-                let ((input, prepared), error) = failure.into_parts();
-                Err(Rejected::new((prepared, input), error))
-            }
-        }
+        ready: decode::state::Ready<'d, Self::Prepared>,
+        destination: D,
+    ) -> Result<D::Output, D::Failure> {
+        let (prepared, body) = ready.into_ready();
+        destination.dispatch::<Self, H>(prepared.into_head(), body, &self.handler)
     }
+}
 
-    fn try_dispatch<'req, 'd, E: decode::Encode<'req, 'd>>(
-        &self,
-        request: Self::Projected<'req, 'd>,
-        encoder: E,
-    ) -> Result<
-        E::Prepared,
-        (
-            dispatch::Error<<E as decode::Encode<'req, 'd>>::Error, Infallible, Self::Error<'req>>,
-            E::Target,
-        ),
-    > {
-        use sark_http::payload::response::dispatch::Complete;
+impl<H: Handler> manifold::Route<H> for Route<H> {
+    type Request = Prepared;
+    type Kind = sark_http::payload::response::dispatch::Sync;
+    type Stream<'d> = sark_http::payload::response::dispatch::Never;
+    type Response<'req, 'd> = H::Output<'req, 'd>
+    where
+        H: 'req,
+        'd: 'req;
 
-        let (prepared, body) = request.into_parts();
-        let head = prepared.into_head();
-        head.scope(|head| {
-            let encoder = decode::Encode::begin_head(encoder, head.owner().view());
-            let request = Request::new(&head, body.into_inner());
-            let prepared = Complete::complete(self.handler.handle(request), encoder)
-                .map_err(|(error, encoder)| (dispatch::Error::Encode(error), encoder))?;
-            Ok(decode::Lineage::resolve_head(prepared, head))
-        })
+    fn invoke<'req, 'd, 'state>(
+        request: <Self::Request as route::Project>::View<'req, 'd>,
+        state: &'state H,
+    ) -> Self::Response<'req, 'd>
+    where
+        'state: 'req,
+        'd: 'req,
+    {
+        state.handle(request)
     }
 }
 

@@ -140,12 +140,12 @@ impl<'a> Fields<'a> {
                 if let Ok(measured) = Source::new(bytes).try_measure() {
                     let len = measured.encoded_len();
                     if len < bytes.len() {
-                        PrefixedInt::<7>::new(len as u64).encode(0x80, &mut out);
-                        measured.encode(&mut out);
+                        assert!(PrefixedInt::<7>::new(len as u64).try_encode(0x80, &mut out).is_ok());
+                        measured.try_encode(&mut out).expect("huffman output");
                         continue;
                     }
                 }
-                PrefixedInt::<7>::new(bytes.len() as u64).encode(0, &mut out);
+                assert!(PrefixedInt::<7>::new(bytes.len() as u64).try_encode(0, &mut out).is_ok());
                 out.extend_from_slice(bytes);
             }
         }

@@ -1,6 +1,10 @@
 use std::num::NonZero;
 
-use crate::{h1::framing, payload::response::status::Code, request::span};
+use crate::{
+    h1::{framing, head::line::Version},
+    payload::response::status::Code,
+    request::span,
+};
 
 /// Complete owner-free HTTP/1 response head.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11,7 +15,7 @@ pub struct Admitted {
     pub(super) control: framing::Control,
     pub(super) wire: NonZero<u32>,
     pub(super) status: Code,
-    pub(super) version: u8,
+    pub(super) version: Version,
 }
 
 impl Admitted {
@@ -39,7 +43,7 @@ impl Admitted {
         self.status
     }
 
-    pub const fn version(self) -> u8 {
+    pub const fn version(self) -> Version {
         self.version
     }
 }

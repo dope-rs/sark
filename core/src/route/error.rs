@@ -1,5 +1,7 @@
 use std::{convert, mem};
 
+use sark_http::request::RangeError;
+
 use crate::{request::field, route};
 
 /// Exact failure while decoding generated route fields.
@@ -17,22 +19,19 @@ pub enum Error<F: Copy> {
         field: F,
         cause: field::Error,
     },
-    QueryOrder {
-        start: usize,
-        end: usize,
-        capacity: usize,
-    },
-    QueryBounds {
-        start: usize,
-        end: usize,
-        capacity: usize,
-    },
+    QueryRange(RangeError),
     QueryExhausted {
         state: u8,
         fields: usize,
         start: usize,
         end: usize,
     },
+}
+
+impl<F: Copy> From<RangeError> for Error<F> {
+    fn from(error: RangeError) -> Self {
+        Self::QueryRange(error)
+    }
 }
 
 impl<F: Copy> Error<F> {

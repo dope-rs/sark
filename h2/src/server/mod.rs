@@ -1,28 +1,11 @@
 use std::num::NonZero;
 
-use dope::{
-    core::{
-        driver::{route::KeyTag, settings, settings::errors},
-        io::socket::Listener,
-    },
-    manifold::{
-        app::env,
-        network::listener::{handler::failures, topology::Direct},
-        timing,
-    },
-    net::{tcp, wire},
-    runtime::topology,
-};
-use runtime::modes;
+use dope::core::driver::settings;
 use sark_core::body::{self, credit::Limits};
-use service::Handler;
 #[doc(hidden)]
 pub use target::Target;
 
-use crate::{
-    conn::{config, outputs::limits},
-    frame,
-};
+use crate::{conn::{config, outputs::limits}, frame};
 
 pub mod app;
 pub(crate) mod payload;
@@ -155,60 +138,4 @@ impl Plan {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigError {
     ZeroOutbound,
-}
-
-/// A synchronous manifold HTTP/2 server.
-pub struct Server<R> {
-    router: R,
-    plan: runtime::Plan<KeyTag<0>>,
-}
-
-impl<R> Server<R> {
-    pub fn new(router: R, plan: runtime::Plan<KeyTag<0>>) -> Self {
-        Self { router, plan }
-    }
-}
-
-impl<H: Handler> Server<service::Route<H>> {
-    pub fn from_handler(handler: H, plan: runtime::Plan<KeyTag<0>>) -> Self {
-        Self::new(service::Route::new(handler), plan)
-    }
-}
-
-impl<F> Server<service::Route<service::FromFn<F>>>
-where
-    service::FromFn<F>: Handler,
-{
-    /// Builds a server from a function with a request-independent response type.
-    pub fn from_fn(function: F, plan: runtime::Plan<KeyTag<0>>) -> Self {
-        Self::from_handler(service::FromFn::new(function), plan)
-    }
-}
-
-type Prepared<R> = topology::Prepared<
-    (),
-    Direct<
-        KeyTag<0>,
-        env::Bundle<tcp::Tcp, wire::Identity, timing::Throughput>,
-        runtime::Local<(R, failures::Close), modes::Sync>,
-    >,
->;
-
-impl<R> Server<R>
-where
-    R: for<'d> sync::Dispatch<'d>,
-{
-    pub fn prepare(self) -> Result<Prepared<R>, errors::Claim> {
-        self.plan
-            .with_plain::<_, modes::Sync>((self.router, failures::Close))
-            .for_install::<timing::Throughput>()
-    }
-
-    pub fn prepare_on(self, listener: Listener) -> Result<Prepared<R>, errors::Claim> {
-        Self {
-            router: self.router,
-            plan: self.plan.with_bound(listener),
-        }
-        .prepare()
-    }
 }

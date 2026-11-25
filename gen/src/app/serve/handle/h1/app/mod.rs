@@ -1,1228 +1,953 @@
-use crate::{macros::tokens::local, runtime::paths::Paths};
+use proc_macro2::TokenStream;
+use quote::quote;
+
+use crate::{
+    app::serve::{duplex, flat, handle},
+    macros::tokens::local,
+    runtime::paths::Paths,
+};
 
 mod chunk;
-use crate::app::serve::{
-    duplex,
-    handle::h1::{routes, types},
-};
+pub(super) mod task;
 
 pub(super) fn build(
     paths: &Paths,
-    types: &types::Types<'_>,
-    routes: &routes::Routes,
-) -> proc_macro2::TokenStream {
-    let [f_core, f_life, f_state] = ["core", "lifecycle", "state"].map(local);
-    let symbols = &types.names.generics;
-    let [n_link] = symbols.locals(["__connection"]);
-    let [n_dprog, n_due] = symbols.locals(["__deadline_progress", "__due"]);
-    let [n_exch, n_expiry] = symbols.locals(["__exchange", "__expiry"]);
-    let [n_next, n_now, n_out] = symbols.locals(["__next", "__now", "__out"]);
-    let [n_phase, n_root, v_app] = symbols.locals(["__phase", "__root", "app"]);
-    let [v_cause, v_link] = symbols.locals(["cause", "connection"]);
-    let [v_linkid, v_core, v_date] = symbols.locals(["connection_id", "core", "date"]);
-    let [v_driver, v_error, v_exch] = symbols.locals(["driver", "error", "exchange"]);
-    let [v_wait, v_ready] = symbols.locals(["pending", "ready"]);
-    let [v_this] = symbols.locals(["this"]);
-    let [l_a, l_w, g_event] = types.names.generics.lives(["__a", "__wire", "e"]);
-    let [g_id, g_mode, g_wire] = types.names.generics.idents(["__ID", "__M", "__W"]);
-    let ns_core = &paths.core;
-    let ns_fiber = &paths.fiber;
-    let ns_h1 = &paths.h1;
-    use quote::quote;
-
-    let names = &types.names;
-    let name = names.name;
-    let state = names.state_ty;
-    let retire = quote::format_ident!("__{name}Retirement");
-    let core = names.core_ident;
-    let bounds = &types.generics.bounds;
-    let def = &types.generics.application_params;
-    let args = &types.generics.application_generic_use;
-    let core_def = &types.generics.core_params;
-    let core_args = &types.generics.core_generic_use;
-    let proto = &types.protocol;
-    let slot = &proto.h1_slot;
-    let conn = &proto.connections.http_connection;
-    let pending = &proto.connections.pending;
-    let egress = &proto.egress_type;
-    let source = &proto.input_type;
-    let edit = &types.http_mut;
-    let audit = &types.audit;
-    let tasks = &types.tasks;
-    let body = &tasks.send_body;
-    let wake = &tasks.wake_body;
-    let close = &tasks.close_body;
-    let task_methods = &types.task_methods;
-    let cancel = &routes.cancel_arms;
-    let retired = quote!(#v_exch.retire(#v_this.#f_life, #ns_core::life::Outcome::Cancelled););
-    let retire_pending = (!cancel.is_empty()).then_some(&retired);
-    let ready_cancel = &routes.ready_cancel_arms;
-    let cancel_ready = if ready_cancel.is_empty() {
-        quote!(match #v_ready {})
-    } else {
+    context: &handle::Context<'_, '_, '_>,
+    plan: &handle::H1Plan<'_, '_>,
+    dispatch: &handle::dispatch::Dispatch,
+    selection: &handle::head::Names,
+    direct: &flat::Flat,
+    transaction: &syn::Ident,
+) -> TokenStream {
+    let names = &context.plan.spec.state_generics;
+    let core = &paths.core;
+    let http = &paths.http;
+    let h1 = &paths.h1;
+    let fiber = &paths.fiber;
+    let listener = quote!(#fiber::dope::manifold::network::listener);
+    let spec = context.plan.spec;
+    let application = spec.state.ty();
+    let name = &context.name;
+    let core_name = &context.core_ident;
+    let retirement = quote::format_ident!("__{name}Retirement");
+    let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
+    let [environment, brand, clock_lifetime, wire_lifetime] =
+        names.lives(["env", "brand", "clock", "__wire"]);
+    let source_lives = &names.lifetimes;
+    let declarations = &names.parameters;
+    let task_types = &dispatch.shape.core.tasks;
+    let base_bounds = &dispatch.shape.base_bounds;
+    let storage_bounds = &plan.state.bounds;
+    let params = |clock: bool| {
+        let clock = clock.then_some(&clock_lifetime);
+        let clock = clock.as_slice();
         quote! {
-            let mut #v_this = self.as_mut().project();
-            let #v_exch = #v_ready.exchange;
-            match #v_ready.route { #ready_cancel }
-            #retired
+            #brand: #environment,
+            #environment,
+            #(#source_lives: #environment,)*
+            #(#clock,)*
+            'd: #environment #(+ #clock)*,
+            #(#declarations,)*
+            #identity: #fiber::Identity,
+            #wire: #fiber::dope::manifold::network::connection::pool::recv::input::Execution + 'd,
+            #mode,
+            #task_types
         }
     };
-    let ed = match proto.duplex {
-        duplex::State::Enabled => quote!(#v_driver),
-        duplex::State::Disabled => quote!(_),
+    let app_parameters = params(true);
+    let core_parameters = params(false);
+    let core_arguments = dispatch.shape.core.with(
+        quote!(#fiber::manifold::runtime::Direct),
+    );
+    let stamp = &plan.stamp;
+    let application_type = quote!(#name<#core_name #core_arguments, #mode, #stamp>);
+    let core_type = quote!(#core_name #core_arguments);
+    let id_type = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d, #identity>);
+    let session = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::Session);
+    let tag = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::TransportTag);
+    let capture = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::Response);
+    let bound = &plan.egress_bound;
+    let output = plan.output(paths);
+    let execution = quote!(
+        #fiber::dope::manifold::network::connection::egress::exec::Guaranteed<#bound>
+    );
+    let enabled = matches!(plan.duplex.state(), duplex::State::Enabled);
+    let source = plan.duplex.state().input_type(paths);
+    let transition = if enabled {
+        let duplex = plan.duplex.ty(paths, false);
+        quote!(#h1::switch::Enabled<#core::duplex::machine::Machine<'d, #duplex>>)
+    } else {
+        quote!(#h1::switch::Disabled)
+    };
+    let active_type = if context.exec.tasks().is_empty() {
+        quote!(())
+    } else {
+        let key = quote!(#fiber::dope_fiber::task::storage::fixed::Id<#brand, 'd, #identity>);
+        if plan.streaming {
+            let active = &plan.state.active;
+            let pending = task::pending_type(paths, context, plan);
+            quote!(#active<#key, #pending>)
+        } else {
+            quote!(Option<#key>)
+        }
+    };
+    let request_type = &plan.state.ty;
+    let connection = quote!(
+        #h1::session::Conn<'d, #request_type, #active_type, #session, #transition>
+    );
+    let native = quote!(
+        #fiber::dope::manifold::network::listener::conn::Ctx<
+            '_, '_, 'd, #identity, #wire, #output, #tag, #execution
+        >
+    );
+    let native_ref = quote!(
+        #fiber::dope::manifold::network::listener::conn::Ref<'_, '_, 'd, #identity, #wire>
+    );
+    let bounds = quote! {
+        #base_bounds
+        #storage_bounds
+        #mode: #core::life::sequence::Mode<#id_type, TransportTag: 'd>
+            + #h1::server::deadline::Mode<'d, #identity>,
+    };
+    let [app_state, ctx, driver, this, date, app, id, now, progress, root,
+        cause, error, raw, finish, due, next, exchange, observer,
+        body, transport_tag, charge, disposition, scratch] =
+        names.locals(["app_state", "ctx", "driver", "this", "date", "app", "id",
+            "now", "progress", "root", "cause", "error", "raw", "finish",
+            "due", "next", "exchange", "observer", "body", "transport_tag",
+            "charge", "disposition", "scratch"]);
+    let [f_core, f_stamp, f_life, f_state] =
+        ["core", "stamp", "lifecycle", "state"].map(local);
+    let request = &plan.state.name;
+    let initialized = plan.connection(paths, quote!(#request::Empty));
+    let can_resume = quote!(#app_state.can_resume());
+    let active = quote!(#h1::session::Activity::is_active(&#app_state.active));
+    let has_work = quote!(#app_state.has_work());
+    let http_mode = quote!(#h1::switch::Engine::mode(&#app_state.transitions));
+    let request_clock = if enabled {
+        quote!(self.as_ref().project_ref().#f_stamp.get_ref().0)
+    } else {
+        quote!(*self.as_ref().project_ref().#f_stamp.get_ref())
+    };
+    let scratch_value = if plan.upgrade {
+        quote!(&mut #date.as_mut().get_mut().2)
+    } else {
+        quote!(&mut #scratch)
+    };
+    let scratch_init = (enabled && !plan.upgrade)
+        .then(|| quote!(let mut #scratch = ::std::vec::Vec::new();));
+    let split = quote! {
+        let #this = self.as_mut().project();
+        let mut #date = #this.#f_stamp;
     };
     let begin = quote! {
-        let #n_link = #v_link.id();
-        let #n_now = {
-            let #v_this = self.as_mut().project().#f_core.project();
-            #ns_h1::server::deadline::Mode::begin(
-                #v_this.#f_life,
-                #v_driver.driver_ref().clock().now(),
+        let #id = #ctx.id();
+        let #now = {
+            let #this = self.as_mut().project();
+            #h1::server::deadline::Mode::begin(
+                #this.#f_life, #driver.driver_ref().clock().now(),
             )
         };
-        let mut #n_dprog =
-            #ns_h1::server::deadline::Progress::default();
+        let mut #progress = #h1::server::deadline::Progress::default();
     };
-    let finish = quote! {
-        let #n_root = {
-            let #v_this = self.as_mut().project().#f_core.project();
-            #ns_h1::server::deadline::Mode::finish(
-                #v_this.#f_life,
-                #n_link,
-                #n_now,
-                #n_dprog.head(),
-                #n_dprog.body(),
+    let finish_deadline = quote! {
+        let #root = {
+            let #this = self.as_mut().project();
+            #h1::server::deadline::Mode::finish(
+                #this.#f_life, #id, #now, #progress.head(), #progress.body(),
             )
         };
-        if let ::core::result::Result::Err(#v_cause) = #n_root.try_apply(&mut #v_link, #n_now) {
-            #v_link.deadline().reject(#v_cause);
+        if let Err(#cause) = #root.try_apply(&mut #ctx, #now) {
+            #ctx.reject_deadline(#cause);
         }
     };
-    let core = quote! {
-        impl<#core_def> #core #core_args
-        where
-            #bounds
-            #g_mode: #ns_h1::server::deadline::Mode<'d, #g_id>,
-        {
-            #task_methods
-
-            fn send<#g_event>(
-                mut self: ::core::pin::Pin<&mut Self>,
-                #v_date: &#ns_h1::server::date::Clock,
-                #v_link: &mut #slot,
-                #v_driver: &mut #ns_fiber::dope::core::driver::Context<'_, 'd>,
-            ) -> #ns_h1::server::deadline::Progress {
-                #body
+    let send = quote! {
+        let #date = #request_clock;
+        let #this = self.as_mut().project();
+        #progress.merge(#app_state.send(
+            #this.#f_core, #this.#f_life, #date, &mut #ctx, #driver, false,
+        ));
+    };
+    let send = if enabled {
+        quote! {
+            match #http_mode {
+                #h1::switch::Mode::Http | #h1::switch::Mode::Switching(_) => { #send }
+                #h1::switch::Mode::Raw(_) => {}
             }
-
-            fn activate<#g_event>(
-                mut self: ::core::pin::Pin<&mut Self>,
-                #v_date: &#ns_h1::server::date::Clock,
-                #v_link: &mut #slot,
-                #v_driver: &mut #ns_fiber::dope::core::driver::Context<'_, 'd>,
-            ) {
-                #wake
-            }
-
-            fn __cancel_pending(self: ::core::pin::Pin<&mut Self>, #v_wait: #pending) {
-                let mut #v_this = self.project();
-                let #v_exch = #v_wait.exchange;
-                match #v_wait.route { #cancel }
-                #retire_pending
-            }
-
-            fn close<#g_event>(
-                mut self: ::core::pin::Pin<&mut Self>,
-                #v_link: &mut #slot,
-            ) {
-                if let ::core::option::Option::Some(#v_wait) =
-                    #edit.ingress.take_pending()
-                {
-                    self.as_mut().__cancel_pending(#v_wait);
+        }
+    } else { send };
+    let activate = if context.exec.tasks().is_empty() { TokenStream::new() } else {
+        quote! {
+            let #this = self.as_mut().project();
+            #app_state.activate(
+                #this.#f_core, #this.#f_life, #date, &mut #ctx, #driver, true,
+            );
+        }
+    };
+    let activate_http = quote! {
+        let #date = #request_clock;
+        if #app_state.deferred_action.is_some() || #can_resume {
+            let #this = self.as_mut().project();
+            #progress.merge(#app_state.send(
+                #this.#f_core, #this.#f_life, #date, &mut #ctx, #driver, true,
+            ));
+        } else { #activate }
+    };
+    let activate = if enabled {
+        quote! {
+            match #http_mode {
+                #h1::switch::Mode::Http => { #activate_http }
+                #h1::switch::Mode::Switching(_) => {}
+                #h1::switch::Mode::Raw(_) => {
+                    #split
+                    #scratch_init
+                    if #ctx.is_closing() {
+                        #app_state.finish_input(&mut #ctx, #driver, #scratch_value);
+                    } else {
+                        match #app_state.raw_flush(&mut #ctx, #driver, #scratch_value) {
+                            #fiber::dope::manifold::app::receive::Outcome::Continue => {}
+                            #fiber::dope::manifold::app::receive::Outcome::CloseAfter
+                            | #fiber::dope::manifold::app::receive::Outcome::Failed(_) =>
+                                #ctx.close_after(),
+                        }
+                    }
                 }
-                if let ::core::option::Option::Some(#v_ready) =
-                    #edit.ingress.take_ready()
+            }
+        }
+    } else { activate_http };
+    let eof = if enabled {
+        quote! {
+            #app_state.discard_remaining = 0;
+            if !(#has_work) {
+                #split
+                #scratch_init
+                #app_state.finish_input(&mut #ctx, #driver, #scratch_value);
+            }
+        }
+    } else { quote!(#app_state.discard_remaining = 0;) };
+    let drain = if enabled {
+        quote! {
+            #ctx.close_after();
+            if matches!(#http_mode, #h1::switch::Mode::Raw(_)) {
+                #split
+                #scratch_init
+                return #app_state.finish_input(&mut #ctx, #driver, #scratch_value);
+            }
+            if #can_resume { return #listener::handler::Drain::Pending; }
+            if let Ok(#raw) = #app_state.transitions.staged_mut() {
+                if let Ok((#finish, ())) = #raw.finish(()) { #finish.commit(); }
+                return #listener::handler::Drain::Pending;
+            }
+            if #app_state.deferred_action.is_some() || #active {
+                #listener::handler::Drain::Pending
+            } else {
+                #listener::handler::Drain::Complete
+            }
+        }
+    } else {
+        quote! {
+            let #next = if #has_work {
+                #listener::handler::Drain::Pending
+            } else {
+                #listener::handler::Drain::Complete
+            };
+            #ctx.close_after();
+            #next
+        }
+    };
+    let close_http = quote! {
+        let #this = self.as_mut().project();
+        #app_state.close::<#identity, #wire, _, _>(#this.#f_core, #this.#f_life, #id);
+    };
+    let close = if enabled {
+        quote! {
+            match #app_state.transitions.raw_mut() {
+                Ok(#raw) => #raw.retire(),
+                Err(#h1::switch::Mode::Http | #h1::switch::Mode::Switching(_)) => {
+                    #close_http
+                }
+            }
+        }
+    } else { close_http };
+    let blocked = enabled.then(|| quote! {
+        fn is_blocked(
+            self: ::core::pin::Pin<&Self>, #app_state: &Self::Conn, _: #native_ref,
+        ) -> bool { #app_state.is_blocked() }
+    });
+    let controller = chunk::build(
+        paths, context, plan, selection, &dispatch.methods.method_mask, transaction,
+    );
+    let cancellation = chunk::cancel(paths, context, plan);
+    let [input_life, output_life, native_life, native_wire, io_life] =
+        names.lives(["__input", "__output", "__native", "__native_wire", "__io"]);
+    let [turn, lifecycle, clock, native_value] =
+        names.locals(["turn", "lifecycle", "clock", "native"]);
+    let empty = quote!(#h1::session::drive::Empty<
+        #output_life, #native_life, #native_wire, #io_life, 'd,
+        #identity, #wire, #output, #tag, #execution,
+    >);
+    let full = quote!(#h1::session::drive::Full<
+        #output_life, #native_life, #native_wire, #io_life, 'd,
+        #identity, #wire, #output, #tag, #execution,
+    >);
+    let observed = quote!(#h1::session::drive::Full<
+        #output_life, #native_life, #native_wire, #io_life, 'd,
+        #identity, #wire, #output, #tag, #execution,
+        #fiber::dope::net::link::egress::Charge,
+    >);
+    let entry = quote! {
+        fn dispatch<#input_life, #output_life, #native_life, #native_wire, #io_life>(
+            self: ::core::pin::Pin<&mut Self>,
+            #turn: &mut #h1::session::drive::Turn<
+                '_, #input_life, 'd, #request_type, #active_type,
+                #session, #transition, #capture,
+            >,
+            #lifecycle: &mut #mode,
+            #clock: &#h1::server::date::Clock,
+            #id: #id_type,
+            mut #native_value: #empty,
+        ) -> ::core::ops::ControlFlow<
+            #h1::session::drive::Finish<#empty, #full, #observed>, #empty,
+        >
+        where 'd: #native_life + #native_wire
+    };
+    let request_binding = request_binding(paths, context, &entry, controller);
+    let task_binding =
+        task::methods(paths, context, plan, direct, &connection, &native, cancellation);
+    let input_methods = input(
+        paths, context, plan, &app_parameters, &application_type, &bounds,
+        &connection, &native, &tag, &execution,
+    );
+    let audit = audit(paths, context, plan);
+    let drained = drained(paths, names, plan, &app_parameters, &application_type, &bounds);
+    quote! {
+        impl<#core_parameters> #h1::session::drive::Dispatch<'d, #identity, #wire, #mode>
+            for #core_type where #bounds
+        {
+            type Request = #request_type;
+            type Activity = #active_type;
+            type Switch = #transition;
+            type Egress = #output;
+            type Mode = #execution;
+            #request_binding
+            #task_binding
+        }
+
+        impl<#app_parameters> #listener::handler::Application<'d, #identity>
+            for #application_type
+        where #bounds {
+            type Conn = #connection;
+            type Build = ::core::convert::Infallible;
+            type Wire = #wire;
+            type Retirement = #retirement;
+            type WireFailure = Self;
+            type Egress = #output;
+            type EgressTag = #tag;
+            type EgressMode = #execution;
+            type Input = #source;
+            type Send = #listener::handler::send::Run;
+
+            fn connection(
+                self: ::core::pin::Pin<&Self>, _: &#fiber::dope::core::random::Seed,
+            ) -> Result<Self::Conn, Self::Build> { Ok(#initialized) }
+
+            fn build_failed(self: ::core::pin::Pin<&mut Self>, #error: Self::Build) {
+                match #error {}
+            }
+
+            fn accept(
+                self: ::core::pin::Pin<&mut Self>, _: &mut Self::Conn, #ctx: #native,
+            ) -> #fiber::dope::manifold::app::receive::Outcome {
+                let #this = self.project();
+                let #id = #ctx.id();
+                #core::life::Mode::observe(#this.#f_life, #core::life::Event::SessionOpened(#id));
+                #core::life::Mode::observe(
+                    #this.#f_life, #core::life::Event::SessionEstablished(#id),
+                );
+                #fiber::dope::manifold::app::receive::Outcome::Continue
+            }
+
+            fn discarded(
+                mut self: ::core::pin::Pin<&mut Self>, _: &mut Self::Conn,
+                mut #ctx: #native,
+                #driver: &mut #fiber::dope::core::driver::Context<'_, 'd>,
+            ) {
+                #begin
+                #progress.merge(#h1::server::deadline::Progress::new(
+                    #h1::server::deadline::Head::Ready, #h1::server::deadline::Body::None,
+                ));
+                #finish_deadline
+            }
+
+            fn timeout(
+                self: ::core::pin::Pin<&mut Self>, _: &mut Self::Conn,
+                #ctx: #native, #driver: &mut #fiber::dope::core::driver::Context<'_, 'd>,
+            ) -> #listener::handler::Timeout<'d> {
+                let #id = #ctx.id();
+                let #now = #driver.driver_ref().clock().now();
+                let #this = self.project();
+                let #due = #h1::server::deadline::Mode::timeout(#this.#f_life, #id, #now);
+                #due.resolve(#this.#f_life, #now)
+            }
+
+            fn activate(
+                mut self: ::core::pin::Pin<&mut Self>, #app_state: &mut Self::Conn,
+                mut #ctx: #native,
+                #driver: &mut #fiber::dope::core::driver::Context<'_, 'd>,
+            ) {
+                #begin
+                #activate
+                #finish_deadline
+            }
+
+            fn eof(
+                mut self: ::core::pin::Pin<&mut Self>, #app_state: &mut Self::Conn,
+                mut #ctx: #native, _: #fiber::dope::manifold::app::receive::End,
+                #driver: &mut #fiber::dope::core::driver::Context<'_, 'd>,
+            ) { #eof }
+
+            fn drain(
+                mut self: ::core::pin::Pin<&mut Self>, #app_state: &mut Self::Conn,
+                mut #ctx: #native,
+                #driver: &mut #fiber::dope::core::driver::Context<'_, 'd>,
+            ) -> #listener::handler::Drain { #drain }
+
+            #blocked
+
+            fn close_gate(
+                self: ::core::pin::Pin<&Self>, #app_state: &Self::Conn, _: #native_ref,
+            ) -> #fiber::dope::manifold::network::connection::slot::types::CloseGate {
+                #app_state.close_gate()
+            }
+
+            fn can_receive(
+                self: ::core::pin::Pin<&Self>, #app_state: &Self::Conn, _: #native_ref,
+            ) -> bool {
+                #app_state.can_receive()
+            }
+
+            fn close(
+                mut self: ::core::pin::Pin<&mut Self>, #app_state: &mut Self::Conn, #id: #id_type,
+            ) {
                 {
-                    #cancel_ready
+                    let #this = self.as_mut().project();
+                    #core::life::Mode::observe(
+                        #this.#f_life, #core::life::Event::SessionClosing(#id),
+                    );
                 }
                 #close
-                #edit.retire();
+            }
+
+            fn released(
+                self: ::core::pin::Pin<&mut Self>, #id: #id_type,
+                #body: #http::o3::mem::slot::Occupied<'_, Self::Egress>,
+                #transport_tag: Self::EgressTag, #disposition: #listener::handler::Disposition,
+            ) {
+                drop(#body);
+                let #this = self.project();
+                if let Some((#exchange, #charge)) =
+                    #core::life::sequence::Mode::transport(#this.#f_life, #id, #transport_tag)
+                {
+                    let #disposition = match #disposition {
+                        #listener::handler::Disposition::Sent => #http::owner::cause::Transport::Sent,
+                        #listener::handler::Disposition::Closed => #http::owner::cause::Transport::Closed,
+                    };
+                    #core::life::sequence::Mode::release(
+                        #this.#f_life, #exchange, #charge, #disposition,
+                    );
+                }
             }
         }
 
-    };
-    let application = |mixed: bool, ns_h2: &proc_macro2::TokenStream| {
-        let [g_h2a, g_h2f] = symbols.idents(["__H2A", "__H2F"]);
-        let f_stamp = local("stamp");
-        let mixed_conn = quote::format_ident!("__{name}Cleartext");
-        let (def, args) = if mixed {
-            (
-                &types.generics.mixed_application_params,
-                &types.generics.mixed_application_generic_use,
-            )
-        } else {
-            (def, args)
-        };
-        let source = if mixed && matches!(proto.duplex, duplex::State::Disabled) {
-            quote!(#ns_fiber::dope::manifold::app::receive::Scoped<true>)
-        } else {
-            source.clone()
-        };
-        let http2 = quote! {
-            #ns_h2::server::runtime::app::App<
-                'd, #g_h2a, #g_wire, #g_h2f, #ns_h1::server::payload::Owner<'d>,
-            >
-        };
-        let extra = mixed.then(|| {
-            quote! {
-                #g_mode: #ns_core::life::sequence::Mode<
-                    #ns_fiber::dope::manifold::network::listener::conn::Id<'d, #g_id>,
-                    TransportTag = (),
-                >,
-                #http2: #ns_fiber::dope::manifold::network::listener::handler::Application<
-                    'd, #g_id, Wire = #g_wire, Egress = #egress,
-                > + #ns_fiber::dope::manifold::network::listener::handler::send::Drive<'d, #g_id>,
+        impl<#app_parameters> #listener::handler::send::Drive<'d, #identity>
+            for #application_type
+        where #bounds {
+            fn send(
+                mut self: ::core::pin::Pin<&mut Self>, #app_state: &mut Self::Conn,
+                mut #ctx: #native,
+                #driver: &mut #fiber::dope::core::driver::Context<'_, 'd>,
+            ) {
+                #begin
+                #send
+                #finish_deadline
             }
-        });
-        let bounds = quote!(#bounds #extra);
-        let outer_conn = if mixed {
-            quote! {
-                #mixed_conn<#conn,
-                    <#http2 as #ns_fiber::dope::manifold::network::listener::handler::Application<'d, #g_id>>::Conn>
-            }
-        } else {
-            quote!(#conn)
-        };
-        let slot = quote! {
-            #ns_fiber::dope::manifold::network::listener::conn::Ctx<
-                #g_event, '_, '_, '_, '_, 'd, #g_id, #g_wire, #outer_conn, #egress,
-            >
-        };
-        let conn_ref = quote! {
-            #ns_fiber::dope::manifold::network::listener::conn::Ref<
-                '_, '_, '_, '_, 'd, #g_id, #g_wire, #outer_conn, #egress,
-            >
-        };
-        let mixed_mut = mixed.then(|| quote!(mut));
-        let mutable = (mixed || proto.upgrade).then(|| quote!(mut));
-        let h2 = quote! {
-            ::core::pin::Pin::new(&mut self.as_mut().project().#f_stamp.get_mut().1)
-        };
-        let h2_ref = quote! {
-            ::core::pin::Pin::new(&self.project_ref().#f_stamp.get_ref().1)
-        };
-        let h1_mut = quote! {
-            let mut #v_link = #v_link.map_state(#mixed_conn::h1_mut);
-        };
-        let h1_ref = quote! {
-            let #v_link = #v_link.map_state(#mixed_conn::h1);
-        };
-        let enter = |native: Option<proc_macro2::TokenStream>,
-                     otherwise: proc_macro2::TokenStream,
-                     projection: &proc_macro2::TokenStream| {
-            mixed.then(|| {
-                let native = native.map(|call| {
-                    quote! {
-                        #mixed_conn::Http2(_) => return #call,
-                    }
-                });
-                quote! {
-                    match #v_link.state() {
-                        #mixed_conn::Http1(_) => {}
-                        #native
-                        _ => return #otherwise,
-                    }
-                    #projection
-                }
-            })
-        };
-        let http_only = enter(None, quote!(()), &h1_mut);
-        let query_enter = enter(None, quote!(false), &h1_ref);
-        let timeout_enter = enter(
-            Some(quote! {
-                #ns_fiber::dope::manifold::network::listener::handler::Application::timeout(
-                    #h2, #v_link.map_state(#mixed_conn::h2_mut), #v_driver,
-                )
-            }),
-            quote!(#ns_fiber::dope::manifold::network::listener::handler::Timeout::Discard),
-            &quote!(let #v_link = #v_link.map_state(#mixed_conn::h1_mut);),
-        );
-        let drain_enter = enter(
-            Some(quote! {
-                #ns_fiber::dope::manifold::network::listener::handler::Application::drain(
-                    #h2, #v_link.map_state(#mixed_conn::h2_mut), #v_driver,
-                )
-            }),
-            quote!(#ns_fiber::dope::manifold::network::listener::handler::Drain::Discard),
-            &quote!(let #v_link = #v_link.map_state(#mixed_conn::h1_mut);),
-        );
-        let gate_enter = enter(
-            Some(quote! {
-                #ns_fiber::dope::manifold::network::listener::handler::Application::close_gate(
-                    #h2_ref, #v_link.map_state(#mixed_conn::h2),
-                )
-            }),
-            quote!(#ns_fiber::dope::net::link::slot::types::CloseGate::Immediate),
-            &h1_ref,
-        );
-        let send_enter = enter(
-            Some(quote! {
-                #ns_fiber::dope::manifold::network::listener::handler::send::Drive::send(
-                    #h2, #v_link.map_state(#mixed_conn::h2_mut), #v_driver,
-                )
-            }),
-            quote!(()),
-            &h1_mut,
-        );
-        let activation_enter = enter(
-            Some(quote! {
-                #ns_fiber::dope::manifold::network::listener::handler::Application::activate(
-                    #h2, #v_link.map_state(#mixed_conn::h2_mut), #v_driver,
-                )
-            }),
-            quote!(()),
-            &h1_mut,
-        );
-        let closing_enter = enter(
-            Some(quote! {
-                #ns_fiber::dope::manifold::network::listener::handler::Application::close(
-                    #h2, #v_link.map_state(#mixed_conn::h2_mut),
-                )
-            }),
-            quote!(()),
-            &h1_mut,
-        );
-        let timing = mixed.then(|| {
-            quote! {
-                fn timing(&self) -> #ns_fiber::dope::manifold::network::listener::handler::Timing {
-                    #ns_fiber::dope::manifold::network::listener::handler::Timing::managed()
-                }
-            }
-        });
-        let is_gated = mixed.then(|| {
-            let enabled = matches!(proto.duplex, duplex::State::Enabled);
-            quote! {
-                fn is_gated(#v_link: &Self::Conn) -> ::core::primitive::bool {
-                    match #v_link {
-                        #mixed_conn::Http1(_) => #enabled,
-                        #mixed_conn::Http2(#v_link) => <#http2 as
-                            #ns_fiber::dope::manifold::network::listener::handler::Application<'d, #g_id>
-                        >::is_gated(#v_link),
-                        #mixed_conn::Pending(_) => false,
-                    }
-                }
-            }
-        });
-        let connection = if mixed {
-            quote!(::core::result::Result::Ok(#mixed_conn::Pending(::core::default::Default::default())))
-        } else {
-            quote!(::core::result::Result::Ok(
-                ::core::default::Default::default()
-            ))
-        };
-        let retirement = if mixed {
-            quote!(#ns_fiber::dope::manifold::network::listener::handler::retire::Close)
-        } else {
-            quote!(#retire)
-        };
-        let (send, start, eof, gate, recv, stop, input, gated, scratch) = {
-            let dispatch = &types.names.dispatch_ident;
-            let v_routes = symbols.local("routes");
-            let v_slot = symbols.local("slot");
-            let [n_drive] = symbols.locals(["__drive"]);
-            let [n_prog, v_action] = symbols.locals(["__progress", "action"]);
-            let [v_bytes, v_chunk] = symbols.locals(["bytes", "chunk"]);
-            let v_prefix = symbols.local("prefix");
-            let v_raw = symbols.local("raw");
-            let [l_wire, l_scope] = symbols.lives(["__w", "__scope"]);
-            let g_r = types.names.generics.ident("__R");
-            let ns_http = &paths.http;
+        }
 
-            let ns_h2 = types.h2;
-            let [v_pending, v_count, v_complete] = symbols.locals(["pending", "count", "complete"]);
-            let v_state = symbols.local("state");
-            let [n_install_h2, v_h2, projection] =
-                symbols.locals(["__install_h2", "h2", "projection"]);
-            let chunk_mut = mixed.then(|| quote!(mut));
-            let clock = if mixed {
-                quote!(#v_date.as_ref().get_ref().0)
-            } else {
-                proto.duplex.clock(types.names.generics)
-            };
-            let stamp = mixed.then(|| quote!(.0));
-            let scratch = if proto.upgrade {
-                quote!(&mut self.as_mut().project().#f_stamp.get_mut()#stamp.2)
-            } else {
-                quote!(&mut ::std::vec::Vec::new())
-            };
-            let duplex = proto.duplex;
-            let slot = &proto.h1_slot;
-            let h2_state = quote!(#ns_h2::server::runtime::app::State<
-                'd, #g_h2a, #ns_fiber::dope::manifold::network::listener::conn::Id<'d, #g_id>,
-            >);
-            let scoped_bounds = mixed.then(|| {
-                quote! {
-                    #g_h2a: #ns_h2::server::app::Application<
-                        'd, #ns_h2::conn::event::Ignore,
-                        #ns_fiber::dope::manifold::network::listener::conn::Id<'d, #g_id>,
-                    >,
-                    #http2: #ns_fiber::dope::manifold::network::listener::handler::Scoped<
-                        #l_wire, 'd, #g_id, Wire = #g_wire, Egress = #egress,
-                        Conn = #h2_state,
-                        Build = #ns_h2::server::runtime::Build<#g_h2a::Build>,
-                    >,
-                }
-            });
-            let blocked_enter = enter(
-                Some(quote! {
-                    #ns_fiber::dope::manifold::network::listener::handler::Application::is_blocked(
-                        #h2_ref, #v_link.map_state(#mixed_conn::h2),
-                    )
-                }),
-                quote!(false),
-                &h1_ref,
-            );
-            let http_drained = enter(
-                None,
-                quote!(#ns_fiber::dope::manifold::network::listener::handler::PostDrain::Idle),
-                &quote!(let #v_link = #v_link.map_state(#mixed_conn::h1_mut);),
-            );
-            let h1_stamp = mixed.then(|| {
-                quote! {
-                    let #v_date = ::core::pin::Pin::new(&mut #v_date.get_mut().0);
-                }
-            });
-            let retention = if mixed {
-                quote!(self.#f_stamp.0.1.max(
-                    <#http2 as #ns_fiber::dope::manifold::network::listener::handler::Scoped<#l_wire, 'd, #g_id>>::retention(&self.#f_stamp.1),
-                ))
-            } else {
-                quote!(self.#f_stamp.1)
-            };
-            let tag = quote! {
-                <#g_mode as #ns_core::life::sequence::Mode<
-                    #ns_fiber::dope::manifold::network::listener::conn::Id<'d, #g_id>,
-                >>::TransportTag
-            };
-            let send = quote! {
-                let #v_date = self.as_mut().project();
-                let (mut #v_core, #v_date) = (#v_date.#f_core, #v_date.#f_stamp);
-                #h1_stamp
-                #n_dprog.merge(#v_core.as_mut().send(
-                    #clock,
-                    &mut #v_link,
-                    #v_driver,
-                ));
-            };
-            let send = match duplex {
-                duplex::State::Enabled => quote! {
-                    match #v_link.state().mode() {
-                        #ns_h1::switch::Mode::Http
-                        | #ns_h1::switch::Mode::Switching(_) => {
-                            #send
-                        }
-                        #ns_h1::switch::Mode::Raw(_) => {}
-                    }
-                },
-                duplex::State::Disabled => send,
-            };
-            let start = match duplex {
-                duplex::State::Enabled => quote! {
-                    match #v_link.state().mode() {
-                        #ns_h1::switch::Mode::Raw(_) => {
-                            #ns_h1::server::duplex::Runtime::<_, #tag>::new(&mut #v_link, #scratch)
-                                .activate(#v_driver);
-                        }
-                        #ns_h1::switch::Mode::Http
-                        | #ns_h1::switch::Mode::Switching(_) => {
-                        let #v_action = #v_link.state().action();
-                        let #v_date = self.as_mut().project();
-                        let (mut #v_core, #v_date) = (#v_date.#f_core, #v_date.#f_stamp);
-                    #h1_stamp
-                        match #v_action {
-                            ::core::option::Option::Some(_) => #n_dprog.merge(#v_core.as_mut().send(
-                                    #clock,
-                                    &mut #v_link,
-                                    #v_driver,
-                                )),
-                            ::core::option::Option::None => {
-                                let #n_drive = {
-                                    let mut #v_routes = #dispatch {
-                                        app: #v_core.as_mut(),
-                                        id: #v_link.id(),
-                                        date: #clock,
-                                    };
-                                    #ns_h1::server::conn::driver::resume(
-                                        ::core::pin::Pin::new(&mut #v_routes),
-                                        &mut #v_link,
-                                        #v_driver,
-                                    )
-                                };
-                                let (_, #n_prog) = #n_drive.into_parts();
-                                #n_dprog.merge(#n_prog);
-                            }
-                        }
-                        #v_core.as_mut().activate(
-                            #clock,
-                            &mut #v_link,
-                            #v_driver,
-                        );
-                        }
-                    }
-                },
-                duplex::State::Disabled => quote! {
-                    let #v_date = self.as_mut().project();
-                    let (mut #v_core, #v_date) = (#v_date.#f_core, #v_date.#f_stamp);
-                    #h1_stamp
-                    if #v_link.state().action().is_some()
-                        || #v_link.state().can_resume()
-                    {
-                        #n_dprog.merge(#v_core.as_mut().send(
-                            #clock,
-                            &mut #v_link,
-                            #v_driver,
-                        ));
-                    } else {
-                        #v_core.as_mut().activate(
-                            #clock,
-                            &mut #v_link,
-                            #v_driver,
-                        );
-                    }
-                },
-            };
-            let (eof, gate, recv) = match duplex {
-                duplex::State::Enabled => (
-                    quote!(#ns_h1::server::duplex::Runtime::<_, #tag>::new(&mut #v_link, #scratch).eof(#v_driver);),
-                    quote!(#v_link.state().close_gate()),
-                    quote!(#v_link.state().is_blocked()),
-                ),
-                duplex::State::Disabled => (
-                    quote!(#v_link.state_mut().ingress.end_discard();),
-                    quote!(#v_link.state().http_close_gate()),
-                    quote!(false),
-                ),
-            };
-            let recv = (mixed || matches!(duplex, duplex::State::Enabled)).then(|| {
-                quote! {
-                    fn is_blocked(
-                        self: ::core::pin::Pin<&Self>,
-                        #v_link: #conn_ref,
-                    ) -> ::core::primitive::bool {
-                        #blocked_enter
-                        #recv
-                    }
-                }
-            });
-            let close = match duplex {
-                duplex::State::Enabled => quote! {
-                    match #v_link.state_mut().raw_mut() {
-                        ::core::result::Result::Ok(#v_raw) => #v_raw.retire(),
-                        ::core::result::Result::Err(#ns_h1::switch::Mode::Http
-                        | #ns_h1::switch::Mode::Switching(_)) => {
-                            #v_core.as_mut().close(&mut #v_link)
-                        }
-                    }
-                },
-                duplex::State::Disabled => quote!(#v_core.as_mut().close(&mut #v_link);),
-            };
-            let [v_input, n_head, n_rest] = symbols.locals(["input", "__head", "__rest"]);
-            let scoped = quote!(#ns_fiber::dope::net::wire::receive::scoped);
-            let receive = quote!(#ns_fiber::dope::manifold::app::receive);
-            let scoped_result = quote!(::core::result::Result<#receive::Outcome, #scoped::Pending<#l_scope>>);
-            let input_error = quote! {
-                ::core::result::Result::Err(#v_cause) => return ::core::result::Result::Ok(
-                    Outcome::Failed(Failure::Input(#v_cause)),
-                ),
-            };
-            let scratch_name = symbols.local("__scratch");
-            let merged_scratch = if proto.upgrade {
-                quote!(&mut #v_app.as_mut().project().#f_stamp.get_mut()#stamp.2)
-            } else {
-                quote!(&mut #scratch_name)
-            };
-            let drive = chunk::render(paths, types, &merged_scratch, stamp.as_ref());
-            let selection = mixed.then(|| {
-                quote! {
-                    enum #mixed_conn<H, C> {
-                        Pending(#ns_http::preface::Prefix),
-                        Http1(H),
-                        Http2(C),
-                    }
-
-                    impl<H, C> #mixed_conn<H, C> {
-                        fn h1(&self) -> &H {
-                            match self {
-                                Self::Http1(state) => state,
-                                _ => ::core::unreachable!("protocol"),
-                            }
-                        }
-
-                        fn h1_mut(&mut self) -> &mut H {
-                            match self {
-                                Self::Http1(state) => state,
-                                _ => ::core::unreachable!("protocol"),
-                            }
-                        }
-
-                        fn h2(&self) -> &C {
-                            match self {
-                                Self::Http2(state) => state,
-                                _ => ::core::unreachable!("protocol"),
-                            }
-                        }
-
-                        fn h2_mut(&mut self) -> &mut C {
-                            match self {
-                                Self::Http2(state) => state,
-                                _ => ::core::unreachable!("protocol"),
-                            }
-                        }
-                    }
-
-                    impl<#def> #name #args
-                    where
-                        #bounds
-                        #g_mode: #ns_h1::server::deadline::Mode<'d, #g_id>,
-                    {
-                        #[inline(never)]
-                        fn #n_install_h2<#l_a, #l_scope, #l_wire, #g_event>(
-                            #v_h2: ::core::pin::Pin<&mut #http2>,
-                            #v_slot: &#l_a mut #mixed_conn<#conn, #h2_state>,
-                            #projection: #ns_fiber::dope::manifold::network::listener::conn::Projection<
-                                #l_a, #g_event, '_, '_, '_, #l_wire, 'd, #g_id, #g_wire, #egress,
-                            >,
-                            #v_complete: #ns_http::preface::Complete,
-                            #v_pending: ::core::primitive::bool,
-                            #n_head: #scoped::Head<#l_scope, #l_wire, 'd, #g_wire>,
-                            #v_count: ::core::primitive::usize,
-                            #v_driver: &mut #ns_fiber::dope::core::driver::Context<'_, 'd>,
-                        ) -> #scoped_result
-                        where 'd: #l_wire, #scoped_bounds
-                        {
-                            use #receive::{Failure, Outcome};
-                            use #ns_fiber::dope::manifold::network::listener::handler;
-                            *#v_slot = match #v_h2.connection_after_preface::<#g_id>(
-                                #v_driver.driver_ref().random_seed(), #v_complete,
-                            ) {
-                                ::core::result::Result::Ok(#v_state) => #mixed_conn::Http2(#v_state),
-                                ::core::result::Result::Err(#v_cause) => {
-                                    <#http2 as handler::Application<'d, #g_id>>::build_failed(#v_h2, #v_cause);
-                                    return ::core::result::Result::Ok(Outcome::CloseAfter);
-                                }
-                            };
-                            let mut #v_link = #projection.bind(#v_slot.h2_mut());
-                            if #v_pending {
-                                #v_link.deadline().cancel();
-                            }
-                            let #n_rest = match #n_head.consume_max(#v_count) {
-                                ::core::result::Result::Ok(#n_rest) => #n_rest,
-                                #input_error
-                            };
-                            handler::Scoped::scoped_chunk(#v_h2, #v_link, #n_rest, #v_driver)
-                        }
-                    }
-                }
-            });
-            let input = match (duplex, mixed) {
-                (duplex::State::Enabled, _) | (duplex::State::Disabled, true) => {
-                    let enabled = matches!(duplex, duplex::State::Enabled);
-                    let scratch_init = (enabled && !proto.upgrade)
-                        .then(|| quote!(let mut #scratch_name = ::std::vec::Vec::new();));
-                    let raw_import = enabled.then(|| quote!(use #ns_h1::switch::Mode;));
-                    let http = quote!({
-                        let #v_input = #n_head.input();
-                        let #v_bytes = #v_input.as_slice();
-                        #drive
-                    });
-                    let dispatch = if enabled {
-                        quote! {
-                            match #v_link.state().mode() {
-                                Mode::Raw(_) => #ns_h1::server::duplex::Runtime::new(#v_link, #merged_scratch)
-                                    .chunk(#n_head.input().defer_all(), #v_driver),
-                                Mode::Switching(_) => return Err(#n_head.defer()),
-                                Mode::Http => #http,
-                            }
-                        }
-                    } else {
-                        http
-                    };
-                    let blocked = enabled.then(|| quote! {
-                        || match #v_link.state().raw() {
-                            Ok(#v_raw) => ::core::matches!(#v_raw.access(), #ns_core::duplex::machine::Access::Blocked),
-                            Err(Mode::Switching(_)) => true,
-                            Err(Mode::Http) => false,
-                        }
-                    });
-                    let head = quote! {
-                        match #v_chunk.head() {
-                            ::core::option::Option::Some(#n_head) => #n_head,
-                            ::core::option::Option::None => return Ok(Outcome::Continue),
-                        }
-                    };
-                    let finish = quote! {
-                        match #n_head.finish() {
-                            Ok(#n_rest) => #n_rest,
-                            #input_error
-                        }
-                    };
-                    let settle = quote! {
-                        #n_rest.settle()?;
-                        return Ok(Outcome::Continue);
-                    };
-                    let read = quote! {
-                        let mut #v_app = self;
-                        #scratch_init
-                        loop {
-                            let #n_out = #dispatch;
-                            match #n_out {
-                                Outcome::Continue => {}
-                                #n_out @ (Outcome::CloseAfter | Outcome::Failed(_)) => return Ok(#n_out),
-                            }
-                            let #n_rest = #finish;
-                            if #v_link.pending_output() == #ns_fiber::dope::net::link::egress::Pending::Present #blocked {
-                                #settle
-                            }
-                            let ::core::option::Option::Some(#n_next) = #n_rest.head() else {
-                                return Ok(Outcome::Continue);
-                            };
-                            #n_head = #n_next;
-                        }
-                    };
-                    let read_chunk = if mixed {
-                        quote! {
-                            use #ns_fiber::dope::manifold::network::listener::handler::Scoped as _;
-
-                            #v_link.with_state(|#v_slot, #projection| {
-                                let (#v_state, mut #n_head) = match #v_slot {
-                                    #mixed_conn::Http2(#v_state) => return #h2.scoped_chunk(
-                                        #projection.bind(#v_state), #v_chunk, #v_driver,
-                                    ),
-                                    #mixed_conn::Http1(#v_state) => (#v_state, #head),
-                                    #mixed_conn::Pending(#v_prefix) => {
-                                        let #n_head = #head;
-                                        let #v_pending = !#v_prefix.as_ref().is_empty();
-                                        match ::core::mem::take(#v_prefix).read(#n_head.input().as_slice()) {
-                                            Ok((_, #ns_http::preface::Read::Pending(#v_state))) => {
-                                                *#v_prefix = #v_state;
-                                                if !#v_pending {
-                                                    let mut #v_link = #projection.bind(#v_slot);
-                                                    if let Err(#v_cause) = #v_link.deadline().try_ensure(
-                                                        #v_driver.driver_ref().clock().now(),
-                                                    ) {
-                                                        #v_link.deadline().reject(#v_cause);
-                                                        return Ok(Outcome::CloseAfter);
-                                                    }
-                                                }
-                                                let #n_rest = #finish;
-                                                #settle
-                                            }
-                                            Err(#v_cause) => {
-                                                *#v_slot = #mixed_conn::Http1(
-                                                    #ns_h1::session::Conn::prefixed(#v_cause.into_parts().0),
-                                                );
-                                                (#v_slot.h1_mut(), #n_head)
-                                            }
-                                            Ok((#v_count, #ns_http::preface::Read::Complete(#v_complete))) => {
-                                                return Self::#n_install_h2(
-                                                    #h2, #v_slot, #projection, #v_complete, #v_pending,
-                                                    #n_head, #v_count, #v_driver,
-                                                );
-                                            }
-                                        }
-                                    }
-                                };
-                                let #v_link = &mut #projection.bind(#v_state);
-                                #read
-                            })
-                        }
-                    } else {
-                        quote! {
-                            let mut #n_head = #head;
-                            let #v_link = &mut #v_link;
-                            #read
-                        }
-                    };
-                    quote! {
-                        #selection
-                        impl<#l_wire, #def>
-                            #ns_fiber::dope::manifold::network::listener::handler::Scoped<#l_wire, 'd, #g_id>
-                            for #name #args
-                        where
-                            #bounds
-                            'd: #l_wire,
-                            #scoped_bounds
-                            #g_mode: #ns_h1::server::deadline::Mode<'d, #g_id>,
-                        {
-                            fn retention(&self) -> #ns_fiber::dope::manifold::app::receive::limits::Budget {
-                                #retention
-                            }
-
-                            fn scoped_chunk<#l_scope, #g_event>(
-                                #chunk_mut self: ::core::pin::Pin<&mut Self>,
-                                mut #v_link: #ns_fiber::dope::manifold::network::listener::conn::Ctx<
-                                    #g_event, '_, '_, '_, #l_wire, 'd, #g_id, #g_wire, #outer_conn, #egress,
-                                >,
-                                #v_chunk: #scoped::Input<#l_scope, #l_wire, 'd, #g_wire>,
-                                #v_driver: &mut #ns_fiber::dope::core::driver::Context<'_, 'd>,
-                            ) -> #scoped_result {
-                                use ::core::result::Result::{Err, Ok};
-                                use #receive::{Failure, Outcome};
-                                #raw_import
-                                #read_chunk
-                            }
-                        }
-                    }
-                }
-                (duplex::State::Disabled, false) => quote! {
-                    impl<#def>
-                        #ns_fiber::dope::manifold::network::listener::handler::Borrowed<'d, #g_id>
-                        for #name #args
-                    where
-                        #bounds
-                        #g_mode: #ns_h1::server::deadline::Mode<'d, #g_id>,
-                    {
-                        /// Handles one borrowed input chunk: the borrowing callback
-                        /// cannot retain a raw suffix, so the host's handoff is
-                        /// unrepresentable here.
-                        fn chunk<#g_event, #g_r: #ns_http::o3::buffer::bytes::TryRetain>(
-                            self: ::core::pin::Pin<&mut Self>,
-                            mut #v_link: #slot,
-                            #v_chunk: #g_r,
-                            #v_driver: &mut #ns_fiber::dope::core::driver::Context<'_, 'd>,
-                        ) -> #ns_fiber::dope::manifold::app::receive::Outcome {
-                        use #ns_fiber::dope::manifold::app::receive::Outcome;
-                        let mut #v_app = self;
-                        let #v_link = &mut #v_link;
-                        let #v_bytes = #v_chunk.as_ref();
-                        #drive
-                    }
-                    }
-                },
-            };
-            let drains = mixed.then(|| {
-                quote! {
-                    fn drains(#v_link: &Self::Conn) -> ::core::primitive::bool {
-                        ::core::matches!(#v_link, #mixed_conn::Http1(_))
-                    }
-                }
-            });
-            let gated = match duplex {
-                duplex::State::Enabled => quote! {
-                    impl<#def>
-                        #ns_fiber::dope::manifold::network::listener::handler::Gated<'d, #g_id>
-                        for #name #args
-                    where
-                        #bounds
-                        #g_mode: #ns_h1::server::deadline::Mode<'d, #g_id>,
-                    {
-                        #drains
-
-                        fn send_drained<#g_event>(
-                            self: ::core::pin::Pin<&mut Self>,
-                            #v_link: #ns_fiber::dope::manifold::network::listener::conn::Drained<
-                                #g_event,
-                                '_,
-                                '_,
-                                '_,
-                                '_,
-                                'd,
-                                 #g_id,
-                                #g_wire,
-                                #outer_conn,
-                                #egress,
-                            >,
-                        ) -> #ns_fiber::dope::manifold::network::listener::handler::PostDrain {
-                            #http_drained
-                            #ns_h1::session::Conn::send_drained(#v_link)
-                        }
-                    }
-                },
-                duplex::State::Disabled => proc_macro2::TokenStream::new(),
-            };
-            (send, start, eof, gate, recv, close, input, gated, scratch)
-        };
-        let close_body = quote! {
-                let #v_linkid = #v_link.id();
-                let mut #v_core = self.project().#f_core;
-                {
-                    let #v_this = #v_core.as_mut().project();
-                    #ns_core::life::Mode::observe(
-                        #v_this.#f_life,
-                        #ns_core::life::Event::SessionClosing(#v_linkid),
-                    );
-                }
-                #stop
-        };
-        let accept = (!mixed).then(|| {
-            quote! {
-                fn accept<#g_event>(
-                    self: ::core::pin::Pin<&mut Self>,
-                    #v_link: #slot,
-                ) -> #ns_fiber::dope::manifold::app::receive::Outcome {
-                    let #v_this = self.project().#f_core.project();
-                    let #v_link = #v_link.id();
-                    #ns_core::life::Mode::observe(
-                        #v_this.#f_life,
-                        #ns_core::life::Event::SessionOpened(#v_link),
-                    );
-                    #ns_core::life::Mode::observe(
-                        #v_this.#f_life,
-                        #ns_core::life::Event::SessionEstablished(#v_link),
-                    );
-                    #ns_fiber::dope::manifold::app::receive::Outcome::Continue
-                }
-
-            }
-        });
-        let retirement_impl = (!mixed).then(|| {
-            quote! {
-            struct #retire;
-
-            impl<#def>
-                #ns_fiber::dope::manifold::network::listener::handler::retire::Policy<
-                    'd,
-                    #name #args,
-                     #g_id,
-                > for #retire
-            where
-                #bounds
-                #g_mode: #ns_h1::server::deadline::Mode<'d, #g_id>,
-            {
-                fn select() -> ::core::option::Option<Self> {
-                    ::core::option::Option::Some(Self)
-                }
-
-                fn retire(
-                    self,
-                    #v_app: ::core::pin::Pin<&mut #name #args>,
-                    mut #v_link: #ns_fiber::dope::manifold::network::listener::conn::Retired<
-                        '_,
-                        '_,
-                        'd,
-                         #g_id,
-                        #g_wire,
-                        #conn,
-                        #egress,
-                    >,
-                ) {
-                    let #v_linkid = #v_link.id();
-                    let #v_this = #v_app.project().#f_core.project();
-                    #ns_core::life::sequence::Mode::close(
-                        #v_this.#f_life,
-                        #v_link.state_mut().async_state.session_mut(),
-                        #v_linkid,
-                    );
-                    #ns_core::life::Mode::close(
-                        #v_this.#f_life,
-                        #v_linkid,
-                        || #audit,
-                    );
-                }
-            }
-
-            }
-        });
-        let failure_impl = (!mixed).then(|| quote! {
-        impl<#l_w, #def>
-            #ns_fiber::dope::manifold::network::listener::handler::failures::Policy<
-                #l_w,
-                'd,
-                Self,
-                 #g_id,
-            > for #name #args
-        where
-            #bounds
-            'd: #l_w,
-            #state: #ns_h1::server::listener::failure::Policy<#g_wire>,
-            #g_mode: #ns_h1::server::deadline::Mode<'d, #g_id>,
+        impl<#wire_lifetime, #app_parameters> #listener::handler::failures::Policy<
+            #wire_lifetime, 'd, Self, #identity,
+        > for #application_type
+        where #bounds 'd: #wire_lifetime,
+            #application: #h1::server::listener::failure::Policy<#wire>,
         {
             fn open_failed(
-                #v_app: ::core::pin::Pin<&mut Self>,
-                #v_cause: #ns_fiber::dope::net::wire::open::Error<#l_w, #g_wire>,
+                #app: ::core::pin::Pin<&mut Self>,
+                #cause: #fiber::dope::manifold::network::wire::open::Error<#wire_lifetime, #wire>,
             ) {
-                let #v_this = #v_app.project().#f_core.project();
-                #ns_h1::server::listener::failure::Policy::open_failed(*#v_this.#f_state, #v_cause);
+                let #this = #app.project().#f_core.project();
+                #h1::server::listener::failure::Policy::open_failed(
+                    *#this.#f_state, #cause,
+                );
             }
 
-            /// A malformed peer address is a platform fault with no wire failure
-            /// class to carry it, so the accepted socket is closed without any
-            /// application-visible cause.
-            fn peer() -> ::core::option::Option<
-                impl for<#l_a> #ns_fiber::o3::base::Call<(
-                    ::core::pin::Pin<&#l_a mut Self>,
-                    #ns_fiber::dope::core::io::socket::Error,
-                )>,
-            > {
-                ::core::option::Option::None::<::core::convert::Infallible>
-            }
-
-            fn wire_failed<#g_event>(
-                #v_app: ::core::pin::Pin<&mut Self>,
-                #v_link: #ns_fiber::dope::manifold::network::listener::conn::Ctx<
-                    #g_event,
-                    '_,
-                    '_,
-                    '_,
-                    #l_w,
-                    'd,
-                     #g_id,
-                    #g_wire,
-                    #conn,
-                    #egress,
+            fn wire_failed(
+                #app: ::core::pin::Pin<&mut Self>, _: &mut #connection,
+                #ctx: #listener::conn::Ctx<
+                    '_, #wire_lifetime, 'd, #identity, #wire, #output, #tag, #execution,
                 >,
-                #v_cause: #ns_fiber::dope::net::wire::terminal::Error<#l_w, #g_wire>,
+                #cause: #fiber::dope::manifold::network::wire::terminal::Error<#wire_lifetime, #wire>,
             ) {
-                let #v_this = #v_app.project().#f_core.project();
-                #ns_h1::server::listener::failure::Policy::wire_failed(
-                    *#v_this.#f_state,
-                    #v_link.id(),
-                    #v_cause,
+                let #this = #app.project().#f_core.project();
+                #h1::server::listener::failure::Policy::wire_failed(
+                    *#this.#f_state, #ctx.id(), #cause,
                 );
             }
         }
 
-        });
-        let listener = quote!(#ns_fiber::dope::manifold::network::listener);
-        let wire_failure = if mixed {
-            quote!(#listener::handler::failures::Close)
-        } else {
-            quote!(Self)
-        };
-        let released = (!mixed).then(|| {
-            let [v_egress, v_body, v_tag, v_charge] =
-                symbols.locals(["egress", "body", "tag", "charge"]);
-            let ns_http = &paths.http;
-            let either = quote!(#ns_fiber::dope::net::link::egress::data::compose::Either);
-            let id = quote!(#listener::conn::Id<'d, #g_id>);
-            quote! {
-                fn released(
-                    self: ::core::pin::Pin<&mut Self>,
-                    #v_link: #id,
-                    #v_egress: Self::Egress,
-                    #v_cause: #listener::handler::Disposition,
-                ) {
-                    if !<#g_mode as #ns_core::life::Mode<#id, ::core::primitive::u64>>::ENABLED {
-                        return;
-                    }
-                    let #v_tag = match #v_egress.into_inner() {
-                        #either::Left(#v_body) => #v_body.release(),
-                        #either::Right(#v_body) => #v_body.release(),
-                    };
-                    let #v_this = self.project().#f_core.project();
-                    if let ::core::option::Option::Some((#v_exch, #v_charge)) =
-                        #ns_core::life::sequence::Mode::transport(#v_this.#f_life, #v_link, #v_tag)
-                    {
-                        let #v_cause = match #v_cause {
-                            #listener::handler::Disposition::Sent => #ns_http::owner::cause::Transport::Sent,
-                            #listener::handler::Disposition::Closed => #ns_http::owner::cause::Transport::Closed,
-                        };
-                        #ns_core::life::sequence::Mode::release(#v_this.#f_life, #v_exch, #v_charge, #v_cause);
-                    }
-                }
-            }
-        });
-        quote! {
-        impl<#def> #ns_fiber::dope::manifold::network::listener::handler::Application<'d, #g_id>
-            for #name #args
-        where
-            #bounds
-            #g_mode: #ns_h1::server::deadline::Mode<'d, #g_id>,
-        {
-            type Conn = #outer_conn;
-            type Build = ::core::convert::Infallible;
-            type Wire = #g_wire;
-            type Retirement = #retirement;
-            type WireFailure = #wire_failure;
-            type Egress = #egress;
-            type Input = #source;
-            type Send = #listener::handler::send::Run;
-
-            #released
-
-            fn connection(
-                self: ::core::pin::Pin<&Self>,
-                _: &#ns_fiber::dope::core::random::Seed,
-            ) -> ::core::result::Result<Self::Conn, Self::Build> {
-                #connection
-            }
-
-            fn build_failed(self: ::core::pin::Pin<&mut Self>, #v_error: Self::Build) {
-                match #v_error {}
-            }
-
-            #recv
-            #timing
-            #is_gated
-
-            fn deadline(
-                self: ::core::pin::Pin<&Self>,
-                _: #ns_fiber::dope::core::driver::schedule::clock::Clock<'_, 'd>,
-            ) -> ::core::option::Option<
-                #ns_fiber::dope::core::driver::schedule::clock::Deadline<'d>
-            > {
-                ::core::option::Option::None
-            }
-
-            fn discarded<#g_event>(
-                mut self: ::core::pin::Pin<&mut Self>,
-                mut #v_link: #slot,
-                #v_driver: &mut #ns_fiber::dope::core::driver::Context<'_, 'd>,
+        pub struct #retirement;
+        impl<#app_parameters> #listener::handler::retire::Policy<
+            'd, #application_type, #identity,
+        > for #retirement where #bounds {
+            fn select() -> Option<Self> { Some(Self) }
+            fn retire(
+                self, #app: ::core::pin::Pin<&mut #application_type>,
+                #app_state: &mut #connection,
+                #ctx: #listener::conn::Retired<'_, 'd, #identity>,
             ) {
-                #http_only
-                #begin
-                #n_dprog.merge(#ns_h1::server::deadline::Progress::new(
-                    #ns_h1::server::deadline::Head::Ready,
-                    #ns_h1::server::deadline::Body::None,
-                ));
-                #finish
-            }
-
-            fn timeout<#g_event>(
-                mut self: ::core::pin::Pin<&mut Self>,
-                #mixed_mut #v_link: #slot,
-                #v_driver: &mut #ns_fiber::dope::core::driver::Context<'_, 'd>,
-            ) -> #ns_fiber::dope::manifold::network::listener::handler::Timeout<'d> {
-                #timeout_enter
-                let #n_link = #v_link.id();
-                let #n_now = #v_driver.driver_ref().clock().now();
-                let #n_due = {
-                    let #v_this = self.as_mut().project().#f_core.project();
-                    #ns_h1::server::deadline::Mode::timeout(
-                        #v_this.#f_life,
-                        #n_link,
-                        #n_now,
-                    )
-                };
-                let ::core::option::Option::Some(#n_expiry) = #n_due.expiry else {
-                    let ::core::option::Option::Some(#n_next) =
-                        #n_due.root.resolve(#n_now)
-                    else {
-                        return #ns_fiber::dope::manifold::network::listener::handler::Timeout::Discard;
-                    };
-                    return #ns_fiber::dope::manifold::network::listener::handler::Timeout::Continue(
-                        #n_next,
+                let #id = #ctx.id();
+                let #this = #app.project();
+                #core::life::sequence::Mode::close(#this.#f_life, &mut #app_state.session, #id);
+                if let Some(#observer) = #core::life::Mode::observer(#this.#f_life) {
+                    #core::life::Observer::audit(#observer, #id, #audit);
+                    #core::life::Observer::observe(
+                        #observer, #core::life::Event::SessionClosed(#id),
                     );
-                };
-                match #n_expiry {
-                    #ns_h1::server::deadline::Expiry::Connection => {}
-                    #ns_h1::server::deadline::Expiry::Exchange {
-                        exchange: #n_exch,
-                        phase: #n_phase,
-                    } => {
-                        let #v_this = self.as_mut().project().#f_core.project();
-                        if let ::core::option::Option::Some(#n_out) =
-                            #ns_core::life::Mode::observer(#v_this.#f_life)
-                        {
-                            #ns_core::life::Observer::observe(
-                                #n_out,
-                                #ns_core::life::Event::ExchangeDeadlineExpired {
-                                    exchange: #n_exch,
-                                    phase: #n_phase,
-                                },
-                            );
-                        }
-                    }
                 }
-                #ns_fiber::dope::manifold::network::listener::handler::Timeout::Discard
-            }
-
-            fn drain<#g_event>(
-                #mutable self: ::core::pin::Pin<&mut Self>,
-                #mixed_mut #v_link: #slot,
-                #v_driver: &mut #ns_fiber::dope::core::driver::Context<'_, 'd>,
-            ) -> #ns_fiber::dope::manifold::network::listener::handler::Drain {
-                #drain_enter
-                <#conn as
-                    #ns_h1::server::conn::lifetime::Drain<
-                        'd,
-                        #g_id,
-                        #egress,
-                        <#g_mode as #ns_core::life::sequence::Mode<
-                            #ns_fiber::dope::manifold::network::listener::conn::Id<'d, #g_id>,
-                        >>::TransportTag,
-                    >
-                >::begin(#v_link, #v_driver, #scratch)
-            }
-
-            #accept
-
-            fn activate<#g_event>(
-                mut self: ::core::pin::Pin<&mut Self>,
-                mut #v_link: #slot,
-                #v_driver: &mut #ns_fiber::dope::core::driver::Context<'_, 'd>,
-            ) {
-                #activation_enter
-                #begin
-                #start
-                #finish
-            }
-
-            fn eof<#g_event>(
-                #mutable self: ::core::pin::Pin<&mut Self>,
-                mut #v_link: #slot,
-                _: #ns_fiber::dope::manifold::app::receive::End,
-                #ed: &mut #ns_fiber::dope::core::driver::Context<'_, 'd>,
-            ) {
-                #http_only
-                #eof
-            }
-
-            fn close_gate(
-                self: ::core::pin::Pin<&Self>,
-                #v_link: #conn_ref,
-            ) -> #ns_fiber::dope::net::link::slot::types::CloseGate {
-                #gate_enter
-                #gate
-            }
-
-            fn can_receive(
-                self: ::core::pin::Pin<&Self>,
-                #v_link: #conn_ref,
-            ) -> ::core::primitive::bool {
-                #query_enter
-                #v_link.state().is_draining()
-            }
-
-            fn close<#g_event>(
-                #mixed_mut self: ::core::pin::Pin<&mut Self>,
-                mut #v_link: #slot,
-            ) {
-                #closing_enter
-                #close_body
-            }
-
-        }
-
-        #failure_impl
-
-        #retirement_impl
-
-        impl<#def>
-            #ns_fiber::dope::manifold::network::listener::handler::send::Drive<'d, #g_id>
-            for #name #args
-        where
-            #bounds
-            #g_mode: #ns_h1::server::deadline::Mode<'d, #g_id>,
-        {
-            fn send<#g_event>(
-                mut self: ::core::pin::Pin<&mut Self>,
-                mut #v_link: #slot,
-                #v_driver: &mut #ns_fiber::dope::core::driver::Context<'_, 'd>,
-            ) {
-                #send_enter
-                #begin
-                #send
-                #finish
             }
         }
 
-        #input
+        #input_methods
+        #drained
+    }
+}
 
-        #gated
+fn request_binding(
+    paths: &Paths,
+    context: &crate::app::serve::handle::Context<'_, '_, '_>,
+    entry: &TokenStream,
+    request_body: TokenStream,
+) -> TokenStream {
+    let names = &context.plan.spec.state_generics;
+    let h1 = &paths.h1;
+    let [this, application_state, timer, tasks, quotas,
+        ids, gzip, request, turn, framing, payload, discard_remaining,
+        deferred_action, transitions, session, active, rest, capture, connection_value,
+        handoff, remaining, checkpoint, minimum, head_progress, body_progress] =
+        names.locals(["this", "application_state", "timer", "tasks", "quotas",
+            "ids", "gzip", "request", "turn", "framing", "payload", "discard_remaining",
+            "deferred_action", "transitions", "session", "active", "rest", "capture",
+            "connection", "handoff", "remaining", "checkpoint", "minimum",
+            "head_progress", "body_progress"]);
+    let [f_state, f_timer, f_tasks, f_quotas, f_ids, f_gzip] =
+        ["state", "timer", "tasks", "quotas", "ids", "gzip"]
+            .map(crate::macros::tokens::local);
+    let has_tasks = !context.exec.tasks().is_empty();
+    let task_loan = has_tasks.then(|| quote! {
+        let mut #tasks = #this.#f_tasks.as_mut().scope();
+    });
+    let quota = context.exec.tasks().iter().any(|task| task.quota().is_some())
+        .then(|| quote!(let #quotas = #this.#f_quotas;));
+    let makers = names.local("makers");
+    let f_makers = crate::macros::tokens::local("task_producers");
+    let ids = (!context.exec.fibers().is_empty()).then(|| quote! {
+        let #ids = #this.#f_ids;
+        let #makers = #this.#f_makers;
+        let #timer = *#this.#f_timer;
+    });
+    let gzip = context.plan.entries.iter()
+        .any(|item| matches!(item.mode, crate::app::serve::Mode::Sync))
+        .then(|| quote!(let #gzip = #this.#f_gzip;));
+    quote! {
+        #entry {
+            let mut #this = self.project();
+            let #application_state = *#this.#f_state;
+            #task_loan
+            #quota
+            #ids
+            #gzip
+            let #h1::session::drive::Turn {
+                request: #request, framing: #framing, payload: #payload,
+                discard_remaining: #discard_remaining, deferred_action: #deferred_action,
+                transitions: #transitions, session: #session, active: #active,
+                rest: #rest, capture: #capture, connection: #connection_value,
+                handoff: #handoff, remaining: #remaining, checkpoint: #checkpoint,
+                minimum: #minimum, head_progress: #head_progress, body_progress: #body_progress,
+            } = #turn;
+            let #request = &mut **#request;
+            let #framing = &mut **#framing;
+            let #payload = &mut **#payload;
+            let #discard_remaining = &mut **#discard_remaining;
+            let #deferred_action = &mut **#deferred_action;
+            let #transitions = &mut **#transitions;
+            let #session = &mut **#session;
+            let #active = &mut **#active;
+            let #checkpoint = *#checkpoint;
+            let #minimum = *#minimum;
+            #request_body
+        }
+    }
+}
+
+fn input(
+    paths: &Paths,
+    context: &handle::Context<'_, '_, '_>,
+    plan: &handle::H1Plan<'_, '_>,
+    parameters: &TokenStream,
+    application_type: &TokenStream,
+    bounds: &TokenStream,
+    connection: &TokenStream,
+    native: &TokenStream,
+    tag: &TokenStream,
+    execution: &TokenStream,
+) -> TokenStream {
+    let names = &context.plan.spec.state_generics;
+    let core = &paths.core;
+    let h1 = &paths.h1;
+    let http = &paths.http;
+    let fiber = &paths.fiber;
+    let identity = names.ident("__ID");
+    let wire = names.ident("__W");
+    let retained_type = names.ident("__Retained");
+    let [scope_lifetime, wire_lifetime] = names.lives(["__scope", "__wire"]);
+    let [app_state, ctx, driver, app, this, clock, input, bytes, tail,
+        flow, error, range, staged, raw, head, rest, next, outcome, scratch] =
+        names.locals(["app_state", "ctx", "driver", "app", "this", "clock",
+            "input", "bytes", "tail", "flow", "error", "range", "staged",
+            "raw", "head", "rest", "next", "outcome", "scratch"]);
+    let [f_core, f_life, f_stamp] = ["core", "lifecycle", "stamp"].map(local);
+    let enabled = matches!(plan.duplex.state(), duplex::State::Enabled);
+    let source = plan.duplex.state().input_type(paths);
+    let output = plan.output(paths);
+    let scoped_native = quote! {
+        #fiber::dope::manifold::network::listener::conn::Ctx<
+            '_, #wire_lifetime, 'd, #identity, #wire, #output, #tag, #execution
+        >
+    };
+    let receive = quote!(#fiber::dope::manifold::app::receive);
+    let scoped = quote!(#fiber::dope::manifold::network::wire::receive::scoped);
+    let clock_value = if enabled {
+        quote!(#app.as_ref().project_ref().#f_stamp.get_ref().0)
+    } else {
+        quote!(*#app.as_ref().project_ref().#f_stamp.get_ref())
+    };
+    let handoff = if enabled {
+        quote! {
+            (_, #h1::pump::Tail::Handoff { staged: (), range: #range }) =>
+                #app_state.receive_handoff(#input, #range),
+        }
+    } else {
+        quote!((_, #h1::pump::Tail::Handoff { staged: #staged, .. }) => match #staged {})
+    };
+    let turn = quote! { {
+        let #clock = #clock_value;
+        let mut #tail = #h1::pump::Tail::Empty;
+        let #flow = {
+            let #this = #app.as_mut().project();
+            #app_state.receive(
+                #this.#f_core, #this.#f_life, #clock, #ctx, #bytes, #driver, &mut #tail,
+            )
+        };
+        match (#flow, #tail) {
+            (#h1::session::Flow::Closed, _) => #receive::Outcome::CloseAfter,
+            (_, #h1::pump::Tail::Empty) => #receive::Outcome::Continue,
+            #handoff
+        }
+    }};
+    let scratch_init = (enabled && !plan.upgrade)
+        .then(|| quote!(let mut #scratch = ::std::vec::Vec::new();));
+    let scratch_value = if plan.upgrade {
+        quote!(&mut #app.as_mut().project().#f_stamp.get_mut().2)
+    } else {
+        quote!(&mut #scratch)
+    };
+    let raw_chunk = quote! {
+        #app_state.receive_raw(#ctx, &#head, #driver, #scratch_value)
+    };
+    let http_turn = quote! {
+        let #input = #head.input();
+        let #bytes = #input.as_slice();
+        #turn
+    };
+    let dispatch = if enabled {
+        quote! {
+            match #h1::switch::Engine::mode(&#app_state.transitions) {
+                #h1::switch::Mode::Raw(_) => { #raw_chunk }
+                #h1::switch::Mode::Switching(_) => return Err(#head.defer()),
+                #h1::switch::Mode::Http => { #http_turn }
+            }
+        }
+    } else { quote!({ #http_turn }) };
+    let blocked = enabled.then(|| quote! {
+        || match #app_state.transitions.raw() {
+            Ok(#raw) => matches!(#raw.access(), #core::duplex::machine::Access::Blocked),
+            Err(#h1::switch::Mode::Switching(_)) => true,
+            Err(#h1::switch::Mode::Http) => false,
+        }
+    });
+    let head_method = (enabled || plan.cleartext.is_some()).then(|| quote! {
+        fn __receive_head<#scope_lifetime, #wire_lifetime>(
+            self: ::core::pin::Pin<&mut Self>, #app_state: &mut #connection,
+            mut #ctx: #scoped_native,
+            mut #head: #scoped::Head<#scope_lifetime, #wire_lifetime, 'd, #wire>,
+            #driver: &mut #fiber::dope::core::driver::Context<'_, 'd>,
+        ) -> Result<#receive::Outcome, #scoped::Pending<#scope_lifetime>>
+        where 'd: #wire_lifetime {
+            let mut #app = self;
+            let #ctx = &mut #ctx;
+            #scratch_init
+            loop {
+                let #outcome = #dispatch;
+                match #outcome {
+                    #receive::Outcome::Continue => {}
+                    #outcome @ (#receive::Outcome::CloseAfter | #receive::Outcome::Failed(_)) =>
+                        return Ok(#outcome),
+                }
+                let #rest = match #head.finish() {
+                    Ok(#rest) => #rest,
+                    Err(#error) => return Ok(#receive::Outcome::Failed(
+                        #receive::Failure::Input(#error),
+                    )),
+                };
+                if #ctx.pending_output() == #fiber::dope::manifold::network::connection::egress::Pending::Present
+                    #blocked
+                {
+                    #rest.settle()?;
+                    return Ok(#receive::Outcome::Continue);
+                }
+                let Some(#next) = #rest.head() else {
+                    return Ok(#receive::Outcome::Continue);
+                };
+                #head = #next;
+            }
+        }
+    });
+    let head_impl = head_method.map(|head_method| quote! {
+        impl<#parameters> #application_type where #bounds {
+            #head_method
+        }
+    });
+    let native_input = if enabled {
+        quote! {
+            impl<#wire_lifetime, #parameters>
+                #fiber::dope::manifold::network::listener::handler::Scoped<
+                    #wire_lifetime, 'd, #identity,
+                > for #application_type
+            where #bounds 'd: #wire_lifetime {
+                fn retention(&self) -> #receive::limits::Budget { self.#f_stamp.1 }
+                fn scoped_chunk<#scope_lifetime>(
+                    self: ::core::pin::Pin<&mut Self>, #app_state: &mut Self::Conn,
+                    #ctx: #scoped_native,
+                    #input: #scoped::Input<#scope_lifetime, #wire_lifetime, 'd, #wire>,
+                    #driver: &mut #fiber::dope::core::driver::Context<'_, 'd>,
+                ) -> Result<#receive::Outcome, #scoped::Pending<#scope_lifetime>> {
+                    let Some(#head) = #input.head() else {
+                        return Ok(#receive::Outcome::Continue);
+                    };
+                    self.__receive_head(#app_state, #ctx, #head, #driver)
+                }
+            }
+        }
+    } else {
+        quote! {
+            impl<#parameters> #fiber::dope::manifold::network::listener::handler::Borrowed<
+                'd, #identity,
+            > for #application_type where #bounds {
+                fn chunk<#retained_type: #http::o3::buffer::bytes::TryRetain>(
+                    self: ::core::pin::Pin<&mut Self>, #app_state: &mut Self::Conn,
+                    mut #ctx: #native, #input: #retained_type,
+                    #driver: &mut #fiber::dope::core::driver::Context<'_, 'd>,
+                ) -> #receive::Outcome {
+                    let #bytes = #input.as_ref();
+                    let #ctx = &mut #ctx;
+                    let mut #app = self;
+                    #turn
+                }
+            }
         }
     };
-    let plain = application(false, &proc_macro2::TokenStream::new());
-    let mixed = types.h2.map(|ns_h2| application(true, ns_h2));
-    quote! { #core #plain #mixed }
+    let cleartext = plan.cleartext.map(|h2| {
+        let prefix = names.local("prefix");
+        let request = &plan.state.name;
+        let initialized = plan.connection(paths, quote! {
+            if #prefix.as_ref().is_empty() {
+                #request::Empty
+            } else {
+                #request::Prefix { prefix: #prefix }
+            }
+        });
+        let source = if enabled { source.clone() } else { quote!(#receive::Scoped<true>) };
+        quote! {
+            impl<#parameters> #h2::server::runtime::cleartext::Http1<'d, #identity>
+                for #application_type where #bounds {
+                type CleartextInput = #source;
+                type TransportTag = #tag;
+                fn prefixed(#prefix: #http::preface::Prefix) -> Self::Conn { #initialized }
+                fn receive_head<#scope_lifetime, #wire_lifetime>(
+                    self: ::core::pin::Pin<&mut Self>, #app_state: &mut Self::Conn,
+                    #ctx: #scoped_native,
+                    #head: #scoped::Head<#scope_lifetime, #wire_lifetime, 'd, #wire>,
+                    #driver: &mut #fiber::dope::core::driver::Context<'_, 'd>,
+                ) -> Result<#receive::Outcome, #scoped::Pending<#scope_lifetime>>
+                where 'd: #wire_lifetime {
+                    self.__receive_head(#app_state, #ctx, #head, #driver)
+                }
+            }
+        }
+    });
+    quote! {
+        #head_impl
+        #native_input
+        #cleartext
+    }
+}
+
+fn audit(
+    paths: &Paths,
+    context: &crate::app::serve::handle::Context<'_, '_, '_>,
+    plan: &crate::app::serve::handle::H1Plan<'_, '_>,
+) -> TokenStream {
+    let names = &context.plan.spec.state_generics;
+    let core = &paths.core;
+    let http = &paths.http;
+    let h1 = &paths.h1;
+    let fiber = &paths.fiber;
+    let application = context.plan.spec.state.ty();
+    let environment = names.lifetime("env");
+    let state = &plan.state.name;
+    let [app_state, header, head, source, prefix, roots, bytes, chunks, owners,
+        pending, staged_bytes, snapshot] =
+        names.locals(["app_state", "header", "head", "source", "prefix",
+            "roots", "bytes", "chunks", "owners", "pending", "staged_bytes", "snapshot"]);
+    let heads = plan.heads().map(|(index, item)| {
+        let variant = super::plan::State::head(index);
+        let request = item.entry.schema(paths, application, &environment);
+        let line = super::route::line_type(
+            paths, &request, item.entry.upgrade || !item.entry.guards.is_empty(),
+        );
+        let projection = super::route::projection(paths, &request, item.entry.upgrade);
+        quote! {
+            #state::#variant { header: #header } => {
+                let (#bytes, #chunks) = <#projection as
+                    #h1::wire::head::Storage<#request, #line>>::retained(
+                        &#header.source, &#header.token,
+                    );
+                (1, #bytes, #chunks)
+            }
+        }
+    });
+    let bodies = plan.heads().filter(|(_, item)| !item.entry.upgrade && !item.empty_body())
+        .map(|(index, item)| {
+            let variant = super::plan::State::body(index);
+            if matches!(item.mode, crate::app::serve::Mode::Fiber { .. }) {
+                quote!(#state::#variant { .. } => (1, 0, 0))
+            } else {
+                let request = item.entry.schema(paths, application, &environment);
+                let projection = quote!(<#request as #core::route::Schema>::Head);
+                quote! {
+                    #state::#variant { head: #head, .. } => {
+                        let #bytes = <#projection as
+                            #core::request::raw::Projection<#request>>::retained(#head);
+                        (1, #bytes, usize::from(#bytes != 0))
+                    }
+                }
+            }
+        });
+    let prefix_arm = plan.cleartext.map(|_| quote! {
+        #state::Prefix { prefix: #prefix } => (1, #prefix.as_ref().len(), 1),
+    });
+    let active = if context.exec.tasks().is_empty() {
+        quote!(let #owners = 0; let #staged_bytes = 0;)
+    } else if plan.streaming {
+        let active = &plan.state.active;
+        quote! {
+            let (#owners, #staged_bytes) = match &#app_state.active {
+                #active::Idle => (0, 0),
+                #active::Task { .. } => (1, 0),
+                #active::Pending { value: #pending, .. } => (
+                    1,
+                    #fiber::dope::core::io::transfer::Len::from_nonzero(
+                        #pending.0.geometry().wire(),
+                    ).into_raw(),
+                ),
+            };
+        }
+    } else {
+        quote! {
+            let #owners = usize::from(#app_state.active.is_some());
+            let #staged_bytes = 0;
+        }
+    };
+    quote! {
+        {
+            let (#roots, #bytes, #chunks) = match &#app_state.request {
+                #state::Empty => (0, 0, 0),
+                #state::Line { source: #source } => (1, #source.len(), 1),
+                #state::Unrouted { header: #header } => {
+                    let (#bytes, #chunks) = <#core::request::raw::Values<()> as
+                        #h1::wire::head::Storage<(), #http::h1::head::line::Parts>>::retained(
+                            &#header.source, &#header.token,
+                        );
+                    (1, #bytes, #chunks)
+                }
+                #prefix_arm
+                #(#heads,)*
+                #(#bodies,)*
+            };
+            #active
+            let mut #snapshot = #core::life::audit::Snapshot::default().request(
+                #roots, #app_state.recv.len() + #app_state.payload.retained_len() + #bytes,
+                usize::from(!#app_state.recv.is_empty())
+                    + #app_state.payload.audit_chunks() + #chunks,
+                #roots,
+            ).task(#owners, #owners, 0).owners(#owners).stage_bytes(#staged_bytes)
+                .conn_ready(0);
+            if #owners == 0 { #snapshot = #snapshot.owner_bytes(0); }
+            #snapshot
+        }
+    }
+}
+
+fn drained(
+    paths: &Paths,
+    names: &crate::types::Generics,
+    plan: &handle::H1Plan<'_, '_>,
+    parameters: &TokenStream,
+    application_type: &TokenStream,
+    bounds: &TokenStream,
+) -> TokenStream {
+    if !matches!(plan.duplex.state(), duplex::State::Enabled) {
+        return TokenStream::new();
+    }
+    let h1 = &paths.h1;
+    let fiber = &paths.fiber;
+    let [identity, wire] = names.idents(["__ID", "__W"]);
+    let [app_state, ctx] = names.locals(["app_state", "ctx"]);
+    quote! {
+        impl<#parameters> #fiber::dope::manifold::network::listener::handler::Gated<
+            'd, #identity,
+        > for #application_type where #bounds {
+            fn drains(#app_state: &Self::Conn) -> bool {
+                !matches!(
+                    #h1::switch::Engine::mode(&#app_state.transitions), #h1::switch::Mode::Http,
+                )
+            }
+            fn send_drained(
+                self: ::core::pin::Pin<&mut Self>, #app_state: &mut Self::Conn,
+                mut #ctx: #fiber::dope::manifold::network::listener::conn::Drained<
+                    '_, '_, 'd, #identity, #wire,
+                >,
+            ) -> #fiber::dope::manifold::network::listener::handler::PostDrain {
+                #app_state.drained(&mut #ctx)
+            }
+        }
+    }
 }

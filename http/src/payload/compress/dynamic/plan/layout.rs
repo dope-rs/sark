@@ -11,7 +11,7 @@ struct Shape {
     entries: u32,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::payload::compress::dynamic) struct Layout<M: mode::Kind> {
     pub(in crate::payload::compress::dynamic) capacity: u32,
     pub(in crate::payload::compress::dynamic) ledger_len: u32,
@@ -20,14 +20,6 @@ pub(in crate::payload::compress::dynamic) struct Layout<M: mode::Kind> {
     pub(in crate::payload::compress::dynamic) period: num::NonZero<u32>,
     pub(in crate::payload::compress::dynamic) index: M::Index,
 }
-
-impl<M: mode::Kind> Clone for Layout<M> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<M: mode::Kind> Copy for Layout<M> {}
 
 impl Shape {
     fn new<M: mode::Kind>(capacity: usize) -> Result<Self, Error> {

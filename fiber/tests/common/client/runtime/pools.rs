@@ -1,57 +1,40 @@
 use std::{net, time};
 
-use dope::{
-    core::{
-        driver::{life::recovery, route::KeyTag, schedule::clock},
-        io::Reclaimed,
-    },
-    manifold::{
-        app::{Host, env},
-        network::client,
-        service,
-        service::{health, sync},
-        timing,
-    },
-    net::{tcp, wire, wire::domain},
-    runtime::{executor, executor::session, topology, topology::lending},
-};
+use dope::core::driver::life::creation::Attempt;
+use dope::core::driver::life::domain::Teardown;
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::schedule::clock;
+use dope::core::driver::settings::claim::Needs;
+use dope::core::io::Reclaimed;
+use dope::manifold::app::{Host, env};
+use dope::manifold::network::{client, wire};
+use dope::manifold::{service, timing};
+use dope::manifold::service::{health, sync};
+use dope::net::tcp;
+use dope::manifold::network::wire::domain;
+use dope::runtime::executor;
+use dope::runtime::executor::{Build as _, session};
+use dope::runtime::random::HashState;
+use dope::runtime::topology::lending;
 use dope_fiber::BlockOn;
-use dope_test::{fibers, harness::GUARD};
+use dope_test::{fibers, harness::GUARD, scope::Run};
 use sark_client::protocol::response;
-use sark_fiber::client::{Ready, Stream, channel, config, conn::Connector, request};
+use sark_client::{Ready, Stream, channel, config, session::Connector, request};
 
 use crate::common::client::{
-    recover,
     runtime::{Failure, WaitError, cases::stream::Exchange},
 };
 
 type Network = env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>;
 
-type Owner<'s, 'm, 'h, 'n, 'f, 'e, 'b, 'c, 'd> = Host<
-    client::Pool<
-        'm,
-        'h,
-        'n,
-        'd,
-        'd,
-        KeyTag<0>,
-        MAX_CONNECTIONS,
-        Connector<'s, KeyTag<0>, channel::Port<'f, 'e, 'b, 'c, 'd, 'd>>,
-        sync::Preserve,
-        net::SocketAddr,
-        Network,
-    >,
->;
+type Owner<'s, 'd> = Host<client::Pool<
+    'd, 'd, KeyTag<0>, MAX_CONNECTIONS,
+    Connector<'s, KeyTag<0>, channel::Port<'d, 'd>>,
+    sync::Preserve, net::SocketAddr, Network,
+>>;
 
-type Handle<'app, 's, 'f, 'e, 'b, 'c, 'd> = request::Handle<
-    'app,
-    'f,
-    'e,
-    'b,
-    'c,
-    'd,
-    'd,
-    Connector<'s, KeyTag<0>, channel::Port<'f, 'e, 'b, 'c, 'd, 'd>>,
+type Handle<'app, 's, 'd> = request::Handle<
+    'app, 'd, 'd, Connector<'s, KeyTag<0>, channel::Port<'d, 'd>>,
 >;
 
 const MAX_CONNECTIONS: usize = u32::MAX as usize;
@@ -83,131 +66,126 @@ impl Plan {
     pub fn enter<C: executor::Build, R>(
         self,
         context: C,
-        run: impl for<'app, 'life, 's, 'm, 'h, 'n, 'f, 'e, 'b, 'c, 'd> FnOnce(
-            Scope<'app, 'life, 's, 'm, 'h, 'n, 'f, 'e, 'b, 'c, 'd, C::Shutdown>,
+        run: impl for<'app, 'life, 's, 'd> FnOnce(
+            Scope<'app, 'life, 's, 'd, C::Shutdown>,
         ) -> R,
         report: impl FnMut(Reclaimed),
+        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<R, Failure> {
-        let mut finish = session::Completion::new();
-        let finish = &mut finish;
         let Self { http, address } = self;
         let plan = http.plan(BACKOFF.0, BACKOFF.1).map_err(Failure::Plan)?;
-        let prepared = topology::Plan::new((), (http, plan))
-            .for_install::<timing::Balanced>()
+        let layout = Needs::from_tree(&(&http, &plan))
+            .and_then(|needs| needs.resolve::<timing::Balanced>())
             .map_err(Failure::Claim)?;
-        Ok(prepared.enter_with(
-            context,
-            move |worker| {
-                worker.lend(|(http, plan), stage| {
-                    http.try_with(stage, lending::Stage::driver, |port, stage| {
-                        let hash = stage.hash_state(health::Domain::DEFAULT);
-                        let snapshot = service::Snapshot::from_one(
-                            service::Revision::new(1),
-                            service::Endpoint::new(address, address),
-                        );
-                        let setup = port.bind();
-                        let wire = domain::Local::new(wire::Identity);
-                        let plan = plan.bind(wire, hash);
-                        plan.install::<_, _, sync::Preserve, _, Network, 16, _, _>(
-                            setup,
-                            snapshot,
-                            stage,
-                            lending::Stage::driver,
-                            |pool, stage| {
-                                Ok::<_, Failure>(stage.with_quiesce(
-                                    finish,
-                                    Host::new(pool),
-                                    GUARD,
-                                    |mut app| {
-                                        let handle = app.root_client();
-                                        run(Scope { app, handle })
-                                    },
-                                ))
-                            },
-                        )
-                        .map_err(Failure::Connector)?
-                    })
-                    .map_err(Failure::Port)?
-                })
-            },
-            recovery::Policy::new(report, recover),
-            super::finish,
-        ))
+        let mut attempt = Attempt::new();
+        let mut teardown = Teardown::default();
+        let mut finish = session::Completion::new();
+        let generation = match context.try_build(&mut attempt, layout) {
+            Ok(generation) => generation,
+            Err(cause) => terminal(&("client driver", cause.kind())),
+        };
+        Ok(super::finish(executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            Run::new(|_, mut session| {
+                let port = http.try_build(&mut session.driver())
+                    .map_err(|error| lending::Error::Build(Failure::Port(error)))?;
+                let hash = HashState::new(&session.driver(), health::Domain::DEFAULT);
+                let snapshot = service::Snapshot::from_one(
+                    service::Revision::new(1),
+                    service::Endpoint::new(address, address),
+                );
+                let setup = port.bind();
+                let wire = domain::Local::new(wire::Identity);
+                let pool = plan.bind(wire, hash)
+                    .prepare::<_, _, sync::Preserve, _, Network, 16>(
+                        setup, snapshot, &mut session.driver(),
+                    )
+                    .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
+                let completed = match session.admit(None) {
+                    Ok(session) => session.with_quiesce(Host::new(pool), GUARD, |mut app| {
+                        let handle = app.root_client();
+                        run(Scope { app, handle })
+                    }),
+                    Err(failed) => {
+                        drop(pool);
+                        failed.complete()
+                    },
+                };
+                completed.finish(&mut finish)
+            }),
+            report,
+        ), terminal))
     }
 
     pub fn enter_at<R>(
         self,
         offset: time::Duration,
-        run: impl for<'app, 'life, 's, 'm, 'h, 'n, 'f, 'e, 'b, 'c, 'd> FnOnce(
-            Clock<'app, 'life, 's, 'm, 'h, 'n, 'f, 'e, 'b, 'c, 'd>,
-        ) -> R,
+        run: impl for<'app, 'life, 's, 'd> FnOnce(Clock<'app, 'life, 's, 'd>) -> R,
         report: impl FnMut(Reclaimed),
+        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<R, Failure> {
-        let mut finish = session::Completion::new();
-        let finish = &mut finish;
         let Self { http, address } = self;
         let plan = http.plan(BACKOFF.0, BACKOFF.1).map_err(Failure::Plan)?;
-        let prepared = topology::Plan::new((), (http, plan))
-            .for_install::<timing::Balanced>()
+        let layout = Needs::from_tree(&(&http, &plan))
+            .and_then(|needs| needs.resolve::<timing::Balanced>())
             .map_err(Failure::Claim)?;
-        Ok(prepared.with_local(
-            move |worker| {
-                worker.lend(|(http, plan), stage| {
-                    http.try_with(stage, lending::Stage::driver, |port, stage| {
-                        let hash = stage.hash_state(health::Domain::DEFAULT);
-                        let snapshot = service::Snapshot::from_one(
-                            service::Revision::new(1),
-                            service::Endpoint::new(address, address),
-                        );
-                        let setup = port.bind();
-                        let wire = domain::Local::new(wire::Identity);
-                        let plan = plan.bind(wire, hash);
-                        plan.install::<_, _, sync::Preserve, _, Network, 16, _, _>(
-                            setup,
-                            snapshot,
-                            stage,
-                            lending::Stage::driver,
-                            |pool, stage| {
-                                let start = stage
-                                    .driver()
-                                    .driver_ref()
-                                    .clock()
-                                    .now()
-                                    .try_add(offset)
-                                    .map_err(Failure::Clock)?;
-                                Ok::<_, Failure>(stage.with_at_for(
-                                    finish,
-                                    Host::new(pool),
-                                    start,
-                                    GUARD,
-                                    |mut app| {
-                                        let handle = app.root_client();
-                                        run(Clock { app, handle, start })
-                                    },
-                                ))
-                            },
-                        )
-                        .map_err(Failure::Connector)?
-                    })
-                    .map_err(Failure::Port)?
-                })
-            },
-            recovery::Policy::new(report, recover),
-            super::finish,
-        ))
+        let mut attempt = Attempt::new();
+        let mut teardown = Teardown::default();
+        let mut finish = session::Completion::new();
+        let generation = match ().try_build(&mut attempt, layout) {
+            Ok(generation) => generation,
+            Err(cause) => terminal(&("client driver", cause.kind())),
+        };
+        Ok(super::finish(executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            Run::new(|_, mut session| {
+                let port = http.try_build(&mut session.driver())
+                    .map_err(|error| lending::Error::Build(Failure::Port(error)))?;
+                let hash = HashState::new(&session.driver(), health::Domain::DEFAULT);
+                let snapshot = service::Snapshot::from_one(
+                    service::Revision::new(1),
+                    service::Endpoint::new(address, address),
+                );
+                let setup = port.bind();
+                let wire = domain::Local::new(wire::Identity);
+                let pool = plan.bind(wire, hash)
+                    .prepare::<_, _, sync::Preserve, _, Network, 16>(
+                        setup, snapshot, &mut session.driver(),
+                    )
+                    .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
+                let start = session.driver().driver_ref().clock().now().try_add(offset)
+                    .map_err(|error| lending::Error::Build(Failure::Clock(error)))?;
+                let completed = match session.admit(Some(start)) {
+                    Ok(session) => session.with_at_for(Host::new(pool), GUARD, |mut app| {
+                        let handle = app.root_client();
+                        run(Clock { app, handle, start })
+                    }),
+                    Err(failed) => {
+                        drop(pool);
+                        failed.complete()
+                    },
+                };
+                completed.finish(&mut finish)
+            }),
+            report,
+        ), terminal))
     }
 }
 
 /// Live fixed-endpoint HTTP client bound to one application lifetime.
-pub struct Scope<'app, 'life: 'app, 's, 'm, 'h, 'n, 'f, 'e, 'b, 'c, 'd: 'life + 'f, Q = ()> {
-    pub app: session::App<'app, 'life, 'd, Owner<'s, 'm, 'h, 'n, 'f, 'e, 'b, 'c, 'd>, Q>,
-    pub handle: Handle<'app, 's, 'f, 'e, 'b, 'c, 'd>,
+pub struct Scope<'app, 'life: 'app, 's, 'd: 'life, Q = ()> {
+    pub app: session::App<'app, 'life, 'd, Owner<'s, 'd>, Q>,
+    pub handle: Handle<'app, 's, 'd>,
 }
 
-impl<'app, 'life: 'app, 's, 'm, 'h, 'n, 'f, 'e, 'b, 'c, 'd: 'life + 'f, Q>
-    Scope<'app, 'life, 's, 'm, 'h, 'n, 'f, 'e, 'b, 'c, 'd, Q>
+impl<'app, 'life: 'app, 's, 'd: 'life, Q>
+    Scope<'app, 'life, 's, 'd, Q>
 where
-    Owner<'s, 'm, 'h, 'n, 'f, 'e, 'b, 'c, 'd>: executor::raw::App<'d>,
+    Owner<'s, 'd>: executor::raw::App<'d>,
     Q: executor::Startup,
 {
     /// Waits until the fixed connector admits its endpoint.
@@ -221,7 +199,7 @@ where
 
     pub fn drain<P: ?Sized + 'app>(
         &mut self,
-        stream: &mut Stream<'app, 'e, 'b, 'c, 'd, P, KeyTag<0>>,
+        stream: &mut Stream<'app, 'd, P, KeyTag<0>>,
     ) -> Result<(usize, Option<u16>, usize), Exchange<'d>> {
         let mut status = None;
         let mut body = 0;
@@ -242,8 +220,8 @@ where
 }
 
 /// Logical-clock fixed client bound to one application lifetime.
-pub struct Clock<'app, 'life: 'app, 's, 'm, 'h, 'n, 'f, 'e, 'b, 'c, 'd: 'life + 'f> {
-    pub app: session::Manual<'app, 'life, 'd, Owner<'s, 'm, 'h, 'n, 'f, 'e, 'b, 'c, 'd>>,
-    pub handle: Handle<'app, 's, 'f, 'e, 'b, 'c, 'd>,
+pub struct Clock<'app, 'life: 'app, 's, 'd: 'life> {
+    pub app: session::Manual<'app, 'life, 'd, Owner<'s, 'd>>,
+    pub handle: Handle<'app, 's, 'd>,
     pub start: clock::Deadline<'d>,
 }

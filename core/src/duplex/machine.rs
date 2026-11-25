@@ -1,10 +1,10 @@
 //! Affine duplex transition machine.
 use core::marker;
+use std::borrow::BorrowMut;
 
-use o3::buffer::{resident, segments, write::Slice};
-use sark_http::payload::owned;
+use o3::buffer::{resident, segments, write::{Slice, Stage}};
 
-use crate::duplex::{self, admit};
+use crate::duplex;
 
 const INPUT_FINISH_PENDING: u8 = 1;
 const INPUT_FINISH_HELD: u8 = 1 << 1;
@@ -164,8 +164,8 @@ pub enum Hold {
     Held,
 }
 impl<'d, D: duplex::Session<'d>> Input<'_, 'd, D> {
-    pub fn commit(self, input: owned::Segments<'d>) {
-        if let Some(input) = input.take() {
+    pub fn commit(self, input: segments::Shape<resident::Shared<'d>>) {
+        if let Some(input) = input.into_nonempty() {
             self.0.pending = Some(input);
         }
     }
@@ -221,6 +221,92 @@ pub enum FinishError {
     Closed,
 }
 
+pub struct Emission<'turn, 'out, 'd, D: duplex::Session<'d>, L> {
+    payload: Payload<'turn, 'out, 'd, D, L>,
+    end: End,
+}
+
+impl<'turn, 'out, 'd, D: duplex::Session<'d>, L>
+    Emission<'turn, 'out, 'd, D, L>
+{
+    pub fn into_parts(self) -> (Payload<'turn, 'out, 'd, D, L>, End) {
+        (self.payload, self.end)
+    }
+}
+
+pub enum Payload<'turn, 'out, 'd, D: duplex::Session<'d>, L> {
+    Present {
+        output: segments::Nonempty<resident::Shared<'d>>,
+        permit: Permit<'turn, 'out, 'd, D, L, Present>,
+    },
+    Vacant(Permit<'turn, 'out, 'd, D, L, Vacant>),
+}
+
+pub enum Present {}
+pub enum Vacant {}
+
+pub struct Permit<'turn, 'out, 'd, D: duplex::Session<'d>, L, M> {
+    machine: &'turn mut Machine<'d, D>,
+    prefix: Stage<'turn, 'out, L>,
+    next: Next,
+    mode: marker::PhantomData<(M, o3::base::marker::ThreadBound)>,
+}
+
+impl<'d, D: duplex::Session<'d>, L: BorrowMut<usize>, M>
+    Permit<'_, '_, 'd, D, L, M>
+{
+    pub fn commit(self) -> After {
+        let Self { machine, prefix, next, mode: _ } = self;
+        prefix.commit();
+        machine.commit(next)
+    }
+}
+
+impl<'d, D: duplex::Session<'d>, L: BorrowMut<usize>>
+    Permit<'_, '_, 'd, D, L, Present>
+{
+    pub fn pending<R, E>(
+        mut self,
+        remainder: segments::Nonempty<resident::Shared<'d>>,
+        receipt: R,
+    ) -> Transaction<R, E> {
+        if !self.prefix.body().is_empty() {
+            self.machine.terminate();
+            drop(remainder);
+            return Transaction::Violation(Violation::PrefixPending);
+        }
+        self.machine.pending = Some(remainder);
+        Transaction::Pending { receipt }
+    }
+
+    pub fn returned<E>(
+        self,
+        error: E,
+        remainder: segments::Nonempty<resident::Shared<'d>>,
+    ) -> E {
+        drop(remainder);
+        self.machine.terminate();
+        error
+    }
+}
+
+impl<'d, D: duplex::Session<'d>, L: BorrowMut<usize>>
+    Permit<'_, '_, 'd, D, L, Vacant>
+{
+    pub fn blocked<R, E>(mut self, receipt: R) -> Transaction<R, E> {
+        if !self.prefix.body().is_empty() {
+            self.machine.terminate();
+            return Transaction::Violation(Violation::PrefixPending);
+        }
+        Transaction::Pending { receipt }
+    }
+
+    pub fn reject<E>(self, error: E) -> E {
+        self.machine.terminate();
+        error
+    }
+}
+
 impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
     pub fn new(inner: D) -> Self {
         Self {
@@ -273,8 +359,24 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
         }
     }
 
-    pub const fn output(&self) -> &Output {
-        &self.output
+    pub fn prepare_output(
+        &mut self,
+        scratch: &mut Vec<u8>,
+    ) -> core::ops::ControlFlow<Result<After, Violation>, &mut Self> {
+        if matches!(self.output, Output::Open) {
+            return core::ops::ControlFlow::Continue(self);
+        }
+        let mut bytes = [];
+        let mut output = Slice::new(&mut bytes);
+        let Some(staged) = self.advance(output.reborrow(), scratch) else {
+            return core::ops::ControlFlow::Break(Ok(After::Idle));
+        };
+        if self.pending.is_some() {
+            self.terminate();
+            return core::ops::ControlFlow::Break(Err(Violation::OutputAfterFinish));
+        }
+        let next = Next::reduce(self.flags, self.output, staged);
+        core::ops::ControlFlow::Break(Ok(self.commit(next)))
     }
 
     pub const fn hold(&self) -> Hold {
@@ -294,55 +396,18 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
         }
     }
 
-    /// Joins at most one session callback to one native admission attempt.
-    pub fn transact<R, E>(
-        &mut self,
-        mut output: Slice<'_, &mut usize>,
+    pub fn prepare<'turn, 'out, L: BorrowMut<usize>>(
+        &'turn mut self,
+        mut prefix: Stage<'turn, 'out, L>,
         scratch: &mut Vec<u8>,
-        admit: impl for<'turn> FnOnce(
-            admit::Emission<'turn, 'd, D>,
-        ) -> admit::Admission<'turn, 'd, D, R, E>,
-    ) -> Transaction<R, E> {
-        let mut prefix = output.stage();
-        let staged = match self.phase.action() {
-            Some(staged) => staged,
-            None => {
-                let pending = self.pending.is_some();
-                let turn = matches!(self.phase, Phase::Turn);
-                let finish = self.flags & INPUT_FINISH_PENDING != 0;
-                if !pending && !turn && !finish {
-                    return Transaction::Idle;
-                }
-                // Only initial activation precedes FIN; later activation remains queued.
-                let activate = turn && (!finish || self.flags & INITIAL_ACTIVATION != 0);
-                let resume = if turn && (pending || !activate) {
-                    Resume::Turn
-                } else {
-                    Resume::Idle
-                };
-                let action = if let Some(input) = self.pending.take() {
-                    self.session
-                        .receive(owned::Segments::from(input), prefix.body(), scratch)
-                } else if activate {
-                    self.flags &= !INITIAL_ACTIVATION;
-                    self.session.activate(prefix.body(), scratch)
-                } else {
-                    self.flags &= !INPUT_FINISH_PENDING;
-                    self.session.finish(prefix.body(), scratch)
-                };
-                let (output, dir) = action.into_parts();
-                self.pending = output.and_then(owned::Segments::take);
-                self.phase = Phase::from_action(dir, resume);
-                Staged {
-                    directive: dir,
-                    resume,
-                }
-            }
+    ) -> Result<Option<Emission<'turn, 'out, 'd, D, L>>, Violation> {
+        let Some(staged) = self.advance(prefix.body(), scratch) else {
+            return Ok(None);
         };
         let written = prefix.body().len();
         if matches!(self.output, Output::Finished) && (written != 0 || self.pending.is_some()) {
             self.terminate();
-            return Transaction::Violation(Violation::OutputAfterFinish);
+            return Err(Violation::OutputAfterFinish);
         }
         let end = match (self.output, staged.directive) {
             (Output::Finished, _)
@@ -351,70 +416,76 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
             (Output::Open, duplex::Directive::FinishSession) => End::FinishSession,
         };
         let next = Next::reduce(self.flags, self.output, staged);
-        let after = next.after();
         let payload = match self.pending.take() {
-            Some(output) => admit::Payload::Present {
+            Some(output) => Payload::Present {
                 output,
-                permit: admit::Permit {
-                    owner: marker::PhantomData,
+                permit: Permit {
+                    machine: self,
+                    prefix,
+                    next,
                     mode: marker::PhantomData,
                 },
             },
-            None => admit::Payload::Vacant(admit::Permit {
-                owner: marker::PhantomData,
+            None => Payload::Vacant(Permit {
+                machine: self,
+                prefix,
+                next,
                 mode: marker::PhantomData,
             }),
         };
-        let emit = admit::Emission {
-            payload,
-            end,
-            after,
-        };
+        Ok(Some(Emission { payload, end }))
+    }
 
-        let admit::Admission {
-            decision,
-            owner: marker::PhantomData,
-        } = admit(emit);
-        match decision {
-            admit::Decision::Pending { .. } | admit::Decision::Blocked { .. } if written != 0 => {
-                self.terminate();
-                Transaction::Violation(Violation::PrefixPending)
-            }
-            admit::Decision::Committed { receipt: proof } => {
-                prefix.commit();
-                self.phase = match next.settled {
-                    After::Idle => Phase::Idle,
-                    After::Turn => Phase::Turn,
-                    After::Finished => Phase::Finished,
-                };
-                self.flags = next.flags;
-                self.output = next.output;
-                Transaction::Committed {
-                    receipt: proof,
-                    after,
+    fn advance(
+        &mut self,
+        mut output: Slice<'_, &mut usize>,
+        scratch: &mut Vec<u8>,
+    ) -> Option<Staged> {
+        match self.phase.action() {
+            Some(staged) => Some(staged),
+            None => {
+                let pending = self.pending.is_some();
+                let turn = matches!(self.phase, Phase::Turn);
+                let finish = self.flags & INPUT_FINISH_PENDING != 0;
+                if !pending && !turn && !finish {
+                    return None;
                 }
-            }
-            admit::Decision::Pending {
-                remainder: rest,
-                receipt: proof,
-            } => {
-                self.pending = Some(rest);
-                Transaction::Pending { receipt: proof }
-            }
-            admit::Decision::Blocked { receipt: proof } => Transaction::Pending { receipt: proof },
-            admit::Decision::Rejected { error } => {
-                self.terminate();
-                Transaction::Rejected(error)
-            }
-            admit::Decision::Returned {
-                error,
-                remainder: rest,
-            } => {
-                drop(rest);
-                self.terminate();
-                Transaction::Rejected(error)
+                let activate = turn && (!finish || self.flags & INITIAL_ACTIVATION != 0);
+                let resume = if turn && (pending || !activate) {
+                    Resume::Turn
+                } else {
+                    Resume::Idle
+                };
+                let action = if let Some(input) = self.pending.take() {
+                    self.session.receive(
+                        input.into_shape(),
+                        output.reborrow(),
+                        scratch,
+                    )
+                } else if activate {
+                    self.flags &= !INITIAL_ACTIVATION;
+                    self.session.activate(output.reborrow(), scratch)
+                } else {
+                    self.flags &= !INPUT_FINISH_PENDING;
+                    self.session.finish(output.reborrow(), scratch)
+                };
+                let (output, dir) = action.into_parts();
+                self.pending = output.into_nonempty();
+                self.phase = Phase::from_action(dir, resume);
+                Some(Staged { directive: dir, resume })
             }
         }
+    }
+
+    fn commit(&mut self, next: Next) -> After {
+        self.phase = match next.settled {
+            After::Idle => Phase::Idle,
+            After::Turn => Phase::Turn,
+            After::Finished => Phase::Finished,
+        };
+        self.flags = next.flags;
+        self.output = next.output;
+        next.after()
     }
 
     fn terminate(&mut self) {

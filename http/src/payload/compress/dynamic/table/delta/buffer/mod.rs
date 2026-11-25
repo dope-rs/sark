@@ -8,7 +8,6 @@ mod append;
 mod insert;
 mod plan;
 mod record;
-mod search;
 mod storage;
 mod view;
 
@@ -48,7 +47,6 @@ pub enum Error {
         cause: alloc::Error,
     },
 }
-pub(super) use search::Search;
 pub use storage::Storage;
 
 const _: () = assert!(core::mem::size_of::<Storage>() == core::mem::size_of::<usize>());

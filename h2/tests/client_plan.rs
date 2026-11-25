@@ -1,5 +1,4 @@
 use dope::core::random;
-use sark_core::manifold::client::domain::Plan as _;
 use sark_h2::{
     ClientRole, client,
     conn::{

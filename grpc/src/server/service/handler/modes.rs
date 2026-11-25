@@ -55,9 +55,16 @@ impl<T> Response<T> {
     ) {
         *response.metadata_mut() = self.metadata;
         *response.trailers_mut() = self.trailers;
-        response.finish_with(self.status);
-        if let Some(message) = self.message {
-            response.push_encoded(codec, &message);
+        match self.message {
+            Some(message) => {
+                response.finish_with(self.status);
+                response.push_encoded(codec, &message);
+            }
+            None => response.finish_with(if self.status.code() == crate::Code::Ok {
+                crate::Status::new(crate::Code::Internal, crate::Reason::UnaryResponse)
+            } else {
+                self.status
+            }),
         }
     }
 }

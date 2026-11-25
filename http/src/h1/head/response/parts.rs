@@ -63,16 +63,6 @@ impl Start {
 }
 
 impl Parts {
-    pub fn parse<'owner, E>(
-        bytes: &'owner [u8],
-        request: Method,
-        limit: Limit,
-        sink: impl FnMut(field::Entry<'owner>) -> Result<(), E>,
-    ) -> Result<Option<Self>, ParseError<E>> {
-        let (_, parts) = state::State::new(request, limit).parse(bytes, sink)?;
-        Ok(parts)
-    }
-
     pub fn scan(
         bytes: &[u8],
         request: Method,
@@ -101,17 +91,13 @@ impl Parts {
     /// Finishes response framing and connection reuse without retaining the
     /// wire owner or materializing fields.
     pub fn admit(self) -> Result<Admitted, framing::Error> {
-        let version = match self.version {
-            line::Version::Ten => 0,
-            line::Version::Eleven => 1,
-        };
         let body = self.framing.for_content(self.content)?;
         Ok(Admitted {
             coding: self.coding,
             fields: self.fields(),
             body,
             control: framing::Control::new(
-                version,
+                self.version,
                 self.status.as_u16(),
                 body,
                 self.connection,
@@ -119,7 +105,7 @@ impl Parts {
             ),
             wire: self.wire_len(),
             status: self.status,
-            version,
+            version: self.version,
         })
     }
 }
@@ -222,7 +208,7 @@ impl state::Kind for Method {
         let framing = fields
             .framing
             .finish()
-            .try_version(start.version.as_bytes())
+            .try_version(start.version)
             .map_err(|cause| ParseError::Semantic(Semantic::Framing(cause)))?;
         Ok(Parts {
             content: start.content,

@@ -1,86 +1,79 @@
 pub mod common;
 
-use std::mem;
+use std::num::NonZero;
 
-use common::{Request, body::Retain};
 use dope_test::alloc::Tracker;
-use o3::buffer::{Complete as _, storage};
-use sark_h1::{
-    Input, session,
-    wire::parsing::{self, framing, raw},
-};
+use o3::buffer::{View, bytes::window::Snapshot};
+use sark_core::request::raw::Wire;
+use sark_h1::{Input, wire::head::Storage};
+use sark_http::h1::head::line;
+
+type Request = common::head::Request;
+const HEAD: &[u8] =
+    b"POST /retain?key=value HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\n";
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn retention_follows_window() {
-    for (offset, capacity, buffered, expected) in Retain::CASES {
+    for (offset, capacity, buffered, expected) in [
+        (0, HEAD.len(), false, 1),
+        (128, 128 + HEAD.len(), true, 0),
+        (128, 128 * 1024, true, 1),
+    ] {
         let mut input = vec![0; capacity];
-        let end = offset + Request::HEAD.len();
-        input[offset..end].copy_from_slice(Request::HEAD);
-        let owner = buffered.then(|| storage::Shared::try_from(&mut input).expect("head owner"));
+        let end = offset + HEAD.len();
+        input[offset..end].copy_from_slice(HEAD);
+        let owner = buffered.then(|| {
+            Snapshot::try_copy(&input, NonZero::new(capacity).expect("head capacity"))
+                .expect("head owner")
+        });
         let head = match &owner {
-            Some(owner) => Input::Buffered(owner.view().try_get(offset..end).expect("head window")),
+            Some(owner) => Input::Buffered(
+                View::new(owner).try_get(offset..end).expect("head window"),
+            ),
             None => Input::Borrowed(&input[offset..end]),
         };
         let pointer = head.as_slice().as_ptr();
-        let parsed = common::head::parsed(head, u8::MAX);
-        let mut fixture = Retain::try_new().expect("response resources");
-        let mut conn = session::Conn::default();
-        let (pending, allocs) = Tracker::count(|| {
-            let head = framing::Head::<Request>::parse::<false>(raw::Bound::empty(&parsed))
-                .ok()
-                .flatten()
-                .expect("complete framing");
-            fixture.pending(&mut conn, head)
+        let (retained, allocations) = Tracker::count(|| {
+            <Wire as Storage<Request, line::Parts>>::retain(
+                head, NonZero::new(HEAD.len() as u32).expect("nonempty head"),
+            ).expect("retained head")
         });
-        assert_eq!(allocs, expected);
-        assert!(fixture.state.get().0.is_null());
-        let pending = pending.ok().expect("pending body");
-        assert_eq!(pending.head_len() as usize, Request::HEAD.len());
-        conn.retire();
+        assert_eq!(allocations, expected);
+        assert_eq!(retained.as_slice().as_ptr() == pointer, expected == 0);
         drop(owner);
         input.fill(0);
-
-        let retained = fixture.finish(pending);
-        assert_eq!(retained == pointer, expected == 0);
+        assert_eq!(retained.as_slice(), HEAD);
     }
 }
 
 #[test]
 fn retains_fragmented_head() {
-    let split = Request::HEAD.len() - 2;
-    let mut input = Request::HEAD[..split].to_vec();
-    let source = common::head::parsed(Input::Borrowed(&input), u8::MAX);
-    let (progress, usage) = Tracker::activity(|| {
-        framing::Head::<Request>::start::<false>(raw::Bound::empty(&source))
-            .ok()
-            .expect("fields")
+    let split = HEAD.len() - 2;
+    let mut input = HEAD[..split].to_vec();
+    let request = common::head::parsed(&input, u8::MAX);
+    let (source, usage) = Tracker::activity(|| {
+        <Wire as Storage<Request, line::Parts>>::capture(request, NonZero::<usize>::MIN)
+            .expect("partial head source")
     });
     assert!(usage.allocated_bytes <= split + 64);
-    let pending = progress.break_value().expect("pending head");
     input.fill(0);
-    let mut fixture = Retain::try_new().expect("response resources");
-    let mut conn = session::Conn::default();
-    let outcome = pending
-        .try_resume(Input::Borrowed(&Request::HEAD[split..]), |head| {
-            fixture.pending(&mut conn, head)
-        })
-        .ok()
-        .expect("head resumed");
-    let pending = outcome
-        .continue_value()
-        .expect("completed head")
-        .ok()
-        .expect("pending body");
-    conn.retire();
-    fixture.finish(pending);
+    let mut source = source;
+    let appended = <Wire as Storage<Request, line::Parts>>::append(
+        &mut source, &HEAD[split..],
+    ).expect("head suffix");
+    assert_eq!(appended, &HEAD[split..]);
+    let pointer = source.as_ref().as_ptr();
+    let (retained, allocations) = Tracker::count(|| {
+        <Wire as Storage<Request, line::Parts>>::retain(
+            <Wire as Storage<Request, line::Parts>>::loan(&source),
+            NonZero::new(HEAD.len() as u32).expect("nonempty head"),
+        ).expect("completed retained head")
+    });
+    assert_eq!(allocations, 0);
+    assert_eq!(retained.as_slice().as_ptr(), pointer);
+    drop(source);
+    assert_eq!(retained.as_slice(), HEAD);
 }
-
-const _: () = {
-    assert!(
-        mem::size_of::<raw::Bound<&'static parsing::Head<'static>, Request>>()
-            == mem::size_of::<usize>()
-    );
-};

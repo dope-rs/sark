@@ -8,7 +8,7 @@ mod shape;
 
 pub use decoder::Decoder;
 pub use encoded::Encoded;
-pub use encoder::Encoder;
+pub use encoder::{Encoder, encode};
 
 const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

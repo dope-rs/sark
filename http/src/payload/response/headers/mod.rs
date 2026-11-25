@@ -1,6 +1,6 @@
 //! Admitted application response headers and their emission contract.
 
-mod list;
+pub mod list;
 
 pub use list::List;
 

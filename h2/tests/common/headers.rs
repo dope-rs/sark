@@ -43,6 +43,13 @@ pub(crate) const TEXT: headers::Entry<'static> = headers::Entry::new(
     field::literal!(field::Value::try_bytes(b"text/plain; charset=utf-8")),
 );
 
+pub(crate) const GET: [field::Entry<'static>; 4] = [
+    field::literal!(entry(hpack::GET[0].name, hpack::GET[0].value)),
+    field::literal!(entry(hpack::GET[1].name, hpack::GET[1].value)),
+    field::literal!(entry(hpack::GET[2].name, hpack::GET[2].value)),
+    field::literal!(entry(hpack::GET[3].name, hpack::GET[3].value)),
+];
+
 /// Admits fixture bytes once; literal callers evaluate this at compile time.
 pub(crate) const fn entry<'a>(
     name: &'a [u8],

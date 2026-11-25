@@ -33,7 +33,6 @@ impl<C, O: Sink<C>> Sink<C> for Quiet<O> {
 
 impl<C: Copy, S: Copy, O> life::Mode<C, S> for Quiet<O> {
     const ENABLED: bool = false;
-    const RESPONSE_CHARGE: bool = false;
     const STREAM_CHARGE: bool = false;
     type Retention = evidence::Off;
     type Observer = Infallible;
@@ -43,6 +42,21 @@ impl<C: Copy, S: Copy, O> life::Mode<C, S> for Quiet<O> {
         Self: 'a,
         C: 'a,
         S: 'a;
+
+    fn response_committed(
+        &mut self,
+        _: exchange::Id<C, S>,
+        _: usize,
+        _: evidence::Off,
+        _: evidence::Off,
+    ) {}
+
+    fn retained(
+        &mut self,
+        _: exchange::Id<C, S>,
+        _: evidence::Off,
+        _: sark_http::owner::Change,
+    ) {}
 
     fn observer(&mut self) -> Option<&mut Self::Observer> {
         None

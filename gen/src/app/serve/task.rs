@@ -47,16 +47,19 @@ impl<'a, 'spec> Task<'a, 'spec> {
         paths: &Paths,
         symbols: &crate::types::Generics,
         fiber: &serve::Fiber<'_>,
+        rejected: proc_macro2::TokenStream,
     ) -> proc_macro2::TokenStream {
         let ns = &paths.fiber;
         let core = &paths.core;
         let [this, scope, admit, owner, parent] =
             symbols.locals(["this", "__task_route", "__insert", "__owner", "__parent"]);
+        let error = symbols.local("__error");
         let tasks = crate::macros::tokens::local("tasks");
         let quotas = crate::macros::tokens::local("quotas");
         let check = fiber.quota.map(|index| {
             quote::quote! {
                 if #this.#quotas[#index] == 0 {
+                    #rejected
                     return Err(#core::manifold::task::Error::Admission(
                         #ns::dope_fiber::task::storage::fixed::schedule::queue::Error::Task(
                             #ns::dope::core::driver::schedule::ready::task::Error::Capacity {
@@ -71,8 +74,15 @@ impl<'a, 'spec> Task<'a, 'spec> {
         quote::quote! {
             #check
             let mut #scope = #this.#tasks.as_mut().scope();
-            let #admit = #scope.try_admit(#owner, #parent)
-                .map_err(#core::manifold::task::Error::Admission)?;
+            let #admit = match #scope.try_admit(#owner, #parent) {
+                ::core::result::Result::Ok(#admit) => #admit,
+                ::core::result::Result::Err(#error) => {
+                    #rejected
+                    return ::core::result::Result::Err(
+                        #core::manifold::task::Error::Admission(#error),
+                    );
+                }
+            };
         }
     }
 
@@ -94,36 +104,16 @@ impl<'a, 'spec> Task<'a, 'spec> {
         matches!(&self.route.mode, serve::Mode::Fiber { fiber, .. } if fiber.stream)
     }
 
-    pub(in crate::app::serve) fn store_stream(
-        self,
-        paths: &Paths,
-    ) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
-        let ns_core = &paths.core;
-        let ns_fiber = &paths.fiber;
-        let ns_http = &paths.http;
-        let route = self.route();
-        let ty = quote::quote!(<#route as #ns_core::route::Spec>::Stream<'d>);
-        let bound = quote::quote! {
-            #ty: #ns_fiber::dope_fiber::abi::Stream<
-                'd,
-                Item: ::core::convert::TryInto<
-                    #ns_http::payload::response::dispatch::chunk::Chunk<'d>,
-                    Error: ::core::fmt::Debug,
-                >,
-            >,
-        };
-        (ty, bound)
-    }
-
     pub(in crate::app::serve) fn fiber_output(
         self,
         paths: &Paths,
         state: &syn::Type,
     ) -> proc_macro2::TokenStream {
-        let ns_core = &paths.core;
+        let fiber = &paths.fiber;
         let route = self.route();
-        quote::quote!(
-            #ns_core::manifold::task::response::Output<'d, #route, #state>
-        )
+        quote::quote!(::core::result::Result<
+            <#route as #fiber::manifold::runtime::TaskRoute<'d, #state>>::Output,
+            <#route as #fiber::manifold::runtime::TaskRoute<'d, #state>>::Reject,
+        >)
     }
 }

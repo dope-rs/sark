@@ -25,13 +25,13 @@ fn plan_has_exact_bounds() {
     assert_eq!(staged.index_bytes(), 0);
     assert_eq!(staged.ledger_bytes(), 1_024);
     assert_eq!(staged.tail_bytes(), 9_152);
-    assert_eq!(staged.resident(), 9_224);
+    assert_eq!(staged.resident(), 9_216);
     assert_eq!(staged.allocations(), 1);
 
     let result = plan::Plan::<mode::Staged>::new(0);
     let empty = result.expect("test operation must succeed");
     assert_eq!(empty.footprint().tail_bytes(), 0);
-    assert_eq!(empty.footprint().resident(), 72);
+    assert_eq!(empty.footprint().resident(), 64);
     let mut table = (empty.try_table(0)).expect("test operation must succeed");
     let error = (table.try_begin())
         .err()
@@ -89,7 +89,7 @@ fn ring_keeps_wrapping() {
     assert!(!field.name().span().parts().1.is_empty());
     assert!(field.name().span().is_equal(b"x-rings"));
     assert!(field.value().is_equal(value));
-    assert_eq!(table.view().search().get(b"x-rings", value).exact, Some(0));
+    assert_eq!(table.view().get(b"x-rings", value).exact, Some(0));
 }
 
 #[test]
@@ -205,7 +205,7 @@ fn ring_matches_model() {
             model.push((Vec::new(), Vec::new()));
         }
         assert_eq!(
-            table.view().search().get(b"", b"").exact,
+            table.view().get(b"", b"").exact,
             (capacity >= ENTRY_OVERHEAD).then_some(0)
         );
         let mut limit = capacity;
@@ -246,8 +246,8 @@ fn ring_matches_model() {
                     .iter()
                     .position(|item| item.0 == *name && item.1 == *value);
                 let named = model.iter().position(|item| item.0 == *name);
-                assert_eq!(table.view().search().get(name, value).exact, exact);
-                assert_eq!(table.view().search().get(name, b"absent").name, named);
+                assert_eq!(table.view().get(name, value).exact, exact);
+                assert_eq!(table.view().get(name, b"absent").name, named);
             }
         }
     }
@@ -264,7 +264,7 @@ fn reserved_ring_is_stable() {
         for turn in 0u64..1024 {
             let value = turn.to_le_bytes();
             assert!(table.edit().insert(b"x-churn", &value) == table::edit::Change::Inserted);
-            assert_eq!(table.view().search().get(b"x-churn", &value).exact, Some(0));
+            assert_eq!(table.view().get(b"x-churn", &value).exact, Some(0));
         }
     });
     assert_eq!(usage, (0, 0));

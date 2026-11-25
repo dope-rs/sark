@@ -7,14 +7,14 @@ use dope_quic::{
     wire::stream::Id,
 };
 use o3::{buffer::resident, depot::arena::hash::errors::Create};
-use requests::{entries, task};
-use sark_core::{deadline::timeline, decode::dispatch, life, manifold::task::app};
+use requests::entries;
+use sark_core::{deadline::timeline, life, manifold::task::app};
 use sark_http::field::metadata::section::rules;
 
 use crate::{
     frame, manifold,
     manifold::{
-        Phase, encoder, owners, requests,
+        Phase, requests,
         server::{self, deadline::state::State, rotation, session::retire::Retire},
     },
 };
@@ -24,7 +24,7 @@ pub(in crate::manifold::server) fn release<
     A,
     L,
     E,
-    M: owners::Handoff,
+    M: dope_quic::stream::release::Mode,
     const ID: u8,
     R,
     const RECONCILE: bool,
@@ -47,9 +47,10 @@ where
     Ok(())
 }
 
-pub(in crate::manifold::server) fn removed<'d, P, E, const ID: u8, R, const RECONCILE: bool>(
+pub(in crate::manifold) fn removed<'d, P, E, const ID: u8, R, const RECONCILE: bool>(
     h3: &mut manifold::Session<'d, P>,
-    mut deadline: clock::At<'d, &mut E>,
+    deadline: &mut E,
+    now: clock::Moment<'d>,
     quic: &mut scope::Access<'_, ID, R, RECONCILE, resident::Shared<'d>>,
     id: requests::Id,
     discard_input: bool,
@@ -59,11 +60,11 @@ where
     E: State<'d>,
     R: stream::Recv,
 {
-    deadline.apply_mut(|deadline, now| retained(deadline, id, now))?;
+    retained(deadline, id, now)?;
     retire_slot(h3, quic, id, discard_input)
 }
 
-pub(in crate::manifold::server) fn retained<'d, E: State<'d>>(
+pub(in crate::manifold) fn retained<'d, E: State<'d>>(
     deadline: &mut E,
     id: requests::Id,
     now: clock::Moment<'d>,
@@ -109,51 +110,6 @@ where
     result.map_err(|error| Retire::Target(error.into()))
 }
 
-pub(in crate::manifold::server) fn accept<'d, A, H>(
-    h3: &mut manifold::Session<'d, A::Plan>,
-    app: &A,
-    id: requests::Id,
-    done: task::Buffered<'d, A::Prepared>,
-) -> Result<encoder::Pending<'d, H>, Result<frame::ErrorCode, crate::conn::Error>>
-where
-    A: app::Runtime<'d>,
-    H: owners::Handoff,
-{
-    let target = id.target();
-    let task::Buffered {
-        request: req,
-        method,
-    } = done;
-    req.with_input(|prepared, input| {
-        let sent = app.try_project(prepared, input, |scoped| {
-            let (req, slot) = scoped.into_parts();
-            let enc = encoder::Encoder::from_slot(h3.h3_mut(), target, method, slot);
-            match app.try_dispatch(req, enc) {
-                Err((error, _)) => Err(match error {
-                    dispatch::Error::Busy | dispatch::Error::Sequence(_) => {
-                        Ok(frame::ErrorCode::ExcessiveLoad)
-                    }
-                    dispatch::Error::Encode(cause) => Err(cause),
-                    dispatch::Error::Body(never) => match never {},
-                    dispatch::Error::Pending
-                    | dispatch::Error::Moved
-                    | dispatch::Error::Unsupported
-                    | dispatch::Error::Invalid(_) => Ok(frame::ErrorCode::Internal),
-                }),
-                Ok(enc) => H::try_detach(enc).map_err(Err),
-            }
-        });
-        let (enc, owner) = match sent {
-            Ok(ready) => ready,
-            Err(fail) => {
-                fail.discard();
-                return Err(Ok(frame::ErrorCode::Internal));
-            }
-        };
-        H::defer_with(encoder::Initial(enc?), owner, life::Outcome::Completed).map_err(Err)
-    })
-}
-
 pub(in crate::manifold::server) fn reject_new<
     'd,
     'scope,
@@ -176,7 +132,7 @@ pub(in crate::manifold::server) fn reject_new<
     L: rotation::Policy<'d>,
     E: State<'d>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     R: stream::Recv,
 {
     let code = match failure {

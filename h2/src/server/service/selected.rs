@@ -21,16 +21,11 @@ impl Selected {
     }
 
     pub(super) const fn plan(len: admit::Length) -> admit::Plan {
-        admit::Plan::new(
-            admit::Retention::Retained,
-            usize::MAX,
-            len,
-            admit::Stream::Buffered,
-        )
+        admit::Plan::new(admit::Retention::Retained, usize::MAX, len)
     }
 }
 
-impl request::Head for Selected {
+impl<'d> request::Head<'d> for Selected {
     type Prepared = Prepared;
     type Start = request::Plain<state::Uniform<Prepared, state::Routed>>;
 

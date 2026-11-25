@@ -2,7 +2,7 @@ pub mod common;
 
 use common::schedule::turns::{Blocked, Stage, Writer};
 use o3::depot::{arena::slab::key, capacity};
-use sark_core::manifold::schedule::{Activation, Egress, Report, Runtime, Wake};
+use sark_core::manifold::schedule::{Activation, Report, Runtime, Wake};
 
 #[test]
 fn resumes_blocked_control() {
@@ -86,7 +86,7 @@ fn preserves_egress_order() {
         ));
         assert!(!run.has_runnable());
         assert_eq!((writer.control, writer.data), (usize::from(fused), 1));
-        run.resume(|| None, Egress::Released);
+        run.wake_egress();
         writer.remaining = 1;
         assert!(matches!(
             run.drive(&mut writer),

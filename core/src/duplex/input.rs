@@ -1,8 +1,8 @@
 //! Carrier-generic duplex input ownership and terminal ordering.
-use sark_http::payload::owned;
+use o3::buffer::{resident, segments::Shape};
 
 use crate::{
-    duplex::{self, admit, machine},
+    duplex::{self, machine},
     manifold::stream::Boundary,
 };
 
@@ -33,7 +33,7 @@ pub enum Buffer {
 pub enum Take<'d, R> {
     Empty,
     Item {
-        input: owned::Segments<'d>,
+        input: Shape<resident::Shared<'d>>,
         receipt: R,
     },
 }
@@ -84,19 +84,6 @@ where
     raw: machine::Machine<'d, D>,
     buffer: B,
     phase: Phase,
-}
-
-/// One machine transaction joined to its affine carrier input disposition.
-#[must_use = "consume the duplex transaction and its affine carrier receipt"]
-pub struct Turn<T, F> {
-    step: T,
-    feed: Feed<F>,
-}
-
-impl<T, F> Turn<T, F> {
-    pub fn into_parts(self) -> (T, Feed<F>) {
-        (self.step, self.feed)
-    }
 }
 
 /// Exact removal disposition for one carrier input quantum.
@@ -203,23 +190,18 @@ where
         }
     }
 
-    /// Removes at most one carrier quantum and executes exactly one canonical
-    /// session/admission transaction. The returned receipt proves which
-    /// carrier quantum was removed during this transaction.
-    pub fn transact<R, E>(
-        &mut self,
-        admit: impl for<'turn> FnOnce(
-            admit::Emission<'turn, 'd, D>,
-        ) -> admit::Admission<'turn, 'd, D, R, E>,
-    ) -> Turn<machine::Transaction<R, E>, B::Receipt> {
+    pub fn prepare<'turn, 'out, L: std::borrow::BorrowMut<usize>>(
+        &'turn mut self,
+        prefix: o3::buffer::write::Stage<'turn, 'out, L>,
+        scratch: &mut Vec<u8>,
+    ) -> (
+        Result<Option<machine::Emission<'turn, 'out, 'd, D, L>>, machine::Violation>,
+        Feed<B::Receipt>,
+    ) {
         let feed = self.feed();
-        let step = self.raw.transact(
-            o3::buffer::write::Slice::new(&mut []).reborrow(),
-            &mut Vec::new(),
-            admit,
-        );
-        Turn { step, feed }
+        (self.raw.prepare(prefix, scratch), feed)
     }
+
 
     fn feed(&mut self) -> Feed<B::Receipt> {
         match (self.phase, self.raw.progress()) {

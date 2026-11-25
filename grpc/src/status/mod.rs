@@ -9,7 +9,7 @@ use o3::{
 use sark_core::{
     deadline,
     manifold::{
-        client::{domain, event},
+        client::event,
         schedule,
         stream::Section,
     },
@@ -26,7 +26,7 @@ use sark_http::{
 
 use crate::{
     client,
-    details::{self, RequestError},
+    details,
     message, metadata,
     protocol::section::{self, Owner, Terminal, Trailers, seal},
     server::{calls, runtime::schedule::start},
@@ -123,7 +123,7 @@ impl Status {
             Repr::Metadata(_) => crate::Code::Internal,
             Repr::Message(error) => error.code(),
             Repr::Decode(_) => crate::Code::Internal,
-            Repr::Connection(error) | Repr::Drive(domain::Failure::Turn(error)) => {
+            Repr::Connection(error) => {
                 match event::Classify::kind(error) {
                     event::Error::Unavailable => crate::Code::Unavailable,
                     event::Error::Blocked | event::Error::Capacity => {
@@ -149,10 +149,9 @@ impl Status {
                 calls::Reserve::Capacity(_) => crate::Code::ResourceExhausted,
                 calls::Reserve::Occupied => crate::Code::Internal,
             },
-            Repr::Drive(domain::Failure::Idle(_) | domain::Failure::Settle { .. })
+            Repr::Settle { .. }
             | Repr::State(_)
             | Repr::Lane(_)
-            | Repr::RequestProgress(_)
             | Repr::Clock(_)
             | Repr::DeadlineBook(_)
             | Repr::Deadline(_) => crate::Code::Internal,
@@ -353,40 +352,9 @@ impl From<map::Error> for Status {
     }
 }
 
-impl From<domain::Failure<conn::Error, stream::Key>> for Status {
-    fn from(error: domain::Failure<conn::Error, stream::Key>) -> Self {
-        Self {
-            repr: Repr::Drive(error),
-        }
-    }
-}
-
-impl From<RequestError> for Status {
-    fn from(error: RequestError) -> Self {
-        match error {
-            RequestError::Connection(error) => error.into(),
-            error @ RequestError::Progress(_) => Self {
-                repr: Repr::RequestProgress(domain::Failure::Turn(error)),
-            },
-        }
-    }
-}
-
-impl From<domain::Failure<RequestError, stream::Key>> for Status {
-    fn from(failure: domain::Failure<RequestError, stream::Key>) -> Self {
-        Self {
-            repr: match failure {
-                domain::Failure::Turn(RequestError::Connection(error)) => {
-                    Repr::Drive(domain::Failure::Turn(error))
-                }
-                domain::Failure::Idle(error) => Repr::Drive(domain::Failure::Idle(error)),
-                domain::Failure::Settle {
-                    terminal: RequestError::Connection(terminal),
-                    error,
-                } => Repr::Drive(domain::Failure::Settle { terminal, error }),
-                failure => Repr::RequestProgress(failure),
-            },
-        }
+impl Status {
+    pub(crate) fn settle(terminal: conn::Error, stream: stream::Key) -> Self {
+        Self { repr: Repr::Settle { terminal, stream } }
     }
 }
 
@@ -442,7 +410,7 @@ impl Status {
 }
 
 const _: () = assert!(
-    mem::size_of::<Status>() <= mem::size_of::<(domain::Failure<conn::Error, stream::Key>, u8)>()
+    mem::size_of::<Status>() <= mem::size_of::<(conn::Error, stream::Key, u8)>()
 );
 
 impl From<details::Mismatch> for Status {

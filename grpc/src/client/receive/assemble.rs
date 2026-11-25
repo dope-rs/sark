@@ -2,10 +2,7 @@ use o3::{
     alloc,
     buffer::{segments, storage},
 };
-use sark_core::{
-    life::session,
-    manifold::client::{Connection, domain::Plan, io::Read as _},
-};
+use sark_core::life::session;
 use sark_h2::{conn, stream};
 
 use crate::{
@@ -15,34 +12,25 @@ use crate::{
             self, Cancel, Fault, Response, StreamKey, UnaryKey, UnaryResult, budget, claims,
             policies, turn,
         },
-        state::{calls, output},
+        state::calls,
     },
-    protocol::section,
 };
 
-pub(in crate::client) struct Assembler<P, C = storage::Shared>
+pub(in crate::client) struct Assembler<C = storage::Shared>
 where
     C: session::Storage,
-    P: Plan<C, Connection: Connection<Error = conn::Error>>,
 {
     pub(super) segments: segments::Pool<C>,
     pub(super) claims: claims::Claims<C>,
     pub(super) budget: budget::Budget,
-    pub(super) pending: Option<turn::Pending<P, C>>,
+    pub(super) pending: Option<turn::Pending<C>>,
     pub(super) fault: Fault,
     pub(in crate::client) closed: bool,
 }
 
-impl<P, C> Assembler<P, C>
+impl<C> Assembler<C>
 where
     C: session::Storage,
-    P: Plan<
-            C,
-            Key = stream::Key,
-            Fields = section::Owner,
-            Selection = (),
-            Connection: Connection<Error = conn::Error>,
-        >,
 {
     pub(in crate::client) fn try_new(limits: config::Limits) -> Result<Self, alloc::Error> {
         let input = limits.input();
@@ -138,6 +126,49 @@ where
         }
     }
 
+    pub(in crate::client) fn cancel<R: policies::Policy>(
+        &mut self,
+        response: Option<calls::Response<C>>,
+        policy: &R,
+    ) -> Option<calls::Target> {
+        let response = response?;
+        let target = response.target;
+        if let Cancel::Complete(slot) = self.cancel_reply(response) {
+            policy.complete(slot);
+        }
+        Some(target)
+    }
+
+    pub(super) fn push_unary<R: policies::Policy>(
+        &mut self,
+        key: UnaryKey,
+        value: Result<UnaryResult<C>, crate::Status>,
+        charge: Option<budget::Charge>,
+        policy: &R,
+    ) -> Result<(), crate::Status> {
+        let slot = key.slot();
+        self.claims
+            .push_unary(key, value, charge)
+            .map_err(|error| error.status(&mut self.fault, &mut self.budget))?;
+        policy.complete(slot);
+        Ok(())
+    }
+
+    pub(super) fn push_event<R: policies::Policy>(
+        &mut self,
+        key: StreamKey,
+        value: Result<Response<C>, crate::Status>,
+        charge: Option<budget::Charge>,
+        policy: &R,
+    ) -> Result<(), crate::Status> {
+        let slot = key.slot(self.claims.offset);
+        self.claims
+            .push_event(key, value, charge)
+            .map_err(|error| error.status(&mut self.fault, &mut self.budget))?;
+        policy.complete(slot);
+        Ok(())
+    }
+
     pub(in crate::client) fn take_error(&mut self) -> Result<(), crate::Status> {
         self.fault.take()
     }
@@ -147,7 +178,7 @@ where
     }
 
     /// Releases only this stream's pending event before its call is retired.
-    pub(in crate::client) fn discard(&mut self, stream: P::Key) {
+    pub(in crate::client) fn discard(&mut self, stream: stream::Key) {
         let matches = match self.pending.as_ref() {
             Some(
                 turn::Pending::Head {
@@ -167,39 +198,37 @@ where
         }
     }
 
-    pub(in crate::client) fn refill<R: policies::Policy<P, C>>(
+    pub(in crate::client) fn refill<R: policies::Policy>(
         &mut self,
-        conn: &mut P::Connection,
-        calls: &mut calls::Store<P, C>,
-        egress: &mut output::Output,
-        policy: &mut R,
+        conn: &mut crate::client::state::Connection<C>,
+        calls: &mut calls::Store<C>,
+        policy: &R,
     ) {
         if self.fault.has_error() {
             return;
         }
-        if (self.pending.is_some() || conn.has_event())
-            && let Err(status) = self.drive(conn, calls, egress, Ok(()), policy)
+        if (self.pending.is_some() || conn.ingress().has_event())
+            && let Err(status) = self.drive(conn, calls, Ok(()), policy)
         {
             self.fault.store(status);
             return;
         }
-        if self.pending.is_none() && conn.is_blocked() {
-            let result = conn.resume();
-            if let Err(status) = self.drive(conn, calls, egress, result, policy) {
+        if self.pending.is_none() && conn.ingress().is_blocked() {
+            let result = conn.ingress().resume();
+            if let Err(status) = self.drive(conn, calls, result, policy) {
                 self.fault.store(status);
             }
         }
     }
 
-    pub(in crate::client) fn drive<R: policies::Policy<P, C>>(
+    pub(in crate::client) fn drive<R: policies::Policy>(
         &mut self,
-        conn: &mut P::Connection,
-        calls: &mut calls::Store<P, C>,
-        egress: &mut output::Output,
+        conn: &mut crate::client::state::Connection<C>,
+        calls: &mut calls::Store<C>,
         result: Result<(), conn::Error>,
-        policy: &mut R,
+        policy: &R,
     ) -> Result<(), crate::Status> {
         self.take_error()?;
-        turn::Turn::new(self, conn, calls, egress, policy).run(result)
+        turn::Turn::new(self, conn, calls, policy).run(result)
     }
 }

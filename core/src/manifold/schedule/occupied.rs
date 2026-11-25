@@ -27,6 +27,14 @@ impl<'a, K: manifold::raw::Key, T, B: Block> Occupied<'a, K, T, B> {
         }
     }
 
+    pub fn into_inner(self) -> super::Entry<'a, K, T> {
+        self.slot
+    }
+
+    pub fn key(&self) -> K {
+        self.slot.key()
+    }
+
     pub fn get_mut(&mut self) -> &mut T {
         self.slot.get_mut()
     }

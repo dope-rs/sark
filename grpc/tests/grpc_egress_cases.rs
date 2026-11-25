@@ -1,4 +1,8 @@
-use dope::core::driver::life::recovery;
+use dope::{
+    core::driver::{life::{creation::Attempt, domain::Teardown}, route::KeyTag, settings::{self, claim::Needs}},
+    manifold::{self, network::listener},
+    runtime::{executor::{self, Build as _}, topology::lending},
+};
 pub mod common;
 
 use std::{
@@ -9,7 +13,7 @@ use std::{
 
 use dope::{
     core::driver::route::{FrameworkTag, Tag, kind},
-    runtime::{executor::session, topology, topology::lending::Stage},
+    runtime::executor::session,
 };
 use dope_test::{
     harness::{
@@ -59,53 +63,57 @@ fn backpressure() {
                 );
                 let bank = Bank::try_new(config.connections.count(), config.limits)
                     .expect("gRPC readiness bank");
-                let prepared = config
-                    .try_prepare(listener, Plan::new(handler, &bank, mode::Direct))
+                let recipe = Plan::new(handler, &bank, mode::Direct);
+                let plan = config.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
+                let layout = Needs::from_tree(&plan)
+                    .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
                     .expect("server resources");
-                let mut reports =
-                    Reports::new(prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                 let mut finish = session::Completion::new();
-                prepared.enter_with(
-                    context,
-                    |worker| {
-                        worker
-                            .lend(|plan, stage| {
-                                plan.install(stage, |app, stage| {
-                                    let (app, wait) = app.into_parts();
-                                    let watch = wait.watch();
-                                    watch.finish(Stage::with_app(stage, &mut finish, app, |app| {
-                                        let result = wait.run(app);
-                                        assert_eq!(dropped.hits(), 1);
-                                        let mut observed = requests.take();
-                                        let request = observed.pop();
-                                        let repeated = !observed.is_empty();
-                                        requests.set(observed);
-                                        let (body, metadata, fields) = request.expect("request");
-                                        fields.expect("response metadata");
-                                        assert!(!repeated, "request repeated");
-                                        assert_eq!(body, b"request");
-                                        assert_eq!(
-                                            metadata.as_deref(),
-                                            Some(b"retained-through-response".as_slice())
-                                        );
-                                        result
-                                    }))
-                                })
-                            })
-                            .map_err(topology::Failure::Install)?
-                    },
-                    recovery::Policy::new(|report| reports.push(report), common::recover),
-                    |result| {
-                        (match result {
-                            Ok(result) => result.map_err(topology::RunError::Failure),
-                            Err(error) => Err(topology::RunError::from(error)),
-                        })
-                        .as_ref()
-                        .map(|_| ())
-                        .map_err(topology::RunError::cause)
-                        .expect("gRPC runtime");
-                    },
+                let mut attempt = Attempt::new();
+                let mut teardown = Teardown::default();
+                let generation = context.try_build(&mut attempt, layout)
+                    .unwrap_or_else(|cause| panic!("driver: {:?}", cause.kind()));
+                let outcome = executor::enter(
+                    generation, &mut teardown, (),
+                    dope_test::scope::Run::new(|_, mut session| {
+                        let mut watch = listener::Watch::new();
+                        let completed = {
+                            let (watch, wait) = watch.split();
+                            let native = Settings::bind(plan, recipe, watch, &mut session.driver())
+                                .map_err(lending::Error::Build)?;
+                            match session.admit(None) {
+                                Ok(session) => session.with_app(manifold::app::Host::new(native), |app| {
+                                    let result = app.drive_until(wait);
+                                    assert_eq!(dropped.hits(), 1);
+                                    let mut observed = requests.take();
+                                    let request = observed.pop();
+                                    let repeated = !observed.is_empty();
+                                    requests.set(observed);
+                                    let (body, metadata, fields) = request.expect("request");
+                                    fields.expect("response metadata");
+                                    assert!(!repeated, "request repeated");
+                                    assert_eq!(body, b"request");
+                                    assert_eq!(
+                                        metadata.as_deref(),
+                                        Some(b"retained-through-response".as_slice())
+                                    );
+                                    result
+                                }),
+                                Err(failed) => failed.complete(),
+                            }
+                        };
+                        watch.finish(completed.finish(&mut finish))
+                    }),
+                    |event| reports.push(event),
                 );
+                match &outcome {
+                    Ok(Ok(result)) => { result.as_ref().expect("gRPC execution"); }
+                    Ok(Err(lending::Error::Build(cause))) => panic!("gRPC construction: {cause:?}"),
+                    Ok(Err(lending::Error::Run(cause))) => panic!("gRPC session: {:?}", cause.cause()),
+                    Err(cause) => panic!("gRPC native retirement: {:?}", cause.cause()),
+                }
+                drop(outcome);
                 assert!(
                     requests.get_mut().is_empty(),
                     "request repeated after completion"
@@ -145,9 +153,9 @@ fn status() {
                 let mut requests = Cell::new(Vec::new());
                 let handler = State::new(Streaming::new(streams::Failure(&requests), Bytes), ());
                 let retired = config
-                    .try_serve_on(handler, context, listener, common::recover, |result| {
-                        result.expect("gRPC runtime")
-                    })
+                    .try_serve_on(handler, context, listener,
+                        |cause| panic!("{cause:?}"),
+                    )
                     .expect("gRPC readiness bank");
                 assert!(
                     retired.is_empty(),
@@ -186,8 +194,7 @@ fn encode_rollback() {
                     failure::Encoded(&codes),
                     context,
                     listener,
-                    common::recover,
-                    |result| result.expect("gRPC runtime"),
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("server bank");
             assert!(
@@ -233,43 +240,47 @@ fn stream_timer() {
                 );
                 let bank = Bank::try_new(config.connections.count(), config.limits)
                     .expect("gRPC readiness bank");
-                let prepared = config
-                    .try_prepare(listener, Plan::new(handler, &bank, mode::Direct))
+                let recipe = Plan::new(handler, &bank, mode::Direct);
+                let plan = config.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
+                let layout = Needs::from_tree(&plan)
+                    .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
                     .expect("server resources");
-                let mut reports =
-                    Reports::new(prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                 let mut finish = session::Completion::new();
-                prepared.enter_with(
-                    context,
-                    |worker| {
-                        worker
-                            .lend(|plan, stage| {
-                                plan.install(stage, |app, stage| {
-                                    let (app, wait) = app.into_parts();
-                                    let watch = wait.watch();
-                                    watch.finish(Stage::with_app(stage, &mut finish, app, |app| {
-                                        let result = wait.run(app);
-                                        assert_eq!(dropped.hits(), 1);
-                                        assert_eq!(error.get(), None);
-                                        assert_eq!(polls.get(), 3);
-                                        result
-                                    }))
-                                })
-                            })
-                            .map_err(topology::Failure::Install)?
-                    },
-                    recovery::Policy::new(|report| reports.push(report), common::recover),
-                    |result| {
-                        (match result {
-                            Ok(result) => result.map_err(topology::RunError::Failure),
-                            Err(error) => Err(topology::RunError::from(error)),
-                        })
-                        .as_ref()
-                        .map(|_| ())
-                        .map_err(topology::RunError::cause)
-                        .expect("gRPC runtime");
-                    },
+                let mut attempt = Attempt::new();
+                let mut teardown = Teardown::default();
+                let generation = context.try_build(&mut attempt, layout)
+                    .unwrap_or_else(|cause| panic!("driver: {:?}", cause.kind()));
+                let outcome = executor::enter(
+                    generation, &mut teardown, (),
+                    dope_test::scope::Run::new(|_, mut session| {
+                        let mut watch = listener::Watch::new();
+                        let completed = {
+                            let (watch, wait) = watch.split();
+                            let native = Settings::bind(plan, recipe, watch, &mut session.driver())
+                                .map_err(lending::Error::Build)?;
+                            match session.admit(None) {
+                                Ok(session) => session.with_app(manifold::app::Host::new(native), |app| {
+                                    let result = app.drive_until(wait);
+                                    assert_eq!(dropped.hits(), 1);
+                                    assert_eq!(error.get(), None);
+                                    assert_eq!(polls.get(), 3);
+                                    result
+                                }),
+                                Err(failed) => failed.complete(),
+                            }
+                        };
+                        watch.finish(completed.finish(&mut finish))
+                    }),
+                    |event| reports.push(event),
                 );
+                match &outcome {
+                    Ok(Ok(result)) => { result.as_ref().expect("gRPC execution"); }
+                    Ok(Err(lending::Error::Build(cause))) => panic!("gRPC construction: {cause:?}"),
+                    Ok(Err(lending::Error::Run(cause))) => panic!("gRPC session: {:?}", cause.cause()),
+                    Err(cause) => panic!("gRPC native retirement: {:?}", cause.cause()),
+                }
+                drop(outcome);
                 assert_eq!(error.get(), None);
                 assert_eq!(requests.get_mut().as_slice(), &[b"request".to_vec()]);
                 assert!(

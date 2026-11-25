@@ -6,7 +6,7 @@ use std::num::NonZero;
 
 pub(in crate::h1::head) use cursor::Cursor;
 use o3::buffer::{bytes::window::Snapshot, storage};
-pub use owned::Owned;
+pub use owned::{Owned, Parts};
 pub use version::Version;
 
 use crate::{
@@ -151,7 +151,7 @@ fn parse_known(bytes: &[u8], methods: u8) -> Option<(usize, method::Known)> {
 }
 
 impl<'a> Request<'a> {
-    pub(in crate::h1::head) const fn source(self) -> &'a [u8] {
+    pub(crate) const fn source(self) -> &'a [u8] {
         self.source
     }
 
@@ -175,6 +175,10 @@ impl<'a> Request<'a> {
                 self.source.get_unchecked(target.start()..target.end()),
             )
         }
+    }
+
+    pub const fn metadata(&self) -> Parts {
+        self.parts
     }
 
     pub const fn target_span(&self) -> span::Span {
@@ -201,11 +205,8 @@ impl<'a> Request<'a> {
         self.parts.plan.route_path(self.source)
     }
 
-    pub fn query(&self) -> Option<&'a [u8]> {
-        self.parts
-            .plan
-            .query_span()
-            .and_then(|span| span.get(self.source))
+    pub fn query(&self) -> Option<crate::request::query::Entries<'a, true>> {
+        crate::request::query::Entries::line(self)
     }
 
     pub fn authority(&self) -> Option<&'a [u8]> {
@@ -216,6 +217,17 @@ impl<'a> Request<'a> {
     }
 
     /// Retains this exact input and line proof in one append-only allocation.
+    pub fn try_line_snapshot<const MAX: usize>(
+        &self,
+        capacity: NonZero<usize>,
+    ) -> Result<Owned<MAX>, storage::AllocError> {
+        // SAFETY: Request's private constructor admitted the complete version
+        // and CRLF through end() in this exact immutable source.
+        let line = unsafe { self.source.get_unchecked(..self.end()) };
+        let source = Snapshot::try_copy(line, capacity)?;
+        Ok(Owned { source, parts: self.parts })
+    }
+
     pub fn try_snapshot<const MAX: usize>(
         &self,
         capacity: NonZero<usize>,

@@ -1,8 +1,5 @@
 use crate::{
-    app::{
-        serve::{self, duplex, handle},
-        spec::Driver,
-    },
+    app::{serve::{self, duplex, handle}, spec::Driver},
     macros::tokens::local,
     runtime::paths::Paths,
 };
@@ -11,7 +8,6 @@ use crate::{
 pub(super) struct Extras {
     pub definitions: proc_macro2::TokenStream,
     pub core_fields: proc_macro2::TokenStream,
-    pub core_moves: proc_macro2::TokenStream,
     pub public_methods: proc_macro2::TokenStream,
     pub core_initializers: proc_macro2::TokenStream,
 }
@@ -23,144 +19,65 @@ pub(super) fn extras<'source, 'spec>(
     exec: &serve::Execution<'source, 'spec>,
     core: &syn::Ident,
     inner: &syn::Ident,
-    shape: &handle::dispatch::Shape,
-    moves: &proc_macro2::TokenStream,
     prep: &proc_macro2::TokenStream,
-    tasks: &proc_macro2::TokenStream,
+    task_fields: &proc_macro2::TokenStream,
 ) -> Extras {
-    let [f_gzip, f_time] = ["gzip", "timer"].map(local);
-    let [f_life, f_state, f_mark] = ["lifecycle", "state", "marker"].map(local);
-    let [f_core, f_stamp] = ["core", "stamp"].map(local);
+    use quote::quote;
+    let [f_gzip, f_time, f_life, f_state, f_mark, f_core, f_stamp] =
+        ["gzip", "timer", "lifecycle", "state", "marker", "core", "stamp"].map(local);
     let symbols = &source.spec.state_generics;
-    let [n_bind, n_clock] = symbols.locals(["__binding", "__clock"]);
-    let [n_until, v_brand, v_config] = symbols.locals(["__deadline", "brand", "config"]);
-    let [v_core, v_gzip, v_life] = symbols.locals(["core", "gzip", "lifecycle"]);
-    let v_obs = symbols.local("observer");
-    let [v_retain, v_stamp, v_state] = symbols.locals(["retention", "stamp", "state"]);
-    let [v_tasks] = symbols.locals(["tasks"]);
-    let v_h2 = symbols.local("h2");
-    let [v_prep, v_driver, v_app] = symbols.locals(["prepared", "driver", "app"]);
-    let [l_wire, l_env] = symbols.lives(["__w", "env"]);
-    let [l_n, l_p, l_s] = symbols.lives(["__n", "__p", "__s"]);
-    let [g_date, g_recv] = symbols.idents(["__DATE", "__RECEIVER"]);
-    let [g_d, g_o] = symbols.idents(["__D", "__O"]);
-    let [g_env, g_h2a, g_h2f] = symbols.idents(["__ENV", "__H2A", "__H2F"]);
-    let [g_brand, g_clock] = symbols.lives(["brand", "clock"]);
-    let [g_id, g_mode, g_store, g_wire] = symbols.idents(["__ID", "__M", "__P", "__W"]);
+    let [n_bind, n_clock, n_until, v_brand, v_config, v_gzip, v_life, v_obs, v_retain, v_state, v_tasks] =
+        symbols.locals(["__binding", "__clock", "__deadline", "brand", "config",
+            "gzip", "lifecycle", "observer", "retention", "state", "tasks"]);
+    let [l_wire, l_env, g_brand, g_clock] = symbols.lives(["__w", "env", "brand", "clock"]);
+    let [g_date, g_d, g_o, g_id, g_store, g_wire] =
+        symbols.idents(["__DATE", "__D", "__O", "__ID", "__P", "__W"]);
     let ns_core = &paths.core;
     let ns_http = &paths.http;
     let ns_fiber = &paths.fiber;
     let ns_h1 = &paths.h1;
-    use quote::quote;
-
-    let branded = !exec.tasks().is_empty();
-    let brand = branded
-        .then(|| quote!(#v_brand: #ns_fiber::dope_fiber::task::storage::scope::Brand<#g_brand>,));
     let spec = source.spec;
     let vis = &spec.vis;
+    let schema = spec.route_plan.check_schema(paths, spec);
     let state_ty = spec.state.ty();
     let lives = &symbols.lifetimes;
     let decls = &symbols.parameters;
+    let values = &symbols.arguments;
     let clauses = &symbols.predicates;
     let routes = &spec.route_bounds;
-    let limits = &shape.base_bounds;
-    let task_types = &shape.core.tasks;
+    let branded = !exec.tasks().is_empty();
+    let brand = branded.then(|| quote!(
+        #v_brand: #ns_fiber::dope_fiber::task::storage::scope::Brand<#g_brand>,
+    ));
     let counts = serve::flat::counts(paths, spec, exec, false);
-    let startup = branded.then(|| {
-        quote! {
-            let (#v_brand, #v_tasks) = #v_tasks;
-            #counts
-            let #v_tasks = #ns_fiber::dope_fiber::task::storage::fixed::Slab::try_new_with_capacity(#v_tasks)
-                .map_err(#ns_h1::server::listener::bind::Error::Allocation)?;
-            let #v_tasks = #ns_fiber::dope_fiber::task::storage::scope::Owned::new(#v_tasks, #v_brand);
-        }
+    let startup = branded.then(|| quote! {
+        let #v_tasks = #ns_fiber::o3::depot::capacity::Count::new(
+            #v_config.capacity().min(u32::MAX as usize) as u32,
+        );
+        #counts
+        let #v_tasks = #ns_fiber::dope_fiber::task::storage::fixed::Slab::try_new_with_capacity(#v_tasks)
+            .map_err(#ns_h1::server::listener::bind::Error::Allocation)?;
+        let #v_tasks = #ns_fiber::dope_fiber::task::storage::scope::Owned::new(#v_tasks, #v_brand);
     });
-    let pending = plan.definitions(paths, exec);
     let duplex = plan.duplex.state();
     let input = duplex.input_type(paths);
     let config = duplex.config(paths);
     let egress_bound = &plan.egress_bound;
-    let egress = |tag: proc_macro2::TokenStream| {
-        quote! {
-            #ns_fiber::dope::net::link::egress::data::Bound<
-                #ns_h1::server::payload::Owner<'d, #tag>, #egress_bound,
-            >
-        }
-    };
-    let plain_egress = egress(quote!(()));
-    let bind_egress = egress(quote! {
-        <#g_mode as #ns_core::life::sequence::Mode<
-            #ns_fiber::dope::manifold::network::listener::conn::Id<'d, #g_id>,
-        >>::TransportTag
-    });
-    let stamp = duplex.stamp(
-        quote!(#n_clock),
-        quote!(#v_stamp),
-        plan.upgrade.then(|| quote!(::std::vec::Vec::new())),
-    );
-    let (unpack, initial) = match duplex {
+    let output = plan.output(paths);
+    let (unpack, retained) = match duplex {
         duplex::State::Disabled => (quote!(), quote!(())),
         duplex::State::Enabled => (
             quote!(let (#v_config, #v_retain) = #v_config.into_parts();),
             quote!(#v_retain),
         ),
     };
-    let decode = exec
-        .fibers()
-        .is_empty()
-        .then(|| quote!(+ #ns_core::decode::Decode));
-    let runs = matches!(spec.driver, Driver::Absent).then(|| {
-        let api = &spec.name;
-        let values = &symbols.arguments;
-        let profile = symbols.ident("__PROFILE");
-        let server = symbols.local("server");
-        let select = matches!(duplex, duplex::State::Enabled).then(|| quote!(.gated_scoped()));
-        let claim = branded.then(|| quote!(#v_brand,));
-        let token = if branded { quote!(#v_brand) } else { quote!(_) };
-        quote! {
-            impl<#(#lives,)* #(#decls,)*> #ns_fiber::server::Serve<#state_ty> for #api
-            where #(#clauses,)*
-            {
-                type Config = #config;
-                type Input = #input;
-
-                fn plan<#g_id: #ns_fiber::Identity, #g_date: #ns_fiber::Identity,
-                    #profile: #ns_fiber::dope::core::driver::settings::Profile
-                        + #ns_fiber::dope::manifold::timing::Policy>(
-                    #server: #ns_h1::server::run::Plan<#g_id, #g_date, #profile>,
-                ) -> #ns_h1::server::run::Plan<#g_id, #g_date, #profile, Self::Input> {
-                    #server #select
-                }
-
-                fn app<#g_brand: #l_env, #l_env, #l_wire, 'd: #l_wire + #l_env,
-                    #g_wire, #g_id>(
-                    #token: #ns_fiber::dope_fiber::task::storage::scope::Brand<#g_brand>,
-                    #v_state: &#l_env #state_ty, #v_config: Self::Config,
-                ) -> impl #ns_h1::server::listener::bind::Bind<
-                    #l_wire, 'd, #g_id, Wire = #g_wire, Input = Self::Input,
-                    Error = #ns_h1::server::listener::bind::Error,
-                > + #l_env
-                where
-                    #g_wire: #ns_fiber::dope::net::link::pool::recv::input::Execution + 'd,
-                    <#g_wire as #ns_fiber::dope::net::wire::Spec>::Receive:
-                        #ns_fiber::dope::net::wire::receive::Policy<#g_wire,
-                            Reserve: #ns_fiber::dope::net::link::pool::recv::reserve::Choice<
-                                #g_wire, <#g_wire as #ns_fiber::dope::net::link::pool::recv::input::Execution>::Parked>>,
-                    #g_id: #ns_fiber::Identity + 'd,
-                    #state_ty: #ns_h1::server::listener::failure::Policy<#g_wire>,
-                {
-                    Self::new::<#(#values,)* #g_wire, #g_id>(#claim #v_state, #v_config)
-                }
-            }
-        }
-    });
-    let mut sync = source
-        .entries
-        .iter()
+    let stamp = duplex.stamp(
+        quote!(#n_clock), retained, plan.upgrade.then(|| quote!(::std::vec::Vec::new())),
+    );
+    let mut sync = source.entries.iter()
         .filter(|route| matches!(route.mode, serve::Mode::Sync))
-        .map(|route| &route.entry.route)
-        .peekable();
-    let (fields, init, owned, bind_gz) = if sync.peek().is_some() {
+        .map(|route| &route.entry.route).peekable();
+    let (fields, init, owned, gzip) = if sync.peek().is_some() {
         let coding = quote! {
             <#ns_h1::wire::output::Select<{
                 false #( || ::core::matches!(
@@ -170,13 +87,10 @@ pub(super) fn extras<'source, 'spec>(
             }> as #ns_h1::wire::output::Selected>::Compression
         };
         (
-            quote! {
-                #f_gzip: <#g_store as #ns_fiber::manifold::runtime::Storage>::Protocol<(), #coding>,
-            },
+            quote!(#f_gzip: <#g_store as #ns_fiber::manifold::runtime::Storage>::Protocol<#coding>,),
             quote!(#f_gzip: (),),
             quote!(#f_gzip: #v_gzip,),
             quote! {
-                let () = #v_gzip;
                 let #v_gzip = <#coding as #ns_http::payload::compress::Compression>::try_new()
                     .map_err(#ns_h1::server::listener::bind::Error::Allocation)?;
             },
@@ -184,300 +98,163 @@ pub(super) fn extras<'source, 'spec>(
     } else {
         Default::default()
     };
-    let wire = quote! {
-        <#input as #ns_fiber::dope::net::link::pool::recv::input::Mode<#g_wire>>::Reserve:
-            #ns_fiber::dope::net::link::pool::recv::reserve::Choice<
-                #g_wire,
-                <#input as #ns_fiber::dope::net::link::pool::recv::input::Mode<#g_wire>>::Ingress,
-            >,
+    let captures = decls.iter().filter_map(|param| match param {
+        syn::GenericParam::Type(param) => Some(&param.ident),
+        syn::GenericParam::Const(param) => Some(&param.ident),
+        syn::GenericParam::Lifetime(_) => None,
+    }).collect::<Vec<_>>();
+    let cleartext_input = match duplex {
+        duplex::State::Enabled => input.clone(),
+        duplex::State::Disabled =>
+            quote!(#ns_fiber::dope::manifold::app::receive::Scoped<true>),
     };
-    let ctor_g = quote! {
-        <
-            #l_wire,
-            #g_brand: #l_env,
-            #l_env,
-            #( #lives: #l_env, )*
-            'd: #l_wire + #l_env,
-            #( #decls, )*
-            #g_wire: #ns_fiber::dope::net::link::pool::recv::input::Execution + 'd,
-            #g_id: #ns_fiber::Identity + #l_env,
-        >
-    };
-    let ctor = |egress: &proc_macro2::TokenStream| {
-        quote! {
-            impl #ns_h1::server::listener::bind::Bind<
-                #l_wire,
-                'd,
-                #g_id,
-                Wire = #g_wire,
-                Input = #input,
-                Egress = #egress,
-                Error = #ns_h1::server::listener::bind::Error,
+    let gated = matches!(duplex, duplex::State::Enabled).then(|| quote! {
+        + #ns_fiber::dope::manifold::network::listener::handler::Gated<'d, #g_id>
+    });
+    let returned = |tag: proc_macro2::TokenStream, observed: bool| {
+        let http1 = plan.cleartext.map(|ns_h2| quote! {
+            + #ns_h2::server::runtime::cleartext::Http1<
+                'd, #g_id, CleartextInput = #cleartext_input, TransportTag = #tag,
             >
-            #decode
-            + #l_env
-        }
-    };
-    let ctor_out = ctor(&plain_egress);
-    let observed_ctor = ctor(&egress(quote!(#ns_core::life::sequence::observed::Tag)));
-    let ctor_b = quote! {
-        #( #clauses, )*
-        #( #routes )*
-        #state_ty: #ns_h1::server::listener::failure::Policy<#g_wire>,
-        #wire
-    };
-    let cold = shape
-        .core
-        .with(quote!(#ns_fiber::manifold::runtime::Cold), &g_mode);
-    let direct = shape.core.with(
-        quote!(#ns_fiber::manifold::runtime::Direct),
-        quote!(<#g_d as #ns_h1::server::deadline::policies::Policy<'d, #g_id>>::Mode<#g_mode>),
-    );
-    let retention = duplex.retention(paths);
-    let stamp_type = &plan.stamp;
-    let binding = quote! {
-        impl<#l_wire, #g_brand: #l_env, #l_env, #( #lives: #l_env, )* 'd: #l_wire + #l_env,
-            #( #decls, )* #g_id: #ns_fiber::Identity,
-            #g_wire: #ns_fiber::dope::net::link::pool::recv::input::Execution + 'd, #g_mode, #task_types>
-            #ns_h1::server::listener::bind::Bind<#l_wire, 'd, #g_id> for #inner<#core #cold, #retention>
-        where
-            #limits
-            #state_ty: #ns_h1::server::listener::failure::Policy<#g_wire>,
-            #g_mode: #ns_core::life::sequence::Mode<
-                #ns_fiber::dope::manifold::network::listener::conn::Id<'d, #g_id>,
-                Retention: #ns_h1::server::task::turn::Mode,
-                TransportTag: 'd,
-            >,
-            #wire
-        {
-            type Wire = #g_wire;
-            type Input = #input;
-            type Egress = #bind_egress;
-            type Error = #ns_h1::server::listener::bind::Error;
-            type Application<#g_clock, #g_d> = #inner<#core #direct, #stamp_type>
-            where
-                'd: #g_clock,
-                #g_d: #ns_h1::server::deadline::policies::Policy<'d, #g_id>;
-
-            fn try_bind<#g_clock, #g_d>(
-                self,
-                #n_bind: #ns_fiber::dope::core::driver::Binding<'d>,
-                #n_until: #g_d,
-                #n_clock: &#g_clock #ns_h1::server::date::Clock,
-            ) -> ::core::result::Result<Self::Application<#g_clock, #g_d>, Self::Error>
-            where
-                'd: #g_clock,
-                #g_d: #ns_h1::server::deadline::policies::Policy<'d, #g_id>,
-            {
-                let #inner { #f_core: #v_core, #f_stamp: #v_stamp, .. } = self;
-                let #core {
-                    #owned
-                    #moves
-                    #f_time: (),
-                    #f_life: #v_life,
-                    #f_state: #v_state,
-                    #f_mark: ::core::marker::PhantomData,
-                } = #v_core;
-                #startup
-                #prep
-                let #v_life =
-                    #ns_h1::server::deadline::policies::Policy::bind(
-                        #n_until,
-                        #v_life,
-                        #n_bind.owners(),
-                    ).map_err(#ns_h1::server::listener::bind::Error::Deadline)?;
-                #bind_gz
-                ::core::result::Result::Ok(#inner {
-                    #f_core: #core {
-                        #owned
-                        #moves
-                        #f_time: #n_bind.timer(),
-                        #f_life: #v_life,
-                        #f_state: #v_state,
-                        #f_mark: ::core::marker::PhantomData,
-                    },
-                    #f_stamp: #stamp,
-                })
-            }
-        }
-    };
-    let create = |wire: &proc_macro2::TokenStream, mode: proc_macro2::TokenStream| {
-        quote! {
-            #unpack
-            #inner {
-                #f_core: #core {
-                    #init
-                    #tasks
-                    #f_time: (),
-                    #f_life: #mode,
-                    #f_state: #v_state,
-                    #f_mark: ::core::marker::PhantomData::<(
-                        #g_id,
-                        #wire,
-                        #ns_fiber::manifold::runtime::Cold,
-                        fn(&#g_brand ()) -> &#g_brand (),
-                    )>,
-                },
-                #f_stamp: #initial,
-            }
-        }
-    };
-    let cleartext = plan.cleartext.map(|ns_h2| {
-        let config = duplex::State::Enabled.config(paths);
-        let input = match duplex {
-            duplex::State::Enabled => input.clone(),
-            duplex::State::Disabled => {
-                quote!(#ns_fiber::dope::manifold::app::receive::Scoped<true>)
-            }
-        };
-        let captures = decls.iter().filter_map(|param| match param {
-            syn::GenericParam::Type(param) => Some(&param.ident),
-            syn::GenericParam::Const(param) => Some(&param.ident),
-            syn::GenericParam::Lifetime(_) => None,
         });
-        let identity = quote!(#ns_fiber::dope::net::wire::Identity);
-        let h2 = quote! {
-            #ns_h2::server::runtime::app::App<
-                'd, #g_h2a, #identity, #g_h2f, #ns_h1::server::payload::Owner<'d>,
-            >
-        };
-        let prepared = quote! {
-            #ns_h1::server::run::Prepared<
-                #l_n, #l_p, #l_s, #l_wire, 'd, #g_id, #g_date,
-                #g_env, #g_recv, #plain_egress, #input,
-                #ns_h1::server::deadline::policies::Input,
-            >
-        };
-        let create = create(&identity, quote!(#ns_core::life::mode::Disabled));
-        let (unpack, stamp) = match duplex {
-            duplex::State::Enabled => (quote!(), quote!(#v_stamp)),
-            duplex::State::Disabled => (
-                quote!(let (#v_config, #v_retain) = #v_config.into_parts();),
-                quote!((#v_stamp, #v_retain)),
-            ),
-        };
+        let observer = observed.then(|| quote!(#g_o,));
         quote! {
-            #vis fn cleartext_prepared<
-                #l_n, #l_p, #l_s, #l_wire, #g_brand: #l_env, #l_env,
-                #( #lives: #l_env, )* 'd: #l_wire + #l_env,
-                #( #decls, )*
-                #g_id: #ns_fiber::Identity + 'd,
-                #g_date: #ns_fiber::Identity,
-                #g_env, #g_recv, #g_h2a, #g_h2f,
-            >(
-                #brand
-                #v_state: &#l_env #state_ty,
-                #v_config: #config,
-                #v_prep: #prepared,
-                #v_h2: #h2,
-                #v_driver: &mut #ns_fiber::dope::core::driver::Context<'_, 'd>,
-            ) -> #ns_h1::server::run::Result<
-                #ns_h1::server::run::Root<
-                    #l_n, #l_p, #l_s, #l_wire, 'd, #g_id, #g_date,
-                    impl #ns_fiber::dope::manifold::network::listener::handler::Application<
-                        'd, #g_id, Wire = #identity, Input = #input, Egress = #plain_egress,
-                    > + #ns_fiber::dope::manifold::network::listener::handler::Runtime<
-                        #l_wire, 'd, #g_id,
-                    > + use<
-                        #l_n, #l_p, #l_s, #l_wire, #g_brand, #l_env, #( #lives, )* 'd,
-                        #( #captures, )* #g_id, #g_date, #g_env, #g_recv, #g_h2a, #g_h2f,
-                    >,
-                    #g_env,
-                >,
+            ::core::result::Result<
+                impl #ns_fiber::dope::manifold::network::listener::handler::Application<
+                    'd, #g_id, Wire = #g_wire, Input = #input,
+                    Egress = #output,
+                    EgressTag = #tag,
+                    EgressMode = #ns_fiber::dope::manifold::network::connection::egress::exec::Guaranteed<#egress_bound>,
+                >
+                + #ns_fiber::dope::manifold::network::listener::handler::Runtime<#l_wire,'d,#g_id>
+                #gated
+                + #ns_core::duplex::Application<'d>
+                #http1
+                + use<#l_wire,#g_brand,#l_env,#g_clock,#(#lives,)*'d,
+                    #(#captures,)*#g_wire,#g_id,#g_d,#observer>,
                 #ns_h1::server::listener::bind::Error,
             >
-            where
-                #( #clauses, )*
-                #( #routes )*
-                #state_ty: #ns_h1::server::listener::failure::Policy<#identity>,
-                #g_env: #ns_fiber::dope::manifold::app::env::Spec<
-                    Transport = #ns_fiber::dope::net::tcp::Tcp, Wire = #identity,
-                >,
-                #g_recv: #ns_fiber::dope::net::link::pool::change::Prepare<
-                    #l_wire, 'd, #g_id, #identity,
-                >,
-                #g_h2a: #ns_h2::server::app::Application<
-                    'd, #ns_h2::conn::event::Ignore,
-                    #ns_fiber::dope::manifold::network::listener::conn::Id<'d, #g_id>,
-                >,
-                #h2: #ns_fiber::dope::manifold::network::listener::handler::Scoped<
-                    #l_wire, 'd, #g_id, Wire = #identity, Egress = #plain_egress,
-                    Conn = #ns_h2::server::runtime::app::State<
-                        'd, #g_h2a,
-                        #ns_fiber::dope::manifold::network::listener::conn::Id<'d, #g_id>,
-                    >,
-                    Build = #ns_h2::server::runtime::Build<#g_h2a::Build>,
-                > + #ns_fiber::dope::manifold::network::listener::handler::send::Drive<
-                    'd, #g_id,
-                >,
+        }
+    };
+    let ctor_out = returned(quote!(()), false);
+    let observed_out = returned(quote!(#ns_core::life::sequence::observed::Tag), true);
+    let storage_bounds = &plan.state.bounds;
+    let bounds = quote! {
+        #storage_bounds
+        #(#clauses,)*
+        #(#routes)*
+        #state_ty: #ns_h1::server::listener::failure::Policy<#g_wire>,
+        #g_d: #ns_h1::server::deadline::policies::Policy<'d,#g_id>,
+    };
+    let time_init = (!exec.fibers().is_empty()).then(|| quote!(#f_time: #n_bind.timer(),));
+    let construct = |mode: proc_macro2::TokenStream| quote! {
+        #schema
+        #unpack
+        #startup
+        #prep
+        let #v_life = #ns_h1::server::deadline::policies::Policy::bind(
+            #n_until, #mode, #n_bind.owners(),
+        ).map_err(#ns_h1::server::listener::bind::Error::Deadline)?;
+        #gzip
+        ::core::result::Result::Ok(#inner {
+            #f_core: #core {
+                #owned
+                #task_fields
+                #time_init
+                #f_state: #v_state,
+                #f_mark: ::core::marker::PhantomData::<(
+                    #g_id, #g_wire, #ns_fiber::manifold::runtime::Direct,
+                    fn(&#g_brand ()) -> &#g_brand (),
+                )>,
+            },
+            #f_life: #v_life,
+            #f_stamp: #stamp,
+        })
+    };
+    let create = construct(quote!(#ns_core::life::mode::Disabled));
+    let observed = construct(quote!(#ns_core::life::mode::Observed::new(#v_obs)));
+    let methods = quote! {
+        #vis fn try_new<
+            #l_wire,#g_brand:#l_env,#l_env,#g_clock,#(#lives:#l_env,)*
+            'd:#l_wire+#l_env+#g_clock,#(#decls,)*
+            #g_wire:#ns_fiber::dope::manifold::network::connection::pool::recv::input::Execution+'d,
+            #g_id:#ns_fiber::Identity+#l_env,#g_d,
+        >(
+            #brand
+            #v_state:&#l_env #state_ty,#v_config:#config,
+            #n_bind:#ns_fiber::dope::core::driver::Binding<'d>,
+            #n_until:#g_d,#n_clock:&#g_clock #ns_h1::server::date::Clock,
+        )->#ctor_out
+        where #bounds
+        { #create }
+
+        #vis fn try_with_observer<
+            #l_wire,#g_brand:#l_env,#l_env,#g_clock,#(#lives:#l_env,)*
+            'd:#l_wire+#l_env+#g_clock,#(#decls,)*
+            #g_wire:#ns_fiber::dope::manifold::network::connection::pool::recv::input::Execution+'d,
+            #g_id:#ns_fiber::Identity+#l_env,#g_d,
+            #g_o:#ns_core::life::Observer<
+                #ns_fiber::dope::manifold::network::listener::conn::Id<'d,#g_id>,u64,
+            >+#l_env,
+        >(
+            #brand
+            #v_state:&#l_env #state_ty,#v_config:#config,#v_obs:#g_o,
+            #n_bind:#ns_fiber::dope::core::driver::Binding<'d>,
+            #n_until:#g_d,#n_clock:&#g_clock #ns_h1::server::date::Clock,
+        )->#observed_out
+        where #bounds
+        { #observed }
+    };
+    let runs = matches!(spec.driver,Driver::Absent).then(|| {
+        let api=&spec.name;
+        let profile=symbols.ident("__PROFILE");
+        let server=symbols.local("server");
+        let select=matches!(duplex,duplex::State::Enabled).then(||quote!(.gated_scoped()));
+        let claim=branded.then(||quote!(#v_brand,));
+        let token=if branded {quote!(#v_brand)} else {quote!(_)};
+        quote! {
+            impl<#(#lives,)*#(#decls,)*> #ns_fiber::server::Serve<#state_ty> for #api
+            where #(#clauses,)*
             {
-                #unpack
-                let #v_app = { #create };
-                #v_prep.build_with(#v_app, |#v_app| {
-                    let #inner { #f_core: #v_core, #f_stamp: #v_stamp } = #v_app;
-                    #inner {
-                        #f_core: #v_core,
-                        #f_stamp: (#stamp, #v_h2),
-                    }
-                }, #v_driver)
+                type Config=#config;
+                type Input=#input;
+                fn plan<#g_id:#ns_fiber::Identity,#g_date:#ns_fiber::Identity,
+                    #profile:#ns_fiber::dope::core::driver::settings::Profile
+                        +#ns_fiber::dope::manifold::timing::Policy>(
+                    #server:#ns_h1::server::run::Plan<#g_id,#g_date,#profile>,
+                )->#ns_h1::server::run::Plan<#g_id,#g_date,#profile,Self::Input> {
+                    #server #select
+                }
+                fn try_app<#g_brand:#l_env,#l_env,#l_wire,#g_clock,
+                    'd:#l_wire+#l_env+#g_clock,#g_wire,#g_id,#g_d>(
+                    #token:#ns_fiber::dope_fiber::task::storage::scope::Brand<#g_brand>,
+                    #v_state:&#l_env #state_ty,#v_config:Self::Config,
+                    #n_bind:#ns_fiber::dope::core::driver::Binding<'d>,
+                    #n_until:#g_d,#n_clock:&#g_clock #ns_h1::server::date::Clock,
+                )->::core::result::Result<
+                    impl #ns_fiber::dope::manifold::network::listener::handler::Application<
+                        'd,#g_id,Wire=#g_wire,Input=Self::Input,
+                    >+#ns_fiber::dope::manifold::network::listener::handler::Runtime<#l_wire,'d,#g_id>
+                        +#ns_core::duplex::Application<'d>,
+                    #ns_h1::server::listener::bind::Error,
+                >
+                where
+                    #g_wire:#ns_fiber::dope::manifold::network::connection::pool::recv::input::Execution+'d,
+                    #g_id:#ns_fiber::Identity+'d,
+                    #g_d:#ns_h1::server::deadline::policies::Policy<'d,#g_id>,
+                    #state_ty:#ns_h1::server::listener::failure::Policy<#g_wire>,
+                {
+                    Self::try_new::<#(#values,)*#g_wire,#g_id,#g_d>(
+                        #claim #v_state,#v_config,#n_bind,#n_until,#n_clock,
+                    )
+                }
             }
         }
     });
-    let observed = create(
-        &quote!(#g_wire),
-        quote!(#ns_core::life::mode::Observed::new(#v_obs)),
-    );
-    let create = create(&quote!(#g_wire), quote!(#ns_core::life::mode::Disabled));
-    let defs = quote! {
-        #pending
-        #binding
-        #runs
-    };
-    let methods = quote! {
-        #vis fn new #ctor_g(
-            #brand
-            #v_state: &#l_env #state_ty,
-            #v_config: #config,
-        ) -> #ctor_out
-        where
-            #ctor_b
-        {
-            #create
-        }
-
-        #cleartext
-        /// Constructs an observed H1 application with static dispatch.
-        #vis fn with_observer<
-            #l_wire,
-            #g_brand: #l_env,
-            #l_env,
-            #( #lives: #l_env, )*
-            'd: #l_wire + #l_env,
-            #( #decls, )*
-            #g_wire: #ns_fiber::dope::net::link::pool::recv::input::Execution + 'd,
-            #g_id: #ns_fiber::Identity + #l_env,
-            #g_o: #ns_core::life::Observer<
-                #ns_fiber::dope::manifold::network::listener::conn::Id<'d, #g_id>,
-                ::core::primitive::u64,
-            > + #l_env,
-        >(
-            #brand
-            #v_state: &#l_env #state_ty,
-            #v_config: #config,
-            #v_obs: #g_o,
-        ) -> #observed_ctor
-        where
-            #ctor_b
-        {
-            #observed
-        }
-    };
-
     Extras {
-        definitions: defs,
-        core_fields: fields,
-        core_moves: owned,
-        public_methods: methods,
-        core_initializers: init,
+        definitions:quote!(#runs),
+        core_fields:fields,
+        public_methods:methods,
+        core_initializers:init,
     }
 }

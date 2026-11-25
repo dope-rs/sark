@@ -1,90 +1,81 @@
 use core::{convert::Infallible, ops::ControlFlow};
 
-use crate::decode::{self, Encode, dispatch, request, state};
+use crate::decode::{self, dispatch::Destination, request, state};
 
 mod stop;
 pub use stop::Stop;
 
 /// Consumes the selected route's admission contract without erasing its guard capability.
-pub trait Start<R: decode::Decode>: Sized {
-    type Stop<T, E>: Stop<T, E>;
+pub trait Start<'d, R: decode::Decode<'d>>: Sized {
+    type Stop<E: Destination<'d>>: Stop<'d, E>;
 
-    fn admit<'req, 'd: 'req, E: Encode<'req, 'd>, T, F>(
+    fn admit<E: Destination<'d>>(
         self,
         router: &R,
-        encode: impl FnOnce() -> E,
-        stop: impl FnOnce(Encoded<'req, 'd, E>) -> Result<T, F>,
-    ) -> ControlFlow<Self::Stop<T, F>, Admitted<R::Prepared>>;
+        encode: E,
+    ) -> ControlFlow<Self::Stop<E>, Admitted<'d, R::Prepared>>;
 }
 
-impl<R, U> Start<R> for request::Plain<U>
+impl<'d, R, U> Start<'d, R> for request::Plain<U>
 where
-    R: decode::Decode,
-    U: state::Admission<state::Admitted,
-        Output = <<R::Prepared as request::Prepared>::Family as state::Family<R::Prepared>>::State<state::Admitted>>,
+    R: decode::Decode<'d>,
+    U: state::Admission<'d, R::Prepared, state::Admitted,
+        Output = <<R::Prepared as request::Prepared<'d>>::Family as state::Family<'d, R::Prepared>>::State<state::Admitted>>,
 {
-    type Stop<T, E> = Infallible;
+    type Stop<E: Destination<'d>> = Infallible;
 
-    fn admit<'req, 'd: 'req, E: Encode<'req, 'd>, T, F>(
+    fn admit<E: Destination<'d>>(
         self,
         _: &R,
-        _: impl FnOnce() -> E,
-        _: impl FnOnce(Encoded<'req, 'd, E>) -> Result<T, F>,
+        _: E,
     ) -> ControlFlow<Infallible,
-        <<R::Prepared as request::Prepared>::Family as state::Family<R::Prepared>>::State<state::Admitted>,
+        <<R::Prepared as request::Prepared<'d>>::Family as state::Family<'d, R::Prepared>>::State<state::Admitted>,
     > {
-        ControlFlow::Continue(state::Admission::admit(self.into_state()))
+        ControlFlow::Continue(state::Admission::<'d, R::Prepared, state::Admitted>::admit(self.into_state()))
     }
 }
 
-impl<R: decode::Guarded> Start<R>
-    for request::Guarded<<R::Routes as state::Family<R::Prepared>>::State<state::Routed>>
+impl<'d, R: decode::Guarded<'d>> Start<'d, R>
+    for request::Guarded<R::Guarded<state::Routed>>
 {
-    type Stop<T, E> = Result<T, E>;
+    type Stop<E: Destination<'d>> = Encoded<'d, E>;
 
-    fn admit<'req, 'd: 'req, E: Encode<'req, 'd>, T, F>(
+    fn admit<E: Destination<'d>>(
         self,
         router: &R,
-        encode: impl FnOnce() -> E,
-        stop: impl FnOnce(Encoded<'req, 'd, E>) -> Result<T, F>,
-    ) -> ControlFlow<Result<T, F>, Admitted<R::Prepared>> {
-        router
-            .try_admit::<_, _, state::Admitted>(self, encode())
-            .map_break(stop)
+        encode: E,
+    ) -> ControlFlow<Encoded<'d, E>, Admitted<'d, R::Prepared>> {
+        router.try_admit::<_, _, state::Admitted>(self, encode)
     }
 }
 
-impl<R, U> Start<R>
-    for request::Start<U, <R::Routes as state::Family<R::Prepared>>::State<state::Routed>>
+impl<'d, R, U> Start<'d, R>
+    for request::Start<U, R::Guarded<state::Routed>>
 where
-    R: decode::Guarded,
-    U: state::Admission<state::Admitted,
-        Output = <<R::Prepared as request::Prepared>::Family as state::Family<R::Prepared>>::State<state::Admitted>>,
+    R: decode::Guarded<'d>,
+    U: state::Admission<'d, R::Prepared, state::Admitted,
+        Output = <<R::Prepared as request::Prepared<'d>>::Family as state::Family<'d, R::Prepared>>::State<state::Admitted>>,
 {
-    type Stop<T, E> = Result<T, E>;
+    type Stop<E: Destination<'d>> = Encoded<'d, E>;
 
-    fn admit<'req, 'd: 'req, E: Encode<'req, 'd>, T, F>(
+    fn admit<E: Destination<'d>>(
         self,
         router: &R,
-        encode: impl FnOnce() -> E,
-        stop: impl FnOnce(Encoded<'req, 'd, E>) -> Result<T, F>,
+        encode: E,
     ) -> ControlFlow<
-        Result<T, F>,
-        <<R::Prepared as request::Prepared>::Family as state::Family<R::Prepared>>::State<state::Admitted>,
+        Encoded<'d, E>,
+        <<R::Prepared as request::Prepared<'d>>::Family as state::Family<'d, R::Prepared>>::State<state::Admitted>,
     > {
         match self {
-            Self::Plain(request) => ControlFlow::Continue(state::Admission::admit(request.into_state())),
-            Self::Guarded(request) => request.admit(router, encode, stop),
+            Self::Plain(request) => ControlFlow::Continue(state::Admission::<'d, R::Prepared, state::Admitted>::admit(request.into_state())),
+            Self::Guarded(request) => request.admit(router, encode),
         }
     }
 }
 
-type Admitted<P> = <<P as request::Prepared>::Family as state::Family<P>>::State<state::Admitted>;
+type Admitted<'d, P> = <<P as request::Prepared<'d>>::Family as state::Family<'d, P>>::State<state::Admitted>;
 
-pub(in crate::decode) type Encoded<'req, 'd, E> = Result<
-    <E as Encode<'req, 'd>>::Prepared,
-    (
-        dispatch::Error<<E as Encode<'req, 'd>>::Error, Infallible, Infallible>,
-        <E as decode::Cancel>::Target,
-    ),
+pub(in crate::decode) type Encoded<'d, E> = Result<
+    <E as Destination<'d>>::Output,
+    <E as Destination<'d>>::Failure,
 >;

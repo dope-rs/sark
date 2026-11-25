@@ -10,7 +10,7 @@ use sark_client::{
     Failure,
     reply::{Contiguous, Scoped},
 };
-use sark_fiber::client::{self, config, dynamic::channel};
+use sark_client::{self as client, config, dynamic::channel};
 use sark_http::method::Method;
 
 use crate::common::client::{
@@ -71,12 +71,16 @@ impl<'a> Request<'a> {
         Self::new(flavor, addr, config, Method::GET, path, &[], &[])
     }
 
-    pub fn collect(self) -> Contiguous {
-        self.try_run(|result| result.expect("HTTP response"))
+    pub fn collect(self, terminal: fn(&dyn std::fmt::Debug) -> !) -> Contiguous {
+        self.try_run(|result| result.expect("HTTP response"), terminal)
             .expect("HTTP request execution")
     }
 
-    pub fn try_run<R, C>(self, check: C) -> Result<R, Error>
+    pub fn try_run<R, C>(
+        self,
+        check: C,
+        terminal: fn(&dyn std::fmt::Debug) -> !,
+    ) -> Result<R, Error>
     where
         C: for<'d> FnOnce(Result<Contiguous, Failure<Infallible, mailbox::Error<'d>>>) -> R,
     {
@@ -105,6 +109,7 @@ impl<'a> Request<'a> {
                         Ok::<R, Step>(check(outcome))
                     },
                     assert_shutdown,
+                    terminal,
                 )
                 .map_err(Error::Fixed)?
                 .map_err(Error::Step),
@@ -121,12 +126,17 @@ impl<'a> Request<'a> {
                         Ok::<R, Step>(check(outcome))
                     },
                     assert_shutdown,
+                    terminal,
                 )
                 .map_err(Error::Dynamic)?
                 .map_err(Error::Step),
         }
     }
-    pub fn try_scoped<R, C>(self, check: C) -> Result<R, Error>
+    pub fn try_scoped<R, C>(
+        self,
+        check: C,
+        terminal: fn(&dyn std::fmt::Debug) -> !,
+    ) -> Result<R, Error>
     where
         C: for<'scope, 'd> FnOnce(
             Result<Scoped<'scope, 'd>, Failure<Infallible, mailbox::Error<'d>>>,
@@ -159,6 +169,7 @@ impl<'a> Request<'a> {
                         Ok::<R, Step>(check(outcome))
                     },
                     assert_shutdown,
+                    terminal,
                 )
                 .map_err(Error::Fixed)?
                 .map_err(Error::Step),
@@ -177,6 +188,7 @@ impl<'a> Request<'a> {
                         Ok::<R, Step>(check(outcome))
                     },
                     assert_shutdown,
+                    terminal,
                 )
                 .map_err(Error::Dynamic)?
                 .map_err(Error::Step),

@@ -7,7 +7,7 @@ use sark_http::{
     payload::{
         fixed,
         response::{
-            Static,
+            Static, dispatch,
             headers::{Entry, Name},
             status::Code,
         },
@@ -25,23 +25,27 @@ pub struct Deny;
 
 impl Guard<State> for Deny {
     type Egress<'d> = bound::AtMost<0>;
-    type Break<'req, 'd>
-        = Static<'d, [Entry<'req>; 1]>
-    where
-        'd: 'req;
 
-    fn check<'req, 'd>(_: Head<'req>, state: &'req State) -> ControlFlow<Self::Break<'req, 'd>>
+    fn check<'req, 'd, W>(
+        _: Head<'req>,
+        state: &'req State,
+        writer: W,
+    ) -> ControlFlow<W::Done, W>
     where
         'd: 'req,
+        W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>,
     {
         state.replies.set(state.replies.get() + 1);
-        ControlFlow::Break(Static::new(
-            Code::UNAUTHORIZED,
-            [Entry::new(
-                field::literal!(Name::try_bytes(b"x-large")),
-                state.value.borrow(),
-            )],
-            fixed::Body::new(b""),
+        ControlFlow::Break(<_ as dispatch::Response<'req, 'd>>::consume(
+            Static::new(
+                Code::UNAUTHORIZED,
+                [Entry::new(
+                    field::literal!(Name::try_bytes(b"x-large")),
+                    state.value.borrow(),
+                )],
+                fixed::Body::new(b""),
+            ),
+            writer,
         ))
     }
 }

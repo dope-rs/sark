@@ -2,9 +2,50 @@ use o3::alloc::{self, VecExt};
 use sark_grpc::{Code, metadata};
 use sark_h2::conn;
 use sark_http::field::{
-    Indexing,
-    metadata::map::{Owned, record::Entry},
+    self, Indexing,
+    metadata::map::{self, Owned, record::Entry},
 };
+
+pub fn field<'a>(name: &'a [u8], value: &'a [u8]) -> field::Entry<'a> {
+    field::Entry::new(
+        field::Lower::try_bytes(name).expect("field name"),
+        field::Value::try_bytes(value).expect("field value"),
+    )
+}
+
+pub fn status(value: &[u8]) -> field::Entry<'_> {
+    field::Entry::pseudo(
+        field::Pseudo::Status,
+        field::Value::try_bytes(value).expect("status value"),
+    )
+}
+
+pub fn collect(source: impl field::Source) -> map::Fields {
+    struct Capture(map::Fields);
+
+    impl<'field> field::Sink<'field> for Capture {
+        fn entry(&mut self, entry: field::Entry<'field>) {
+            self.0.push_entry(entry.as_record()).expect("field");
+        }
+
+        fn encoded_with<E: field::Encode>(
+            &mut self,
+            name: field::Lower<&'field [u8]>,
+            value: E,
+            indexing: Indexing,
+        ) {
+            let mut writer = self.0
+                .try_entry(name.get(), value.encoded_len(), indexing)
+                .expect("field capacity");
+            value.try_write(&mut writer).expect("encoded field");
+            writer.commit().expect("complete field");
+        }
+    }
+
+    let mut capture = Capture(map::Fields::new());
+    source.emit(&mut capture);
+    capture.0
+}
 
 pub const DETAILS: &[u8] = &[8, 3];
 const DETAILS_ENCODED: &[u8] = b"CAM=";

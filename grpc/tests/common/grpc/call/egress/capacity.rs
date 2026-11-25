@@ -29,7 +29,10 @@ use sark_http::field;
 
 use crate::common::{
     codec::Bytes,
-    grpc::{session::fairness::Client as _, wire::Peer},
+    grpc::{
+        session::fairness::Client as _,
+        wire::{Live, Peer},
+    },
 };
 
 pub struct Failed<'a>(pub LocalGateRef<'a>);
@@ -284,12 +287,26 @@ impl<const N: usize> Waiters<N> {
         })
     }
 
-    pub fn try_read(self) -> Result<[(Vec<u8>, Option<Status>); N]> {
-        let Self {
-            mut socket,
-            mut client,
-            ids,
-        } = self;
+    pub fn try_read(mut self) -> Result<[(Vec<u8>, Option<Status>); N]> {
+        Self::try_replies(&mut self.client, &self.ids, self.socket)
+    }
+
+    pub fn try_read_live<'a, A>(
+        &'a mut self,
+        app: &'a mut A,
+    ) -> Result<[(Vec<u8>, Option<Status>); N]>
+    where
+        Live<'a, A>: Read,
+    {
+        let input = Live::try_new(&self.socket, app).map_err(Error::Io)?;
+        Self::try_replies(&mut self.client, &self.ids, input)
+    }
+
+    fn try_replies(
+        client: &mut Connection<ClientRole>,
+        ids: &[Id; N],
+        mut socket: impl Read,
+    ) -> Result<[(Vec<u8>, Option<Status>); N]> {
         let mut replies = array::from_fn(|_| (Vec::new(), None));
         let mut input = [0; 4096];
         while replies.iter().any(|(_, status)| status.is_none()) {

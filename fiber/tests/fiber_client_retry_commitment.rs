@@ -2,7 +2,6 @@ use common::client::assert_shutdown;
 use common::client::runtime::peer;
 use dope_test::harness::{
     peer::{AcceptScript, TcpAcceptor},
-    scenario::run::{Entry, Task as _},
 };
 pub mod common;
 
@@ -13,11 +12,12 @@ use common::client::{
     retry::{self, AGGRESSIVE, Post},
     runtime::{cases::Flavor, origins, pools},
 };
-use dope::{manifold::client::attempt, net::link::event};
+use dope::manifold::client::attempt;
+use dope::manifold::network::connection::event;
 use dope_fiber::BlockOn as _;
 use sark::client::protocol::retry::Policy;
 use sark_client::{Error, RequestError, Safety, conn, connect, protocol};
-use sark_fiber::client::{
+use sark_client::{
     config::Config,
     process::{self, Process as _},
 };
@@ -87,6 +87,7 @@ fn observed_reconnect_keeps_commitment() {
                         ) if errno.is_refused()));
                     },
                     assert_shutdown,
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("client shutdown");
         },
@@ -101,7 +102,7 @@ fn post_is_not_replayed() {
             let mut acceptor =
                 TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
             let address = acceptor.local_addr().expect("peer address");
-            let (served, ()) = Entry(move || {
+            let (served, ()) = dope::core::platform::thread::raw::scope(move || {
                 let config = Config::new(address.to_string())
                     .retry(policy)
                     .timeout(Duration::from_secs(3));
@@ -111,10 +112,14 @@ fn post_is_not_replayed() {
                         assert!(failure.safety() == Safety::PossiblyCommitted);
                         assert!(matches!(failure.cause(),
                             Error::Transport(error) if error.kind() == conn::Kind::RemoteEof));
-                    })
+                    },
+                        |cause| panic!("{cause:?}"),
+                    )
                     .expect("HTTP request execution");
+            }, dope::runtime::process::STACK, |join| {
+                let result = (|| Post::Disconnect.serve(&mut acceptor))();
+                (result, join.finish())
             })
-            .with(|| Post::Disconnect.serve(&mut acceptor))
             .expect("client worker");
             served.expect("peer exchange");
             peer::empty(&mut acceptor).expect("no replayed requests");
@@ -129,19 +134,25 @@ fn buffered_and_scoped_timeouts_commit() {
             let mut acceptor =
                 TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
             let address = acceptor.local_addr().expect("peer address");
-            let (served, ()) = Entry(move || {
+            let (served, ()) = dope::core::platform::thread::raw::scope(move || {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)
                     .timeout(Duration::from_millis(50));
                 let request = retry::effect(flavor, address, config);
                 if scoped {
-                    request.try_scoped(|result| retry::assert_timeout(result))
+                    request.try_scoped(|result| retry::assert_timeout(result),
+                        |cause| panic!("{cause:?}"),
+                    )
                 } else {
-                    request.try_run(|result| retry::assert_timeout(result))
+                    request.try_run(|result| retry::assert_timeout(result),
+                        |cause| panic!("{cause:?}"),
+                    )
                 }
                 .expect("timed POST execution");
+            }, dope::runtime::process::STACK, |join| {
+                let result = (|| Post::Timeout.serve(&mut acceptor))();
+                (result, join.finish())
             })
-            .with(|| Post::Timeout.serve(&mut acceptor))
             .expect("client worker");
             served.expect("peer exchange");
             peer::empty(&mut acceptor).expect("no replayed requests");
@@ -154,7 +165,7 @@ fn stream_failure_commits() {
     for flavor in FLAVORS {
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = Entry(move || {
+        let (served, ()) = dope::core::platform::thread::raw::scope(move || {
             let config = Config::new(address.to_string())
                 .retry(AGGRESSIVE)
                 .timeout(Duration::from_secs(3));
@@ -173,6 +184,7 @@ fn stream_failure_commits() {
                             retry::assert_invalid_head(&mut app.app, response);
                         },
                         assert_shutdown,
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("fixed stream failure shutdown"),
                 Flavor::OnDemand => origins::Plan::new(config, 1, 1, 1)
@@ -188,13 +200,16 @@ fn stream_failure_commits() {
                             retry::assert_invalid_head(&mut app.app, response);
                         },
                         assert_shutdown,
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("on-demand stream failure shutdown"),
             }
-        })
-        .with(|| {
+        }, dope::runtime::process::STACK, |join| {
+            let result = (|| {
             Post::Reply(b"HTTP/1.1 200 OK\r\nBad Name: value\r\nContent-Length: 0\r\n\r\n")
                 .serve(&mut acceptor)
+        })();
+            (result, join.finish())
         })
         .expect("client worker");
         served.expect("peer exchange");
@@ -214,7 +229,7 @@ fn redirect_failure_commits() {
         );
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = Entry(move || {
+        let (served, ()) = dope::core::platform::thread::raw::scope(move || {
             let config = Config::new(address.to_string())
                 .retry(AGGRESSIVE)
                 .timeout(Duration::from_millis(200));
@@ -223,10 +238,14 @@ fn redirect_failure_commits() {
                     let failure = result.err().expect("redirect follow must fail");
                     assert!(failure.safety() == Safety::PossiblyCommitted);
                     assert!(matches!(failure.cause(), Error::Request(RequestError::CrossOrigin)));
-                })
+                },
+                    |cause| panic!("{cause:?}"),
+                )
                 .expect("HTTP request execution");
+        }, dope::runtime::process::STACK, |join| {
+            let result = (|| Post::Reply(response.as_bytes()).serve(&mut acceptor))();
+            (result, join.finish())
         })
-        .with(|| Post::Reply(response.as_bytes()).serve(&mut acceptor))
         .expect("client worker");
         served.expect("peer exchange");
         peer::empty(&mut acceptor).expect("no replayed requests");
@@ -238,7 +257,7 @@ fn scoped_capacity_commits() {
     for flavor in FLAVORS {
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = Entry(move || {
+        let (served, ()) = dope::core::platform::thread::raw::scope(move || {
             let config = Config::new(address.to_string())
                 .retry(AGGRESSIVE)
                 .wire_limit(4)
@@ -248,12 +267,16 @@ fn scoped_capacity_commits() {
                     let failure = result.err().expect("scoped request must fail");
                     assert!(failure.safety() == Safety::PossiblyCommitted);
                     assert!(matches!(failure.cause(), Error::Protocol(protocol::Error::BodyLimit)));
-                })
+                },
+                    |cause| panic!("{cause:?}"),
+                )
                 .expect("scoped request execution");
-        })
-        .with(|| {
+        }, dope::runtime::process::STACK, |join| {
+            let result = (|| {
             Post::Reply(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlarge")
                 .serve(&mut acceptor)
+        })();
+            (result, join.finish())
         })
         .expect("client worker");
         served.expect("peer exchange");

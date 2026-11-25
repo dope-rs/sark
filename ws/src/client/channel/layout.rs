@@ -1,6 +1,6 @@
 use std::num;
 
-use dope::{manifold::client::port, net::link::egress};
+use dope::manifold::client::port;
 
 use crate::{
     client::{self, outbound},
@@ -47,15 +47,15 @@ impl Layout {
         lanes: usize,
         entry: usize,
         bytes: usize,
-    ) -> Result<egress::Config, client::Error> {
+    ) -> Result<dope::net::link::egress::Config, client::Error> {
         let bound = self.bound(lanes, entry, bytes)?;
-        Ok(egress::Config::shared(egress::Credit::new(
-            egress::Entries::new(bound.entries.get()),
-            egress::Resident::new(bound.resident),
+        Ok(dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::new(
+            dope::net::link::egress::Entries::new(bound.entries.get()),
+            dope::net::link::egress::Resident::new(bound.resident),
         )))
     }
 
-    pub(super) fn stage(&self, lanes: usize) -> Result<port::Plan<()>, client::Error> {
+    pub(super) fn stage(&self, lanes: usize) -> Result<port::Plan<o3::buffer::storage::Shared>, client::Error> {
         let lanes = num::NonZero::<usize>::new(lanes).ok_or(client::Error::Layout(
             client::Layout::EntryZero {
                 lanes,

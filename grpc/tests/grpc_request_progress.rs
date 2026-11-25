@@ -1,143 +1,75 @@
 pub mod common;
 
-use std::{cell::Cell, num::NonZero};
-
-use common::{codec::Bytes, grpc::wire::progress::Plan};
-use sark_core::manifold::client::domain;
-use sark_grpc::{
-    Code,
-    client::{
-        call::{request, unary},
-        io::{Session as _, ingress::Session as _},
-        session::Session,
-    },
-    details::{Diagnostic, RequestError},
-    metadata::Metadata,
+use common::codec::Bytes;
+use sark_grpc::{client::{config::Limits, session::Session}, metadata::Metadata, protocol::section};
+use sark_h2::{
+    ServerRole, client,
+    conn::{config::{Config, Settings}, machine::Connection},
+    frame::{layout::Header, numbers::{Increment, Type}, payload::{Payload, WindowUpdate}},
+    stream::Id,
 };
-use sark_h2::stream;
-
-#[test]
-fn rejects_initial_count() {
-    for raw in [true, false] {
-        let attempts = Cell::new(0);
-        let plan = Plan::new(&[7], &attempts, false).expect("carrier plan");
-        Session::with(plan, |mut client| {
-            let owners = client.owner_cap();
-            let status = if raw {
-                unary::Session::start_raw(&mut client, b"/svc/Call", None, &Metadata::new(), b"x")
-            } else {
-                unary::Session::try_start(
-                    &mut client,
-                    b"/svc/Call",
-                    None,
-                    &Metadata::new(),
-                    &mut Bytes,
-                    &b"x".to_vec(),
-                )
-                .into_result()
-            }
-            .err()
-            .expect("six bytes cannot accept seven");
-            let (required, capacity) = if raw { (2, 1) } else { (7, 6) };
-            let expected = (NonZero::new(required).expect("nonzero count"), capacity);
-            assert!(matches!(
-                Diagnostic::from(&status),
-                Diagnostic::RequestProgress(domain::Failure::Turn(RequestError::Progress(error)))
-                    if error.into_parts() == expected
-            ));
-            assert_eq!(status.code(), Code::Internal);
-            assert_eq!(client.owner_cap(), owners);
-        })
-        .expect("session");
-        assert_eq!(attempts.get(), 1);
-    }
-}
-
-#[test]
-fn rejects_end_count() {
-    let attempts = Cell::new(0);
-    let plan = Plan::new(&[1], &attempts, false).expect("carrier plan");
-    Session::with(plan, |mut client| {
-        let stream =
-            request::Session::open(&mut client, b"/progress/write", None, &Metadata::new())
-                .expect("request");
-        let status = request::Session::finish(&mut client, stream)
-            .err()
-            .expect("empty END cannot accept one");
-        assert!(matches!(
-            Diagnostic::from(&status),
-            Diagnostic::RequestProgress(domain::Failure::Turn(RequestError::Progress(error)))
-                if error.into_parts() == (NonZero::<usize>::MIN, 0)
-        ));
-        assert_eq!(status.code(), Code::Internal);
-        let next = request::Session::open(&mut client, b"/progress/write", None, &Metadata::new())
-            .expect("call slot released");
-        request::Session::cancel(&mut client, next);
-    })
-    .expect("session");
-    assert_eq!(attempts.get(), 1);
-}
-
-#[test]
-fn rejects_resumed_count() {
-    for stale in [false, true] {
-        let attempts = Cell::new(0);
-        let plan = Plan::new(&[1, usize::MAX], &attempts, stale).expect("carrier plan");
-        Session::with(plan, |mut client| {
-            let owners = client.owner_cap();
-            let call = unary::Session::try_start(
-                &mut client,
-                b"/svc/Call",
-                None,
-                &Metadata::new(),
-                &mut Bytes,
-                &b"x".to_vec(),
-            )
-            .into_result()
-            .expect("one admitted byte");
-            let status = client.resume().expect_err("overflowing carrier count");
-            assert_eq!(status.code(), Code::Internal);
-            if stale {
-                assert!(matches!(
-                    Diagnostic::from(&status),
-                    Diagnostic::RequestProgress(domain::Failure::Settle {
-                        terminal: RequestError::Progress(error),
-                        error: key,
-                    }) if error.into_parts() == (NonZero::<usize>::MAX, 5)
-                        && key.id() == stream::Id::FIRST_CLIENT
-                ));
-            } else {
-                assert!(matches!(
-                    Diagnostic::from(&status),
-                    Diagnostic::RequestProgress(domain::Failure::Turn(RequestError::Progress(error)))
-                        if error.into_parts() == (NonZero::<usize>::MAX, 5)
-                ));
-            }
-            assert_eq!(client.owner_cap(), owners);
-            unary::Session::cancel(&mut client, call);
-        })
-        .expect("session");
-        assert_eq!(attempts.get(), 2);
-    }
-}
+use sark_core::manifold::client::io::Output;
 
 #[test]
 fn preserves_partial_writes() {
-    for written in [&[1, 0, 6][..], &[6, 1][..]] {
-        let attempts = Cell::new(0);
-        let plan = Plan::new(written, &attempts, false).expect("carrier plan");
-        Session::with(plan, |mut client| {
-            let owners = client.owner_cap();
-            let call =
-                unary::Session::start_raw(&mut client, b"/svc/Call", None, &Metadata::new(), b"xy")
-                    .expect("partial request");
-            for _ in &written[1..] {
-                client.resume().expect("admitted remaining bytes");
-            }
-            assert_eq!(client.owner_cap(), owners);
-            unary::Session::cancel(&mut client, call);
-        })
-        .expect("session");
-        assert_eq!(attempts.get(), written.len());
+    for first in [1, 6] {
+        for raw in [false, true] {
+            let server = Connection::<ServerRole>::with_config(Config {
+                local_settings: Settings { initial_window_size: first, ..Settings::DEFAULT },
+                ..Config::default()
+            }).expect("peer window");
+            let plan = client::Plan::<section::Plan>::new(Limits::default().calls()).expect("H2 plan");
+            Session::with(plan, |mut client| {
+                client.drain(usize::MAX).expect("client preface");
+                client.ingest(server.output().first()).expect("peer SETTINGS");
+                client.drain(usize::MAX).expect("SETTINGS acknowledgement");
+                let owners = client.owner_cap();
+                let call = if raw {
+                    client.start_raw(b"/svc/Call", None, &Metadata::new(), b"xy").expect("borrowed request")
+                } else {
+                    client.try_start(b"/svc/Call", None, &Metadata::new(), &mut Bytes, &b"xy".to_vec())
+                        .into_result().expect("encoded request")
+                };
+                let mut received = Vec::new();
+                for expected in [first as usize, 7] {
+                    let mut wire = Vec::new();
+                    let mut prefix = [0; 64 * 1024];
+                    loop {
+                        let (output, driven) = client.take_write(&mut prefix).expect("H2 output");
+                        driven.expect("bounded call progress");
+                        match output {
+                            Output::Buffered(0) => break,
+                            Output::Buffered(len) => wire.extend_from_slice(&prefix[..len]),
+                            Output::Split { prefix_len, body } => {
+                                wire.extend_from_slice(&prefix[..prefix_len]);
+                                wire.extend_from_slice(body.as_slice());
+                            }
+                        }
+                    }
+                    let mut offset = 0;
+                    while offset < wire.len() {
+                        let header = Header::parse(&wire[offset..]).expect("complete H2 header");
+                        let start = offset + 9;
+                        offset = start + header.length.into_usize();
+                        if header.kind == Type::Data {
+                            received.extend_from_slice(&wire[start..offset]);
+                        }
+                    }
+                    assert_eq!(received.len(), expected);
+                    if expected != 7 {
+                        assert_eq!(client.owner_cap(), owners - 1);
+                        let mut update = Vec::new();
+                        Payload::WindowUpdate(WindowUpdate {
+                            stream_id: Id::FIRST_CLIENT,
+                            increment: Increment::new(7 - first).expect("remaining payload"),
+                        }).encode(&mut update).expect("window update");
+                        client.ingest(&update).expect("resume the same pending request");
+                    }
+                }
+                assert_eq!(received, b"\0\0\0\0\x02xy");
+                assert_eq!(client.owner_cap(), owners);
+                client.cancel_unary(call);
+            }).expect("client session");
+        }
     }
 }

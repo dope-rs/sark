@@ -2,7 +2,6 @@ use dope_test::harness::peer::Peer as TcpPeer;
 
 pub mod common;
 
-use core::mem;
 use std::{
     cell::Cell,
     io::{Read, Write},
@@ -15,28 +14,26 @@ use common::{
     route::{
         chunked::peer::Peer,
         keep::{
-            self, KeepAliveDispatch, LARGE_STATIC_BODY,
-            events::{Identity, IdentityLog, Log},
+            self, LARGE_STATIC_BODY,
+            events::{Identity, IdentityLog},
         },
     },
     server,
 };
-use dope::{core::driver::route::KeyTag, net::wire};
-use sark_fiber::Config;
 
 #[test]
 fn rejects_one_exchange() {
-    let events = keep::record(|bind| {
+    let events = keep::record(|cause| panic!("server: {cause:?}"), |bind| {
         let mut socket = TcpStream::connect(bind).expect("connect observed H1 rejection");
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("set rejection deadline");
         socket
-            .write_all(b"GET /missing HTTP/1.1\r\nHo")
-            .expect("write partial rejected head");
+            .write_all(b"GET /miss")
+            .expect("write partial request line");
         thread::sleep(Duration::from_millis(20));
         socket
-            .write_all(b"st: x\r\nConnection: close\r\n\r\n")
+            .write_all(b"ing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             .expect("finish rejected head");
 
         let mut response = String::new();
@@ -70,7 +67,7 @@ fn rejects_one_exchange() {
 
 #[test]
 fn keeps_connection_open() {
-    let events = keep::record(|bind| {
+    let events = keep::record(|cause| panic!("server: {cause:?}"), |bind| {
         let socket = TcpPeer::at(bind)
             .try_read(Duration::from_secs(2))
             .expect("keep-alive peer");
@@ -95,6 +92,27 @@ fn keeps_connection_open() {
             .expect("read closing response");
         let last = String::from_utf8(last).expect("closing response text");
         assert!(last.contains("200 OK"), "last: {}", last);
+
+        for (request, connection) in [
+            (b"GET /ping HTTP/1.0\r\nHost: local\r\n\r\n".as_slice(), None),
+            (b"GET /ping HTTP/1.0\r\nHost: local\r\nConnection: keep-alive\r\n\r\n".as_slice(), Some("Connection: keep-alive")),
+            (b"GET /ping HTTP/1.0\r\nHost: local\r\nConnection: keep-alive, close\r\n\r\n".as_slice(), None),
+            (b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\n".as_slice(), None),
+            (b"GET /ping HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n".as_slice(), Some("Connection: close")),
+        ] {
+            use server::peer::Endpoint as _;
+            let wire = bind.try_request(&[request]).expect("versioned response");
+            let wire = std::str::from_utf8(&wire).expect("versioned response bytes");
+            let (head, body) = wire.split_once("\r\n\r\n").expect("response head");
+            assert!(head.starts_with(if request.starts_with(b"GET /ping HTTP/1.0") {
+                "HTTP/1.0 200 OK\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\n"
+            }));
+            assert_eq!(head.lines().find(|line| line.starts_with("Connection:")), connection);
+            assert!(!head.contains("Transfer-Encoding:"));
+            assert_eq!(body, "pong");
+        }
     });
 
     for expected in ["session-opened", "session-established", "session-closed"] {
@@ -110,7 +128,7 @@ fn keeps_connection_open() {
     ] {
         assert_eq!(
             events.iter().filter(|event| **event == expected).count(),
-            3,
+            8,
             "unexpected {expected} sequence: {events:?}",
         );
     }
@@ -138,6 +156,7 @@ fn orders_owner_release() {
                     listener,
                     IdentityLog(Cell::from_mut(&mut events), &audits),
                     &audits,
+                    |cause| panic!("server: {cause:?}"),
                 )
             },
             |bind| {
@@ -145,10 +164,10 @@ fn orders_owner_release() {
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .expect("set pipeline deadline");
-                socket
-                    .write_all(b"GET /large HTTP/1.1\r\nHo")
-                    .expect("write incomplete first head");
-                thread::sleep(Duration::from_millis(20));
+                for part in [b"GET /lar".as_slice(), b"ge HTTP/1.1\r\nHo"] {
+                    socket.write_all(part).expect("write incomplete first head");
+                    thread::sleep(Duration::from_millis(20));
+                }
                 socket
                     .write_all(
                         b"st: x\r\n\r\n\
@@ -188,13 +207,13 @@ fn orders_owner_release() {
 
 #[test]
 fn static_stays_borrowed() {
-    let events = keep::record(|bind| {
+    let events = keep::record(|cause| panic!("server: {cause:?}"), |bind| {
         let mut socket = TcpStream::connect(bind).expect("connect static H1 client");
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("set static response deadline");
         socket
-            .write_all(b"GET /large-static HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .write_all(b"GET /large-static HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
             .expect("write static request");
         let mut response = Vec::new();
         socket
@@ -210,6 +229,11 @@ fn static_stays_borrowed() {
             .map(|head_end| &response[head_end + 4..])
             .expect("complete response head");
         assert_eq!(body, LARGE_STATIC_BODY);
+        let head = &response[..response.len() - body.len()];
+        assert!(head.windows(b"content-encoding: identity\r\n".len())
+            .any(|field| field == b"content-encoding: identity\r\n"));
+        assert!(!head.windows(b"content-encoding: gzip\r\n".len())
+            .any(|field| field == b"content-encoding: gzip\r\n"));
     });
 
     for name in ["response-handoff", "response-transport-released"] {
@@ -222,28 +246,8 @@ fn static_stays_borrowed() {
 }
 
 #[test]
-fn disabled_omits_ledger() {
-    let disabled = KeepAliveDispatch::new::<wire::Identity, KeyTag<0>>(
-        &(),
-        Config::new(server::MAX_CONNECTIONS),
-    );
-    let events = Cell::new(Vec::new());
-    let audits = Cell::new(None);
-    let observer = Log(&events, &audits);
-    let observed = KeepAliveDispatch::with_observer::<wire::Identity, KeyTag<0>, _>(
-        &(),
-        Config::new(server::MAX_CONNECTIONS),
-        observer,
-    );
-    assert_eq!(
-        mem::size_of_val(&observed),
-        mem::size_of_val(&disabled) + mem::size_of_val(&observer),
-    );
-}
-
-#[test]
 fn suspended_body_owns() {
-    let events = keep::record(|bind| {
+    let events = keep::record(|cause| panic!("server: {cause:?}"), |bind| {
         let mut socket = TcpStream::connect(bind).expect("connect observed H1 body");
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))

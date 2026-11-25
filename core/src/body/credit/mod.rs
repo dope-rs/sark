@@ -13,6 +13,11 @@ pub trait Origin: Seal + Copy {}
 impl Origin for raw::Stored {}
 impl<'id> Origin for region::Identity<'id> {}
 
+pub struct Loan<T, O: Origin> {
+    pub(in crate::body) value: T,
+    pub(in crate::body) origin: O,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Amount {
     bytes: usize,
@@ -257,19 +262,6 @@ pub enum Discard<O: Origin = raw::Stored> {
     Rejected { release: Release<O>, error: Error },
 }
 
-impl<O: Origin> Discard<O> {
-    /// Abandons rejected credit and returns its original settlement error.
-    pub fn abandon<E: Evidence>(self, evidence: E) -> Result<(), Error> {
-        match self {
-            Self::Applied => Ok(()),
-            Self::Rejected { release, error } => {
-                release.discard(evidence);
-                Err(error)
-            }
-        }
-    }
-}
-
 impl<O: Origin> Release<O> {
     pub(in crate::body) const fn new(amount: Amount, origin: O) -> Self {
         Self {
@@ -295,6 +287,21 @@ impl<O: Origin> Release<O> {
         let freed = change.commit();
         evidence.released(freed, Disposition::Discarded);
         Discard::Applied
+    }
+
+    /// Abandons rejected credit and returns its original settlement error.
+    pub fn try_abandon<E: Evidence>(
+        self,
+        ledger: &mut raw::Ledger<'_, O>,
+        mut evidence: E,
+    ) -> Result<(), Error> {
+        match self.try_discard(ledger, &mut evidence) {
+            Discard::Applied => Ok(()),
+            Discard::Rejected { release, error } => {
+                release.discard(evidence);
+                Err(error)
+            }
+        }
     }
 
     /// Records abandonment when the connection ledger can no longer be settled.

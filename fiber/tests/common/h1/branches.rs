@@ -1,8 +1,7 @@
-use o3::buffer::write::Slice;
+use o3::buffer::{resident, segments::Shape, write::Slice};
 use std::{cell::Cell, marker::PhantomData};
 
 use sark_core::duplex;
-use sark_http::payload::owned;
 
 use crate::common::h1::Connect;
 
@@ -42,7 +41,7 @@ pub struct Session<'a> {
 impl<'d> duplex::Session<'d> for Session<'_> {
     fn receive(
         &mut self,
-        _: owned::Segments<'d>,
+        _: Shape<resident::Shared<'d>>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {
@@ -59,8 +58,8 @@ impl<'d> duplex::Session<'d> for Session<'_> {
     }
 }
 
-#[sark_fiber::duplex(pub)]
-fn open<'state, 'a, 'driver, C>(
+#[sark_fiber::duplex]
+pub fn open<'state, 'a, 'driver, C>(
     _: Connect,
     state: &'state State<'a, 'driver, C>,
 ) -> C::Session<'state>

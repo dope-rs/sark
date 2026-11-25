@@ -38,7 +38,7 @@ impl<'source, 'a, 'd> Plan<'source, 'a, 'd> {
                             Ok(owner) => owner.into(),
                             Err(owner) => owner,
                         };
-                        if let Some(owner) = owner.scope() {
+                        if let Some(owner) = owner.get_ref().scope() {
                             Self::add(owner.len(), Part::Body, &mut bytes, &mut parts)?;
                         }
                         front = source.body.segments.try_insert(owner).map_err(|rejected| {

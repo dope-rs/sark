@@ -14,7 +14,7 @@ pub use date::Date;
 pub use parts::Parts;
 pub use server::Server;
 
-use core::{convert::Infallible, marker::PhantomData};
+use core::convert::Infallible;
 
 use o3::buffer::{
     self,
@@ -22,86 +22,74 @@ use o3::buffer::{
     write,
 };
 
-use crate::h1::head::{Limit, ParseError, field, response};
+use crate::h1::head::{Limit, ParseError, field};
 use crate::payload::response::Method;
 
-/// Append-only input retaining the identity of one response parser.
-pub struct State<'id, S> {
+pub struct State<S> {
     source: S,
-    brand: PhantomData<*mut &'id ()>,
+    inner: raw::State,
 }
 
-/// Progress tied to one input owner; failures consume it without replaying fields.
-pub struct Progress<'id> {
-    inner: response::raw::State,
-    brand: PhantomData<*mut &'id ()>,
+pub struct Progress<'a> {
+    source: &'a [u8],
+    inner: &'a mut raw::State,
 }
 
-impl<S> State<'_, S> {
-    pub fn with<R>(
-        source: S,
-        request: Method,
-        limit: Limit,
-        run: impl for<'id> FnOnce(State<'id, S>, Progress<'id>) -> R,
-    ) -> R {
-        let brand = PhantomData;
-        run(
-            State { source, brand },
-            Progress {
-                inner: response::raw::State::new(request, limit),
-                brand,
-            },
-        )
+impl<S> State<S> {
+    pub fn new(source: S, request: Method, limit: Limit) -> Self {
+        Self {
+            source,
+            inner: raw::State::new(request, limit),
+        }
     }
 
-    /// Releases the source, leaving no owner that can resume this parser.
     pub fn into_inner(self) -> S {
         self.source
     }
 }
 
-impl<'id, S: buffer::raw::Source> State<'id, S> {
-    /// Borrows the retained source without permitting exclusive mutation.
+impl<S: buffer::raw::Source> State<S> {
     pub fn source(&self) -> &S {
         &self.source
     }
-}
 
-impl<'id> Progress<'id> {
-    /// Parses appended bytes, retaining field and error borrows on their input owner.
-    pub fn advance<'owner, S: buffer::raw::Source, E>(
-        self,
-        source: &'owner State<'id, S>,
-        sink: impl FnMut(field::Entry<'owner>) -> Result<(), E>,
-    ) -> Result<(Self, Option<Parts>), ParseError<E>> {
-        // SAFETY: this invariant identity admits only its retained source; all source
-        // transitions preserve the exact prefix, and shared access prevents mutation.
-        let (inner, parts) = unsafe { self.inner.advance_from(source.as_ref(), sink) }?;
-        Ok((Self { inner, ..self }, parts))
-    }
-
-    /// Advances validation without emitting parsed field entries.
-    pub fn scan<S: buffer::raw::Source>(
-        self,
-        source: &State<'id, S>,
-    ) -> Result<(Self, Option<Parts>), ParseError<Infallible>> {
-        self.advance(source, |_| Ok(()))
+    pub fn progress(&mut self) -> Progress<'_> {
+        Progress {
+            source: self.source.as_ref(),
+            inner: &mut self.inner,
+        }
     }
 }
 
-impl<S: buffer::raw::Source> AsRef<[u8]> for State<'_, S> {
+impl<'a> Progress<'a> {
+    pub fn read<E>(&mut self) -> Result<Option<field::Entry<'a>>, ParseError<E>> {
+        // SAFETY: this loan keeps the same append-only source unchanged.
+        unsafe { self.inner.read_from(self.source) }
+    }
+
+    pub fn parts(&self) -> Option<Parts> {
+        self.inner.parts()
+    }
+
+    pub fn scan(mut self) -> Result<Option<Parts>, ParseError<Infallible>> {
+        while self.read::<Infallible>()?.is_some() {}
+        Ok(self.parts())
+    }
+}
+
+impl<S: buffer::raw::Source> AsRef<[u8]> for State<S> {
     fn as_ref(&self) -> &[u8] {
         self.source.as_ref()
     }
 }
 
-impl<S: buffer::raw::Source + write::Sink> State<'_, S> {
+impl<S: buffer::raw::Source + write::Sink> State<S> {
     pub fn try_extend(&mut self, bytes: &[u8]) -> Result<(), S::Error> {
         self.source.write_slice(bytes)
     }
 }
 
-impl<'d> State<'_, staging::Buf<'d>> {
+impl<'d> State<staging::Buf<'d>> {
     pub fn try_reserve(&mut self, target: usize) -> Result<(), reserve::Error> {
         self.source.try_reserve(target)
     }
@@ -111,7 +99,4 @@ impl<'d> State<'_, staging::Buf<'d>> {
     }
 }
 
-const _: () = {
-    assert!(core::mem::size_of::<State<'static, ()>>() == 0);
-    assert!(core::mem::size_of::<Progress<'static>>() <= 104);
-};
+const _: () = assert!(core::mem::size_of::<State<()>>() <= 104);

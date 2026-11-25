@@ -1,10 +1,10 @@
-use std::{convert::Infallible, fmt, net, time};
+use std::{ fmt, net, time};
 
 use dope::{
     core::{
         BranchError,
         driver::{
-            life::recovery::{self, Recovery},
+            life::{creation, domain as generation},
             route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn},
             settings::{self, claim::Needs, errors},
         },
@@ -15,7 +15,7 @@ use dope::{
     },
     manifold::{app::receive, network::listener::config},
     net::tcp,
-    runtime::shutdown::ReadySource,
+    runtime::{executor::session::Completion, shutdown::ReadySource},
 };
 use dope_test::{
     harness::{observe::VecCellExt as _, server::Pair},
@@ -24,21 +24,30 @@ use dope_test::{
 use sark_fiber::{Config, server::Serve};
 use sark_h1::server::{listener, run};
 
-pub fn recover(failure: Recovery<'_, '_>) -> Infallible {
-    failure.abort()
-}
 
-pub fn reporting(reports: &mut Reports<1>) -> impl recovery::Observe + '_ {
-    recovery::Policy::new(move |event| reports.push(event), recover)
+pub fn reporting(reports: &mut Reports<1>) -> impl FnMut(dope::core::io::Reclaimed) + '_ {
+    move |event| reports.push(event)
 }
 
 pub fn completed<I: fmt::Debug, O, T, Q>(
-    result: &Result<T, run::RunError<'_, Infallible, I, O, T, Q>>,
+    result: &sark_fiber::server::Outcome<'_, I, O, T, Q>,
 ) {
-    result
-        .as_ref()
-        .map_err(run::RunError::cause)
-        .expect("server");
+    use dope::runtime::topology::lending;
+    match result {
+        Ok(Ok(output)) => { output.as_ref().expect("server execution"); }
+        Ok(Err(lending::Error::Build(cause))) => {
+            Err::<(), _>(cause).expect("server construction");
+        }
+        Ok(Err(lending::Error::Run(cause))) => {
+            Err::<(), _>(cause.cause()).expect("server session");
+        }
+        Err(BranchError::First(error)) => {
+            Err::<(), _>(error.cause.kind()).expect("server creation");
+        }
+        Err(BranchError::Second(error)) => {
+            Err::<(), _>(error.cause()).expect("server retirement");
+        }
+    }
 }
 
 pub fn reclaimed(reports: &Reports<1>) {
@@ -71,14 +80,15 @@ where
     A: Serve<S, Input = receive::Coupled, Config = Config>,
 {
     let mut reports = Plan::try_reports(&plan).map_err(BranchError::Second)?;
-    A::serve(
-        plan.with_bound(listener),
-        context,
-        state,
-        Config::new(tasks),
-        reporting(&mut reports),
-        |result| completed(&result),
+    let mut attempt = creation::Attempt::new();
+    let mut teardown = generation::Teardown::default();
+    let mut completion = Completion::new();
+    let result = A::serve(
+        plan.with_bound(listener), context, state, Config::new(tasks),
+        &mut attempt, &mut teardown, &mut completion, reporting(&mut reports),
     )?;
+    completed(&result);
+    drop(result);
     reclaimed(&reports);
     Ok(())
 }
@@ -166,7 +176,8 @@ pub mod h3;
 
 use std::cell::Cell;
 
-use dope::{manifold::network::listener::conn::Id, net::wire};
+use dope::manifold::network::listener::conn::Id;
+use dope::manifold::network::wire;
 use dope_tls::tls::{self, roles};
 use sark_h1::server::listener::failure;
 use wire::{open, terminal};

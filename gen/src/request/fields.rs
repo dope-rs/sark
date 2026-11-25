@@ -18,6 +18,7 @@ fn is_only(attrs: &[syn::Attribute], name: &str) -> bool {
             "query",
             "path",
             "raw_body",
+            "ascii_u64_body",
             "body_len",
             "authority",
         ]
@@ -174,7 +175,7 @@ impl Fields {
         named: &mut syn::FieldsNamed,
         body: bodies::Plan,
     ) -> syn::Result<Self> {
-        let [v_heads, v_params, v_auth] = ["headers", "params", "__sark_authority"].map(local);
+        let [v_params, v_auth] = ["params", "__sark_authority"].map(local);
         named.named.iter().try_for_each(|field| {
             if !is_only(&field.attrs, "authority") {
                 return Ok(());
@@ -198,6 +199,13 @@ impl Fields {
                             syn::Error::new_spanned(&*field, "named field required")
                         })?,
                         &mut field.ty,
+                    )
+                } else if is_only(&field.attrs, "ascii_u64_body") {
+                    body.try_ascii_u64(
+                        field.ident.clone().ok_or_else(|| {
+                            syn::Error::new_spanned(&*field, "named field required")
+                        })?,
+                        &field.ty,
                     )
                 } else if is_only(&field.attrs, "body_len") {
                     body.try_len(
@@ -247,6 +255,7 @@ impl Fields {
                 ));
             }
             let raw = contains(&field.attrs, "raw_body");
+            let ascii_u64 = contains(&field.attrs, "ascii_u64_body");
             let len = contains(&field.attrs, "body_len");
             let auth = contains(&field.attrs, "authority");
             let kinds = [
@@ -254,6 +263,7 @@ impl Fields {
                 query.is_some(),
                 path.is_some(),
                 raw,
+                ascii_u64,
                 len,
                 auth,
             ]
@@ -288,7 +298,6 @@ impl Fields {
                     default,
                     ty: field.ty.clone(),
                 });
-                init.push(quote::quote!(#ident: #v_heads.#ident));
             } else if let Some(FieldAttr {
                 name: query,
                 default,
@@ -309,7 +318,6 @@ impl Fields {
                     default,
                     ty: field.ty.clone(),
                 });
-                init.push(quote::quote!(#ident: #v_heads.#ident));
             } else if let Some(path) = path {
                 paths.push(Path {
                     ident: ident.clone(),
@@ -317,7 +325,7 @@ impl Fields {
                     ty: field.ty.clone(),
                 });
                 init.push(quote::quote!(#ident: #v_params.#ident));
-            } else if raw || len {
+            } else if raw || ascii_u64 || len {
             } else if auth {
                 if let Some((_, first)) = &peer {
                     let mut error = syn::Error::new_spanned(
@@ -368,6 +376,7 @@ impl Fields {
                     && !attr.path().is_ident("query")
                     && !attr.path().is_ident("path")
                     && !attr.path().is_ident("raw_body")
+                    && !attr.path().is_ident("ascii_u64_body")
                     && !attr.path().is_ident("body_len")
                     && !attr.path().is_ident("authority")
             });

@@ -4,7 +4,7 @@ use o3::buffer::{storage, write::Slice};
 use sark_http::payload::response::encoded::Plan;
 use sark_json::{
     parsing,
-    writing::{Body, TrySize, Writer},
+    writing::{Body, TrySize, Write as _},
 };
 
 use crate::common::encode::*;
@@ -13,7 +13,7 @@ use crate::common::encode::*;
 fn escapes_adjacent() {
     let (value, expected) = ADJACENT;
     let mut out = Vec::new();
-    assert!(Writer::new(&mut out).put_str(value).is_continue());
+    assert!(out.put_str(value).is_ok());
     assert_eq!(out, expected);
     assert_eq!(value.try_size().expect("size"), out.len());
 }

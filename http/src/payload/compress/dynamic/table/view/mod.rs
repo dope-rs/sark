@@ -1,10 +1,12 @@
 use mode::Private as _;
+use crate::field::metadata::map::record;
 use o3::depot::map::compact;
 use table::ring;
 
 use crate::payload::compress::dynamic::{
     Field,
-    index::Key,
+    hash,
+    index::{self, Key},
     mode, table,
     table::{
         Memory, Parts,
@@ -15,6 +17,7 @@ use crate::payload::compress::dynamic::{
 
 pub(super) mod entry;
 
+#[derive(Clone, Copy)]
 pub struct View<'a, M: mode::Kind> {
     memory: Memory<'a, M>,
 }
@@ -83,8 +86,33 @@ impl<'a, M: mode::Kind> View<'a, M> {
 }
 
 impl<'a> View<'a, mode::Direct> {
-    pub fn search(self) -> table::Search<'a> {
-        table::Search::new(self)
+    pub fn get(self, name: &[u8], value: &[u8]) -> record::Match<usize> {
+        let state = self.state();
+        let probe = state.hash.probe(record::Entry::new(name, value));
+        let retained = state.entries.len();
+        let exact = self.exact(probe, retained).min();
+        let name = match exact {
+            Some(index) => Some(index),
+            None => self.needle(probe.needle(), retained).min(),
+        };
+        record::Match { exact, name }
+    }
+
+    pub(in crate::payload::compress::dynamic::table) fn exact<'field>(
+        self, probe: hash::Probe<'field>, retained: usize,
+    ) -> impl Iterator<Item = usize> + use<'a, 'field> {
+        let field = probe.field();
+        index::Search::new(self.lookup(Key::Exact), probe.digest().exact(),
+            [field.name, field.value], retained)
+    }
+
+    pub(in crate::payload::compress::dynamic::table) fn needle<'field>(
+        self, needle: hash::Needle<'field>, retained: usize,
+    ) -> impl Iterator<Item = usize> + use<'a, 'field> {
+        index::Search::new(
+            self.lookup(Key::Name), needle.hash(),
+            [needle.name()], retained,
+        )
     }
 
     pub(super) fn lookup(self, key: Key) -> Lookup<'a> {
@@ -100,14 +128,6 @@ impl View<'_, mode::Staged> {
         ))
     }
 }
-
-impl<M: mode::Kind> Clone for View<'_, M> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<M: mode::Kind> Copy for View<'_, M> {}
 
 const _: () = {
     assert!(core::mem::size_of::<View<'static, mode::Direct>>() == core::mem::size_of::<usize>());

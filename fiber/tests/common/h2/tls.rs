@@ -70,8 +70,8 @@ pub struct Reply<'d> {
     body: fixed::Body<'d>,
 }
 
-#[sark_fiber::handler(pub)]
-async fn shared(request: super::apps::DuplexReq, state: &State) -> Reply<'d> {
+#[sark_fiber::handler]
+pub async fn shared(request: super::apps::DuplexReq, state: &State) -> Reply<'d> {
     if !request.marker.is_empty() {
         drop(request);
         dope_fiber::abi::poll_fn(|_| std::task::Poll::<()>::Pending).await;
@@ -84,8 +84,8 @@ async fn shared(request: super::apps::DuplexReq, state: &State) -> Reply<'d> {
     }
 }
 
-#[sark_fiber::duplex(pub)]
-fn half_close(
+#[sark_fiber::duplex]
+pub fn half_close(
     _: crate::common::route::body::tunnels::Connect,
     state: &State,
 ) -> super::apps::DuplexEcho {
@@ -192,7 +192,12 @@ impl output::StreamFn for Rpc {
         let count = match request.head.metadata().values(b"x-count").next() {
             Some(b"3") => 3,
             Some(b"0") => 0,
-            _ => panic!("unexpected stream count"),
+            _ => {
+                return output::Response {
+                    status: Status::from_code(GrpcCode::InvalidArgument),
+                    ..output::Response::new(iter::repeat(()).take(0))
+                };
+            }
         };
         output::Response::new(iter::repeat(()).take(count))
     }

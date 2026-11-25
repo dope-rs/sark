@@ -12,7 +12,7 @@ use sark_grpc::{
     Code,
     message::Compression,
     metadata::Metadata,
-    protocol::Block,
+    protocol::request,
     server::config::{Input, Limits},
 };
 use sark_h2::{
@@ -35,8 +35,7 @@ fn cancel_and_reuse() {
                     Join,
                     context,
                     listener,
-                    common::recover,
-                    |result| result.expect("gRPC runtime"),
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("server bank");
             assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
@@ -44,7 +43,8 @@ fn cancel_and_reuse() {
         },
         |address| {
             let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
-            let headers = Block::request(b"/input/all", None, &Metadata::new())
+            let metadata = Metadata::new();
+            let headers = request::Fields::new(b"/input/all", None, &metadata)
                 .expect("buffered request");
             let pending = peer
                 .client

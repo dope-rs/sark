@@ -1,6 +1,10 @@
 pub mod common;
 
-use std::cell::Cell;
+use std::{cell::Cell, mem::MaybeUninit, num::NonZero};
+
+use dope::core::driver::{self, schedule::ready::task::owner, settings};
+use dope_test::scope::{Driver, Run};
+use o3::mem::slot;
 
 use common::{
     atomic::{Setup, content::Body},
@@ -12,7 +16,7 @@ use common::{
     },
 };
 use dope_quic::wire::{stream::Id, varint::VarInt};
-use sark_core::manifold::stream::Boundary;
+use sark_core::manifold::{stream::Boundary, task::response::Destination as _};
 use sark_h3::{
     conn::{
         Connection, Error,
@@ -20,7 +24,7 @@ use sark_h3::{
         io::{Receive, Send},
     },
     frame::{Payload, TYPE_DATA, TYPE_PUSH_PROMISE},
-    manifold::encoder::Encoder,
+    manifold::encoder::{Done, Encoder},
     stream::Target,
 };
 use sark_http::{
@@ -29,7 +33,7 @@ use sark_http::{
         fixed,
         response::{
             Body as _, Method,
-            dispatch::{Accept, Sink},
+            dispatch::{self, Transaction as _},
             status::Code,
         },
     },
@@ -37,44 +41,58 @@ use sark_http::{
 
 #[test]
 fn suppress_content() {
-    for (method, status, kinds) in [
-        (Method::Head, Code::OK, 0..5),
-        (Method::Other, Code::NO_CONTENT, 0..5),
-        (Method::Other, Code::NOT_MODIFIED, 0..5),
-        (Method::Other, Code::RESET_CONTENT, 0..5),
-        (Method::Other, Code::OK, 5..6),
-    ] {
-        for kind in kinds {
-            let mut conn = Connection::with_role(Role::Server).expect("server");
-            let calls = Cell::new(0);
-            let encoder = Encoder::new(&mut conn, Target::new(Id::ZERO), method);
-            let result = match kind {
-                0 => Accept::fixed(encoder, status, (), b"body".to_vec()),
-                1 => Accept::statics(encoder, status, (), fixed::Body::new(b"body")),
-                2 => Accept::encoded::<true>(encoder, status, (), Body(&calls)),
-                3 => Accept::encoded::<false>(encoder, status, (), Body(&calls)),
-                _ => Sink::stream(encoder, status, (), (kind == 4).then_some(Body(&calls))).map(
-                    |(head, body)| {
-                        assert!(body.is_none());
-                        head
-                    },
-                ),
-            };
-            result.ok().expect("prepare").finish().expect("commit");
-            assert_eq!(
-                calls.get(),
-                0,
-                "suppressed body is never measured or encoded"
+    Driver::new(settings::Config::default()).run(
+        (),
+        Run::new(|_, mut session| {
+            let driver = session.driver();
+            let binding = driver::Binding::new(
+                driver.driver_ref().timer(), owner::Capacity::new(NonZero::<u32>::MIN),
             );
-            let write = conn.events().poll_write().expect("write").expect("headers");
-            assert_eq!(write.boundary(), Boundary::End);
-            let wire = write.into_bytes();
-            let (frame, used) = Payload::parse(&wire, usize::MAX).expect("response frame");
-            assert!(matches!(frame, Payload::Headers(_)));
-            assert_eq!(used, wire.len());
-            assert!(conn.events().poll_write().expect("drained").is_none());
-        }
-    }
+            let sequence = sark_http::request::Seq::new(binding.sequence());
+            for (method, status, kinds) in [
+                (Method::Head, Code::OK, 0..5),
+                (Method::Other, Code::NO_CONTENT, 0..5),
+                (Method::Other, Code::NOT_MODIFIED, 0..5),
+                (Method::Other, Code::RESET_CONTENT, 0..5),
+                (Method::Other, Code::OK, 5..6),
+            ] {
+                for kind in kinds {
+                    let mut conn = Connection::with_role(Role::Server).expect("server");
+                    let calls = Cell::new(0);
+                    let encoder = Encoder::new(&mut conn, Target::new(Id::ZERO), method);
+                    let result = match kind {
+                        0 => encoder.ready(None).fixed(status, (), b"body".to_vec()).map(Done::finish),
+                        1 => encoder.ready(None).statics(status, (), fixed::Body::new(b"body")).map(Done::finish),
+                        2 => encoder.ready(None).encoded::<true>(status, (), Body(&calls)).map(Done::finish),
+                        3 => encoder.ready(None).encoded::<false>(status, (), Body(&calls)).map(Done::finish),
+                        _ => {
+                            let mut stream = MaybeUninit::uninit();
+                            let (result, source) = encoder.consume::<(), _, sark_core::route::Reject>(
+                                sequence.try_next().expect("request id"),
+                                Ok(dispatch::Stream::new((kind == 4).then_some(Body(&calls))).with_status(status)),
+                                slot::Vacant::new(&mut stream),
+                            );
+                            assert!(source.is_none());
+                            result
+                        }
+                    };
+                    result.expect("commit");
+                    assert_eq!(calls.get(), 0, "suppressed body is never measured or encoded");
+                    let write = conn.events().poll_write().expect("write").expect("headers");
+                    assert_eq!(write.boundary(), Boundary::End);
+                    let wire = write.into_bytes();
+                    let (frame, used) = Payload::parse(&wire, usize::MAX).expect("response frame");
+                    assert!(matches!(frame, Payload::Headers(_)));
+                    assert_eq!(used, wire.len());
+                    assert!(conn.events().poll_write().expect("drained").is_none());
+                }
+            }
+        }),
+        drop,
+        |result| {
+            result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
+        },
+    );
 }
 
 #[test]
@@ -95,59 +113,85 @@ fn stream_finish_follows_data() {
 
 #[test]
 fn finish_preserves_budget_error() {
-    for method in [Method::Other, Method::Head] {
-        for observed in [false, true] {
-            let mut conn = Setup::new(8, 2, usize::MAX).try_build().expect("server");
-            let encoder = Encoder::new(&mut conn, Target::new(Id::ZERO), method);
-            let prepared = match method {
-                Method::Head => {
-                    Sink::stream(encoder, Code::OK, (), Some(b"body")).map(|(head, body)| {
-                        assert!(body.is_none());
-                        head
-                    })
-                }
-                _ => Accept::statics(encoder, Code::OK, (), fixed::Body::new(b"body")),
+    Driver::new(settings::Config::default()).run(
+        (),
+        Run::new(|_, mut session| {
+            let driver = session.driver();
+            let binding = driver::Binding::new(
+                driver.driver_ref().timer(), owner::Capacity::new(NonZero::<u32>::MIN),
+            );
+            let sequence = sark_http::request::Seq::new(binding.sequence());
+            for method in [Method::Other, Method::Head] {
+                let mut conn = Setup::new(8, 2, usize::MAX).try_build().expect("server");
+                let encoder = Encoder::new(&mut conn, Target::new(Id::ZERO), method);
+                let result = match method {
+                    Method::Head => {
+                        let mut stream = MaybeUninit::uninit();
+                        let (result, source) = encoder.consume::<(), _, sark_core::route::Reject>(
+                            sequence.try_next().expect("request id"),
+                            Ok(dispatch::Stream::new(Some(b"body"))),
+                            slot::Vacant::new(&mut stream),
+                        );
+                        assert!(source.is_none());
+                        result
+                    }
+                    _ => encoder.ready(None)
+                        .statics(Code::OK, (), fixed::Body::new(b"body"))
+                        .map(Done::finish),
+                };
+                assert!(matches!(result, Err(Error::BudgetWire {
+                    retained: 0, additional, limit: 2,
+                }) if additional > 2));
+                assert!(conn.events().poll_write().expect("empty queue").is_none());
             }
-            .ok()
-            .expect("prepared response");
-            let result = if observed {
-                prepared
-                    .try_detach()
-                    .and_then(|prepared| prepared.finish_with(()))
-                    .map(|_| ())
-            } else {
-                prepared.finish().map(|_| ())
-            };
-            assert!(matches!(result, Err(Error::BudgetWire {
-                retained: 0,
-                additional,
-                limit: 2,
-            }) if additional > 2));
-            assert!(conn.events().poll_write().expect("empty queue").is_none());
-        }
-    }
+        }),
+        drop,
+        |result| {
+            result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
+        },
+    );
 }
 
 #[test]
 fn reject_informational() {
-    for kind in 0..5 {
-        let mut conn = Connection::with_role(Role::Server).expect("server");
-        let calls = Cell::new(0);
-        let encoder = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other);
-        let result = match kind {
-            0 => Accept::fixed(encoder, Code::EARLY_HINTS, (), b"body".to_vec()),
-            1 => Accept::statics(encoder, Code::EARLY_HINTS, (), fixed::Body::new(b"body")),
-            2 => Accept::encoded::<true>(encoder, Code::EARLY_HINTS, (), Body(&calls)),
-            3 => Accept::encoded::<false>(encoder, Code::EARLY_HINTS, (), Body(&calls)),
-            _ => Sink::stream(encoder, Code::EARLY_HINTS, (), Some(Body(&calls)))
-                .map(|(head, _)| head),
-        };
-        assert!(
-            matches!(result, Err((Error::Informational(Code::EARLY_HINTS), target)) if target.stream_id() == Id::ZERO)
-        );
-        assert_eq!(calls.get(), 0);
-        assert!(conn.events().poll_write().expect("empty").is_none());
-    }
+    Driver::new(settings::Config::default()).run(
+        (),
+        Run::new(|_, mut session| {
+            let driver = session.driver();
+            let binding = driver::Binding::new(
+                driver.driver_ref().timer(), owner::Capacity::new(NonZero::<u32>::MIN),
+            );
+            let sequence = sark_http::request::Seq::new(binding.sequence());
+            for kind in 0..5 {
+                let mut conn = Connection::with_role(Role::Server).expect("server");
+                let calls = Cell::new(0);
+                let encoder = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other);
+                let result = match kind {
+                    0 => encoder.ready(None).fixed(Code::EARLY_HINTS, (), b"body".to_vec()).map(Done::finish),
+                    1 => encoder.ready(None).statics(Code::EARLY_HINTS, (), fixed::Body::new(b"body")).map(Done::finish),
+                    2 => encoder.ready(None).encoded::<true>(Code::EARLY_HINTS, (), Body(&calls)).map(Done::finish),
+                    3 => encoder.ready(None).encoded::<false>(Code::EARLY_HINTS, (), Body(&calls)).map(Done::finish),
+                    _ => {
+                        let mut stream = MaybeUninit::uninit();
+                        let (result, source) = encoder.consume::<(), _, sark_core::route::Reject>(
+                            sequence.try_next().expect("request id"),
+                            Ok(dispatch::Stream::new(Some(Body(&calls))).with_status(Code::EARLY_HINTS)),
+                            slot::Vacant::new(&mut stream),
+                        );
+                        assert!(source.is_none());
+                        result
+                    }
+                };
+                assert!(matches!(result, Err(Error::Informational(Code::EARLY_HINTS))));
+                assert_eq!(calls.get(), 0);
+                assert!(conn.events().poll_write().expect("empty").is_none());
+            }
+        }),
+        drop,
+        |result| {
+            result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
+        },
+    );
 }
 
 #[test]
@@ -182,12 +226,11 @@ fn connect_content() {
             next_event(&mut conn).expect("tunnel input"),
             Some(Event::Data { data, .. }) if data.len() == 6
         ));
-        let encoder = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Connect);
-        Accept::fixed(encoder, status, (), b"tunnel".to_vec())
-            .ok()
-            .expect("prepare")
-            .finish()
-            .expect("commit");
+        Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Connect)
+            .ready(None)
+            .fixed(status, (), b"tunnel".to_vec())
+            .expect("commit")
+            .finish();
         let head = conn.events().poll_write().expect("write").expect("headers");
         assert_eq!(head.boundary(), Boundary::More);
         let data = conn.events().poll_write().expect("write").expect("data");

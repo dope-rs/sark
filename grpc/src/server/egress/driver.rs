@@ -1,141 +1,169 @@
-use o3::buffer::storage;
+use dope::core::driver::schedule::clock;
+use o3::{buffer::resident, depot::queue::pool};
 use sark_core::{
-    life::session,
-    manifold::{client::event::Reset, schedule, server},
+    deadline::{self, Book},
+    manifold::{client::event::Reset, schedule, server::Connection as _},
+};
+use sark_h2::{conn::{self, event}, server::app, stream::Key};
+
+use crate::{
+    message,
+    server::{
+        call::{self, Handler, chunks},
+        calls, egress,
+        runtime::{
+            Connection, policy,
+            run::Failure,
+            state::{self, active},
+        },
+        service::timers,
+    },
 };
 
-use crate::server::{call, calls, egress};
-
-pub(in crate::server) struct Driver<'a, S: server::Connection, F, R> {
-    sink: &'a mut F,
-    connection: &'a mut S,
-    store: &'a mut egress::Store,
-    retire: &'a mut R,
+pub(in crate::server) struct Driver<'a, 'r, 'd, X, O, P, E>
+where
+    O: Copy + Eq + 'd,
+    X: policy::Dispatch<'d, O, Target = active::Entry<'r>>,
+    E: event::Evidence,
+{
+    pub(in crate::server) exec: &'a mut X,
+    pub(in crate::server) owner: O,
+    pub(in crate::server) report: &'a mut P,
+    pub(in crate::server) connection: &'a mut Connection<'d, E>,
+    pub(in crate::server) store: &'a mut egress::Store,
+    pub(in crate::server) data: &'a mut chunks::Pool<resident::Shared<'d>, event::Permit>,
+    pub(in crate::server) messages: &'a mut pool::Lanes<message::Frame<resident::Shared<'d>>>,
+    pub(in crate::server) times: &'a mut <X::Timer as timers::Policy>::State<'r, 'd>,
+    pub(in crate::server) deadlines: &'a mut Option<deadline::Exact<Key, clock::Deadline<'d>>>,
     pub(in crate::server) released: egress::Release,
 }
 
-impl<'a, S, F, R> Driver<'a, S, F, R>
+impl<'r, 'd, X, O, P, E> Driver<'_, 'r, 'd, X, O, P, E>
 where
-    F: FnMut(S::Key, egress::Error<S::Error>),
-    S: server::Connection<Output = storage::Shared>,
+    O: Copy + Eq + 'd,
+    X: policy::Dispatch<'d, O, Target = active::Entry<'r>>,
+    E: event::Evidence,
+    P: app::Diagnostic<Failure, O>,
 {
-    pub(in crate::server) fn new(
-        conn: &'a mut S,
-        store: &'a mut egress::Store,
-        sink: &'a mut F,
-        retire: &'a mut R,
-    ) -> Self {
-        Self {
-            sink,
-            connection: conn,
-            store,
-            retire,
-            released: egress::Release::default(),
-        }
-    }
-
-    fn remove(&mut self, stream: S::Key) -> Result<(), egress::Fault> {
+    fn remove(&mut self, stream: Key) -> Result<(), egress::Fault> {
         let released = self.store.remove(stream, self.connection)?;
         self.released.prepared |= released.prepared;
         self.released.output |= released.output;
         Ok(())
     }
 
-    fn terminal(&mut self, stream: S::Key, error: egress::Error<S::Error>) {
+    fn terminal(&mut self, stream: Key, error: egress::Error<conn::Error>) {
         match &error {
             egress::Error::Fault(
                 egress::Fault::Lane(_) | egress::Fault::Accounting | egress::Fault::Credit(_),
-            ) => {
-                self.connection.fail();
-            }
-            egress::Error::Write(..)
+            ) => self.connection.fail(),
+            egress::Error::Write(_)
             | egress::Error::Fault(egress::Fault::Protocol | egress::Fault::Response(_)) => {
                 self.connection.reset(stream, Reset::Internal)
             }
         }
-        (self.sink)(stream, error);
+        self.report.diagnostic(self.owner, Failure::from_output(stream, error));
     }
-}
 
-impl<'r, T, C, S, F, R> schedule::Settle<call::State<'r, T, C>> for Driver<'_, S, F, R>
-where
-    F: FnMut(S::Key, egress::Error<S::Error>),
-    C: session::Storage,
-    S: server::Connection<Owner = C, Output = storage::Shared>,
-    R: FnMut(&mut call::State<'r, T, C>) -> Result<(), calls::Error>,
-{
-    type Key = S::Key;
-    type Error = egress::Error<S::Error>;
-
-    fn settle(
+    fn retire(
         &mut self,
-        stream: S::Key,
-        call: &mut call::State<'r, T, C>,
-        terminal: schedule::Terminal<Self::Error>,
-    ) -> schedule::Settlement<()> {
-        let failed = matches!(terminal, schedule::Terminal::Failed(_));
-        let pending = match terminal {
-            schedule::Terminal::Idle => self.store.try_pending(stream),
-            schedule::Terminal::Complete => self.remove(stream).map(|()| false),
-            schedule::Terminal::Failed(error) => {
-                let pending = self.remove(stream).map(|()| false);
-                self.terminal(stream, error);
-                pending
-            }
-        };
-        match pending {
-            Ok(pending) if !failed && (pending || !call.is_done()) => {
-                return schedule::Settlement::Keep(());
-            }
-            Ok(_) => {}
-            Err(fault) => {
-                self.connection.fail();
-                self.terminal(stream, fault.into());
-                return schedule::Settlement::Keep(());
-            }
+        record: &mut call::State<'r, Handler<X::Call, X::State>, resident::Shared<'d>>,
+    ) -> Result<(), calls::Error> {
+        let entry = record.entry;
+        if let Some(book) = &mut *self.deadlines {
+            book.cancel(entry.key());
         }
-        match (self.retire)(call) {
-            Ok(()) => schedule::Settlement::Remove,
-            Err(error) => {
-                self.connection.fail();
-                self.terminal(stream, egress::Fault::Response(error.status()).into());
-                schedule::Settlement::Keep(())
-            }
+        <X::Timer as state::Timing<'d>>::cancel(self.times, entry);
+        if let Some(call) = record.active() {
+            self.exec.cancel(self.owner, entry, &mut call.handler);
         }
+        calls::Store::<_, _, _, conn::DataBlock>::release(
+            record, self.data, self.messages,
+        )
     }
 }
 
-impl<'r, T, C, S, F, R> schedule::Driver<call::State<'r, T, C>> for Driver<'_, S, F, R>
+impl<'r, 'd, X, O, P, E>
+    schedule::Driver<call::State<'r, Handler<X::Call, X::State>, resident::Shared<'d>>>
+    for Driver<'_, 'r, 'd, X, O, P, E>
 where
-    F: FnMut(S::Key, egress::Error<S::Error>),
-    C: session::Storage,
-    S: server::Connection<Owner = C, Output = storage::Shared>,
-    R: FnMut(&mut call::State<'r, T, C>) -> Result<(), calls::Error>,
+    O: Copy + Eq + 'd,
+    X: policy::Dispatch<'d, O, Target = active::Entry<'r>>,
+    E: event::Evidence,
+    P: app::Diagnostic<Failure, O>,
 {
-    type Block = S::Block;
+    type Key = Key;
+    type Block = conn::DataBlock;
     type Permit = ();
 
-    fn permit(&mut self) -> Option<Self::Permit> {
+    fn permit(&mut self) -> Option<()> {
         Some(())
     }
 
-    fn control(
+    fn turn(
         &mut self,
-        (): Self::Permit,
-        key: Self::Key,
-        _: &mut call::State<'r, T, C>,
-    ) -> Result<schedule::ControlTurn<Self::Block>, Self::Error> {
-        self.store
-            .control(key, self.connection, &mut self.released.prepared)
-    }
-
-    fn data(
-        &mut self,
-        (): Self::Permit,
-        key: S::Key,
-        _: &mut call::State<'r, T, C>,
-    ) -> Result<schedule::DataTurn<Self::Block>, Self::Error> {
-        self.store
-            .data(key, self.connection, &mut self.released.output)
+        (): (),
+        mut slot: schedule::Entry<
+            '_, Key, call::State<'r, Handler<X::Call, X::State>, resident::Shared<'d>>,
+        >,
+        class: schedule::WorkClass,
+    ) -> schedule::ControlTurn<conn::DataBlock> {
+        let stream = slot.key();
+        let result = match class {
+            schedule::WorkClass::Control => {
+                self.store.control(stream, self.connection, &mut self.released.prepared)
+            }
+            schedule::WorkClass::Data => {
+                self.store.data(stream, self.connection, &mut self.released.output)
+            }
+        };
+        let pending = match result {
+            Ok(step @ (schedule::DataTurn::Progress(_) | schedule::DataTurn::Blocked(_))) => {
+                return schedule::ControlTurn::from_step(step, class).apply(slot);
+            }
+            Ok(schedule::DataTurn::Idle) => {
+                match self.store.try_pending(stream) {
+                    Ok(pending) if pending || !slot.get_mut().is_done() => {
+                        return schedule::ControlTurn::from_step(
+                            schedule::DataTurn::Idle, class,
+                        ).apply(slot);
+                    }
+                    result => result.map(|_| ()),
+                }
+            }
+            Ok(schedule::DataTurn::Complete) => {
+                let result = self.remove(stream);
+                if result.is_ok() && !slot.get_mut().is_done() {
+                    return schedule::ControlTurn::from_step(
+                        schedule::DataTurn::Idle, class,
+                    ).apply(slot);
+                }
+                result
+            }
+            Err(error) => {
+                let result = self.remove(stream);
+                self.terminal(stream, error);
+                result
+            }
+        };
+        if let Err(fault) = pending {
+            self.connection.fail();
+            self.terminal(stream, fault.into());
+            return schedule::ControlTurn::from_step(
+                schedule::DataTurn::Idle, class,
+            ).apply(slot);
+        }
+        match self.retire(slot.get_mut()) {
+            Ok(()) => schedule::ControlTurn::from_step(
+                schedule::DataTurn::Complete, class,
+            ).apply(slot),
+            Err(error) => {
+                self.connection.fail();
+                self.terminal(stream, egress::Fault::Response(error.status()).into());
+                schedule::ControlTurn::from_step(
+                    schedule::DataTurn::Idle, class,
+                ).apply(slot)
+            }
+        }
     }
 }

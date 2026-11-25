@@ -12,7 +12,7 @@ use dope_fiber::{
 use dope_test::harness::peer::AcceptScript;
 use peer::Response as _;
 use sark_client::{Error, Safety, reply::decode::Policy, timeout::Phase};
-use sark_fiber::client::{
+use sark_client::{
     config::{Config, Stage},
     process::{self, Process as _},
 };
@@ -111,6 +111,7 @@ fn processing_bound() {
                             }
                         },
                         assert_shutdown,
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("client shutdown");
             }
@@ -168,6 +169,7 @@ fn recovered_process_attempt() {
                                 assert_eq!(response.body().contiguous(), Some(b"ok".as_slice()));
                             },
                             assert_shutdown,
+                            |cause| panic!("{cause:?}"),
                         )
                         .expect("fixed client shutdown");
                 } else {
@@ -209,6 +211,7 @@ fn recovered_process_attempt() {
                                 }
                             },
                             assert_shutdown,
+                            |cause| panic!("{cause:?}"),
                         )
                         .expect("client shutdown");
                 }
@@ -310,6 +313,7 @@ fn pending_process_cancels() {
                             assert_eq!(next.body().contiguous(), Some(b"ok".as_slice()));
                         },
                         assert_shutdown,
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("client shutdown");
                 server
@@ -398,6 +402,7 @@ fn manual_completion_checks() {
                             assert_eq!(response.body().contiguous(), Some(b"decoded".as_slice()));
                         },
                         assert_shutdown,
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("client shutdown");
                 server.stop().expect("peer thread").expect("stop peer");

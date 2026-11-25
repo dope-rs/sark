@@ -5,7 +5,7 @@ use crate::field::{Indexing, metadata::map::record};
 mod decoded;
 pub mod prefix;
 
-pub use decoded::Decoded;
+pub use decoded::{Decoded, Record};
 use prefix::Prefix;
 use record::Entry;
 

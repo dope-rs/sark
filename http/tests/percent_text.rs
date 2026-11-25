@@ -1,7 +1,7 @@
 pub mod common;
 
 use common::field::percent::{REPAIRED, WINDOWS};
-use o3::buffer::write::{Sink as _, Staged};
+use o3::buffer::write::Staged;
 use percent::decoder::Decoder;
 use sark_http::field::{Encode as _, text::percent};
 
@@ -26,9 +26,7 @@ fn encodes_field_text() {
     let len = encoder.encoded_len();
     let mut wire = Vec::with_capacity(len);
     let mut writer = Staged::try_new(&mut wire, len).expect("admitted capacity");
-    encoder
-        .try_write(|bytes| writer.write_slice(bytes))
-        .expect("field emission");
+    encoder.try_write(&mut writer).expect("field emission");
     writer.try_complete().expect("exact field length").commit();
     assert_eq!(wire, b"literal %25%0D%0A%00%E2%98%83");
 }

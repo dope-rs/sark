@@ -4,8 +4,7 @@ use std::{
 };
 
 use common::{app, client::Probe};
-use dope::core::{driver::life::recovery, io::Reclaimed};
-use dope_test::harness::scenario::run::{Entry, Task as _};
+use dope::core::{ io::Reclaimed};
 use sark_ws::client;
 
 pub mod common;
@@ -16,7 +15,7 @@ fn interim_upgrade() {
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind coalesced response probe");
         let addr = sock.local_addr().expect("coalesced response address");
-        Entry(move || {
+        dope::core::platform::thread::raw::scope(move || {
             let (mut stream, _) = sock.accept().expect("accept coalesced response probe");
             let req = app::Upgrade::new(&stream).try_head().expect("request head");
             let accept = app::Head::new(&req).try_accept().expect("opening accept");
@@ -33,16 +32,18 @@ fn interim_upgrade() {
                 .write_all(&head)
                 .expect("write response and first frame atomically");
             while stream.read(&mut [0; 64]).expect("client close") != 0 {}
-        })
-        .with(|| {
+        }, dope::runtime::process::STACK, |join| {
+            let result = (|| {
             let config = client::Config::new("127.0.0.1", "/ws");
             let config = config.expect("endpoint");
             let seen = Probe::new(addr, config).run(
                 common::client::Goal::Message,
-                recovery::Policy::new(|event| retired.push(event), common::recover),
+                |event| retired.push(event),
             );
             assert!(seen.is_open());
             assert_eq!(seen.reply(), Some("pong"));
+        })();
+            (result, join.finish())
         })
         .expect("coalesced response probe");
     };
@@ -60,24 +61,26 @@ fn bad_accept_blocks_frame() {
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind wrong accept probe");
         let addr = sock.local_addr().expect("wrong accept address");
-        Entry(move || {
+        dope::core::platform::thread::raw::scope(move || {
             let (mut stream, _) = sock.accept().expect("accept wrong response probe");
             app::Upgrade::new(&stream).try_head().expect("request head");
             stream
             .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: A3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x04pong")
             .expect("write wrong response and frame atomically");
             while stream.read(&mut [0; 64]).expect("client close") != 0 {}
-        })
-        .with(|| {
+        }, dope::runtime::process::STACK, |join| {
+            let result = (|| {
             let config = client::Config::new("127.0.0.1", "/ws");
             let config = config.expect("endpoint");
             let seen = Probe::new(addr, config).run(
                 common::client::Goal::Close,
-                recovery::Policy::new(|event| retired.push(event), common::recover),
+                |event| retired.push(event),
             );
             assert!(!seen.is_open());
             assert_eq!(seen.reply(), None);
             assert!(matches!(seen.close(), Some(client::CloseReason::Protocol)));
+        })();
+            (result, join.finish())
         })
         .expect("wrong accept response probe");
     };
@@ -95,7 +98,7 @@ fn bad_field_blocks_open() {
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind malformed response probe");
         let addr = sock.local_addr().expect("malformed response address");
-        Entry(move || {
+        dope::core::platform::thread::raw::scope(move || {
             let (mut stream, _) = sock.accept().expect("accept malformed response probe");
             let req = app::Upgrade::new(&stream).try_head().expect("request head");
             let accept = app::Head::new(&req).try_accept().expect("opening accept");
@@ -107,18 +110,20 @@ fn bad_field_blocks_open() {
                 .write_all(b"\r\n\r\n")
                 .expect("finish malformed response");
             while stream.read(&mut [0; 64]).expect("client close") != 0 {}
-        })
-        .with(|| {
+        }, dope::runtime::process::STACK, |join| {
+            let result = (|| {
             let config = client::Config::new("127.0.0.1", "/ws");
             let config = config.expect("endpoint");
             let seen = Probe::new(addr, config).run(
                 common::client::Goal::Close,
-                recovery::Policy::new(|event| retired.push(event), common::recover),
+                |event| retired.push(event),
             );
             assert!(matches!(
                 seen.close(),
                 Some(client::CloseReason::Decode(client::Fault::Open(_)))
             ));
+        })();
+            (result, join.finish())
         })
         .expect("malformed response probe");
     };
@@ -139,7 +144,7 @@ fn interim_cumulative_limit() {
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind interim peer");
     let addr = listener.local_addr().expect("interim address");
-    Entry(move || {
+    dope::core::platform::thread::raw::scope(move || {
         let (mut stream, _) = listener.accept().expect("accept interim client");
         app::Upgrade::new(&stream).try_head().expect("request head");
         let head = b"HTTP/1.1 103 Early Hints\r\n\r\n";
@@ -147,15 +152,15 @@ fn interim_cumulative_limit() {
             .write_all(&head.repeat(16 * 1024 / head.len() + 1))
             .expect("interim heads");
         assert_eq!(stream.read(&mut [0; 1]).expect("rejected opening"), 0);
-    })
-    .with(|| {
+    }, dope::runtime::process::STACK, |join| {
+        let result = (|| {
         let seen = Probe::new(
             addr,
             client::Config::new("localhost", "/").expect("endpoint"),
         )
         .run(
             common::client::Goal::Close,
-            recovery::Policy::new(|_| {}, common::recover),
+            |_| {},
         );
         assert!(matches!(
             seen.close(),
@@ -164,6 +169,8 @@ fn interim_cumulative_limit() {
             )))
         ));
         assert!(!seen.is_open());
+    })();
+        (result, join.finish())
     })
     .expect("interim peer");
 }

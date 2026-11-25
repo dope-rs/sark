@@ -80,10 +80,7 @@ fn expiry() {
                         Direct(&facts),
                         context,
                         listener,
-                        common::recover,
-                        |result| {
-                            result.expect("deadline runtime");
-                        },
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("server resources");
                 assert!(retired.is_empty(), "deadline cleanup: {retired:?}");
@@ -142,10 +139,7 @@ fn deferred() {
                     Deferred(Direct(&facts)),
                     context,
                     listener,
-                    common::recover,
-                    |result| {
-                        result.expect("deferred runtime");
-                    },
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("server resources");
             assert!(retired.is_empty(), "deferred cleanup: {retired:?}");
@@ -193,10 +187,7 @@ fn reuse() {
                     Direct(&facts),
                     context,
                     listener,
-                    common::recover,
-                    |result| {
-                        result.expect("reuse runtime");
-                    },
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("server resources");
             assert!(retired.is_empty(), "reused deadline cleanup: {retired:?}");

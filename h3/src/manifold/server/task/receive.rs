@@ -22,7 +22,7 @@ use sark_core::{
 use crate::{
     conn::io::ingress::schedule,
     manifold::{
-        self, owners, requests,
+        self, requests,
         server::{
             self, deadline, deadline::state::State, failure, rotation, session::finish,
             task::ingress::item::Item,
@@ -56,7 +56,7 @@ where
     R: Runtime<'d, Target = server::Handle<'d, ID>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     B: stream::Retain<'d>,
 {
     if schedule::Status::new(state.h3.h3()).has_work() {

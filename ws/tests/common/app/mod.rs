@@ -143,3 +143,27 @@ impl Sink for Authorized<'_> {
         self.failures.borrow_mut().push(error);
     }
 }
+
+pub struct Reader<'a> {
+    pub messages: &'a Cell<usize>,
+    pub failures: &'a RefCell<Vec<server::Error>>,
+}
+
+impl Sink for Reader<'_> {
+    fn capacity(&self, _: usize) -> Result<usize, server::Error> {
+        Ok(0)
+    }
+
+    fn message(
+        &self,
+        _: server::Message<'_>,
+        _: &mut server::Response<'_>,
+    ) -> Result<ControlFlow<()>, server::Error> {
+        self.messages.set(self.messages.get() + 1);
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn failed(&self, error: server::Error) {
+        self.failures.borrow_mut().push(error);
+    }
+}

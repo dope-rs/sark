@@ -234,13 +234,11 @@ fn run_stops_when_blocked() {
     let mut source = iter::from_fn(|| {
         let frame = frames.next()?;
         pulls.set(pulls.get() + 1);
-        let mut lease =
-            (pool.acquire()).expect("ReceiveRun pulled across a blocked event boundary");
-        lease
-            .try_append(&frame)
+        let frozen = pool
+            .try_copy(&frame)
             .expect("frame fits receive lease")
-            .commit();
-        Some(lease.freeze().into_shared())
+            .expect("ReceiveRun pulled across a blocked event boundary");
+        Some(frozen.into_shared())
     });
 
     assert!(conn.ingress().ingest_from(&mut source) == Err(Error::EventFull { used: 1, limit: 1 }));
@@ -308,24 +306,22 @@ fn blocked_keeps_owner() {
     let capacity = (frames.iter().map(Vec::len).max()).expect("owner frames");
     let pool = (Pool::try_new(1, capacity)).expect("receive pool allocation");
     for frame in &frames[..frames.len() - 1] {
-        let mut lease = (pool.acquire())
-            .expect("a non-final receive owner was released despite event backpressure");
-        lease
-            .try_append(frame)
+        let frozen = pool
+            .try_copy(frame)
             .expect("frame fits receive lease")
-            .commit();
-        (conn.ingress().ingest_owned(lease.freeze().into_shared()))
+            .expect("a non-final receive owner was released despite event backpressure");
+        (conn.ingress().ingest_owned(frozen.into_shared()))
             .as_ref()
             .expect("non-final owner frame");
     }
 
-    let mut last = (pool.acquire()).expect("final receive lease");
     let frame = (frames.last()).expect("final owner frame");
-    last.try_append(frame)
+    let last = pool
+        .try_copy(frame)
         .expect("final frame fits receive lease")
-        .commit();
+        .expect("final receive lease");
     assert!(
-        conn.ingress().ingest_owned(last.freeze().into_shared())
+        conn.ingress().ingest_owned(last.into_shared())
             == Err(Error::EventFull { used: 1, limit: 1 })
     );
     assert!(

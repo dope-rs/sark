@@ -2,31 +2,23 @@ use std::time;
 
 use dope::{
     core::{
-        driver::{life::recovery, schedule::clock},
+        driver::{life::{creation::Attempt, domain::Teardown}, schedule::clock, settings::{self, claim::Needs}},
         io::Reclaimed,
     },
     manifold::{app::Host, timing},
-    runtime::{executor, executor::session, topology, topology::lending},
+    runtime::{executor, executor::{Build as _, session}, topology::lending},
 };
-use dope_test::harness::GUARD;
+use dope_test::{harness::GUARD, scope::Run};
 use dynamic::channel;
-use sark_fiber::client::{config, dynamic};
+use sark_client::{config, dynamic};
 
-use crate::common::client::{recover, runtime::Failure};
+use crate::common::client::{ runtime::Failure};
 
-type Handle<'app, 's, 'p, 'o, 'q, 'e, 'b, 'c, 'd> = dynamic::Handle<
-    'app,
-    'o,
-    'q,
-    'e,
-    'b,
-    'c,
-    'd,
-    dynamic::Connector<'s, 'p, 'o, 'q, 'e, 'b, 'c, 'd>,
->;
+type Handle<'app, 's, 'd> = dynamic::Handle<'app, 'd, dynamic::Connector<'s, 'd>>;
 
 pub struct Plan {
-    prepared: topology::Prepared<(), channel::Plan>,
+    http: channel::Plan,
+    layout: settings::Config,
 }
 
 impl Plan {
@@ -37,101 +29,106 @@ impl Plan {
         origins: usize,
     ) -> Result<Self, channel::CreateError> {
         let plan = channel::Plan::new(config, capacity, timers, origins)?;
-        let prepared = topology::Plan::new((), plan).for_install::<timing::Balanced>()?;
-        Ok(Self { prepared })
+        let layout = Needs::from_tree(&plan)?.resolve::<timing::Balanced>()?;
+        Ok(Self { http: plan, layout })
     }
 
     pub fn enter<C: executor::Build, R>(
         self,
         context: C,
-        run: impl for<'app, 'life, 's, 'p, 'o, 'q, 'e, 'b, 'c, 'd> FnOnce(
-            Scope<'app, 'life, 's, 'p, 'o, 'q, 'e, 'b, 'c, 'd, C::Shutdown>,
+        run: impl for<'app, 'life, 's, 'd> FnOnce(
+            Scope<'app, 'life, 's, 'd, C::Shutdown>,
         ) -> R,
         report: impl FnMut(Reclaimed),
+        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<R, Failure> {
+        let Self { http, layout } = self;
+        let mut attempt = Attempt::new();
+        let mut teardown = Teardown::default();
         let mut finish = session::Completion::new();
-        let finish = &mut finish;
-        Ok(self.prepared.enter_with(
-            context,
-            move |worker| {
-                worker.lend(|http, stage| {
-                    http.try_with(stage, lending::Stage::driver, |port, stage| {
-                        port.try_with(stage, lending::Stage::driver, |client, stage| {
-                            Ok::<_, Failure>(stage.with_quiesce(
-                                finish,
-                                Host::new(client),
-                                GUARD,
-                                |mut app| {
-                                    let handle = app.root_client();
-                                    run(Scope { app, handle })
-                                },
-                            ))
-                        })
-                        .map_err(Failure::Connector)?
-                    })
-                    .map_err(Failure::DynamicPort)?
-                })
-            },
-            recovery::Policy::new(report, recover),
-            super::finish,
-        ))
+        let generation = match context.try_build(&mut attempt, layout) {
+            Ok(generation) => generation,
+            Err(cause) => terminal(&("client driver", cause.kind())),
+        };
+        Ok(super::finish(executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            Run::new(|_, mut session| {
+                let port = http.try_build(&mut session.driver())
+                    .map_err(|error| lending::Error::Build(Failure::DynamicPort(error)))?;
+                let client = port.try_bind(&mut session.driver())
+                    .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
+                let completed = match session.admit(None) {
+                    Ok(session) => session.with_quiesce(Host::new(client), GUARD, |mut app| {
+                        let handle = app.root_client();
+                        run(Scope { app, handle })
+                    }),
+                    Err(failed) => {
+                        drop(client);
+                        failed.complete()
+                    },
+                };
+                completed.finish(&mut finish)
+            }),
+            report,
+        ), terminal))
     }
 
     pub fn enter_at<R>(
         self,
         offset: time::Duration,
-        run: impl for<'app, 'life, 's, 'p, 'o, 'q, 'e, 'b, 'c, 'd> FnOnce(
-            Clock<'app, 'life, 's, 'p, 'o, 'q, 'e, 'b, 'c, 'd>,
-        ) -> R,
+        run: impl for<'app, 'life, 's, 'd> FnOnce(Clock<'app, 'life, 's, 'd>) -> R,
         report: impl FnMut(Reclaimed),
+        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<R, Failure> {
+        let Self { http, layout } = self;
+        let mut attempt = Attempt::new();
+        let mut teardown = Teardown::default();
         let mut finish = session::Completion::new();
-        let finish = &mut finish;
-        Ok(self.prepared.with_local(
-            move |worker| {
-                worker.lend(|http, stage| {
-                    http.try_with(stage, lending::Stage::driver, |port, stage| {
-                        port.try_with(stage, lending::Stage::driver, |client, stage| {
-                            let start = stage
-                                .driver()
-                                .driver_ref()
-                                .clock()
-                                .now()
-                                .try_add(offset)
-                                .map_err(Failure::Clock)?;
-                            Ok::<_, Failure>(stage.with_at_for(
-                                finish,
-                                Host::new(client),
-                                start,
-                                GUARD,
-                                |mut app| {
-                                    let handle = app.root_client();
-                                    run(Clock { app, handle, start })
-                                },
-                            ))
-                        })
-                        .map_err(Failure::Connector)?
-                    })
-                    .map_err(Failure::DynamicPort)?
-                })
-            },
-            recovery::Policy::new(report, recover),
-            super::finish,
-        ))
+        let generation = match ().try_build(&mut attempt, layout) {
+            Ok(generation) => generation,
+            Err(cause) => terminal(&("client driver", cause.kind())),
+        };
+        Ok(super::finish(executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            Run::new(|_, mut session| {
+                let port = http.try_build(&mut session.driver())
+                    .map_err(|error| lending::Error::Build(Failure::DynamicPort(error)))?;
+                let client = port.try_bind(&mut session.driver())
+                    .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
+                let start = session.driver().driver_ref().clock().now().try_add(offset)
+                    .map_err(|error| lending::Error::Build(Failure::Clock(error)))?;
+                let completed = match session.admit(Some(start)) {
+                    Ok(session) => session.with_at_for(Host::new(client), GUARD, |mut app| {
+                        let handle = app.root_client();
+                        run(Clock { app, handle, start })
+                    }),
+                    Err(failed) => {
+                        drop(client);
+                        failed.complete()
+                    },
+                };
+                completed.finish(&mut finish)
+            }),
+            report,
+        ), terminal))
     }
 }
 
 /// Live on-demand HTTP client bound to one application lifetime.
-pub struct Scope<'app, 'life: 'app, 's, 'p, 'o, 'q, 'e, 'b, 'c, 'd: 'life, Q = ()> {
+pub struct Scope<'app, 'life: 'app, 's, 'd: 'life, Q = ()> {
     pub app:
-        session::App<'app, 'life, 'd, Host<dynamic::Connector<'s, 'p, 'o, 'q, 'e, 'b, 'c, 'd>>, Q>,
-    pub handle: Handle<'app, 's, 'p, 'o, 'q, 'e, 'b, 'c, 'd>,
+        session::App<'app, 'life, 'd, Host<dynamic::Connector<'s, 'd>>, Q>,
+    pub handle: Handle<'app, 's, 'd>,
 }
 
 /// Logical-clock on-demand client bound to one application lifetime.
-pub struct Clock<'app, 'life: 'app, 's, 'p, 'o, 'q, 'e, 'b, 'c, 'd: 'life> {
+pub struct Clock<'app, 'life: 'app, 's, 'd: 'life> {
     pub app:
-        session::Manual<'app, 'life, 'd, Host<dynamic::Connector<'s, 'p, 'o, 'q, 'e, 'b, 'c, 'd>>>,
-    pub handle: Handle<'app, 's, 'p, 'o, 'q, 'e, 'b, 'c, 'd>,
+        session::Manual<'app, 'life, 'd, Host<dynamic::Connector<'s, 'd>>>,
+    pub handle: Handle<'app, 's, 'd>,
     pub start: clock::Deadline<'d>,
 }

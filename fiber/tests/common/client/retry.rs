@@ -5,7 +5,7 @@ use dope_fiber::{BlockOn, task::time::budget};
 use dope_test::harness::{GUARD, peer::TcpAcceptor};
 use sark::client::protocol::retry::Policy;
 use sark_client::{Error, Failure, Safety, conn, protocol, timeout};
-use sark_fiber::client::{Stream, config::Config};
+use sark_client::{Stream, config::Config};
 use sark_http::{
     h1::{field::syntax, head},
     method::Method,
@@ -57,7 +57,7 @@ pub fn assert_timeout<T, E, M>(result: Result<T, Failure<E, M>>) {
 
 pub fn assert_invalid_head<'d, B: ?Sized>(
     app: &mut impl BlockOn<'d>,
-    mut response: Stream<'_, '_, '_, '_, 'd, B, KeyTag<0>>,
+    mut response: Stream<'_, 'd, B, KeyTag<0>>,
 ) {
     let failure = loop {
         if let Err(failure) = app

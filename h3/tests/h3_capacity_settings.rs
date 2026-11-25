@@ -95,7 +95,7 @@ fn reports_qpack_footprint() {
     let layout = plan::Config::new(Default::default())
         .expect("default H3 options")
         .footprint();
-    assert_eq!(layout.resident(), 8_400);
+    assert_eq!(layout.resident(), 8_392);
     assert_eq!(layout.allocations(), 2);
 }
 

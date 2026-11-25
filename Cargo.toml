@@ -27,19 +27,20 @@ license = "MIT"
 authors = ["inq <gofiri@gmail.com>"]
 
 [workspace.dependencies]
-clap = { version = "4.6.6", default-features = false, features = ["std", "help", "usage", "error-context"] }
-cartel-pg = "0.44.0"
-cartel-redis = "0.44.0"
-dope = "0.74.0"
-dope-core = "0.74.0"
-dope-fiber = "0.74.0"
-dope-gen = "0.74.0"
-dope-net = "0.74.0"
-dope-runtime = "0.74.0"
-dope-tls = "0.74.0"
-dope-quic = "0.75.0"
-o3 = "0.58.0"
-dope-test = "0.74.0"
+dope-manifold = { path = "../dope/layer1/manifold" }
+clap = { version = "4.6.6", default-features = false, features = ["std", "help", "usage", "error-context", "env"] }
+cartel-pg = { path = "../cartel/pg" }
+cartel-redis = { path = "../cartel/redis" }
+dope = { path = "../dope/layer1/dope" }
+dope-core = { path = "../dope/layer0/core" }
+dope-fiber = { path = "../dope/layer2/fiber" }
+dope-gen = { path = "../dope/layer1/gen" }
+dope-net = { path = "../dope/layer1/net" }
+dope-runtime = { path = "../dope/layer1/runtime" }
+dope-tls = { path = "../dope/layer2/tls" }
+dope-quic = { path = "../dope/layer2/quic" }
+o3 = { path = "../o3" }
+dope-test = { path = "../dope/layer2/test" }
 pin-project = "1"
 prost = { version = "=0.14.4", default-features = false, features = ["std"] }
 prost-build = "0.14.4"

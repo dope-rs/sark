@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use dope_fiber::BlockOn as _;
 use sark_client::protocol::response::Event;
-use sark_fiber::client::config::Config;
+use sark_client::config::Config;
 
 use crate::common::client::{assert_shutdown, runtime::pools};
 
@@ -13,7 +13,11 @@ pub struct Capture {
     pub info: usize,
 }
 
-pub fn read(addr: SocketAddr, path: &str) -> Capture {
+pub fn read(
+    addr: SocketAddr,
+    path: &str,
+    terminal: fn(&dyn std::fmt::Debug) -> !,
+) -> Capture {
     let config = Config::try_new("127.0.0.1").expect("HTTP host allocation");
     pools::Plan::new(addr, config, 1, 1)
         .expect("HTTP client plan")
@@ -56,6 +60,7 @@ pub fn read(addr: SocketAddr, path: &str) -> Capture {
                 }
             },
             assert_shutdown,
+            terminal,
         )
         .expect("HTTP client scope")
 }

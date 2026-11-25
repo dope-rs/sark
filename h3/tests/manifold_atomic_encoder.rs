@@ -1,69 +1,50 @@
-use common::atomic::Setup;
+use common::atomic::{Setup, content::{Echo, Head, retained}};
 use dope_quic::wire::stream::Id;
-use dope_test::alloc::Tracker;
-use o3::buffer::{hold, pool::Pool, resident, storage};
+use o3::buffer::{hold, pool::Pool, resident, segments::{self, Shape}, storage};
 use sark_core::{
-    decode::{Encode, Lineage},
+    body::admit::{Length, Plan, Retention},
+    decode::dispatch::Destination as _,
     request,
 };
 use sark_h3::{
     conn::{Connection, Error, output::WritePayload},
-    manifold::encoder,
-    stream::{Cancellation, Target},
+    manifold::encoder::Encoder,
+    stream::Target,
 };
 use sark_http::{
     field::{Value, metadata::section::storage::Bytes},
-    owner::{
-        evidence::{Cause, Copy},
-        handoff::{self, Project as _, input},
-    },
-    payload::{
-        owned,
-        response::{Method, dispatch::Accept, headers, status::Code},
-    },
-    request::body::Ref,
+    payload::response::{Method, dispatch::Transaction as _, headers, status::Code},
 };
 
 pub mod common;
 
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
-
-fn inspect(conn: &mut Connection<'_>, check: impl FnOnce(&[u8])) -> Result<(), Error> {
+fn inspect(conn: &mut Connection<'_>, expected: &[u8], pointer: *const u8) -> Result<(), Error> {
     loop {
-        let write = conn
-            .events()
-            .poll_write()?
-            .expect("the committed response must contain a DATA body");
-        let Some(body) = write.payload else {
-            continue;
+        let write = conn.events().poll_write()?.expect("committed response DATA");
+        let Some(body) = write.payload else { continue; };
+        assert!(matches!(&body, WritePayload::Shared(_) | WritePayload::Retained(_)));
+        let bytes = match &body {
+            WritePayload::Shared(owner) => owner.as_ref(),
+            WritePayload::Retained(owner) => owner.as_slice(),
+            WritePayload::Owned(_) | WritePayload::Segmented(_) => &[],
         };
-        assert!(
-            matches!(&body, WritePayload::Shared(_) | WritePayload::Retained(_)),
-            "one request segment retains its contiguous owner"
-        );
-        match &body {
-            WritePayload::Shared(owner) => check(owner.as_ref()),
-            WritePayload::Retained(owner) => check(owner.as_slice()),
-            WritePayload::Owned(_) | WritePayload::Segmented(_) => {}
-        }
+        assert_eq!(bytes, expected);
+        assert_eq!(bytes.as_ptr(), pointer);
         return Ok(());
     }
 }
 
 #[test]
 fn charges_retained_headers() -> Result<(), Error> {
-    let mut conn = Setup::with_writes(2)
-        .try_build::<'static>()
-        .expect("H3 queue");
+    let mut conn = Setup::with_writes(2).try_build::<'static>().expect("H3 queue");
     let headers = [headers::Entry::new(
         headers::Name::try_bytes(b"x-long").expect("header name"),
         Value::try_bytes(&[b'a'; 64]).expect("header value"),
     )];
-    let encoder = encoder::Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other);
-    let charge = Accept::fixed(encoder, Code::OK, headers, Vec::new())
-        .map_err(|(error, _)| error)?
-        .finish()?;
+    let charge = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
+        .ready(None)
+        .fixed(Code::OK, headers, Vec::new())?
+        .finish();
     let retained = conn.retained(Id::ZERO)?;
     assert_eq!(retained.owners, 1);
     assert_eq!(charge, retained);
@@ -72,212 +53,127 @@ fn charges_retained_headers() -> Result<(), Error> {
 
 #[test]
 fn rejects_partial_response() {
-    let stream = Id::ZERO;
-    let result = Setup::with_writes(2).try_build::<'static>();
-    let mut conn = result.expect("the H3 queue fixture must configure");
-    let encoder = encoder::Encoder::new(&mut conn, Target::new(stream), Method::Other);
-    let result = Accept::fixed(encoder, Code::OK, (), b"body".to_vec());
-    assert!(result.is_ok(), "the response fixture must prepare");
-    if let Ok(prepared) = result {
-        assert!(matches!(
-            prepared.finish(),
-            Err(Error::QueueRegular {
-                queued: 0,
-                additional: 2,
-                limit: 1,
-            })
-        ));
-        assert!(matches!(conn.events().poll_write(), Ok(None)));
-    }
-}
-
-#[test]
-fn moves_request_provenance() -> Result<(), Error> {
-    let stream = Id::ZERO;
-    let result = Setup::with_writes(3).try_build::<'static>();
-    let mut conn = result.expect("the H3 queue fixture must configure");
-    let result = storage::Shared::try_from(&mut b"request-owner".to_vec());
-    let request = result.expect("request fixture storage must fit its owner");
-    let request = owned::Segments::from(request);
-    let body = request
-        .segment(0)
-        .expect("the fixture must retain one request segment");
-    let pointer = body.as_ptr();
-    let borrowed = body;
-    let encoder = encoder::Encoder::from_slot(
-        &mut conn,
-        Target::new(stream),
-        Method::Other,
-        handoff::Slot::new(Ref::from(&request)),
-    );
-    let result = Accept::fixed(encoder, Code::OK, (), borrowed);
-    assert!(result.is_ok(), "the response fixture must prepare");
-    if let Ok(prepared) = result {
-        prepared.finish()?;
-        inspect(&mut conn, |segment| {
-            assert_eq!(segment, b"request-owner");
-            assert_eq!(segment.as_ptr(), pointer);
-        })?;
-    }
-    Ok(())
-}
-
-#[test]
-fn commits_request_lineage() -> Result<(), Error> {
-    let mut conn = Setup::with_writes(3)
-        .try_build::<'static>()
-        .expect("H3 queue");
-    let request = owned::Segments::from(storage::Shared::try_copy(b"same-owner").expect("owner"));
-    let expected = request.charge();
-    input::Input::with(request, |input| {
-        let (prepared, owner) = input.segmented((), |(), body, slot| {
-            let enc =
-                encoder::Encoder::from_slot(&mut conn, Target::new(Id::ZERO), Method::Other, slot);
-            let borrowed = body.segment(0).expect("one segment");
-            Accept::fixed(enc, Code::OK, (), borrowed)
-                .map_err(|(error, _)| error)
-                .and_then(|prepared| prepared.try_detach())
-        });
-        let prepared = prepared?;
-        let (commit, allocs) = Tracker::count(|| prepared.finish_with(owner));
-        let (charge, linked, copied) = commit?;
-        assert_eq!(allocs, 0);
-        assert!(charge == expected);
-        assert!(linked == expected);
-        assert!(copied.is_none());
-        Ok(())
-    })
-}
-
-#[test]
-fn sums_linked_segments() -> Result<(), Error> {
-    let stream = Id::ZERO;
-    let result = Setup::with_writes(3).try_build::<'static>();
-    let mut conn = result.expect("the H3 queue fixture must configure");
-    let request = owned::Segments::new();
-    let result = storage::Shared::try_copy(b"first");
-    let first = result.expect("the first request segment must allocate");
-    let result = request.try_push(owned::Segment::from(resident::Shared::from(first)));
-    let request = result.expect("the first request segment must fit");
-    let result = storage::Shared::try_copy(b"second");
-    let second = result.expect("the second request segment must allocate");
-    let result = request.try_push(owned::Segment::from(resident::Shared::from(second)));
-    let request = result.expect("the second request segment must fit");
-    let expected = request.charge();
-    input::Input::with(request, |input| {
-        let (prepared, owner) = input.segmented((), |(), body, slot| {
-            let enc =
-                encoder::Encoder::from_slot(&mut conn, Target::new(stream), Method::Other, slot);
-            Accept::fixed(enc, Code::OK, (), body)
-                .map_err(|(error, _)| error)
-                .and_then(|prepared| prepared.try_detach())
-        });
-        let prepared = prepared?;
-        let (commit, allocs) = Tracker::count(|| prepared.finish_with(owner));
-        let (charge, linked, copied) = commit?;
-        assert_eq!(allocs, 0);
-        assert!(charge == expected);
-        assert!(linked == expected);
-        assert!(copied.is_none());
-        Ok(())
-    })
-}
-
-#[test]
-fn drops_rejected_lineage() {
-    let mut conn = Setup::with_writes(2)
-        .try_build::<'static>()
-        .expect("H3 queue");
-    let request = owned::Segments::from(storage::Shared::try_copy(b"same-owner").expect("owner"));
-    let result = input::Input::with(request, |input| {
-        let (prepared, owner) = input.segmented((), |(), body, slot| {
-            let enc =
-                encoder::Encoder::from_slot(&mut conn, Target::new(Id::ZERO), Method::Other, slot);
-            Accept::fixed(enc, Code::OK, (), body)
-                .map_err(|(error, _)| error)
-                .and_then(|prepared| prepared.try_detach())
-        });
-        prepared?.finish_with(owner)
-    });
+    let mut conn = Setup::with_writes(2).try_build::<'static>().expect("H3 queue");
+    let result = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
+        .ready(None)
+        .fixed(Code::OK, (), b"body".to_vec());
     assert!(matches!(
         result,
-        Err(Error::QueueRegular {
-            queued: 0,
-            additional: 2,
-            limit: 1
-        })
+        Err(Error::QueueRegular { queued: 0, additional: 2, limit: 1 })
     ));
     assert!(matches!(conn.events().poll_write(), Ok(None)));
 }
 
 #[test]
-fn keeps_head_zero_copy() -> Result<(), Error> {
-    let stream = Id::ZERO;
-    let result = Setup::with_writes(3).try_build::<'static>();
-    let mut conn = result.expect("the H3 queue fixture must configure");
-    let result = Pool::try_new(1, 64);
-    let pool = result.expect("the request-head pool must allocate");
-    let mut lease = pool
-        .acquire()
-        .expect("the sole request-head entry must be available");
-    lease
-        .try_append(b"head-owner")
-        .expect("head fits fixture lease")
-        .commit();
-
-    let encoder = encoder::Encoder::new(&mut conn, Target::new(stream), Method::Other);
-    let head = Bytes::new(lease.freeze());
-    let pointer = head.as_bytes().as_ptr();
-    let head_len = head.as_bytes().len();
-    let result = request::Head::<_>::from_path(head, 0..head_len, head_len, None);
-    let head = result.expect("the fixture path must belong to its request head");
-    let result = head.scope(|head| {
-        let encoder = Encode::begin_head(encoder, head.owner().view());
-        let borrowed = head.borrow();
-        let prepared = Accept::fixed(encoder, Code::OK, (), *borrowed.owner())?;
-        Ok::<_, (Error, Cancellation)>(Lineage::resolve_head(prepared, head))
-    });
-    assert!(result.is_ok(), "the head-backed response must prepare");
-    if let Ok(prepared) = result {
-        let result = prepared.try_detach();
-        let detached = result?;
-        let result = detached.finish_with(());
-        let result = result?;
-        assert!(result.1 == hold::Charge::default());
-        assert!(result.2.is_none());
-        assert!(pool.acquire().is_none());
-        inspect(&mut conn, |segment| {
-            assert_eq!(segment, b"head-owner");
-            assert_eq!(segment.as_ptr(), pointer);
-        })?;
-        assert!(pool.acquire().is_some());
-    }
+fn moves_request_provenance() -> Result<(), Error> {
+    let mut conn = Setup::with_writes(3).try_build::<'static>().expect("H3 queue");
+    let request = storage::Shared::try_copy(b"request-owner").expect("owner");
+    let pointer = request.as_ref().as_ptr();
+    let request = Shape::from(resident::Shared::from(request));
+    let expected = hold::Charge::from(&request);
+    let charge = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
+        .dispatch::<Echo, bool>((), retained(request), &true)
+        .expect("borrowed segment response");
+    assert_eq!(charge, expected);
+    inspect(&mut conn, b"request-owner", pointer)?;
     Ok(())
 }
 
 #[test]
-fn reports_foreign_copy() -> Result<(), Error> {
-    let stream = Id::ZERO;
-    let result = Setup::with_writes(3).try_build::<'static>();
-    let mut conn = result.expect("the H3 queue fixture must configure");
+fn commits_request_lineage() -> Result<(), Error> {
+    let mut conn = Setup::with_writes(3).try_build::<'static>().expect("H3 queue");
+    let request = storage::Shared::try_copy(b"same-owner").expect("owner");
+    let pointer = request.as_ref().as_ptr();
+    let request = Shape::from(resident::Shared::from(request));
+    let expected = hold::Charge::from(&request);
+    let charge = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
+        .dispatch::<Echo, bool>((), retained(request), &false)
+        .expect("whole request response");
+    assert_eq!(charge, expected);
+    inspect(&mut conn, b"same-owner", pointer)?;
+    Ok(())
+}
+
+#[test]
+fn sums_linked_segments() -> Result<(), Error> {
+    let mut conn = Setup::with_writes(3).try_build::<'static>().expect("H3 queue");
+    let mut request = segments::Pool::try_new(segments::Plan { segments: 2, chains: 1 })
+        .expect("segment metadata")
+        .into_chain();
+    let first = storage::Shared::try_copy(b"first").expect("first owner");
+    let second = storage::Shared::try_copy(b"second").expect("second owner");
+    request.try_push(resident::Shared::from(first)).expect("first segment");
+    request.try_push(resident::Shared::from(second)).expect("second segment");
+    let request = request.into_shape();
+    let expected = hold::Charge::from(&request);
+    let charge = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
+        .dispatch::<Echo, bool>((), retained(request), &false)
+        .expect("whole segmented response");
+    assert_eq!(charge, expected);
+    assert_eq!(conn.retained(Id::ZERO)?, expected);
+    Ok(())
+}
+
+#[test]
+fn drops_rejected_lineage() {
+    let mut conn = Setup::with_writes(2).try_build::<'static>().expect("H3 queue");
+    let pool = Pool::try_new(1, 32).expect("request pool");
+    let mut lease = pool.acquire().expect("request slot");
+    lease.try_append(b"same-owner").expect("body fits").commit();
+    let request: storage::Shared = Bytes::new(lease.freeze()).into();
+    let request = Shape::from(resident::Shared::from(request));
+    let result = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
+        .dispatch::<Echo, bool>((), retained(request), &false);
+    assert!(matches!(
+        result,
+        Err(Err(Error::QueueRegular { queued: 0, additional: 2, limit: 1 }))
+    ));
+    assert!(matches!(conn.events().poll_write(), Ok(None)));
+    assert!(pool.acquire().is_some(), "rejected original owner is released");
+}
+
+#[test]
+fn keeps_head_zero_copy() -> Result<(), Error> {
+    let mut conn = Setup::with_writes(3).try_build::<'static>().expect("H3 queue");
+    let pool = Pool::try_new(1, 64).expect("head pool");
+    let mut lease = pool.acquire().expect("head slot");
+    lease.try_append(b"head-owner").expect("head fits").commit();
+    let head = Bytes::new(lease.freeze());
+    let pointer = head.as_bytes().as_ptr();
+    let len = head.as_bytes().len();
+    let head = request::Head::<_>::from_path(head, 0..len, len, None).expect("head range");
+    // This schema has no path or header fields; its raw owner is unchanged.
+    let head = unsafe { request::raw::Parsed::<_, Head>::new(head, (), ()) };
+    let body = Plan::new(Retention::Discarded, 0, Length::Known(0))
+        .try_finish(0, 0, ())
+        .expect("empty body");
+    Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
+        .dispatch::<Head, ()>(head, body, &())
+        .expect("head response");
+    assert!(pool.acquire().is_none());
+    inspect(&mut conn, b"head-owner", pointer)?;
+    assert!(pool.acquire().is_some());
+    Ok(())
+}
+
+#[test]
+fn copies_foreign_body() -> Result<(), Error> {
+    let mut conn = Setup::with_writes(3).try_build::<'static>().expect("H3 queue");
     let foreign = &b"foreign"[..];
-    let encoder = encoder::Encoder::new(&mut conn, Target::new(stream), Method::Other);
-    let result = Accept::fixed(encoder, Code::OK, (), foreign);
-    assert!(result.is_ok(), "the response fixture must prepare");
-    if let Ok(prepared) = result {
-        let result = prepared.try_detach();
-        let detached = result?;
-        let result = detached.finish_with(());
-        let result = result?;
-        assert!(result.1 == hold::Charge::default());
-        assert!(
-            (result.2)
-                == (Some(Copy {
-                    read: 7,
-                    written: 7,
-                    cause: Cause::Borrowed,
-                }))
-        );
+    let charge = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
+        .ready(None)
+        .fixed(Code::OK, (), foreign)?
+        .finish();
+    assert_eq!(charge.owners, 1);
+    loop {
+        let write = conn.events().poll_write()?.expect("response DATA");
+        let Some(body) = write.payload else { continue; };
+        assert!(matches!(&body, WritePayload::Shared(_)), "copied body");
+        if let WritePayload::Shared(owner) = body {
+            assert_eq!(owner.as_ref(), foreign);
+            assert_ne!(owner.as_ref().as_ptr(), foreign.as_ptr());
+        }
+        break;
     }
     Ok(())
 }

@@ -8,7 +8,7 @@ use dope_quic::{
             data::stream,
             life::{create, ready},
             set,
-            wire::{cert, ingress, packet},
+            wire::{cert, packet},
         },
     },
     stream::Retain,
@@ -100,7 +100,7 @@ impl<'d> Link<'d> {
             }
             .to_string();
             let boundary = if request.data.bytes.is_empty() {
-                request.data.boundary
+                request.data.body_boundary()
             } else {
                 Boundary::More
             };
@@ -142,7 +142,7 @@ impl<'d> Link<'d> {
                 5
             };
             target
-                .headers(&fields[..count], boundary)
+                .headers(request.head.fields.unwrap_or(&fields[..count]), boundary)
                 .map_err(Failure::Send)?;
             if !request.data.bytes.is_empty() {
                 if let Some(split) = request.data.split {
@@ -156,11 +156,12 @@ impl<'d> Link<'d> {
                                 at: split,
                             })?;
                     target.data(first, Boundary::More).map_err(Failure::Send)?;
-                    if !request.data.defer_tail {
-                        target
-                            .data(rest, request.data.boundary)
-                            .map_err(Failure::Send)?;
+                    if request.data.defer_tail {
+                        continue;
                     }
+                    target
+                        .data(rest, request.data.body_boundary())
+                        .map_err(Failure::Send)?;
                 } else {
                     let size = request
                         .data
@@ -169,13 +170,18 @@ impl<'d> Link<'d> {
                     let mut chunks = request.data.bytes.chunks(size).peekable();
                     while let Some(bytes) = chunks.next() {
                         let boundary = if chunks.peek().is_none() {
-                            request.data.boundary
+                            request.data.body_boundary()
                         } else {
                             Boundary::More
                         };
                         target.data(bytes, boundary).map_err(Failure::Send)?;
                     }
                 }
+            }
+            if let Some(trailers) = request.data.trailers {
+                target
+                    .headers(trailers, request.data.boundary)
+                    .map_err(Failure::Send)?;
             }
         }
         if dispatch == Dispatch::Initial {
@@ -224,6 +230,16 @@ impl<Q> Client<'_, Q> {
                                     return Ok(None);
                                 };
                                 let request = proof.requests[slot];
+                                if let Some(expected) = request.expect.content_type
+                                    && !head.fields().iter().any(|field| {
+                                        field.name == b"content-type" && field.value == expected
+                                    })
+                                {
+                                    return Err(Failure::Scenario(format!(
+                                        "stream {} missing response content-type {expected:?}",
+                                        stream.get()
+                                    )));
+                                }
                                 proof.replies.status_ok[slot] = head.fields().iter().any(|field| {
                                     field.name == b":status" && field.value == request.expect.status
                                 });
@@ -325,11 +341,17 @@ impl<Q> Client<'_, Q> {
                 .map_err(Failure::Receive)?;
             match result {
                 Step::Item(result) => {
-                    if let Some((stream, bytes, boundary)) = result? {
+                    if let Some((stream, data)) = result? {
                         link.h3
                             .send()
-                            .data(stream, bytes, boundary)
+                            .data(stream, data.bytes, data.body_boundary())
                             .map_err(Failure::Send)?;
+                        if let Some(trailers) = data.trailers {
+                            link.h3
+                                .send()
+                                .headers(stream, trailers, data.boundary)
+                                .map_err(Failure::Send)?;
+                        }
                     }
                 }
                 Step::More => {}
@@ -399,7 +421,7 @@ where
     type Connection = Link<'d>;
     type Create = Self;
     type Events =
-        set::Set<set::On, set::Off, set::On, set::Off, set::Off, set::Off, ingress::Off, Q>;
+        set::Set<set::On, set::Off, set::On, set::Off, set::Off, set::Off, set::Off, Q>;
 }
 
 impl<'d, B: Retain<'d>, Q> create::Mode<Self, DIALER, B, resident::Shared<'d>, id::Driver<'d>>

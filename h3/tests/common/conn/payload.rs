@@ -1,8 +1,7 @@
 use dope_quic::wire::varint::VarInt;
-use o3::{alloc, buffer::hold};
+use o3::{alloc, buffer::{hold, resident, segments::Shape}};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
-    Payload,
     conn::{
         event::{Event, Identity},
         output,
@@ -66,10 +65,10 @@ impl Owned for Option<WritePayload<'_>> {
 }
 
 pub trait Data<'d> {
-    fn into_data(self) -> Option<Payload<'d>>;
+    fn into_data(self) -> Option<Shape<resident::Shared<'d>>>;
 }
 impl<'d, S, B, I: Identity> Data<'d> for Option<Event<'d, S, B, I>> {
-    fn into_data(self) -> Option<Payload<'d>> {
+    fn into_data(self) -> Option<Shape<resident::Shared<'d>>> {
         match self {
             Some(Event::Data { data, .. }) => Some(data),
             _ => None,

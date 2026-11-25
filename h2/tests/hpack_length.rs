@@ -18,7 +18,7 @@ fn rejects_huge_lengths() {
     ];
     for &len in &cases {
         let mut bytes = vec![0x00u8];
-        PrefixedInt::<7>::new(len).encode(0x00, &mut bytes);
+        assert!(PrefixedInt::<7>::new(len).try_encode(0x00, &mut bytes).is_ok());
         bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
         let dec = Decoder::try_new(4096).expect("HPACK decoder capacity");
         let mut fields = 0;
@@ -34,7 +34,7 @@ fn rejects_huge_lengths() {
 #[test]
 fn rejects_large_length() {
     let mut bytes = vec![0x00u8];
-    PrefixedInt::<7>::new((1u64 << 24) + 1).encode(0x00, &mut bytes);
+    assert!(PrefixedInt::<7>::new((1u64 << 24) + 1).try_encode(0x00, &mut bytes).is_ok());
     bytes.extend_from_slice(&[0u8; 16]);
     let dec = Decoder::try_new(4096).expect("HPACK decoder capacity");
     let mut fields = 0;

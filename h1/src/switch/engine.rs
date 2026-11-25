@@ -59,7 +59,7 @@ impl<D> Engine for switch::Enabled<D> {
 }
 
 impl<D> switch::Enabled<D> {
-    pub(crate) fn commit(&mut self) -> Option<&mut D> {
+    pub fn commit(&mut self) -> Option<&mut D> {
         let (phase @ Phase::Switching, _, raw) = self.0.as_mut()? else {
             return None;
         };

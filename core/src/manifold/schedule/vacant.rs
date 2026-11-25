@@ -4,7 +4,7 @@ use o3::depot::queue::indexed::lanes::entry;
 
 use crate::manifold::{
     self,
-    schedule::{Block, LANES, WorkClass},
+    schedule::{Block, LANES, Vacancy, WorkClass},
 };
 
 #[must_use]
@@ -19,6 +19,10 @@ impl<'a, K: manifold::raw::Key, T, B: Block> Vacant<'a, K, T, B> {
             slot,
             block: marker::PhantomData,
         }
+    }
+
+    pub fn into_inner(self) -> Vacancy<'a, K, T> {
+        self.slot
     }
 
     /// Stores an admitted owner with its initial runnable class.

@@ -18,7 +18,7 @@ use dope_fiber::{
 };
 use o3::buffer::{hold, storage::provided::account};
 use sark_client::{Error, Failure, Safety, capacity, protocol, timeout};
-use sark_fiber::client::config::{Config, Stage};
+use sark_client::config::{Config, Stage};
 use sark_http::method::Method;
 
 #[test]
@@ -26,7 +26,9 @@ fn response_at_cap_succeeds() {
     peer::with_body("", b"Hello, World!", |addr| {
         for flavor in FLAVORS {
             let config = Config::new(addr.to_string()).wire_limit("Hello, World!".len());
-            let resp = Request::get(flavor, addr, config, "/").collect();
+            let resp = Request::get(flavor, addr, config, "/").collect(
+                |cause| panic!("{cause:?}"),
+            );
             assert_eq!(resp.status().as_u16(), 200);
             assert_eq!(
                 str::from_utf8(resp.body().as_slice()).expect("peer body is source UTF-8"),
@@ -49,7 +51,9 @@ fn response_over_cap_errors() {
                         Error::Protocol(protocol::Error::BodyLimit)
                     ));
                     assert_eq!(error.safety(), Safety::PossiblyCommitted);
-                })
+                },
+                    |cause| panic!("{cause:?}"),
+                )
                 .expect("HTTP request execution");
         }
     });
@@ -78,7 +82,9 @@ fn queue_limit_at_delivery() {
                         )) if limit.get() == 64
                     ));
                     assert_eq!(error.safety(), Safety::PossiblyCommitted);
-                })
+                },
+                    |cause| panic!("{cause:?}"),
+                )
                 .expect("HTTP request execution");
         }
     });
@@ -108,7 +114,9 @@ fn wire_memory_at_ingress() {
                     assert!(need.get() > 256);
                     assert!(spare <= 256);
                     assert_eq!(error.safety(), Safety::PossiblyCommitted);
-                })
+                },
+                    |cause| panic!("{cause:?}"),
+                )
                 .expect("HTTP request execution");
         }
     });
@@ -181,6 +189,7 @@ fn staging_ceiling_closes() {
                                 std::assert_matches!(result, Err(drive::Error::Shutdown));
                             },
                             report,
+                            |cause| panic!("{cause:?}"),
                         )
                         .expect("fixed HTTP request execution"),
                     Flavor::OnDemand => origins::Plan::new(config, 1, 1, 1)
@@ -196,6 +205,7 @@ fn staging_ceiling_closes() {
                                 std::assert_matches!(result, Err(drive::Error::Shutdown));
                             },
                             report,
+                            |cause| panic!("{cause:?}"),
                         )
                         .expect("on-demand HTTP request execution"),
                 }
@@ -268,7 +278,9 @@ fn timeout_retry() {
                                 assert_eq!(failure.attempt(), 1);
                                 assert_eq!(failure.safety(), Safety::PossiblyCommitted);
                             }
-                        })
+                        },
+                            |cause| panic!("{cause:?}"),
+                        )
                         .expect("HTTP request execution");
                     server
                         .finish()

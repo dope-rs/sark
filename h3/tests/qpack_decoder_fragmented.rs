@@ -49,7 +49,7 @@ fn fragmented_cancel() {
 fn cancellation_rejects_non_stream_id() {
     let mut conn = Connection::with_role(Role::Server).expect("connection");
     let mut wire = vec![3];
-    stream::Instruction::StreamCancellation { stream_id: 1 << 62 }.encode(&mut wire);
+    assert!(stream::Instruction::StreamCancellation { stream_id: 1 << 62 }.try_encode(&mut wire).is_ok());
     assert_eq!(
         Receive::new(&mut conn).owned(Id::new(2).expect("decoder"), wire, Boundary::More),
         Err(Error::QpackDecoderStream(stream::Error::StreamId(

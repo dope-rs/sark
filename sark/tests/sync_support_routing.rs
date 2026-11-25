@@ -2,7 +2,7 @@ use std::{convert, net::TcpStream};
 
 use dope::{
     core::{
-        driver::{life::recovery, route::KeyTag},
+        driver::{ route::KeyTag},
         io::socket::option::Switch,
     },
     runtime::{
@@ -94,12 +94,7 @@ fn static_uses_zero_flights() {
                             .map_err(topology::Failure::Install)?
                             .map_err(|error| error.map_install(|never| match never {}))
                     },
-                    recovery::Policy::new(
-                        |report| reports.push(report),
-                        |failure: recovery::Recovery<'_, '_>| -> convert::Infallible {
-                            panic!("native H2 recovery: {:?}", failure.cause())
-                        },
-                    ),
+                    |report| reports.push(report),
                     |result| {
                         assert!(matches!(result, Ok(Ok(_))), "H2 server shutdown");
                         Ok::<(), convert::Infallible>(())

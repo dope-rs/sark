@@ -1,30 +1,14 @@
 //! Socket-free H3 startup ownership.
 use std::marker;
 
-use dope::core::driver::{
-    self, settings,
-    settings::{claim, errors},
-};
+use dope::core::driver::settings::{self, claim, errors};
 use dope_quic::{
-    conn::{id, life::options},
+    conn::life::options,
     errors::Connect,
-    runtime::{
-        embedded,
-        mux::{app::Driver, handler},
-        receive,
-    },
+    runtime::{embedded::{plan, server}, receive},
     rustls::ServerConfig,
-    stream,
 };
-use embedded::{plan, server};
-use handler::hook::wire::packet;
-use o3::buffer::resident;
-use sark_core::{life::session, manifold::task::app};
-use sark_http::payload::compress::dynamic::hash;
-
-use crate::manifold::server::{
-    Config, ConfigError, Handle, Setup, Tasks, deadline, startup::Local,
-};
+use crate::manifold::server::{Config, ConfigError, Setup};
 
 #[derive(Debug)]
 pub enum PrepareError {
@@ -38,25 +22,11 @@ pub enum BindError<E> {
     Transport(server::BindError),
 }
 
-impl<E> From<server::BindFailure<E>> for BindError<E> {
-    fn from(error: server::BindFailure<E>) -> Self {
-        match error {
-            server::BindFailure::Application(error) => Self::Application(error),
-            server::BindFailure::Endpoint(error) => Self::Transport(error),
-        }
-    }
-}
-
-type Bound<'d, const ID: u8, A, O, B, E> = Result<
-    embedded::Endpoint<'d, ID, Local<'d, A, O, packet::Off>, B, embedded::Run<Tasks>>,
-    BindError<E>,
->;
-
 /// Validated H3 server authority for a socket-free QUIC component.
 #[must_use = "an embedded H3 plan must be bound to its generated application"]
 pub struct Embedded<const ID: u8, R: receive::Policy = receive::Retained> {
-    quic: server::Plan<ID>,
-    config: Setup,
+    pub quic: server::Plan<ID>,
+    pub config: Setup,
     receive: marker::PhantomData<fn() -> R>,
 }
 
@@ -74,46 +44,6 @@ impl<const ID: u8, R: receive::Policy> Embedded<ID, R> {
             config,
             receive: marker::PhantomData,
         })
-    }
-
-    pub fn try_bind<'d, T, O>(
-        self,
-        router: T,
-        mode: O,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Bound<'d, ID, T::Runtime, O, R::Buffer<'d>, T::Error>
-    where
-        T: app::Bind<'d, Target = Handle<'d, ID>>,
-        Tasks: Driver<
-                'd,
-                Local<'d, T::Runtime, O, packet::Off>,
-                ID,
-                R::Buffer<'d>,
-                resident::Shared<'d>,
-            >,
-        R::Buffer<'d>: stream::Retain<'d>,
-        Local<'d, T::Runtime, O, packet::Off>:
-            handler::Handler<ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
-    {
-        let quic = self.quic;
-        let config = self.config;
-        let seed = hash::Seed::new(driver.driver_ref().random_seed());
-        quic.bind_with::<Local<'d, T::Runtime, O, packet::Off>, R::Buffer<'d>, Tasks, _, _>(
-            driver,
-            |binding| {
-                Local::try_bind(
-                    binding,
-                    router,
-                    config,
-                    mode,
-                    session::Disabled,
-                    deadline::Disabled,
-                    seed,
-                )
-                .map(|handler| (handler, Tasks::new()))
-            },
-        )
-        .map_err(Into::into)
     }
 }
 

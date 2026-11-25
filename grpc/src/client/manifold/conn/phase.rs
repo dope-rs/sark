@@ -1,24 +1,20 @@
-use std::mem;
+use std::{mem, task};
 
-use dope::{
-    core::{
-        driver::{
-            route::{Identity, KeyTag},
-            schedule::ready,
-        },
-        random,
-    },
-    manifold::client::{close, conn},
-    net::link::pool::change::opening,
-};
-use sark_h2::client;
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::core::driver::schedule::{ready, ready::wake::table};
+use dope::core::random;
+use dope::manifold::client::{close, conn};
+use dope::manifold::client::open;
+use o3::base::cell::region;
 
 use crate::{
     client::{
-        manifold::{conn::active::Active, error},
+        manifold::{
+            channel, conn::active::Active, error, handle,
+            ops::{cancels, send::Upload},
+        },
         state::plan,
     },
-    protocol::section,
 };
 
 pub(in crate::client::manifold) enum Phase<'d, ID: Identity> {
@@ -57,7 +53,7 @@ impl<'d, ID: Identity> Phase<'d, ID> {
         &mut self,
         lifetime: conn::Lifetime<'d, ID>,
         ready: ready::Target<'d>,
-        protocol: plan::Plan<client::Plan<section::Plan>>,
+        protocol: plan::Plan,
         seed: &random::Seed,
     ) -> Result<(), close::Reason> {
         if matches!(self, Self::Active { .. } | Self::Retired { .. }) {
@@ -79,9 +75,9 @@ impl<'d, ID: Identity> Phase<'d, ID> {
         }
     }
 
-    pub(in crate::client::manifold) fn open(&self) -> Option<conn::Id<'d, ID>> {
+    pub(in crate::client::manifold) fn open(&mut self) -> Option<&mut Active<'d, ID>> {
         match self {
-            Self::Active { active, .. } => Some(active.connection()),
+            Self::Active { active, .. } => Some(active),
             Self::Vacant(_) | Self::Retired { .. } => None,
         }
     }
@@ -129,25 +125,10 @@ impl<'d, ID: Identity> Phase<'d, ID> {
         }
     }
 
-    pub(in crate::client::manifold) fn exhaust(&mut self, cause: opening::Exhaustion) {
+    pub(in crate::client::manifold) fn exhaust(&mut self, cause: open::Exhaustion) {
         if let Self::Vacant(terminal) = self {
             *terminal = Some(error::Error::Exhausted(cause));
         }
-    }
-
-    pub(in crate::client::manifold) fn retire(
-        &mut self,
-        conn: conn::Id<'d, ID>,
-        reason: close::Reason,
-    ) {
-        let phase = mem::replace(self, Self::Vacant(None));
-        *self = match phase {
-            Self::Active { active, terminal } if active.connection() == conn => Self::Retired {
-                active,
-                terminal: terminal.or(Some(error::Error::Disconnected(reason))),
-            },
-            phase => phase,
-        };
     }
 
     pub(in crate::client::manifold) fn disconnect(
@@ -216,6 +197,93 @@ impl<'d, ID: Identity> Phase<'d, ID> {
             Self::Active { .. } => Err(error::Error::StaleCapability),
             Self::Retired { terminal, .. } | Self::Vacant(terminal) => {
                 Err(Self::take(terminal).unwrap_or(error::Error::NotConnected))
+            }
+        }
+    }
+}
+
+impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, T, ID: Identity>
+    handle::Call<'app, 'life, 'd, P, T, ID>
+where
+    T: Into<cancels::Call<'d>>,
+{
+    pub(in crate::client::manifold) fn new(
+        scope: handle::Scope<'app, 'life, 'd, P, ID>,
+        call: cancels::Registered<T>,
+    ) -> Self {
+        Self {
+            scope,
+            call: Some(call),
+        }
+    }
+
+    pub(in crate::client::manifold) fn poll_finish(
+        &mut self,
+        token: &mut region::Token<region::Identity<'d, 1>>,
+    ) -> task::Poll<Result<T::Finished<'app, 'life, P, ID>, error::Error>>
+    where
+        T: Upload<'d>,
+    {
+        let Some(stream) = self.call.take() else {
+            return task::Poll::Pending;
+        };
+        let shared = &self.scope.port.shared;
+        table::Table::with_source(
+            channel::raw::Source { shared, token },
+            |state, scope, sink| {
+                let done = (scope, sink);
+                shared.drain(state, &done);
+                {
+                    match &mut state.phase {
+                        Phase::Active { active, .. } => {
+                            if active.connection() != self.scope.connection {
+                                if shared.sender_waiters.has_waiters() {
+                                    shared.publish_capacity(active.owner_cap());
+                                }
+                                return task::Poll::Ready(Err(error::Error::StaleCapability));
+                            }
+                            let result = active.session.state.finish(stream.key(), &done);
+                            active.wake();
+                            if shared.sender_waiters.has_waiters() {
+                                shared.publish_capacity(active.owner_cap());
+                            }
+                            result?;
+                            task::Poll::Ready(Ok(T::into_finished(stream, self.scope)))
+                        }
+                        Phase::Retired { active, terminal } => {
+                            let error =
+                                Phase::<ID>::take(terminal).unwrap_or(error::Error::NotConnected);
+                            if active.connection() == self.scope.connection {
+                                active.wake();
+                            }
+                            task::Poll::Ready(Err(error))
+                        }
+                        Phase::Vacant(terminal) => task::Poll::Ready(Err(
+                            Phase::<ID>::take(terminal).unwrap_or(error::Error::NotConnected),
+                        )),
+                    }
+                }
+            },
+        )
+    }
+}
+
+mod raw {
+    use super::{Phase, close, conn, error};
+    use dope::core::driver::route::Identity;
+    use std::ptr;
+
+    impl<'d, ID: Identity> Phase<'d, ID> {
+        pub(in crate::client::manifold) fn retire(&mut self, conn: conn::Id<'d, ID>, reason: close::Reason) {
+            let parent = ptr::from_mut(self);
+            if let Self::Active { active, terminal } = self
+                && active.connection() == conn
+            {
+                let terminal = terminal.take().or(Some(error::Error::Disconnected(reason)));
+                // The same exclusive, movable Active field is transferred without
+                // a callback or fallible operation before its parent is restored.
+                let active = unsafe { ptr::read(active) };
+                unsafe { ptr::write(parent, Self::Retired { active, terminal }) };
             }
         }
     }

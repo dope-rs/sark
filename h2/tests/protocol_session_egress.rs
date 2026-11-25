@@ -9,7 +9,7 @@ use common::{
 use sark_h2::conn::event::Event;
 use sark_http::field;
 
-use crate::common::headers::entry;
+use crate::common::headers::{self, entry};
 
 pub mod common;
 
@@ -84,15 +84,7 @@ fn first_local_stream() {
     let id = conn
         .streams()
         .headers()
-        .request(
-            [
-                field::literal!(entry(b":method", b"GET")),
-                field::literal!(entry(b":scheme", b"http")),
-                field::literal!(entry(b":path", b"/")),
-                field::literal!(entry(b":authority", b"x")),
-            ],
-            Boundary::End,
-        )
+        .request(headers::GET, Boundary::End)
         .expect("protocol scenario precondition");
     assert!((id) == (Id::new(1).expect("fixture domain")));
     let out = conn.output().first();

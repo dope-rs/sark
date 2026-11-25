@@ -1,47 +1,31 @@
-use sark_core::{
-    body::Body,
-    decode::{exec, request},
-};
-use sark_http::payload::{
-    owned,
-    response::{Method, dispatch::chunk::Chunk},
-};
+use sark_http::payload::response::dispatch::chunk::Chunk;
 
 use crate::conn::io::replies::Plan;
-use crate::manifold::{encoder, owners, requests::Id};
+use crate::manifold::{encoder, requests::Id};
 
-pub(in crate::manifold) enum Input<'d, P, O> {
-    Buffered(request::Admitted<exec::Task, P, Body<owned::Segments<'d>>>),
-    Built { output: O },
-}
-
-pub(in crate::manifold) struct Buffered<'d, P> {
-    pub(in crate::manifold) request: request::Admitted<exec::Sync, P, Body<owned::Segments<'d>>>,
-    pub(in crate::manifold) method: Method,
-}
-
-pub(in crate::manifold) enum Pending<'d, M: owners::Handoff> {
+#[repr(u8)]
+pub(in crate::manifold) enum Pending<'d, M: dope_quic::stream::release::Mode> {
     // Initial response readiness has not been reported.
-    Future,
+    Future = FUTURE,
     // Initial readiness was reported; no output owner is waiting for admission.
-    Body,
-    Response(encoder::Pending<'d, M>),
-    Chunk(Plan<Chunk<'d>>),
-    End,
+    Body = BODY,
+    Response(encoder::Pending<'d, M>) = RESPONSE,
+    Chunk(Plan<Chunk<'d>>) = CHUNK,
+    End = END,
 }
 
-pub(in crate::manifold) struct Active<'d, T, M: owners::Handoff> {
+pub(in crate::manifold) const FUTURE: u8 = 0;
+pub(in crate::manifold) const BODY: u8 = 1;
+pub(in crate::manifold) const RESPONSE: u8 = 2;
+pub(in crate::manifold) const CHUNK: u8 = 3;
+pub(in crate::manifold) const END: u8 = 4;
+
+pub(in crate::manifold) struct Active<'d, T, M: dope_quic::stream::release::Mode> {
     pub(in crate::manifold) task: T,
     pub(in crate::manifold) pending: Pending<'d, M>,
 }
 
-pub(in crate::manifold) enum Owned<'d, T, M: owners::Handoff> {
-    Active(Active<'d, T, M>),
-    Response(encoder::Pending<'d, M>),
-}
-
 pub(in crate::manifold) enum Dispatch<E> {
-    Idle,
     Active { key: Id },
     Rejected { key: Id, error: E },
 }

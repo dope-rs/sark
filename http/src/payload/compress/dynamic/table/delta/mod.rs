@@ -1,5 +1,5 @@
 use crate::{
-    field::metadata::{block, map::record::Match},
+    field::metadata::block,
     payload::compress::dynamic::{ENTRY_OVERHEAD, hash, mode, table, table::state::Size},
 };
 
@@ -22,6 +22,17 @@ pub enum Position {
     Base(usize),
     /// An entry in this transaction, addressed by insertion order.
     Staged(usize),
+}
+
+impl Position {
+    fn older_than(self, protected: Self) -> bool {
+        match (self, protected) {
+            (Self::Base(relative), Self::Base(bound)) => relative > bound,
+            (Self::Base(_), Self::Staged(_)) => true,
+            (Self::Staged(_), Self::Base(_)) => false,
+            (Self::Staged(ordinal), Self::Staged(bound)) => ordinal < bound,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,75 +145,6 @@ impl Change {
         }
     }
 
-    fn both<I: Copy>(
-        &self,
-        table: &table::Table<mode::Direct>,
-        pending: &buffer::Storage,
-        probe: hash::Probe<'_>,
-        mut map: impl FnMut(Position) -> Option<I>,
-    ) -> Match<I> {
-        let staged =
-            buffer::Search::new(pending).both(probe, self.evicted.staged as usize, |ordinal| {
-                map(Position::Staged(ordinal))
-            });
-        if staged.exact.is_some() {
-            return staged;
-        }
-        let Some(base_len) = self.base_len(table) else {
-            return staged;
-        };
-        let base = table
-            .view()
-            .search()
-            .both(probe, base_len, |relative| map(Position::Base(relative)));
-        Match {
-            exact: base.exact,
-            name: staged.name.or(base.name),
-        }
-    }
-
-    fn exact<I: Copy>(
-        &self,
-        table: &table::Table<mode::Direct>,
-        pending: &buffer::Storage,
-        probe: hash::Probe<'_>,
-        mut map: impl FnMut(Position) -> Option<I>,
-    ) -> Option<I> {
-        let staged =
-            buffer::Search::new(pending).exact(probe, self.evicted.staged as usize, |ordinal| {
-                map(Position::Staged(ordinal))
-            });
-        if staged.is_some() {
-            return staged;
-        }
-        let base_len = self.base_len(table)?;
-        table
-            .view()
-            .search()
-            .exact(probe, base_len, |relative| map(Position::Base(relative)))
-    }
-
-    fn needle<I: Copy>(
-        &self,
-        table: &table::Table<mode::Direct>,
-        pending: &buffer::Storage,
-        needle: hash::Needle<'_>,
-        mut map: impl FnMut(Position) -> Option<I>,
-    ) -> Option<I> {
-        let staged =
-            buffer::Search::new(pending).needle(needle, self.evicted.staged as usize, |ordinal| {
-                map(Position::Staged(ordinal))
-            });
-        if staged.is_some() {
-            return staged;
-        }
-        let base_len = self.base_len(table)?;
-        table
-            .view()
-            .search()
-            .needle(needle, base_len, |relative| map(Position::Base(relative)))
-    }
-
     /// Inserts after evicting the oldest entries required by the table limit.
     fn try_insert<'a>(
         &'a mut self,
@@ -226,12 +168,12 @@ impl Change {
         table: &table::Table<mode::Direct>,
         pending: &buffer::Storage,
         probe: hash::Probe<'_>,
-        mut accept: impl FnMut(Position) -> bool,
+        protected: Position,
     ) -> Result<Insertion<'a>, Error> {
         let (size, available, proof) = Self::prepare(table, probe)?;
         let next = self
             .evicted
-            .try_evict(table, pending, available, &mut accept)?
+            .try_evict(table, pending, available, protected)?
             .added(size);
         Ok(Insertion {
             change: self,
@@ -242,16 +184,8 @@ impl Change {
     }
 
     /// Returns the entry's relative index in the prospective table.
-    fn relative(&self, pending: &buffer::Storage, position: Position) -> Option<usize> {
-        let len = pending.len();
-        match position {
-            Position::Base(relative) => len
-                .checked_sub(self.evicted.staged as usize)?
-                .checked_add(relative),
-            Position::Staged(ordinal) => len
-                .checked_sub(ordinal)
-                .and_then(|distance| distance.checked_sub(1)),
-        }
+    fn relative(&self, pending: &buffer::Storage, relative: usize) -> Option<usize> {
+        pending.len().checked_sub(self.evicted.staged as usize)?.checked_add(relative)
     }
 
     fn base_len(&self, table: &table::Table<mode::Direct>) -> Option<usize> {
@@ -314,7 +248,7 @@ impl Evictions {
         table: &table::Table<mode::Direct>,
         records: &buffer::Storage,
         available: usize,
-        accept: &mut impl FnMut(Position) -> bool,
+        protected: Position,
     ) -> Result<Self, Error> {
         while self.size > available {
             let Some(eviction) = self.next(table, records)? else {
@@ -324,7 +258,7 @@ impl Evictions {
                 }));
             };
             let position = eviction.position;
-            if !accept(position) {
+            if !position.older_than(protected) {
                 return Err(Error::Eviction(position));
             }
             self = eviction.next;

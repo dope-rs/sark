@@ -3,20 +3,20 @@ use std::mem;
 use o3::buffer::write::consume;
 use sark_http::{
     h1::head::{
-        line::{self, Request},
+        line,
         request::Coding,
     },
-    method::Known,
     payload::response::Method,
 };
 
 use crate::wire::head::Connection;
 
 pub(in crate::wire) mod consts;
-pub(in crate::wire) mod framing;
+pub mod framing;
 mod head;
 
-pub(in crate::wire) use head::{Count, Head, Writer};
+pub use head::{Count, Writer};
+pub(in crate::wire) use head::Head;
 
 /// Request semantics and persistence retained until the corresponding response is emitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,16 +47,6 @@ impl Context {
         }
     }
 
-    pub(crate) fn from_request(request: &Request<'_>) -> Self {
-        let method = match request.matched() {
-            Some(Known::Head) => Method::Head,
-            Some(Known::Connect) => Method::Connect,
-            Some(_) => Method::Other,
-            None => Method::from_bytes(request.method()),
-        };
-        Self::new(method, request.version())
-    }
-
     pub const fn method(self) -> Method {
         self.method
     }
@@ -66,7 +56,7 @@ impl Context {
         self
     }
 
-    pub(crate) const fn coding(self) -> Coding {
+    pub const fn coding(self) -> Coding {
         self.coding
     }
 
@@ -77,7 +67,7 @@ impl Context {
         }
     }
 
-    pub(crate) const fn with_connection(mut self, connection: Connection) -> Self {
+    pub const fn with_connection(mut self, connection: Connection) -> Self {
         self.version = match (self.version(), connection) {
             (line::Version::Ten, Connection::KeepAlive) => Version::TenKeepAlive,
             (line::Version::Ten, Connection::Close) => Version::Ten,

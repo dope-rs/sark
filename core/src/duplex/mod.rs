@@ -1,10 +1,9 @@
 //! Protocol-neutral contracts for accepted byte streams.
 use core::convert::Infallible;
-use o3::buffer::write::Slice;
+use o3::buffer::{resident, segments, write::Slice};
 type Opened<S, B, E> = Result<(S, B), (OpenError<E>, B)>;
-use sark_http::{field::metadata::block, payload::owned};
+use sark_http::field::metadata::block;
 
-pub mod admit;
 pub mod input;
 pub mod machine;
 
@@ -13,9 +12,6 @@ use crate::{
     decode::{exec, request::Admitted},
     route,
 };
-
-/// Response-shape marker for a route which establishes a duplex byte stream.
-pub enum Shape {}
 
 /// Failure before a carrier committed its successful establishment response.
 #[repr(u8)]
@@ -37,49 +33,49 @@ pub enum Directive {
 
 #[must_use = "return this output action to the duplex machine"]
 pub struct Action<'d> {
-    output: Option<owned::Segments<'d>>,
+    output: segments::Shape<resident::Shared<'d>>,
     directive: Directive,
 }
 
 impl<'d> Action<'d> {
     pub const fn idle() -> Self {
         Self {
-            output: None,
+            output: segments::Shape::Empty,
             directive: Directive::Wait,
         }
     }
 
-    pub fn send(output: impl Into<owned::Segments<'d>>) -> Self {
+    pub fn send(output: impl Into<segments::Shape<resident::Shared<'d>>>) -> Self {
         Self {
-            output: Some(output.into()),
+            output: output.into(),
             directive: Directive::Wait,
         }
     }
 
     pub const fn end() -> Self {
         Self {
-            output: None,
+            output: segments::Shape::Empty,
             directive: Directive::FinishOutput,
         }
     }
 
-    pub fn send_end(output: impl Into<owned::Segments<'d>>) -> Self {
+    pub fn send_end(output: impl Into<segments::Shape<resident::Shared<'d>>>) -> Self {
         Self {
-            output: Some(output.into()),
+            output: output.into(),
             directive: Directive::FinishOutput,
         }
     }
 
     pub const fn close() -> Self {
         Self {
-            output: None,
+            output: segments::Shape::Empty,
             directive: Directive::FinishSession,
         }
     }
 
-    pub fn send_close(output: impl Into<owned::Segments<'d>>) -> Self {
+    pub fn send_close(output: impl Into<segments::Shape<resident::Shared<'d>>>) -> Self {
         Self {
-            output: Some(output.into()),
+            output: output.into(),
             directive: Directive::FinishSession,
         }
     }
@@ -91,7 +87,7 @@ impl<'d> Action<'d> {
         self
     }
 
-    fn into_parts(self) -> (Option<owned::Segments<'d>>, Directive) {
+    fn into_parts(self) -> (segments::Shape<resident::Shared<'d>>, Directive) {
         (self.output, self.directive)
     }
 }
@@ -100,7 +96,7 @@ impl<'d> Action<'d> {
 pub trait Session<'d> {
     fn receive(
         &mut self,
-        input: owned::Segments<'d>,
+        input: segments::Shape<resident::Shared<'d>>,
         output: Slice<'_, &mut usize>,
         scratch: &mut Vec<u8>,
     ) -> Action<'d>;
@@ -117,7 +113,7 @@ pub enum Never {}
 impl<'d> Session<'d> for Never {
     fn receive(
         &mut self,
-        _: owned::Segments<'d>,
+        _: segments::Shape<resident::Shared<'d>>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> Action<'d> {
@@ -134,7 +130,7 @@ impl<'d> Session<'d> for Never {
 }
 
 /// Exact duplex constructor consumed by multiplexed carriers.
-pub trait Application<'d>: decode::Decode {
+pub trait Application<'d>: decode::Decode<'d> {
     type Duplex: Session<'d>;
 
     /// Extended CONNECT capability of the route language.
@@ -147,7 +143,8 @@ pub trait Application<'d>: decode::Decode {
 }
 
 /// Synchronous admission whose session depends only on the state lifetime.
-pub trait Route<'state, State>: route::Spec<Kind = Shape> {
+pub trait Route<'state, State>: Sized {
+    type Request: route::Project;
     type Session: 'state;
 
     fn open<'req, 'd>(
@@ -158,12 +155,11 @@ pub trait Route<'state, State>: route::Spec<Kind = Shape> {
         'd: 'req + 'state,
         Self::Session: Session<'d>;
 }
-
 const _: () = {
     assert!(core::mem::size_of::<OpenError<Infallible>>() == core::mem::size_of::<u8>());
     assert!(
         core::mem::size_of::<Action<'static>>()
-            <= core::mem::size_of::<Option<owned::Segments<'static>>>()
+            <= core::mem::size_of::<segments::Shape<resident::Shared<'static>>>()
                 + core::mem::size_of::<usize>()
     );
 };

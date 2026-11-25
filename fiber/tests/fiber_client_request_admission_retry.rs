@@ -2,7 +2,6 @@ use common::client::runtime::peer;
 use dope_test::harness::{
     GUARD,
     peer::{AcceptScript, TcpAcceptor},
-    scenario::run::{self, Task as _},
 };
 pub mod common;
 
@@ -24,7 +23,7 @@ use sark_client::{
     Error, RequestError, Safety, capacity, connect,
     protocol::{self, redirect},
 };
-use sark_fiber::client::config::Config;
+use sark_client::config::Config;
 use sark_http::{field, h1::switch, method::Method};
 
 #[test]
@@ -93,7 +92,9 @@ fn rejects_invalid_headers() {
                     failure.cause(),
                     Error::Request(actual) if *actual == expected
                 ));
-            })
+            },
+                |cause| panic!("{cause:?}"),
+            )
             .expect("HTTP request execution");
             peer::empty(&mut acceptor).expect("validation never submits any bytes");
         }
@@ -164,6 +165,7 @@ fn failed_origin_keeps_slot() {
                         assert_eq!(reply.status().as_u16(), 204);
                     },
                     |_| {},
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("dynamic shutdown");
             server
@@ -201,7 +203,9 @@ fn rejects_connect() {
                 ),
                 "{failure:?}"
             );
-        })
+        },
+            |cause| panic!("{cause:?}"),
+        )
         .expect("HTTP request execution");
         peer::empty(&mut acceptor).expect("CONNECT never submits any bytes");
     }
@@ -236,7 +240,9 @@ fn rejects_switch() {
                             switch::Error::UnexpectedSwitch
                         ))
                     ));
-                })
+                },
+                    |cause| panic!("{cause:?}"),
+                )
                 .expect("HTTP request execution");
                 peer.stop()
                     .expect("peer thread")
@@ -280,7 +286,9 @@ fn attempts() {
                         });
                         assert_eq!(failure.attempt(), 2);
                         assert_eq!(failure.safety(), Safety::PossiblyCommitted);
-                    })
+                    },
+                        |cause| panic!("{cause:?}"),
+                    )
                     .expect("retry postprocessing execution");
                     server
                         .stop()
@@ -298,15 +306,17 @@ fn get_retries() {
     for flavor in FLAVORS {
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("retry listener");
         let addr = acceptor.local_addr().expect("listener address");
-        let (served, ()) = run::Entry(move || {
+        let (served, ()) = dope::core::platform::thread::raw::scope(move || {
             let config = Config::new(addr.to_string())
                 .retry(Policy::default())
                 .timeout(Duration::from_secs(3));
             let response = Request::get(flavor, addr, config, "/effect")
-                .collect();
+                .collect(
+                    |cause| panic!("{cause:?}"),
+                );
             assert_eq!(response.status().as_u16(), 200);
-        })
-        .with(|| {
+        }, dope::runtime::process::STACK, |join| {
+            let result = (|| {
             for first in [true, false] {
                 let stream = acceptor.accept_for(GUARD)?.expect("retry connection");
                 stream.read_wait(Some(GUARD))?;
@@ -326,6 +336,8 @@ fn get_retries() {
                 peer::closed(&mut conn)?;
             }
             Ok::<_, peer::Error>(())
+        })();
+            (result, join.finish())
         })
         .expect("client worker");
         served.expect("exactly two retry requests");
@@ -352,7 +364,9 @@ fn uses_exact_authority() {
                 Config::try_new("[2001:DB8::1]:8080").expect("HTTP host allocation"),
                 "/authority",
             )
-            .collect();
+            .collect(
+                |cause| panic!("{cause:?}"),
+            );
             assert_eq!(response.status().as_u16(), 200);
             server
                 .stop()

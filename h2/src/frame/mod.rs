@@ -43,6 +43,23 @@ pub enum Block {
     End,
 }
 
+impl Block {
+    pub(crate) fn from_flags(flags: numbers::Flags) -> Self {
+        if flags.contains(numbers::Flags::END_HEADERS) {
+            Self::End
+        } else {
+            Self::More
+        }
+    }
+
+    const fn flags(self) -> u8 {
+        match self {
+            Self::More => 0,
+            Self::End => numbers::Flags::END_HEADERS,
+        }
+    }
+}
+
 const _: () = {
     assert!(core::mem::size_of::<Block>() == core::mem::size_of::<bool>());
     assert!(core::mem::align_of::<Block>() == core::mem::align_of::<bool>());

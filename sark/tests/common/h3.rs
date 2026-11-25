@@ -1,35 +1,21 @@
-use std::collections::BTreeMap;
-
 use dope_quic::wire::stream::Id;
-use o3::mem::Rejected;
-use sark_core::{
-    body::{
-        self,
-        admit::{Finished, Open, Track},
-    },
-    decode::{Decode, exec, request, state, state::Homogeneous as _},
-    manifold::stream::Boundary,
-};
+use sark_core::{decode::Decode, manifold::stream::Boundary};
 use sark_h3::{
     conn::{
         self, Connection,
         event::{Event, Role},
         io::{Receive, Step},
         options::{self, plan},
-        output::{self, WritePayload},
     },
     frame::{self, Payload, TYPE_HEADERS},
-    link::{Outcome, Transport},
-    manifold,
     qpack::encoder::{self, Encoder},
-    stream::Target,
 };
 use sark_http::{
     field::{
         self, Entry, Pseudo, Value,
-        metadata::section::{self, state::RetainedHead, storage::Block},
+        metadata::section::storage::Block,
     },
-    payload::{fixed, owned, response::status::Code},
+    payload::{fixed, response::status::Code},
 };
 
 pub trait Routing: Decode + Sized {
@@ -137,51 +123,6 @@ sark::define_router! {
     }
 }
 
-type Plan = <H3Router as Decode>::Plan;
-
-impl H3Router {
-    pub fn respond(
-        &self,
-        server: &mut Connection<'_, Plan>,
-        head: RetainedHead<<Plan as section::Policy>::Block, section::state::Selected<Plan>>,
-    ) {
-        let method = head.control().method();
-        let head = self.try_head(head).expect("known route");
-        let started = request::Head::try_start(head, 0, Boundary::End)
-            .map_err(Rejected::discard)
-            .expect("empty GET body")
-            .into_state();
-        let admitted = state::Admission::<state::Admitted>::admit(started);
-        let request =
-            H3RouterRequestFamily::fold(admitted, Complete).expect("GET body must be complete");
-        let request = request
-            .try_map_body(|done| body::Body::try_new(done, owned::Segments::new()))
-            .map_err(|failure| failure.discard().discard())
-            .expect("finished body");
-        request.with_input(|prepared, input| {
-            let (response, owner) = self
-                .try_project(prepared, input, |scoped| {
-                    let (request, slot) = scoped.into_parts();
-                    let encoder = manifold::encoder::Encoder::from_slot(
-                        server,
-                        Target::new(Id::ZERO),
-                        method,
-                        slot,
-                    );
-                    self.try_dispatch(request, encoder)
-                        .map(|response| response.detach())
-                        .map_err(|(error, target)| (error.narrow(), target.stream_id().get()))
-                })
-                .map_err(Rejected::discard)
-                .expect("matching route projection");
-            response
-                .expect("synchronous dispatch")
-                .finish_with(owner)
-                .expect("atomic H3 response");
-        });
-    }
-}
-
 pub trait Framing {
     fn try_frame(&mut self, stream: Id, fields: impl field::Source) -> Result<Vec<u8>, Build>;
 }
@@ -194,56 +135,5 @@ impl Framing for Encoder {
         let mut wire = Vec::new();
         Payload::encode(TYPE_HEADERS, &block, &mut wire).map_err(Build::Frame)?;
         Ok(wire)
-    }
-}
-
-#[derive(Default)]
-pub struct Wire {
-    pub sent: BTreeMap<u64, Capture>,
-}
-
-pub struct Capture(pub Vec<u8>, pub Boundary);
-
-impl<'d> Transport<'d> for Wire {
-    fn send_write(&mut self, write: &output::Write<'d>) -> Outcome {
-        let boundary = write.boundary();
-        let capture = self
-            .sent
-            .entry(write.stream_id().get())
-            .or_insert(Capture(Vec::new(), boundary));
-        capture.1 = boundary;
-        let bytes = &mut capture.0;
-        bytes.extend_from_slice(&write.prefix);
-        if let Some(payload) = write.payload.as_ref() {
-            match payload {
-                WritePayload::Owned(payload) => bytes.extend_from_slice(payload),
-                WritePayload::Shared(payload) => {
-                    bytes.extend_from_slice(payload.as_slice());
-                }
-                WritePayload::Retained(payload) => {
-                    bytes.extend_from_slice(payload.as_slice());
-                }
-                WritePayload::Segmented(payload) => {
-                    for segment in payload.as_chain().segments() {
-                        bytes.extend_from_slice(segment);
-                    }
-                }
-            }
-        }
-        Outcome::Accepted
-    }
-}
-
-struct Complete;
-
-impl<P> exec::Fold<P, state::Admitted, exec::Sync> for Complete {
-    type Output = Result<request::Admitted<exec::Sync, P, Track<Finished>>, body::Error>;
-
-    fn open<S: state::Slot<P>>(self, _: S, _: Track<Open>) -> Self::Output {
-        Err(body::Error::InputIncomplete)
-    }
-
-    fn finished<S: state::Slot<P>>(self, slot: S, body: Track<Finished>) -> Self::Output {
-        Ok(slot.admit(body))
     }
 }

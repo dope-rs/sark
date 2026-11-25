@@ -26,22 +26,11 @@ pub(super) fn build(
         header::{prefixes, scan},
         values::FieldPlan,
     };
-    let [
-        v_auth,
-        v_rqst,
-        v_parts,
-        v_heads,
-        v_input,
-        v_range,
-        v_id,
-        v_err,
-    ] = [
+    let [v_auth, v_rqst, v_heads, v_entry, v_id, v_err] = [
         "__sark_authority",
         "request",
-        "parts",
         "headers",
-        "input",
-        "range",
+        "entry",
         "id",
         "error",
     ]
@@ -52,6 +41,7 @@ pub(super) fn build(
     let slot = format_ident!("{}HeaderSlot", name);
     let raw_path = format_ident!("{}ParamsRaw", name);
     let headers = format_ident!("{}Headers", name);
+    let raw_head = format_ident!("{}HeadersRaw", name);
     let params = format_ident!("{}Params", name);
     let builder = format_ident!("{}TaskBuilder", name);
     let mut body = Plan::from_attrs(&st.attrs)?;
@@ -62,7 +52,7 @@ pub(super) fn build(
             .to_string()
             .to_lowercase()
     );
-    let mut imports = vec![name.clone(), headers.clone(), builder.clone()];
+    let mut imports = vec![name.clone()];
     let json_decl = json.as_ref().map(|(name, declaration)| {
         imports.push(name.clone());
         declaration
@@ -115,17 +105,31 @@ pub(super) fn build(
         view_fields.push(quote!(#ident: #v_auth));
         types::retained(ty, paths)
     });
-    let (headdecl, headcode, read_headers, kinds, raw_head) = binding::build(
+    let binding::Binding {
+        declaration: headdecl,
+        code: headcode,
+        view: read_headers,
+        kinds,
+        projection,
+        wire,
+        capture,
+    } = binding::build(
         paths,
         &vis,
         &name,
         &headers,
+        &raw_head,
         &fields,
         ordered,
         &symbols,
         &mut view_fields,
     )?;
-    imports.push(raw_head.clone());
+    let (raw_fields, own_head) = if kinds.is_empty() {
+        (quote!(()), quote!(()))
+    } else {
+        imports.extend([raw_head.clone(), headers.clone()]);
+        (quote!(#raw_head), quote!(#headers<'d>))
+    };
     let fields::Fields {
         headers: head,
         queries,
@@ -134,6 +138,16 @@ pub(super) fn build(
         body,
         ..
     } = fields;
+    own_init.extend(
+        head.iter()
+            .chain(&queries)
+            .enumerate()
+            .map(|(index, field)| {
+                let name = &field.ident;
+                let index = syn::Index::from(index);
+                quote!(#name: #v_heads.#index)
+            }),
+    );
 
     let (hkinds, qkinds) = kinds.split_at(head.len());
     let headplan = FieldPlan::collect(
@@ -192,28 +206,54 @@ pub(super) fn build(
     };
 
     let (hkind, slot_decl, slot_def, himpl) = if head.is_empty() {
+        let v_slot = local("slot");
         (
-            quote!(#ns_core::route::field::header::Discard),
+            quote!(#ns_http::request::Discard),
             proc_macro2::TokenStream::new(),
             proc_macro2::TokenStream::new(),
-            proc_macro2::TokenStream::new(),
+            quote! {
+                fn prefix(
+                    _: &[::core::primitive::u8],
+                ) -> #ns_http::request::Prefix<Self::Header> {
+                    #ns_http::request::Prefix::Miss(0)
+                }
+
+                fn slice(
+                    _: &[::core::primitive::u8],
+                ) -> ::core::option::Option<Self::Header> {
+                    ::core::option::Option::None
+                }
+
+                fn span(
+                    _: #ns_http::field::metadata::map::record::Span<'_>,
+                ) -> ::core::option::Option<Self::Header> {
+                    ::core::option::Option::None
+                }
+
+                fn set(
+                    _: &mut Self::RawHeaders,
+                    #v_slot: Self::Header,
+                    _: &[::core::primitive::u8],
+                    _: #ns_http::request::span::Span,
+                ) -> ::core::result::Result<(), Self::Error> {
+                    match #v_slot {}
+                }
+            },
         )
     } else {
         imports.push(slot.clone());
         let (decl, def, get, spans, set, encoding) =
-            headplan.slots(paths, &vis, &slot, &identity, &raw_head);
-        let policy = prefixes::build(paths, &headplan, &name, &slot)?;
-        let methods = scan::build(paths, &raw_head, &error, &get, &spans, &set);
+            headplan.slots(paths, &vis, &slot, &identity);
+        let prefix = prefixes::build(paths, &headplan, &slot)?;
+        let methods = scan::build(paths, &get, &spans, &set);
         (
             quote!(#slot),
             decl,
             def,
             quote! {
-                #policy
-                impl #ns_core::route::field::header::Fields<#name<'static>> for #slot {
-                    #methods
-                    #encoding
-                }
+                #prefix
+                #methods
+                #encoding
             },
         )
     };
@@ -223,6 +263,8 @@ pub(super) fn build(
             proc_macro2::TokenStream::new(),
         )
     } else {
+        let qwire = symbols.ident("__WIRE");
+        let v_name = local("name");
         let parse = if ordered {
             use query::try_ordered;
             try_ordered(paths, &qplan, &identity, &symbols)?
@@ -233,11 +275,24 @@ pub(super) fn build(
             quote!(#raw_head),
             quote! {
                 impl #ns_core::route::field::query::Fields<#name<'static>> for #raw_head {
-                    fn parse(
-                        #v_parts: #ns_core::route::field::query::Input<'_, #name<'static>>,
+                    type Input<L, V> = L;
+
+                    fn parse_input<const MAX: ::core::primitive::usize>(
+                        #v_heads: &mut Self,
+                        input: &#ns_http::h1::head::line::Owned<MAX>,
                     ) -> ::core::result::Result<(), #error> {
-                        let (#v_heads, #v_input, #v_range) = #v_parts.into_parts();
+                        <Self as #ns_core::route::field::query::Fields<#name<'static>>>::parse_line(
+                            #v_heads,
+                            &input.request(),
+                        )
+                    }
+                    fn set<const #qwire: ::core::primitive::bool>(
+                        #v_heads: &mut Self,
+                        #v_entry: #ns_http::request::query::Entry<'_, #qwire>,
+                    ) -> ::core::result::Result<(), #error> {
+                        let #v_name = #v_entry.name();
                         #parse
+                        ::core::result::Result::Ok(())
                     }
                 }
             },
@@ -265,20 +320,15 @@ pub(super) fn build(
     let storage = body.storage(paths, named, &vis, &body_param);
     let empty = named.named.is_empty().then(|| {
         quote! {
-            fn empty_task<'d>(
-                #v_id: #ns_http::request::Id<'d>,
-            ) -> ::core::option::Option<#ns_core::route::Built<'d, Self::Task<'d>>> {
-                if ::core::mem::needs_drop::<Self::Task<'d>>()
+            fn empty_task<'d>() -> ::core::option::Option<Self::Ready<'d>> {
+                if ::core::mem::needs_drop::<Self::Ready<'d>>()
                     || ::core::mem::needs_drop::<Self::TaskBuilder<'d>>()
                 {
                     return ::core::option::Option::None;
                 }
-                ::core::option::Option::Some(#ns_core::route::Built::new(
-                    #v_id,
-                    #name::<'d> {
-                        #marker: ::core::marker::PhantomData,
-                    },
-                ))
+                ::core::option::Option::Some(#name::<'d> {
+                    #marker: ::core::marker::PhantomData,
+                })
             }
         }
     });
@@ -327,13 +377,20 @@ pub(super) fn build(
     } else {
         (quote!(#raw_path), quote!(#params<'d>))
     };
-    let own_head = quote!(#headers<'d>);
     let pstart = &expand.start;
-    let owned = quote! {
-        #pstart
-        let #v_heads = #headers::<'d>
-            ::try_from_task(&#v_rqst).map_err(#ns_core::route::Input::Retain)?;
-        #own_peer
+    let owned = if wire {
+        quote! {
+            let #v_rqst = #v_rqst.with_id(#v_id);
+            #pstart
+            let #v_heads: #own_head = #capture;
+            #own_peer
+        }
+    } else {
+        let v_params = local("params");
+        quote! {
+            let #v_params = ();
+            let #v_heads: #own_head = #v_rqst;
+        }
     };
     let task = task::Task {
         names: task::Names {
@@ -347,14 +404,81 @@ pub(super) fn build(
         head: &owned,
         fields: &own_init,
         vis: &vis,
+        length: body.length.is_some(),
     };
-    let task::Output {
-        declaration: task_decl,
-        definition: task_def,
-        reject,
-        ty: task_ty,
-        start,
-    } = task.build(paths, source);
+    let (task_decl, task_def, own, reject) = match task.build(paths, source) {
+        Some(task::Output {
+            declaration,
+            definition,
+            reject,
+            ty,
+            start,
+        }) => {
+            imports.push(builder);
+            (
+                declaration,
+                definition,
+                quote! {
+                    impl #ns_core::route::Own for #name<'static> {
+                        type Ready<'d> = #name<'d>;
+                        type Input<'d> = #ns_core::manifold::task::request::Input<'d, Self>;
+                        type TaskBuilder<'d> = #ty;
+                        type Mode = #ns_core::route::Streaming;
+                        type Receiver<'d> = #ns_core::body::stream::Stream<
+                            #ns_core::body::flow::Construction<'d, Self::TaskBuilder<'d>>
+                        >;
+
+                        fn buffered<'d>(
+                            head: <Self::Head as #ns_core::request::raw::Projection<Self>>::Data<
+                                #ns_http::o3::buffer::storage::Shared
+                            >,
+                            id: #ns_http::request::Id<'d>,
+                            body: #ns_core::body::Body<
+                                #ns_http::o3::buffer::segments::Shape<
+                                    #ns_http::o3::buffer::resident::Shared<'d>
+                                >
+                            >,
+                        ) -> Self::Input<'d> {
+                            #ns_core::manifold::task::request::Input::Buffered { head, id, body }
+                        }
+
+                        fn start_receive<'d>(
+                            head: <Self::Head as #ns_core::request::raw::Projection<Self>>::Data<
+                                #ns_http::o3::buffer::storage::Shared
+                            >,
+                            id: #ns_http::request::Id<'d>,
+                            open: #ns_core::body::admit::Track<#ns_core::body::admit::Open>,
+                        ) -> ::core::result::Result<
+                            Self::Receiver<'d>, <Self as #ns_core::route::Own>::Error<'d>,
+                        > {
+                            let build = <Self as #ns_core::route::Own>::start_stream(head, id)?;
+                            ::core::result::Result::Ok(#ns_core::body::stream::Stream::new(
+                                open, #ns_core::body::flow::Construction::new(build),
+                            ))
+                        }
+
+                        #empty
+                        #start
+                    }
+
+                    impl<'d> ::core::convert::From<#name<'d>>
+                        for #ns_core::manifold::task::request::Input<'d, #name<'static>>
+                    {
+                        fn from(request: #name<'d>) -> Self {
+                            Self::Ready { request }
+                        }
+                    }
+                },
+                reject,
+            )
+        }
+        None => (
+            proc_macro2::TokenStream::new(),
+            proc_macro2::TokenStream::new(),
+            proc_macro2::TokenStream::new(),
+            quote!(match #v_err {}),
+        ),
+    };
     Ok(quote! {
         #( #admitted )*
         #json_decl
@@ -372,19 +496,25 @@ pub(super) fn build(
         #paramsrc
         #task_def
         #slot_def
-        #himpl
         #qimpl
 
-        impl #ns_core::route::Schema for #name<'static> {
+        impl #ns_http::request::Fields for #name<'static> {
             type Header = #hkind;
-            type Query = #qkind;
-            type RawHeaders = #raw_head;
-            type RawParams = #raw_ty;
-            type Body = #body_ty;
+            type RawHeaders = #raw_fields;
             type Error = #error;
-            type Frame = #frame;
 
             const FULL: ::core::primitive::bool = #full;
+
+            #himpl
+        }
+
+        impl #ns_core::route::Schema for #name<'static> {
+            type Head = #ns_core::request::raw::#projection;
+            type Query = #qkind;
+            type RawParams = #raw_ty;
+            type Body = #body_ty;
+            type Frame = #frame;
+
             const AUTHORITY: ::core::primitive::bool = #has_peer;
         }
         #proof
@@ -401,11 +531,9 @@ pub(super) fn build(
             }
             type View<'req, 'd> = #name<'d, #view_args> where 'd: 'req;
 
-            fn try_view<'req, 'body: 'req, 'd: 'body>(
-                #v_req: &#ns_core::request::raw::Parsed<
-                    #ns_core::request::Head<&'req [::core::primitive::u8], #frame>, Self,
-                >,
-                #v_body: #ns_core::body::Scoped<'body, 'd, Self::Body>,
+            fn try_view<'req, 'head: 'req, 'body: 'req, 'd: 'body>(
+                #v_req: &'req <Self::Head as #ns_core::request::raw::Projection<Self>>::Data<&'head [::core::primitive::u8]>,
+                #v_body: <Self::Body as #ns_core::body::Policy>::Ready<'body, 'd>,
             ) -> ::core::result::Result<Self::View<'req, 'd>, <Self as #ns_core::route::Project>::Error<'body>> {
                 #ref_p
                 #read_headers
@@ -417,14 +545,7 @@ pub(super) fn build(
                 })
             }
         }
-        impl #ns_core::route::Own for #name<'static> {
-            type Task<'d> = #name<'d>;
-            type Input<'d> = #ns_core::manifold::task::request::Input<'d, Self>;
-            type TaskBuilder<'d> = #task_ty;
-            type Mode = #ns_core::route::Streaming;
-            #empty
-            #start
-        }
+        #own
         }
     })
 }

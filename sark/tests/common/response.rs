@@ -1,4 +1,4 @@
-use std::{cell::Cell, ops::ControlFlow};
+use std::cell::Cell;
 
 use o3::buffer::{
     storage::{self, Shared},
@@ -8,10 +8,10 @@ use sark::http::{
     field::{self, Value},
     payload::{
         fixed, response,
-        response::{dispatch::Accept, encoded, exact, headers, status::Code},
+        response::{dispatch::{Never, Transaction}, encoded, exact, headers, status::Code},
     },
 };
-use sark_json::writing::{Failure, Size, TryEncode, TryMaxSize, Writer};
+use sark_json::writing::{Size, TryEncode, TryMaxSize};
 
 #[derive(Debug)]
 pub enum Error {
@@ -43,11 +43,15 @@ impl<'field> field::Sink<'field, headers::Application> for Fields<'_> {
         _: field::Indexing,
     ) {
         if self.result.is_ok() {
-            self.result = (|| {
-                self.out.write_slices([name.get(), b": "])?;
-                value.try_write(|bytes| self.out.write_slice(bytes))?;
+            self.result = 'field: {
+                if let Err(error) = self.out.write_slices([name.get(), b": "]) {
+                    break 'field Err(error);
+                }
+                if let Err(error) = value.try_write(&mut self.out) {
+                    break 'field Err(error);
+                }
                 self.out.write_slice(b"\r\n")
-            })();
+            };
         }
     }
 }
@@ -64,16 +68,16 @@ impl SliceSink<'_, '_> {
     }
 }
 
-impl<'d> Accept<'d> for SliceSink<'_, '_> {
-    type Output = (Code, usize);
-    type Error = Error;
+impl<'req, 'd> Transaction<'req, 'd> for SliceSink<'_, '_> {
+    type Stream = Never;
+    type Done = Result<(Code, usize), Error>;
 
     fn fixed<H: field::Source<headers::Application>, B: response::Body<'d>>(
         self,
         _: Code,
         _: H,
         _: B,
-    ) -> Result<Self::Output, Self::Error> {
+    ) -> Self::Done {
         Err(Error::Fixed)
     }
     fn statics<'body: 'd, H: field::Source<headers::Application>>(
@@ -81,7 +85,7 @@ impl<'d> Accept<'d> for SliceSink<'_, '_> {
         status: Code,
         headers: H,
         body: fixed::Body<'body>,
-    ) -> Result<Self::Output, Self::Error> {
+    ) -> Self::Done {
         self.fields(&headers)?;
         write::Slice::new(self.0)
             .write_slice(body.as_slice())
@@ -93,13 +97,26 @@ impl<'d> Accept<'d> for SliceSink<'_, '_> {
         status: Code,
         headers: impl field::Source<headers::Application>,
         body: impl encoded::Source<EXACT>,
-    ) -> Result<Self::Output, Self::Error> {
+    ) -> Self::Done {
         self.fields(&headers)?;
         let plan = body.try_plan().map_err(|error| Error::Size(error.into()))?;
         let len = plan
             .write(&mut write::Slice::new(self.0))
             .map_err(Error::Build)?;
         Ok((status, len))
+    }
+
+
+    fn stream(
+        self,
+        status: Code,
+        headers: impl field::Source<headers::Application>,
+        stream: Option<Never>,
+    ) -> Self::Done {
+        match stream {
+            Some(never) => match never {},
+            None => self.statics(status, headers, fixed::Body::new(&[])),
+        }
     }
 }
 
@@ -183,12 +200,9 @@ impl TryMaxSize for &Counted {
 }
 
 impl TryEncode for &Counted {
-    fn try_write<'a, W: write::Sink>(
-        &self,
-        writer: Writer<'a, W>,
-    ) -> ControlFlow<Failure<'a, W>, Writer<'a, W>> {
+    fn try_write<W: write::Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
         self.writes.set(self.writes.get() + 1);
-        writer.put(self.bytes)
+        writer.write_slice(self.bytes)
     }
 }
 
@@ -205,6 +219,12 @@ pub fn borrowed<'a>(state: &Cell<&'a Counted>) -> CountedReply<'a> {
         status: Code::OK,
         body: state.get(),
     }
+}
+
+#[sark::response(raw)]
+pub struct Plain {
+    pub status: Code,
+    pub body: &'static [u8],
 }
 
 #[sark::response(raw)]

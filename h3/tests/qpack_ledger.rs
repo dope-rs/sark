@@ -112,20 +112,17 @@ fn slots_survive_reuse() {
 
     let mut wire = Vec::new();
     for index in (0..STREAMS).step_by(2) {
-        Instruction::StreamCancellation {
+        assert!(Instruction::StreamCancellation {
             stream_id: index * 4,
-        }
-        .encode(&mut wire);
+        }.try_encode(&mut wire).is_ok());
     }
-    Instruction::InsertCountIncrement {
+    assert!(Instruction::InsertCountIncrement {
         increment: NonZero::<u64>::MIN,
-    }
-    .encode(&mut wire);
+    }.try_encode(&mut wire).is_ok());
     for index in (1..STREAMS).step_by(2) {
-        Instruction::SectionAcknowledgment {
+        assert!(Instruction::SectionAcknowledgment {
             stream_id: index * 4,
-        }
-        .encode(&mut wire);
+        }.try_encode(&mut wire).is_ok());
     }
     assert!(harness.ingest(&wire) == Ok(wire.len()));
 
@@ -144,7 +141,7 @@ fn slots_survive_reuse() {
     );
 
     let mut stale = Vec::new();
-    Instruction::SectionAcknowledgment { stream_id: 0 }.encode(&mut stale);
+    assert!(Instruction::SectionAcknowledgment { stream_id: 0 }.try_encode(&mut stale).is_ok());
     assert!(harness.ingest(&stale) == Err(stream::Error::UnknownSection { stream_id: 0 }));
     harness
         .try_feedback(Instruction::StreamCancellation { stream_id: 800 })
@@ -176,9 +173,9 @@ fn ledger_churn_is_stable() {
     output.clear();
 
     let mut ack = Vec::with_capacity(8);
-    Instruction::SectionAcknowledgment { stream_id: 4 }.encode(&mut ack);
+    assert!(Instruction::SectionAcknowledgment { stream_id: 4 }.try_encode(&mut ack).is_ok());
     let mut cancel = Vec::with_capacity(8);
-    Instruction::StreamCancellation { stream_id: 4 }.encode(&mut cancel);
+    assert!(Instruction::StreamCancellation { stream_id: 4 }.try_encode(&mut cancel).is_ok());
 
     let (_, (allocs, _)) = Tracker::usage(|| {
         for turn in 0..1024 {

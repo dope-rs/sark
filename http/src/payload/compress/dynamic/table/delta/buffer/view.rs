@@ -114,12 +114,12 @@ unsafe impl compact::raw::Source for Lookup<'_> {
 }
 
 unsafe impl<'a> compact::raw::Query for Lookup<'a> {
-    type Item = (usize, Field<'a>, usize);
+    type Item = (usize, Field<'a>);
 
     fn get(value: compact::Value<'_, Self>) -> Self::Item {
         let ordinal = value.index();
         let relative = value.owner().view.header().len as usize - ordinal - 1;
         let (field, _, _) = Entry::indexed(value).into_parts();
-        (ordinal, field, relative)
+        (relative, field)
     }
 }

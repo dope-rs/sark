@@ -1,13 +1,9 @@
 use std::task;
 
-use dope::{
-    core::driver::{
-        route::{Identity, KeyTag},
-        schedule::ready::wake,
-    },
-    manifold::client::{IOV_CAP, conn},
-    net::link::{egress, pool::change::opening},
-};
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::core::driver::schedule::ready::wake;
+use dope::manifold::client::{conn, open};
+use dope::manifold::network::connection::egress;
 use o3::base::cell::{local, region};
 
 use crate::client::{self, channel, outbound};
@@ -16,24 +12,24 @@ use crate::client::{self, channel, outbound};
 pub struct Claimed;
 
 /// The connector's exclusive capacity waiter, retained until this driver drops.
-pub struct Driver<'app, 'life: 'app, 'e: 'life, 'd: 'e, B: ?Sized, ID: Identity = KeyTag<0>> {
-    pub(super) handle: client::Handle<'app, 'life, 'e, 'd, B, ID>,
+pub struct Driver<'app, 'life: 'app, 'd: 'life, B: ?Sized, ID: Identity = KeyTag<0>> {
+    pub(super) handle: client::Handle<'app, 'life, 'd, B, ID>,
 }
 
-impl<B: ?Sized, ID: Identity> Driver<'_, '_, '_, '_, B, ID> {
+impl<B: ?Sized, ID: Identity> Driver<'_, '_, '_, B, ID> {
     /// Cancels only this driver's outstanding capacity registration.
     pub fn clear_waiter(&mut self) {
         self.handle.port.shared.clear_waiter();
     }
 }
 
-impl<'d, B: ?Sized, ID: Identity> Driver<'_, '_, '_, 'd, B, ID> {
+impl<'d, B: ?Sized, ID: Identity> Driver<'_, '_, 'd, B, ID> {
     /// Waits for an open connection using this driver's exclusive wake slot.
     /// An active connection preserves any outstanding capacity registration.
     pub fn poll_active(
         &mut self,
         wake: wake::Waker<'d>,
-    ) -> task::Poll<Result<(), opening::Exhaustion>> {
+    ) -> task::Poll<Result<(), open::Exhaustion>> {
         match self.handle.port.active() {
             Ok(true) => task::Poll::Ready(Ok(())),
             Ok(false) => {
@@ -64,7 +60,7 @@ impl<'d, B: ?Sized, ID: Identity> Driver<'_, '_, '_, 'd, B, ID> {
                 return task::Poll::Ready(Err(error));
             }
         };
-        match local.with_region(|region| port.try_commit(region, plan)) {
+        match port.try_commit(local.into_inner(), plan) {
             Err(client::Error::Admission(_)) => {
                 port.shared.set_waiter(plan.batch(), wake);
                 task::Poll::Pending
@@ -77,7 +73,7 @@ impl<'d, B: ?Sized, ID: Identity> Driver<'_, '_, '_, 'd, B, ID> {
     }
 }
 
-impl<B: ?Sized, ID: Identity> Drop for Driver<'_, '_, '_, '_, B, ID> {
+impl<B: ?Sized, ID: Identity> Drop for Driver<'_, '_, '_, B, ID> {
     fn drop(&mut self) {
         self.clear_waiter();
         self.handle.port.shared.claimed.set(false);
@@ -85,20 +81,20 @@ impl<B: ?Sized, ID: Identity> Drop for Driver<'_, '_, '_, '_, B, ID> {
 }
 
 const _: () =
-    assert!(size_of::<Driver<'static, 'static, 'static, 'static, ()>>() == size_of::<usize>());
+    assert!(size_of::<Driver<'static, 'static, 'static, ()>>() == size_of::<usize>());
 
-pub struct Sender<'a, 'p, 'e, 'd, ID: Identity = KeyTag<0>> {
-    sink: egress::Queue<'a, 'p, 'd, IOV_CAP>,
-    port: &'a channel::Port<'e, 'd, ID>,
+pub struct Sender<'a, 'd, ID: Identity = KeyTag<0>> {
+    sink: egress::Queue<'a, 'd>,
+    port: &'a channel::Port<'d, ID>,
     region: &'a mut region::Token<region::Identity<'d>>,
     conn: conn::Id<'d, ID>,
 }
 
-impl<'a, 'p, 'e, 'd, ID: Identity> Sender<'a, 'p, 'e, 'd, ID> {
+impl<'a, 'd, ID: Identity> Sender<'a, 'd, ID> {
     pub(super) fn new(
         conn: conn::Id<'d, ID>,
-        sink: egress::Queue<'a, 'p, 'd, IOV_CAP>,
-        port: &'a channel::Port<'e, 'd, ID>,
+        sink: egress::Queue<'a, 'd>,
+        port: &'a channel::Port<'d, ID>,
         region: &'a mut region::Token<region::Identity<'d>>,
     ) -> Self {
         Self {

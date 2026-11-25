@@ -1,5 +1,5 @@
 //! JSON sizing and encoding machinery.
-use std::{marker::PhantomData, mem, ops::ControlFlow};
+use std::mem;
 
 use escape::Split;
 use exact::Overflow;
@@ -24,121 +24,64 @@ use sark_http::{
 use crate::{Backing, Plain, Raw, Text, TextValue};
 
 mod escape;
-mod raw;
 
-#[repr(transparent)]
-#[must_use = "continue the writer chain"]
-pub struct Writer<'a, W: write::Sink> {
-    inner: &'a mut W,
-}
-
-#[repr(C)]
-#[must_use = "preserve the sink error"]
-pub struct Failure<'a, W: write::Sink>(W::Error, PhantomData<&'a mut W>);
-
-impl<'a, W: write::Sink> Writer<'a, W> {
-    pub fn new(inner: &'a mut W) -> Self {
-        Self { inner }
-    }
-
-    /// Writes bytes verbatim without JSON validation, quoting, or escaping.
-    pub fn put(self, src: &[u8]) -> ControlFlow<Failure<'a, W>, Self> {
-        match self.inner.write_slice(src) {
-            Ok(()) => ControlFlow::Continue(self),
-            Err(error) => ControlFlow::Break(Failure(error, PhantomData)),
-        }
-    }
-
-    pub fn put_str<T: TextValue + ?Sized>(self, value: &T) -> ControlFlow<Failure<'a, W>, Self> {
+pub trait Write: write::Sink {
+    fn put_str<T: TextValue + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
         let mut value = value.as_bytes();
-        match Split::escape(&mut value) {
-            Some(split) => self.put(b"\"")?.put_rest(value, Some(split)),
-            None => self.put_plain(&Plain::admitted(value)),
-        }
-    }
-
-    fn put_rest<'s>(
-        mut self,
-        mut value: &'s [u8],
-        mut next: Option<Split<'s>>,
-    ) -> ControlFlow<Failure<'a, W>, Self> {
+        let Some(first) = Split::escape(&mut value) else {
+            return self.put_plain(&Plain::admitted(value));
+        };
+        self.write_slice(b"\"")?;
+        let mut next = Some(first);
         while let Some(split) = next {
             if !split.prefix.is_empty() {
-                self = self.put(split.prefix)?;
+                self.write_slice(split.prefix)?;
             }
-            self = self.put(split.token.bytes())?;
+            self.write_slice(split.token.bytes())?;
             next = Split::escape(&mut value);
         }
         if !value.is_empty() {
-            self = self.put(value)?;
+            self.write_slice(value)?;
         }
-        self.put(b"\"")
+        self.write_slice(b"\"")
     }
 
-    pub fn put_plain<T: Backing>(self, value: &Plain<T>) -> ControlFlow<Failure<'a, W>, Self> {
-        match self
-            .inner
-            .write_slices([b"\"".as_slice(), value.as_slice(), b"\"".as_slice()])
-        {
-            Ok(()) => ControlFlow::Continue(self),
-            Err(error) => ControlFlow::Break(Failure(error, PhantomData)),
-        }
+    fn put_plain<T: Backing>(&mut self, value: &Plain<T>) -> Result<(), Self::Error> {
+        self.write_slices([b"\"".as_slice(), value.as_slice(), b"\"".as_slice()])
     }
 
-    pub fn put_u64(self, value: u64) -> ControlFlow<Failure<'a, W>, Self> {
+    fn put_u64(&mut self, value: u64) -> Result<(), Self::Error> {
         let mut digits;
         let bytes = if value < 100 {
             let pair = &numbers::raw::PAIRS[value as usize];
             if value < 10 { &pair[1..] } else { pair }
         } else {
-            digits = [mem::MaybeUninit::uninit(); 10];
-            raw::write(value, &mut digits)
+            digits = [mem::MaybeUninit::uninit(); 20];
+            numbers::raw::decimal_uninit(value, &mut digits)
         };
-        self.put(bytes)
+        self.write_slice(bytes)
     }
 
-    pub fn put_i64(mut self, value: i64) -> ControlFlow<Failure<'a, W>, Self> {
+    fn put_i64(&mut self, value: i64) -> Result<(), Self::Error> {
         if value < 0 {
-            self = self.put(b"-")?;
+            self.write_slice(b"-")?;
         }
         self.put_u64(value.unsigned_abs())
     }
 
     /// Writes a JSON number, or `null` for NaN and either infinity.
-    pub fn put_f64(self, value: f64) -> ControlFlow<Failure<'a, W>, Self> {
+    fn put_f64(&mut self, value: f64) -> Result<(), Self::Error> {
         if value.is_finite() {
-            self.put(ryu::Buffer::new().format_finite(value).as_bytes())
+            self.write_slice(ryu::Buffer::new().format_finite(value).as_bytes())
         } else {
-            self.put(b"null")
+            self.write_slice(b"null")
         }
     }
 }
 
-impl<'a, W: write::Sink> Failure<'a, W> {
-    pub fn into_error(self) -> W::Error {
-        self.0
-    }
-}
+impl<W: write::Sink> Write for W {}
 
-const _: () = {
-    assert!(usize::BITS <= u64::BITS);
-    assert!(mem::size_of::<Writer<'static, write::Slice<'static>>>() == mem::size_of::<usize>());
-    assert!(
-        mem::size_of::<Option<Writer<'static, write::Slice<'static>>>>() == mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<Failure<'static, write::Slice<'static>>>()
-            == mem::size_of::<write::consume::Error>()
-    );
-    assert!(
-        mem::size_of::<
-            ControlFlow<
-                Failure<'static, write::Slice<'static>>,
-                Writer<'static, write::Slice<'static>>,
-            >,
-        >() == mem::size_of::<write::consume::Error>()
-    );
-};
+const _: () = assert!(usize::BITS <= u64::BITS);
 
 pub trait Size {
     fn json_size(&self) -> usize;
@@ -225,10 +168,10 @@ pub enum EncodeError {
 pub trait Members {
     fn try_fields(&self) -> Result<usize, Overflow>;
 
-    fn try_members<'a, W: write::Sink, const FIRST: bool>(
+    fn try_members<W: write::Sink, const FIRST: bool>(
         &self,
-        writer: Writer<'a, W>,
-    ) -> ControlFlow<Failure<'a, W>, Writer<'a, W>>;
+        writer: &mut W,
+    ) -> Result<(), W::Error>;
 }
 
 impl<T: Members + ?Sized> Members for &T {
@@ -236,10 +179,10 @@ impl<T: Members + ?Sized> Members for &T {
         T::try_fields(*self)
     }
 
-    fn try_members<'a, W: write::Sink, const FIRST: bool>(
+    fn try_members<W: write::Sink, const FIRST: bool>(
         &self,
-        writer: Writer<'a, W>,
-    ) -> ControlFlow<Failure<'a, W>, Writer<'a, W>> {
+        writer: &mut W,
+    ) -> Result<(), W::Error> {
         T::try_members::<W, FIRST>(*self, writer)
     }
 }
@@ -314,10 +257,7 @@ impl TrySize for String {
 }
 
 pub trait TryEncode: TrySize + Sized {
-    fn try_write<'a, W: write::Sink>(
-        &self,
-        writer: Writer<'a, W>,
-    ) -> ControlFlow<Failure<'a, W>, Writer<'a, W>>;
+    fn try_write<W: write::Sink>(&self, writer: &mut W) -> Result<(), W::Error>;
 
     /// Admits and writes one exact suffix, preserving the original prefix on failure.
     fn try_append(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
@@ -326,9 +266,7 @@ pub trait TryEncode: TrySize + Sized {
         let mut staged =
             write::Staged::try_grow(out, expected as u32).map_err(EncodeError::Allocate)?;
         let mut spare = staged.spare();
-        if let ControlFlow::Break(failure) = self.try_write(Writer::new(&mut spare)) {
-            return Err(EncodeError::Capacity(failure.into_error()));
-        }
+        self.try_write(&mut spare).map_err(EncodeError::Capacity)?;
         spare.try_complete().map_err(EncodeError::Length)?;
         staged.commit();
         Ok(())
@@ -342,19 +280,13 @@ pub trait TryEncode: TrySize + Sized {
 }
 
 impl TryEncode for u64 {
-    fn try_write<'a, W: write::Sink>(
-        &self,
-        writer: Writer<'a, W>,
-    ) -> ControlFlow<Failure<'a, W>, Writer<'a, W>> {
+    fn try_write<W: write::Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
         writer.put_u64(*self)
     }
 }
 
 impl TryEncode for usize {
-    fn try_write<'a, W: write::Sink>(
-        &self,
-        writer: Writer<'a, W>,
-    ) -> ControlFlow<Failure<'a, W>, Writer<'a, W>> {
+    fn try_write<W: write::Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
         (*self as u64).try_write(writer)
     }
 }
@@ -384,13 +316,18 @@ impl<T: TryEncode + TryMaxSize> Body<T> {
     }
 }
 
-impl<'req, 'd, T: TryEncode + TryMaxSize> dispatch::Complete<'req, 'd> for Response<T> {
+impl<'req, 'd, D, T: TryEncode + TryMaxSize> dispatch::Response<'req, 'd, D> for Response<T> {
+    type Kind = dispatch::Sync;
+    type Stream = dispatch::Never;
     type Bound = o3::buffer::resident::bound::Unbounded;
 
     const BODY: sark_http::payload::Kind = sark_http::payload::Kind::Inline;
 
-    fn complete<S: dispatch::Accept<'d>>(self, sink: S) -> Result<S::Output, S::Error> {
-        sink.encoded::<false>(Code::OK, &HEAD, self.0)
+    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+        self,
+        writer: W,
+    ) -> W::Done {
+        writer.encoded::<false>(Code::OK, &HEAD, self.0)
     }
 }
 
@@ -405,10 +342,7 @@ impl<T: TryEncode> Encode for Body<T> {
     where
         W: write::Sink<Error = consume::Error>,
     {
-        let ControlFlow::Break(failure) = self.0.try_write(Writer::new(out)) else {
-            return Ok(());
-        };
-        Err(failure.into_error())
+        self.0.try_write(out)
     }
 }
 

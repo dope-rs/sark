@@ -1,8 +1,7 @@
 pub mod common;
 
-use common::{CREDIT, Retained as _, Seed as _};
+use common::CREDIT;
 use sark_core::body::{
-    admit::Track,
     buffered::State,
     credit::{self, raw::Account},
 };
@@ -10,13 +9,13 @@ use sark_core::body::{
 #[test]
 fn accounts_release_independently() {
     Account::new().scope(|mut first| {
-        let mut left = State::<(), _>::start(Track::try_start(3).expect("body"), &first);
-        let _ = left.seed(&mut first, credit::Disabled);
-        let mut later = State::<(), _>::start(Track::try_start(3).expect("body"), &first);
-        let _ = later.seed(&mut first, credit::Disabled);
+        let mut left = State::start(common::retained(3).expect("body"), &first);
+        let _ = common::seed(&mut left, &mut first, credit::Disabled);
+        let mut later = State::start(common::retained(3).expect("body"), &first);
+        let _ = common::seed(&mut later, &mut first, credit::Disabled);
         Account::new().scope(|mut second| {
-            let mut right = State::<(), _>::start(Track::try_start(3).expect("body"), &second);
-            let _ = right.seed(&mut second, credit::Disabled);
+            let mut right = State::start(common::retained(3).expect("body"), &second);
+            let _ = common::seed(&mut right, &mut second, credit::Disabled);
             assert_eq!(first.retained().bytes(), 6);
             assert!(matches!(
                 later.discard(&mut first, &mut credit::Disabled),

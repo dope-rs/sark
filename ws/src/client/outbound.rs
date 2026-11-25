@@ -1,11 +1,11 @@
 use std::{cell, num, pin, task};
 
-use dope::{
-    core::driver::route::Identity,
-    manifold::client::{conn, port},
-    net::link::egress::{self, metadata::batch},
-    runtime::random::{self, Entropy},
-};
+use dope::core::driver::route::Identity;
+use dope::manifold::client::{conn, port};
+use dope::manifold::network::connection::egress;
+use dope::manifold::network::connection::egress::metadata::batch;
+use dope::runtime::random;
+use dope::runtime::random::Entropy;
 use dope_fiber::{abi, context};
 use o3::{base::cell::region, buffer::storage};
 
@@ -83,13 +83,13 @@ impl<'a> Plan<'a> {
         Ok(Self {
             frames,
             batch: batch::Plan::new(
-                egress::Entries::new(u32::try_from(count.get()).map_err(|cause| {
+                dope::net::link::egress::Entries::new(u32::try_from(count.get()).map_err(|cause| {
                     client::Error::Entries {
                         actual: count.get(),
                         cause,
                     }
                 })?),
-                egress::Resident::try_from(bytes).map_err(client::Error::Retention)?,
+                dope::net::link::egress::Resident::try_from(bytes).map_err(client::Error::Retention)?,
             )?,
         })
     }
@@ -118,30 +118,42 @@ impl<'a> Plan<'a> {
         }
     }
 
-    pub(super) fn encode(
+    fn encode<'d, M: egress::credit::Access<'d>>(
         self,
         masks: &Sequence,
-        mut push: impl FnMut(egress::NonEmpty<storage::Shared>) -> Result<(), client::Error>,
+        draft: &mut batch::Draft<'_, '_, 'd, storage::Shared, M>,
     ) -> Result<(), client::Error> {
         let mut stream = match masks.stream.take() {
             Some(stream) => stream,
             None => Stream::try_new()?,
         };
-        let result = (move |stream: &mut Stream| {
+        let result = 'frames: {
             for frame in self.frames {
                 let mask = stream.advance();
-                let frame = egress::NonEmpty::try_new(frame.bind(mask).try_owned()?)
-                    .map_err(client::Error::Load)?;
-                push(frame)?;
+                let frame = match frame.bind(mask).try_owned() {
+                    Ok(frame) => frame,
+                    Err(error) => break 'frames Err(client::Error::Build(error)),
+                };
+                let frame = match egress::NonEmpty::try_new(frame) {
+                    Ok(frame) => frame,
+                    Err(rejected) => {
+                        let (frame, error) = rejected.into_parts();
+                        drop(frame);
+                        break 'frames Err(client::Error::Load(error));
+                    },
+                };
+                if let Err(error) = draft.try_push(frame) {
+                    break 'frames Err(client::Error::Rejected(error));
+                }
             }
             Ok(())
-        })(&mut stream);
+        };
         masks.stream.set(Some(stream));
         result
     }
 }
 
-impl<'e, 'd, ID: Identity> channel::Port<'e, 'd, ID> {
+impl<'d, ID: Identity> channel::Port<'d, ID> {
     pub(super) fn send<'b>(
         &'b self,
         opcode: u8,
@@ -194,45 +206,37 @@ impl<'e, 'd, ID: Identity> channel::Port<'e, 'd, ID> {
         region: &mut region::Token<region::Identity<'d>>,
         plan: Plan<'_>,
     ) -> Result<(), client::Error> {
-        use port::batch;
-
         let shared = &self.shared;
         let (conn, state) = shared
             .conn_id
             .current()
             .ok_or_else(|| shared.unavailable())?;
         plan.admits(state)?;
-        let Some(result) = self.io.with_sender(conn, |sender| {
-            match sender.try_batch(region, plan.batch(), |mut sink| {
-                plan.encode(&shared.rng, |frame| {
-                    sink.try_push(frame).map_err(client::Error::Rejected)
-                })
-            }) {
-                Ok(()) => Ok(()),
-                Err(batch::Error::Inactive) => Err(client::Error::Inactive),
-                Err(batch::Error::Admission(cause)) => Err(client::Error::Admission(cause)),
-                Err(batch::Error::Build(error)) => Err(error),
-                Err(batch::Error::Mismatch { remaining: credit }) => {
-                    Err(client::Error::Incomplete(credit))
-                }
+        let sender = self.io.sender(conn).ok_or_else(|| shared.unavailable())?;
+        let mut draft = match sender.try_batch(region, plan.batch()) {
+            Ok(draft) => draft,
+            Err(port::batch::Error::Inactive) => {
+                shared.conn_id.clear(conn);
+                shared.wake();
+                return Err(client::Error::Inactive);
             }
-        }) else {
-            return Err(shared.unavailable());
+            Err(port::batch::Error::Admission(error)) => {
+                return Err(client::Error::Admission(error));
+            }
         };
-        if matches!(result, Err(client::Error::Inactive)) {
-            shared.conn_id.clear(conn);
-            shared.wake();
-        }
-        if result.is_ok() && plan.is_close() {
+        plan.encode(&shared.rng, &mut draft)?;
+        draft.publish().map_err(client::Error::Incomplete)?;
+        sender.mark_ready();
+        if plan.is_close() {
             shared.close(conn);
         }
-        result
+        Ok(())
     }
 
-    pub(super) fn try_final<const IOV: usize>(
+    pub(super) fn try_final(
         &self,
         conn: conn::Id<'d, ID>,
-        sink: &egress::Queue<'_, '_, 'd, IOV>,
+        sink: &egress::Queue<'_, 'd>,
         region: &mut region::Token<region::Identity<'d>>,
         plan: Plan<'_>,
     ) -> Result<(), client::Error> {
@@ -241,22 +245,14 @@ impl<'e, 'd, ID: Identity> channel::Port<'e, 'd, ID> {
         {
             plan.admits(state)?;
         }
-        match sink.try_batch(region, plan.batch(), |mut sink| {
-            plan.encode(&self.shared.rng, |frame| {
-                sink.try_push(frame).map_err(client::Error::Rejected)
-            })
-        }) {
-            Ok(()) => {
-                if plan.is_close() {
-                    self.shared.close(conn);
-                }
-                Ok(())
-            }
-            Err(batch::Error::Admission(cause)) => Err(client::Error::Admission(cause)),
-            Err(batch::Error::Build(error)) => Err(error),
-            Err(batch::Error::Mismatch { remaining: credit }) => {
-                Err(client::Error::Incomplete(credit))
-            }
+        let mut draft = sink
+            .try_batch(region, plan.batch())
+            .map_err(client::Error::Admission)?;
+        plan.encode(&self.shared.rng, &mut draft)?;
+        draft.publish().map_err(client::Error::Incomplete)?;
+        if plan.is_close() {
+            self.shared.close(conn);
         }
+        Ok(())
     }
 }

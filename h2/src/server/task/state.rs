@@ -1,53 +1,40 @@
-use dope::manifold::network::listener::handler;
-use o3::buffer::resident;
-use sark_core::{
-    body,
-    decode::{request, state},
-    duplex,
-    manifold::schedule,
+use dope::{
+    core::driver::route::Identity,
+    manifold::network::listener::{conn::Id, handler},
 };
-use sark_http::field::metadata::section::rules;
+use sark_core::manifold::{schedule, task::app::Runtime};
 
 use crate::{
-    conn::{event, machine},
+    conn::event,
     server::{
-        runtime::output::{self, flush::End},
-        task::{book, registry},
+        app,
+        runtime::{self, output::{self, flush::End}},
+        task::{Book, Target, registry, service, timers},
     },
 };
 
-/// Per-connection protocol and execution state.
-#[doc(hidden)]
-pub struct State<
-    'd,
-    P: request::Prepared,
-    G: state::Family<P>,
-    F: rules::Policy,
-    B: body::Build<'d>,
-    D: duplex::Session<'d>,
-    X,
-    E = (),
-    S = (),
-> {
-    pub(super) carrier: machine::Connection<crate::ServerRole, F, resident::Shared<'d>>,
-    pub(super) book: book::Book<'d, P, G, B, D, X>,
-    pub(super) task_index: registry::Index,
-    pub(super) deadlines: E,
-    pub(super) service: S,
+pub struct State<'d, R: Runtime<'d>, D: timers::Policy<'d>> {
+    pub(in crate::server::task) book: Book<'d, R>,
+    pub(in crate::server::task) task_index: registry::Index,
+    pub(in crate::server::task) deadlines: D::State,
 }
 
-impl<'d, P, G, F, B, D, X, E, S> State<'d, P, G, F, B, D, X, E, S>
+impl<'d, ID, R, M, D, A>
+    runtime::app::State<'d, ID, A, (R, M, D)>
 where
-    P: request::Prepared,
-    G: state::Family<P>,
-    F: rules::Policy,
-    B: body::Build<'d>,
-    D: duplex::Session<'d>,
+    ID: Identity + 'd,
+    R: Runtime<'d, Target = Target<'d, ID>>,
+    <R::Head as sark_core::decode::request::Head<'d>>::Start: crate::server::task::works::Family,
+    D: timers::Policy<'d>,
+    A: service::Select<'d, R> + app::Application<'d, event::Retirement, Id<'d, ID>>,
 {
-    pub(super) fn activity(&self, service: schedule::Quiescence) -> schedule::Quiescence {
-        if self.task_index.is_empty()
-            && self.book.incoming.is_empty()
-            && self.book.responses.is_empty()
+    pub(in crate::server::task) fn activity(
+        &self,
+        service: schedule::Quiescence,
+    ) -> schedule::Quiescence {
+        if self.http.task_index.is_empty()
+            && self.http.book.incoming.is_empty()
+            && self.http.book.responses.is_empty()
             && self.carrier.status().active_len() == 0
             && matches!(service, schedule::Quiescence::Quiet)
         {
@@ -57,7 +44,10 @@ where
         }
     }
 
-    pub(super) fn finish_drain(&mut self, service: schedule::Quiescence) -> handler::Drain {
+    pub(in crate::server::task) fn finish_drain(
+        &mut self,
+        service: schedule::Quiescence,
+    ) -> handler::Drain {
         if self.carrier.status().is_draining() {
             let activity = self.activity(service);
             self.carrier.control().finish(activity);
@@ -67,24 +57,21 @@ where
             false => handler::Drain::Pending,
         }
     }
-
-    pub(super) fn turn(&mut self) -> book::Turn<'_, 'd, P, G, F, B, D, X> {
-        book::Turn::new(&mut self.carrier, &mut self.book)
-    }
 }
 
-impl<'d, P, G, F, B, D, X, E, S> output::State<'d> for State<'d, P, G, F, B, D, X, E, S>
+impl<'d, ID, R, M, D, A> output::State<'d>
+    for runtime::app::State<'d, ID, A, (R, M, D)>
 where
-    P: request::Prepared,
-    G: state::Family<P>,
-    F: rules::Policy,
-    B: body::Build<'d>,
-    D: duplex::Session<'d>,
+    ID: Identity + 'd,
+    R: Runtime<'d, Target = Target<'d, ID>>,
+    <R::Head as sark_core::decode::request::Head<'d>>::Start: crate::server::task::works::Family,
+    D: timers::Policy<'d>,
+    A: service::Select<'d, R> + app::Application<'d, event::Retirement, Id<'d, ID>>,
 {
-    type Fields = F;
+    type Fields = A::Fields;
     type Evidence = event::Retirement;
 
-    fn protocol(&mut self) -> &mut machine::Connection<crate::ServerRole, F, resident::Shared<'d>> {
+    fn protocol(&mut self) -> &mut runtime::Connection<'d, A, event::Retirement> {
         &mut self.carrier
     }
 

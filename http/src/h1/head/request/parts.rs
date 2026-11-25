@@ -3,7 +3,6 @@ use core::{convert::Infallible, ops};
 use o3::{buffer, buffer::storage};
 
 use crate::h1::{
-    field,
     head::{
         Limit, ParseError,
         request::{Kind, Plan, Route, trace},
@@ -27,15 +26,6 @@ impl Clone for Parts<&[u8]> {
 }
 
 impl<'owner> Parts<&'owner [u8]> {
-    pub fn parse<E>(
-        bytes: &'owner [u8],
-        limit: Limit,
-        sink: impl FnMut(field::Entry<'owner>) -> Result<(), E>,
-    ) -> Result<Option<Self>, ParseError<E>> {
-        let (_, output) = state::State::new(Kind, limit).parse(bytes, sink)?;
-        Ok(output.map(|head| Self::new(bytes, head)))
-    }
-
     pub fn scan(bytes: &'owner [u8], limit: Limit) -> Result<Option<Self>, ParseError<Infallible>> {
         let (_, output) = state::State::new(Kind, limit).scan(bytes)?;
         Ok(output.map(|head| Self::new(bytes, head)))
@@ -90,9 +80,11 @@ impl Parts<storage::Owned, trace::Fields> {
         limit: Limit,
     ) -> Result<Option<Self>, ParseError<trace::Error>> {
         let mut fields = trace::Fields::default();
-        let (_, output) =
-            state::State::new(Kind, limit).parse(source.as_ref(), |field| fields.observe(field))?;
-        Ok(output.map(|head| Self {
+        let mut parser = state::State::new(Kind, limit);
+        while let Some(field) = parser.read(source.as_ref())? {
+            fields.observe(field).map_err(ParseError::Sink)?;
+        }
+        Ok(parser.parts().map(|head| Self {
             source,
             head,
             trace: fields,

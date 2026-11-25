@@ -10,7 +10,7 @@ use o3::buffer::{Residency, hold, resident, segments, storage, storage::inline, 
 use sark_core::manifold::stream::Boundary;
 use sark_http::{
     self,
-    payload::{owned, response::dispatch::chunk::Chunk},
+    payload::response::dispatch::chunk::Chunk,
 };
 
 use crate::{conn, frame, frame::Writer, qpack::encoder, stream};
@@ -95,12 +95,12 @@ impl<'d> Payload<'d> for Chunk<'d> {
     }
 }
 
-impl<'d> Payload<'d> for owned::Segments<'d> {
+impl<'d> Payload<'d> for segments::Shape<resident::Shared<'d>> {
     fn measure(&self) -> WriteCharge {
-        match &**self {
+        match self {
             segments::Shape::Empty => WriteCharge::default(),
             segments::Shape::One(owner) => {
-                let owner = owner.as_ref();
+                let owner = owner.get_ref();
                 WriteCharge::new(owner.len(), owner.resident())
             }
             segments::Shape::Many(owners) => {
@@ -115,11 +115,11 @@ impl<'d> Payload<'d> for owned::Segments<'d> {
     }
 }
 
-impl<'d> From<owned::Segments<'d>> for WritePayload<'d> {
-    fn from(body: owned::Segments<'d>) -> Self {
-        match body.into_shape() {
+impl<'d> From<segments::Shape<resident::Shared<'d>>> for WritePayload<'d> {
+    fn from(body: segments::Shape<resident::Shared<'d>>) -> Self {
+        match body {
             segments::Shape::Empty => Self::Retained(resident::Shared::new()),
-            segments::Shape::One(owner) => Self::Retained(owner.into_inner()),
+            segments::Shape::One(owner) => Self::Retained(owner.into_storage()),
             segments::Shape::Many(chain) => Self::Segmented(chain),
         }
     }
@@ -129,7 +129,7 @@ impl<'d> Payload<'d> for segments::Nonempty<resident::Shared<'d>> {
     fn measure(&self) -> WriteCharge {
         match self {
             Self::One(owner) => {
-                let owner = owner.as_ref();
+                let owner = owner.get_ref();
                 WriteCharge::new(owner.len(), owner.resident())
             }
             Self::Many(owners) => {
@@ -141,7 +141,7 @@ impl<'d> Payload<'d> for segments::Nonempty<resident::Shared<'d>> {
 
     fn into_payload(self) -> WritePayload<'d> {
         match self {
-            Self::One(owner) => WritePayload::Retained(owner.into_inner()),
+            Self::One(owner) => WritePayload::Retained(owner.into_storage()),
             Self::Many(owners) => WritePayload::Segmented(owners),
         }
     }
@@ -161,48 +161,33 @@ impl From<&encoder::Capacity<&mut encoder::State>> for WritePrefix {
 
 impl WritePrefix {
     pub(in crate::conn) fn try_encode(wire: &impl frame::Wire) -> Result<Self, conn::Error> {
-        Self::try_write(wire.encoded_len(), |writer| {
-            if let Err(error) = wire.encode(writer) {
-                match error {}
-            }
-        })
+        let expected = wire.encoded_len();
+        let mut prefix = Self::new(expected);
+        let mut writer = prefix.writer(expected)?;
+        if let Err(error) = wire.encode(&mut writer) {
+            match error {}
+        }
+        writer.finish()?;
+        Ok(prefix)
     }
 
-    pub(in crate::conn) fn try_write(
-        expected: usize,
-        encode: impl FnOnce(&mut Writer<'_>),
-    ) -> Result<Self, conn::Error> {
-        let mut prefix = if expected <= conn::INLINE_PREFIX_CAPACITY {
+    pub(in crate::conn) fn new(expected: usize) -> Self {
+        if expected <= conn::INLINE_PREFIX_CAPACITY {
             Self::Inline(inline::Bytes::new())
         } else {
             Self::Owned(Vec::new())
-        };
-        let output = match &mut prefix {
-            Self::Inline(bytes) => frame::Output::Inline(bytes.fit(expected)),
-            Self::Owned(bytes) => {
-                frame::Output::Owned(Reserved::try_exact(bytes, expected).map_err(|error| {
-                    conn::Error::Prefix {
-                        required: expected,
-                        error,
-                    }
-                })?)
-            }
-        };
-        output.try_write(encode).map_err(|error| match error {
-            frame::WriteError::Write {
-                expected,
-                written,
-                additional: added,
-            } => conn::Error::PrefixWrite {
-                expected,
-                written,
-                additional: added,
-            },
-            frame::WriteError::Length { expected, actual } => {
-                conn::Error::PrefixLength { expected, actual }
-            }
-        })?;
-        Ok(prefix)
+        }
+    }
+
+    pub(in crate::conn) fn writer(&mut self, expected: usize) -> Result<Writer<'_>, conn::Error> {
+        match self {
+            Self::Inline(bytes) => Ok(Writer::inline(bytes.fit(expected))),
+            Self::Owned(bytes) => Ok(Writer::owned(
+                Reserved::try_exact(bytes, expected)
+                    .map_err(|error| conn::Error::Prefix { required: expected, error })?
+                    .into_staged(),
+            )),
+        }
     }
 
     fn resident_len(&self) -> usize {
@@ -220,6 +205,19 @@ impl WritePrefix {
         match self {
             Self::Inline(_) => hold::Charge::default(),
             Self::Owned(bytes) => hold::Charge::from_owner(bytes.len(), bytes.capacity()),
+        }
+    }
+}
+
+impl From<frame::WriteError> for conn::Error {
+    fn from(error: frame::WriteError) -> Self {
+        match error {
+            frame::WriteError::Write { expected, written, additional } => {
+                Self::PrefixWrite { expected, written, additional }
+            }
+            frame::WriteError::Length { expected, actual } => {
+                Self::PrefixLength { expected, actual }
+            }
         }
     }
 }

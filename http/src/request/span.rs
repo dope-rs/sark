@@ -114,7 +114,7 @@ impl Span {
     }
 
     /// Stores the bounds admitted by the caller without another failure path.
-    const fn pack(start: usize, len: usize) -> Self {
+    pub(super) const fn pack(start: usize, len: usize) -> Self {
         Self {
             start_plus_one: NonZero::<u32>::MIN.saturating_add(start as u32),
             len: len as u32,
@@ -125,35 +125,6 @@ impl Span {
 impl Default for Span {
     fn default() -> Self {
         Self::from_start(0)
-    }
-}
-
-/// A wire range retained together with the block it was measured in; the parse
-/// that measures a range reaches [`Self::try_new`] once and retains both the
-/// range and its bytes, so later layers never re-derive either from the owner.
-#[derive(Clone, Copy)]
-pub(crate) struct Retained<'owner> {
-    bytes: &'owner [u8],
-    span: Span,
-}
-
-impl<'owner> Retained<'owner> {
-    pub(crate) fn try_new(owner: &'owner [u8], range: ops::Range<u32>) -> Result<Self, Error> {
-        let span = Span::from_range(range.start as usize..range.end as usize)?;
-        let start = span.start();
-        let bytes = owner.get(start..span.end()).ok_or(Error::Bounds {
-            start,
-            len: span.len(),
-        })?;
-        Ok(Self { bytes, span })
-    }
-
-    pub(crate) const fn bytes(self) -> &'owner [u8] {
-        self.bytes
-    }
-
-    pub(crate) const fn span(self) -> Span {
-        self.span
     }
 }
 

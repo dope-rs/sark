@@ -244,7 +244,7 @@ impl<'d, ID: Identity> Domain<'d, ID> {
     /// Stamps one lifecycle phase change with the clock sample published by
     /// the enclosing turn. A callback that has not begun owns no armed root,
     /// so it has no deadline work to stamp.
-    fn stamped(
+    pub(super) fn stamped(
         &mut self,
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
         change: timeline::Transition,

@@ -12,7 +12,7 @@ use sark_client::{
     Error, Safety,
     reply::{self, detach, detach::Part},
 };
-use sark_fiber::client::{
+use sark_client::{
     config::Config,
     process::{self, Process as _},
 };
@@ -52,6 +52,7 @@ fn shape_and_ceiling() {
                 .expect("measure fixed responses")
             },
             assert_shutdown,
+            |cause| panic!("{cause:?}"),
         )
         .expect("fixed shutdown");
         let dynamic = origins::Plan::new(Config::new(addr.to_string()), 1, 1, 1)
@@ -71,6 +72,7 @@ fn shape_and_ceiling() {
                     .expect("measure on-demand responses")
                 },
                 assert_shutdown,
+                |cause| panic!("{cause:?}"),
             )
             .expect("on-demand shutdown");
         for [scoped, retained, flat] in [fixed, dynamic] {
@@ -169,6 +171,7 @@ fn retained_keeps_backing() {
                     retained
                 },
                 assert_shutdown,
+                |cause| panic!("{cause:?}"),
             )
             .expect("fixed shutdown");
             check_keep(response);
@@ -238,6 +241,7 @@ fn failures_keep_provenance() {
                 assert!(bytes >= BODY_LEN);
             },
             assert_shutdown,
+            |cause| panic!("{cause:?}"),
         )
         .expect("fixed shutdown");
     });
@@ -299,4 +303,53 @@ fn check_flat(response: reply::Contiguous) {
         response.trailers().expect("trailers").get("x-checksum"),
         Some(b"42".as_slice())
     );
+}
+
+#[test]
+fn detached_small_shapes_keep_unique_fields() {
+    use common::client::runtime::cases::{Flavor, request::Request};
+
+    for body in [b"".as_slice(), b"payload".as_slice()] {
+        let mut wire = b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nX-Head: retained\r\n\r\n".to_vec();
+        if !body.is_empty() {
+            wire.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+            wire.extend_from_slice(body);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\nX-Tail: kept\r\n\r\n");
+        peer::with_wire(&[], &wire, |addr| {
+            let response = Request::get(
+                Flavor::Fixed,
+                addr,
+                Config::new(addr.to_string()),
+                "/",
+            )
+            .try_scoped(|result| {
+                let response = result.expect("scoped response");
+                let head = response.headers().get("x-head").expect("header").as_ptr();
+                let tail = response.trailers().expect("trailers").as_bytes().as_ptr();
+                let data = response.body().contiguous().expect("one body range").as_ptr();
+                let (response, allocations) = Tracker::count(|| response.try_retain());
+                let response = response.expect("unique retained response");
+                assert_eq!(allocations, 0);
+                assert_eq!(response.headers().get("x-head").expect("header").as_ptr(), head);
+                assert_eq!(response.trailers().expect("trailers").as_bytes().as_ptr(), tail);
+                if !body.is_empty() {
+                    assert_eq!(response.body().contiguous().expect("body").as_ptr(), data);
+                }
+                response
+            },
+                |cause| panic!("{cause:?}"),
+            )
+            .expect("response execution");
+            assert_eq!(response.status(), status::Code::CREATED);
+            assert_eq!(response.headers().get("x-head"), Some(b"retained".as_slice()));
+            assert_eq!(
+                response.trailers().expect("trailers").get("x-tail"),
+                Some(b"kept".as_slice()),
+            );
+            assert_eq!(response.body().contiguous(), Some(body));
+            assert_eq!(response.body().segments().len(), usize::from(!body.is_empty()));
+        });
+    }
 }

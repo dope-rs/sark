@@ -63,7 +63,11 @@ impl<C: Copy, M> Sink<'_, C, M> {
             return;
         }
         let conn = self.conn;
-        Projection::new(self.mode).apply(effect.map_key(|key| exchange::Id::new(conn, key)));
+        Projection::new(self.mode).apply(owner::Effect::new(
+            exchange::Id::new(conn, *effect.key()),
+            effect.charge(),
+            effect.change(),
+        ));
     }
 
     pub fn copied<S: Copy>(&mut self, key: S, copy: evidence::Copy)

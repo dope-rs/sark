@@ -1,6 +1,6 @@
 use std::num::NonZero;
 
-use dope::core::driver::{life::recovery, settings::claim::Needs};
+use dope::core::driver::{ settings::claim::Needs};
 use sark_client::{RequestError, protocol};
 use sark_http::method::Method;
 
@@ -9,11 +9,11 @@ pub mod common;
 use std::time::Duration;
 
 use common::retry::aggressive;
-use dope::{
-    core::Errno,
-    manifold::client::{attempt, close::LocalOrigin},
-    net::link::{event, pool::change::opening::Exhaustion},
-};
+use dope::core::Errno;
+use dope::manifold::client::attempt;
+use dope::manifold::client::close::LocalOrigin;
+use dope::manifold::network::connection::event;
+use dope::manifold::network::connection::pool::change::opening::Exhaustion;
 use dope_fiber::task::time::budget;
 use dope_test::alloc::Tracker;
 use sark_client::{
@@ -458,12 +458,7 @@ fn mailbox_preserves_cause() {
                         }
                         assert!(matches!(current.cancel(), mailbox::Cancellation::Pending));
                     },
-                    recovery::Policy::new(
-                        |event| retired.push(event),
-                        |error: recovery::Recovery<'_, '_>| -> Infallible {
-                            panic!("native recovery: {:?}", error.cause())
-                        },
-                    ),
+                    |event| retired.push(event),
                 )
                 .as_ref()
                 .map_err(|error| error.cause().map_storage(|rejected| &rejected.cause))

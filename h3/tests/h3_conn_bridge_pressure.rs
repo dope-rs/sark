@@ -28,7 +28,7 @@ fn settle_preserves_write_quantum() {
         let options = Pair::try_config()
             .expect("QUIC options")
             .into_builder()
-            .streams(|streams| streams.send_bytes(limit))
+            .send_bytes(limit)
             .try_build()
             .expect("write budget");
         let Pair {
@@ -76,12 +76,9 @@ fn ack_wakes_retry() {
     let opts = Pair::try_config()
         .expect("bridge options")
         .into_builder()
-        .streams(|streams| {
-            streams
-                .send_bytes(DATA_WIRE_BYTES)
-                .resident(64)
-                .send_parts(4)
-        })
+        .send_bytes(DATA_WIRE_BYTES)
+        .resident(64)
+        .send_parts(4)
         .try_build()
         .expect("bridge backpressure stream limits");
     let Pair {

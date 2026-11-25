@@ -21,6 +21,7 @@ impl Expansion {
         view_fields: &mut Vec<proc_macro2::TokenStream>,
     ) -> syn::Result<Self> {
         let ns_core = &paths.core;
+        let ns_http = &paths.http;
         let [v_params, v_err, v_rqst, v_caps] =
             ["params", "error", "request", "captures"].map(local);
         if fields.is_empty() {
@@ -92,7 +93,7 @@ impl Expansion {
         };
         let (error, reject) = if fallible {
             (
-                quote::quote!(<#schema<'static> as #ns_core::route::Schema>::Error),
+                quote::quote!(<#schema<'static> as #ns_http::request::Fields>::Error),
                 quote::quote!(#v_err.reject()),
             )
         } else {

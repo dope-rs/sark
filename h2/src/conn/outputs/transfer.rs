@@ -1,6 +1,6 @@
 use dope::{
     core::io::transfer,
-    net::link::egress::{NonEmpty, data::pair, reserve::demand},
+    manifold::network::connection::egress::{NonEmpty, pair, reserve::demand},
 };
 use o3::{
     buffer::{bytes::window::reserve, pool, write, write::consume},
@@ -85,13 +85,11 @@ impl<'a, C: session::Storage + 'a, const PREFIX: usize> Prepared<'a, C, PREFIX> 
             == self.plan.wire_len().widen().get()
     }
 
-    pub(crate) fn commit_to<W: write::Sink, T>(
+    pub(crate) fn commit_to<W: write::Sink>(
         self,
         target: &mut W,
-        commit: impl FnOnce(payloads::Write<C>, &mut Tail<'a>) -> T,
-    ) -> Result<T, W::Error> {
-        let (write, mut tail) = self.selected.commit_to(target)?;
-        Ok(commit(write, &mut tail))
+    ) -> Result<(payloads::Write<C>, Tail<'a>), W::Error> {
+        self.selected.commit_to(target)
     }
 }
 
@@ -187,7 +185,8 @@ impl<'a, C: session::Storage> Prefix<'a, C> {
     fn bind(self, prefix: pool::Cursor) -> Result<Offer<'a, C>, io::Failure> {
         match NonEmpty::try_new(prefix) {
             Ok(value) => Ok(Offer::Prefix { value, owner: self }),
-            Err(cause) => {
+            Err(rejected) => {
+                let cause = rejected.discard();
                 self.restore();
                 Err(io::Failure::Prefix(cause))
             }
@@ -207,7 +206,7 @@ impl<'a, C: session::Storage> Prefix<'a, C> {
 }
 
 impl<C: session::Storage> Return for Prefix<'_, C> {
-    type Item = pool::Cursor;
+    type Item = NonEmpty<pool::Cursor>;
 
     fn return_item(self, _: Self::Item) {
         self.restore();
@@ -247,10 +246,10 @@ impl<'a, C: session::Storage> Body<'a, C> {
 }
 
 impl<C: session::Storage> Return for Body<'_, C> {
-    type Item = pair::Source<C>;
+    type Item = NonEmpty<pair::Source<C>>;
 
     fn return_item(self, value: Self::Item) {
-        self.restore(value.into_parts().1);
+        self.restore(value.into_inner().into_parts().1);
     }
 }
 

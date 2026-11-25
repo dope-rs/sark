@@ -1,9 +1,7 @@
 use sark_grpc::{
     Code,
     client::{
-        call::bidi::Session as _,
         config::{Limits, Output},
-        io::ingress::Session as _,
         session::Session,
     },
     metadata::Metadata,
@@ -23,7 +21,7 @@ fn enforces_output_slots() {
         .expect("64 message bytes fit the client limits")
         .try_output(Output::try_new(1).expect("one output slot is nonzero"))
         .expect("one output slot fits the client limits");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
@@ -40,13 +38,13 @@ fn enforces_output_slots() {
                 .expect("client accepts the server settings");
 
             let mut first = client
-                .open(b"/svc/Method", None, &Metadata::new())
+                .open_bidi(b"/svc/Method", None, &Metadata::new())
                 .expect("first stream fits the two-call limit");
             client
                 .send_raw(&mut first, b"first")
                 .expect("first message reserves the sole output slot");
             let mut second = client
-                .open(b"/svc/Method", None, &Metadata::new())
+                .open_bidi(b"/svc/Method", None, &Metadata::new())
                 .expect("second stream fits the two-call limit");
             assert!(matches!(
                 client.send_raw(&mut second, b"second"),

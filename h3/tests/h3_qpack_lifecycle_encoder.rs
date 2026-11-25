@@ -161,7 +161,7 @@ fn cancel_reuses_slot() {
     );
 
     let mut stale = Vec::new();
-    Instruction::StreamCancellation { stream_id: 0 }.encode(&mut stale);
+    assert!(Instruction::StreamCancellation { stream_id: 0 }.try_encode(&mut stale).is_ok());
     assert_eq!(
         encoder.ingest(&stale),
         Ok(stale.len()),
@@ -179,7 +179,7 @@ fn cancel_after_request_fin_is_delivered() {
     while next_event(&mut conn).expect("request").is_some() {}
 
     let mut feedback = vec![STREAM_TYPE_QPACK_DECODER.get() as u8];
-    Instruction::StreamCancellation { stream_id: 0 }.encode(&mut feedback);
+    assert!(Instruction::StreamCancellation { stream_id: 0 }.try_encode(&mut feedback).is_ok());
     Receive::new(&mut conn)
         .borrowed(
             Id::new(2).expect("decoder stream"),
@@ -385,6 +385,17 @@ fn refs_block_eviction() {
         .encode_for(28, [b])
         .expect("received unreferenced entry can be evicted");
     assert!(!encoder.take_wire().is_empty());
+}
+
+#[test]
+fn dynamic_name_wire() {
+    let mut encoder = Encoder::try_dynamic(64, 2, 1).expect("QPACK encoder");
+    let seed = literal!(entry(b"x", b"a"));
+    let field = literal!(entry(b"x", b"b"));
+    let post = encoder.encode_for(0, [seed, field]).expect("staged name");
+    let pre = encoder.encode_for(0, [field]).expect("committed name");
+    assert_eq!(post.lines(), b"\x21x\x01a\x00\x01b");
+    assert_eq!(pre.lines(), b"\x40\x01b");
 }
 
 #[test]

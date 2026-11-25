@@ -12,7 +12,7 @@ use common::client::{
 };
 use dope_fiber::BlockOn as _;
 use dope_test::harness::peer::AcceptScript;
-use sark_fiber::client::config::Config;
+use sark_client::config::Config;
 use sark_http::method::Method;
 
 #[test]
@@ -42,6 +42,7 @@ fn pipelined_request() {
                     peer.addr(),
                     |result| result.expect("pipeline response"),
                     assert_shutdown,
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("pipeline execution");
                 assert_eq!(
@@ -73,7 +74,9 @@ fn orders_informational() {
         &["/continue", "/continue-buffered"],
         framing::INFO,
         |addr| {
-            let observed = events::read(addr, "/continue");
+            let observed = events::read(addr, "/continue",
+                |cause| panic!("{cause:?}"),
+            );
             assert_eq!(observed.status, 200);
             assert_eq!(observed.body, b"ok");
             assert_eq!(observed.trailers, 0);
@@ -85,7 +88,9 @@ fn orders_informational() {
                 Config::try_new("127.0.0.1").expect("HTTP host allocation"),
                 "/continue-buffered",
             )
-            .collect();
+            .collect(
+                |cause| panic!("{cause:?}"),
+            );
             let dynamic = origins::Plan::new(Config::new(addr.to_string()), 2, 1, 2)
                 .expect("dynamic client plan")
                 .enter(
@@ -102,6 +107,7 @@ fn orders_informational() {
                             .expect("HTTP response")
                     },
                     assert_shutdown,
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("client scope");
             assert_eq!(fixed.status(), dynamic.status());

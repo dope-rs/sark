@@ -1,4 +1,19 @@
+use o3::buffer::write::Sink;
 use sark_http::field::metadata::huffman::{CODES, decoder::Error};
+
+#[derive(Debug)]
+pub struct Reject;
+
+impl Sink for Reject {
+    type Error = u8;
+
+    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), u8> {
+        match slices.into_iter().flatten().next() {
+            Some(&byte) => Err(byte),
+            None => Ok(()),
+        }
+    }
+}
 
 pub const AUTHORITY: &[u8] = b"www.example.com";
 pub const AUTHORITY_ENCODED: &[u8] = &[

@@ -1,3 +1,5 @@
+use o3::buffer::write::Sink;
+
 use crate::{
     field,
     field::{
@@ -38,15 +40,15 @@ impl field::Encode for Encoder<'_> {
         self.length.get()
     }
 
-    fn try_write<E>(self, mut emit: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    fn try_write<W: Sink>(self, out: &mut W) -> Result<(), W::Error> {
         let mut bytes = self.text.as_bytes();
         while !bytes.is_empty() {
             let (literal, suffix) = scan::Scan::new(bytes).plain();
-            emit(literal)?;
+            out.write_slice(literal)?;
             let Some((&byte, tail)) = suffix.split_first() else {
                 return Ok(());
             };
-            emit(&octet::encode(byte))?;
+            out.write_slice(&octet::encode(byte))?;
             bytes = tail;
         }
         Ok(())

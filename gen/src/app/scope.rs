@@ -77,25 +77,30 @@ impl Scope {
             Ok(imports) => imports,
             Err(error) => return error.into_compile_error(),
         };
-        let items = match syn::parse2::<syn::File>(tokens.clone()) {
+        let mut items = match syn::parse2::<syn::File>(tokens) {
             Ok(file) => file.items,
             Err(error) => return error.into_compile_error(),
         };
-        let exports = items.iter().filter_map(|item| {
+        let inner_visibility = types::nested_visibility(&visibility);
+        let exports = items.iter_mut().filter_map(|item| {
             let (vis, ident) = match item {
-                syn::Item::Enum(item) => (&item.vis, &item.ident),
-                syn::Item::Struct(item) => (&item.vis, &item.ident),
-                syn::Item::Type(item) => (&item.vis, &item.ident),
+                syn::Item::Enum(item) => (&mut item.vis, &item.ident),
+                syn::Item::Struct(item) => (&mut item.vis, &item.ident),
+                syn::Item::Type(item) => (&mut item.vis, &item.ident),
                 _ => return None,
             };
-            matches!(vis, syn::Visibility::Public(_)).then_some(ident)
-        });
+            if !matches!(vis, syn::Visibility::Public(_)) {
+                return None;
+            }
+            *vis = inner_visibility.clone();
+            Some(ident.clone())
+        }).collect::<Vec<_>>();
         quote! {
             #outer
             #(#visibility use #module::#exports;)*
             mod #module {
                 #inner
-                #tokens
+                #( #items )*
             }
         }
     }

@@ -27,8 +27,12 @@ impl<P> Track<P> {
         self.bound.retention
     }
 
-    pub const fn stream(&self) -> admit::Stream {
-        self.bound.stream
+    pub(in crate::body) fn try_storage(&self, seen: usize) -> Result<(), body::Error> {
+        let valid = match self.retention() {
+            admit::Retention::Discarded => seen == 0,
+            admit::Retention::Retained => seen == self.len(),
+        };
+        if valid { Ok(()) } else { Err(body::Error::SegmentMismatch) }
     }
 
     fn try_check(&self) -> Result<(), body::Error> {
@@ -98,6 +102,14 @@ impl Track<admit::Finished> {
 }
 
 impl Track<Boundary> {
+    pub(in crate::body) fn try_discard(&mut self, bytes: usize) -> Result<(), body::Error> {
+        if self.retention() != admit::Retention::Discarded {
+            return Err(body::Error::SegmentMismatch);
+        }
+        self.try_advance(bytes)?.commit();
+        Ok(())
+    }
+
     pub(in crate::body) const fn boundary(&self) -> Boundary {
         self.bound.phase
     }
@@ -114,8 +126,11 @@ impl Track<Boundary> {
         Ok(admit::Advance { track: self, next })
     }
 
-    pub(in crate::body) fn try_end(&mut self) -> Result<usize, body::Error> {
+    pub(in crate::body) fn try_end<const ALLOW_FINISHED: bool>(
+        &mut self,
+    ) -> Result<usize, body::Error> {
         match self.bound.phase {
+            Boundary::End if ALLOW_FINISHED => return Ok(self.len),
             Boundary::End => return Err(body::Error::InputFinished),
             Boundary::More => {}
         }

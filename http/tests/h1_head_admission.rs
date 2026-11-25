@@ -3,7 +3,6 @@ pub mod common;
 use common::{
     framing::{EXPECT_VERSIONS, NO_AUTHORITY},
     head::{
-        Capture,
         budget::{LIMIT, REQUEST, RESPONSE},
     },
     wire::version,
@@ -11,11 +10,12 @@ use common::{
 use sark_http::{
     h1::{
         self,
-        codec::decode::{request::Head, response::Decoder},
+        codec::decode::response::Decoder,
         field::{self, expect::Decision},
         framing::{self, ResponseBody},
         head::{
             Boundary, Limit, ParseError, Semantic,
+            line::Version,
             request::{self, scan},
             response,
         },
@@ -29,37 +29,52 @@ fn authority() {
     let cause = ParseError::Semantic(Semantic::Admission(framing::RequestError::Authority(
         target::Error::EmptyAuthority,
     )));
-    assert!(
-        matches!(request::Parts::scan(NO_AUTHORITY, Limit::DEFAULT), Err(error) if error == cause)
-    );
-    let state = scan::State::new(NO_AUTHORITY, Limit::DEFAULT);
-    assert!(
-        matches!(state.advance(|_| Ok::<_, core::convert::Infallible>(())),
-        Err((wire, error)) if core::ptr::eq(wire, NO_AUTHORITY) && error == cause)
-    );
+    for wire in [
+        NO_AUTHORITY,
+        b"GET http:///path HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    ] {
+        assert!(matches!(request::Parts::scan(wire, Limit::DEFAULT), Err(error) if error == cause));
+    }
+    let mut state = scan::State::new(NO_AUTHORITY, Limit::DEFAULT);
+    let error = loop {
+        match state.read::<core::convert::Infallible>() {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("authority is required"),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error, cause);
+    assert!(core::ptr::eq(state.as_ref(), NO_AUTHORITY));
     let target = target::Target::parse(b"GET", b"/").expect("target");
     let admit = request::Fields::default()
-        .admit_target(target, b"HTTP/1.0", target::Policy::AllowEmpty)
+        .admit_target(target, Version::Ten, target::Policy::AllowEmpty)
         .expect("optional authority");
-    assert!(matches!(admit.authority().source(), target::Source::Empty));
+    assert!(matches!(admit.authority(), target::Source::Empty));
 }
 
 #[test]
 fn head_lends_fields() {
-    let request = b"GET /socket HTTP/1.1\r\nHost: origin.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\nframe";
-    let head = (Head::parse(request, request.len(), Capture::default()))
-        .expect("complete request must parse")
-        .expect("complete request must parse");
-
-    assert_eq!(head.method, b"GET");
-    assert_eq!(head.target, b"/socket");
-    assert_eq!(head.version, 1);
-    assert!((head.admission.body()) == (h1::framing::RequestBody::Empty));
-    assert!(head.connection.is_upgrade());
-    assert_eq!(&request[head.header_len.get() as usize..], b"frame");
-    assert_eq!(head.target.as_ptr(), request[4..].as_ptr());
+    let wire = b"GET /socket HTTP/1.1\r\nHost: origin.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\nframe";
+    let mut parser = scan::State::new(wire.as_slice(), Limit::DEFAULT.with_bytes(wire.len()));
+    let mut fields = Vec::new();
+    while let Some(field) = parser.read_borrowed::<core::convert::Infallible>()
+        .expect("request field")
+    {
+        fields.push((field.name(), field.value()));
+    }
+    let scan::Progress::Complete(head) = parser.finish() else {
+        panic!("complete request must parse");
+    };
+    let (method, target) = head.line();
+    assert_eq!(method, b"GET");
+    assert_eq!(target, b"/socket");
+    assert_eq!(head.version(), Version::Eleven);
+    assert!(head.admission().body() == h1::framing::RequestBody::Empty);
+    assert!(head.connection().is_upgrade());
+    assert_eq!(&wire[head.wire_len().get() as usize..], b"frame");
+    assert_eq!(target.as_ptr(), wire[4..].as_ptr());
     assert_eq!(
-        head.fields.fields,
+        fields,
         [
             (b"Host".as_slice(), b"origin.example".as_slice()),
             (b"Connection".as_slice(), b"Upgrade".as_slice()),
@@ -77,24 +92,24 @@ fn bad_head_is_rejected() {
         b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
         b"GET / HTTP/1.1\r\nHost: x\r\nX-Bad: safe\0shadow\r\n\r\n",
     ] {
-        assert!(Head::scan(request, request.len()).is_err());
+        assert!(request::Parts::scan(request, Limit::DEFAULT.with_bytes(request.len())).is_err());
     }
 }
 
 #[test]
 fn partial_is_incomplete() {
     let request = b"GET / HTTP/1.1\r\nHost: x\r\n";
-    assert!(matches!(Head::scan(request, request.len()), Ok(None)));
+    assert!(matches!(request::Parts::scan(request, Limit::DEFAULT.with_bytes(request.len())), Ok(None)));
 }
 
 #[test]
 fn expectation_version() {
     for &(request, expected) in EXPECT_VERSIONS {
-        let head = Head::scan(request, request.len())
+        let head = request::Parts::scan(request, Limit::DEFAULT.with_bytes(request.len()))
             .expect("request head")
             .expect("complete head");
         assert_eq!(
-            matches!(head.admission.expectation(), Decision::Continue),
+            matches!(head.admission().expectation(), Decision::Continue),
             expected,
         );
     }
@@ -109,30 +124,33 @@ fn bound_ends_at_head() {
         .map(|offset| offset + 4))
     .expect("request fixture must contain a complete head");
 
-    assert!(matches!(Head::scan(request, head_len), Ok(Some(_))));
-    assert!(Head::scan(request, head_len - 1).is_err());
+    assert!(matches!(request::Parts::scan(request, Limit::DEFAULT.with_bytes(head_len)), Ok(Some(_))));
+    assert!(request::Parts::scan(request, Limit::DEFAULT.with_bytes(head_len - 1)).is_err());
 }
 
 #[test]
 fn lends_fields() {
-    let response = b"HTTP/1.1 200 Any reason\r\nX-First: one\r\nContent-Length: 0\r\n\r\nnext";
+    let wire = b"HTTP/1.1 200 Any reason\r\nX-First: one\r\nContent-Length: 0\r\n\r\nnext";
+    let mut source = response::State::new(wire.as_slice(), Method::Other, Limit::RESPONSE);
+    let mut parser = source.progress();
+    let mut fields = Vec::new();
+    while let Some(field) = parser.read::<core::convert::Infallible>()
+        .expect("response field")
     {
-        let head =
-            (Decoder::new(Method::Other).parse(response, response.len(), Capture::default()))
-                .expect("response must decode")
-                .expect("test input must contain a complete head");
-        assert_eq!(head.version, 1);
-        assert!(head.status == Code::OK);
-        assert!(matches!(head.payload, ResponseBody::Fixed(0)));
-        assert_eq!(&response[head.header_len.get() as usize..], b"next");
-        assert_eq!(
-            head.fields.fields,
-            [
-                (b"X-First".as_slice(), b"one".as_slice()),
-                (b"Content-Length".as_slice(), b"0".as_slice()),
-            ]
-        );
-    };
+        fields.push((field.name(), field.value()));
+    }
+    let head = parser.parts().expect("complete head").admit().expect("framing");
+    assert_eq!(head.version(), Version::Eleven);
+    assert!(head.status() == Code::OK);
+    assert!(matches!(head.body(), ResponseBody::Fixed(0)));
+    assert_eq!(&wire[head.wire_len().get() as usize..], b"next");
+    assert_eq!(
+        fields,
+        [
+            (b"X-First".as_slice(), b"one".as_slice()),
+            (b"Content-Length".as_slice(), b"0".as_slice()),
+        ]
+    );
 }
 
 #[test]
@@ -141,7 +159,7 @@ fn shares_framing() {
 
     assert!(
         Decoder::new(Method::Other)
-            .parse(response, response.len(), Capture::default())
+            .scan(response, response.len())
             .is_err()
     );
     assert!(Decoder::new(Method::Other).collect(response).is_err());
@@ -152,13 +170,13 @@ fn rejects_malformed() {
     let nul = b"HTTP/1.1 101 Switching Protocols\r\nX-Probe: safe\0shadow\r\n\r\n";
     assert!(
         Decoder::new(Method::Other)
-            .parse(nul, nul.len(), Capture::default())
+            .scan(nul, nul.len())
             .is_err()
     );
 
     let obs_text = b"HTTP/1.1 101 opaque\r\nX-Probe: \xff\r\n\r\n";
     assert!(matches!(
-        Decoder::new(Method::Other).parse(obs_text, obs_text.len(), Capture::default(),),
+        Decoder::new(Method::Other).scan(obs_text, obs_text.len()),
         Ok(Some(_))
     ));
 }
@@ -244,20 +262,21 @@ fn bounds_head() {
 #[test]
 fn request_bounds() {
     for split in 0..=LIMIT {
-        let state = scan::State::new(REQUEST[..split].to_vec(), Limit::DEFAULT.with_bytes(LIMIT));
+        let mut state = scan::State::new(REQUEST[..split].to_vec(), Limit::DEFAULT.with_bytes(LIMIT));
         let mut emitted = 0;
-        let mut sink = |_: field::Entry<'_>| {
+        while state.read::<()>().expect("prefix").is_some() {
             emitted += 1;
-            Ok::<(), ()>(())
-        };
-        let mut state = match state.advance(&mut sink).expect("prefix") {
-            scan::Progress::More(state) => Some(state),
-            scan::Progress::Complete(_) => None,
         }
-        .expect("incomplete prefix");
         state.try_extend(&REQUEST[split..]).expect("append");
-        assert!(matches!(state.advance(&mut sink),
-            Err((_, ParseError::Boundary(Boundary::TooLarge { actual, limit })))
+        let error = loop {
+            match state.read::<()>() {
+                Ok(Some(_)) => emitted += 1,
+                Ok(None) => panic!("head exceeds bound"),
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(error,
+            ParseError::Boundary(Boundary::TooLarge { actual, limit })
                 if actual == REQUEST.len() && limit == LIMIT));
         assert_eq!(emitted, 1);
     }
@@ -266,25 +285,32 @@ fn request_bounds() {
 #[test]
 fn response_bounds() {
     for split in 0..=LIMIT {
-        response::State::with(
+        let mut source = response::State::new(
             RESPONSE[..split].to_vec(),
             Method::Other,
             Limit::RESPONSE.with_bytes(LIMIT),
-            |mut source, progress| {
-                let mut emitted = 0;
-                let mut sink = |_: field::Entry<'_>| {
-                    emitted += 1;
-                    Ok::<(), ()>(())
-                };
-                let (progress, head) = progress.advance(&source, &mut sink).expect("prefix");
-                assert!(head.is_none());
-                source.try_extend(&RESPONSE[split..]).expect("append");
-                assert!(matches!(progress.advance(&source, &mut sink),
-                    Err(ParseError::Boundary(Boundary::TooLarge { actual, limit }))
-                        if actual == RESPONSE.len() && limit == LIMIT));
-                assert_eq!(emitted, 1);
-            },
         );
+        let mut emitted = 0;
+        {
+            let mut progress = source.progress();
+            while progress.read::<()>().expect("prefix").is_some() {
+                emitted += 1;
+            }
+            assert!(progress.parts().is_none());
+        }
+        source.try_extend(&RESPONSE[split..]).expect("append");
+        let mut progress = source.progress();
+        let error = loop {
+            match progress.read::<()>() {
+                Ok(Some(_)) => emitted += 1,
+                Ok(None) => panic!("head exceeds bound"),
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(error,
+            ParseError::Boundary(Boundary::TooLarge { actual, limit })
+                if actual == RESPONSE.len() && limit == LIMIT));
+        assert_eq!(emitted, 1);
     }
 }
 
@@ -303,34 +329,30 @@ fn ends_head_205() {
 fn connect_ignores_framing_before_admission() {
     for wire in common::head::CONNECT_RESPONSES {
         for split in [10, wire.len() - 6] {
-            response::State::with(
+            let mut source = response::State::new(
                 wire[..split].to_vec(),
                 Method::Connect,
                 Limit::RESPONSE,
-                |mut source, progress| {
-                    let (progress, parts) = progress.scan(&source).expect("partial CONNECT head");
-                    assert!(parts.is_none());
-                    source
-                        .try_extend(&wire[split..])
-                        .expect("append exact suffix");
-                    let (_, parts) = progress.scan(&source).expect("ignored CONNECT framing");
-                    let parts = parts.expect("complete head");
-                    assert_eq!(parts.wire_len().get() as usize, wire.len() - 3);
-                    assert!(matches!(
-                        parts.admit(),
-                        Err(framing::Error::SuccessfulConnectIsTransition)
-                    ));
-                    assert!(
-                        framing::Outcome::admit(
-                            Method::Connect,
-                            h1::switch::Intent::Connect,
-                            parts.status().as_u16(),
-                            parts.framing,
-                            parts.connection,
-                            None,
-                        ) == Ok(framing::Outcome::Switch(h1::switch::Kind::Connect))
-                    );
-                },
+            );
+            let parts = source.progress().scan().expect("partial CONNECT head");
+            assert!(parts.is_none());
+            source.try_extend(&wire[split..]).expect("append exact suffix");
+            let parts = source.progress().scan().expect("ignored CONNECT framing")
+                .expect("complete head");
+            assert_eq!(parts.wire_len().get() as usize, wire.len() - 3);
+            assert!(matches!(
+                parts.admit(),
+                Err(framing::Error::SuccessfulConnectIsTransition)
+            ));
+            assert!(
+                framing::Outcome::admit(
+                    Method::Connect,
+                    h1::switch::Intent::Connect,
+                    parts.status().as_u16(),
+                    parts.framing,
+                    parts.connection,
+                    None,
+                ) == Ok(framing::Outcome::Switch(h1::switch::Kind::Connect))
             );
         }
     }

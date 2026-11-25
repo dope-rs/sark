@@ -1,15 +1,10 @@
 use std::{
     net::SocketAddr,
-    num::{self, NonZero},
     process::{ExitCode, Termination},
     time::Duration,
 };
 
-use dope::{
-    core::{driver::route::KeyTag, platform::affinity::Cpu},
-    manifold::service::health,
-};
-use o3::buffer::storage::Shared;
+use dope::core::{driver::route::KeyTag, platform::affinity::Cpu};
 
 mod body;
 mod error;
@@ -19,34 +14,26 @@ mod worker;
 
 use cartel_pg::{
     Config, PgRow, PgTable,
-    api::{
-        results::{self, Collection, Validated},
-        traits::{Begin as _, Client, Transaction as _},
-    },
+    api::traits::{Begin as _, Client, Transaction as _},
     pg_instance,
     port::{Port, config, ready},
     query_group,
 };
-use dope::{
-    core::{
-        BranchError,
-        driver::{route::table::conn, storage::With},
-    },
-    manifold::{BuildError, app::env::Bundle, service},
-    net::{
-        tcp::Tcp,
-        wire::{Identity, domain},
-    },
-    runtime::{executor::session, process, shutdown, topology::ops},
-};
+use dope::core::BranchError;
+use dope::core::driver::life::{creation, domain as generation};
+use dope::core::driver::route::table::conn;
+use dope::core::driver::settings::claim;
+use dope::core::driver::storage;
+use dope::manifold::{BuildError, service};
+use dope::manifold::app::env::Bundle;
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::{Identity, domain};
+use dope::runtime::{executor, process, shutdown};
+use dope::runtime::executor::{Build as _, session};
+use dope::runtime::topology::lending;
 use dope_fiber::task::storage::scope::Brand;
 use sark_fiber::{Throughput, server::PrepareError};
 use sark_h1::server::{date::Clock, listener, run};
-use sark_json::writing;
-
-type Row<P> = Validated<results::Row<P, UserById>>;
-type Rows<B> = Validated<Collection<B, UserPage>>;
-type Response<T> = writing::Response<body::Body<T>>;
 
 const MAX_CONNECTIONS: usize = 1024;
 const HTTP_LISTENER_ID: u8 = 0;
@@ -63,7 +50,6 @@ const PG_INFLIGHT: usize = PG_REQUEST_FRAMES;
 const PG_WAITERS: usize = PG_REQUEST_FRAMES;
 const PG_NOTIFICATIONS: usize = 1024;
 const PG_NOTIFICATION_BUFFER_CAPACITY: usize = 4 * 1024 * 1024;
-const USER_PAGE_CAPACITY: i64 = 100;
 const PG_RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 
 #[derive(PgTable, PgRow)]
@@ -78,11 +64,8 @@ impl User {
         User::filter(User::id == id).one()
     }
 
-    fn page(after_id: i64, limit: i64) -> Vec<User> {
-        User::filter(User::id > after_id)
-            .order_by(User::id)
-            .limit(limit)
-            .all()
+    fn above(id: i64) -> Vec<User> {
+        User::filter(User::id > id).order_by(User::id).all()
     }
 
     fn rename(id: i64, new_name: &str) {
@@ -97,67 +80,82 @@ type Setup = BranchError<
     BranchError<PrepareError, worker::Error>,
 >;
 
-#[sark_json::json(ordered)]
-struct Rename {
-    name: Shared,
-}
-
 #[sark::request]
 struct Lookup {
     #[path]
-    id: usize,
+    id: storage::Shared,
 }
 
 #[sark::request]
-#[json_body(Rename)]
-struct Tx {
+struct Rename {
     #[path]
-    id: usize,
+    id: storage::Shared,
+    #[path]
+    name: storage::Shared,
 }
 
 #[sark::handler]
-async fn get_user<C>(request: Lookup, pg: &C) -> Result<Response<Row<C::Payload>>, body::Error<'_>>
+async fn get_user<C>(request: Lookup, pg: &C) -> body::Keyed<'d>
 where
     C: Client<'_, PG_CONNECTOR_ID, Schema = Db>,
 {
-    let id = user_id(request.id)?;
-    let user = User::by_id(*pg, id.get()).await?;
-    Ok(body::response(user.validate()?)?)
-}
-
-#[sark::handler]
-async fn rename_in_tx<C>(request: Tx, pg: &C) -> Result<Response<()>, body::Error<'_>>
-where
-    C: Client<'_, PG_CONNECTOR_ID, Schema = Db>,
-{
-    let name = request.body.name.as_str();
-    if name.is_empty() || name.len() > 128 {
-        return Err(body::Error::invalid_name());
+    let key = body::key(request.id)?;
+    let result = async {
+        let user = User::by_id(*pg, body::id(key.as_bytes())?).await?;
+        body::one("user ", user.decode()?)
     }
-    let id = user_id(request.id)?;
-    let tx = pg.transaction().begin().await?;
-    let outcome = User::rename(&tx, id.get(), name).await;
-    tx.finish(outcome).await?;
-    Ok(body::response(())?)
+    .await;
+    Ok(body::reply(key, result))
 }
 
 #[sark::handler]
-async fn list_users<C>(pg: &C) -> Result<Response<Rows<C::Batch>>, body::Error<'_>>
+async fn rename_in_tx<C>(request: Rename, pg: &C) -> body::Keyed<'d>
 where
     C: Client<'_, PG_CONNECTOR_ID, Schema = Db>,
 {
-    let users = User::page(*pg, 0, USER_PAGE_CAPACITY).await?;
-    Ok(body::response(users.validate()?)?)
+    let key = body::key(request.id)?;
+    let result = async {
+        let id = body::id(key.as_bytes())?;
+        let name = std::str::from_utf8(request.name.as_slice()).map_err(body::Error::Text)?;
+        let tx = pg.transaction().begin().await?;
+        let changed = async {
+            User::rename(&tx, id, name).await?;
+            User::by_id(&tx, id).await
+        }
+        .await;
+        let user = match (changed, tx.rollback().await) {
+            (Ok(row), Ok(())) => row,
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error.into()),
+            (Err(operation), Err(rollback)) => {
+                return Err(body::Error::Rollback {
+                    operation,
+                    rollback,
+                });
+            }
+        };
+        body::one("inside-tx user ", user.decode()?)
+    }
+    .await;
+    Ok(body::reply(key, result))
 }
 
-fn user_id(id: usize) -> Result<NonZero<i64>, num::TryFromIntError> {
-    NonZero::try_from(i64::try_from(id)?)
+#[sark::handler]
+async fn list_users<C>(pg: &C) -> body::Answer<&'static [u8]>
+where
+    C: Client<'_, PG_CONNECTOR_ID, Schema = Db>,
+{
+    let result = async {
+        let rows = User::above(*pg, 0).await?;
+        body::list(&rows)
+    }
+    .await;
+    body::reply(body::EMPTY, result)
 }
 
 sark::define_route! {
     App<C>: C where C: Client<'_, PG_CONNECTOR_ID, Schema = Db> => {
         GET "/users/:id" => request(path) async(capacity = MAX_CONNECTIONS, body = discarded) get_user,
-        POST "/tx/:id" => request(path) async(capacity = MAX_CONNECTIONS, body = json) rename_in_tx,
+        POST "/tx/:id/:name" => request(path) async(capacity = MAX_CONNECTIONS, body = discarded) rename_in_tx,
         GET "/users" => async(capacity = MAX_CONNECTIONS, body = discarded) list_users,
     }
 }
@@ -206,57 +204,109 @@ impl<P: ready::Policy> Server<P> {
         );
         let clock = Clock::new()
             .map_err(|error| BranchError::Second(BranchError::First(PrepareError::Date(error))))?;
-        let (storage, provider) = assembly.into_parts();
-        let storage = With::new(storage, clock);
+        let provider = assembly;
         let mut completion = session::Completion::new();
-        let report = &mut completion;
-        let profile = plan.config();
-        let plan = provider.compose(storage, plan, move |plan, owner, stage| {
-            stage.hold(owner, |held, stage| {
-                Brand::with(|brand| {
-                    plan.prepare_in::<Identity, _, _, _, _, _>(
-                        stage,
-                        domain::Local::new(Identity),
-                        |prepared, wait, stage| {
-                            let watch = wait.watch();
-                            let result = held.lend_scope(stage, report, |issued| {
-                                let (client, permit) = issued.into_parts();
-                                permit.try_run(
-                                    |mut driver| {
-                                        let app = App::new(brand, &client, config);
-                                        prepared.build(app, &mut driver).map(|app| (app, ()))
-                                    },
-                                    |(), app| wait.run(app),
-                                )
-                            });
-                            run::lending(watch, result)
-                        },
-                    )
-                    .map_err(|error| run::Failure::Install(BuildError::Create(error)))?
-                })
-            })
+        let layout = claim::Needs::from_tree(&(&provider, &plan))
+            .and_then(|needs| needs.apply_to(plan.config()))
+            .map_err(PrepareError::Layout)
+            .map_err(BranchError::First)
+            .map_err(BranchError::Second)?;
+        let operation = Run {
+            provider, http: plan, clock, tasks: config, report: &mut completion,
+        };
+        let mut attempt = creation::Attempt::new();
+        let mut teardown = generation::Teardown::default();
+        let outcome = match context.try_build(&mut attempt, layout) {
+            Ok(generation) => executor::enter(generation, &mut teardown, (), operation, recovery)
+                .map_err(BranchError::Second),
+            Err(cause) => Err(BranchError::First(generation::Rejected {
+                cause, operation: ((), operation),
+            })),
+        };
+        worker::finish_run(outcome, &output)
+            .map_err(BranchError::Second)
+            .map_err(BranchError::Second)
+    }
+}
+
+type Install = BranchError<
+    BuildError<cartel_pg::port::Build>,
+    BuildError<sark_h1::server::listener::bind::Error>,
+>;
+
+struct Run<'r, P: ready::Policy> {
+    provider: cartel_pg::port::Node<(Db, P), PG_CONNECTOR_ID, Bundle<Tcp, Identity, Throughput>>,
+    http: run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
+    clock: Clock,
+    tasks: sark_fiber::Config,
+    report: &'r mut session::Completion,
+}
+
+impl<'r, P: ready::Policy, Q: executor::Startup> executor::Op<(), Q> for Run<'r, P> {
+    type Output = lending::Result<'r, Install, Result<shutdown::Requested<Q>, run::ExecutionError>>;
+
+    fn run<'scope, 'life, 'p, 'd>(
+        self,
+        _: storage::Loan<'life, 'p, 'd, ()>,
+        mut session: session::Session<'scope, 'life, 'd, Q>,
+    ) -> Self::Output
+    where
+        'd: 'p,
+        'p: 'life,
+        'life: 'scope,
+        Self: 'd,
+        Q: 'd,
+    {
+        let Self { provider, http, clock, tasks, report } = self;
+        let cartel_pg::port::Node { settings, set, plan } = provider;
+        let (port, protocol, ingress) = settings.prepare(&mut session.driver())
+            .map_err(BuildError::Factory)
+            .map_err(BranchError::First)
+            .map_err(lending::Error::Build)?;
+        let native = port.try_bind::<Bundle<Tcp, Identity, Throughput>>(
+            protocol, ingress, plan, set, &mut session.driver(),
+        )
+        .map_err(BuildError::Create)
+        .map_err(BranchError::First)
+        .map_err(lending::Error::Build)?;
+        let mut watch = run::Watch::new();
+        let (result, ()) = session.with_provider(report, native, |mut session| {
+            let client = session.root_client();
+            let completed = Brand::with(|brand| {
+                let hash = dope::runtime::random::HashState::new(&session.driver(),
+                    dope::manifold::network::listener::Domain::for_listener(HTTP_LISTENER_ID),
+                );
+                let (prepared, deadline) = match http.prepare_in(
+                    domain::Local::new(Identity), &clock, hash, &mut session.driver(),
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(cause) => return session.reject(BuildError::Create(cause)),
+                };
+                let mut session = match session.admit(None) {
+                    Ok(session) => session,
+                    Err(failed) => return failed.complete(),
+                };
+                let mut driver = session.driver();
+                let app = match App::try_new::<_, Identity, KeyTag<HTTP_LISTENER_ID>, _>(
+                    brand, &client, tasks, prepared.binding(driver.driver_ref()),
+                    deadline, &clock,
+                ) {
+                    Ok(app) => app,
+                    Err(cause) => return session.reject(BuildError::Factory(cause)),
+                };
+                let (watch, wait) = watch.split();
+                let http = match prepared.build(app, watch, &mut driver) {
+                    Ok(http) => http,
+                    Err(cause) => return session.reject(BuildError::Create(cause)),
+                };
+                session.drive_until(http, wait)
+            });
+            (completed, ())
         });
-        let prepared = plan.with_config(profile).map_err(|error| {
-            BranchError::Second(BranchError::First(PrepareError::Layout(error)))
-        })?;
-        prepared
-            .enter(
-                context,
-                ops::Map(ops::Compose, |result| match result {
-                    Ok(Ok(request)) => Ok(request),
-                    Ok(Err(error)) => Err(run::Failure::map_install(error, BranchError::Second)),
-                    Err(error) => Err(run::Failure::Install(BranchError::First(error))),
-                }),
-                recovery,
-                |outcome| {
-                    let result = match outcome {
-                        Ok(result) => result.map_err(run::RunError::Failure),
-                        Err(error) => Err(run::RunError::from(error)),
-                    };
-                    worker::finish_run(result, &output)
-                },
-            )
-            .map_err(|error| BranchError::Second(BranchError::Second(error)))
+        watch.finish(result).map_err(|cause| match cause {
+            lending::Error::Build(cause) => lending::Error::Build(BranchError::Second(cause)),
+            lending::Error::Run(cause) => lending::Error::Run(cause),
+        })
     }
 }
 
@@ -264,12 +314,12 @@ fn assign<'signal, P: ready::Policy>(
     input: input::Postgres,
 ) -> Result<process::Runtime<Server<P>>, Error<'signal, config::Error, Setup>> {
     let input::Postgres {
-        bind: input::Bind { bind },
-        pg_addr,
-        pg_user,
-        pg_password: secret,
-        pg_database: database,
-        pg_pick_policy: policy,
+        bind,
+        addr,
+        user,
+        secret,
+        database,
+        policy,
     } = input;
     let limits = config::Configuration::new(config::Capacities {
         connections: PG_CONNECTIONS,
@@ -296,7 +346,7 @@ fn assign<'signal, P: ready::Policy>(
     );
 
     error::write(format_args!(
-        "sark pg: listening on http://{bind}, upstream pg {pg_addr}, pick={policy:?}"
+        "sark pg: listening on http://{bind}, upstream pg {addr}, pick={policy:?}"
     ))
     .map_err(Error::Output)?;
 
@@ -304,10 +354,10 @@ fn assign<'signal, P: ready::Policy>(
     let layout = process::Layout::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
     layout
         .try_assign([Server {
-            user: pg_user,
+            user,
             secret,
             database,
-            addr: pg_addr,
+            addr,
             limits,
             server,
         }])
@@ -318,7 +368,7 @@ fn start<'signal>(
     signal: o3::mem::slot::Vacant<'signal, dope::core::platform::signal::Receiver>,
 ) -> Result<(), Error<'signal, config::Error, Setup>> {
     let input = input::Postgres::try_parse().map_err(Error::Input)?;
-    match input.pg_pick_policy {
+    match input.policy {
         input::PickPolicy::RoundRobin => {
             assign::<ready::RoundRobin>(input)?.run(signal, Server::run)
         }

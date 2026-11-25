@@ -7,7 +7,7 @@ use sark_http::{
 
 use crate::{
     Reason, metadata,
-    protocol::{Block, fields, section},
+    protocol::{fields, section},
 };
 
 pub mod timeout;
@@ -103,15 +103,6 @@ pub struct Head {
 }
 
 impl Head {
-    pub fn new(
-        path: &[u8],
-        host: Option<&[u8]>,
-        metadata: &metadata::Metadata,
-    ) -> Result<Self, crate::Status> {
-        let fields = Block::request(path, host, metadata)?;
-        Self::from_fields(&fields)
-    }
-
     pub fn from_fields<S: Metadata + ?Sized>(fields: &S) -> Result<Self, crate::Status> {
         let fields = section::build(fields, rules::Kind::Request)?;
         Self::from_owner(fields)

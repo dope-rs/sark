@@ -1,20 +1,15 @@
 use std::mem;
 
-use dope::{
-    core::{
-        Errno,
-        driver::schedule::ready::wake::{fanout, table},
-    },
-    manifold::client::{close, conn},
-    net::link::{egress::reserve::exact, pool::change::opening},
-};
+use dope::core::Errno;
+use dope::core::driver::schedule::ready::wake::{fanout, table};
+use dope::manifold::client::{close, conn};
+use dope::manifold::network::connection::egress::reserve::exact;
+use dope::manifold::client::open;
 use o3::{
-    alloc,
     buffer::{hold, write::consume::scope},
     depot::queue::resident::fifo,
 };
 use sark_core::manifold::client::io;
-use sark_h2::conn::Build;
 
 use crate::client::session;
 
@@ -23,7 +18,7 @@ pub enum Error {
     Input(scope::Error),
     Retention(hold::Error),
     NotConnected,
-    Exhausted(opening::Exhaustion),
+    Exhausted(open::Exhaustion),
     StaleCapability,
     Change(fanout::Error),
     Completion(table::Error),
@@ -32,7 +27,7 @@ pub enum Error {
     Transport(Errno),
     Transmit(conn::Transmit),
     Protocol(crate::Status),
-    Create(session::Create<Build, alloc::Error>),
+    Create(session::Create),
     Prepare(io::Error),
     Payload(io::Failure),
     Reserve(exact::Failure),

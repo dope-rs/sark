@@ -1,14 +1,13 @@
 use std::num;
 
-use chunk::scan;
 use o3::{alloc, buffer::write::Sink as _};
 
 use crate::{
     h1::{
         chunk,
-        codec::decode::{fields, fields::Sink as _, trailer},
+        codec::decode::trailer,
     },
-    payload::response::headers::List,
+    payload::response::headers::{List, list},
 };
 
 const MAX_BODY_SIZE: usize = 100 * 1024 * 1024;
@@ -24,7 +23,7 @@ pub enum Error {
 #[derive(Debug)]
 pub struct Conversion {
     pub field: usize,
-    pub cause: fields::Error,
+    pub cause: list::Error,
 }
 
 pub(crate) struct Output<'field> {
@@ -131,12 +130,13 @@ impl Decoder {
     /// Bounds an emitted body fragment without copying or limiting framing
     /// progress.
     pub fn decode_max<'a>(&self, buf: &'a [u8], max: usize) -> Result<Plan<'a>, Error> {
-        let (framer, event) = self
+        let mut next = *self;
+        let event = next
             .framer
-            .prepare::<scan::Fragments>(buf, self.max_body, &chunk::Framing::DEFAULT, max)
+            .advance(buf, next.max_body, &chunk::Framing::DEFAULT, max)
             .map_err(Error::Framing)?;
         let event = match event {
-            scan::Decoded::Data {
+            chunk::Fragment::Data {
                 consumed,
                 bytes,
                 boundary,
@@ -145,22 +145,20 @@ impl Decoder {
                 bytes,
                 boundary,
             },
-            scan::Decoded::Trailer(partial) => {
+            chunk::Fragment::Trailer(partial) => {
                 return Ok(Plan {
                     event: Prepared::Trailer(partial),
                 });
             }
-            scan::Decoded::Complete {
+            chunk::Fragment::Complete {
                 consumed,
                 bytes: lines,
             } => Event::Done {
                 consumed,
                 fields: trailer::Fields::new(lines),
             },
-            scan::Decoded::More(consumed) => Event::NeedMore(num::NonZero::new(consumed)),
+            chunk::Fragment::More(consumed) => Event::NeedMore(num::NonZero::new(consumed)),
         };
-        let mut next = *self;
-        next.framer = framer;
         Ok(Plan {
             event: Prepared::Event { next, event },
         })
@@ -182,7 +180,7 @@ impl Decoder {
         let mut trailers = List::new();
         for (field, (name, value)) in fields.enumerate() {
             trailers
-                .push(name, value)
+                .try_push(name, value)
                 .map_err(|cause| Conversion { field, cause })?;
         }
         Ok(trailers)

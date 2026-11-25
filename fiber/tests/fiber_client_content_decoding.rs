@@ -5,9 +5,8 @@ pub mod common;
 use std::str;
 
 use common::client::{config::FLAVORS, gzip, runtime::cases::request::Request};
-use sark_client::{Error, Safety, reply::decode::Policy};
-use sark_fiber::client::config::Config;
-use sark_http::payload::compress::inflate;
+use sark_client::{Error, Safety, config::Config, reply::decode::Policy};
+use sark_http::{method::Method, payload::compress::inflate};
 
 const GZIP: &str = "Content-Encoding: gzip\r\n";
 
@@ -23,7 +22,9 @@ fn decodes_gzip_body() {
                 Config::new(addr.to_string()).decode(Policy::Strict),
                 "/",
             )
-            .collect();
+            .collect(
+                |cause| panic!("{cause:?}"),
+            );
             assert_eq!(resp.status().as_u16(), 200);
             assert_eq!(
                 str::from_utf8(resp.body().as_slice()).expect("decoder returns source UTF-8"),
@@ -76,7 +77,9 @@ fn decodes_fragmented_gzip() {
                     config(),
                     "/fragmented",
                 )
-                .collect();
+                .collect(
+                    |cause| panic!("{cause:?}"),
+                );
                 assert_eq!(response.body().as_slice(), payload);
                 assert!(response.headers().get("content-encoding").is_none());
                 Request::get(
@@ -91,7 +94,9 @@ fn decodes_fragmented_gzip() {
                         Error::Decompression(inflate::DecodeError::Stream(cause))
                             if cause.error() == (inflate::Error::Checksum { expected: crc ^ 1, actual: crc })
                     ));
-                })
+                },
+                    |cause| panic!("{cause:?}"),
+                )
                 .expect("corrupt fragmented-gzip execution");
             }
             server
@@ -124,7 +129,9 @@ fn strict_rejects_bad_gzip() {
                             ..
                         })
                 ));
-            })
+            },
+                |cause| panic!("{cause:?}"),
+            )
             .expect("HTTP request execution");
         }
     });
@@ -160,7 +167,9 @@ fn rejects_false_zero_size() {
                         Error::Decompression(inflate::DecodeError::Stream(cause))
                             if matches!(cause.error(), inflate::Error::Length { expected: 0, actual: 1 })
                     ));
-                })
+                },
+                    |cause| panic!("{cause:?}"),
+                )
                 .expect("zero-size gzip execution");
             }
             server
@@ -188,7 +197,9 @@ fn rejects_decode_bomb() {
                         Error::Decompression(inflate::DecodeError::SizeLimit { actual, limit })
                             if *actual == 1024 * 1024 && *limit == 4096
                     ));
-                })
+                },
+                    |cause| panic!("{cause:?}"),
+                )
                 .expect("HTTP request execution");
         }
     });
@@ -217,14 +228,18 @@ fn honors_decode_memory() {
                             && cause.into_parts().0.get() == *requested
                             && cause.into_parts().1 == *available
                     ));
-                })
+                },
+                    |cause| panic!("{cause:?}"),
+                )
                 .expect("HTTP request execution");
 
             let lenient = Config::new(addr.to_string())
                 .decode(Policy::Lenient)
                 .plain_limit(plain_len)
                 .plain_memory(1024);
-            let response = Request::get(flavor, addr, lenient, "/").collect();
+            let response = Request::get(flavor, addr, lenient, "/").collect(
+                |cause| panic!("{cause:?}"),
+            );
             assert_eq!(response.body().as_slice(), encoded);
             assert_eq!(
                 response.headers().get("content-encoding"),
@@ -245,9 +260,171 @@ fn lenient_keeps_bad_gzip() {
                 Config::new(addr.to_string()).decode(Policy::Lenient),
                 "/",
             )
-            .collect();
+            .collect(
+                |cause| panic!("{cause:?}"),
+            );
             assert_eq!(resp.status().as_u16(), 200);
             assert_eq!(resp.body().as_slice(), raw);
+        }
+    });
+}
+
+#[test]
+fn transfer_and_content_codings() {
+    const MEMBER: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x2b\x48\xac\xcc\xc9\x4f\x4c\x01\x00\x15\x6a\x2c\x42\x07\x00\x00\x00";
+    const NESTED: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x93\xef\xe6\x60\x00\x01\xa6\xff\xda\x1e\x6b\xce\x9c\xf4\xf7\x61\x64\x10\xcd\xd2\x71\x62\x07\x0a\x01\x00\x1e\x2f\xef\xfa\x1b\x00\x00\x00";
+    for (fields, body, coding) in [
+        ("Transfer-Encoding: chunked\r\n", MEMBER, None),
+        ("Transfer-Encoding: gzip, chunked\r\n", NESTED, Some(b"gzip".as_slice())),
+        (
+            "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+            NESTED,
+            Some(b"gzip".as_slice()),
+        ),
+    ] {
+        let mut wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n{fields}\r\n{:x}\r\n",
+            NESTED.len(),
+        )
+        .into_bytes();
+        wire.extend_from_slice(NESTED);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        peer::with_wire(&[], &wire, |addr| {
+            let response = Request::get(
+                FLAVORS[0],
+                addr,
+                Config::new(addr.to_string()).decode(Policy::Strict),
+                "/",
+            )
+            .collect(
+                |cause| panic!("{cause:?}"),
+            );
+            assert_eq!(response.body().as_slice(), body);
+            assert_eq!(response.headers().get("content-encoding"), coding);
+        });
+    }
+    for (fields, coding) in [
+        ("Content-Encoding: gzip\r\nContent-Encoding: gzip\r\n", b"gzip".as_slice()),
+        ("Content-Encoding: gzip, gzip\r\n", b"gzip, gzip".as_slice()),
+    ] {
+        peer::with_body(fields, NESTED, |addr| {
+            let response = Request::get(
+                FLAVORS[0],
+                addr,
+                Config::new(addr.to_string()).decode(Policy::Strict),
+                "/",
+            )
+            .collect(
+                |cause| panic!("{cause:?}"),
+            );
+            assert_eq!(response.body().as_slice(), NESTED);
+            assert_eq!(response.headers().get("content-encoding"), Some(coding));
+            assert_eq!(
+                response.headers().get("content-length"),
+                Some(NESTED.len().to_string().as_bytes()),
+            );
+        });
+    }
+}
+
+#[test]
+fn empty_gzip_framing() {
+    for (method, wire) in [
+        (
+            Method::HEAD,
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 27\r\n\r\n".as_slice(),
+        ),
+        (
+            Method::GET,
+            b"HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\nContent-Length: 27\r\n\r\n".as_slice(),
+        ),
+        (
+            Method::GET,
+            b"HTTP/1.1 205 Reset Content\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        ),
+    ] {
+        peer::with_wire(&[], wire, |addr| {
+            let response = Request::new(
+                FLAVORS[0],
+                addr,
+                Config::new(addr.to_string()).decode(Policy::Strict),
+                method,
+                "/",
+                &[],
+                &[],
+            )
+            .collect(
+                |cause| panic!("{cause:?}"),
+            );
+            assert!(response.body().as_slice().is_empty());
+            assert_eq!(
+                response.headers().get("content-encoding"),
+                Some(b"gzip".as_slice()),
+            );
+        });
+    }
+    peer::with_body(GZIP, &[], |addr| {
+        Request::get(
+            FLAVORS[0],
+            addr,
+            Config::new(addr.to_string()).decode(Policy::Strict),
+            "/",
+        )
+        .try_run(|result| {
+            assert!(matches!(
+                result.err().expect("empty coded entity").cause(),
+                Error::Decompression(inflate::DecodeError::Stream(error))
+                    if matches!(error.error(), inflate::Error::Eof {
+                        part: inflate::Part::Header,
+                        ..
+                    })
+            ));
+        },
+            |cause| panic!("{cause:?}"),
+        )
+        .expect("empty coded entity execution");
+    });
+}
+
+#[test]
+fn member_limit() {
+    let encoded = [gzip::DECODED, gzip::DECODED].concat();
+    peer::with_body(GZIP, &encoded, |addr| {
+        for policy in [Policy::Strict, Policy::Lenient] {
+            for limit in [7, 14] {
+                Request::get(
+                    FLAVORS[0],
+                    addr,
+                    Config::new(addr.to_string()).decode(policy).plain_limit(limit),
+                    "/",
+                )
+                .try_run(|result| {
+                    if limit == 7 && policy == Policy::Strict {
+                        assert!(matches!(
+                            result.err().expect("member limit").cause(),
+                            Error::Decompression(inflate::DecodeError::SizeLimit {
+                                actual,
+                                limit,
+                            }) if actual > limit
+                        ));
+                    } else {
+                        let response = result.expect("decoded or retained response");
+                        if limit == 7 {
+                            assert_eq!(response.body().as_slice(), encoded);
+                            assert_eq!(
+                                response.headers().get("content-encoding"),
+                                Some(b"gzip".as_slice()),
+                            );
+                        } else {
+                            assert_eq!(response.body().as_slice(), b"decodeddecoded");
+                            assert!(response.headers().get("content-encoding").is_none());
+                        }
+                    }
+                },
+                    |cause| panic!("{cause:?}"),
+                )
+                .expect("member limit execution");
+            }
         }
     });
 }

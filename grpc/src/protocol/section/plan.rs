@@ -2,6 +2,7 @@ use o3::buffer::pool;
 use sark_http::field::metadata::{
     self, block,
     map::record,
+    packed::prefix::Prefix,
     section::{
         rules,
         state::{complete, decode, fixed},
@@ -10,7 +11,7 @@ use sark_http::field::metadata::{
 };
 
 use crate::{
-    Reason, protocol,
+    Reason,
     protocol::section::{Owner, Plan, seal},
 };
 
@@ -20,7 +21,7 @@ pub(crate) fn build<S: metadata::Metadata + ?Sized>(
 ) -> Result<Owner, crate::Status> {
     let fields = fields.fields();
     let capacity = fields.clone().try_fold(seal::LEN, |capacity, field| {
-        protocol::Block::add_capacity(capacity, field.name, field.value.len())
+        add_capacity(capacity, field.name, field.value.len())
     })?;
     let lease = pool::Span::try_new(capacity)?;
     let mut writer = storage::Writer::<Owner>::try_new(lease)?;
@@ -54,4 +55,16 @@ pub(crate) fn build<S: metadata::Metadata + ?Sized>(
         ));
     }
     Ok(<Owner as storage::Block>::from(writer.finish()))
+}
+
+fn add_capacity(capacity: usize, name: &[u8], vlen: usize) -> Result<usize, crate::Status> {
+    if name.len() > u32::MAX as usize {
+        return Err(crate::Status::length(Reason::HeaderBounds, name.len()));
+    }
+    if vlen > u32::MAX as usize {
+        return Err(crate::Status::length(Reason::HeaderBounds, vlen));
+    }
+    capacity
+        .checked_add(Prefix::LEN + name.len() + vlen)
+        .ok_or_else(|| crate::Status::new(crate::Code::Internal, Reason::HeaderCapacity))
 }

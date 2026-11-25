@@ -5,8 +5,6 @@ use core::convert::Infallible;
 
 use crate::h1::head::{Limit, ParseError, field, response::Parts, state};
 
-/// Response progress whose exact source prefix the caller preserves.
-/// A failure consumes progress, preventing the failed fields from being replayed.
 #[repr(transparent)]
 pub struct State(state::State<Method>);
 
@@ -15,23 +13,21 @@ impl State {
         Self(state::State::new(request, limit))
     }
 
-    /// Parses appended bytes and emits newly completed fields.
-    ///
     /// # Safety
-    /// `source` must preserve the exact prefix and nondecreasing length from every prior advance or scan of this state.
-    pub unsafe fn advance_from<'owner, E>(
-        self,
+    /// Preserve the exact source prefix and nondecreasing length between reads.
+    pub unsafe fn read_from<'owner, E>(
+        &mut self,
         source: &'owner [u8],
-        sink: impl FnMut(field::Entry<'owner>) -> Result<(), E>,
-    ) -> Result<(Self, Option<Parts>), ParseError<E>> {
-        let (state, parts) = self.0.parse(source, sink)?;
-        Ok((Self(state), parts))
+    ) -> Result<Option<field::Entry<'owner>>, ParseError<E>> {
+        self.0.read(source)
     }
 
-    /// Advances validation without emitting parsed field entries.
-    ///
+    pub fn parts(&self) -> Option<Parts> {
+        self.0.parts()
+    }
+
     /// # Safety
-    /// `source` must meet [`Self::advance_from`]'s safety contract for every prior advance or scan of this state.
+    /// Preserve the exact source prefix and nondecreasing length between scans.
     pub unsafe fn scan_from(
         self,
         source: &[u8],

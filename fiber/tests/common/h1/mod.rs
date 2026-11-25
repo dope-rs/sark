@@ -1,4 +1,4 @@
-use o3::buffer::write::Slice;
+use o3::buffer::{resident, segments::Shape, write::Slice};
 pub mod branches;
 pub mod chunked;
 pub mod fields;
@@ -25,8 +25,8 @@ pub struct Response<'d> {
     body: fixed::Body<'d>,
 }
 
-#[sark_fiber::handler(pub)]
-fn show<'d>(request: Request) -> Response<'d> {
+#[sark_fiber::handler]
+pub fn show<'d>(request: Request) -> Response<'d> {
     Response {
         status: if request.req == 0 {
             Code::NOT_FOUND
@@ -44,13 +44,13 @@ pub struct DuplexState<C: Identity, const N: usize>(PhantomData<C>);
 
 pub const DUPLEX_STATE: DuplexState<KeyTag<0>, 1> = DuplexState(PhantomData);
 
-#[sark_fiber::duplex(pub)]
-fn first_duplex<C: Identity, const N: usize>(_: Connect, _: &DuplexState<C, N>) -> Session<C> {
+#[sark_fiber::duplex]
+pub fn first_duplex<C: Identity, const N: usize>(_: Connect, _: &DuplexState<C, N>) -> Session<C> {
     Session(PhantomData)
 }
 
-#[sark_fiber::duplex(pub)]
-fn second_duplex<C, const N: usize>(_: Connect, _: &DuplexState<C, N>) -> Session<KeyTag<1>>
+#[sark_fiber::duplex]
+pub fn second_duplex<C, const N: usize>(_: Connect, _: &DuplexState<C, N>) -> Session<KeyTag<1>>
 where
     C: Identity,
 {
@@ -73,7 +73,7 @@ sark_fiber::define_route! {
     }
 }
 
-use sark_fiber::{sark_core::duplex, sark_http::payload::owned};
+use sark_fiber::sark_core::duplex;
 
 pub struct Session<ID: Identity>(PhantomData<fn() -> ID>);
 
@@ -85,7 +85,7 @@ impl<'d, ID: Identity> Session<ID> {
 impl<'d, ID: Identity> duplex::Session<'d> for Session<ID> {
     fn receive(
         &mut self,
-        _: owned::Segments<'d>,
+        _: Shape<resident::Shared<'d>>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {

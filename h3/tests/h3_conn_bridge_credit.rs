@@ -45,7 +45,7 @@ fn blocked_credit_is_split() {
         )
         .expect("blocked request section must be encodable");
     let mut block = Vec::new();
-    section.write_prefix(&mut block);
+    assert!(section.try_prefix(&mut block).is_ok());
     block.extend_from_slice(section.lines());
     let mut request = Vec::new();
     Payload::encode(TYPE_HEADERS, &block, &mut request)

@@ -7,7 +7,7 @@ use o3::{
     buffer::{resident, segments, storage},
     mem::slot,
 };
-use sark_http::{payload::owned, request};
+use sark_http::request;
 
 mod atom;
 mod cursor;
@@ -194,13 +194,6 @@ pub enum Push<'d> {
     },
 }
 
-/// State ownership after one fallible transfer attempt.
-#[must_use = "the accepted or rejected state must be consumed"]
-pub enum Transfer<S, E> {
-    Accepted(S),
-    Rejected { state: S, error: E },
-}
-
 /// Resumable decoder. Input, replay, field lookup, and owner release work are
 /// charged to the caller-provided budget. Its driver brand cannot be widened even
 /// when the scanner owns every input segment.
@@ -285,25 +278,24 @@ impl<'d, T: Decode<C>, C: Copy> Decoder<'d, T, C> {
 
     /// Builds directly from exact retained payload owners.
     #[doc(hidden)]
-    pub fn try_scoped(segments: owned::Segments<'d>, context: C) -> Result<Self, Create> {
+    pub fn try_scoped(
+        segments: segments::Shape<resident::Shared<'d>>,
+        context: C,
+    ) -> Result<Self, Create> {
         let scan = Scanner::try_new(segments, T::fields(), T::ORDER)?;
         Ok(Self::with_scan(scan, context))
     }
 
     /// Transfers one retained transport owner into the decoder.
-    pub fn push(mut self, segment: resident::Shared<'d>) -> Transfer<Self, Push<'d>> {
-        let result = match self.phase.get_mut() {
+    pub fn try_push(&mut self, segment: resident::Shared<'d>) -> Result<(), Push<'d>> {
+        match self.phase.get_mut() {
             Some(Phase::Scan(scanner)) => scanner.push(segment),
             _ => Err(Push::Complete(segment)),
-        };
-        match result {
-            Ok(()) => Transfer::Accepted(self),
-            Err(error) => Transfer::Rejected { state: self, error },
         }
     }
 
     /// Declares that no more input segments can arrive.
-    pub fn close(mut self) -> Self {
+    pub fn close(&mut self) {
         if let Some(phase) = self.phase.occupied() {
             let (phase, vacant) = phase.take();
             vacant.insert(match phase {
@@ -311,7 +303,6 @@ impl<'d, T: Decode<C>, C: Copy> Decoder<'d, T, C> {
                 phase => phase,
             });
         }
-        self
     }
 
     /// Returns original input bytes retired by scanning or scanner-error cleanup

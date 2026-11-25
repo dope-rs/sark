@@ -136,39 +136,29 @@ impl Fields {
     }
 
     pub fn push_entry(&mut self, field: Entry<'_>) -> Result<(), Error> {
-        self.push_with(
-            field.name,
-            field.value.len(),
-            field.indexing,
-            |writer| writer.write_slice(field.value),
-        )
+        let mut writer = self.try_entry(field.name, field.value.len(), field.indexing)?;
+        writer.write_slice(field.value).map_err(Error::Write)?;
+        writer.commit()
     }
 
-    /// Publishes only a successful callback that writes exactly `vlen` bytes.
-    /// Rejected writes leave the staged value unchanged and may be handled by
-    /// the callback; returning their error leaves this field unpublished.
-    pub fn push_encoded<F>(&mut self, name: &[u8], vlen: usize, encode: F) -> Result<(), Error>
-    where
-        F: FnOnce(&mut ValueWriter<'_>) -> Result<(), consume::Error>,
-    {
-        self.push_with(name, vlen, crate::field::Indexing::Allowed, encode)
-    }
-
-    /// Uses the publication and recovery contract of [`Self::push_encoded`].
-    pub fn push_with<F>(
+    pub fn try_entry(
         &mut self,
         name: &[u8],
         vlen: usize,
         indexing: crate::field::Indexing,
-        encode: F,
-    ) -> Result<(), Error>
-    where
-        F: FnOnce(&mut ValueWriter<'_>) -> Result<(), consume::Error>,
-    {
-        Space::new(&mut self.bytes, name.len(), vlen, indexing)?
-            .generated(name, encode)?
-            .commit();
-        Ok(())
+    ) -> Result<ValueWriter<'_>, Error> {
+        let nwire = packed_len(name.len())?;
+        let vwire = packed_len(vlen)?;
+        let added = Prefix::LEN
+            .checked_add(name.len())
+            .and_then(|added| added.checked_add(vlen))
+            .ok_or(Error::Reserve(alloc::Error::Overflow))?;
+        let mut stage = write::Staged::<usize>::try_reserve(&mut self.bytes, added)
+            .map_err(Error::Reserve)?;
+        stage
+            .write_slices([&Prefix::new(nwire, vwire, indexing).to_bytes(), name])
+            .map_err(Error::Write)?;
+        Ok(ValueWriter { stage, expected: vlen })
     }
 
     pub fn iter(&self) -> Iter<'_> {
@@ -196,70 +186,32 @@ impl Default for Fields {
     }
 }
 
-/// One callback-local value emission retaining its unpublished owner and exact capacity.
-#[repr(transparent)]
-pub struct ValueWriter<'a>(write::Staged<'a, usize>);
+/// One unpublished field value in its original packed owner.
+pub struct ValueWriter<'a> {
+    stage: write::Staged<'a, usize>,
+    expected: usize,
+}
+
+impl ValueWriter<'_> {
+    pub fn commit(self) -> Result<(), Error> {
+        let missing = self.stage.capacity() - self.stage.len();
+        if missing != 0 {
+            return Err(Error::ValueLengthMismatch {
+                expected: self.expected,
+                actual: self.expected - missing,
+            });
+        }
+        self.stage.commit();
+        Ok(())
+    }
+}
 
 impl write::Sink for ValueWriter<'_> {
     type Error = consume::Error;
 
-    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.0.write_slice(bytes)
-    }
-
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        self.0.write_slices(slices)
+        self.stage.write_slices(slices)
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<OwnedIter<'static>>() == mem::size_of::<&[Owned]>());
-    assert!(
-        mem::size_of::<ValueWriter<'static>>() == mem::size_of::<write::Staged<'static, usize>>()
-    );
-};
-
-struct Space<'a> {
-    stage: write::Staged<'a, usize>,
-    prefix: [u8; Prefix::LEN],
-    vlen: usize,
-}
-
-impl<'a> Space<'a> {
-    fn new(
-        bytes: &'a mut Vec<u8>,
-        name: usize,
-        value: usize,
-        indexing: crate::field::Indexing,
-    ) -> Result<Self, Error> {
-        let nwire = packed_len(name)?;
-        let vwire = packed_len(value)?;
-        let added = Prefix::LEN + nwire as usize + vwire as usize;
-        let stage = write::Staged::<usize>::try_reserve(bytes, added).map_err(Error::Reserve)?;
-        Ok(Self {
-            stage,
-            prefix: Prefix::new(nwire, vwire, indexing).to_bytes(),
-            vlen: value,
-        })
-    }
-
-    fn generated<F>(self, name: &[u8], encode: F) -> Result<write::Staged<'a, usize>, Error>
-    where
-        F: FnOnce(&mut ValueWriter<'_>) -> Result<(), consume::Error>,
-    {
-        let expected = self.vlen;
-        let prefix = self.stage.capacity() - expected;
-        let mut writer = ValueWriter(self.stage);
-        writer
-            .write_slices([&self.prefix, name])
-            .map_err(Error::Write)?;
-        encode(&mut writer).map_err(Error::Write)?;
-        writer.0.try_complete().map_err(|error| {
-            let (_, actual) = error.into_parts();
-            Error::ValueLengthMismatch {
-                expected,
-                actual: actual - prefix,
-            }
-        })
-    }
-}
+const _: () = assert!(mem::size_of::<OwnedIter<'static>>() == mem::size_of::<&[Owned]>());

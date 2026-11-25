@@ -129,7 +129,7 @@ impl Store {
         key: S::Key,
         conn: &mut S,
         released: &mut bool,
-    ) -> Result<schedule::ControlTurn<S::Block>, Error<S::Error>>
+    ) -> Result<schedule::DataTurn<S::Block>, Error<S::Error>>
     where
         S: server::Connection<Output = storage::Shared>,
     {
@@ -175,7 +175,7 @@ impl Store {
                 match writer.commit().map_err(Error::Write)? {
                     ControlFlow::Continue(()) => *released = true,
                     ControlFlow::Break(block) => {
-                        return Ok(schedule::ControlTurn::blocked(block));
+                        return Ok(schedule::DataTurn::Blocked(block));
                     }
                 }
                 (*boundary, stream::Control::Written)
@@ -186,17 +186,17 @@ impl Store {
                 stream::Boundary::More => {
                     current.phase = pending::Phase::Body { offset: 0 };
                     match current.body(ready) {
-                        Some(next) => schedule::ControlTurn::progress(next),
-                        None => schedule::ControlTurn::idle(),
+                        Some(next) => schedule::DataTurn::Progress(next),
+                        None => schedule::DataTurn::Idle,
                     }
                 }
-                stream::Boundary::End => schedule::ControlTurn::complete(),
+                stream::Boundary::End => schedule::DataTurn::Complete,
             },
             stream::Control::Prepared(block) => {
                 current.phase = pending::Phase::Prepared(boundary);
-                schedule::ControlTurn::blocked(block)
+                schedule::DataTurn::Blocked(block)
             }
-            stream::Control::Blocked(block) => schedule::ControlTurn::blocked(block),
+            stream::Control::Blocked(block) => schedule::DataTurn::Blocked(block),
         })
     }
 

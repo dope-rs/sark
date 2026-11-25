@@ -15,24 +15,6 @@ pub const CONNECT_RESPONSES: &[&[u8]] = &[
     b"HTTP/1.0 299 Tunnel\r\nTransfer-Encoding: chunked\r\n\r\nraw",
 ];
 
-use std::convert::Infallible;
-
-use sark_http::h1::codec::decode::fields;
-
-#[derive(Default)]
-pub struct Capture<'input> {
-    pub fields: Vec<(&'input [u8], &'input [u8])>,
-}
-
-impl<'input> fields::Sink<'input> for Capture<'input> {
-    type Error = Infallible;
-
-    fn push(&mut self, name: &'input [u8], value: &'input [u8]) -> Result<(), Self::Error> {
-        self.fields.push((name, value));
-        Ok(())
-    }
-}
-
 pub trait Request {
     fn request(&self) -> Vec<u8>;
 }

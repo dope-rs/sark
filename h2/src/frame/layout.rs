@@ -330,11 +330,7 @@ impl<'a> Headers<'a> {
         } else {
             Boundary::More
         };
-        let chain = if header.flags.contains(numbers::Flags::END_HEADERS) {
-            frame::Block::End
-        } else {
-            frame::Block::More
-        };
+        let chain = frame::Block::from_flags(header.flags);
         Self::from(id, boundary, chain, priority, rest)
     }
 
@@ -343,10 +339,7 @@ impl<'a> Headers<'a> {
             Boundary::More => 0,
             Boundary::End => numbers::Flags::END_STREAM,
         };
-        flags |= match self.chain {
-            frame::Block::More => 0,
-            frame::Block::End => numbers::Flags::END_HEADERS,
-        };
+        flags |= self.chain.flags();
         if self.priority.is_some() {
             flags |= numbers::Flags::PRIORITY;
         }

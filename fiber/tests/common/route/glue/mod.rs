@@ -1,9 +1,9 @@
 use sark_core::route::Schema;
-use sark_h1::{
-    Input,
-    wire::{head, parsing},
+use sark_http::{
+    field::head::AcceptEncoding,
+    h1::{field, head::{self, line}},
+    request::{Layout, span::Span},
 };
-use sark_http::{field::head::AcceptEncoding, h1::head::line::error, request::span::Span};
 
 #[sark_fiber::request]
 pub struct HdrReq {
@@ -50,30 +50,41 @@ pub struct Ordered {
 }
 
 pub enum Failure<R: Schema> {
-    Line(error::Request),
-    Head(head::Error<R>),
+    Line(line::error::Request),
+    Head(head::Error<R::Error, core::convert::Infallible>),
 }
 
-pub struct Wire<'a> {
-    bytes: &'a [u8],
+pub fn try_request<R: Schema>(
+    bytes: &[u8],
+    max: usize,
+) -> Result<Option<Layout>, Failure<R>> {
+    let Some(request) = line::Request::parse(bytes).map_err(Failure::Line)? else {
+        return Ok(None);
+    };
+    let cursor = field::Cursor::after(&request, max)
+        .map_err(|cause| Failure::Head(head::Error::Syntax(cause)))?;
+    let Some((_, fields)) = try_fields::<R, false>(bytes, cursor, request.version())
+        .map_err(Failure::Head)? else {
+        return Ok(None);
+    };
+    let (_, layout) = sark_h1::wire::head::admit(
+        &request.metadata(), &fields, sark_h1::wire::head::method(&request),
+    ).map_err(Failure::Head)?;
+    Ok(Some(layout))
 }
 
-impl<'a> Wire<'a> {
-    pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
-    }
-
-    pub fn try_request<R: Schema>(
-        self,
-        max: usize,
-    ) -> Result<Option<head::Parsed<R::RawHeaders>>, Failure<R>> {
-        let Some(request) =
-            parsing::Head::parse(Input::Borrowed(self.bytes), u8::MAX).map_err(Failure::Line)?
-        else {
-            return Ok(None);
-        };
-        head::Parsed::<R::RawHeaders>::parse::<R, false>(&request, max).map_err(Failure::Head)
-    }
+pub fn try_fields<R: Schema, const NEGOTIATE: bool>(
+    bytes: &[u8],
+    mut cursor: field::Cursor,
+    version: line::Version,
+) -> Result<Option<(R::RawHeaders, head::request::Fields)>, head::Error<R::Error, core::convert::Infallible>> {
+    let mut raw = R::RawHeaders::default();
+    let mut fields = head::request::Fields::default();
+    let end = field::read::<R, (), NEGOTIATE>(
+        &mut raw, &mut (), &mut fields, &mut Default::default(),
+        &mut cursor, bytes, version,
+    )?;
+    Ok(end.map(|_| (raw, fields)))
 }
 
 pub mod agnostic;

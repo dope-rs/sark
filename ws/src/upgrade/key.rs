@@ -1,4 +1,4 @@
-use sark_http::field::base64::{Encoded, Encoder};
+use sark_http::field::base64::{self, Encoded};
 
 use crate::upgrade::KeyError;
 
@@ -9,12 +9,18 @@ pub struct Key([u8; 24]);
 
 impl Key {
     pub fn from_nonce(nonce: [u8; 16]) -> Self {
-        let mut bytes = [0; 24];
-        let mut offset = 0;
-        Encoder::padded(&nonce).write(|block| {
-            bytes[offset..offset + block.len()].copy_from_slice(block);
-            offset += block.len();
-        });
+        let mut bytes = [b'='; 24];
+        for (target, source) in bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(nonce.as_chunks::<3>().0)
+        {
+            *target = base64::encode(*source);
+        }
+        let [a, b, _, _] = base64::encode([nonce[15], 0, 0]);
+        bytes[20] = a;
+        bytes[21] = b;
         Self(bytes)
     }
 
@@ -37,12 +43,19 @@ impl Key {
 
     pub fn accept(&self) -> [u8; 28] {
         let digest = sha1_accept(&self.0);
-        let mut accept = [0; 28];
-        let mut offset = 0;
-        Encoder::padded(&digest).write(|block| {
-            accept[offset..offset + block.len()].copy_from_slice(block);
-            offset += block.len();
-        });
+        let mut accept = [b'='; 28];
+        for (target, source) in accept
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(digest.as_chunks::<3>().0)
+        {
+            *target = base64::encode(*source);
+        }
+        let [a, b, c, _] = base64::encode([digest[18], digest[19], 0]);
+        accept[24] = a;
+        accept[25] = b;
+        accept[26] = c;
         accept
     }
 }

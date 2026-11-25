@@ -1,15 +1,16 @@
-use sark_http::h1::{head, head::request::Parts};
+use sark_http::h1::{head, head::request::scan};
 
 #[test]
 fn span_ownership() {
     let request = b"GET /chat?q=1 HTTP/1.1\r\nHost: example.test\r\nX-A:  value \t\r\n\r\nbody";
     let mut fields = Vec::new();
-    let parsed = (Parts::parse(request, head::Limit::DEFAULT.with_bytes(1024), |field| {
+    let mut parser = scan::State::new(request.as_slice(), head::Limit::DEFAULT.with_bytes(1024));
+    while let Some(field) = parser.read_borrowed::<()>().expect("parser operation") {
         fields.push(field);
-        Ok::<(), ()>(())
-    }))
-    .expect("parser operation")
-    .expect("complete input");
+    }
+    let scan::Progress::Complete(parsed) = parser.finish() else {
+        panic!("complete input");
+    };
     assert_eq!(
         parsed.wire_len().get() as usize,
         request.len() - b"body".len()

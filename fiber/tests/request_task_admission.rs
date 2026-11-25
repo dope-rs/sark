@@ -12,17 +12,13 @@ use dope_fiber::{
     },
 };
 use dope_test::alloc::Tracker;
-use sark_core::{
-    body,
-    manifold::task::{request::Input, response::Outcome},
-    route::Own,
-};
+use o3::buffer::{resident, segments::{self, Shape}, storage};
+use sark_core::{body, manifold::task::request::Input, route::{Own, Schema}};
 use sark_fiber::{
     driver::{Binding, route::KeyTag, schedule::ready::task::owner, settings},
     manifold::runtime::TaskRoute as _,
 };
-use sark_h1::session;
-use sark_http::{h1::codec::canned, payload::response::status::Code, request::Seq};
+use sark_http::{payload::response::status::Code, request::Seq};
 
 use crate::common::route::glue::{
     empty::{
@@ -56,37 +52,16 @@ fn empty_input_has_no_owner() {
     with_scope(settings::Config::default(), |scope| {
         let driver = scope.context();
         let timer = driver.driver_ref().timer();
-        let binding = Binding::new(timer, owner::Capacity::new(NonZero::<u32>::MIN));
-        let ids = Seq::new(binding.sequence());
         let calls = Cell::new(0);
-        for wire in [
-            empty::HEAD,
-            empty::BODY,
-            empty::CHUNKED,
-            empty::ENCODING_BODY,
-        ] {
-            let packet = [wire, empty::HEAD].concat();
-            let (result, allocs) = Tracker::count(|| {
-                empty::try_dispatch::<Plain>(
-                    ids.try_next().expect("request identity"),
-                    &packet,
-                    true,
-                )
-            });
-            let (input, outcome, attempts) = result.expect("dispatch");
-            assert_eq!(allocs, 0);
-            assert_eq!(attempts, 1);
-            assert!(matches!(input, Some(Input::Ready { .. })));
-            assert!(matches!(
-                outcome,
-                session::RouteOutcome::Outcome(session::Outcome::Park { consumed, .. })
-                    if consumed == wire.len()
-            ));
-            let task = Plain::invoke_task((input.expect("admitted input"), &calls, timer));
-            assert_eq!(calls.get(), 0);
-            drop(task);
-            assert_eq!(calls.get(), 0);
-        }
+        let (request, allocs) = Tracker::count(|| {
+            empty::Request::empty_task().expect("empty request")
+        });
+        assert_eq!(allocs, 0);
+        let input = Input::Ready { request };
+        let task = Plain::invoke_task((input, &calls, timer));
+        assert_eq!(calls.get(), 0);
+        drop(task);
+        assert_eq!(calls.get(), 0);
     });
 }
 
@@ -132,9 +107,9 @@ fn first_poll_drops_request() {
         let timer = core.timer();
         let binding = Binding::new(timer, owner::Capacity::new(NonZero::<u32>::MIN));
         let ids = Seq::new(binding.sequence());
-        let calls = Cell::new(0);
+        let calls = (Cell::new(0),);
         DROPS.set(0);
-        assert!(Head::empty_task(ids.try_next().expect("header drop identity")).is_none());
+        assert!(Head::empty_task().is_none());
         assert_eq!(DROPS.get(), 0);
         let target = core
             .ready()
@@ -148,49 +123,32 @@ fn first_poll_drops_request() {
             pin!(Tasks::try_new(o3::depot::capacity::Count::new(1)).expect("fixed storage"));
         // Retain earlier outputs while the next request reuses the only task slot.
         let completed = scope::Scope::with(tasks.as_mut(), |mut tasks| {
-            [empty::HEAD, empty::BODY, empty::CHUNKED].map(|wire| {
-                calls.set(0);
+            [0, 1].map(|len| {
+                calls.0.set(0);
                 DROPS.set(0);
-                for accept in [false, true] {
-                    let (input, outcome, attempts) = empty::try_dispatch::<Tracked>(
-                        ids.try_next().expect("unpolled identity"),
-                        wire,
-                        accept,
-                    )
-                    .expect("tracked admission");
-                    assert_eq!(attempts, 1);
-                    if accept {
-                        assert!(matches!(input, Some(Input::Buffered(_))));
-                        drop(Tracked::invoke_task((
-                            input.expect("admitted input"),
-                            &calls,
-                            timer,
-                        )));
-                    } else {
-                        assert!(input.is_none());
-                        assert!(matches!(
-                            outcome,
-                            session::RouteOutcome::Outcome(session::Outcome::Close(reply))
-                                if reply.as_slice() == canned::SERVICE_UNAVAILABLE.as_slice()
-                        ));
-                    }
-                    assert_eq!(calls.get(), 0);
-                    assert_eq!(DROPS.get(), 0);
-                }
-                let (input, _, _) = empty::try_dispatch::<Tracked>(
-                    ids.try_next().expect("polled identity"),
-                    wire,
-                    true,
-                )
-                .expect("tracked request");
+                let body = empty::body(
+                    <empty::Tracked as Schema>::BODY_RETENTION,
+                    Tracked::MAX_BODY, len, Shape::Empty,
+                );
+                let input = empty::Tracked::buffered(
+                    (), ids.try_next().expect("unpolled identity"), body,
+                );
+                assert!(matches!(input, Input::Buffered { .. }));
+                drop(Tracked::invoke_task((input, &calls, timer)));
+                assert_eq!(calls.0.get(), 0);
+                assert_eq!(DROPS.get(), 0);
+                let body = empty::body(
+                    <empty::Tracked as Schema>::BODY_RETENTION,
+                    Tracked::MAX_BODY, len, Shape::Empty,
+                );
+                let input = empty::Tracked::buffered(
+                    (), ids.try_next().expect("polled identity"), body,
+                );
                 let _ = tasks
                     .try_admit((), target.target().into())
                     .expect("fixed quota released before output")
-                    .insert((
-                        Tracked::invoke_task((input.expect("admitted input"), &calls, timer)),
-                        (),
-                    ));
-                assert_eq!(calls.get(), 0);
+                    .insert((Tracked::invoke_task((input, &calls, timer)), ()));
+                assert_eq!(calls.0.get(), 0);
                 assert_eq!(DROPS.get(), 0);
                 let turn = control.begin();
                 let schedule::result::Selection::Ready(selected) =
@@ -203,15 +161,15 @@ fn first_poll_drops_request() {
                 else {
                     panic!("fixed task complete");
                 };
-                assert_eq!(calls.get(), 1);
+                assert_eq!(calls.0.get(), 1);
                 assert_eq!(DROPS.get(), 1);
                 output
             })
         });
         for output in completed {
             assert!(matches!(
-                output.into_parts().1,
-                Outcome::Response(reply) if reply.status == Code::OK
+                output,
+                Ok(reply) if reply.status == Code::OK
             ));
         }
         let pad = body::DEFAULT_BUILD_STEP_BUDGET.get();
@@ -219,19 +177,23 @@ fn first_poll_drops_request() {
             (br#"{"value":"ok"}"#.as_slice(), Ok(Code::OK), 2),
             (b"{}".as_slice(), Err(Code::BAD_REQUEST), 3),
         ] {
-            let mut wire = format!(
-                "POST / HTTP/1.1\r\nHost: empty\r\nContent-Length: {}\r\n\r\n",
-                pad + json.len(),
-            )
-            .into_bytes();
-            wire.resize(wire.len() + pad, b' ');
-            wire.extend_from_slice(json);
+            let mut bytes = vec![b' '; pad];
+            bytes.extend_from_slice(json);
             let id = ids.try_next().expect("yielding request identity");
-            let (input, _, _) =
-                empty::try_dispatch::<Built>(id, &wire, true).expect("yielding request");
-            let input = input.expect("admitted buffered request");
-            assert!(matches!(input, Input::Buffered(_)));
-            calls.set(0);
+            let owner = resident::Shared::from(
+                storage::Shared::try_copy(&bytes).expect("body storage"),
+            );
+            let source = match segments::Item::new(owner) {
+                std::ops::ControlFlow::Continue(item) => Shape::One(item),
+                std::ops::ControlFlow::Break(_) => Shape::Empty,
+            };
+            let body = empty::body(
+                <common::route::chunked::apps::JsonReq as Schema>::BODY_RETENTION,
+                Built::MAX_BODY, bytes.len(), source,
+            );
+            let input = common::route::chunked::apps::JsonReq::buffered((), id, body);
+            assert!(matches!(input, Input::Buffered { .. }));
+            calls.0.set(0);
             let mut task = pin!(Task::new(Built::invoke_task((input, &calls, timer))));
             for poll in 1..=polls {
                 let ready = poll == polls;
@@ -245,12 +207,9 @@ fn first_poll_drops_request() {
                     )
                 });
                 let status = output.map(|output| {
-                    let (received, outcome) = output.into_parts();
-                    assert_eq!(received, id);
-                    match outcome {
-                        Outcome::Response(reply) => Ok(reply.status),
-                        Outcome::Rejected(reject) => Err(reject.status()),
-                    }
+                    output
+                        .map(|reply| reply.status)
+                        .map_err(|reject| reject.status())
                 });
                 assert_eq!(
                     status,
@@ -260,7 +219,7 @@ fn first_poll_drops_request() {
                         Poll::Pending
                     }
                 );
-                assert_eq!(calls.get(), usize::from(ready && expected.is_ok()));
+                assert_eq!(calls.0.get(), usize::from(ready && expected.is_ok()));
             }
         }
     });

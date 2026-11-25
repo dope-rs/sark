@@ -10,7 +10,7 @@ use o3::{
 };
 use sark_json::{
     Error,
-    segment::{Decoder, Nested, Outcome, Progress, Push, Transfer},
+    segment::{Decoder, Nested, Outcome, Progress, Push},
 };
 
 #[global_allocator]
@@ -35,30 +35,25 @@ fn understated_input() {
 
 #[test]
 fn push_retries() {
-    let decoder = Decoder::<Number>::try_stream().expect("decoder");
+    let mut decoder = Decoder::<Number>::try_stream().expect("decoder");
     let owner = storage::Shared::try_copy(br#"{"value":123}"#).expect("input owner");
     let pointer = owner.as_slice().as_ptr();
     let owner = resident::Shared::from(owner);
-    let (state, owner) = match Tracker::fail_after(0, || decoder.push(owner)) {
-        Transfer::Rejected {
-            state,
-            error:
-                Push::Allocation {
-                    error: alloc::Error::Exhausted,
-                    owner,
-                },
-        } => Some((state, owner)),
-        _ => None,
-    }
-    .expect("input reservation exhausted");
+    let owner = match Tracker::fail_after(0, || {
+        let result = decoder.try_push(owner);
+        std::hint::black_box((result, &mut decoder)).0
+    }) {
+        Err(Push::Allocation {
+            error: alloc::Error::Exhausted,
+            owner,
+        }) => owner,
+        _ => panic!("input reservation exhausted"),
+    };
     assert_eq!(owner.as_slice().as_ptr(), pointer);
-    let decoder = match state.push(owner) {
-        Transfer::Accepted(decoder) => Some(decoder),
-        Transfer::Rejected { .. } => None,
-    }
-    .expect("retry admitted");
+    assert!(decoder.try_push(owner).is_ok(), "retry admitted");
+    decoder.close();
     assert!(matches!(
-        decoder.close().poll(NonZero::<usize>::MAX),
+        decoder.poll(NonZero::<usize>::MAX),
         Progress::Ready(Number { value: 123 })
     ));
 }

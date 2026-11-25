@@ -195,14 +195,14 @@ pub struct Large {
 }
 
 #[sark::handler(pub)]
-pub(crate) fn large(state: &State) -> dispatch::Either<Large, Static<'d, [Entry<'req>; 0]>> {
+pub(crate) fn large(state: &State) -> Result<Large, Static<'d, [Entry<'req>; 0]>> {
     state.dispatches.set(state.dispatches.get() + 1);
     match state.large_body.try_clone() {
-        Ok(body) => dispatch::Either::Left(Large {
+        Ok(body) => Ok(Large {
             status: Code::OK,
             body,
         }),
-        Err(rc::Error::Exhausted) => dispatch::Either::Right(Static::new(
+        Err(rc::Error::Exhausted) => Err(Static::new(
             Code::SERVICE_UNAVAILABLE,
             [],
             fixed::Body::new(b""),
@@ -258,17 +258,14 @@ pub struct Deny;
 impl Guard<DeniedState> for Deny {
     type Egress<'d> = bound::AtMost<0>;
 
-    type Break<'req, 'd>
-        = Fixed<'d>
-    where
-        'd: 'req;
-
-    fn check<'req, 'd>(
+    fn check<'req, 'd, W>(
         head: Head<'req>,
         state: &'req DeniedState,
-    ) -> ControlFlow<Self::Break<'req, 'd>>
+        writer: W,
+    ) -> ControlFlow<W::Done, W>
     where
         'd: 'req,
+        W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>,
     {
         state.invalid_guard.set(
             state.invalid_guard.get()
@@ -276,10 +273,13 @@ impl Guard<DeniedState> for Deny {
                 || head.path() != Some(&b"/guarded"[..]),
         );
         state.guards.set(state.guards.get() + 1);
-        ControlFlow::Break(Fixed {
-            status: Code::UNAUTHORIZED,
-            body: fixed::Body::new(b"denied"),
-        })
+        ControlFlow::Break(<_ as dispatch::Response<'req, 'd>>::consume(
+            Fixed {
+                status: Code::UNAUTHORIZED,
+                body: fixed::Body::new(b"denied"),
+            },
+            writer,
+        ))
     }
 }
 

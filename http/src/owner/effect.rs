@@ -33,11 +33,4 @@ impl<K> Effect<K> {
         self.change
     }
 
-    pub fn map_key<T>(self, map: impl FnOnce(K) -> T) -> Effect<T> {
-        Effect {
-            key: map(self.key),
-            charge: self.charge,
-            change: self.change,
-        }
-    }
 }

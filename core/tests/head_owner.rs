@@ -37,19 +37,18 @@ fn borrows_owner() {
     let layout = layout.expect("test operation must succeed");
     let head = Head::<_>::bind(source, layout);
     let head = head.expect("test operation must succeed");
+    let head: Head<packed::Decoded<storage::Bytes>> = head.into();
 
-    head.scope(|head| {
-        let ((path, peer, mut fields), activity) = Tracker::measure(|| {
-            let view = head.borrow();
-            assert!(view.form() == Form::Path);
-            (view.path(), view.authority(), head.owner().iter())
-        });
-        assert_eq!(activity, [0; 4]);
-        assert_eq!(path, b"/items");
-        assert!(ptr::eq(path.as_ptr(), head.as_ref()[start..].as_ptr()));
-        assert_eq!(peer, Some(b"example.test".as_slice()));
-        assert!(fields.next() == Some(Entry::new(b":path", b"/items")));
-        assert!(fields.next() == Some(Entry::new(b":authority", b"example.test")));
-        assert!(fields.next().is_none());
+    let ((path, peer, mut fields), activity) = Tracker::measure(|| {
+        let view = head.borrow();
+        assert!(view.form() == Form::Path);
+        (view.path(), view.authority(), head.owner().iter())
     });
+    assert_eq!(activity, [0; 4]);
+    assert_eq!(path, b"/items");
+    assert!(ptr::eq(path.as_ptr(), head.as_ref()[start..].as_ptr()));
+    assert_eq!(peer, Some(b"example.test".as_slice()));
+    assert!(fields.next() == Some(Entry::new(b":path", b"/items")));
+    assert!(fields.next() == Some(Entry::new(b":authority", b"example.test")));
+    assert!(fields.next().is_none());
 }

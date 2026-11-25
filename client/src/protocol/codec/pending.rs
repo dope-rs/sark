@@ -3,7 +3,8 @@ use o3::{
     buffer::{hold, resident, storage::Owned, write::SpareExt as _},
 };
 
-use crate::protocol::{Error, codec::output};
+use crate::protocol::Error;
+use super::output;
 
 pub(super) struct Pending<'d> {
     owner: Option<Owned<resident::Budget<'d>>>,
@@ -16,10 +17,6 @@ impl<'d> Pending<'d> {
 
     pub(super) fn is_empty(&self) -> bool {
         self.owner.is_none()
-    }
-
-    pub(super) fn as_slice(&self) -> &[u8] {
-        self.owner.as_ref().map_or(&[], |owner| owner.as_slice())
     }
 
     pub(super) fn remaining(&self) -> usize {

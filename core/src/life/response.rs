@@ -2,6 +2,30 @@ use sark_http::owner::evidence;
 
 use crate::life::{self, exchange};
 
+#[derive(Default, Clone, Copy)]
+pub enum Record {
+    #[default]
+    None,
+    Copied(evidence::Copy),
+    Linked,
+}
+
+pub trait Capture: Default {
+    fn record(&mut self) -> Option<&mut Record>;
+}
+
+impl Capture for () {
+    fn record(&mut self) -> Option<&mut Record> {
+        None
+    }
+}
+
+impl Capture for Record {
+    fn record(&mut self) -> Option<&mut Record> {
+        Some(self)
+    }
+}
+
 pub struct Sink<'a, C: Copy, S: Copy, M: life::Mode<C, S>> {
     mode: &'a mut M,
     exchange: exchange::Id<C, S>,

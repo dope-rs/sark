@@ -8,7 +8,7 @@ use o3::buffer::{resident, storage};
 use sark_json::{
     input::Input as _,
     parsing, segment,
-    segment::{Decode, Decoder, Nested, Outcome, Progress, Push, Transfer},
+    segment::{Decode, Decoder, Nested, Outcome, Progress, Push},
 };
 
 use crate::common::{Bytes as _, segment::*};
@@ -18,13 +18,14 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn rejects_late_owner() {
-    let decoder = Decoder::<Compound>::try_stream().expect("decoder").close();
+    let mut decoder = Decoder::<Compound>::try_stream().expect("decoder");
+    decoder.close();
     let stored = (storage::Shared::try_copy(b"{}")).expect("allocate bounded JSON fixture");
     let owner = resident::Shared::from(stored);
     assert!(
         matches!(
-            decoder.push(owner),
-            Transfer::Rejected { error: Push::Complete(owner), .. }
+            decoder.try_push(owner),
+            Err(Push::Complete(owner))
                 if owner.as_slice() == b"{}"
         ),
         "closed decoder must reject input and return the original bytes"

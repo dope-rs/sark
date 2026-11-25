@@ -2,6 +2,7 @@
 use core::num::NonZero;
 
 use dope_quic::wire::varint;
+use o3::buffer::write::Sink;
 use sark_http::field::metadata::integer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,16 +66,16 @@ impl Instruction {
         }
     }
 
-    pub fn encode(&self, out: &mut impl Extend<u8>) {
+    pub fn try_encode<W: Sink>(&self, out: &mut W) -> Result<(), W::Error> {
         match self {
             Self::SectionAcknowledgment { stream_id: id } => {
-                integer::PrefixedInt::<7>::new(*id).encode(0x80, out);
+                integer::PrefixedInt::<7>::new(*id).try_encode(0x80, out)
             }
             Self::StreamCancellation { stream_id: id } => {
-                integer::PrefixedInt::<6>::new(*id).encode(0x40, out);
+                integer::PrefixedInt::<6>::new(*id).try_encode(0x40, out)
             }
             Self::InsertCountIncrement { increment: delta } => {
-                integer::PrefixedInt::<6>::new(delta.get()).encode(0, out);
+                integer::PrefixedInt::<6>::new(delta.get()).try_encode(0, out)
             }
         }
     }

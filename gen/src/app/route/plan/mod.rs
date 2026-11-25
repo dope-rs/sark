@@ -150,30 +150,30 @@ impl Plan {
     pub(in crate::app) fn check_schema(
         &self,
         paths: &Paths,
-        handlers: &[spec::Entry],
+        spec: &spec::Spec,
     ) -> proc_macro2::TokenStream {
         use quote::quote;
         let ns_core = &paths.core;
-
+        let state = spec.state.ty();
+        let environment = spec.state_generics.lifetime("env");
         let checks = self
             .routes
             .iter()
-            .zip(handlers.iter())
+            .zip(spec.route_specs.iter())
             .map(|(route, entry)| {
-                let handler = &entry.route;
+                let schema = entry.schema(paths, state, &environment);
                 let names = route
                     .params
                     .iter()
                     .map(|param| syn::LitByteStr::new(&param.name, route.path.span()));
                 quote! {
-                    const _: [(); 1] = [();
-                        #ns_core::route::raw::PathCapture::is_schema(
+                    const {
+                        ::core::assert!(#ns_core::route::raw::PathCapture::is_schema(
                             &[ #( #names, )* ],
-                            <<<#handler as #ns_core::route::Spec>::Request
-                                as #ns_core::route::Schema>::RawParams
+                            <<#schema as #ns_core::route::Schema>::RawParams
                                 as #ns_core::route::RawParams>::PATH_NAMES,
-                        ) as ::core::primitive::usize
-                    ];
+                        ), "path schema");
+                    };
                 }
             });
         quote!( #( #checks )* )
@@ -184,7 +184,8 @@ impl Plan {
         &self,
         paths: &Paths,
         generics: &crate::types::Generics,
-        mut leaf: impl FnMut(usize, proc_macro2::TokenStream) -> proc_macro2::TokenStream,
+        choice: &syn::Ident,
+        variants: &[&syn::Ident],
     ) -> proc_macro2::TokenStream {
         use quote::quote;
         let ns_core = &paths.core;
@@ -195,6 +196,15 @@ impl Plan {
         let [v_nstate, v_rtail] = generics.locals(["__next_state", "__route_tail"]);
         let [v_rstate, v_tail] = generics.locals(["__route_state", "__tail"]);
         let [v_byte] = generics.locals(["__byte"]);
+        let matched = |index: usize, captures: proc_macro2::TokenStream| {
+            let variant = variants[index];
+            quote! {
+                return ::core::option::Option::Some(#choice::#variant {
+                    path_end: #v_pend,
+                    captures: #captures,
+                });
+            }
+        };
 
         let machine = &self.machine;
         let depths = self
@@ -230,7 +240,7 @@ impl Plan {
                 let method = method.key_token(paths);
                 let bodies = routes.iter().map(|&index| {
                     let protocol = self.guard(index, &v_proto);
-                    let body = leaf(index, quote!(()));
+                    let body = matched(index, quote!(()));
                     quote! {
                         if #protocol {
                             let #v_pend = 1usize;
@@ -284,7 +294,7 @@ impl Plan {
                 let bodies = state.accept.iter().map(|&index| {
                     let protocol = self.guard(index, &v_proto);
                     let captures = self.captures(index, &slots, &v_caps);
-                    let body = leaf(index, captures);
+                    let body = matched(index, captures);
                     quote! {
                         if #protocol {
                             #body

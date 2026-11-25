@@ -9,7 +9,7 @@ use o3::{
 };
 use ranges::retain;
 use sark_core::{
-    body::{self, admit},
+    body,
     request, route,
 };
 use sark_http::{
@@ -20,7 +20,7 @@ use sark_http::{
 
 use crate::wire::{
     InputError,
-    body::{View, chunked, fixed, ingress},
+    body::{chunked, fixed, ingress},
     output,
 };
 
@@ -44,22 +44,47 @@ pub enum Failure {
 }
 
 impl Failure {
-    pub(crate) fn route<R: route::Project>(error: <R as route::Project>::Error<'_>) -> Self {
-        Self::Route(R::reject(error))
+
+    pub fn task_flow<'d, B: body::Build<'d>>(error: body::flow::Error<B::StepError>) -> Body<'d> {
+        match error {
+            body::flow::Error::LengthMismatch => canned::BAD_REQUEST,
+            body::flow::Error::Credit(error) => Self::task_credit(error),
+            body::flow::Error::Build(error) => Self::Route(B::reject(error)).body(),
+            body::flow::Error::Release { .. } => canned::INTERNAL_SERVER_ERROR,
+        }
     }
 
-    pub(crate) fn reject(error: admit::Error<View<'_, '_>>) -> Self {
-        let cause = match &error {
-            admit::Error::Admission(failure) => failure.error(),
-            admit::Error::Storage(failure) => failure.error(),
-        };
-        Self::Admission(*cause)
+    pub fn task_credit<'d>(error: body::credit::Error) -> Body<'d> {
+        match error {
+            body::credit::Error::ByteLimit { .. }
+            | body::credit::Error::ChunkLimit { .. } => canned::PAYLOAD_TOO_LARGE,
+            body::credit::Error::ByteOverflow { .. }
+            | body::credit::Error::ChunkOverflow { .. }
+            | body::credit::Error::ByteUnderflow { .. }
+            | body::credit::Error::ChunkUnderflow { .. } => canned::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    pub fn task_body<'d>(error: body::Error) -> Body<'d> {
+        match error {
+            body::Error::TooLarge { .. } | body::Error::Overflow { .. } => canned::PAYLOAD_TOO_LARGE,
+            body::Error::LengthMismatch { .. }
+            | body::Error::InputIncomplete
+            | body::Error::InputFinished
+            | body::Error::SegmentMismatch => canned::BAD_REQUEST,
+            body::Error::Credit(error) => Self::task_credit(error),
+        }
+    }
+
+    pub fn route<R: route::Project>(error: <R as route::Project>::Error<'_>) -> Self {
+        Self::Route(R::reject(error))
     }
 
     pub fn body<'d>(&self) -> Body<'d> {
         match self {
             Self::BadRequest | Self::Bind(_) => canned::BAD_REQUEST,
             Self::Route(route::Reject::BadRequest) => canned::BAD_REQUEST,
+            Self::Route(route::Reject::PayloadTooLarge) => canned::PAYLOAD_TOO_LARGE,
             Self::Route(route::Reject::Internal) => canned::INTERNAL_SERVER_ERROR,
             Self::Route(route::Reject::Unavailable) => canned::SERVICE_UNAVAILABLE,
             Self::Upgrade(_) => Body::new(sark_ws::server::Response::REJECTION),

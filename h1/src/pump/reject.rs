@@ -1,6 +1,6 @@
 use std::mem;
 
-use o3::{alloc, buffer::write::consume, mem::rc};
+use o3::{alloc, buffer::write::consume};
 use sark_http::h1::switch::Kind;
 
 use crate::{pump::Operation, switch};
@@ -12,17 +12,9 @@ pub enum Reject {
         operation: Operation,
         cause: consume::Error,
     },
-    Consume {
-        operation: Operation,
-        cause: consume::Error,
-    },
     Exhausted {
         operation: Operation,
         cause: alloc::Exhausted,
-    },
-    Retain {
-        operation: Operation,
-        cause: rc::Error,
     },
     Raw(Kind),
     Switch {

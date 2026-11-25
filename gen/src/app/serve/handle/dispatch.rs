@@ -34,10 +34,9 @@ impl CoreArgs {
     pub(in crate::app::serve) fn with(
         &self,
         storage: impl quote::ToTokens,
-        mode: impl quote::ToTokens,
     ) -> proc_macro2::TokenStream {
         let Self { inputs, tasks } = self;
-        quote::quote!(<#inputs #storage, #mode, #tasks>)
+        quote::quote!(<#inputs #storage, #tasks>)
     }
 }
 
@@ -105,29 +104,34 @@ impl Shape {
         let slabs = &context.exec.slab_bounds;
         let make_req = &context.exec.producer_bounds;
         let (futures, makers) = context.exec.producers();
+        let core_driver = !context.exec.tasks().is_empty()
+            || matches!(spec.driver, spec::Driver::Present);
+        let core_lifetime = core_driver.then(|| quote!('d,));
         let args = CoreArgs {
-            inputs: quote!(#g_brand, #l_env, #( #lives, )* 'd, #( #values, )* #g_id, #g_wire,),
+            inputs: quote!(#g_brand, #l_env, #( #lives, )* #core_lifetime #( #values, )* #g_id, #g_wire,),
             tasks: quote!(#( #futures, )* #( #makers, )*),
         };
         let tasks = &args.tasks;
-        let parameters = quote! {
-            #g_brand: #l_env, #l_env, #( #lives: #l_env, )* 'd: #l_env,
+        let parameters = |driver: Option<proc_macro2::TokenStream>| quote! {
+            #g_brand: #l_env, #l_env, #( #lives: #l_env, )* #driver
             #( #decls, )* #g_id: #ns_fiber::Identity,
-            #g_wire: #ns_fiber::dope::net::wire::Spec + #l_env,
+            #g_wire: #ns_fiber::dope::manifold::network::wire::Spec + #l_env,
         };
-        let stored = quote!(#parameters #g_store: #ns_fiber::manifold::runtime::Storage, #g_mode,);
-        let app = args.with(g_store, g_mode);
+        let core_parameters = parameters(core_driver.then(|| quote!('d: #l_env,)));
+        let parameters = parameters(Some(quote!('d: #l_env,)));
+        let storage = quote!(#g_store: #ns_fiber::manifold::runtime::Storage,);
+        let stored = quote!(#parameters #storage);
+        let app = args.with(g_store);
         let multiplexed = args.with(
             quote!(#ns_fiber::manifold::runtime::Prepared<#g_target>),
-            quote!(#ns_core::life::mode::Disabled),
         );
         Self {
             base_bounds: quote!(#( #clauses, )* #( #routes )* #( #make_req )* #( #slabs )*),
-            generic_def: quote!(<#stored #g_stamp, #tasks>),
-            core_generic_def: quote!(<#stored #tasks>),
+            generic_def: quote!(<#stored #g_mode, #g_stamp, #tasks>),
+            core_generic_def: quote!(<#core_parameters #storage #tasks>),
             protocol_generic_def: quote!(<#parameters #g_target: #ns_core::manifold::task::Target + 'd, #tasks>),
-            generic_use: quote!(<#core #app, #g_stamp>),
-            multiplexed_generic_use: quote!(<#core #multiplexed, ()>),
+            generic_use: quote!(<#core #app, #g_mode, #g_stamp>),
+            multiplexed_generic_use: quote!(<#core #multiplexed, #ns_core::life::mode::Disabled, ()>),
             core: args,
         }
     }

@@ -52,13 +52,8 @@ impl<'app, 'd: 'app, P: ?Sized + 'app>
     pub fn into_payload(
         self,
     ) -> Result<Delivery<'app, 'd, P, message::Payload<resident::Shared<'d>>>, crate::Status> {
-        let Self { value, fence } = self;
-        value.try_map(|message| {
-            Ok(Delivery {
-                value: message.payload,
-                fence,
-            })
-        })
+        let value = self.value.into_payload()?;
+        Ok(Delivery { value, fence: self.fence })
     }
 }
 
@@ -72,11 +67,8 @@ impl<'app, 'd: 'app, P: ?Sized + 'app> receive::Unary
         self,
         codec: &mut D,
     ) -> Result<Self::Decoded<D>, crate::Status> {
-        let Self { value, fence } = self;
-        value.try_map(|message| {
-            let value = codec.decode_frame(message)?;
-            Ok(Delivery { value, fence })
-        })
+        let value = receive::Unary::into_decoded(self.value, codec)?;
+        Ok(Delivery { value, fence: self.fence })
     }
 }
 
@@ -91,9 +83,8 @@ impl<'app, 'd: 'app, P: ?Sized + 'app> receive::Event
         self,
         codec: &mut D,
     ) -> Result<Self::Decoded<D>, crate::Status> {
-        let Self { value, fence } = self;
-        let value = <_ as receive::Event>::into_decoded(value, codec)?;
-        Ok(Delivery { value, fence })
+        let value = <_ as receive::Event>::into_decoded(self.value, codec)?;
+        Ok(Delivery { value, fence: self.fence })
     }
 }
 

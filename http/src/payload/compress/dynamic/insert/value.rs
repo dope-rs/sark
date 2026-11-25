@@ -48,10 +48,6 @@ impl<'a> Value<'a> {
         insert::Writer::new(self.0.table)
     }
 
-    pub fn writer(&mut self) -> insert::Writer<'_> {
-        self.0.writer()
-    }
-
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), write::Error> {
         self.0.push(bytes)
     }

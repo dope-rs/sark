@@ -16,7 +16,7 @@ use crate::{
         },
         service::{
             self,
-            handler::Handler,
+            handler::{self, Handler},
             reply::{Reply, Write},
             timers,
         },
@@ -46,11 +46,25 @@ where
 {
     type Call = H::Call;
     type State = ();
-    type Storage<S> = std::ops::ControlFlow<app::Capacity, S>;
+    type Storage<S> = super::state::storage::raw::Lazy<S>;
     type Target = T;
     type Timer = H::Timer;
+    type Completion = std::convert::Infallible;
 
     const TASKS: bool = false;
+
+    fn completion() -> Option<Self::Completion> { None }
+
+    fn publish<W: Write>(
+        &mut self,
+        permission: Self::Completion,
+        _: O,
+        _: T,
+        _: &mut call::Handler<H::Call, ()>,
+        _: &mut service::Response<'_, W>,
+    ) -> handler::RequestState {
+        match permission {}
+    }
 
     fn start<W: Write>(
         &mut self,

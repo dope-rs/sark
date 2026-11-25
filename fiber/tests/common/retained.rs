@@ -129,8 +129,8 @@ pub struct BytesReply<'d> {
     body: request::Bytes<'d>,
 }
 
-#[sark_fiber::handler(pub)]
-pub(crate) async fn echo_handler<'state>(
+#[sark_fiber::handler]
+pub async fn echo_handler<'state>(
     request: EchoReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -149,8 +149,8 @@ pub(crate) async fn echo_handler<'state>(
     }
 }
 
-#[sark_fiber::handler(pub)]
-pub(crate) async fn echo_bytes<'d, 'state>(
+#[sark_fiber::handler]
+pub async fn echo_bytes<'d, 'state>(
     request: EchoReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -179,8 +179,8 @@ pub(crate) async fn echo_bytes<'d, 'state>(
     }
 }
 
-#[sark_fiber::handler(pub)]
-pub(crate) async fn json_bytes<'d, 'state>(
+#[sark_fiber::handler]
+pub async fn json_bytes<'d, 'state>(
     request: JsonReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -195,8 +195,8 @@ pub(crate) async fn json_bytes<'d, 'state>(
     }
 }
 
-#[sark_fiber::handler(pub)]
-pub(crate) async fn nested_handler<'d, 'state>(
+#[sark_fiber::handler]
+pub async fn nested_handler<'d, 'state>(
     request: NestedReq,
     state: &State<'state>,
     timer: Timer<'_>,

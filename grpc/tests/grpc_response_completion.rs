@@ -17,9 +17,7 @@ use common::{
 use sark_core::manifold::stream::{Boundary, Section};
 use sark_grpc::{
     client::{
-        call::{bidi, response, unary},
         config::{Input, Limits},
-        io::{Session as _, ingress::Session as _},
         receive,
         session::Session,
     },
@@ -35,15 +33,12 @@ fn peer_reset_codes() {
     for (wire, reason, code) in RESET_FAILURES {
         let plan = client::Plan::<section::Plan>::new(Limits::default().calls()).expect("plan");
         Session::with(plan, |mut client| {
-            let unary = unary::Session::start_raw(
-                &mut client, b"/svc/Unary", None, &Metadata::new(), b""
+            let unary = client.start_raw(b"/svc/Unary", None, &Metadata::new(), b""
             ).expect("unary");
-            let bidi = bidi::Session::open(
-                &mut client, b"/svc/Stream", None, &Metadata::new()
+            let bidi = client.open_bidi(b"/svc/Stream", None, &Metadata::new()
             ).expect("stream");
-            let stream = bidi::Session::finish(&mut client, bidi).expect("request end");
-            let sibling = unary::Session::start_raw(
-                &mut client, b"/svc/Sibling", None, &Metadata::new(), b""
+            let stream = client.finish(bidi).expect("request end");
+            let sibling = client.start_raw(b"/svc/Sibling", None, &Metadata::new(), b""
             ).expect("sibling");
             let mut server = Connection::<ServerRole>::try_new().expect("server");
             let ids = transfer::try_request(&mut client, &mut server).expect("requests");
@@ -55,13 +50,13 @@ fn peer_reset_codes() {
             Response::new(&mut server, ids[2]).try_respond(FIRST_RESPONSE).expect("sibling response");
             transfer::try_response(&mut client, &mut server).expect("stream-local resets");
             for status in [
-                unary::Session::poll(&mut client, &unary).err().expect("unary reset"),
-                response::Session::try_poll(&mut client, &stream).err().expect("stream reset"),
+                client.poll(&unary).err().expect("unary reset"),
+                client.poll_stream(&stream).err().expect("stream reset"),
             ] {
                 assert_eq!(status.code(), code);
                 assert!(matches!(Diagnostic::from(&status), Diagnostic::Reset(actual) if *actual == reason));
             }
-            let response = unary::Session::poll(&mut client, &sibling)
+            let response = client.poll(&sibling)
                 .expect("sibling lookup").expect("sibling completion");
             assert_eq!(response.into_payload().expect("sibling success").contiguous(), Some(FIRST_RESPONSE));
         }).expect("session");
@@ -84,9 +79,9 @@ fn bad_status_stays_local() {
         let plan = client::Plan::<section::Plan>::new(Limits::default().calls()).expect("plan");
         Session::with(plan, |mut client| {
             let calls = client.try_unary(2).expect("unary calls");
-            let bidi = bidi::Session::open(&mut client, b"/svc/Stream", None, &Metadata::new())
+            let bidi = client.open_bidi(b"/svc/Stream", None, &Metadata::new())
                 .expect("stream");
-            let stream = bidi::Session::finish(&mut client, bidi).expect("request end");
+            let stream = client.finish(bidi).expect("request end");
             let mut server = Connection::<ServerRole>::try_new().expect("server");
             let ids = transfer::try_request(&mut client, &mut server)
                 .expect("requests");
@@ -102,13 +97,13 @@ fn bad_status_stays_local() {
             transfer::try_response(&mut client, &mut server)
                 .expect("malformed status stays local");
             let failure = loop {
-                match response::Session::try_poll(&mut client, &stream) {
+                match client.poll_stream(&stream) {
                     Ok(Some(receive::Response::Headers { .. })) => {}
                     result => break result.err().expect("stream status"),
                 }
             };
             for status in [
-                unary::Session::try_poll(&mut client, &calls[0])
+                client.try_poll(&calls[0])
                     .err()
                     .expect("unary status"),
                 failure,
@@ -119,7 +114,7 @@ fn bad_status_stays_local() {
                     Diagnostic::SectionStored(actual) if actual == fault
                 ));
             }
-            let sibling = unary::Session::try_poll(&mut client, &calls[1])
+            let sibling = client.try_poll(&calls[1])
                 .expect("sibling lookup")
                 .expect("sibling completion");
             assert_eq!(
@@ -140,8 +135,8 @@ fn reset_after_response_retires_request() {
         .try_build()
         .expect("one event slot");
     let plan = client::Plan::<section::Plan>::new(limits.calls()).expect("plan");
-    Session::with_limits(plan, limits, |mut client| {
-        let early = bidi::Session::open(&mut client, b"/svc/Early", None, &Metadata::new())
+    Session::<o3::buffer::storage::Shared>::with_limits(plan, limits, |mut client| {
+        let early = client.open_bidi(b"/svc/Early", None, &Metadata::new())
             .expect("open request");
         let sibling = client.try_unary(1).expect("sibling");
         let mut server = Connection::<ServerRole>::try_new().expect("server");
@@ -164,11 +159,11 @@ fn reset_after_response_retires_request() {
         transfer::try_response(&mut client, &mut server)
             .expect("request reset preserves queued response");
         assert!(
-            matches!(bidi::Session::try_poll(&mut client, &early).expect("early lookup"),
+            matches!(client.poll_bidi(&early).expect("early lookup"),
             Some(receive::Response::Trailers { status }) if status.code() == sark_grpc::Code::Ok)
         );
         assert_eq!(
-            unary::Session::try_poll(&mut client, &sibling[0])
+            client.try_poll(&sibling[0])
                 .expect("sibling lookup")
                 .expect("sibling completion")
                 .into_payload()
@@ -177,7 +172,7 @@ fn reset_after_response_retires_request() {
             Some(FIRST_RESPONSE)
         );
         for call in client.try_open(2).expect("both request records returned") {
-            bidi::Session::cancel(&mut client, call);
+            client.cancel_bidi(call);
         }
     })
     .expect("session");
@@ -195,7 +190,7 @@ fn bad_message_stays_local() {
             .try_input(input)
             .expect("bounded input");
         let plan = client::Plan::<section::Plan>::new(limits.calls()).expect("plan");
-        Session::with_limits(plan, limits, |mut client| {
+        Session::<o3::buffer::storage::Shared>::with_limits(plan, limits, |mut client| {
             let calls = client.try_unary(3).expect("concurrent calls");
             let mut server = Connection::<ServerRole>::try_new().expect("server");
             let ids = transfer::try_request(&mut client, &mut server)
@@ -216,14 +211,14 @@ fn bad_message_stays_local() {
                 .expect("stream errors preserve the connection");
             assert!(client.is_blocked());
             assert!(
-                unary::Session::try_poll(&mut client, &calls[0])
+                client.try_poll(&calls[0])
                     .expect("blocker lookup")
                     .expect("blocker completion")
                     .into_payload()
                     .expect("blocker success")
                     .is_empty()
             );
-            let error = unary::Session::try_poll(&mut client, &calls[1])
+            let error = client.try_poll(&calls[1])
                 .err()
                 .expect("victim error");
             assert_eq!(error.code(), code);
@@ -240,7 +235,7 @@ fn bad_message_stays_local() {
                 _ => panic!("unexpected message error: {error:?}"),
             }
             assert_eq!(
-                unary::Session::try_poll(&mut client, &calls[2])
+                client.try_poll(&calls[2])
                     .expect("sibling lookup")
                     .expect("sibling completion")
                     .into_payload()
@@ -249,7 +244,7 @@ fn bad_message_stays_local() {
                 Some(SMALL_RESPONSE)
             );
             for call in client.try_unary(3).expect("all call slots returned") {
-                unary::Session::cancel(&mut client, call);
+                client.cancel_unary(call);
             }
         })
         .expect("session");
@@ -262,10 +257,10 @@ fn terminal_event_pressure() {
         .try_build()
         .expect("one event slot");
     let plan = client::Plan::<section::Plan>::new(limits.calls()).expect("plan");
-    Session::with_limits(plan, limits, |mut client| {
-        let call = bidi::Session::open(&mut client, b"/svc/Stream", None, &Metadata::new())
+    Session::<o3::buffer::storage::Shared>::with_limits(plan, limits, |mut client| {
+        let call = client.open_bidi(b"/svc/Stream", None, &Metadata::new())
             .expect("stream");
-        let call = bidi::Session::finish(&mut client, call).expect("request end");
+        let call = client.finish(call).expect("request end");
         let mut server = Connection::<ServerRole>::try_new().expect("server");
         let ids = transfer::try_request(&mut client, &mut server).expect("request");
         let mut frame = Vec::new();
@@ -273,23 +268,23 @@ fn terminal_event_pressure() {
         Response::new(&mut server, ids[0]).try_header().expect("headers");
         Response::new(&mut server, ids[0]).try_data(&frame, Boundary::End).expect("terminal data");
         transfer::try_response(&mut client, &mut server).expect("response");
-        assert!(matches!(response::Session::try_poll(&mut client, &call),
+        assert!(matches!(client.poll_stream(&call),
             Ok(Some(receive::Response::Headers { .. }))));
-        let event = response::Session::try_poll(&mut client, &call).expect("message").expect("queued message");
+        let event = client.poll_stream(&call).expect("message").expect("queued message");
         let message = match event {
             receive::Response::Message { message } => Some(message),
             _ => None,
         }.expect("message");
         assert_eq!(message.payload.contiguous(), Some(b"terminal".as_slice()));
-        let event = response::Session::try_poll(&mut client, &call).expect("terminal").expect("queued terminal");
+        let event = client.poll_stream(&call).expect("terminal").expect("queued terminal");
         let status = match event {
             receive::Response::Trailers { status } => Some(status),
             _ => None,
         }.expect("trailers");
         assert_eq!(status.code(), sark_grpc::Code::Unknown);
         assert!(matches!(Diagnostic::from(&status), Diagnostic::HttpStatus(code) if code.as_u16() == 200));
-        let next = bidi::Session::open(&mut client, b"/svc/Next", None, &Metadata::new()).expect("retired call capacity");
-        bidi::Session::cancel(&mut client, next);
+        let next = client.open_bidi(b"/svc/Next", None, &Metadata::new()).expect("retired call capacity");
+        client.cancel_bidi(next);
     }).expect("session");
 }
 
@@ -299,14 +294,14 @@ fn rejects_incomplete() {
         let plan = client::Plan::<section::Plan>::new(Limits::default().calls()).expect("plan");
         Session::with(plan, |mut client| {
             let unary =
-                unary::Session::start_raw(&mut client, b"/svc/Unary", None, &Metadata::new(), b"")
+                client.start_raw(b"/svc/Unary", None, &Metadata::new(), b"")
                     .expect("unary");
-            let bidi = bidi::Session::open(&mut client, b"/svc/Stream", None, &Metadata::new())
+            let bidi = client.open_bidi(b"/svc/Stream", None, &Metadata::new())
                 .expect("stream");
-            let stream = bidi::Session::finish(&mut client, bidi).expect("request end");
+            let stream = client.finish(bidi).expect("request end");
             let wire = Response::try_wire(client.outbound(), payload).expect("response fixture");
             client.ingest(&wire).expect("response wire");
-            let error = unary::Session::poll(&mut client, &unary)
+            let error = client.poll(&unary)
                 .err()
                 .expect("incomplete unary");
             assert_eq!(error.code(), sark_grpc::Code::Internal);
@@ -315,7 +310,7 @@ fn rejects_incomplete() {
                 Diagnostic::Message(message::Error::Incomplete)
             ));
             let result = loop {
-                match response::Session::try_poll(&mut client, &stream) {
+                match client.poll_stream(&stream) {
                     Ok(Some(
                         receive::Response::Headers { .. } | receive::Response::Message { .. },
                     )) => {}

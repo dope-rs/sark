@@ -1,5 +1,5 @@
 use o3::buffer::{resident, segments};
-use sark_core::body::{buffered, credit, input};
+use sark_core::body::{buffered, credit};
 
 use crate::{
     conn::event,
@@ -8,7 +8,7 @@ use crate::{
 
 /// The selected carrier's buffer, borrowed under its current account identity.
 pub(crate) struct Loan<'a, 'd, O: credit::Origin> {
-    inner: buffered::Loan<'a, segments::Chain<resident::Shared<'d>>, O>,
+    inner: credit::Loan<&'a mut buffered::State<segments::Chain<resident::Shared<'d>>>, O>,
 }
 
 impl<'a, 'd, O: credit::Origin> Loan<'a, 'd, O> {
@@ -37,15 +37,12 @@ impl<'a, 'd, O: credit::Origin> Loan<'a, 'd, O> {
         req: credit::Limits,
         conn: credit::Limits,
     ) -> payload::Push<event::DataPayload<resident::Shared<'d>>> {
-        let len = data.len();
-        let chunks = data.count();
         buffer::classify(self.inner.try_push(
             ledger,
             evidence,
-            input::Input::new(data, len, chunks),
+            data,
             req,
             conn,
-            buffer::retain,
         ))
     }
 }
@@ -61,5 +58,22 @@ unsafe impl<'d, O: credit::Origin> credit::raw::Bind for Buffer<'d, O> {
             // SAFETY: the caller proves exact account custody for this owner.
             inner: unsafe { credit::raw::Bind::bind(self.inner, origin) },
         }
+    }
+}
+
+impl<'d> sark_core::body::receive::Data<'d> for event::DataPayload<resident::Shared<'d>> {
+    type Storage = segments::Chain<resident::Shared<'d>>;
+    type Error = segments::Error;
+
+    fn len(&self) -> usize { event::DataPayload::len(self) }
+    fn count(&self) -> segments::Count { event::DataPayload::count(self) }
+    fn slices(&self) -> impl Iterator<Item = &[u8]> {
+        self.segments().map(AsRef::as_ref)
+    }
+    fn into_output(self) -> <Self::Storage as buffered::Store<'d>>::Output {
+        self.into()
+    }
+    fn try_retain(self, storage: &mut Option<Self::Storage>) -> Result<(), o3::mem::Rejected<Self, Self::Error>> {
+        self.try_append(storage)
     }
 }

@@ -6,11 +6,12 @@ pub(super) enum Source {
     Discarded,
     Raw { ident: syn::Ident, segmented: bool },
     Json(syn::Type),
+    AsciiU64(syn::Ident),
 }
 
 pub(super) struct Plan {
     source: Source,
-    length: Option<syn::Ident>,
+    pub(super) length: Option<syn::Ident>,
 }
 
 impl Plan {
@@ -53,6 +54,7 @@ impl Plan {
                 ))
             }
             Source::Discarded
+            | Source::AsciiU64(_)
             | Source::Raw {
                 segmented: false, ..
             } => None,
@@ -119,6 +121,12 @@ impl Plan {
                 ));
                 return Err(error);
             }
+            Source::AsciiU64(first) => {
+                return Err(syn::Error::new_spanned(
+                    first,
+                    "#[ascii_u64_body] and #[raw_body] are mutually exclusive",
+                ));
+            }
         };
         Ok(Self {
             source,
@@ -126,7 +134,32 @@ impl Plan {
         })
     }
 
+    pub(super) fn try_ascii_u64(self, ident: syn::Ident, ty: &syn::Type) -> syn::Result<Self> {
+        if !matches!(self.source, Source::Discarded) {
+            return Err(syn::Error::new_spanned(
+                ty,
+                "request can contain only one body source",
+            ));
+        }
+        if self.length.is_some() {
+            return Err(syn::Error::new_spanned(
+                ty,
+                "#[ascii_u64_body] does not retain #[body_len]",
+            ));
+        }
+        Ok(Self {
+            source: Source::AsciiU64(ident),
+            length: None,
+        })
+    }
+
     pub(super) fn try_len(self, ident: syn::Ident, ty: &syn::Type) -> syn::Result<Self> {
+        if matches!(self.source, Source::AsciiU64(_)) {
+            return Err(syn::Error::new_spanned(
+                ty,
+                "#[ascii_u64_body] does not retain #[body_len]",
+            ));
+        }
         if let Some(first) = self.length {
             let mut error = syn::Error::new_spanned(ty, "duplicate #[body_len]");
             error.combine(syn::Error::new_spanned(
@@ -156,7 +189,9 @@ impl Plan {
         let ns_core = &paths.core;
         let mut fields = Vec::with_capacity(2);
         match &self.source {
-            Source::Raw { ident, .. } => fields.push(quote::quote!(#ident: #body)),
+            Source::Raw { ident, .. } | Source::AsciiU64(ident) => {
+                fields.push(quote::quote!(#ident: #body));
+            }
             Source::Json(_) => fields.push(quote::quote!(body: #body)),
             Source::Discarded => {}
         }
@@ -179,6 +214,7 @@ impl Plan {
                 quote::quote!(#ns_core::body::Contiguous)
             }
             Source::Discarded => quote::quote!(#ns_core::body::Discarded),
+            Source::AsciiU64(_) => quote::quote!(#ns_core::body::AsciiU64),
         };
         (body, &self.source)
     }
@@ -191,19 +227,19 @@ impl Plan {
         fields: &mut Vec<proc_macro2::TokenStream>,
     ) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
         let ns_core = &paths.core;
+        let ns_http = &paths.http;
         let ns_json = &paths.json;
         let parsed = local("__sark_parsed_body");
         let len = local("__sark_body_len");
-        let length = self
-            .length
-            .as_ref()
-            .map(|_| quote::quote!(let #len = #input.body().len();));
+        let length = self.length.as_ref().map(|_| {
+            quote::quote!(let #len = #ns_http::request::body::Ref::from(#input).len();)
+        });
         let (error, read) = match &self.source {
             Source::Json(ty) => (
                 quote::quote!(#ns_json::parsing::Error<'req>),
                 quote::quote! {
                     let #parsed = <#ty as #ns_json::parsing::Request>::decode(
-                        #input.into_inner().as_slice(),
+                        #input.as_slice(),
                     ).map_err(#ns_core::route::Input::Body)?;
                 },
             ),
@@ -211,9 +247,13 @@ impl Plan {
                 let slice = (!*segmented).then(|| quote::quote!(.as_slice()));
                 (
                     quote::quote!(::core::convert::Infallible),
-                    quote::quote!(let #parsed = #input.into_inner()#slice;),
+                    quote::quote!(let #parsed = #input #slice;),
                 )
             }
+            Source::AsciiU64(_) => (
+                quote::quote!(::core::convert::Infallible),
+                quote::quote!(let #parsed = #input.into_result();),
+            ),
             Source::Discarded => (
                 quote::quote!(::core::convert::Infallible),
                 proc_macro2::TokenStream::new(),
@@ -225,4 +265,5 @@ impl Plan {
             quote::quote!(#length #read),
         )
     }
+
 }

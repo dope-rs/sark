@@ -3,9 +3,7 @@ use std::ops;
 use dope::{core::driver::route::Identity, manifold::network::listener::conn};
 use o3::buffer::resident;
 use sark_core::{
-    body,
     duplex::input::PushError,
-    life,
     manifold::{stream::Boundary, task::app::Runtime},
 };
 use sark_http::field::metadata::section::rules;
@@ -25,7 +23,8 @@ use crate::{
 };
 
 pub(super) fn apply<'d, ID: Identity + 'd, R, Q, F: rules::Policy>(
-    mut drive: drive::Drive<'_, '_, 'd, ID, R, Q, F>,
+    mut drive: drive::Drive<'_, 'd, ID, R, Q>,
+    connection: &mut crate::conn::machine::Connection<crate::ServerRole, F, resident::Shared<'d>>,
     stream: crate::stream::Key,
     data: event::DataPayload<resident::Shared<'d>>,
     boundary: Boundary,
@@ -34,15 +33,9 @@ pub(super) fn apply<'d, ID: Identity + 'd, R, Q, F: rules::Policy>(
     Q: state::Transitions<conn::Id<'d, ID>>,
 {
     let call = identify(drive.conn, stream);
-    let progress = |mode: &mut Q| {
-        state::Transitions::progress(mode, call);
-        if let Boundary::End = boundary {
-            mode.observe(life::Event::InputFinished(call));
-        }
-    };
     let data = match drive
         .state
-        .try_push(stream, data, boundary, || progress(drive.mode))
+        .try_push(call, data, boundary, drive.mode)
     {
         Ok(ops::ControlFlow::Break(())) => return,
         Ok(ops::ControlFlow::Continue(data)) => data,
@@ -62,7 +55,7 @@ pub(super) fn apply<'d, ID: Identity + 'd, R, Q, F: rules::Policy>(
                     input::Error::Machine(error).code()
                 }
             };
-            drive.reset(stream, code);
+            drive.reset(connection, stream, code);
             return;
         }
     };
@@ -70,27 +63,19 @@ pub(super) fn apply<'d, ID: Identity + 'd, R, Q, F: rules::Policy>(
     match drive
         .state
         .data()
-        .push(stream, data, boundary, drive.limits, move || {
-            progress(mode);
-            mode.body(call)
-        }) {
-        Err(error) => drive.reset(stream, error.code::<R>()),
+        .push::<R, _, _>(call, data, boundary, drive.limits, mode) {
+        Err(error) => drive.reset(connection, stream, error.code::<R>()),
         Ok(Progress::Idle) => {}
         Ok(Progress::Streaming) => {
             if let Boundary::More = boundary {
                 return;
             }
-            let turn = drive.state.data().build().drive_for(
-                stream,
-                body::DEFAULT_BUILD_STEP_BUDGET,
-                drive.mode.body(identify(drive.conn, stream)),
-            );
-            drive.build(turn);
+            drive.build_for(connection, stream);
         }
         Ok(Progress::Request(request)) => {
             // SAFETY: push removed this request from the same Drive's exact
             // incoming Book for immediate consumption without another handoff.
-            unsafe { response::raw::buffered(drive, stream, request) };
+            unsafe { response::raw::buffered(drive, connection, stream, request) };
         }
     }
 }

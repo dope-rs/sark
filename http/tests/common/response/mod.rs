@@ -13,7 +13,7 @@ use o3::{
     alloc::BoxSliceExt as _,
     buffer::{
         storage,
-        write::{self, Sink as _, consume},
+        write::{self, consume},
     },
 };
 use sark_http::{
@@ -22,7 +22,7 @@ use sark_http::{
         fixed,
         response::{
             Body, dispatch, encoded, exact,
-            headers::{Application, Entry, Name},
+            headers::{Application, Entry, Group, Name},
             status::Code,
         },
     },
@@ -39,16 +39,37 @@ pub enum Error {
     Bounded(storage::BuildError<consume::Error>),
 }
 
-#[derive(Default, Debug)]
-pub struct Capture {
+pub struct Success;
+
+impl dispatch::Success for Success {
+    const STATUS: Code = Code::CREATED;
+    const FIELDS: Group<'static> = headers::STATIC;
+}
+
+#[derive(Debug)]
+pub struct Capture<S = dispatch::Never> {
     status: Option<Code>,
     fields: Vec<(Vec<u8>, Vec<u8>)>,
     body: Vec<u8>,
     calls: usize,
     pointer: Option<usize>,
+    pub stream: Option<S>,
 }
 
-impl Capture {
+impl<S> Default for Capture<S> {
+    fn default() -> Self {
+        Self {
+            status: None,
+            fields: Vec::new(),
+            body: Vec::new(),
+            calls: 0,
+            pointer: None,
+            stream: None,
+        }
+    }
+}
+
+impl<S> Capture<S> {
     pub const fn status(&self) -> Option<Code> {
         self.status
     }
@@ -103,9 +124,7 @@ impl Fields<'_> {
         let expected = encoded.encoded_len();
         let mut value = Vec::new();
         let mut stage = write::Staged::try_grow(&mut value, expected).map_err(Error::Allocation)?;
-        encoded
-            .try_write(|bytes| stage.write_slice(bytes))
-            .map_err(Error::FieldWrite)?;
+        encoded.try_write(&mut stage).map_err(Error::FieldWrite)?;
         stage
             .try_complete()
             .map_err(|error| {
@@ -141,11 +160,11 @@ impl<'field> field::Sink<'field, Application> for Fields<'_> {
     }
 }
 
-impl<'d> dispatch::Accept<'d> for Capture {
-    type Output = Self;
-    type Error = (Error, Self);
+impl<'req, 'd, S> dispatch::Transaction<'req, 'd> for Capture<S> {
+    type Stream = S;
+    type Done = Result<Self, (Error, Self)>;
 
-    fn fixed<H, B>(mut self, status: Code, headers: H, body: B) -> Result<Self::Output, Self::Error>
+    fn fixed<H, B>(mut self, status: Code, headers: H, body: B) -> Self::Done
     where
         H: field::Source<Application>,
         B: Body<'d>,
@@ -162,7 +181,7 @@ impl<'d> dispatch::Accept<'d> for Capture {
         status: Code,
         headers: H,
         body: fixed::Body<'body>,
-    ) -> Result<Self::Output, Self::Error>
+    ) -> Self::Done
     where
         H: field::Source<Application>,
         'body: 'd,
@@ -185,7 +204,7 @@ impl<'d> dispatch::Accept<'d> for Capture {
         status: Code,
         headers: impl field::Source<Application>,
         body: impl encoded::Source<EXACT>,
-    ) -> Result<Self::Output, Self::Error> {
+    ) -> Self::Done {
         self = self.head(status, &headers)?;
         let plan = match body.try_plan() {
             Ok(plan) => plan,
@@ -218,21 +237,15 @@ impl<'d> dispatch::Accept<'d> for Capture {
         }
         Ok(self)
     }
-}
 
-impl<'d> dispatch::Sink<'d> for Capture {
-    type Stream<S> = (Self, Option<S>);
-
-    fn stream<H, S>(
+    fn stream(
         mut self,
         status: Code,
-        headers: H,
+        headers: impl field::Source<Application>,
         stream: Option<S>,
-    ) -> Result<Self::Stream<S>, Self::Error>
-    where
-        H: field::Source<Application>,
-    {
+    ) -> Self::Done {
         self = self.head(status, &headers)?;
-        Ok((self, stream))
+        self.stream = stream;
+        Ok(self)
     }
 }

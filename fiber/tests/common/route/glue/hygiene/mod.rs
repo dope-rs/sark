@@ -4,8 +4,8 @@ pub mod headers;
 
 use headers::Reply;
 
-#[sark_fiber::handler(pub)]
-async fn use_std(request: headers::Request) -> Reply<'d> {
+#[sark_fiber::handler]
+pub async fn use_std(request: headers::Request) -> Reply<'d> {
     let values: Vec<usize> = vec![1, 2, 3];
     let text: String = format!("{}", 7);
     let matched: bool = matches!(values.as_slice(), [1, 2, 3]);
@@ -28,8 +28,8 @@ async fn use_std(request: headers::Request) -> Reply<'d> {
     }
 }
 
-#[sark_fiber::handler(pub)]
-async fn keep_nested() -> Reply<'d> {
+#[sark_fiber::handler]
+pub async fn keep_nested() -> Reply<'d> {
     let nested = |value| {
         if value {
             return true;

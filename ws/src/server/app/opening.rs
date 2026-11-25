@@ -44,10 +44,7 @@ pub(super) fn check(state: &mut ConnState, chunk: &[u8]) -> Result<(), Error> {
     // Every retained incomplete prefix was admitted by this check or the head parser.
     let remaining = MAX_BYTES - buffered.len();
     let bounded = &chunk[..chunk.len().min(remaining)];
-    let complete = (1..4).any(|prefix| {
-        buffered.ends_with(&b"\r\n\r\n"[..prefix]) && bounded.starts_with(&b"\r\n\r\n"[prefix..])
-    }) || bounded.windows(4).any(|window| window == b"\r\n\r\n");
-    if complete {
+    if sark_http::h1::head::through_end(buffered, bounded).is_some() {
         state.phase = Phase::Opening;
         return Ok(());
     }
@@ -61,12 +58,15 @@ pub(super) fn admit<'input>(
     path: &str,
     input: &'input [u8],
 ) -> Result<Option<(&'input [u8], [u8; 28], Opening<'input>)>, Error> {
-    let mut fields = Admission::default();
-    let parsed = request::Parts::parse(input, Limit::DEFAULT.with_bytes(MAX_BYTES), |field| {
-        fields.field(field.name(), field.value(), field.value_span())
-    })
-    .map_err(Error::Open)?;
-    let Some(head) = parsed else {
+    let mut fields = Admission::<&'input [u8]>::default();
+    let mut parser = request::scan::State::new(input, Limit::DEFAULT.with_bytes(MAX_BYTES));
+    while let Some(field) = parser.read_borrowed().map_err(Error::Open)? {
+        fields
+            .field(field.name(), field.value(), field.value())
+            .map_err(ParseError::Sink)
+            .map_err(Error::Open)?;
+    }
+    let request::scan::Progress::Complete(head) = parser.finish() else {
         return Ok(None);
     };
     let (method, target) = head.line();
@@ -74,23 +74,21 @@ pub(super) fn admit<'input>(
         .finish(
             method,
             target,
-            head.version() as u8,
+            head.version(),
             head.admission().body(),
             head.connection(),
             path.as_bytes(),
         )
         .map_err(Error::Handshake)?;
     let route = head.into_route();
-    let [origin, cookie] = [fields.origin(), fields.cookie()]
-        .map(|span| span.map(|span| span.get(input).unwrap_or_else(|| unreachable!("opening"))));
     Ok(Some((
         route.body(),
         accept,
         Opening {
             authority: route.authority(),
             target: route.target(),
-            origin,
-            cookie,
+            origin: fields.origin(),
+            cookie: fields.cookie(),
         },
     )))
 }

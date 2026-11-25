@@ -1,6 +1,5 @@
-use o3::buffer::write::Slice;
+use o3::buffer::{resident, segments::Shape, write::Slice};
 use sark_core::duplex::{self, Action};
-use sark_http::payload::{owned, response::Body as _};
 
 use crate::server::{ConnState, Phase, WS_MAX_ACC, WS_MAX_FRAME, output::Output};
 
@@ -56,8 +55,8 @@ impl<H: Sink> Session<H> {
                         .required()
                         .is_some_and(|need| need <= state.acc.len())));
         let action = match (state.phase == Phase::Closed, body) {
-            (true, Some(body)) => Action::send_close(body),
-            (false, Some(body)) => Action::send(body),
+            (true, Some(body)) => Action::send_close(resident::Shared::from(body)),
+            (false, Some(body)) => Action::send(resident::Shared::from(body)),
             (true, None) => Action::close(),
             (false, None) => Action::idle(),
         };
@@ -68,7 +67,7 @@ impl<H: Sink> Session<H> {
 impl<'d, H: Sink> duplex::Session<'d> for Session<H> {
     fn receive(
         &mut self,
-        input: owned::Segments<'d>,
+        input: Shape<resident::Shared<'d>>,
         output: Slice<'_, &mut usize>,
         scratch: &mut Vec<u8>,
     ) -> Action<'d> {

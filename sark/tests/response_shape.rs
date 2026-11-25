@@ -5,22 +5,24 @@ use sark::http::{
     payload,
     payload::{
         fixed,
-        response::{dispatch::Complete, status::Code},
+        response::{dispatch::Response, status::Code},
     },
 };
 
 #[test]
 fn fixed_shape_stays_exact() {
     assert!(matches!(
-        <StaticReply<'static> as Complete<'static, 'static>>::BODY,
+        <StaticReply<'static> as Response<'static, 'static>>::BODY,
         payload::Kind::Static
     ));
     let mut bytes = [0; 2];
-    let (status, len) = StaticReply {
-        status: Code::OK,
-        body: fixed::Body::new(b"ok"),
-    }
-    .complete(SliceSink(&mut bytes, None))
+    let (status, len) = <_ as Response<'_, '_, ()>>::consume(
+        StaticReply {
+            status: Code::OK,
+            body: fixed::Body::new(b"ok"),
+        },
+        SliceSink(&mut bytes, None),
+    )
     .expect("static reply");
     assert_eq!((status, &bytes[..len]), (Code::OK, b"ok".as_slice()));
 }
@@ -28,7 +30,7 @@ fn fixed_shape_stays_exact() {
 #[test]
 fn view_shape_is_static() {
     assert!(matches!(
-        <View<'_, '_> as Complete<'_, '_>>::BODY,
+        <View<'_, '_> as Response<'_, '_>>::BODY,
         payload::Kind::Static
     ));
     let value = *b"v";
@@ -39,12 +41,14 @@ fn view_shape_is_static() {
         result: Ok(()),
     };
     let mut bytes = [0; 2];
-    let (status, len) = View {
-        status: Code::OK,
-        body: fixed::Body::new(b"ok"),
-        value: Value::try_bytes(&value).expect("borrowed field"),
-    }
-    .complete(SliceSink(&mut bytes, Some(&mut fields)))
+    let (status, len) = <_ as Response<'_, '_, ()>>::consume(
+        View {
+            status: Code::OK,
+            body: fixed::Body::new(b"ok"),
+            value: Value::try_bytes(&value).expect("borrowed field"),
+        },
+        SliceSink(&mut bytes, Some(&mut fields)),
+    )
     .expect("view reply");
     assert_eq!((status, &bytes[..len]), (Code::OK, b"ok".as_slice()));
     fields.out.try_complete().expect("exact fields").commit();
@@ -62,9 +66,10 @@ fn bounded_skips_exact_size() {
         .map_err(|rejected| rejected.discard())
         .expect("upper bound");
     let mut bytes = [0; 4];
-    let (status, len) = response
-        .complete(SliceSink(&mut bytes, None))
-        .expect("bounded body");
+    let (status, len) = <_ as Response<'_, '_, ()>>::consume(
+        response, SliceSink(&mut bytes, None),
+    )
+    .expect("bounded body");
     assert_eq!((status, &bytes[..len]), (Code::OK, b"true".as_slice()));
     assert_eq!(
         (counts.sizes.get(), counts.bounds.get(), counts.writes.get()),

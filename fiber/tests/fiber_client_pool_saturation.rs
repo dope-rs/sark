@@ -26,7 +26,7 @@ use dope_test::{
         peer::{AcceptScript, Error as PeerError},
     },
 };
-use sark_fiber::client::{Ready, config::Config};
+use sark_client::{Ready, config::Config};
 
 pub mod common;
 
@@ -175,6 +175,7 @@ fn saturates_each_lane() {
                         );
                     },
                     assert_shutdown,
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("fixed saturation client topology must install, drive, and shut down");
 

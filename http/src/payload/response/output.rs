@@ -42,74 +42,70 @@ pub enum Fixed {}
 pub enum Static {}
 pub struct Encoded<const EXACT: bool>;
 
-mod sealed {
-    pub trait Form {}
-    impl Form for super::Fixed {}
-    impl Form for super::Static {}
-    impl<const EXACT: bool> Form for super::Encoded<EXACT> {}
-}
-
-pub trait Form<'d, B>: sealed::Form {
-    type Bound: bound::Bound + 'd;
-    const BODY: payload::Kind;
-
-    fn emit<S: dispatch::Accept<'d>>(
-        sink: S,
-        status: Code,
-        headers: impl field::Source<Application>,
-        body: B,
-    ) -> Result<S::Output, S::Error>;
-}
-
-impl<'d, B: Body<'d>> Form<'d, B> for Fixed {
+impl<'req, 'd, D, H: field::Source<Application>, B: Body<'d>> dispatch::Response<'req, 'd, D>
+    for Output<H, B, Fixed>
+{
+    type Kind = dispatch::Sync;
+    type Stream = dispatch::Never;
     type Bound = bound::Unbounded;
+
     const BODY: payload::Kind = payload::Kind::Inline;
 
-    fn emit<S: dispatch::Accept<'d>>(
-        sink: S,
-        status: Code,
-        headers: impl field::Source<Application>,
-        body: B,
-    ) -> Result<S::Output, S::Error> {
-        sink.fixed(status, headers, body)
+    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+        self,
+        writer: W,
+    ) -> W::Done {
+        writer.fixed(self.status, self.fields, self.body)
     }
 }
 
-impl<'body: 'd, 'd> Form<'d, payload::fixed::Body<'body>> for Static {
+impl<'body: 'd, 'req, 'd, D, H: field::Source<Application>> dispatch::Response<'req, 'd, D>
+    for Output<H, payload::fixed::Body<'body>, Static>
+{
+    type Kind = dispatch::Sync;
+    type Stream = dispatch::Never;
     type Bound = bound::AtMost<0>;
+
     const BODY: payload::Kind = payload::Kind::Static;
 
-    fn emit<S: dispatch::Accept<'d>>(
-        sink: S,
-        status: Code,
-        headers: impl field::Source<Application>,
-        body: payload::fixed::Body<'body>,
-    ) -> Result<S::Output, S::Error> {
-        sink.statics(status, headers, body)
+    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+        self,
+        writer: W,
+    ) -> W::Done {
+        writer.statics(self.status, self.fields, self.body)
     }
 }
 
-impl<'d, B: encoded::Source<EXACT>, const EXACT: bool> Form<'d, B> for Encoded<EXACT> {
+impl<'body: 'd, 'req, 'd, D, H: field::Source<Application>, const N: usize>
+    dispatch::Response<'req, 'd, D> for Output<H, &'body [u8; N], Static>
+{
+    type Kind = dispatch::Sync;
+    type Stream = dispatch::Never;
+    type Bound = bound::AtMost<0>;
+
+    const BODY: payload::Kind = payload::Kind::Static;
+
+    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+        self,
+        writer: W,
+    ) -> W::Done {
+        writer.sized_static(self.status, self.fields, self.body)
+    }
+}
+
+impl<'req, 'd, D, H: field::Source<Application>, B: encoded::Source<EXACT>, const EXACT: bool>
+    dispatch::Response<'req, 'd, D> for Output<H, B, Encoded<EXACT>>
+{
+    type Kind = dispatch::Sync;
+    type Stream = dispatch::Never;
     type Bound = bound::Unbounded;
+
     const BODY: payload::Kind = payload::Kind::Inline;
 
-    fn emit<S: dispatch::Accept<'d>>(
-        sink: S,
-        status: Code,
-        headers: impl field::Source<Application>,
-        body: B,
-    ) -> Result<S::Output, S::Error> {
-        sink.encoded::<EXACT>(status, headers, body)
-    }
-}
-
-impl<'req, 'd, H: field::Source<Application>, B, F: Form<'d, B>> dispatch::Complete<'req, 'd>
-    for Output<H, B, F>
-{
-    type Bound = F::Bound;
-    const BODY: payload::Kind = F::BODY;
-
-    fn complete<S: dispatch::Accept<'d>>(self, sink: S) -> Result<S::Output, S::Error> {
-        F::emit(sink, self.status, self.fields, self.body)
+    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+        self,
+        writer: W,
+    ) -> W::Done {
+        writer.encoded::<EXACT>(self.status, self.fields, self.body)
     }
 }

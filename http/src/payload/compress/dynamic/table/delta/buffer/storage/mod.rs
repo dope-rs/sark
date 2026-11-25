@@ -132,22 +132,21 @@ impl Storage {
             .map(move |record| Entry { view, record }.into_parts())
     }
 
-    pub(in crate::payload::compress::dynamic::table::delta::buffer) fn find<I: Copy>(
-        &self,
-        key: Key,
-        hash: u64,
-        mut accept: impl FnMut(usize, Field<'_>, usize) -> Option<(usize, I)>,
-    ) -> Option<I> {
-        if self.len() == 0 {
-            return None;
-        }
-        Search::new(Lookup {
-            view: self.view(),
-            key,
-        })
-        .find(hash, |(ordinal, field, relative)| {
-            accept(ordinal, field, relative)
-        })
+    pub(in crate::payload::compress::dynamic::table::delta) fn exact<'a, 'field>(
+        &'a self, probe: hash::Probe<'field>, oldest: usize,
+    ) -> impl Iterator<Item = usize> + use<'a, 'field> {
+        let field = probe.field();
+        Search::new(Lookup { view: self.view(), key: Key::Exact },
+            probe.digest().exact(), [field.name, field.value], self.len().saturating_sub(oldest))
+    }
+
+    pub(in crate::payload::compress::dynamic::table::delta) fn needle<'a, 'field>(
+        &'a self, needle: hash::Needle<'field>, oldest: usize,
+    ) -> impl Iterator<Item = usize> + use<'a, 'field> {
+        Search::new(
+            Lookup { view: self.view(), key: Key::Name }, needle.hash(),
+            [needle.name()], self.len().saturating_sub(oldest),
+        )
     }
 
     /// Count publication follows both indices; zero proves both empty.

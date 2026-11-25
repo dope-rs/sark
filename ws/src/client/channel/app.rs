@@ -11,15 +11,15 @@ use crate::client::channel;
 pub use crate::client::Logic as App;
 
 impl<H, M, ID: Identity> App<H, M, ID> {
-    pub fn bind<'life, 'e: 'life, 'd: 'e>(
+    pub fn bind<'life, 'd: 'life>(
         self,
-        root: &'life channel::Port<'e, 'd, ID>,
+        root: &'life channel::Port<'d, ID>,
     ) -> session::Setup<
         'd,
-        bindings::Bound<'life, 'd, channel::Port<'e, 'd, ID>, Self, ID, { u32::MAX as usize }>,
-        ingress::Local,
+        bindings::Bound<'life, 'd, channel::Port<'d, ID>, Self, ID, { u32::MAX as usize }>,
+        ingress::None,
     > {
         let session = bindings::Bound::bind(root, self);
-        session::Setup::new(session, root.ingress)
+        session::Setup::new(session, ingress::Plan::none())
     }
 }

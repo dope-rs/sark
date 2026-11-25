@@ -3,16 +3,13 @@ use std::collections;
 
 use o3::{
     alloc,
-    buffer::{hold::ranges, segments, storage, write::SpareExt as _},
+    buffer::{hold::ranges, resident, segments, storage, write::SpareExt as _},
     mem::rc,
 };
 use ranges::retain;
 use retain::Error::{Metadata, Resident, Retain};
 use sark_core::body::admit::Retention;
-use sark_http::{
-    h1::chunk::Boundary,
-    payload::{owned, response::Body as _},
-};
+use sark_http::h1::chunk::Boundary;
 use segments::assembly;
 use storage::range;
 
@@ -118,19 +115,18 @@ impl Ranges {
         Ok(())
     }
 
-    fn flush<'d>(&mut self, page: storage::Shared) -> Result<owned::Segments<'d>, Error> {
+    fn flush<'d>(&mut self, page: storage::Shared) -> Result<segments::Shape<resident::Shared<'d>>, Error> {
         let result = match self {
             Self::Inline { end, .. } => match *end {
-                None => Ok(owned::Segments::from(page)),
+                None => Ok(segments::Shape::from(resident::Shared::from(page))),
                 Some(end) => match page.project(0..usize::from(end)) {
-                    Ok(part) => Ok(owned::Segments::from(part)),
+                    Ok(part) => Ok(segments::Shape::from(resident::Shared::from(part))),
                     Err(rejected) => Err(Error::Range(rejected.into_parts().1)),
                 },
             },
             Self::Heap(ranges) => ranges::Set::try_new(&page, ranges, page.len())
                 .map_err(Error::Ranges)
-                .and_then(|parts| parts.try_retain().map_err(Error::from))
-                .map(owned::Segments::from),
+                .and_then(|parts| parts.try_retain().map_err(Error::from)),
         };
         self.clear();
         result
@@ -140,8 +136,8 @@ impl Ranges {
 /// The single owner plane for every HTTP/1 body that crosses an ingress
 /// lifetime boundary. Wire framers feed logical bytes and optional segment
 /// boundaries into this value; they never retain payload owners themselves.
-pub(crate) struct Ingress<'d> {
-    retained: owned::Segments<'d>,
+pub struct Ingress<'d> {
+    retained: segments::Shape<resident::Shared<'d>>,
     staging: Option<storage::Owned>,
     ranges: Ranges,
     segment_start: Option<u16>,
@@ -150,20 +146,16 @@ pub(crate) struct Ingress<'d> {
 }
 
 /// Exclusive access issued only after this ingress has completed its body.
-pub(crate) struct Finished<'frame, 'd> {
+pub struct Finished<'frame, 'd> {
     source: &'frame mut Ingress<'d>,
 }
 
 impl<'frame, 'd> Finished<'frame, 'd> {
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.source.retained.len()
     }
 
-    pub(crate) fn into_body(self) -> &'frame mut owned::Segments<'d> {
-        &mut self.source.retained
-    }
-
-    pub(crate) fn take(self) -> owned::Segments<'d> {
+    pub fn take(self) -> segments::Shape<resident::Shared<'d>> {
         self.source.take()
     }
 }
@@ -171,7 +163,7 @@ impl<'frame, 'd> Finished<'frame, 'd> {
 impl Default for Ingress<'_> {
     fn default() -> Self {
         Self {
-            retained: owned::Segments::new(),
+            retained: segments::Shape::Empty,
             staging: None,
             ranges: Ranges::default(),
             segment_start: None,
@@ -182,18 +174,18 @@ impl Default for Ingress<'_> {
 }
 
 impl<'d> Ingress<'d> {
-    pub(crate) fn retained_len(&self) -> usize {
+    pub fn retained_len(&self) -> usize {
         self.retained.len() + self.staging_len()
     }
 
-    pub(crate) fn audit_chunks(&self) -> usize {
+    pub fn audit_chunks(&self) -> usize {
         const { assert!(usize::BITS >= u32::BITS) };
         let retained = self.retained.count().into_raw() as usize;
-        retained + usize::from(self.staging_len() != 0)
+        retained + usize::from(self.staging.is_some())
     }
 
     pub(in crate::wire::body) fn start(&mut self, keep: Retention, shape: Shape) {
-        self.retained = owned::Segments::new();
+        self.retained = segments::Shape::Empty;
         self.staging = None;
         self.ranges.clear();
         self.segment_start = None;
@@ -238,14 +230,7 @@ impl<'d> Ingress<'d> {
             None => self.staging_len() as u16,
         };
         while !part.is_empty() {
-            let page = match &mut self.staging {
-                Some(page) => page,
-                slot @ None => {
-                    slot.insert(storage::Owned::try_with(PAGE_BYTES).map_err(Error::Storage)?)
-                }
-            };
-            page.spare().drain(&mut part);
-            if page.len() == PAGE_BYTES {
+            if self.try_fill_page(&mut part, PAGE)? {
                 self.ranges.push(start, PAGE_BYTES as u16)?;
                 self.flush_page()?;
                 start = 0;
@@ -253,9 +238,8 @@ impl<'d> Ingress<'d> {
         }
         match boundary {
             Boundary::End => {
-                if self.staging_len() != 0 {
-                    let end = self.staging_len() as u16;
-                    self.ranges.push(start, end)?;
+                if let Some(page) = &self.staging {
+                    self.ranges.push(start, page.len() as u16)?;
                 }
             }
             Boundary::More => self.segment_start = Some(start),
@@ -265,19 +249,26 @@ impl<'d> Ingress<'d> {
 
     fn push_bytes(&mut self, mut part: &[u8], capacity: num::NonZero<usize>) -> Result<(), Error> {
         while !part.is_empty() {
-            let page = match &mut self.staging {
-                Some(page) => page,
-                slot @ None => {
-                    slot.insert(storage::Owned::try_with(capacity.get()).map_err(Error::Storage)?)
-                }
-            };
-            let limit = page.capacity();
-            page.spare().drain(&mut part);
-            if page.len() == limit {
+            if self.try_fill_page(&mut part, capacity)? {
                 self.flush_page()?;
             }
         }
         Ok(())
+    }
+
+    fn try_fill_page(
+        &mut self,
+        part: &mut &[u8],
+        capacity: num::NonZero<usize>,
+    ) -> Result<bool, Error> {
+        let page = match &mut self.staging {
+            Some(page) => page,
+            slot @ None => {
+                slot.insert(storage::Owned::try_with(capacity.get()).map_err(Error::Storage)?)
+            }
+        };
+        page.spare().drain(part);
+        Ok(page.len() == capacity.get())
     }
 
     pub(crate) fn finish(&mut self) -> Result<Finished<'_, 'd>, Error> {
@@ -291,27 +282,23 @@ impl<'d> Ingress<'d> {
         let Some(page) = self.staging.take() else {
             return Ok(());
         };
-        if page.is_empty() {
-            return Ok(());
-        }
         let page = page.freeze();
         let source = self.ranges.flush(page)?;
-        let (next, result) = match mem::take(&mut self.retained).try_extend(source) {
-            Ok(body) => (body, Ok(())),
+        match self.retained.try_append(source) {
+            Ok(()) => Ok(()),
             Err(rejected) => {
-                let ((body, _), error) = rejected.into_parts();
-                (body, Err(Error::Assembly(error)))
+                let (source, error) = rejected.into_parts();
+                drop(source);
+                Err(Error::Assembly(error))
             }
-        };
-        self.retained = next;
-        result
+        }
     }
 
     /// Drains the completed segment prefix. Before frame completion this
     /// finalizes only the current batch and leaves a fresh builder for later
     /// wire bytes; after completion it moves the final batch unchanged.
-    pub(crate) fn take(&mut self) -> owned::Segments<'d> {
-        mem::take(&mut self.retained)
+    pub fn take(&mut self) -> segments::Shape<resident::Shared<'d>> {
+        mem::replace(&mut self.retained, segments::Shape::Empty)
     }
 
     pub(crate) fn reset(&mut self) {

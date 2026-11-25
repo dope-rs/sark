@@ -1,11 +1,9 @@
 use crate::{handler::inputs::Inputs, runtime::paths::Paths};
 
 pub(super) mod args;
-mod configs;
+pub(crate) mod configs;
 mod inputs;
 pub(crate) mod names;
-
-use std::mem;
 
 use proc_macro2::TokenStream;
 use syn::{ext::IdentExt, visit::Visit};
@@ -30,481 +28,336 @@ pub(super) struct Handler {
 
 impl Handler {
     pub(super) fn new(args: args::Args, fun: syn::ItemFn, entry: Entry) -> syn::Result<Self> {
-        use syn::Safety;
         if let (Entry::Duplex, Some(request)) = (&entry, &args.request) {
-            return Err(syn::Error::new_spanned(
-                request,
-                "duplex requires a request argument",
-            ));
+            return Err(syn::Error::new_spanned(request, "duplex requires a request argument"));
         }
         fun.modifiers.require_empty()?;
         Inputs::validate(&fun.sig)?;
-        if let Safety::Unsafe(token) = &fun.sig.safety {
+        if let syn::Safety::Unsafe(token) = &fun.sig.safety {
             return Err(syn::Error::new_spanned(
-                token,
-                "#[sark_gen::handler] does not support unsafe functions",
+                token, "#[sark_gen::handler] does not support unsafe functions",
             ));
         }
         if !names::is_function_name(&fun.sig.ident) {
             return Err(syn::Error::new_spanned(
-                &fun.sig.ident,
-                "handler function names must use snake_case",
+                &fun.sig.ident, "handler function names must use snake_case",
             ));
         }
         Ok(Self { fun, entry, args })
     }
-    /// Retains named state borrows separately from request/driver invocation proofs.
-    /// Task state and response placeholders select the driver; missing `'req`/`'d`
-    /// binders and invocation-only outlives proofs remain on the generated function.
-    pub(super) fn expand(
-        mut self,
-        paths: &Paths,
-        h1: crate::runtime::H1,
-    ) -> syn::Result<TokenStream> {
-        let ns_core = &paths.core;
-        let ns_fiber = &paths.fiber;
+
+    pub(super) fn expand(self, paths: &Paths, h1: crate::runtime::H1) -> syn::Result<TokenStream> {
+        use crate::types::{Generics, Lifetimes};
+        use inputs::{Request, State, Timer};
         use syn::{FnArg, ReturnType};
 
-        use crate::types::{Generics, Lifetimes};
-        let attrs = configs::Attrs::take(&mut self.fun)?;
-        let Self {
-            mut fun,
-            entry,
-            args: args::Args { request, vis },
-        } = self;
-        let source = fun.sig.ident.clone();
-        let name = names::marker(&source);
-        let vis = vis.unwrap_or_else(|| fun.vis.clone());
-        let inner_vis = match &vis {
-            syn::Visibility::Inherited => quote::quote!(pub(super)),
-            syn::Visibility::Restricted(scope) => {
-                let mut path = scope.path.clone();
-                if let Some(first) = path.segments.first_mut() {
-                    if first.ident == "self" {
-                        first.ident = syn::Ident::new("super", first.ident.span());
-                    } else if first.ident == "super" {
-                        path.segments.insert(0, syn::parse_quote!(super));
-                    }
-                }
-                quote::quote!(pub(in #path))
+        let ns_core = &paths.core;
+        let ns_fiber = &paths.fiber;
+        let Self { mut fun, entry, args: args::Args { request, target } } = self;
+        let marker = names::marker(&fun.sig.ident);
+        let vis = fun.vis.clone();
+        let mode = match (entry, fun.sig.asyncness.as_ref()) {
+            (Entry::Handler, None) => Mode::Native,
+            (Entry::Handler, Some(_)) => Mode::Task,
+            (Entry::Duplex, None) => Mode::Duplex,
+            (Entry::Duplex, Some(token)) => return Err(syn::Error::new_spanned(
+                token, "duplex session construction must be synchronous",
+            )),
+        };
+        if target.is_some() && !matches!(mode, Mode::Task) {
+            return Err(syn::Error::new_spanned(&fun.sig, "impl target requires an async handler"));
+        }
+        let attrs = if target.is_some() {
+            if let Some(attr) = fun.attrs.iter().find(|attr| {
+                ["gzip", "max_body", "skip", "status", "header", "header_static"]
+                    .iter().any(|name| attr.path().is_ident(name))
+            }) {
+                return Err(syn::Error::new_spanned(attr, "impl target cannot redefine route metadata"));
             }
-            vis => quote::quote!(#vis),
+            None
+        } else {
+            Some(configs::Attrs::take(&mut fun.attrs)?)
         };
-        let declared = mem::replace(&mut fun.sig.output, ReturnType::Default);
-        let (arrow, output) = match declared {
-            ReturnType::Type(arrow, ty) => (Some(arrow), *ty),
-            ReturnType::Default => (None, syn::parse_quote!(())),
-        };
-        let (mode, request) = match (entry, fun.sig.asyncness.as_ref()) {
-            (Entry::Handler, None) => (Mode::Native, request),
-            (Entry::Handler, Some(_)) => (Mode::Task, request),
-            (Entry::Duplex, None) => (Mode::Duplex, None),
-            (Entry::Duplex, Some(token)) => {
-                return Err(syn::Error::new_spanned(
-                    token,
-                    "duplex session construction must be synchronous",
-                ));
-            }
-        };
-        if attrs.required_gzip {
+        if attrs.as_ref().is_some_and(|attrs| attrs.required_gzip) {
             if !matches!(mode, Mode::Native) {
                 return Err(syn::Error::new_spanned(
-                    &fun.sig,
-                    "#[gzip(required)] requires a synchronous response handler",
+                    &fun.sig, "#[gzip(required)] requires a synchronous response handler",
                 ));
             }
             if matches!(h1, crate::runtime::H1::Missing) {
-                return Err(syn::Error::new_spanned(
-                    &fun.sig,
-                    "#[gzip(required)] requires sark-h1",
-                ));
+                return Err(syn::Error::new_spanned(&fun.sig, "#[gzip(required)] requires sark-h1"));
             }
         }
         let implicit = request.is_none()
             && !matches!(mode, Mode::Duplex)
             && fun.sig.inputs.first().is_none_or(|argument| {
-                let FnArg::Typed(argument) = argument else {
-                    return false;
-                };
+                let FnArg::Typed(argument) = argument else { return false };
                 match argument.ty.as_ref() {
                     syn::Type::Reference(_) => true,
-                    syn::Type::Path(path) if matches!(mode, Mode::Task) => path
-                        .path
-                        .segments
-                        .iter()
+                    syn::Type::Path(path) if matches!(mode, Mode::Task) => path.path.segments.iter()
                         .any(|segment| !matches!(segment.arguments, syn::PathArguments::None)),
                     _ => false,
                 }
             });
+        let (arrow, output) = match &fun.sig.output {
+            ReturnType::Type(arrow, ty) => (Some(*arrow), (**ty).clone()),
+            ReturnType::Default => (None, syn::parse2(quote::quote!(()))?),
+        };
         let output = match mode {
             Mode::Task => Lifetimes::new(&output).anonymous("d"),
             Mode::Native | Mode::Duplex => output,
         };
         let life = Lifetimes::new(&output);
         let input = Inputs::parse(&mut fun, request, implicit)?;
-        use inputs::{Request, State, Timer};
         let state_lt = match (mode, &input.request, &input.state) {
-            (Mode::Duplex, Request::Argument { .. }, State::Argument { lifetime, .. }) => {
-                lifetime.as_ref()
-            }
+            (Mode::Duplex, Request::Argument { .. }, State::Argument { lifetime, .. }) =>
+                lifetime.as_ref(),
             (Mode::Native | Mode::Task, _, _) => None,
-            (Mode::Duplex, _, _) => {
-                return Err(syn::Error::new_spanned(
-                    &fun.sig.inputs,
-                    "duplex constructors require request and state arguments",
-                ));
-            }
+            (Mode::Duplex, _, _) => return Err(syn::Error::new_spanned(
+                &fun.sig.inputs, "duplex constructors require request and state arguments",
+            )),
         };
         let req = match &input.request {
             Request::Declared(ty) | Request::Argument { ty, .. } => ty,
         };
-        let state = match &input.state {
+        let source_state = match &input.state {
             State::Generic(ty) | State::Argument { ty, .. } => ty,
         };
-        match mode {
-            Mode::Task if !life.is_within(&Lifetimes::new(state).named()) => {
-                let message = "async handler responses must retain driver or named state lifetimes";
-                let error = match &arrow {
-                    Some(arrow) => syn::Error::new_spanned(arrow, message),
-                    None => syn::Error::new_spanned(&fun.sig.ident, message),
-                };
-                return Err(error);
-            }
-            Mode::Native | Mode::Task | Mode::Duplex => {}
+        if matches!(mode, Mode::Task) && !life.is_within(&Lifetimes::new(source_state).named()) {
+            let message = "async handler responses must retain driver or named state lifetimes";
+            return Err(match arrow {
+                Some(arrow) => syn::Error::new_spanned(arrow, message),
+                None => syn::Error::new_spanned(&fun.sig.ident, message),
+            });
         }
         if Generics::bind_driver(&mut fun.sig.generics).is_some() && !matches!(mode, Mode::Task) {
             return Err(syn::Error::new_spanned(
-                &fun.sig.generics,
-                "driver placeholders in state bounds require an async handler",
+                &fun.sig.generics, "driver placeholders in state bounds require an async handler",
             ));
         }
-        let (state, anon) = match mode {
+        let state = match mode {
             Mode::Task => {
-                let lives = Lifetimes::new(state);
-                if lives
-                    .named()
-                    .iter()
-                    .any(|lifetime| lifetime.ident.unraw() == "d")
-                {
-                    return Err(syn::Error::new_spanned(
-                        state,
-                        "write the driver lifetime as `'_`; `d` is reserved for the expansion",
-                    ));
-                }
-                match lives.placeholders() {
-                    0 => (state.clone(), Vec::new()),
-                    1 => (Lifetimes::new(state).anonymous("d"), Vec::new()),
-                    _ => {
-                        return Err(syn::Error::new_spanned(
-                            state,
-                            "a state type carries at most one elided lifetime: the driver",
-                        ));
-                    }
-                }
+                let lives = Lifetimes::new(source_state);
+                if lives.driver(true)? { lives.anonymous("d") } else { source_state.clone() }
             }
-            Mode::Native | Mode::Duplex => Lifetimes::new(state).distinct("__sark_state_data"),
+            Mode::Native | Mode::Duplex => Lifetimes::new(source_state).distinct("__sark_state_data").0,
         };
         let mut generics = Generics::new(fun.sig.generics.clone());
-        generics
-            .lifetimes
-            .retain(|lifetime| lifetime.ident.unraw() != "req" && lifetime.ident.unraw() != "d");
+        generics.lifetimes.retain(|lt| lt.ident.unraw() != "req" && lt.ident.unraw() != "d");
         let state_lives = Lifetimes::new(&state).named();
         generics.include(state_lives.iter().cloned());
         generics.reserve().visit_signature(&fun.sig);
         generics.reserve().visit_type(&output);
         generics.reserve().visit_type(req);
-        let call = generics.ident(&format!("__{}_fn", source.unraw()));
-        fun.sig.ident = call.clone();
         generics.predicates.retain(|bound| {
-            let syn::WherePredicate::Lifetime(bound) = bound else {
-                return true;
+            let syn::WherePredicate::Lifetime(bound) = bound else { return true };
+            let invocation = |lt: &syn::Lifetime| {
+                lt.ident.unraw() == "req" || (lt.ident.unraw() == "d" && !matches!(mode, Mode::Task))
             };
-            let is_call = |lifetime: &syn::Lifetime| {
-                lifetime.ident.unraw() == "req"
-                    || (lifetime.ident.unraw() == "d" && !matches!(mode, Mode::Task))
-            };
-            !is_call(&bound.lifetime) && !bound.bounds.iter().any(is_call)
+            !invocation(&bound.lifetime) && !bound.bounds.iter().any(invocation)
         });
-        let inv_req = generics.lifetime("req");
-        let inv_d = generics.lifetime("d");
-        let borrow = generics.lifetime("a");
-        let env = generics.lifetime("env");
-        let out_req = generics.lifetime("__req");
-        let out_d = generics.lifetime("__d");
-        let [v_req, v_state, v_rqst, v_input] =
-            generics.locals(["req", "__sark_state", "request", "input"]);
+        let [borrow, env, out_req, out_d] = generics.lives(["a", "env", "__req", "__d"]);
+        let [v_state, v_rqst] = generics.locals(["__sark_state", "__sark_request"]);
         let lts = &generics.lifetimes;
         let params = &generics.parameters;
         let bounds = &generics.predicates;
-        let task_lts = lts
-            .iter()
-            .filter(|lifetime| lifetime.ident.unraw() != "d")
-            .collect::<Vec<_>>();
+        let task_lts = lts.iter().filter(|lt| lt.ident.unraw() != "d").collect::<Vec<_>>();
         let state_ty = match &input.state {
             State::Generic(_) => quote::quote!(__SarkState,),
             State::Argument { .. } => TokenStream::new(),
         };
-        let impl_lts = match (&input.state, lts.is_empty() && params.is_empty()) {
-            (State::Argument { .. }, true) => TokenStream::new(),
-            (State::Generic(_) | State::Argument { .. }, false) | (State::Generic(_), true) => {
-                quote::quote!(<#( #lts, )* #( #params, )* #state_ty>)
-            }
+        let impl_lts = if lts.is_empty() && params.is_empty() && matches!(input.state, State::Argument { .. }) {
+            TokenStream::new()
+        } else {
+            quote::quote!(<#(#lts,)* #(#params,)* #state_ty>)
         };
-        if !fun.sig.generics.params.iter().any(
-            |param| matches!(param, syn::GenericParam::Lifetime(lt) if lt.lifetime.ident.unraw() == "req"),
-        ) {
-            fun.sig.generics.params.insert(0, syn::parse_quote!('req));
-        }
-        if !fun.sig.generics.params.iter().any(
-            |param| matches!(param, syn::GenericParam::Lifetime(lt) if lt.lifetime.ident.unraw() == "d"),
-        ) {
-            fun.sig.generics.params.insert(0, syn::parse_quote!('d));
-        }
-        for lifetime in anon.into_iter().rev() {
-            fun.sig.generics.params.insert(
-                0,
-                syn::GenericParam::Lifetime(syn::LifetimeParam::new(lifetime)),
-            );
-        }
         let request = matches!(&input.request, Request::Argument { .. });
         let state_at = match &input.state {
             State::Argument { index, .. } => Some(*index),
             State::Generic(_) => None,
         };
-        let mut types = Vec::new();
-        let mut patterns = Vec::new();
-        for (position, argument) in mem::take(&mut fun.sig.inputs).into_iter().enumerate() {
-            let FnArg::Typed(mut argument) = argument else {
-                return Err(syn::Error::new_spanned(
-                    argument,
-                    "handler arguments must be typed",
-                ));
-            };
-            if request && position == 0 {
-                *argument.ty = match mode {
-                    Mode::Task => syn::parse_quote!(<#req as #ns_core::route::Own>::Task<'d>),
-                    Mode::Native | Mode::Duplex => syn::parse_quote!(
-                        <#req as #ns_core::route::Project>::View<'req, 'd>
-                    ),
-                };
-            } else if state_at == Some(position) {
-                *argument.ty = match mode {
-                    Mode::Task => syn::parse_quote!(&'req #state),
-                    Mode::Duplex => match state_lt {
-                        Some(lifetime) => syn::parse_quote!(&#lifetime #state),
-                        None => syn::parse_quote!(&#state),
-                    },
-                    Mode::Native => syn::parse_quote!(&#state),
-                };
-            }
-            types.push(argument.ty);
-            patterns.push(argument.pat);
-        }
-        fun.sig.inputs = syn::parse_quote!(#call: (#(#types,)*));
-        fun.sig
-            .generics
-            .make_where_clause()
-            .predicates
-            .push(syn::parse_quote!('d: 'req));
-        let body = fun.block;
-        fun.block = Box::new(syn::parse_quote!({
-            let (#(#patterns,)*) = #call;
-            #body
-        }));
-        fun.sig.output = match arrow {
-            Some(arrow) => ReturnType::Type(arrow, Box::new(output.clone())),
-            None => ReturnType::Default,
+        let patterns = fun.sig.inputs.iter().map(|arg| match arg {
+            FnArg::Typed(arg) => Ok(&arg.pat),
+            FnArg::Receiver(arg) => Err(syn::Error::new_spanned(arg, "handler arguments must be typed")),
+        }).collect::<syn::Result<Vec<_>>>()?;
+        let success = if target.is_none() {
+            crate::response::headers::success(paths, &marker, &mut fun.attrs, &generics)?
+        } else { None };
+        let metadata = attrs.map(|attrs| configs::build(
+            paths, &marker, matches!(mode, Mode::Native).then_some(&output), attrs, h1,
+        ));
+        let declaration = target.is_none().then(|| quote::quote!(#vis struct #marker;));
+        let name = match target {
+            Some(target) => quote::quote!(#target),
+            None => quote::quote!(#marker),
         };
-        if matches!(mode, Mode::Task) {
-            fun.attrs.push(syn::parse_quote!(
-                #[#ns_fiber::dope_gen::fiber_fn('d, crate = #ns_fiber)]
-            ));
-        }
-        use configs::Response;
-        let response = match mode {
-            Mode::Native => Response::Native(&output),
-            Mode::Task => Response::Plain(quote::quote!(#ns_fiber::manifold::runtime::NativeFiber)),
-            Mode::Duplex => Response::Plain(quote::quote!(#ns_core::duplex::Shape)),
-        };
-        let spec = response.build(paths, &name, req, attrs, h1);
+        let body = &fun.block.stmts;
+        let method_attrs = &fun.attrs;
         let outer = match mode {
             Mode::Native => {
                 let req_out = life.response(&out_req, Some(&out_d), &state_lives);
-                let request_arg = request.then(|| quote::quote!(#v_rqst,));
-                let state_arg = state_at.map(|_| quote::quote!(#v_state,));
-                let binding = if implicit {
-                    quote::quote!(_)
-                } else {
-                    quote::quote!(#v_rqst)
-                };
-                let release =
-                    (!implicit && !request).then(|| quote::quote!(::core::mem::drop(#v_rqst);));
+                let static_lifetime = syn::Lifetime::new("'static", proc_macro2::Span::call_site());
+                let owned = life.response(&static_lifetime, None, &state_lives);
+                let drive = life.response(&out_d, None, &state_lives);
+                let http = &paths.http;
+                let binding = if implicit { quote::quote!(_) } else { quote::quote!(#v_rqst) };
+                let request_value = request.then(|| quote::quote!(#v_rqst,));
+                let state_value = state_at.map(|_| quote::quote!(#v_state,));
+                let discard = (!implicit && !request).then(|| quote::quote!(::core::mem::drop(#v_rqst);));
                 quote::quote! {
                     impl #impl_lts #ns_core::manifold::Route<#state> for #name
-                    where #( #bounds, )*
+                    where #(#bounds,)*
                     {
+                        type Request = #req;
+                        type Kind = <#owned as #http::payload::response::dispatch::Response<
+                            'static, 'static, Self,
+                        >>::Kind;
+                        type Stream<#out_d> = <#drive as #http::payload::response::dispatch::Response<
+                            #out_d, #out_d, Self,
+                        >>::Stream;
                         type Response<#out_req, #out_d> = #req_out
-                        where #out_d: #out_req;
+                        where #out_d: #out_req, #state: #out_req;
+                        #(#method_attrs)*
                         #[inline(always)]
-                        fn invoke<#inv_req, #inv_d, #borrow>(
-                            #binding: <Self::Request as #ns_core::route::Project>::View<#inv_req, #inv_d>,
+                        fn invoke<'req, 'd, #borrow>(
+                            #binding: <Self::Request as #ns_core::route::Project>::View<'req,'d>,
                             #v_state: &#borrow #state,
-                        ) -> Self::Response<#inv_req, #inv_d>
-                        where #inv_req: #borrow, #inv_d: #inv_req
+                        ) -> Self::Response<'req,'d>
+                        where #borrow: 'req, 'd: 'req
                         {
-                            #release
-                            #call((#request_arg #state_arg))
+                            #discard
+                            let (#(#patterns,)*) = (#request_value #state_value);
+                            #(#body)*
                         }
                     }
                 }
             }
             Mode::Task => {
-                let state_arg = state_at.map(|_| quote::quote!(#v_input.1,));
-                let timer_arg =
-                    matches!(input.timer, Timer::Present).then(|| quote::quote!(#v_input.2,));
-                let outer = quote::quote! {
-                    impl<#( #task_lts, )* 'd, #( #params, )* #state_ty>
-                        #ns_core::route::Task<'d, #state> for #name
-                    where #( #bounds, )*
-                    {
-                        type Output = #output;
-                    }
-                    impl<#( #task_lts, )* 'd, #( #params, )* #state_ty>
-                        #ns_fiber::manifold::runtime::TaskRoute<'d, #state> for #name
-                    where #( #bounds, )*
-                    {
-                        #[inline(always)]
-                        fn invoke_task<#inv_req>(
-                            #v_input: (
-                                <Self::Request as #ns_core::route::Own>::Input<'d>,
-                                &#inv_req #state,
-                                #ns_fiber::driver::schedule::clock::timer::Timer<'d>,
-                            ),
-                        ) -> impl #ns_fiber::Fiber<
-                            'd, Output = #ns_core::manifold::task::response::Output<'d, Self, #state>,
-                        > + #inv_req
-                        where 'd: #inv_req
-                        {
-                            #call((#v_input.0, #state_arg #timer_arg))
-                        }
-                    }
-                };
-                let extra_types = &types[usize::from(request)..];
-                let extra = (0..extra_types.len())
-                    .map(|index| generics.local(&format!("arg{index}")))
-                    .collect::<Vec<_>>();
-                fun.sig.inputs = syn::parse_quote!(
-                    (#v_input, #( #extra, )*):
-                        (<<#name as #ns_core::route::Spec>::Request as #ns_core::route::Own>::Input<'d>, #( #extra_types, )*)
-                );
-                if matches!(input.state, State::Generic(_)) {
-                    fun.sig.generics.params.push(syn::parse_quote!(__SarkState));
-                }
-                fun.sig
-                    .generics
-                    .make_where_clause()
-                    .predicates
-                    .push(syn::parse_quote!(#state: 'req));
-                fun.sig.output = syn::parse_quote!(
-                    -> #ns_core::manifold::task::response::Output<'d, #name, #state>
-                );
-                let admitted_request = request.then(|| quote::quote!(#call.1,));
-                let id = if request {
-                    quote::quote!(#call.0)
+                let built = generics.lifetime("__sark_built");
+                let [raw, admitted, state_arg, timer_arg, task, part, error, old, yielded, cx] =
+                    generics.locals([
+                        "__input", "__request", "__state", "__timer", "__build",
+                        "__part", "__error", "__old_build", "__yielded", "__cx",
+                    ]);
+                let [head, id, body_input] =
+                    generics.locals(["__head", "__id", "__body"]);
+                let reject = if implicit {
+                    quote::quote!(::core::convert::Infallible)
                 } else {
-                    quote::quote!(#call)
+                    quote::quote!(#ns_core::route::Reject)
                 };
-                let output_ty = quote::quote!(#ns_core::manifold::task::response::Output);
-                let build = if implicit {
-                    quote::quote!(#v_input.into_parts().0)
-                } else {
-                    let ready = if request {
-                        quote::quote!(#call.into_parts())
-                    } else {
-                        quote::quote!(#call.into_parts().0)
-                    };
-                    let built = generics.lifetime("__sark_built");
-                    let [v_id, v_task, v_error, v_output, v_old, v_yield, v_cx] = generics
-                        .locals(["id", "build", "error", "output", "_build", "yielded", "cx"]);
-                    let own = quote::quote!(<<#name as #ns_core::route::Spec>::Request as #ns_core::route::Own>);
+                let normalize = (!implicit).then(|| {
+                    let own = quote::quote!(<#req as #ns_core::route::Own>);
                     let input_ty = quote::quote!(#ns_core::manifold::task::request::Input);
+                    let build = quote::quote!(#ns_core::route::TaskBuild);
                     let step = quote::quote!(#ns_core::body::Step);
-                    quote::quote!({
-                        let #call = #built: {
-                            let #v_req = match #v_input {
-                                #input_ty::Ready { request: #v_req } => break #built #v_req,
-                                #input_ty::Buffered(#v_req) => #v_req,
-                            };
-                            let #v_id = #v_req.owner().id();
-                            let mut #v_task = match #own::start_task(#v_req) {
-                                ::core::result::Result::Ok(#v_task) => #v_task,
-                                ::core::result::Result::Err(#v_error) =>
-                                    return #output_ty::rejected(#v_id, #own::reject(#v_error)),
+                    quote::quote! {
+                        let #admitted = #built: {
+                            let mut #task = match #raw {
+                                #input_ty::Ready { request: #admitted } =>
+                                    break #built #admitted,
+                                #input_ty::Buffered { head: #head, id: #id, body: #body_input } =>
+                                    match #own::start_task(#head, #id, #body_input) {
+                                        ::core::result::Result::Ok(#task) => #task,
+                                        ::core::result::Result::Err(#error) =>
+                                            return ::core::result::Result::Err(#own::reject(#error)),
+                                    },
                             };
                             loop {
-                                #v_task = match #ns_core::body::Build::step(#v_task, #ns_core::body::DEFAULT_BUILD_STEP_BUDGET) {
-                                    #step::Ready { output: #v_output, .. } => break #built #v_output,
-                                    #step::Failed { build: #v_task, error: #v_error, .. } =>
-                                        return #output_ty::rejected(#v_id, {
-                                            let #v_old = #v_task;
-                                            <#own::TaskBuilder<'d> as #ns_core::route::TaskBuild>::reject(#v_error)
+                                match #build::poll(
+                                    &mut #task,
+                                    #ns_core::body::DEFAULT_BUILD_STEP_BUDGET,
+                                    #ns_core::manifold::stream::Boundary::End,
+                                ) {
+                                    #step::Ready { output: #part, .. } =>
+                                        break #built #build::finish(#task, #part),
+                                    #step::Failed { error: #error, .. } =>
+                                        return ::core::result::Result::Err({
+                                            let #old = #task;
+                                            <#own::TaskBuilder<'d> as #build<'d>>::reject(#error)
                                         }),
-                                    #step::NeedInput { build: #v_task, .. }
-                                    | #step::Pending { build: #v_task, .. } => #v_task,
-                                };
-                                let mut #v_yield = false;
-                                #ns_fiber::abi::poll_fn(move |#v_cx| {
-                                    if #v_yield {
+                                    #step::NeedInput { .. } | #step::Pending { .. } => {}
+                                }
+                                let mut #yielded = false;
+                                #ns_fiber::abi::poll_fn(move |#cx| {
+                                    if #yielded {
                                         ::core::task::Poll::Ready(())
                                     } else {
-                                        #v_yield = true;
-                                        #v_cx.wake();
+                                        #yielded = true;
+                                        #cx.wake();
                                         ::core::task::Poll::Pending
                                     }
                                 }).await;
                             }
                         };
-                        #ready
-                    })
-                };
-                fun.block = Box::new(syn::parse_quote!({
-                    let (#call, #( #extra, )*) = (#build, #( #extra, )*);
-                    #output_ty::response(#id, async {
-                        let (#( #patterns, )*) = (#admitted_request #( #extra, )*);
-                        #body
-                    }.await)
-                }));
-                outer
+                    }
+                });
+                let discard = (!implicit && !request)
+                    .then(|| quote::quote!(::core::mem::drop(#admitted);));
+                let request_value = request.then(|| quote::quote!(#admitted,));
+                let state_value = state_at.map(|_| quote::quote!(#state_arg,));
+                let timer_value =
+                    matches!(input.timer, Timer::Present).then(|| quote::quote!(#timer_arg,));
+                let attrs = &fun.attrs;
+                quote::quote! {
+                    impl<#(#task_lts,)* 'd, #(#params,)* #state_ty>
+                        #ns_fiber::manifold::runtime::TaskRoute<'d, #state> for #name
+                    where #(#bounds,)*
+                    {
+                        type Request = #req;
+                        type Output = #output;
+                        type Reject = #reject;
+
+                        #(#attrs)*
+                        #[inline(always)]
+                        fn invoke_task<'req>(
+                            (#raw, #state_arg, #timer_arg): (
+                                <Self::Request as #ns_core::route::Own>::Input<'d>,
+                                &'req #state,
+                                #ns_fiber::driver::schedule::clock::timer::Timer<'d>,
+                            ),
+                        ) -> impl #ns_fiber::Fiber<'d, Output = ::core::result::Result<
+                            Self::Output, Self::Reject,
+                        >> + 'req
+                        where 'd: 'req
+                        {
+                            #ns_fiber::dope_gen::fiber!('d, crate = #ns_fiber => async move {
+                                #normalize
+                                #discard
+                                ::core::result::Result::Ok(async {
+                                    let (#(#patterns,)*) =
+                                        (#request_value #state_value #timer_value);
+                                    #(#body)*
+                                }.await)
+                            })
+                        }
+                    }
+                }
             }
             Mode::Duplex => {
                 let session = life.session(state_lt, &env.ident.to_string());
                 quote::quote! {
-                    impl<#env, #( #lts: #env, )* #( #params, )*>
+                    impl<#env, #(#lts: #env,)* #(#params,)*>
                         #ns_core::duplex::Route<#env, #state> for #name
-                    where #( #bounds, )* #state: #env, #session: #env
+                    where #(#bounds,)* #state: #env, #session: #env
                     {
+                        type Request = #req;
                         type Session = #session;
+                        #(#method_attrs)*
                         #[inline(always)]
-                        fn open<#inv_req, #inv_d>(
-                            #v_rqst: <Self::Request as #ns_core::route::Project>::View<#inv_req, #inv_d>,
+                        fn open<'req,'d>(
+                            #v_rqst: <Self::Request as #ns_core::route::Project>::View<'req,'d>,
                             #v_state: &#env #state,
                         ) -> Self::Session
-                        where #inv_d: #inv_req + #env, Self::Session: #ns_core::duplex::Session<#inv_d>
+                        where 'd: 'req + #env, Self::Session: #ns_core::duplex::Session<'d>
                         {
-                            #call((#v_rqst, #v_state))
+                            let (#(#patterns,)*) = (#v_rqst, #v_state);
+                            #(#body)*
                         }
                     }
                 }
             }
         };
-        Ok(quote::quote! {
-            #fun
-            #vis use #call::#name;
-            #spec
-            #outer
-            mod #call {
-                #inner_vis struct #name;
-            }
-        })
+        Ok(quote::quote! { #declaration #metadata #success #outer })
     }
 }

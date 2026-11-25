@@ -6,7 +6,6 @@ use crate::{
 pub mod delta;
 pub mod edit;
 pub(in crate::payload::compress::dynamic) mod ring;
-mod search;
 pub(super) mod slot;
 pub(super) mod state;
 mod storage;
@@ -16,7 +15,6 @@ use edit::{
     input::{Input, Insert},
     remove::Remove,
 };
-pub use search::Search;
 pub(in crate::payload::compress::dynamic) use storage::{Memory, Parts, PartsMut, Storage};
 pub use view::View;
 use view::entry::Entry;
@@ -81,7 +79,7 @@ impl Table<mode::Staged> {
             });
         }
         let state = self.storage.state_mut();
-        state.insert.begin(state.entries.tail());
+        state.insert = insert::State::new(state.entries.tail());
         Ok(insert::Name::new(self))
     }
 
@@ -91,11 +89,6 @@ impl Table<mode::Staged> {
 
     pub(in crate::payload::compress::dynamic) fn value(&mut self) -> insert::Value<'_> {
         insert::Value::new(self)
-    }
-
-    pub fn rollback(&mut self) {
-        let state = self.storage.state_mut();
-        state.insert.invalidate(state.entries.tail());
     }
 }
 

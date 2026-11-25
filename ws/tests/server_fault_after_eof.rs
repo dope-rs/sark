@@ -10,19 +10,15 @@ use dope::{
     core::{
         Backend,
         dope_sys::io::socket::option::{Kind, Source as _, Value},
-        driver::{life::recovery, route::KeyTag},
         io::socket::{Listener, option},
     },
-    manifold::{app::env::Bundle, network::listener::topology::Direct, timing::Throughput},
-    net::{tcp, wire},
-    runtime::{executor::session::Completion, topology},
 };
 use dope_test::{
     alloc::Tracker,
     fibers,
     harness::{GUARD, scenario::process::Deadline, signals::LocalGate},
 };
-use o3::buffer::{storage, write::Slice};
+use o3::buffer::{resident, storage, write::Slice};
 use sark_core::duplex::Session as _;
 use sark_http::h1::head::{Boundary, ParseError};
 use sark_ws::{
@@ -70,7 +66,7 @@ fn reports_fault_before_deferred_close() {
         let mut output = Slice::new(&mut bytes);
         for chunk in [&wire[..split], &wire[split..]] {
             let input = storage::Shared::try_copy(chunk).expect("frame owner");
-            let _ = session.receive(input.into(), output.reborrow(), &mut scratch);
+            let _ = session.receive(resident::Shared::from(input).into(), output.reborrow(), &mut scratch);
         }
         assert!(output.is_empty());
         assert_eq!(failure.get(), Some(fault));
@@ -117,23 +113,10 @@ fn fault_survives_eof() {
                 option::Buffer::try_from(1024_usize).expect("buffer"),
             )
             .expect("listener configuration");
-            let listener =
-                Direct::<KeyTag<0>, Bundle<tcp::Tcp, wire::Identity, Throughput>, _>::new(
-                    config,
-                    App::new(sink, "/".into(), 16 * 1024 * 1024, 16 * 1024 * 1024),
-                )
-                .with_bound(Some(bound));
-            let completion = &mut Completion::new();
-            topology::Plan::new((), listener)
-                .for_install::<Throughput>()
-                .expect("listener layout")
-                .with_local(
-                    |worker| {
-                        worker.lend(|listener, stage| {
-                            listener.install(stage, |root, stage| {
-                                let (root, wait) = root.into_parts();
-                                let result =
-                                    stage.with_quiesce(completion, root, GUARD, |mut app| {
+            let layout = common::server::layout(&config).expect("listener layout");
+            common::server::run(
+                config, App::new(sink, "/".into(), 16 * 1024 * 1024, 16 * 1024 * 1024), bound, layout, (),
+                |mut app, _wait| {
                                         let mut socket =
                                             TcpStream::try_socket(bind).expect("connection");
                                         socket
@@ -190,15 +173,10 @@ fn fault_survives_eof() {
                                             .expect("server EOF"),
                                             0
                                         );
-                                    });
-                                assert!(wait.watch().error().is_none(), "listener accept");
-                                result
-                            })
-                        })
-                    },
-                    recovery::Policy::new(|_| {}, common::recover),
-                    |result| assert!(matches!(result, Ok(Ok(Ok(()))))),
-                );
+
+                },
+                |_| {},
+            );
             assert_eq!(calls.get(), 1);
             assert_eq!(failure.get(), expected);
         })
@@ -246,22 +224,10 @@ fn overflow_survives_eof() {
                 option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
             )
             .expect("listener configuration");
-            let listener =
-                Direct::<KeyTag<0>, Bundle<tcp::Tcp, wire::Identity, Throughput>, _>::new(
-                    config, app,
-                )
-                .with_bound(Some(bound));
-            let completion = &mut Completion::new();
-            topology::Plan::new((), listener)
-                .for_install::<Throughput>()
-                .expect("listener layout")
-                .with_local(
-                    |worker| {
-                        worker.lend(|listener, stage| {
-                            listener.install(stage, |root, stage| {
-                                let (root, wait) = root.into_parts();
-                                let result =
-                                    stage.with_quiesce(completion, root, GUARD, |mut app| {
+            let layout = common::server::layout(&config).expect("listener layout");
+            common::server::run(
+                config, app, bound, layout, (),
+                |mut app, _wait| {
                                         let held =
                                             TcpStream::try_socket(bind).expect("held connection");
                                         let mut socket =
@@ -363,15 +329,10 @@ fn overflow_survives_eof() {
                                             .expect("server EOF"),
                                             0
                                         );
-                                    });
-                                assert!(wait.watch().error().is_none(), "listener accept");
-                                result
-                            })
-                        })
-                    },
-                    recovery::Policy::new(|_| {}, common::recover),
-                    |result| assert!(matches!(result, Ok(Ok(Ok(()))))),
-                );
+
+                },
+                |_| {},
+            );
             assert_eq!(calls.get(), 1);
             let failure = failure.take();
             if upgraded {

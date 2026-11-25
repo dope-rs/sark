@@ -18,21 +18,22 @@ pub(super) fn generate(
     let [n_req, n_id] = symbols.locals(["__request", "__sark_id"]);
     let [n_target, n_task] = symbols.locals(["__target", "__task"]);
     let [v_head, v_this] = symbols.locals(["head", "this"]);
-    let g_target = ctx.plan.spec.state_generics.ident("__C");
     use quote::quote;
 
     let ns_core = &paths.core;
-    let ns_fiber = &paths.fiber;
 
     let flat = crate::app::serve::flat::name(ctx.plan.spec, true);
+    let state = ctx.plan.spec.state.ty();
+    let environment = symbols.lifetime("env");
     let f_quotas = local("quotas");
     let fibers = ctx.exec.fibers().iter().copied().map(|(task, fiber)| {
-        let route = task.route();
+        let request = task.route.entry.schema(paths, state, &environment);
+        let own = quote!(<#request as #ns_core::route::Own>);
         let var = task.prepared();
         let slot = task.request();
         let field = syn::Index::from(fiber.slot);
         let kind = task.phase("Future");
-        let admission = task.scheduled_admission(paths, symbols, fiber);
+        let admission = task.scheduled_admission(paths, symbols, fiber, proc_macro2::TokenStream::new());
         let debit = fiber
             .quota
             .map(|index| quote!(#v_this.#f_quotas[#index] -= 1;));
@@ -44,19 +45,16 @@ pub(super) fn generate(
                 let #n_id = #v_this.#f_ids.try_next().map_err(
                     #ns_core::manifold::task::Error::Sequence,
                 )?;
-                let #n_req: <<#route as #ns_core::route::Spec>::Request as #ns_core::route::Own>::Input<'d> =
-                    #v_head.retain().with_id(#n_id).with_body(#n_body).into();
+                let #v_head = <<#request as #ns_core::route::Schema>::Head
+                    as #ns_core::request::raw::Projection<#request>>::retain(#v_head);
+                let #n_req = #own::buffered(#v_head, #n_id, #n_body);
                 let #n_make = #v_this.#f_makers.#field;
                 let #n_task = #n_make((
                     #n_req,
                     *#v_this.#f_state,
-                    <#ns_fiber::manifold::runtime::Prepared<
-                        #g_target,
-                    > as
-                        #ns_fiber::manifold::runtime::Runnable
-                    >::handle(#v_this.#f_time),
+                    *#v_this.#f_time,
                 ));
-                let #n_task = #n_insert.insert((#flat::#kind(#n_task), #n_target));
+                let #n_task = #n_insert.insert((#flat::#kind { future: #n_task, id: #n_id }, #n_target));
                 #debit
                 ::core::result::Result::Ok(
                     #n_task,
@@ -64,15 +62,18 @@ pub(super) fn generate(
             }
         }
     });
+    let has_prepared = ctx.plan.entries.iter()
+        .any(|item| matches!(item.kind, spec::Kind::Fiber | spec::Kind::Duplex));
     let rejected = ctx
         .plan
         .entries
         .iter()
-        .filter(|route| route.kind != spec::Kind::Fiber)
+        .filter(|route| route.kind != spec::Kind::Fiber
+            && (!has_prepared || route.kind == spec::Kind::Duplex))
         .map(|route| {
             let var = &route.prepared;
             quote! {
-                #prep::#var(_) =>
+                #prep::#var(..) =>
                     ::core::result::Result::Err(
                         #ns_core::manifold::task::Error::Unsupported,
                     )
@@ -81,8 +82,11 @@ pub(super) fn generate(
     let arms = fibers
         .chain(rejected)
         .collect::<Vec<proc_macro2::TokenStream>>();
-    quote! {
+    let project = (!ctx.exec.fibers().is_empty()).then(|| quote! {
         let mut #v_this = self.project().#f_core.project();
+    });
+    quote! {
+        #project
         match #n_prep {
             #( #arms, )*
         }

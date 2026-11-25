@@ -39,6 +39,27 @@ pub(super) struct Entry {
     pub(super) mode: Mode,
 }
 
+impl Entry {
+    pub(in crate::app) fn schema(
+        &self,
+        paths: &Paths,
+        state: &syn::Type,
+        environment: &syn::Lifetime,
+    ) -> proc_macro2::TokenStream {
+        let route = &self.route;
+        let core = &paths.core;
+        let fiber = &paths.fiber;
+        match self.mode {
+            Mode::Sync | Mode::Stream { .. } =>
+                quote::quote!(<#route as #core::manifold::Route<#state>>::Request),
+            Mode::Fiber { .. } =>
+                quote::quote!(<#route as #fiber::manifold::runtime::TaskRoute<'d, #state>>::Request),
+            Mode::Duplex =>
+                quote::quote!(<#route as #core::duplex::Route<#environment, #state>>::Request),
+        }
+    }
+}
+
 pub(super) enum State {
     Bound(syn::Type),
     Empty(syn::Type),
@@ -76,11 +97,88 @@ pub(super) enum StateScope {
 }
 
 impl Spec {
+    pub(in crate::app) fn prepared<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a Entry> + Clone,
+    ) -> (syn::Ident, proc_macro2::TokenStream) {
+        let name = if entries.clone().any(|entry|
+            matches!(entry.mode, Mode::Fiber { .. } | Mode::Duplex))
+        {
+            quote::format_ident!("{}Prepared", self.name)
+        } else {
+            quote::format_ident!("{}Head", self.name)
+        };
+        let arguments = self.request_scope(entries).application();
+        let ty = quote::quote!(#name #arguments);
+        (name, ty)
+    }
+
+    pub(in crate::app) fn request_scope<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a Entry>,
+    ) -> types::Generics {
+        let mut scope = self.state_generics.clone();
+        let mut driver = matches!(self.driver, Driver::Present);
+        let mut environment = false;
+        for entry in entries {
+            driver |= matches!(entry.mode, Mode::Fiber { .. });
+            environment |= matches!(entry.mode, Mode::Duplex);
+        }
+        if driver {
+            scope.include([syn::Lifetime::new("'d", proc_macro2::Span::call_site())]);
+        }
+        if environment {
+            scope.include([self.state_generics.lifetime("env")]);
+        }
+        scope
+    }
+
+    pub(in crate::app) fn driver_scope<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a Entry>,
+    ) -> types::Generics {
+        let mut scope = self.request_scope(entries);
+        scope.include([syn::Lifetime::new("'d", proc_macro2::Span::call_site())]);
+        scope
+    }
+
+    pub(in crate::app) fn request_bounds<'a>(
+        &self,
+        paths: &Paths,
+        entries: impl Iterator<Item = &'a Entry>,
+    ) -> proc_macro2::TokenStream {
+        use quote::quote;
+        let core = &paths.core;
+        let fiber = &paths.fiber;
+        let state = self.state.ty();
+        let environment = self.state_generics.lifetime("env");
+        let clauses = &self.state_generics.predicates;
+        let routes = entries.map(|entry| {
+            let route = &entry.route;
+            match &entry.mode {
+                Mode::Sync | Mode::Stream { .. } =>
+                    quote!(#route: #core::manifold::Route<#state>,),
+                Mode::Fiber { body, .. } => {
+                    let request = entry.schema(paths, state, &environment);
+                    let body = super::serve::body_bound(paths, body, &request);
+                    quote!(#route: #fiber::manifold::runtime::TaskRoute<'d, #state>, #body)
+                }
+                Mode::Duplex =>
+                    quote!(#route: #core::duplex::Route<#environment, #state>,),
+            }
+        });
+        quote!(#( #clauses, )* #( #routes )*)
+    }
+
     pub(super) fn bounds(&mut self, paths: &Paths) {
         self.route_bounds = self
             .route_specs
             .iter()
-            .map(|entry| build_route_bound(paths, &self.state_generics, entry, self.state.ty()))
+            .enumerate()
+            .map(|(index, entry)| {
+                let captures = self.route_plan.capture_type(paths, index);
+                build_route_bound(paths, &self.state_generics, entry, self.state.ty(), captures)
+            })
             .collect();
     }
 
@@ -102,14 +200,19 @@ impl Spec {
         let bound = types::Generics::bind_driver(&mut generics);
         let (state, mut driver) = match state_ty {
             Some(state_ty) => {
-                let driver = driver(&state_ty, scope)?;
-                (State::Bound(normalize_state(state_ty, scope)), driver)
+                let lives = types::Lifetimes::new(&state_ty);
+                if lives.driver(matches!(scope, StateScope::Driver))? {
+                    (State::Bound(lives.anonymous("d")), Driver::Present)
+                } else {
+                    let ty = match scope {
+                        StateScope::Driver => state_ty,
+                        StateScope::Router => lives.distinct("__state_data").0,
+                    };
+                    (State::Bound(ty), Driver::Absent)
+                }
             }
             None => (
-                State::Empty(normalize_state(
-                    syn::parse_quote!(#ns_core::manifold::EmptyState),
-                    scope,
-                )),
+                State::Empty(syn::parse2(quote::quote!(#ns_core::manifold::EmptyState))?),
                 Driver::Absent,
             ),
         };
@@ -220,94 +323,95 @@ fn build_route_bound(
     generics: &types::Generics,
     entry: &Entry,
     state_ty: &syn::Type,
+    captures: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    let l_env = generics.lifetime("env");
-    let ns_core = &paths.core;
-    let ns_http = &paths.http;
-    let ns_fiber = &paths.fiber;
-    let ns_h1 = &paths.h1;
     use quote::quote;
+    let [environment, stream] = generics.lives(["env", "stream"]);
+    let core = &paths.core;
+    let http = &paths.http;
+    let h1 = &paths.h1;
     let route = &entry.route;
     let guards = &entry.guards;
-    let request = (!entry.request.any()).then(|| {
-        quote! {
-            <#route as #ns_core::route::Spec>::Request:
-                #ns_core::route::Schema<Error = ::core::convert::Infallible>,
-        }
+    let schema = entry.schema(paths, state_ty, &environment);
+    let request = (!entry.request.any()).then(|| quote! {
+        #schema: #http::request::Fields<Error = ::core::convert::Infallible>,
     });
     let path = if entry.request.path {
         quote! {
-            <<#route as #ns_core::route::Spec>::Request
-                as #ns_core::route::Schema>::RawParams:
-                #ns_core::route::Params,
+            <#schema as #core::route::Schema>::RawParams: #core::route::Params<Captures = #captures>,
         }
     } else {
-        quote! {
-            <#route as #ns_core::route::Spec>::Request:
-                #ns_core::route::Schema<RawParams = ()>,
-        }
+        quote! { #schema: #core::route::Schema<RawParams = ()>, }
     };
-    let header = if entry.request.header {
-        quote!()
-    } else {
-        quote! {
-            <#route as #ns_core::route::Spec>::Request:
-                #ns_core::route::Schema<
-                    Header = #ns_core::route::field::header::Discard
-                >,
-        }
-    };
-    let query = if entry.request.query {
-        quote!()
-    } else {
-        quote! {
-            <#route as #ns_core::route::Spec>::Request:
-                #ns_core::route::Schema<
-                    Query = #ns_core::route::field::query::Discard
-                >,
-        }
-    };
-    let upgrade = entry.upgrade.then(|| {
-        quote! {
-            <#route as #ns_core::duplex::Route<#l_env, #state_ty>>::Session:
-                #ns_h1::route::duplex::WebSocket,
-        }
+    let header = (!entry.request.header).then(|| quote! {
+        #schema: #http::request::Fields<Header = #http::request::Discard>,
     });
-    let (kind, invoke, extra) = match &entry.mode {
-        Mode::Sync => (
-            quote!(#ns_http::payload::response::dispatch::Sync),
-            quote!(),
-            quote!(),
-        ),
-        Mode::Fiber { stream, .. } => (
-            quote!(#ns_fiber::manifold::runtime::NativeFiber),
-            quote!(+ #ns_fiber::manifold::runtime::TaskRoute<'d, #state_ty>),
-            fiber_bound(paths, route, state_ty, *stream),
-        ),
-        Mode::Stream { .. } => (
-            quote!(#ns_http::payload::response::dispatch::Polled),
-            quote!(+ #ns_core::manifold::Route<#state_ty>),
-            quote!(),
-        ),
-        Mode::Duplex => (
-            quote!(#ns_core::duplex::Shape),
-            quote!(+ #ns_core::duplex::Route<#l_env, #state_ty>),
+    let query = (!entry.request.query).then(|| quote! {
+        #schema: #core::route::Schema<Query = #core::route::field::query::Discard>,
+    });
+    let upgrade = entry.upgrade.then(|| quote! {
+        <#route as #core::duplex::Route<#environment, #state_ty>>::Session:
+            #h1::wire::head::websocket::Upgrade,
+    });
+    let invoke = match &entry.mode {
+        Mode::Sync => quote! {
+            for<#stream> #route: #core::manifold::Route<
+                #state_ty,
+                Kind = #http::payload::response::dispatch::Sync,
+                Stream<#stream> = #http::payload::response::dispatch::Never,
+            >,
+        },
+        Mode::Fiber { body, stream, .. } => {
+            let invoke = fiber_bound(paths, route, state_ty, *stream);
+            let body = super::serve::body_bound(paths, body, &schema);
+            quote!(#invoke #body)
+        },
+        Mode::Stream { .. } => {
+            let (_, source) = store_stream(paths, route, state_ty);
             quote! {
-                <#route as #ns_core::duplex::Route<#l_env, #state_ty>>::Session:
-                    #ns_core::duplex::Session<'d>,
-            },
-        ),
+                #route: #core::manifold::Route<
+                    #state_ty, Kind = #http::payload::response::dispatch::Polled,
+                >,
+                #source
+            }
+        },
+        Mode::Duplex => quote! {
+            #route: #core::duplex::Route<#environment, #state_ty>,
+            <#route as #core::duplex::Route<#environment, #state_ty>>::Session:
+                #core::duplex::Session<'d>,
+        },
     };
     quote! {
-        #route: #ns_core::route::Spec<Kind = #kind> #invoke,
+        #invoke
+        <#schema as #core::route::Schema>::Head: #core::request::raw::Read<#schema>,
         #request
         #path
         #header
         #query
-        #( #guards: #ns_core::route::guard::Guard<#state_ty>, )*
+        #( #guards: #core::route::guard::Guard<#state_ty>, )*
         #upgrade
-        #extra
     }
+}
+
+pub(super) fn store_stream(
+    paths: &Paths,
+    route: &syn::TypePath,
+    state: &syn::Type,
+) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+    let ns_core = &paths.core;
+    let ns_fiber = &paths.fiber;
+    let ns_http = &paths.http;
+    let ty = quote::quote!(<#route as #ns_core::manifold::Route<#state>>::Stream<'d>);
+    let bound = quote::quote! {
+        #ty: #ns_fiber::dope_fiber::abi::Stream<
+            'd,
+            Item: ::core::convert::TryInto<
+                #ns_http::payload::response::dispatch::chunk::Chunk<'d>,
+                Error: ::core::fmt::Debug,
+            >,
+        >,
+    };
+    (ty, bound)
 }
 
 pub(super) fn fiber_bound(
@@ -316,61 +420,30 @@ pub(super) fn fiber_bound(
     state: &syn::Type,
     stream: bool,
 ) -> proc_macro2::TokenStream {
-    let ns_core = &paths.core;
-    let ns_fiber = &paths.fiber;
-    let ns_http = &paths.http;
-    let output = quote::quote!(
-        <#route as #ns_core::route::Task<'d, #state>>::Output
-    );
+    let fiber = &paths.fiber;
+    let http = &paths.http;
+    let dispatch = quote::quote!(#http::payload::response::dispatch);
     if stream {
         quote::quote! {
-            #route: #ns_core::route::Task<'d, #state>,
-            #ns_core::manifold::task::response::Stream<'d, #route, #state>:
-                #ns_fiber::dope_fiber::abi::Stream<
+            #route: #fiber::manifold::runtime::TaskRoute<'d, #state>,
+            <<#route as #fiber::manifold::runtime::TaskRoute<'d, #state>>::Output
+                as #dispatch::Response<'d, 'd, #route>>::Stream:
+                #fiber::dope_fiber::abi::Stream<
                     'd,
                     Item: ::core::convert::TryInto<
-                        #ns_http::payload::response::dispatch::chunk::Chunk<'d>,
+                        #dispatch::chunk::Chunk<'d>,
                         Error: ::core::fmt::Debug,
                     >,
                 >,
         }
     } else {
-        quote::quote!(#output: #ns_http::payload::response::dispatch::Complete<'d, 'd>,)
-    }
-}
-
-/// Recognizes `'_` as the driver lifetime.
-/// Named lifetimes belong to the caller; `d` is reserved for the expansion.
-fn driver(ty: &syn::Type, scope: StateScope) -> syn::Result<Driver> {
-    let lives = types::Lifetimes::new(ty);
-    if lives
-        .named()
-        .iter()
-        .any(|lifetime| lifetime.ident.unraw() == "d")
-    {
-        return Err(syn::Error::new_spanned(
-            ty,
-            "write the driver lifetime as `'_`; `d` is reserved for the expansion",
-        ));
-    }
-    if !matches!(scope, StateScope::Driver) {
-        return Ok(Driver::Absent);
-    }
-    match lives.placeholders() {
-        0 => Ok(Driver::Absent),
-        1 => Ok(Driver::Present),
-        _ => Err(syn::Error::new_spanned(
-            ty,
-            "a state type carries at most one elided lifetime: the driver",
-        )),
-    }
-}
-
-/// Maps anonymous state lifetimes to the expansion's driver scope.
-fn normalize_state(ty: syn::Type, scope: StateScope) -> syn::Type {
-    match scope {
-        StateScope::Driver => types::Lifetimes::new(&ty).anonymous("d"),
-        StateScope::Router => types::Lifetimes::new(&ty).distinct("__state_data").0,
+        quote::quote! {
+            #route: #fiber::manifold::runtime::TaskRoute<'d, #state,
+                Output: #dispatch::Response<
+                    'd, 'd, #route, Kind = #dispatch::Sync, Stream = #dispatch::Never,
+                >,
+            >,
+        }
     }
 }
 

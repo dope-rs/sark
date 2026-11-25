@@ -8,7 +8,7 @@ use sark_core::{
     },
 };
 use sark_h2::{
-    conn::{self, event},
+    conn::event,
     server::app,
     stream::Key,
 };
@@ -22,18 +22,21 @@ use crate::{
         egress::{self, draft},
         runtime::{
             Connection, policy,
-            run::drive,
+            run::{drive, Failure},
             state::{self, Store, active},
         },
         service::{self, handler, reply::Reply},
     },
 };
 
-impl<'run, 'r, 'd, X, O, H, F> drive::Driver<'run, X, O, H, F>
+impl<'run, 'r, 'd, X, O, P> drive::Driver<'run, X, O, P>
 where
     O: Copy + Eq + 'd,
     X: policy::Dispatch<'d, O, Target = active::Entry<'r>>,
     X::Timer: drive::Mode<'d>,
+    P: app::Diagnostic<Failure, O>,
+    X::Storage<state::Store<'r, 'd, Handler<X::Call, X::State>, X::Timer>>:
+        state::storage::Storage<'r, 'd, Handler<X::Call, X::State>, X::Timer>,
 {
     pub(super) fn event<E: event::Evidence>(
         &mut self,
@@ -44,8 +47,6 @@ where
         active: &'r active::Signals,
         event: server::Event<Connection<'d, E>>,
     ) -> Result<(), active::Error>
-    where
-        F: FnMut(&mut H, Key, egress::Error<conn::Error>),
     {
         use server::Event;
 
@@ -74,7 +75,7 @@ where
                                     break 'head;
                                 }
                             };
-                            let start = (|| match self.try_start(
+                            let start = match self.try_start(
                                 now,
                                 &mut state.egress,
                                 &mut state.call_deadlines,
@@ -114,7 +115,7 @@ where
                                     vacant.store(call::State::reserved(entry), None);
                                     Err(status)
                                 }
-                            })();
+                            };
                             let (done, output) = match start {
                                 Ok(outcome) => outcome,
                                 Err(status) => {
@@ -213,9 +214,7 @@ where
         data: event::DataPayload<resident::Shared<'d>>,
         boundary: Boundary,
         entry: active::Entry<'r>,
-    ) where
-        F: FnMut(&mut H, Key, egress::Error<conn::Error>),
-    {
+    ) {
         let stream = entry.key();
         let data = message::DataChunk::new(data);
         let input = self.limits.input();
@@ -249,9 +248,7 @@ where
         conn: &mut Connection<'d, E>,
         turn: &mut app::Turn<'_, '_, '_, 'd, O>,
         entry: active::Entry<'r>,
-    ) where
-        F: FnMut(&mut H, Key, egress::Error<conn::Error>),
-    {
+    ) {
         let stream = entry.key();
         let input = self.limits.input();
         let step = match state
@@ -264,23 +261,15 @@ where
                 return;
             }
         };
-        match step {
-            input::Turn::Frame(frame) => {
-                self.dispatch(state, conn, frame, entry);
-            }
-            input::Turn::Pending => entry.app(),
-            input::Turn::Complete => {
-                self.finish(state, conn, turn, entry);
-            }
-            input::Turn::Incomplete => {
-                self.fail(
-                    state,
-                    conn,
-                    crate::Status::from(message::Error::Incomplete),
-                    entry,
-                );
-            }
-            input::Turn::Idle => {}
+        let result = match step {
+            input::Turn::Frame(frame) => self.dispatch(state, conn, frame, entry),
+            input::Turn::Pending => { entry.app(); Ok(()) }
+            input::Turn::Complete => self.finish(state, conn, turn, entry),
+            input::Turn::Incomplete => Err(crate::Status::from(message::Error::Incomplete)),
+            input::Turn::Idle => Ok(()),
+        };
+        if let Err(status) = result {
+            self.fail(state, conn, status, entry);
         }
     }
 
@@ -290,46 +279,29 @@ where
         conn: &mut Connection<'d, E>,
         frame: message::Frame<resident::Shared<'d>>,
         entry: active::Entry<'r>,
-    ) where
-        F: FnMut(&mut H, Key, egress::Error<conn::Error>),
-    {
+    ) -> Result<(), crate::Status> {
         let stream = entry.key();
         let bytes = frame.len() + message::HEADER_LEN;
-        let result = (|| {
-            let draft = draft::Draft::try_new(&mut state.egress, stream)?;
-            let (call, output) = state
-                .calls
-                .output(stream)
-                .ok_or_else(|| crate::Status::new(crate::Code::Internal, Reason::CallState))?;
-            let mut reply = Reply::with_writer(draft);
-            let mut cx = service::Stream::new(stream.id());
-            let rearm = self
-                .exec
-                .message(self.owner, entry, call, &mut cx, frame, &mut reply);
-            let done = reply.is_finished();
-            state.calls.reply(reply)?;
-            Ok((done, rearm, output))
-        })();
-        let (done, rearm, output) = match result {
-            Ok(outcome) => outcome,
-            Err(status) => {
-                self.fail(state, conn, status, entry);
-                return;
-            }
+        let draft = draft::Draft::try_new(&mut state.egress, stream)?;
+        let Some((call, output)) = state.calls.output(stream) else {
+            return Err(crate::Status::new(crate::Code::Internal, Reason::CallState));
         };
+        let mut reply = Reply::with_writer(draft);
+        let mut cx = service::Stream::new(stream.id());
+        let rearm = self.exec.message(self.owner, entry, call, &mut cx, frame, &mut reply);
+        let done = reply.is_finished();
+        state.calls.reply(reply)?;
         if let Err(error) = state.calls.release_live(stream, bytes) {
-            self.fail(state, conn, error.status(), entry);
-            return;
+            return Err(error.status());
         }
         match (done, output) {
-            (true, _) => {
-                self.complete(state, conn, entry);
-            }
+            (true, _) => self.complete(state, conn, entry),
             (false, handler::Production::Ready) => entry.output(),
             (false, handler::Production::Idle) => {}
         }
         if matches!(rearm, policy::Rearm::Read) && !done {
             Self::rearm(state, entry);
         }
+        Ok(())
     }
 }

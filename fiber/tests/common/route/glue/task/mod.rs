@@ -64,8 +64,8 @@ pub const CASES: [(&[u8], &[u8]); 3] = [
     ),
 ];
 
-#[sark::handler(pub)]
-async fn reply<'a, 'b>(request: ModeRequest, state: &State<'a, 'b>) -> Outcome<'a, 'b> {
+#[sark::handler]
+pub async fn reply<'a, 'b>(request: ModeRequest, state: &State<'a, 'b>) -> Outcome<'a, 'b> {
     let mut body = Body {
         first: state.first,
         second: state.second,

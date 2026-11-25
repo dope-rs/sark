@@ -15,18 +15,15 @@ use common::{
     },
     server::{self, MAX_CONNECTIONS, Plan, peer::Receive as _, try_serve},
 };
-use dope::{
-    core::{
-        self, BranchError,
-        driver::{
-            route::{FrameworkTag, Tag, kind},
-            settings::errors::Claim,
-            storage::With,
-        },
-    },
-    net::wire::{self, domain},
-    runtime::{executor::session, topology},
-};
+use dope::core;
+use dope::core::BranchError;
+use dope::core::driver::route::{FrameworkTag, Tag, kind};
+use dope::core::driver::settings::errors::Claim;
+use dope::core::driver::storage::With;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::domain;
+use dope::runtime::executor::session;
+use dope::runtime::topology;
 use dope_test::{
     harness::{peer::Error as PeerError, server::Pair},
     reclaim,
@@ -177,7 +174,7 @@ fn head_deadline_distinguishes_stalled_and_complete_requests() {
 
                 for parts in [
                     &[b"GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".as_slice()][..],
-                    &[b"GET /hello HTTP/1.1\r\n".as_slice(), b"Host: x\r\n", b"Connection: close\r\n\r\n"],
+                    &[b"GET /hel".as_slice(), b"lo HTTP/1.1\r\n", b"Host: x\r\nConnection: close\r\n\r\n"],
                 ] {
                     let mut peer = TcpStream::connect(bind).expect("complete head peer");
                     peer.set_read_timeout(Some(Duration::from_secs(2))).expect("read deadline");

@@ -125,9 +125,6 @@ impl<R: crate::Role> Registry<R> {
     }
 
     pub(crate) fn adjust_send(&mut self, delta: i32) -> Result<(), flow::Adjust> {
-        if self.store.active_len() == 0 {
-            return Ok(());
-        }
         for index in 0..self.store.capacity() {
             let Some(wake) = Plane::new(self).at(index as u32) else {
                 continue;

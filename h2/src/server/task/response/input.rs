@@ -6,8 +6,8 @@ use sark_core::{
     body,
     decode::{exec, request},
     duplex::{self, input, machine},
+    manifold::stream::Boundary,
 };
-use sark_http::payload::owned;
 
 use crate::{conn::event, frame::numbers, server::payload};
 
@@ -15,8 +15,10 @@ type Admitted<'d, P> =
     request::Admitted<exec::Duplex, P, Option<segments::Chain<resident::Shared<'d>>>>;
 type Body<'d, P> = request::Body<Admitted<'d, P>>;
 
-#[repr(transparent)]
-pub(in crate::server::task) struct Request<'d, P>(Body<'d, P>);
+pub(in crate::server::task) struct Request<'d, P> {
+    request: Admitted<'d, P>,
+    boundary: Boundary,
+}
 
 pub(in crate::server::task) enum Error {
     Input(payload::Error),
@@ -35,73 +37,48 @@ impl Error {
 }
 
 impl<'d, P> Request<'d, P> {
-    pub(in crate::server::task) const fn open(req: Admitted<'d, P>) -> Self {
-        Self(request::Body::Open(req))
+    pub(in crate::server::task) const fn open(request: Admitted<'d, P>) -> Self {
+        Self { request, boundary: Boundary::More }
     }
 
-    pub(in crate::server::task) const fn finished(req: Admitted<'d, P>) -> Self {
-        Self(request::Body::Finished(req))
+    pub(in crate::server::task) const fn finished(request: Admitted<'d, P>) -> Self {
+        Self { request, boundary: Boundary::End }
     }
 
     pub(super) fn append(
         &mut self,
         data: event::DataPayload<resident::Shared<'d>>,
     ) -> Result<(), mem::Rejected<event::DataPayload<resident::Shared<'d>>, payload::Error>> {
-        let req = match &mut self.0 {
-            request::Body::Open(req) => req,
-            request::Body::Finished(_) => {
-                return Err(mem::Rejected::new(
-                    data,
-                    payload::Error::Body(body::Error::InputFinished),
-                ));
-            }
-        };
-        data.try_append(req.body_mut()).map_err(|rejected| {
+        if matches!(self.boundary, Boundary::End) {
+            return Err(mem::Rejected::new(data, payload::Error::Body(body::Error::InputFinished)));
+        }
+        data.try_append(self.request.body_mut()).map_err(|rejected| {
             let (input, error) = rejected.into_parts();
             mem::Rejected::new(input, payload::Error::Segments(error))
         })
     }
 
-    pub(super) fn try_finish(self) -> Result<Self, mem::Rejected<Self, payload::Error>> {
-        match self.0 {
-            request::Body::Open(req) => Ok(Self(request::Body::Finished(req))),
-            request::Body::Finished(req) => Err(mem::Rejected::new(
-                Self(request::Body::Finished(req)),
-                payload::Error::Body(body::Error::InputFinished),
-            )),
+    pub(super) fn try_finish(&mut self) -> Result<(), payload::Error> {
+        match self.boundary {
+            Boundary::More => { self.boundary = Boundary::End; Ok(()) }
+            Boundary::End => Err(payload::Error::Body(body::Error::InputFinished)),
         }
     }
 
     pub(super) fn try_end(
-        self,
+        &mut self,
         data: event::DataPayload<resident::Shared<'d>>,
-    ) -> Result<
-        Self,
-        (
-            mem::Rejected<event::DataPayload<resident::Shared<'d>>, payload::Error>,
-            Self,
-        ),
-    > {
-        match self.0 {
-            request::Body::Open(mut req) => {
-                let result = data.try_append(req.body_mut()).map_err(|rejected| {
-                    let (input, error) = rejected.into_parts();
-                    mem::Rejected::new(input, payload::Error::Segments(error))
-                });
-                match result {
-                    Ok(()) => Ok(Self(request::Body::Finished(req))),
-                    Err(fail) => Err((fail, Self(request::Body::Open(req)))),
-                }
-            }
-            request::Body::Finished(req) => Err((
-                mem::Rejected::new(data, payload::Error::Body(body::Error::InputFinished)),
-                Self(request::Body::Finished(req)),
-            )),
-        }
+    ) -> Result<(), mem::Rejected<event::DataPayload<resident::Shared<'d>>, payload::Error>> {
+        self.append(data)?;
+        self.boundary = Boundary::End;
+        Ok(())
     }
 
     pub(super) fn into_body(self) -> Body<'d, P> {
-        self.0
+        match self.boundary {
+            Boundary::More => request::Body::Open(self.request),
+            Boundary::End => request::Body::Finished(self.request),
+        }
     }
 }
 
@@ -143,7 +120,7 @@ impl<'d> input::Buf<'d> for Buf<'d> {
             return input::Take::Empty;
         }
         input::Take::Item {
-            input: owned::Segments::from(source),
+            input: source.into_shape(),
             receipt: (),
         }
     }

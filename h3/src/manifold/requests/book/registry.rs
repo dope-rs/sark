@@ -1,6 +1,5 @@
 //! Canonical generational identity registry for one connection-local book.
 
-use crate::manifold::owners;
 use sark_core::manifold::task::app;
 
 use o3::depot::arena::hash::errors;
@@ -14,7 +13,7 @@ use crate::manifold::{
     },
 };
 
-impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Book<'d, A, M> {
+impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Book<'d, A, M> {
     pub(in crate::manifold) fn resolve(
         &mut self,
         ident: requests::Identity,

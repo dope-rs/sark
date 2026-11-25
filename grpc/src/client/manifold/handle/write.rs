@@ -1,69 +1,55 @@
-use std::{pin, task};
-
+use std::task;
 use dope::core::driver::{route::Identity, schedule::ready::wake::queue};
 use dope_fiber::{abi, context};
-use o3::{base::cell::region, depot::queue::resident::Fixed};
+use o3::depot::queue::resident::Fixed;
 
-use crate::client::manifold::{error, handle};
+use crate::client::manifold::{error, handle, ops::{cancels, send}};
 
-pub(super) struct Write<'app, 'life, 'e, 'd: 'app, P: ?Sized + 'app, ID: Identity> {
-    scope: Option<handle::Scope<'app, 'life, 'e, 'd, P, ID>>,
-    slot: queue::Registration<'life, 'd, Fixed<1>>,
+#[pin_project::pin_project(PinnedDrop)]
+pub(super) struct Write<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, U, D: crate::Codec, ID: Identity> {
+    pub(super) scope: Option<handle::Scope<'app, 'life, 'd, P, ID>>,
+    pub(super) stream: &'a mut Option<cancels::Registered<U>>,
+    pub(super) codec: D,
+    pub(super) message: &'a D::Encode,
+    pub(super) slot: queue::Registration<'life, 'd, Fixed<1>>,
 }
 
-impl<'app, 'life, 'e, 'd: 'app, P: ?Sized + 'app, ID: Identity> Drop
-    for Write<'app, 'life, 'e, 'd, P, ID>
+#[pin_project::pinned_drop]
+impl<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, U, D: crate::Codec, ID: Identity> PinnedDrop
+    for Write<'a, 'app, 'life, 'd, P, U, D, ID>
 {
-    fn drop(&mut self) {
-        if let Some(scope) = self.scope {
-            scope.port.shared.sender_waiters.cancel(&mut self.slot);
+    fn drop(self: std::pin::Pin<&mut Self>) {
+        let this = self.project();
+        if let Some(scope) = this.scope {
+            scope.port.shared.sender_waiters.cancel(this.slot);
         }
     }
 }
 
-impl<'app, 'life, 'e, 'd: 'app, P: ?Sized + 'app, ID: Identity> Write<'app, 'life, 'e, 'd, P, ID> {
-    pub(super) fn send<'a, S: 'a>(
-        scope: handle::Scope<'app, 'life, 'e, 'd, P, ID>,
-        stream: &'a mut Option<S>,
-        mut consumed: impl FnMut() -> error::Error + 'a,
-        mut write: impl FnMut(
-            &mut region::Token<region::Identity<'d, 1>>,
-            handle::Scope<'app, 'life, 'e, 'd, P, ID>,
-            &mut S,
-        ) -> Result<Option<()>, error::Error>
-        + 'a,
-    ) -> impl abi::Fiber<'d, Output = Result<(), error::Error>> + 'a
-    where
-        Self: 'a,
-        'd: 'a,
-    {
-        let mut sender = Self {
-            scope: Some(scope),
-            slot: queue::Registration::new(),
+impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, U: send::Upload<'d>, D: crate::Codec, ID: Identity>
+    abi::Fiber<'d> for Write<'_, 'app, 'life, 'd, P, U, D, ID>
+{
+    type Output = Result<(), error::Error>;
+
+    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+        let (this, mut context) = call.into_parts();
+        let this = this.project();
+        let Some(owner) = this.scope.as_ref() else {
+            return task::Poll::Pending;
         };
-        abi::poll_fn(
-            move |mut context: pin::Pin<&mut context::Context<'_, 'd>>| {
-                let sender = &mut sender;
-                let Some(owner) = sender.scope else {
-                    return task::Poll::Pending;
-                };
-                let wake = context.as_ref().completion();
-                let mut driver = context.as_mut().driver();
-                let token = driver.state_token();
-                let result = match stream.as_mut() {
-                    Some(stream) => {
-                        handle::poll_sender(owner.port, &wake, &mut sender.slot, || {
-                            write(token, owner, stream)
-                        })
-                    }
-                    None => task::Poll::Ready(Err(consumed())),
-                };
-                if result.is_ready() {
-                    sender.slot.clear();
-                    sender.scope = None;
-                }
-                result
-            },
-        )
+        let wake = context.as_ref().completion();
+        let mut driver = context.as_mut().driver();
+        let result = match this.stream.as_mut() {
+            Some(stream) => handle::poll_sender(
+                owner.port, &wake, this.slot,
+                owner.try_send(driver.state_token(), stream, this.codec, this.message),
+            ),
+            None => task::Poll::Ready(Err(U::consumed())),
+        };
+        if result.is_ready() {
+            this.slot.clear();
+            *this.scope = None;
+        }
+        result
     }
 }

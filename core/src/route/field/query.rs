@@ -1,122 +1,93 @@
 use core::{mem, ops};
 
-use sark_http::{field::scan::Match, request::span};
+use crate::{
+    request::{field, path},
+    route::Schema,
+};
+pub use sark_http::request::{
+    RangeError as Error,
+    query::{Entries, Entry},
+};
 
-use crate::{request::field, route::Schema};
-
-pub use crate::request::path::Error;
-
-/// A query range admitted once against its immutable request storage.
-pub struct Entries<'a> {
-    rest: &'a [u8],
-    start: usize,
-}
-
-impl<'a> Entries<'a> {
-    pub fn try_new(raw: &'a [u8], range: ops::Range<usize>) -> Result<Self, Error> {
-        let start = range.start;
-        let rest = crate::request::path::Target::new(raw).get(range)?;
-        Ok(Self { rest, start })
+pub fn value<T: field::Path, const WIRE: bool>(entry: &Entry<'_, WIRE>) -> Result<T, field::Error> {
+    let (bytes, start) = entry.value();
+    // A nonempty wire field starts below its owner's u32 end. An empty final
+    // value can begin exactly at that end, which has no packed Span.
+    if !WIRE || bytes.is_empty() {
+        entry.try_span().map_err(field::Error::Span)?;
     }
-}
-
-/// Exact name and value slices retaining their original request offsets.
-pub struct Entry<'a> {
-    name: &'a [u8],
-    value: &'a [u8],
-    start: usize,
-    offset: usize,
-}
-
-impl<'a> Entry<'a> {
-    pub const fn name(&self) -> &'a [u8] {
-        self.name
-    }
-
-    pub const fn name_range(&self) -> ops::Range<usize> {
-        self.start..self.start + self.name.len()
-    }
-
-    pub fn try_span(&self) -> Result<span::Span, span::Error> {
-        span::Span::checked(self.offset, self.value.len())
-    }
-
-    pub fn try_value(&self) -> Result<field::SliceValue<'a>, field::Error> {
-        field::SliceValue::try_slice(self.value, self.offset)
-    }
-}
-
-impl<'a> Iterator for Entries<'a> {
-    type Item = Entry<'a>;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        while !self.rest.is_empty() {
-            let start = self.start;
-            let (name, value, rest, offset) = match Match::find2(b'=', b'&', self.rest) {
-                Some(found) if found.byte() == b'=' => {
-                    let tail = found.suffix();
-                    let (value, rest) = Match::find(b'&', tail).map_or_else(
-                        || tail.split_at(tail.len()),
-                        |end| (end.prefix(), end.suffix()),
-                    );
-                    (found.prefix(), value, rest, start + found.end().get())
-                }
-                Some(found) => {
-                    let name = found.prefix();
-                    let (_, value) = name.split_at(name.len());
-                    (name, value, found.suffix(), start + name.len())
-                }
-                None => {
-                    let (name, value) = self.rest.split_at(self.rest.len());
-                    (name, value, value, start + name.len())
-                }
-            };
-            self.start += self.rest.len() - rest.len();
-            self.rest = rest;
-            if start == offset {
-                continue;
-            }
-            return Some(Entry {
-                name,
-                value,
-                start,
-                offset,
-            });
-        }
-        None
-    }
-}
-
-pub struct Input<'a, R: Schema> {
-    headers: &'a mut R::RawHeaders,
-    bytes: &'a [u8],
-    range: ops::Range<usize>,
-}
-
-impl<'a, R: Schema> Input<'a, R> {
-    pub fn new(headers: &'a mut R::RawHeaders, bytes: &'a [u8], range: ops::Range<usize>) -> Self {
-        Self {
-            headers,
-            bytes,
-            range,
-        }
-    }
-
-    pub fn into_parts(self) -> (&'a mut R::RawHeaders, &'a [u8], ops::Range<usize>) {
-        (self.headers, self.bytes, self.range)
-    }
+    T::parse(path::Capture::new(bytes, start))
 }
 
 pub trait Fields<R: Schema> {
-    fn parse(input: Input<'_, R>) -> Result<(), R::Error>;
+    type Input<L, V>;
+    const READ: bool = true;
+
+    fn parse_input<const MAX: usize>(
+        headers: &mut R::RawHeaders,
+        input: &Self::Input<
+            sark_http::h1::head::line::Owned<MAX>,
+            sark_http::h1::head::line::Parts,
+        >,
+    ) -> Result<(), R::Error>;
+
+    fn parse_line(
+        headers: &mut R::RawHeaders,
+        line: &sark_http::h1::head::line::Request<'_>,
+    ) -> Result<(), R::Error> {
+        if Self::READ && let Some(entries) = line.query() {
+            Self::parse(headers, entries)?;
+        }
+        Ok(())
+    }
+
+    fn set<const WIRE: bool>(
+        headers: &mut R::RawHeaders,
+        entry: Entry<'_, WIRE>,
+    ) -> Result<(), R::Error>;
+
+    fn parse<const WIRE: bool>(
+        headers: &mut R::RawHeaders,
+        entries: Entries<'_, WIRE>,
+    ) -> Result<(), R::Error> {
+        if Self::READ {
+            for entry in entries {
+                Self::set(headers, entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn try_range(
+        headers: &mut R::RawHeaders,
+        bytes: &[u8],
+        range: ops::Range<usize>,
+    ) -> Result<(), R::Error>
+    where
+        R::Error: From<Error>,
+    {
+        if Self::READ {
+            Self::parse(headers, Entries::try_new(bytes, range)?)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
 pub enum Discard {}
 
 impl<R: Schema<Query = Self>> Fields<R> for Discard {
-    fn parse(_: Input<'_, R>) -> Result<(), R::Error> {
+    type Input<L, V> = V;
+    const READ: bool = false;
+
+    fn parse_input<const MAX: usize>(
+        _: &mut R::RawHeaders,
+        _: &sark_http::h1::head::line::Parts,
+    ) -> Result<(), R::Error> {
+        Ok(())
+    }
+
+    fn set<const WIRE: bool>(_: &mut R::RawHeaders, _: Entry<'_, WIRE>) -> Result<(), R::Error> {
         Ok(())
     }
 }

@@ -51,3 +51,10 @@ pub const INVALID: [(&str, Error); 4] = [
         },
     ),
 ];
+
+pub fn fields(location: Option<&[u8]>) -> Vec<u8> {
+    match location {
+        Some(value) => [b"Location: ".as_slice(), value, b"\r\n"].concat(),
+        None => Vec::new(),
+    }
+}

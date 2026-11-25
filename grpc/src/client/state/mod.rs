@@ -1,7 +1,8 @@
+use o3::{buffer::pool, depot::raw::Arena};
+
 use sark_core::{
     life::session,
     manifold::{
-        client::{Connection, domain::Plan, event::Reset, io::Write as _},
         schedule,
         stream::Boundary,
     },
@@ -9,107 +10,57 @@ use sark_core::{
 use sark_h2::{conn, stream};
 
 use crate::{
-    Reason,
     client::{
         call,
         receive::{self, policies},
         session::Create,
     },
-    metadata,
     protocol::{request, section},
 };
 
 pub(super) mod calls;
 pub(crate) mod output;
 pub(in crate::client) mod plan;
-mod ticket;
+pub(super) mod ticket;
 
-pub(super) struct State<P, C>
+pub(in crate::client) type Connection<C> = conn::machine::Connection<sark_h2::ClientRole, section::Plan, C>;
+
+pub(super) struct State<C>
 where
     C: session::Storage,
-    P: Plan<C, Connection: Connection<Error = conn::Error>>,
 {
     pub(in crate::client) scheme: request::Scheme,
-    pub(super) connection: P::Connection,
-    pub(super) calls: calls::Store<P, C>,
-    pub(super) egress: output::Output,
-    pub(super) ingress: receive::Assembler<P, C>,
+    pub(super) connection: crate::client::state::Connection<C>,
+    pub(super) calls: calls::Store<C>,
+    pub(super) egress: pool::Pool,
+    pub(super) ingress: receive::Assembler<C>,
 }
 
-pub(super) struct Started<K, T> {
-    pub(super) stream: K,
-    pub(super) completion: T,
-}
-
-impl<P, C> State<P, C>
+impl<C> State<C>
 where
     C: session::Storage,
-    P: Plan<
-            C,
-            Key = stream::Key,
-            Fields = section::Owner,
-            Selection = (),
-            Connection: Connection<Error = conn::Error>,
-        >,
 {
     pub(super) fn try_new(
-        plan: plan::Plan<P>,
-        conn: P::Connection,
-    ) -> Result<Self, Create<P::Build, P::Storage>> {
+        plan: plan::Plan,
+        conn: crate::client::state::Connection<C>,
+    ) -> Result<Self, Create> {
         let limits = plan.limits;
         Ok(Self {
             scheme: plan.scheme,
             connection: conn,
-            calls: calls::Store::try_new(
-                limits.call_count(),
-                limits.output().owner_count(),
-                limits.bytes(),
-            )
-            .map_err(|error| match error {
-                calls::Build::Domain(error) => Create::CallDomain(error),
-                calls::Build::Requests(error) => Create::CallRequests(error),
-            })?,
-            egress: output::Output::try_new(limits).map_err(Create::Output)?,
+            calls: calls::Store {
+                records: schedule::Runtime::try_bounded(limits.call_count(), limits.call_count())
+                    .map_err(Create::CallDomain)?,
+                requests: Arena::try_new(limits.output().owner_count().get())
+                    .map_err(Create::CallRequests)?,
+                max_message_len: limits.bytes(),
+            },
+            egress: pool::Pool::try_from(limits.layout()).map_err(Create::Output)?,
             ingress: receive::Assembler::try_new(limits).map_err(Create::Ingress)?,
         })
     }
 
-    pub(super) fn start_reply<T>(
-        &mut self,
-        path: &[u8],
-        peer: Option<&[u8]>,
-        metadata: &metadata::Metadata,
-    ) -> Result<Started<P::Key, T>, crate::Status>
-    where
-        T: ticket::Ticket<P, C>,
-    {
-        if self.ingress.closed {
-            return Err(crate::Status::new(
-                crate::Code::Unavailable,
-                Reason::ConnectionDraining,
-            ));
-        }
-        let headers = request::Fields::new(path, peer, metadata)?.with_scheme(self.scheme);
-        let (key, target) = T::reserve(&mut self.ingress)?;
-        let stream = match self.connection.start(headers, Boundary::More) {
-            Ok(stream) => stream,
-            Err(error) => {
-                self.release(target);
-                return Err(crate::Status::from(error));
-            }
-        };
-        if let Err(error) = self.calls.insert(stream, target) {
-            let reset = self.connection.reset(stream, Reset::Refused);
-            self.release(target);
-            return Err(crate::Status::insert(error, reset));
-        }
-        Ok(Started {
-            stream,
-            completion: key,
-        })
-    }
-
-    fn release(&mut self, target: calls::Target) {
+    pub(super) fn release(&mut self, target: calls::Target) {
         match target {
             calls::Target::Unary(key) => {
                 self.ingress.cancel_unary(key);
@@ -120,10 +71,10 @@ where
         }
     }
 
-    pub(super) fn poll_unary<R: policies::Policy<P, C>>(
+    pub(super) fn poll_unary<R: policies::Policy>(
         &mut self,
         key: receive::UnaryKey,
-        policy: &mut R,
+        policy: &R,
     ) -> Result<receive::Progress<receive::UnaryResult<C>>, crate::Status> {
         let result = match self.ingress.poll_unary(key)? {
             receive::Progress::Ready(result) => result,
@@ -133,21 +84,21 @@ where
         Ok(receive::Progress::Ready(result?))
     }
 
-    pub(super) fn cancel_unary<R: policies::Policy<P, C>>(
+    pub(super) fn cancel_unary<R: policies::Policy>(
         &mut self,
-        stream: P::Key,
+        stream: stream::Key,
         key: receive::UnaryKey,
-        policy: &mut R,
+        policy: &R,
     ) {
         if self.cancel(stream, policy).is_none() {
             self.ingress.cancel_unary(key);
         }
     }
 
-    pub(super) fn poll_stream<R: policies::Policy<P, C>>(
+    pub(super) fn poll_stream<R: policies::Policy>(
         &mut self,
         key: receive::StreamKey,
-        policy: &mut R,
+        policy: &R,
     ) -> Result<receive::Progress<receive::Response<C>>, crate::Status> {
         match self.ingress.poll_stream(key)? {
             receive::Progress::Ready(result) => {
@@ -161,154 +112,83 @@ where
         }
     }
 
-    pub(super) fn cancel_feed<R: policies::Policy<P, C>>(
+    pub(super) fn cancel_feed<R: policies::Policy>(
         &mut self,
-        stream: P::Key,
+        stream: stream::Key,
         key: receive::StreamKey,
-        policy: &mut R,
+        policy: &R,
     ) {
         if self.cancel(stream, policy).is_none() {
             self.ingress.cancel_feed(key);
         }
     }
 
-    pub(super) fn drive<R: policies::Policy<P, C>>(
+    pub(super) fn drive<R: policies::Policy>(
         &mut self,
         before: usize,
-        policy: &mut R,
+        policy: &R,
     ) -> Result<schedule::Report, crate::Status> {
-        let egress = if self.connection.outbound_len() < before {
+        let egress = if self.connection.output().len() < before {
             schedule::Egress::Released
         } else {
             schedule::Egress::Unchanged
         };
-        self.calls
-            .drive(&mut self.connection, egress, &mut |record| {
-                let _ = policy.cancel(&mut self.ingress, record.response);
-            })
+        self.calls.drive(&mut self.connection, egress, &mut self.ingress, policy)
     }
 
-    pub(super) fn drive_ingress<R: policies::Policy<P, C>>(
+    pub(super) fn drive_ingress<R: policies::Policy>(
         &mut self,
         result: Result<(), conn::Error>,
-        policy: &mut R,
+        policy: &R,
     ) -> Result<(), crate::Status> {
         self.ingress.drive(
             &mut self.connection,
             &mut self.calls,
-            &mut self.egress,
             result,
             policy,
         )
     }
 
-    pub(super) fn refill<R: policies::Policy<P, C>>(&mut self, policy: &mut R) {
+    pub(super) fn refill<R: policies::Policy>(&mut self, policy: &R) {
         self.ingress.refill(
             &mut self.connection,
             &mut self.calls,
-            &mut self.egress,
             policy,
         );
     }
 
-    pub(super) fn cancel<R: policies::Policy<P, C>>(
+    pub(super) fn cancel<R: policies::Policy>(
         &mut self,
-        stream: P::Key,
-        policy: &mut R,
+        stream: stream::Key,
+        policy: &R,
     ) -> Option<calls::Target> {
         self.ingress.discard(stream);
-        let record = self
-            .egress
-            .cancel(&mut self.calls, &mut self.connection, stream)?;
-        policy.cancel(&mut self.ingress, record.response)
+        let record = self.calls.cancel(&mut self.connection, stream)?;
+        self.ingress.cancel(record.response, policy)
     }
 
-    pub(super) fn send_bytes<R: policies::Policy<P, C>>(
+    pub(super) fn send<D: crate::Codec, R: policies::Policy>(
         &mut self,
-        stream: P::Key,
-        payload: &[u8],
-        boundary: Boundary,
-        policy: &mut R,
-    ) -> Result<(), crate::Status> {
-        let result = self.egress.send_bytes(
-            &mut self.calls,
-            &mut self.connection,
-            stream,
-            payload,
-            boundary,
-            &mut |record| {
-                let _ = policy.cancel(&mut self.ingress, record.response);
-            },
-        );
-        result.inspect_err(|_| {
-            let _ = self.cancel(stream, policy);
-        })
-    }
-
-    pub(super) fn start_single<
-        T: ticket::Ticket<P, C>,
-        D: crate::Codec,
-        R: policies::Policy<P, C>,
-    >(
-        &mut self,
-        path: &[u8],
-        peer: Option<&[u8]>,
-        metadata: &metadata::Metadata,
+        stream: stream::Key,
         codec: &mut D,
         message: &D::Encode,
-        policy: &mut R,
-    ) -> call::Admission<Started<P::Key, T>> {
-        let payload = match self.egress.reserve(codec, message) {
-            call::Admission::Ready(request) => request,
-            call::Admission::Pending => return call::Admission::Pending,
-            call::Admission::Rejected(status) => {
-                return call::Admission::Rejected(status);
-            }
-        };
-        let started = match self.start_reply::<T>(path, peer, metadata) {
-            Ok(started) => started,
-            Err(status) => return call::Admission::Rejected(status),
-        };
-        let result = self.egress.send(
-            &mut self.calls,
-            &mut self.connection,
-            started.stream,
-            payload,
-            Boundary::End,
-            &mut |record| {
-                let _ = policy.cancel(&mut self.ingress, record.response);
-            },
-        );
-        if let Err(status) = result {
-            let _ = self.cancel(started.stream, policy);
-            return call::Admission::Rejected(status);
-        }
-        call::Admission::Ready(started)
-    }
-
-    pub(super) fn send<D: crate::Codec, R: policies::Policy<P, C>>(
-        &mut self,
-        stream: P::Key,
-        codec: &mut D,
-        message: &D::Encode,
-        policy: &mut R,
+        policy: &R,
     ) -> call::Admission<()> {
-        let payload = match self.egress.reserve(codec, message) {
+        let payload = match self.reserve(codec, message) {
             call::Admission::Ready(request) => request,
             call::Admission::Pending => return call::Admission::Pending,
             call::Admission::Rejected(status) => {
                 return call::Admission::Rejected(status);
             }
         };
-        let result = self.egress.send(
+        let result = Self::send_body(
             &mut self.calls,
             &mut self.connection,
+            &mut self.ingress,
             stream,
             payload,
             Boundary::More,
-            &mut |record| {
-                let _ = policy.cancel(&mut self.ingress, record.response);
-            },
+            policy,
         );
         if let Err(status) = result {
             let _ = self.cancel(stream, policy);
@@ -317,22 +197,15 @@ where
         call::Admission::Ready(())
     }
 
-    pub(super) fn finish<R: policies::Policy<P, C>>(
+    pub(super) fn finish<R: policies::Policy>(
         &mut self,
-        stream: P::Key,
-        policy: &mut R,
+        stream: stream::Key,
+        policy: &R,
     ) -> Result<(), crate::Status> {
-        let ingress = &mut self.ingress;
-        let result = self.egress.finish(
-            &mut self.calls,
-            &mut self.connection,
-            stream,
-            &mut |record| {
-                let _ = policy.cancel(ingress, record.response);
-            },
-        );
-        result.inspect_err(|_| {
-            let _ = self.cancel(stream, policy);
-        })
+        let result = self.finish_request(stream, policy);
+        if result.is_err() {
+            self.cancel(stream, policy);
+        }
+        result
     }
 }

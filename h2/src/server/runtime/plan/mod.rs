@@ -10,46 +10,21 @@ use dope::core::{
 };
 pub(super) mod tasks;
 
-use dope::{
-    core::driver::{route::table::conn, settings, storage},
-    manifold::{
-        app::{env, receive},
-        network::listener::{
-            self, config, handler,
-            topology::{Direct, Layout, factory},
-        },
-        timing,
-    },
-    net::{
-        link::pool::recv::input,
-        tcp,
-        wire::{self, domain},
-    },
-    runtime::topology,
-};
+use dope::core::driver::route::table::conn;
+use dope::core::driver::settings;
+use dope::manifold::app::{env, receive};
+use dope::manifold::network::listener;
+use dope::manifold::network::listener::{config, handler};
+use dope::manifold::network::listener::topology::Layout;
+use dope::manifold::timing;
+use dope::manifold::network::connection::pool::recv::input;
+use dope::net::tcp;
 use tasks::Tasks;
 
 use crate::{
     conn::config::Config,
-    server::{
-        self,
-        runtime::{Local, Recipe, modes},
-    },
+    server,
 };
-
-type Plain<ID, F, M> = topology::Plan<
-    (),
-    Direct<ID, env::Bundle<tcp::Tcp, wire::Identity, timing::Throughput>, Local<F, M>>,
->;
-
-type Bound<'a, ID, W, F, B, M> = topology::Plan<
-    (),
-    Direct<
-        ID,
-        env::Bundle<tcp::Tcp, W, timing::Throughput>,
-        Local<F, M, (&'a domain::Owner<W, ID>, B)>,
-    >,
->;
 
 /// HTTP/2 listener inputs whose protocol is admitted before connections open.
 ///
@@ -105,71 +80,8 @@ impl<ID: Identity> Plan<ID> {
     }
 
     /// Couples generated tasks to this exact listener and protocol plan.
-    pub const fn tasks<F>(self, factory: F, limit: usize) -> Tasks<ID, F> {
-        Tasks::new(self, factory, limit)
-    }
-
-    /// Keeps service storage borrowed through the complete plaintext listener run.
-    pub fn with_server<S, F>(self, storage: S, recipe: F) -> topology::Plan<S, Recipe<ID, F>>
-    where
-        S: storage::Plan,
-        F: topology::recipe::Build<S>,
-    {
-        topology::Plan::new(storage, Recipe::new(self, recipe))
-    }
-
-    /// Builds plaintext listeners without a wire-storage admission path.
-    pub fn with_plain<F, M>(self, service: F) -> Plain<ID, F, M>
-    where
-        M: modes::Failure + factory::ReceiveSpec,
-    {
-        let Self {
-            listener,
-            connection: conn,
-            bound,
-            lifetime,
-            ..
-        } = self;
-        let install = Direct::new(listener, Local::new(service, conn, ())).with_bound(bound);
-        let install = match lifetime {
-            Some(lifetime) => install.with_life(lifetime),
-            None => install,
-        };
-        topology::Plan::new((), install)
-    }
-
-    /// Binds wire resources which remain owned outside the driver scope.
-    pub fn with_direct<W, F, B, M>(
-        self,
-        owner: &domain::Owner<W, ID>,
-        service: F,
-        bind: B,
-    ) -> Bound<'_, ID, W, F, B, M>
-    where
-        W: input::Execution,
-        M: modes::Failure + factory::ReceiveSpec,
-        F: modes::Direct<M, W, ID>,
-        B: domain::Plan<W, ID>,
-    {
-        let (listener, conn, bound, lifetime) = self.into_parts();
-        let factory = Local::new(service, conn, (owner, bind));
-        let install = Direct::new(listener, factory).with_bound(bound);
-        let install = match lifetime {
-            Some(life) => install.with_life(life),
-            None => install,
-        };
-        topology::Plan::new((), install)
-    }
-
-    pub(super) fn into_parts(
-        self,
-    ) -> (
-        config::Prepared<tcp::Tcp>,
-        server::Plan,
-        Option<Listener>,
-        Option<handler::Lifetime>,
-    ) {
-        (self.listener, self.connection, self.bound, self.lifetime)
+    pub const fn tasks(self, limit: usize) -> Tasks<ID> {
+        Tasks::new(self, limit)
     }
 
     #[doc(hidden)]
@@ -180,7 +92,9 @@ impl<ID: Identity> Plan<ID> {
         listener::Install<'w, ID, env::Bundle<tcp::Tcp, W, timing::Throughput>, B>,
         server::Plan,
     ) {
-        let (listener, protocol, bound, lifetime) = self.into_parts();
+        let Self {
+            listener, connection: protocol, bound, lifetime, route: _,
+        } = self;
         let install = listener::Install::new(listener, wire).with_bound(bound);
         let install = match lifetime {
             Some(lifetime) => install.with_life(lifetime),

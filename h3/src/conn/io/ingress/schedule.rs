@@ -215,7 +215,9 @@ impl<P: rules::Policy, A: rules::Push> Status<'_, '_, P, A> {
     pub(crate) fn retains(&self, local: dope_quic::conn::stream::resident::Local) -> bool {
         self.conn.streams.token(local.id()).is_some()
             || (&self.conn.queues.events).into_iter().any(|event| {
-                !event.is_detached()
+                !matches!(event,
+                    event::Event::Reset { origin: event::Origin::Wire, .. }
+                    | event::Event::Stopped { origin: event::Origin::Wire, .. })
                     && event
                         .stream_id()
                         .is_some_and(|token| token.raw() == local.key().raw().get())

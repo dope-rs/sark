@@ -148,7 +148,9 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
     pub fn consume<'scope, const ID: u8, B, const RECONCILE: bool, R>(
         &mut self,
         quic: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
-        consume: impl FnOnce(&event::Event<'d, Selected<P>, P::Block>) -> R,
+        consume: impl FnOnce(
+            &event::Event<'d, Selected<P>, P::Block, Id, std::convert::Infallible>,
+        ) -> R,
     ) -> Result<io::Step<R>, manifold::Error>
     where
         B: stream::Retain<'d>,
@@ -235,7 +237,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
     ) -> Result<io::Step<manifold::Delivery<'scope, 'd, P>>, manifold::Error>
     where
         B: stream::Retain<'d>,
-        O::Retention: owners::Handoff,
+        O::Retention: dope_quic::stream::release::Mode,
     {
         let owner = self.session.bind_scope(quic)?.owner();
         let mut net = super::Transport::new(quic, &mut self.session.receive_credits, owner, None);
@@ -261,24 +263,59 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
                     origin: event::Origin::Transport,
                 }
             }
-            event => {
-                let detached = event.is_detached();
-                event.map_identity(|token| -> Result<_, manifold::Error> {
-                    if detached {
-                        let raw = token.raw();
-                        return Id::new(raw)
-                            .ok_or_else(|| crate::conn::Error::Identity { raw }.into());
-                    }
-                    let key = manifold::resident_key(token)?;
-                    let bound = quic
-                        .streams()
-                        .resident()
-                        .handle_key(key)
-                        .ok_or(Error::InvalidStream)?;
-                    handle = Some(bound);
-                    Ok(bound.id())
-                })?
-            }
+            event::Event::Settings(settings) => event::Event::Settings(settings),
+            event::Event::Headers { message, head, section } => event::Event::Headers {
+                message: event::Message::new(
+                    Self::identity(quic, &mut handle, message.stream_id(), event::Origin::Transport)?,
+                    message.boundary(),
+                ),
+                head, section,
+            },
+            event::Event::Data { message, data } => event::Event::Data {
+                message: event::Message::new(
+                    Self::identity(quic, &mut handle, message.stream_id(), event::Origin::Transport)?,
+                    message.boundary(),
+                ),
+                data,
+            },
+            event::Event::PushPromise { message, push_id, head } => event::Event::PushPromise {
+                message: event::Message::new(
+                    Self::identity(quic, &mut handle, message.stream_id(), event::Origin::Transport)?,
+                    message.boundary(),
+                ),
+                push_id, head,
+            },
+            event::Event::CancelPush { push_id } => event::Event::CancelPush { push_id },
+            event::Event::Finished { stream_id } => event::Event::Finished {
+                stream_id: Self::identity(quic, &mut handle, stream_id, event::Origin::Transport)?,
+            },
+            event::Event::Reset { stream_id, error_code, origin, released } => event::Event::Reset {
+                stream_id: Self::identity(quic, &mut handle, stream_id, origin)?,
+                error_code, origin, released,
+            },
+            event::Event::Rejected { stream_id, error } => event::Event::Rejected {
+                stream_id: Self::identity(quic, &mut handle, stream_id, event::Origin::Transport)?,
+                error,
+            },
+            event::Event::Stopped { stream_id, error_code, origin } => event::Event::Stopped {
+                stream_id: Self::identity(quic, &mut handle, stream_id, origin)?,
+                error_code, origin,
+            },
+            event::Event::PushHeaders { message, push_id, head, section } => event::Event::PushHeaders {
+                message: event::Message::new(
+                    Self::identity(quic, &mut handle, message.stream_id(), event::Origin::Transport)?,
+                    message.boundary(),
+                ),
+                push_id, head, section,
+            },
+            event::Event::PushData { message, push_id, data } => event::Event::PushData {
+                message: event::Message::new(
+                    Self::identity(quic, &mut handle, message.stream_id(), event::Origin::Transport)?,
+                    message.boundary(),
+                ),
+                push_id, data,
+            },
+            event::Event::GoAway { id } => event::Event::GoAway { id },
         };
         let done = event.completion();
         let resident = match (handle, done) {
@@ -301,6 +338,22 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
         Ok(io::Step::Item(manifold::Delivery { event, resident }))
     }
 
+    fn identity<'scope, const ID: u8, B: stream::Recv, const RECONCILE: bool>(
+        quic: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+        selected: &mut Option<conn::stream::resident::Handle<'scope>>,
+        token: event::Token,
+        origin: event::Origin,
+    ) -> Result<Id, manifold::Error> {
+        if origin == event::Origin::Wire {
+            let raw = token.raw();
+            return Id::new(raw).ok_or_else(|| crate::conn::Error::Identity { raw }.into());
+        }
+        let key = manifold::resident_key(token)?;
+        let bound = quic.streams().resident().handle_key(key).ok_or(Error::InvalidStream)?;
+        *selected = Some(bound);
+        Ok(bound.id())
+    }
+
     pub(in crate::manifold) fn cancelled<
         const ID: u8,
         B: stream::Recv,
@@ -315,7 +368,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
         handle: C,
     ) -> Result<bool, manifold::Error>
     where
-        O::Retention: owners::Handoff,
+        O::Retention: dope_quic::stream::release::Mode,
     {
         if !io::ingress::schedule::Status::new(&self.session.h3).cancelled(Some(id)) {
             return Ok(false);
@@ -335,7 +388,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
     where
         B: stream::Recv,
         O: life::Mode<C, Id>,
-        O::Retention: owners::Handoff,
+        O::Retention: dope_quic::stream::release::Mode,
     {
         // Native H3 admits requests; unidirectional output has no push-carrier proof.
         if id.kind() != Kind::ClientBidi

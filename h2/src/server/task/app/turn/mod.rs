@@ -5,13 +5,12 @@ pub(super) mod schedule;
 
 use std::marker;
 
-use dope::{
-    core::driver::{self, route::Identity, schedule::app},
-    manifold::network::listener::conn,
-    net::wire,
-};
+use dope::core::driver;
+use dope::core::driver::route::Identity;
+use dope::core::driver::schedule::app;
+use dope::manifold::network::listener::conn;
+use dope::manifold::network::wire;
 use sark_core::{
-    body,
     decode::{self, request},
     manifold::{schedule::Egress, server::drain, task::app::Runtime},
 };
@@ -19,7 +18,6 @@ use sark_core::{
 use crate::{
     conn::Error,
     server::{
-        response::Handoff,
         runtime::{app::Fault, input},
         state::Transitions,
         task::{app::drive, *},
@@ -44,13 +42,14 @@ pub(super) enum Outcome {
     Account,
 }
 
-pub(super) struct Turn<'a, 'state, 'work, 'd, ID: Identity + 'd, R, Q, W, A, P>
+pub(super) struct Turn<'a, 'work, 'd, ID: Identity + 'd, R, Q, W, A, P>
 where
     R: Runtime<'d, Target = Target<'d, ID>>,
-    A: service::Select<R>
+    A: service::Select<'d, R>
         + semantic::Application<'d, crate::conn::event::Retirement, conn::Id<'d, ID>>,
 {
-    drive: drive::Drive<'a, 'state, 'd, ID, R, Q, A::Fields>,
+    drive: drive::Drive<'a, 'd, ID, R, Q>,
+    connection: &'a mut service::Connection<'d, A>,
     work: app::Work<'work, 'd>,
     driver: driver::Context<'a, 'd>,
     ready: Ready,
@@ -60,19 +59,19 @@ where
     wire: marker::PhantomData<fn() -> W>,
 }
 
-impl<'a, 'state, 'work, 'd, ID: Identity + 'd, R, Q, W, A, P>
-    Turn<'a, 'state, 'work, 'd, ID, R, Q, W, A, P>
+impl<'a, 'work, 'd, ID: Identity + 'd, R, Q, W, A, P>
+    Turn<'a, 'work, 'd, ID, R, Q, W, A, P>
 where
     R: Runtime<'d, Target = Target<'d, ID>>,
-    A: service::Select<R>
+    A: service::Select<'d, R>
         + semantic::Application<'d, crate::conn::event::Retirement, conn::Id<'d, ID>>,
     W: wire::Spec,
     Q: Transitions<conn::Id<'d, ID>>,
-    Q::Retention: Handoff,
     P: Fault<'d, W, A::Failure, ID, Build<A::Build>>,
 {
     pub(super) fn new(
-        drive: drive::Drive<'a, 'state, 'd, ID, R, Q, A::Fields>,
+        drive: drive::Drive<'a, 'd, ID, R, Q>,
+        connection: &'a mut service::Connection<'d, A>,
         work: app::Work<'work, 'd>,
         driver: driver::Context<'a, 'd>,
         ready: Ready,
@@ -82,6 +81,7 @@ where
     ) -> Self {
         Self {
             drive,
+            connection,
             work,
             driver,
             ready,
@@ -100,15 +100,7 @@ where
             self.drive.parent.wake();
             return Admission::Exhausted;
         }
-        let built = self
-            .drive
-            .state
-            .data()
-            .build()
-            .drive(body::DEFAULT_BUILD_STEP_BUDGET, |stream| {
-                self.drive.mode.body(identify(self.drive.conn, stream))
-            });
-        self.drive.build(built);
+        self.drive.build(self.connection);
         Admission::Item(Ok(Outcome::Wake))
     }
 
@@ -122,8 +114,8 @@ where
         let progress =
             self.drive
                 .reborrow()
-                .batch::<A>(self.work, &mut self.driver, self.fault.response());
-        if progress.is_exhausted() || self.drive.state.connection.ingress().is_blocked() {
+                .batch::<A, _>(self.connection, self.work, &mut self.driver, self.fault);
+        if progress.is_exhausted() || self.connection.ingress().is_blocked() {
             self.drive.parent.wake();
         }
         Admission::Item(Ok(Outcome::Wake))
@@ -131,7 +123,7 @@ where
 
     fn ingress(&mut self) -> Admission<Result<Outcome, semantic::Error<A::Failure>>>
     where
-        <R::Head as request::Head>::Start: schedule::Schedule<'d, R>,
+        <R::Head as request::Head<'d>>::Start: schedule::Schedule<'d, R>,
     {
         if !self.ready.input {
             return Admission::Empty;
@@ -140,24 +132,22 @@ where
             return Admission::Exhausted;
         }
         let id = self.drive.conn;
-        let service = &mut *self.service;
-        let state = &mut *self.service_state;
-        let fault = &mut *self.fault;
-        let mut turn = semantic::Turn::new(id, self.work, self.drive.parent, &mut self.driver);
-        let result = input::Read::new(
-            &mut self.drive,
-            drive::Drive::connection,
-            |run: &mut drive::Drive<'_, '_, 'd, ID, R, Q, A::Fields>, retry| {
-                run.drain::<A, W, P>(service, state, &mut turn, Egress::Unchanged, retry, fault)
-            },
-        )
-        .resume();
+        let turn = semantic::Turn::new(id, self.work, self.drive.parent, &mut self.driver);
+        let result = input::Read {
+            app: self.service,
+            state: self.service_state,
+            connection: self.connection,
+            http: &mut self.drive,
+            turn,
+            egress: Egress::Unchanged,
+            report: self.fault,
+        }.resume::<W>();
         let outcome = match drain::Progress::error(result, self.drive.parent) {
             None => Ok(Outcome::Account),
             Some(semantic::Error::Connection(error))
                 if error.is_pressure()
-                    && self.drive.state.connection.ingress().is_blocked()
-                    && self.drive.can_resume() =>
+                    && self.connection.ingress().is_blocked()
+                    && self.drive.can_resume(self.connection) =>
             {
                 Ok(Outcome::Wake)
             }
@@ -173,9 +163,9 @@ where
         if !self.has_budget() {
             return Admission::Exhausted;
         }
-        let mut response = self.fault.response();
         let report = match pump {
             Pump::Round => self.drive.state.pump::<true, _, _, _, A>(
+                self.connection,
                 self.drive.router.as_mut(),
                 self.drive.tasks,
                 self.drive.index,
@@ -184,9 +174,10 @@ where
                 Egress::Unchanged,
                 self.work,
                 self.drive.mode,
-                &mut response,
+                self.fault,
             ),
             Pump::Single => self.drive.state.pump::<false, _, _, _, A>(
+                self.connection,
                 self.drive.router.as_mut(),
                 self.drive.tasks,
                 self.drive.index,
@@ -195,7 +186,7 @@ where
                 Egress::Unchanged,
                 self.work,
                 self.drive.mode,
-                &mut response,
+                self.fault,
             ),
         };
         if report.turns == 0 {
@@ -210,15 +201,15 @@ where
 
     fn admission(&mut self) -> Admission<Result<Outcome, semantic::Error<A::Failure>>>
     where
-        R: decode::Guarded,
+        R: decode::Guarded<'d>,
     {
-        if !self.drive.state.can_admit() {
+        if !self.drive.state.can_admit(self.connection) {
             return Admission::Empty;
         }
         if !self.has_budget() {
             return Admission::Exhausted;
         }
-        let result = self.drive.reborrow().admit_next(self.fault.response());
+        let result = self.drive.reborrow().admit_next(self.connection, self.fault);
         Admission::Item(
             result
                 .map(|()| Outcome::Wake)
@@ -235,7 +226,7 @@ where
     }
 
     fn guarded_pump(&mut self) -> Pump {
-        if self.drive.state.can_admit() {
+        if self.drive.state.can_admit(self.connection) {
             Pump::Round
         } else {
             self.pump()

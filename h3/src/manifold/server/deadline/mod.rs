@@ -1,4 +1,4 @@
-pub(in crate::manifold::server) mod state;
+pub(in crate::manifold) mod state;
 use std::convert::Infallible;
 
 use dope::core::driver::schedule::clock;
@@ -28,7 +28,7 @@ pub(super) enum Expire {
     Schedule(Error),
 }
 
-pub(super) const fn code(error: Error) -> frame::ErrorCode {
+pub(in crate::manifold) const fn code(error: Error) -> frame::ErrorCode {
     match error {
         Error::Schedule(_) => frame::ErrorCode::Internal,
     }

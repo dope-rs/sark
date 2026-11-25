@@ -1,16 +1,20 @@
-use std::{cell::Cell, num::NonZero, time::Duration};
+use std::{cell::Cell, io::Read as _, net::TcpStream, num::NonZero, time::Duration};
 
-use dope::{
-    core::{
-        driver::{life::recovery::Policy, route::KeyTag, settings},
-        io::socket::Listener,
-    },
-    manifold::app::receive::limits::Budget,
-    net::wire::{self, domain},
-    runtime::{executor::session, shutdown},
-};
+use dope::core::driver::life::creation::Attempt;
+use dope::core::driver::life::domain::Teardown;
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::settings;
+use dope::core::io::socket::Listener;
+use dope::manifold::app::receive::limits::Budget;
+use dope::manifold::network::{listener as native, wire};
+use dope::manifold::network::wire::domain;
+use dope::runtime::{executor, shutdown};
+use dope::runtime::executor::{Build as _, session};
+use dope::runtime::random::HashState;
 use dope_fiber::task::storage::scope::Brand;
+use dope_test::scope::Run;
 use o3::{buffer, buffer::hold::limits::Bound};
+use sark_core::manifold::stream::{Boundary, Section};
 use sark_fiber::Config;
 use sark_grpc::server::{
     Bank,
@@ -19,17 +23,127 @@ use sark_grpc::server::{
     runtime::state::Error,
     service::{self, handler, reply, timers},
 };
-use sark_h2::server::runtime::{
-    self,
-    app::{Failure, Report},
-};
+use sark_grpc::{Code, Status, metadata::Metadata, protocol::request};
+use sark_h2::{ClientRole, conn::{DataOutcome, event::Event, machine::Connection}};
+use sark_h2::server::runtime;
 
+use super::peer;
 use crate::common::{
     route::body::tunnels::{ConnectDispatch, Duplex, Snapshot, State},
-    server::{self, recover},
+    server::{self},
 };
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unexpected {
+    Response,
+    Diagnostic,
+    Output,
+    Drive,
+}
+
+struct Construction<'a>(&'a Cell<Result<usize, Unexpected>>);
+
+impl<'d> sark_h2::server::app::Response<native::conn::Id<'d, KeyTag<0>>> for Construction<'_> {
+    fn response(&mut self, _: native::conn::Id<'d, KeyTag<0>>, _: sark_h2::stream::Key, _: &dyn std::fmt::Debug) {
+        self.0.set(self.0.get().and(Err(Unexpected::Response)));
+    }
+}
+
+impl<'d> sark_h2::server::app::Diagnostic<
+    sark_grpc::server::runtime::run::Failure, native::conn::Id<'d, KeyTag<0>>,
+> for Construction<'_> {
+    fn diagnostic(
+        &mut self, _: native::conn::Id<'d, KeyTag<0>>,
+        _: sark_h2::server::app::Error<sark_grpc::server::runtime::run::Failure>,
+    ) {
+        self.0.set(self.0.get().and(Err(Unexpected::Diagnostic)));
+    }
+}
+
+impl<'d> runtime::app::Fault<
+    'd, wire::Identity, sark_grpc::server::runtime::run::Failure,
+    KeyTag<0>, runtime::Build<Error>,
+> for Construction<'_> {
+    fn open<'w>(&mut self, cause: wire::open::Error<'w, wire::Identity>)
+    where 'd: 'w {
+        cause.eliminate()
+    }
+
+    fn wire<'w>(&mut self, _: native::conn::Id<'d, KeyTag<0>>, cause: wire::terminal::Error<'w, wire::Identity>)
+    where 'd: 'w {
+        cause.eliminate()
+    }
+
+    fn construction(&mut self, cause: runtime::Build<Error>) {
+        assert!(matches!(cause, runtime::Build::App(Error::Connections { capacity }) if capacity.get() == 1));
+        self.0.set(match self.0.get() {
+            Ok(count) => Ok(count + 1),
+            error @ Err(_) => error,
+        });
+    }
+
+    fn output(&mut self, _: native::conn::Id<'d, KeyTag<0>>, _: runtime::output::Failure) {
+        self.0.set(self.0.get().and(Err(Unexpected::Output)));
+    }
+
+    fn failed(
+        &mut self, _: native::conn::Id<'d, KeyTag<0>>,
+        cause: sark_h2::server::app::Error<sark_grpc::server::runtime::run::Failure>,
+    ) -> sark_h2::frame::numbers::ErrorCode {
+        let code = sark_h2::frame::numbers::ErrorCode::from(&cause);
+        self.0.set(self.0.get().and(Err(Unexpected::Drive)));
+        code
+    }
+}
+
 struct OwnedRpc;
+
+pub fn check_owned_reply(
+    client: &mut Connection<ClientRole>,
+    socket: &mut TcpStream,
+) -> Result<(), Event> {
+    let metadata = Metadata::new();
+    let fields = request::Fields::new(super::tls::UNARY, Some(b"localhost"), &metadata)
+        .expect("gRPC fields");
+    let rpc = client.streams().headers().request(fields, Boundary::More).expect("RPC");
+    let sent = client.streams().try_send(rpc, &[0; 5], Boundary::End).expect("message");
+    assert!(matches!(sent, DataOutcome::Sent(bytes) if bytes.get() == 5));
+    peer::flush(client, socket).expect("request");
+    let mut body = Vec::new();
+    let mut status = None;
+    let mut input = [0; 4096];
+    while status.is_none() {
+        let read = socket.read(&mut input).expect("gRPC response");
+        assert_ne!(read, 0);
+        client.ingress().ingest(&input[..read]).expect("H2 ingress");
+        while let Some(event) = client.ingress().poll_event() {
+            match event {
+                Event::Headers { stream_id, head, section, boundary } => {
+                    assert_eq!(stream_id.id(), rpc);
+                    match section {
+                        Section::Initial => assert_eq!(head.fields().get(b":status"), Some(b"200".as_slice())),
+                        Section::Trailing => {
+                            assert_eq!(boundary, Boundary::End);
+                            let code = Status::from_fields(head.fields()).expect("status").code();
+                            assert!(status.replace(code).is_none());
+                        }
+                    }
+                }
+                Event::Data { stream_id, data, .. } => {
+                    assert_eq!(stream_id.id(), rpc);
+                    data.for_each(|bytes| body.extend_from_slice(bytes));
+                }
+                Event::PrefaceComplete | Event::SettingsApplied | Event::SettingsAck => {}
+                event => return Err(event),
+            }
+        }
+        peer::flush(client, socket).expect("acknowledgments");
+    }
+    assert_eq!(status, Some(Code::Ok));
+    assert_eq!(body, [0, 0, 0, 0, 2, 8, 1]);
+    Ok(())
+}
 
 impl handler::Handler for OwnedRpc {
     type Call = ();
@@ -47,12 +161,16 @@ impl handler::Handler for OwnedRpc {
     }
 }
 
-pub fn run(context: shutdown::ReadySource<'_>, listener: Listener) -> (Snapshot, usize) {
+pub fn run(
+    context: shutdown::ReadySource<'_>,
+    listener: Listener,
+    terminal: fn(&dyn std::fmt::Debug) -> !,
+) -> Result<(Snapshot, usize), Unexpected> {
     let plan = server::Plan::new(listener.local_addr(), Duration::from_secs(2))
         .build()
         .gated_scoped();
     let mut reports = server::Plan::try_reports(&plan).expect("claims");
-    let prepared = plan.with_bound(listener).prepare(()).expect("resources");
+    let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
     let bank = Bank::try_new(NonZero::new(1).expect("one connection"), Limits::default())
         .expect("gRPC bank");
     let counters = Duplex::default();
@@ -61,80 +179,53 @@ pub fn run(context: shutdown::ReadySource<'_>, listener: Listener) -> (Snapshot,
         finish_output_on_input: false,
         hold_output_on_finish: false,
     };
-    let failed = Cell::new(0);
+    let failed = Cell::new(Ok(0));
     let mut done = session::Completion::new();
-    prepared.enter_with(
-        context,
-        |worker| {
-            worker.lend(|plan, stage| {
-                Brand::with(|brand| {
-                    let h2 = runtime::app::App::new(
-                        mode::Direct.build(OwnedRpc, &bank),
-                        sark_h2::server::Plan::new(
-                            super::server::CONFIG,
-                            settings::Receive::fixed::<64, { 32 << 10 }>(),
-                        )
-                        .expect("H2 limits"),
-                        Report::new(
-                            |failure: Failure<
-                                '_,
-                                '_,
-                                '_,
-                                wire::Identity,
-                                KeyTag<0>,
-                                sark_grpc::server::runtime::run::Failure,
-                                runtime::Build<Error>,
-                            >| {
-                                match failure {
-                                    Failure::Construction(runtime::Build::App(
-                                        Error::Connections { capacity },
-                                    )) => {
-                                        assert_eq!(capacity.get(), 1);
-                                        failed.set(failed.get() + 1);
-                                    }
-                                    _ => panic!("unexpected H2 failure"),
-                                }
-                            },
-                        ),
-                    )
-                    .expect("H2 app");
-                    plan.prepare_in(
-                        stage,
-                        domain::Local::new(wire::Identity),
-                        |prepared, _wait, stage| {
-                            let root = ConnectDispatch::cleartext_prepared(
-                                brand,
-                                &state,
-                                Config::new(server::MAX_CONNECTIONS)
-                                    .with_budget(Budget::new(Bound::new(4096), 0)),
-                                prepared,
-                                h2,
-                                &mut stage.driver(),
-                            )
-                            .expect("combined listener");
-                            stage
-                                .run_quiesce(&mut done, root, Duration::from_secs(2))
-                                .expect("session")
-                                .expect("drive");
-                        },
-                    )
-                    .expect("prepare listener");
-                });
-            })
-        },
-        Policy::new(|event| reports.push(event), recover),
-        |result| {
-            result
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("topology");
-        },
+    let mut attempt = Attempt::new();
+    let generation = match context.try_build(&mut attempt, layout) {
+        Ok(generation) => generation,
+        Err(cause) => terminal(&("driver creation", cause.kind())),
+    };
+    let mut teardown = Teardown::default();
+    let result = executor::enter(
+        generation, &mut teardown, (),
+        Run::new(|_, mut session| Brand::with(|brand| {
+            let protocol = sark_h2::server::Plan::new(
+                super::server::CONFIG, settings::Receive::fixed::<64, { 32 << 10 }>(),
+            ).expect("H2 limits");
+            let h2 = sark_grpc::server::Plan::new(OwnedRpc, &bank, mode::Direct)
+                .report(Construction(&failed))
+                .build::<wire::Identity, KeyTag<0>>(protocol).expect("H2 app");
+            let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
+            let (prepared, deadline) = plan.prepare_in(
+                domain::Local::new(wire::Identity), &clock, hash, &mut session.driver(),
+            ).expect("listener and Date preparation");
+            let binding = prepared.binding(session.driver().driver_ref());
+            let budget = Budget::new(Bound::new(4096), 0);
+            let h1 = ConnectDispatch::try_new(
+                brand, &state, Config::new(server::MAX_CONNECTIONS).with_budget(budget),
+                binding, deadline, &clock,
+            ).expect("HTTP app");
+            let app = h2.cleartext(h1, budget);
+            let watch = native::Watch::new();
+            let root = prepared.build(app, &watch, &mut session.driver()).expect("combined listener");
+            let outcome = session.with_quiesce(&mut done, root, Duration::from_secs(2), |app| app.run());
+            match &outcome {
+                Ok(Ok(_)) => {}
+                Ok(Err(cause)) => terminal(&("drive", cause)),
+                Err(cause) => terminal(&("session", cause.cause())),
+            }
+            drop(outcome);
+            assert!(watch.error().is_none(), "listener accept");
+        })),
+        |event| reports.push(event),
     );
+    result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
     assert!(
         reports.events().expect("retirement").is_empty(),
         "{reports:?}"
     );
-    (counters.snapshot(), failed.get())
+    Ok((counters.snapshot(), failed.get()?))
 }
 
 sark_fiber::define_cleartext_route! {
@@ -143,43 +234,55 @@ sark_fiber::define_cleartext_route! {
     }
 }
 
-pub fn run_plain(context: shutdown::ReadySource<'_>, listener: Listener) {
+pub fn run_plain(
+    context: shutdown::ReadySource<'_>,
+    listener: Listener,
+    terminal: fn(&dyn std::fmt::Debug) -> !,
+) {
     let plan = server::Plan::new(listener.local_addr(), Duration::from_secs(2)).build().scoped::<true>();
     let mut reports = server::Plan::try_reports(&plan).expect("claims");
-    let prepared = plan.with_bound(listener).prepare(()).expect("resources");
+    let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
     let bank = Bank::try_new(NonZero::new(1).expect("one connection"), Limits::default())
         .expect("gRPC bank");
     let mut done = session::Completion::new();
-    prepared.enter_with(
-        context,
-        |worker| worker.lend(|plan, stage| {
-            let h2 = runtime::app::App::new(
-                mode::Direct.build(OwnedRpc, &bank),
-                sark_h2::server::Plan::new(
-                    super::server::CONFIG,
-                    settings::Receive::fixed::<64, { 32 << 10 }>(),
-                ).expect("H2 limits"),
-                dope::manifold::network::listener::handler::failures::Close,
-            ).expect("H2 app");
-            plan.prepare_in(
-                stage,
-                domain::Local::new(wire::Identity),
-                |prepared, _wait, stage| {
-                    let root = PlainDispatch::cleartext_prepared(
-                        &(),
-                        Config::new(server::MAX_CONNECTIONS)
-                            .with_budget(Budget::new(Bound::new(4096), 0)),
-                        prepared,
-                        h2,
-                        &mut stage.driver(),
-                    ).expect("plain combined listener");
-                    stage.run_quiesce(&mut done, root, Duration::from_secs(2))
-                        .expect("session").expect("drive");
-                },
-            ).expect("prepare listener");
+    let mut attempt = Attempt::new();
+    let generation = match context.try_build(&mut attempt, layout) {
+        Ok(generation) => generation,
+        Err(cause) => terminal(&("driver creation", cause.kind())),
+    };
+    let mut teardown = Teardown::default();
+    let result = executor::enter(
+        generation, &mut teardown, (),
+        Run::new(|_, mut session| {
+            let protocol = sark_h2::server::Plan::new(
+                super::server::CONFIG, settings::Receive::fixed::<64, { 32 << 10 }>(),
+            ).expect("H2 limits");
+            let h2 = sark_grpc::server::Plan::new(OwnedRpc, &bank, mode::Direct)
+                .build::<wire::Identity, KeyTag<0>>(protocol).expect("H2 app");
+            let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
+            let (prepared, deadline) = plan.prepare_in(
+                domain::Local::new(wire::Identity), &clock, hash, &mut session.driver(),
+            ).expect("listener and Date preparation");
+            let binding = prepared.binding(session.driver().driver_ref());
+            let budget = Budget::new(Bound::new(4096), 0);
+            let h1 = PlainDispatch::try_new(
+                &(), Config::new(server::MAX_CONNECTIONS),
+                binding, deadline, &clock,
+            ).expect("HTTP app");
+            let app = h2.cleartext(h1, budget);
+            let watch = native::Watch::new();
+            let root = prepared.build(app, &watch, &mut session.driver()).expect("combined listener");
+            let outcome = session.with_quiesce(&mut done, root, Duration::from_secs(2), |app| app.run());
+            match &outcome {
+                Ok(Ok(_)) => {}
+                Ok(Err(cause)) => terminal(&("drive", cause)),
+                Err(cause) => terminal(&("session", cause.cause())),
+            }
+            drop(outcome);
+            assert!(watch.error().is_none(), "listener accept");
         }),
-        Policy::new(|event| reports.push(event), recover),
-        |result| { result.as_ref().map_err(|error| error.cause()).expect("topology"); },
+        |event| reports.push(event),
     );
+    result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
     assert!(reports.events().expect("retirement").is_empty(), "{reports:?}");
 }

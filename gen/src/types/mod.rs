@@ -10,9 +10,30 @@ pub(crate) mod lengths;
 pub(crate) use generics::{Generics, Imports};
 pub(super) use lifetime::Lifetimes;
 
+pub(crate) fn nested_visibility(visibility: &syn::Visibility) -> syn::Visibility {
+    match visibility {
+        syn::Visibility::Inherited => syn::parse_quote!(pub(super)),
+        syn::Visibility::Restricted(scope) => {
+            let mut scope = scope.clone();
+            if let Some(first) = scope.path.segments.first_mut() {
+                if first.ident == "self" {
+                    first.ident = syn::Ident::new("super", first.ident.span());
+                } else if first.ident == "super" {
+                    scope.path.segments.insert(0, syn::parse_quote!(super));
+                }
+            }
+            scope.in_token = Some(syn::token::In::default());
+            syn::Visibility::Restricted(scope)
+        }
+        visibility => visibility.clone(),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ValueKind {
     Bytes,
+    U8,
+    U16,
     Usize,
     U64,
     Bool,
@@ -107,6 +128,12 @@ impl<'a> View<'a> {
         if Self::new(inner).is_named("Shared") {
             return Ok(ValueKind::Bytes);
         }
+        if Self::new(inner).is_named("u8") {
+            return Ok(ValueKind::U8);
+        }
+        if Self::new(inner).is_named("u16") {
+            return Ok(ValueKind::U16);
+        }
         if Self::new(inner).is_named("usize") {
             return Ok(ValueKind::Usize);
         }
@@ -121,7 +148,7 @@ impl<'a> View<'a> {
         }
         Err(syn::Error::new_spanned(
             self.ty,
-            "request fields require Shared, usize, u64, or bool, optionally Option; accept-encoding also supports Option<AcceptEncoding>",
+            "request fields require Shared, u8, u16, usize, u64, or bool, optionally Option; accept-encoding also supports Option<AcceptEncoding>",
         ))
     }
 }

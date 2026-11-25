@@ -8,11 +8,41 @@ use std::{
 };
 
 use common::route::keep::{self, events::REJECTED_REQUESTS};
+use sark_http::h1::head::MAX_BYTES;
 
 #[test]
 fn rejects_head_once() {
-    let events = keep::record(|address| {
-        for (prefix, suffix) in REJECTED_REQUESTS {
+    const COLD: &[u8] = b"GET /missing HTTP/1.1\r\n";
+    let mut fields = [Vec::new(), Vec::new()];
+    for (field, extra) in fields.iter_mut().zip([0, 1]) {
+        let limit = MAX_BYTES + extra - COLD.len();
+        field.extend_from_slice(b"Host: local\r\n");
+        while limit - field.len() > 2 {
+            let width = (limit - field.len() - 10).min(1024);
+            field.extend_from_slice(b"x-pad:");
+            field.resize(field.len() + width, b'x');
+            field.extend_from_slice(b"\r\n");
+        }
+        field.extend_from_slice(b"\r\n");
+    }
+    let events = keep::record(|cause| panic!("server: {cause:?}"), |address| {
+        let cases = REJECTED_REQUESTS.into_iter()
+            .map(|(prefix, suffix)| (prefix, suffix, b"400 ".as_slice()))
+            .chain([
+                (
+                    b"POST /body HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: ".as_slice(),
+                    b"gzip, chunked\r\n\r\n".as_slice(),
+                    b"501 ".as_slice(),
+                ),
+                (
+                    b"POST /missing HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: ".as_slice(),
+                    b"gzip, chunked\r\n\r\n".as_slice(),
+                    b"400 ".as_slice(),
+                ),
+                (COLD, fields[0].as_slice(), b"404 ".as_slice()),
+                (COLD, fields[1].as_slice(), b"413 ".as_slice()),
+            ]);
+        for (prefix, suffix, status) in cases {
             for split in [false, true] {
                 let mut socket = TcpStream::connect(address).expect("connect");
                 socket
@@ -29,7 +59,8 @@ fn rejects_head_once() {
                 }
                 let mut response = Vec::new();
                 socket.read_to_end(&mut response).expect("closed response");
-                assert!(response.starts_with(b"HTTP/1.1 400 "));
+                assert!(response.starts_with(b"HTTP/1.1 "));
+                assert_eq!(response.get(9..13), Some(status));
             }
         }
     });
@@ -47,15 +78,17 @@ fn rejects_head_once() {
             )
         })
         .collect();
-    assert_eq!(
-        events,
-        [
-            "exchange-opened",
-            "request-owner-scope-closed",
-            "terminal",
-            "exchange-retired",
-            "session-closed",
-        ]
-        .repeat(REJECTED_REQUESTS.len() * 2),
-    );
+    let mut groups = events.split_inclusive(|event| *event == "session-closed");
+    for _ in 0..REJECTED_REQUESTS.len() * 2 {
+        assert_eq!(
+            groups.next(),
+            Some([
+                "exchange-opened",
+                "request-owner-scope-closed",
+                "terminal",
+                "exchange-retired",
+                "session-closed",
+            ].as_slice()),
+        );
+    }
 }

@@ -1,5 +1,4 @@
 pub mod common;
-use std::convert::Infallible;
 
 use dope_test::alloc::Tracker;
 use o3::buffer::segments;
@@ -38,9 +37,7 @@ fn retains_without_alloc() {
                         input::Input::new(bytes, bytes.len(), segments::Count::ONE),
                         limit,
                         limit,
-                        |_, bytes| buffered::Retain::<_, _, Infallible>::Accepted {
-                            storage: Some(bytes),
-                        },
+                        common::store,
                     );
                     let finished = state.try_finish(&mut ledger, &mut credit::Disabled::new());
                     assert!(matches!(pushed, buffered::Push::Accepted));
@@ -60,21 +57,21 @@ fn retains_without_alloc() {
 
 #[test]
 fn finish_is_zero_alloc() {
-    let routed = state::Uniform::<_, Buffered>::new(7usize, request::Body::Open(11usize));
+    let routed = state::Uniform::<_, Buffered>::new(Prepared { len: 7 }, request::Body::Open(11usize));
     let (finished, alloc) = Tracker::count(|| state::Flow::finish(routed));
 
     assert_eq!(alloc, 0);
     let finished = finished
         .map_err(|finished| {
-            <state::Uniforms<usize> as state::Homogeneous<usize, exec::Sync>>::fold(finished, Take)
+            <state::Uniforms<Prepared> as state::Homogeneous<'_, Prepared, exec::Sync>>::fold(finished, Take)
         })
         .expect("open routed body must finish");
     let finished = (state::Flow::finish(finished))
         .err()
         .expect("finished routed body must reject a second finish");
     let output =
-        <state::Uniforms<usize> as state::Homogeneous<usize, exec::Sync>>::fold(finished, Take);
-    assert_eq!(output, (7, 11, true));
+        <state::Uniforms<Prepared> as state::Homogeneous<'_, Prepared, exec::Sync>>::fold(finished, Take);
+    assert_eq!(output, (11, true));
 }
 
 #[test]
@@ -82,9 +79,9 @@ fn sync_fold_is_zero_alloc() {
     let routed =
         state::Uniform::<_, Buffered>::new(Prepared { len: 23 }, request::Body::Finished(29));
     let (output, alloc) = Tracker::count(|| {
-        <state::Uniforms<Prepared> as state::Homogeneous<Prepared, exec::Sync>>::fold(routed, Take)
+        <state::Uniforms<Prepared> as state::Homogeneous<'_, Prepared, exec::Sync>>::fold(routed, Take)
     });
 
     assert_eq!(alloc, 0);
-    assert!(output == (Prepared { len: 23 }, 29, true));
+    assert!(output == (29, true));
 }

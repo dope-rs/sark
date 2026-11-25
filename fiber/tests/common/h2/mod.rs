@@ -6,8 +6,6 @@ use dope::manifold::app::Host;
 use sark::{Guard, Head};
 use sark_http::field::{Entry, Pseudo};
 
-pub use super::server::recover;
-
 pub mod apps;
 pub mod cleartext;
 

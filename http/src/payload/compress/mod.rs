@@ -1,17 +1,35 @@
-use miniz_oxide::deflate::core::TDEFLStatus;
-use o3::buffer::pool::owners;
+use std::num;
+
+use miniz_oxide::deflate::core::{
+    CompressorOxide, TDEFLFlush, TDEFLStatus, compress, create_comp_flags_from_zip_params,
+};
+use o3::{
+    alloc,
+    buffer::pool::{self, owners, state},
+};
+
+use crate::payload::crc32::Hasher;
 
 #[doc(hidden)]
 pub mod dynamic;
-mod encoder;
 pub mod inflate;
 
-use std::num;
-
-use o3::{
-    alloc,
-    buffer::pool::{self, state},
+/// Fixed gzip member framing: a 10-byte header and an 8-byte trailer.
+const HEADER: usize = 10;
+const TRAILER: usize = 8;
+const FRAMING: usize = HEADER + TRAILER;
+const MAX_INPUT: usize = {
+    let mut len = Gzip::CAPACITY.get();
+    while HEADER + len + (len >> 12) + (len >> 14) + (len >> 25) + 13 + TRAILER
+        > Gzip::CAPACITY.get()
+    {
+        len -= 1;
+    }
+    len
 };
+
+/// Compression level handed to deflate within its closed 1..=10 range.
+const LEVEL: i32 = 3;
 
 /// Compression storage selected when constructing a protocol connection.
 pub trait Compression: Sized {
@@ -56,7 +74,8 @@ pub enum Error {
 }
 
 pub struct Gzip {
-    encoder: encoder::Encoder,
+    compressor: Box<CompressorOxide>,
+    checksum: Hasher,
     pool: pool::Pool<
         state::Initialized,
         owners::Plain<pool::Fixed<{ Gzip::SLOTS.get() }, { Gzip::CAPACITY.get() }>>,
@@ -70,20 +89,67 @@ impl Gzip {
 
     fn try_compress(&mut self, src: &[u8], maximum: usize) -> Result<Frozen, Error> {
         let mut lease = self.pool.acquire().ok_or(Error::Exhausted)?;
-        self.encoder.encode(src, lease.output(), maximum)?;
+        let mut output = lease.output();
+        let capacity = output.len();
+        let bytes = output.as_mut_slice();
+        let room = capacity.checked_sub(FRAMING).ok_or(Error::Extent {
+            wrote: 0,
+            capacity,
+            maximum,
+        })?;
+        self.compressor.reset();
+        let (status, read, wrote) = compress(
+            &mut self.compressor,
+            src,
+            &mut bytes[HEADER..HEADER + room],
+            TDEFLFlush::Finish,
+        );
+        if status != TDEFLStatus::Done || read != src.len() {
+            return Err(Error::Deflate {
+                status,
+                read,
+                wrote,
+            });
+        }
+        let written = wrote
+            .checked_add(FRAMING)
+            .filter(|written| *written <= capacity && *written <= maximum)
+            .and_then(num::NonZero::new)
+            .ok_or(Error::Extent {
+                wrote,
+                capacity,
+                maximum,
+            })?;
+        bytes[..HEADER].copy_from_slice(&[0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff]);
+        let end = written.get() - TRAILER;
+        let mut checksum = self.checksum.clone();
+        checksum.update(src);
+        bytes[end..end + 4].copy_from_slice(&checksum.finalize().to_le_bytes());
+        // SAFETY: written bounds this unchanged output and includes the eight-byte trailer.
+        unsafe { bytes.get_unchecked_mut(end + 4..written.get()) }
+            .copy_from_slice(&(src.len() as u32).to_le_bytes());
+        // SAFETY: deflate reported a complete stream and the exact nonzero extent
+        // was bounded above while this output stayed borrowed by its owner.
+        unsafe { output.complete(written) };
         Ok(lease.freeze())
     }
 }
 
 impl Compression for Gzip {
     fn try_new() -> Result<Self, alloc::Error> {
-        let encoder = encoder::Encoder::try_new()?;
+        let flags = create_comp_flags_from_zip_params(LEVEL, 0, 0);
+        let compressor = alloc::BoxExt::try_new(CompressorOxide::new(flags))?;
+        let checksum = Hasher::new();
         let pool = pool::Pool::try_from(pool::Fixed::new())?;
-        Ok(Self { encoder, pool })
+        Ok(Self {
+            compressor,
+            checksum,
+            pool,
+        })
     }
 
     fn encode(&mut self, src: &[u8]) -> Output {
-        if !(encoder::FRAMING + 1..=encoder::MAX_INPUT).contains(&src.len()) {
+        if !(FRAMING + 1..=MAX_INPUT).contains(&src.len()) {
             return Output::Plain;
         }
         match self.try_compress(src, src.len() - 1) {
@@ -93,10 +159,10 @@ impl Compression for Gzip {
     }
 
     fn try_encode(&mut self, src: &[u8]) -> Result<Frozen, Error> {
-        if src.len() > encoder::MAX_INPUT {
+        if src.len() > MAX_INPUT {
             return Err(Error::Input {
                 actual: src.len(),
-                limit: encoder::MAX_INPUT,
+                limit: MAX_INPUT,
             });
         }
         self.try_compress(src, Self::CAPACITY.get())

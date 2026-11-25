@@ -1,53 +1,44 @@
+use o3::base::Either;
+use std::ops::ControlFlow;
 use bindings::endpoint::State;
 use buffer::pool;
-use dope::{
-    core::{
-        Errno,
-        driver::{
-            self,
-            route::Identity,
-            schedule::{Progress, app::Work, clock},
-        },
-        io::socket,
-    },
-    manifold::{
-        client::{
-            app::{self, admit::Registered, connect::Full, failure::Observed, request},
-            attempt, close, conn, port,
-            session::{
-                app::drain::Ready,
-                codec::{self, mode},
-                policy,
-                protocol::{Plain, Spec},
-                response, turns,
-            },
-        },
-        service::bindings,
-    },
-    net::link::{egress, pool::change::opening},
-};
-use egress::data::{compose, pair};
+use dope::core::{Errno, driver};
+use dope::core::driver::route::Identity;
+use dope::core::driver::schedule::{Waits, clock};
+use dope::core::driver::schedule::app::Work;
+use dope::core::driver::schedule::ready::wake::table;
+use dope::core::io::socket;
+use dope::manifold::client::{app, attempt, close, conn, port};
+use dope::manifold::client::app::admit::Registered;
+use dope::manifold::client::app::connect::Full;
+use dope::manifold::client::app::failure::Observed;
+use dope::manifold::client::app::request;
+use dope::manifold::client::session::app::drain::Ready;
+use dope::manifold::client::session::{codec, policy, response, turns};
+use dope::manifold::client::session::codec::mode;
+use dope::manifold::client::session::protocol::{Plain, Spec};
+use dope::manifold::service::bindings;
+use dope::manifold::network::connection::egress;
+use dope::manifold::client::open;
+use egress::pair;
 use o3::{
     base::cell::region,
     buffer,
+    mem::{quota, slot},
     buffer::{hold, hold::scope::Deferred, resident, write::consume::scope},
 };
 use policy::admit;
 use port::error::Open;
-use sark_core::manifold::client::domain;
-use sark_h2::client;
 
 use crate::{
     client::{
-        io,
-        manifold::{channel::Port, conn::Pending, error},
+        manifold::{channel::{self, Port}, conn::Pending, error},
     },
-    protocol::section,
 };
 
 pub(super) const MAX_CONNECTIONS: usize = u32::MAX as usize;
 
-type Owner<'life, 'e, 'd, ID> = State<'life, 'd, Port<'e, 'd, ID>, Driver, ID, MAX_CONNECTIONS>;
+type Owner<'life, 'd, ID> = State<'life, 'd, Port<'d, ID>, Driver, ID, MAX_CONNECTIONS>;
 
 #[doc(hidden)]
 pub struct Driver {
@@ -64,8 +55,8 @@ impl Driver {
 
 const _: () = assert!(core::mem::size_of::<Driver>() == 0);
 
-impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
-    Spec<'life, 'd, Port<'e, 'd, ID>, ID, MAX_CONNECTIONS> for Driver
+impl<'life, 'd: 'life, ID: Identity>
+    Spec<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Driver
 {
     type Codec = codec::Bytes;
     type Connect = Full;
@@ -75,20 +66,20 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
     type Receipt = ();
     type Requests = request::Enabled;
     type Response = response::Resume<Pending<'d>, Pending<'d>>;
-    type Send = compose::Either<pool::Cursor, pair::Source<resident::Shared<'d>>>;
+    type Send = Either<pool::Cursor, pair::Source<resident::Shared<'d>>>;
 
-    fn codec<'a>(owner: &'a Owner<'life, 'e, 'd, ID>) -> &'a Self::Codec {
+    fn codec<'a>(owner: &'a Owner<'life, 'd, ID>) -> &'a Self::Codec {
         &owner.logic().codec
     }
 }
 
-impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
-    Plain<'life, 'd, Port<'e, 'd, ID>, ID, MAX_CONNECTIONS> for Driver
+impl<'life, 'd: 'life, ID: Identity>
+    Plain<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Driver
 {
     fn reject(
-        owner: &mut Owner<'life, 'e, 'd, ID>,
+        owner: &mut Owner<'life, 'd, ID>,
         cause: scope::Error,
-        context: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send, ID>,
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> response::Delivery<Pending<'d>> {
         let port = owner.root();
         let conn = context.conn_id;
@@ -105,9 +96,9 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
     }
 
     fn deliver<'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        owner: &mut Owner<'life, 'e, 'd, ID>,
+        owner: &mut Owner<'life, 'd, ID>,
         head: Deferred<'input, 'd, R>,
-        context: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send, ID>,
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> response::Delivery<Pending<'d>>
     where
         'd: 'input,
@@ -122,7 +113,7 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
         let retained = match session.try_bind(*head.budget()) {
             Ok(()) => head
                 .bind(
-                    <client::Plan<section::Plan> as domain::Plan<resident::Shared<'d>>>::RETENTION,
+                    sark_h2::INGRESS_RETENTION,
                 )
                 .try_into()
                 .map_err(error::Error::Retention),
@@ -144,11 +135,11 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
     }
 }
 
-impl<'life, 'e: 'life, 'd: 'life, ID: Identity + 'life>
-    policy::Output<'life, 'd, Port<'e, 'd, ID>, ID, MAX_CONNECTIONS> for Driver
+impl<'life, 'd: 'life, ID: Identity + 'life>
+    policy::Output<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Driver
 {
     fn sent(
-        owner: &mut Owner<'life, 'e, 'd, ID>,
+        owner: &mut Owner<'life, 'd, ID>,
         conn: conn::Id<'d, ID>,
         _: egress::Pending,
         token: &mut region::Token<region::Identity<'d, 1>>,
@@ -162,8 +153,8 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity + 'life>
     }
 
     fn cancel(
-        owner: &Owner<'life, 'e, 'd, ID>,
-        _: Self::Send,
+        owner: &Owner<'life, 'd, ID>,
+        _: slot::Occupied<'_, Self::Send>,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         let port = owner.root();
@@ -172,54 +163,31 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity + 'life>
     }
 }
 
-impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
-    policy::Requests<'life, 'd, Port<'e, 'd, ID>, ID, MAX_CONNECTIONS> for Driver
+impl<'life, 'd: 'life, ID: Identity>
+    policy::Requests<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Driver
 {
     fn drain(
-        owner: &Owner<'life, 'e, 'd, ID>,
-        requests: &mut request::Requests<'_, '_, '_, 'd, Self::Send, ID>,
+        owner: &Owner<'life, 'd, ID>,
+        requests: &mut request::Requests<'_, '_, 'd, Self::Send, ID>,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
-        let conn = requests.connection();
         let port = owner.root();
-        let mut state = port.shared.source(token);
-        port.io.drain(requests);
-        loop {
-            match state.with(|state, done| state.flush(requests, done)) {
-                Ok(io::Flush::Written) => continue,
-                Ok(io::Flush::Exhausted) => state.signal(conn),
-                Ok(io::Flush::Saturated | io::Flush::Empty) => {}
-                Err(io::Failure::Prepare(failure)) => {
-                    state.fail(conn, error::Error::Prepare(failure));
-                    requests.close(close::Directive::cut_retry(close::Reason::Capacity(
-                        close::Capacity::Transport,
-                    )));
-                }
-                Err(io::Failure::Payload(failure)) => {
-                    state.fail(conn, error::Error::Payload(failure));
-                    requests.close(close::Directive::cut_retry(close::Reason::Capacity(
-                        close::Capacity::Transport,
-                    )));
-                }
-                Err(io::Failure::Reserve(cause)) => {
-                    state.fail(conn, error::Error::Reserve(cause));
-                    requests.close(close::Directive::cut_retry(close::Reason::Egress(cause)));
-                }
-                Err(io::Failure::Drive(cause)) => {
-                    state.fail(conn, error::Error::Protocol(cause));
-                    requests.close(close::Directive::cut_retry(close::Reason::Protocol));
-                }
-            }
-            break;
-        }
+        table::Table::with_source(
+            channel::raw::Source { shared: &port.shared, token },
+            |state, scope, sink| {
+                let done = (scope, sink);
+                port.shared.drain(state, &done);
+                let _ = port.io.drain_ready(requests);
+                state.drain(requests, &done);
+            },
+        )
     }
 }
-
-impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
-    admit::Register<'life, 'd, Port<'e, 'd, ID>, ID, MAX_CONNECTIONS> for Driver
+impl<'life, 'd: 'life, ID: Identity>
+    admit::Register<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Driver
 {
     fn register(
-        owner: &Owner<'life, 'e, 'd, ID>,
+        owner: &Owner<'life, 'd, ID>,
         active: &conn::Activation<'_, 'd, ID>,
     ) -> app::Admission {
         match owner.root().io.try_activate(active) {
@@ -234,16 +202,16 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
     }
 }
 
-impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
-    policy::Connected<'life, 'd, Port<'e, 'd, ID>, ID, MAX_CONNECTIONS> for Driver
+impl<'life, 'd: 'life, ID: Identity>
+    policy::Connected<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Driver
 {
     type Activation = Registered;
 
     fn connect(
-        owner: &mut Owner<'life, 'e, 'd, ID>,
+        owner: &mut Owner<'life, 'd, ID>,
         _: attempt::Completion<'_, 'd, ID>,
         _: socket::Addr,
-        mut ctx: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send, ID>,
+        mut ctx: turns::Startup<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) {
         let port = owner.root();
         let conn = ctx.connection();
@@ -260,11 +228,11 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
     }
 }
 
-impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
-    policy::Failed<'life, 'd, Port<'e, 'd, ID>, ID, MAX_CONNECTIONS> for Driver
+impl<'life, 'd: 'life, ID: Identity>
+    policy::Failed<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Driver
 {
     fn failed(
-        owner: &mut Owner<'life, 'e, 'd, ID>,
+        owner: &mut Owner<'life, 'd, ID>,
         _: attempt::Completion<'_, 'd, ID>,
         _: attempt::ConnectFault,
         _: &mut driver::Context<'_, 'd>,
@@ -274,13 +242,13 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
     }
 }
 
-impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
-    policy::Exhausted<'life, 'd, Port<'e, 'd, ID>, ID, MAX_CONNECTIONS> for Driver
+impl<'life, 'd: 'life, ID: Identity>
+    policy::Exhausted<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Driver
 {
     fn exhaust(
-        owner: &mut Owner<'life, 'e, 'd, ID>,
+        owner: &mut Owner<'life, 'd, ID>,
         _: attempt::Completion<'_, 'd, ID>,
-        cause: opening::Exhaustion,
+        cause: open::Exhaustion,
         context: &mut driver::Context<'_, 'd>,
     ) {
         let port = owner.root();
@@ -290,13 +258,13 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
     }
 }
 
-impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
-    policy::Lifecycle<'life, 'd, Port<'e, 'd, ID>, ID, MAX_CONNECTIONS> for Driver
+impl<'life, 'd: 'life, ID: Identity + 'life>
+    policy::Lifecycle<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Driver
 {
     type Drain = Ready;
 
     fn transmit_failed(
-        owner: &Owner<'life, 'e, 'd, ID>,
+        owner: &Owner<'life, 'd, ID>,
         conn: conn::Id<'d, ID>,
         failure: conn::Transmit,
         regions: &mut (
@@ -312,9 +280,9 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
     }
 
     fn io_fail(
-        owner: &mut Owner<'life, 'e, 'd, ID>,
+        owner: &mut Owner<'life, 'd, ID>,
         failure: Errno,
-        context: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send, ID>,
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) {
         let port = owner.root();
         let conn = context.conn_id;
@@ -325,16 +293,23 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
     }
 
     fn clear_send<'turn>(
-        owner: &Owner<'life, 'e, 'd, ID>,
+        owner: &Owner<'life, 'd, ID>,
         conn: conn::Id<'d, ID>,
         context: &mut turns::Retirement<'_, 'turn, 'd>,
     ) -> egress::Cleared {
         let (work, region) = context.parts();
-        owner.root().io.retire(conn, work, region, drop)
+        let mut drain = match owner.root().io.retire(conn, work, region) {
+            std::ops::ControlFlow::Break(result) => return result,
+            std::ops::ControlFlow::Continue(drain) => drain,
+        };
+        while let quota::Admission::Item(value) = drain.take() {
+            drop(value);
+        }
+        drain.finish()
     }
 
     fn quarantine(
-        owner: &Owner<'life, 'e, 'd, ID>,
+        owner: &Owner<'life, 'd, ID>,
         conn: conn::Id<'d, ID>,
         _: &mut Self::ConnState,
         reason: close::Reason,
@@ -350,8 +325,8 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
     }
 
     fn disconnect(
-        owner: &mut Owner<'life, 'e, 'd, ID>,
-        mut context: turns::Retired<'_, 'd, Self::ConnState, ID, Owner<'life, 'e, 'd, ID>>,
+        owner: &mut Owner<'life, 'd, ID>,
+        mut context: turns::Retired<'_, 'd, Self::ConnState, ID, Owner<'life, 'd, ID>>,
     ) {
         let reason = context.reason();
         let conn = context.connection();
@@ -362,19 +337,20 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
     }
 }
 
-impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
-    policy::Scheduling<'life, 'd, Port<'e, 'd, ID>, ID, MAX_CONNECTIONS> for Driver
+impl<'life, 'd: 'life, ID: Identity>
+    policy::Scheduling<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Driver
 {
     fn progress(
-        owner: &Owner<'life, 'e, 'd, ID>,
+        owner: &Owner<'life, 'd, ID>,
         _: &region::Token<region::Identity<'d>>,
         _: clock::Clock<'_, 'd>,
-    ) -> Progress<'d> {
+        _: Option<&mut Waits<'d>>,
+    ) -> ControlFlow<()> {
         owner.root().shared.progress()
     }
 
     fn park<'turn>(
-        owner: &mut Owner<'life, 'e, 'd, ID>,
+        owner: &mut Owner<'life, 'd, ID>,
         work: Work<'turn, 'd>,
         regions: &mut (
             region::Token<region::Identity<'d>>,
@@ -386,7 +362,7 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity>
         shared.flush_wake(work);
     }
 
-    fn shutdown(owner: &mut Owner<'life, 'e, 'd, ID>) {
+    fn shutdown(owner: &mut Owner<'life, 'd, ID>) {
         let shared = &owner.root().shared;
         shared.wake_all();
     }

@@ -411,7 +411,7 @@ fn authority_has_no_alloc() {
         let () = result.expect("one valid Host field must apply");
         let result = target::Target::parse(b"GET", AUTHORITY_TARGET);
         let target = result.expect("origin-form target must parse");
-        let result = scan.admit_target(target, b"HTTP/1.1", target::Policy::Require);
+        let result = scan.admit_target(target, Version::Eleven, target::Policy::Require);
         let target = result.expect("Host must satisfy required authority");
         target.body()
     });

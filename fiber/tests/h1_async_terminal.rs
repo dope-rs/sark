@@ -1,5 +1,6 @@
 pub mod common;
 
+use o3::base::Either;
 use sark_fiber::server::Serve as _;
 use std::{
     cell::Cell,
@@ -8,12 +9,14 @@ use std::{
     time::Duration,
 };
 
-use common::server::recover;
 use common::{
     h1::terminal::{__W, App, CASES},
     server::{self, Plan},
 };
-use dope::core::driver::life::recovery::Policy;
+use dope::{
+    core::driver::life::{creation, domain as generation},
+    runtime::executor::session::Completion,
+};
 
 #[test]
 fn terminal_stops_pipeline() {
@@ -90,23 +93,30 @@ fn accept_failure_finishes_generated_server() {
         let ((), served) = Entry(move || {
             worker.run(|context| {
                 let calls = Cell::new(0);
-                App::serve(
+                let mut attempt = creation::Attempt::new();
+                let mut teardown = generation::Teardown::default();
+                let mut completion = Completion::new();
+                let result = match App::serve(
                     plan.with_bound(listener),
                     context,
                     __W(&calls),
                     sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                    Policy::new(drop, recover),
-                    |result| {
-                        let error = result.err().expect("terminal listener failure");
-                        assert!(matches!(
-                            error.cause(),
-                            run::RunCause::Failure(run::Cause::Execute(run::ExecutionError::Accept {
-                                cause: AcceptError::Completion(accept::Failure::Syscall(error)),
-                                drive: None,
-                            })) if *error == Errno::INVALID_ARGUMENT
-                        ));
-                    },
-                )
+                    &mut attempt, &mut teardown, &mut completion,
+                    drop,
+                ) {
+                    Ok(result) => result,
+                    Err(cause) => return Err(cause),
+                };
+                let error = result.ok().expect("native server entry")
+                    .expect("server session").err().expect("terminal listener failure");
+                assert!(matches!(
+                    error,
+                    run::ExecutionError::Accept {
+                        cause: AcceptError::Completion(accept::Failure::Syscall(error)),
+                        drive: None,
+                    } if error == Errno::INVALID_ARGUMENT
+                ));
+                Ok(())
             })
         })
         .with(|| {
@@ -126,28 +136,21 @@ fn accept_failure_finishes_generated_server() {
 fn observes_either_listener_on_one_driver() {
     use std::{net::SocketAddr, ops::ControlFlow, os::fd::AsFd as _};
 
-    use dope::{
-        core::{
-            Backend, Errno,
-            dope_sys::io::socket::{How, Socket as _},
-            driver::{
-                route::{KeyTag, Tag},
-                storage,
-            },
-            io::{
-                Reclaimed,
-                event::{batch::Flow, net::accept},
-                socket::Listener,
-            },
-        },
-        manifold::{app::Host, network::listener::AcceptError},
-        net::wire::{self, domain},
-        runtime::{executor::session, topology},
-    };
+    use dope::core::{Backend, Errno};
+    use dope::core::dope_sys::io::socket::{How, Socket as _};
+    use dope::core::driver::route::{KeyTag, Tag};
+    use dope::core::io::Reclaimed;
+    use dope::core::io::event::batch::Flow;
+    use dope::core::io::event::net::accept;
+    use dope::core::io::socket::Listener;
+    use dope::manifold::network::listener::AcceptError;
+    use dope::manifold::network::wire;
+    use dope::manifold::network::wire::domain;
+    use dope::runtime::executor::session;
     use dope_fiber::{
         abi::{
             self,
-            race::{Either, Race},
+            race::Race,
         },
         task::{done::Once, storage::scope::Brand},
     };
@@ -168,76 +171,97 @@ fn observes_either_listener_on_one_driver() {
                 .with_bound(first);
             let second = common::h2::tls::plan(second).expect("H2 plan");
             let profile = first.config();
-            let storage = storage::With::new((), date::Clock::new().expect("Date clock"));
-            let plans = (first, second);
-            let mut reports = Plan::try_reports(&plans).expect("reclaim reports");
-            let prepared = topology::Plan::new(storage, plans)
-                .with_install(profile)
-                .expect("combined claims");
+            let clock = date::Clock::new().expect("Date clock");
+            let layout = dope::core::driver::settings::claim::Needs::from_tree(&(&first, &second))
+                .and_then(|needs| needs.apply_to(profile)).expect("combined claims");
+            let mut reports = dope_test::reclaim::Reports::new(
+                layout, [<dope::core::driver::route::FrameworkTag<
+                    dope::core::driver::route::kind::Any,
+                > as Tag>::ROUTE],
+            );
             let calls = Cell::new(0);
             let state = __W(&calls);
             let mut finish = session::Completion::new();
-            prepared.enter_with(
+            dope_test::scope::Driver::new(layout).run(
                 (),
-                |worker| worker.lend(|(first, second), stage| {
-                    Brand::with(|first_brand| Brand::with(|second_brand| {
-                        let first_app = App::new::<wire::Identity, KeyTag<0>>(
+                dope_test::scope::Run::new::<(), (), _>(|(), mut session| {
+                    let mut first_watch = dope::manifold::network::listener::Watch::new();
+                    let mut second_watch = dope::manifold::network::listener::Watch::new();
+                    let completed = Brand::with(|first_brand| Brand::with(|second_brand| {
+                        let (install, deadline) = first.into_install(domain::Local::new(wire::Identity));
+                        let hash = dope::runtime::random::HashState::new(&session.driver(),
+                            dope::manifold::network::listener::Domain::for_listener(0));
+                        let prepared = install.prepare(hash, &mut session.driver()).expect("H1 storage");
+                        let first_app = App::try_new::<wire::Identity, KeyTag<0>, _>(
                             first_brand, &state, sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                        );
-                        let second_app = App::multiplexed::<wire::Identity, KeyTag<2>, _>(
+                            prepared.binding(session.driver().driver_ref()), deadline, &clock,
+                        ).expect("H1 application");
+                        let (first_observer, mut first_wait) = first_watch.split();
+                        let native = prepared.build(first_app, first_observer, &mut session.driver())
+                            .expect("H1 listener");
+                        let date = dope::manifold::timing::interval::Interval::<KeyTag<1>>::every_second(
+                            &mut session.driver(),
+                        ).expect("Date interval");
+                        let first = sark_h1::server::run::Root::new(native, &clock, date);
+                        let hash = dope::runtime::random::HashState::new(&session.driver(),
+                            dope::manifold::network::listener::Domain::for_listener(2));
+                        let prepared = second.tasks(1).prepare_in(
+                            domain::Local::new(wire::Identity), hash, &mut session.driver(),
+                        ).expect("H2 storage");
+                        let prepared = prepared.try_configure(
+                            sark_h2::server::task::timers::Disabled,
+                            sark_h2::server::task::service::Native::new(),
+                        ).expect("H2 protocol and retention");
+                        let second_app = App::try_multiplexed::<wire::Identity, KeyTag<2>, _>(
                             second_brand, &state, sark_fiber::Config::new(1),
-                        );
-                        first.install(stage, domain::Local::new(wire::Identity), first_app,
-                            |first, mut first_wait, stage| {
-                                second.tasks(second_app, 1).try_install::<wire::Identity, _, _, _, _, _, _>(
-                                    stage, domain::Local::new(wire::Identity), sark_h2::server::task::timers::Disabled,
-                                    |second, mut second_wait, stage| {
-                                        let watches = [first_wait.watch(), second_wait.watch()];
-                                        let result = stage.with_app(
-                                            &mut finish,
-                                            server::accept::Listeners::new(first, Host::new(second)),
-                                            |app| {
-                                                let first = abi::poll_fn(move |cx| {
-                                                    first_wait.poll(cx.as_ref().completion())
-                                                });
-                                                let second = abi::poll_fn(move |cx| {
-                                                    let result = second_wait.poll(cx.as_ref().completion());
-                                                    // Both waiters are registered before the one native fault.
-                                                    if let Some(fault) = fault.take() {
-                                                        Backend::shutdown::<Errno>(fault.as_fd(), How::READ)
-                                                            .expect("stop selected listener");
-                                                    }
-                                                    result
-                                                });
-                                                app.drive_until(Once::new(Race::new(first, second)))
-                                            },
-                                        );
-                                        let result = result.as_ref().map_err(|error| error.cause())
-                                            .expect("combined session retirement");
-                                        let (observed, cause) = match result.as_ref().expect("drive") {
-                                            ControlFlow::Break(Either::Left(cause)) => (0, cause),
-                                            ControlFlow::Break(Either::Right(cause)) => (1, cause),
-                                            ControlFlow::Continue(_) => panic!("unexpected shutdown"),
-                                        };
-                                        assert_eq!(observed, selected);
-                                        assert!(matches!(cause,
-                                            AcceptError::Completion(accept::Failure::Syscall(error))
-                                                if *error == Errno::INVALID_ARGUMENT
-                                        ));
-                                        assert!(matches!(watches[selected].error(),
-                                            Some(AcceptError::Completion(accept::Failure::Syscall(error)))
-                                                if error == Errno::INVALID_ARGUMENT
-                                        ));
-                                        assert!(watches[1 - selected].error().is_none());
-                                    },
-                                ).expect("second install");
-                            },
-                        ).expect("first install");
+                            prepared.binding(session.driver().driver_ref()),
+                        ).expect("H2 application");
+                        let (second_observer, mut second_wait) = second_watch.split();
+                        let second = prepared.build(second_app, second_observer, &mut session.driver())
+                            .expect("H2 listener");
+                        let session = match session.admit(None) {
+                            Ok(session) => session,
+                            Err(failed) => return failed.complete(),
+                        };
+                        let first_wait = abi::poll_fn(move |cx| {
+                            first_wait.poll(cx.as_ref().completion())
+                        });
+                        let second_wait = abi::poll_fn(move |cx| {
+                            let result = second_wait.poll(cx.as_ref().completion());
+                            if let Some(fault) = fault.take() {
+                                Backend::shutdown::<Errno>(fault.as_fd(), How::READ)
+                                    .expect("stop selected listener");
+                            }
+                            result
+                        });
+                        session.drive_until(
+                            server::accept::Listeners::new(first, second),
+                            Once::new(Race::new(first_wait, second_wait)),
+                        )
                     }));
+                    let result: dope::runtime::topology::lending::Result<'_, Infallible, _> =
+                        completed.finish(&mut finish);
+                    let result = result.as_ref().expect("combined session retirement");
+                    let (observed, cause) = match result.as_ref().expect("drive") {
+                        ControlFlow::Break(Either::Left(cause)) => (0, cause),
+                        ControlFlow::Break(Either::Right(cause)) => (1, cause),
+                        ControlFlow::Continue(_) => panic!("unexpected shutdown"),
+                    };
+                    assert_eq!(observed, selected);
+                    assert!(matches!(cause,
+                        AcceptError::Completion(accept::Failure::Syscall(error))
+                            if *error == Errno::INVALID_ARGUMENT
+                    ));
+                    let watches = [&first_watch, &second_watch];
+                    assert!(matches!(watches[selected].error(),
+                        Some(AcceptError::Completion(accept::Failure::Syscall(error)))
+                            if error == Errno::INVALID_ARGUMENT
+                    ));
+                    assert!(watches[1 - selected].error().is_none());
                 }),
-                Policy::new(|event| reports.push(event), recover),
+                |event| reports.push(event),
                 |result| {
-                    result.as_ref().map_err(|error| error.cause()).expect("combined topology");
+                    result.as_ref().map_err(|error| error.cause()).expect("combined driver");
                 },
             );
             let route = [<KeyTag<0> as Tag>::ROUTE, <KeyTag<2> as Tag>::ROUTE][selected];

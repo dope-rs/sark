@@ -18,7 +18,7 @@ use sark_core::{
     manifold::task::{Target, app::Runtime},
     route,
 };
-use startup::setup::Setup;
+pub use startup::setup::Setup;
 
 use crate::{conn::options, frame, manifold::requests};
 
@@ -26,7 +26,7 @@ pub mod deadline;
 pub mod failure;
 mod handler;
 pub mod rotation;
-mod session;
+pub(in crate::manifold) mod session;
 pub mod startup;
 /// Server task typestates and runtime contracts.
 pub mod task;
@@ -64,11 +64,12 @@ fn reject_error_code(error: route::Reject) -> frame::ErrorCode {
         route::Reject::BadRequest => frame::ErrorCode::Message,
         route::Reject::Internal => frame::ErrorCode::Internal,
         route::Reject::Unavailable => frame::ErrorCode::RequestRejected,
+        route::Reject::PayloadTooLarge => frame::ErrorCode::ExcessiveLoad,
     }
 }
 
 fn input_error_code<'d, R: Runtime<'d>>(
-    error: input::Error<<R::Build as body::Push<'d>>::Error>,
+    error: input::Error<R::PushError>,
 ) -> frame::ErrorCode {
     match error {
         input::Error::Request(error) => request_error_code(error),
@@ -84,7 +85,7 @@ fn payload_error_code(error: buffered::Error<assembly::Error>) -> frame::ErrorCo
 }
 
 fn flow_error_code<'d, R: Runtime<'d>>(
-    error: flow::Error<<R::Build as body::Build<'d>>::StepError>,
+    error: flow::Error<R::StepError>,
 ) -> frame::ErrorCode {
     match error {
         flow::Error::LengthMismatch => frame::ErrorCode::Message,
@@ -95,7 +96,7 @@ fn flow_error_code<'d, R: Runtime<'d>>(
 }
 
 fn build_error_code<'d, R: Runtime<'d>>(
-    error: entries::Failure<<R::Build as body::Build<'d>>::StepError>,
+    error: entries::Failure<R::StepError>,
 ) -> frame::ErrorCode {
     match error {
         entries::Failure::Step(error) => flow_error_code::<R>(error),
@@ -129,7 +130,6 @@ fn request_error_code(error: requests::Error) -> frame::ErrorCode {
         )
         | requests::Error::Lookup(_)
         | requests::Error::Identity
-        | requests::Error::Build
         | requests::Error::Dispatch => frame::ErrorCode::Internal,
     }
 }

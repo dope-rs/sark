@@ -1,10 +1,10 @@
 use core::{cell::Cell, num::NonZero};
 
+use o3::buffer::{resident, segments::Shape};
 use sark_core::{
     body::{self, credit},
-    life,
+    life, manifold::stream::Boundary, route,
 };
-use sark_http::payload::owned;
 
 pub const BYTES: &[u8] = b"abc";
 
@@ -13,7 +13,7 @@ pub struct Invalid;
 
 pub struct Ready<'d> {
     pub released: credit::Amount,
-    segments: Vec<owned::Segment<'d>>,
+    segments: Vec<resident::Shared<'d>>,
     finished: bool,
     outcome: Result<(), Invalid>,
     valid: &'d Cell<bool>,
@@ -31,44 +31,52 @@ impl<'d> Ready<'d> {
     }
 }
 
-impl<'d> body::Build<'d> for Ready<'d> {
-    type Output = Vec<owned::Segment<'d>>;
+impl<'d> route::TaskBuild<'d> for Ready<'d> {
+    type Part = ();
+    type Output = Vec<resident::Shared<'d>>;
     type StepError = Invalid;
 
-    fn finish_input(mut self, declared: usize) -> Self {
-        self.valid
-            .set(self.valid.get() && !self.finished && declared == 3);
+    fn finish_input(&mut self, declared: usize) {
+        self.valid.set(self.valid.get() && !self.finished && declared == 3);
         self.finished = true;
-        self
     }
 
-    fn step(self, _: NonZero<usize>) -> body::Step<Self, Self::Output, Invalid> {
+    fn poll(&mut self, _: NonZero<usize>, _: Boundary) -> body::Step<(), Invalid> {
         self.valid.set(self.valid.get() && self.finished);
-        body::Step::Ready {
-            output: self.segments,
-            released: self.released,
-        }
+        body::Step::Ready { output: (), released: self.released }
+    }
+
+    fn finish(self, _: ()) -> Self::Output {
+        self.segments
+    }
+
+    fn reject(_: Invalid) -> route::Reject {
+        route::Reject::Internal
     }
 }
 
-impl<'d> body::Push<'d> for Ready<'d> {
+impl<'d> route::Push<'d> for Ready<'d> {
     type Error = Invalid;
 
-    fn observe<C: Copy, S: Copy, O: life::Observer<C, S>>(error: &Self::Error, observer: &mut O) {
+    fn observe<C: Copy, S: Copy, O: life::Observer<C, S>>(error: &Invalid, observer: &mut O) {
         observer.diagnostic(&("push", error));
     }
 
-    fn push(mut self, segment: owned::Segment<'d>) -> body::Transfer<Self, Self::Error> {
-        self.segments.push(segment);
-        match self.outcome {
-            Ok(()) => body::Transfer::Accepted(self),
-            Err(error) => body::Transfer::Rejected { build: self, error },
+    fn reject_push(_: Invalid) -> route::Reject {
+        route::Reject::Internal
+    }
+
+    fn push(&mut self, segments: Shape<resident::Shared<'d>>) -> Result<(), Invalid> {
+        for segment in segments {
+            self.segments.push(segment);
+            self.outcome?;
         }
+        Ok(())
     }
 }
 
 pub struct Failed<'d> {
-    segments: Vec<owned::Segment<'d>>,
+    segments: Vec<resident::Shared<'d>>,
     released: credit::Amount,
     dropped: &'d Cell<(usize, usize)>,
     state: usize,
@@ -76,44 +84,45 @@ pub struct Failed<'d> {
 
 impl<'d> Failed<'d> {
     pub fn new(dropped: &'d Cell<(usize, usize)>, released: credit::Amount) -> Self {
-        Self {
-            segments: Vec::new(),
-            released,
-            dropped,
-            state: 0,
-        }
+        Self { segments: Vec::new(), released, dropped, state: 0 }
     }
 }
 
-impl<'d> body::Build<'d> for Failed<'d> {
+impl<'d> route::TaskBuild<'d> for Failed<'d> {
+    type Part = ();
     type Output = ();
     type StepError = Invalid;
 
-    fn finish_input(mut self, declared: usize) -> Self {
+    fn finish_input(&mut self, declared: usize) {
         self.state = declared;
-        self
     }
 
-    fn step(mut self, budget: NonZero<usize>) -> body::Step<Self, (), Invalid> {
+    fn poll(&mut self, budget: NonZero<usize>, _: Boundary) -> body::Step<(), Invalid> {
         self.state = budget.get();
-        body::Step::Failed {
-            released: self.released,
-            build: self,
-            error: Invalid,
-        }
+        body::Step::Failed { released: self.released, error: Invalid }
+    }
+
+    fn finish(self, _: ()) {}
+
+    fn reject(_: Invalid) -> route::Reject {
+        route::Reject::Internal
     }
 }
 
-impl<'d> body::Push<'d> for Failed<'d> {
+impl<'d> route::Push<'d> for Failed<'d> {
     type Error = Invalid;
 
     fn observe<C: Copy, S: Copy, O: life::Observer<C, S>>(error: &Invalid, observer: &mut O) {
         observer.diagnostic(error);
     }
 
-    fn push(mut self, segment: owned::Segment<'d>) -> body::Transfer<Self, Invalid> {
-        self.segments.push(segment);
-        body::Transfer::Accepted(self)
+    fn reject_push(_: Invalid) -> route::Reject {
+        route::Reject::Internal
+    }
+
+    fn push(&mut self, segments: Shape<resident::Shared<'d>>) -> Result<(), Invalid> {
+        self.segments.extend(segments);
+        Ok(())
     }
 }
 

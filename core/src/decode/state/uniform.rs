@@ -1,12 +1,12 @@
 use core::ops::ControlFlow;
 
 use crate::{
-    body::admit::{Finished, Open, Track},
+    body::{Segmented, admit::{Finished, Open, Track}},
     decode::{
         exec, request,
         state::{
-            Admission, Admitted, Each, Finish, Flow, Fold, Map, Routed, Set, Slot, Uniforms, Whole,
-            admit, body, open,
+            Admission, Admitted, Flow, Fold, Map, Routed, Set, Uniforms, Whole, admit, body,
+            open,
         },
     },
 };
@@ -14,42 +14,44 @@ use crate::{
 /// One-route representation with no route discriminant.
 pub struct Uniform<P, F: Set> {
     slot: Whole<P>,
-    body: request::Body<F::SyncOpen, F::SyncFinished>,
+    body: request::Body<F::SyncOpen<Segmented>, F::SyncFinished<Segmented>>,
 }
 
 impl<P, F: Set> Uniform<P, F> {
-    pub const fn new(prep: P, body: request::Body<F::SyncOpen, F::SyncFinished>) -> Self {
+    pub const fn new(prep: P, body: request::Body<F::SyncOpen<Segmented>, F::SyncFinished<Segmented>>) -> Self {
         Self {
             slot: Whole::new(prep),
             body,
         }
     }
 
-    pub(super) fn into_parts(self) -> (P, request::Body<F::SyncOpen, F::SyncFinished>) {
+    pub(super) fn into_parts(self) -> (P, request::Body<F::SyncOpen<Segmented>, F::SyncFinished<Segmented>>) {
         (self.slot.0, self.body)
+    }
+}
+
+impl<'d, P> Uniform<P, super::Received<'d>> {
+    pub fn into_ready(self) -> (P, crate::body::Body<o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>>) {
+        match self.body {
+            request::Body::Finished(body) => (self.slot.0, body),
+            request::Body::Open(never) => match never {},
+        }
     }
 }
 
 impl<P> Uniform<P, Admitted> {
     pub fn into_request(self) -> AdmittedBody<P> {
         match self.body {
-            request::Body::Open(body) => request::Body::Open(self.slot.admit(body)),
-            request::Body::Finished(body) => request::Body::Finished(self.slot.admit(body)),
+            request::Body::Open(body) => request::Body::Open(request::Admitted::new(self.slot.0, body)),
+            request::Body::Finished(body) => request::Body::Finished(request::Admitted::new(self.slot.0, body)),
         }
     }
 }
 
-impl<P, F: Set> Flow<P, F> for Uniform<P, F> {
+impl<'d, P: request::Prepared<'d, Family = Uniforms<P>>, F: Set> Flow<'d, P, F> for Uniform<P, F> {
     type Family = Uniforms<P>;
 
-    fn each<'a, M: Each<P, F>>(&'a mut self, each: M) -> M::Output<'a> {
-        match &mut self.body {
-            request::Body::Open(body) => each.sync_open(&self.slot, body),
-            request::Body::Finished(body) => each.sync_done(&self.slot, body),
-        }
-    }
-
-    fn map_retain<G: Set, M: Map<P, F, G>>(
+    fn map_retain<G: Set, M: Map<'d, P, F, G>>(
         self,
         map: M,
     ) -> ControlFlow<M::Break, (M::Retained, Uniform<P, G>)> {
@@ -66,7 +68,7 @@ impl<P, F: Set> Flow<P, F> for Uniform<P, F> {
         ControlFlow::Continue((retained, Uniform { slot, body }))
     }
 
-    fn fold<T: Fold<P, F>>(self, fold: T) -> T::Output {
+    fn fold<T: Fold<'d, P, F>>(self, fold: T) -> T::Output {
         match self.body {
             request::Body::Open(body) => fold.sync_open(self.slot, body),
             request::Body::Finished(body) => fold.sync_done(self.slot, body),
@@ -75,66 +77,57 @@ impl<P, F: Set> Flow<P, F> for Uniform<P, F> {
 
     fn finish(self) -> Result<Self, Self>
     where
-        F: Finish,
+        F: admit::End,
     {
         let request::Body::Open(body) = self.body else {
             return Err(self);
         };
         Ok(Self {
             slot: self.slot,
-            body: request::Body::Finished(F::sync(body)),
+            body: request::Body::Finished(F::sync::<Segmented>(body)),
         })
     }
 
-    fn open_mut(&mut self) -> &mut F::Body
-    where
-        F: open::Set,
-    {
-        match &mut self.body {
-            request::Body::Open(body) => body,
-            request::Body::Finished(never) => match *never {},
-        }
-    }
-
-    fn fold_open<V: open::Fold<P, F>>(self, visit: V) -> V::Output
+    fn fold_open<V: open::Fold<'d, P, F>>(self, visit: V) -> V::Output
     where
         F: open::Set,
     {
         match self.body {
             request::Body::Open(body) => visit.sync(self.slot, body),
-            request::Body::Finished(never) => match never {},
+            request::Body::Finished(never) => F::sync_done::<Segmented, _>(never),
         }
     }
 
-    fn consume<O, V: FnOnce(F::Body) -> O>(self, visit: V) -> O
-    where
-        F: open::Set,
-    {
-        match self.body {
-            request::Body::Open(body) => visit(body),
-            request::Body::Finished(never) => match never {},
-        }
-    }
+
 }
 
 impl<P, F: Set> body::Flow<F> for Uniform<P, F> {
     fn fold<T: body::Fold<F>>(self, fold: T) -> T::Output {
         match self.body {
-            request::Body::Open(body) => fold.apply(body::Value::SyncOpen(body)),
-            request::Body::Finished(body) => fold.apply(body::Value::SyncFinished(body)),
+            request::Body::Open(body) => fold.apply::<Segmented>(body::Value::SyncOpen(body)),
+            request::Body::Finished(body) => fold.apply::<Segmented>(body::Value::SyncFinished(body)),
+        }
+    }
+
+    fn inspect<V: body::Inspect<F>>(&mut self, visit: V) -> V::Output {
+        match &mut self.body {
+            request::Body::Open(body) => visit.apply::<Segmented>(body::Mut::SyncOpen(body)),
+            request::Body::Finished(body) => visit.apply::<Segmented>(body::Mut::SyncFinished(body)),
         }
     }
 }
 
-impl<P, G: admit::Payload> Admission<G> for Uniform<P, Routed> {
+impl<'d, P: request::Prepared<'d, Family = Uniforms<P>>, G: admit::Payload> Admission<'d, P, G>
+    for Uniform<P, Routed>
+{
     type Output = Uniform<P, G>;
 
     fn admit(self) -> Self::Output {
         Uniform {
             slot: self.slot,
             body: match self.body {
-                request::Body::Open(body) => request::Body::Open(body.into()),
-                request::Body::Finished(body) => request::Body::Finished(body.into()),
+                request::Body::Open(body) => request::Body::Open(G::sync_open::<Segmented>(body)),
+                request::Body::Finished(body) => request::Body::Finished(G::sync_done::<Segmented>(body)),
             },
         }
     }

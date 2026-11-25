@@ -3,9 +3,8 @@ use o3::{
     mem,
 };
 use sark_core::duplex::{self, input, machine};
-use sark_http::payload::owned;
 
-use crate::{Payload, manifold::requests};
+use crate::manifold::requests;
 
 pub(in crate::manifold) struct Buf<'d> {
     input: segments::Chain<resident::Shared<'d>>,
@@ -24,7 +23,7 @@ impl<'d> Buf<'d> {
 }
 
 impl<'d> input::Buf<'d> for Buf<'d> {
-    type Input = Payload<'d>;
+    type Input = segments::Shape<resident::Shared<'d>>;
     type Error = requests::Error;
     type Receipt = usize;
 
@@ -36,14 +35,14 @@ impl<'d> input::Buf<'d> for Buf<'d> {
     }
 
     fn push(&mut self, input: Self::Input) -> Result<(), mem::Rejected<Self::Input, Self::Error>> {
-        match input.into_body().into_shape() {
+        match input {
             segments::Shape::Empty => Ok(()),
             segments::Shape::One(owner) => match self.input.try_insert(owner) {
                 Ok(_) => Ok(()),
                 Err(fail) => {
                     let (owner, error) = fail.into_parts();
                     Err(mem::Rejected::new(
-                        Payload::from_body(owned::Segments::from(owner)),
+                        segments::Shape::One(owner),
                         requests::Error::Segments(error),
                     ))
                 }
@@ -53,7 +52,7 @@ impl<'d> input::Buf<'d> for Buf<'d> {
                 Err(fail) => {
                     let (owners, error) = fail.into_parts();
                     Err(mem::Rejected::new(
-                        Payload::from_body(owned::Segments::from(segments::Shape::Many(owners))),
+                        segments::Shape::Many(owners),
                         requests::Error::Segments(error),
                     ))
                 }
@@ -67,7 +66,7 @@ impl<'d> input::Buf<'d> for Buf<'d> {
         };
         let bytes = owner.as_ref().len();
         input::Take::Item {
-            input: owned::Segments::from(owner),
+            input: segments::Shape::One(owner),
             receipt: bytes,
         }
     }

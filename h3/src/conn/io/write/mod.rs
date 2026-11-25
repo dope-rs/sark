@@ -2,7 +2,6 @@ use dope_quic::{stream::send, wire::stream::Id};
 use o3::{
     buffer::{hold, resident},
     depot::queue::{group, ring},
-    mem,
 };
 use sark_core::manifold::stream::Boundary;
 use sark_http::field::metadata::section::rules;
@@ -71,10 +70,7 @@ impl<'d, P: rules::Policy, A: rules::Push> conn::Connection<'d, P, A> {
             .session
             .qpack_encoder
             .ok_or(conn::Error::EncoderMissing)?;
-        Single::new(&mut self.queues, target, front)
-            .map_err(mem::Rejected::discard)?
-            .commit::<hold::evidence::Off>();
-        Ok(())
+        self.queues.enqueue(target, front)
     }
 }
 
@@ -211,7 +207,7 @@ impl<'d, S, B> Queues<'d, S, B> {
     pub(in crate::conn) fn enqueue(
         &mut self,
         target: stream::Target,
-        entry: Entry<'d>,
+        entry: impl Stage<'d>,
     ) -> Result<(), conn::Error> {
         match Single::new(self, target, entry) {
             Ok(permit) => {

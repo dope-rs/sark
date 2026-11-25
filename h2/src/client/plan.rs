@@ -1,22 +1,12 @@
 use std::marker;
 
 use dope::core::random;
-use o3::{
-    alloc,
-    buffer::{hold, pool, pool::owners},
-    depot::capacity,
-};
-use sark_core::{
-    life::session,
-    manifold::{client::domain, schedule},
-};
+use sark_core::life::session;
 use sark_http::{field::metadata::section::rules, payload::compress::dynamic::hash};
 
 use crate::{
-    ClientRole, INGRESS_RETENTION,
-    client::Domain,
-    conn::{self, config, event, machine},
-    stream::Key,
+    ClientRole,
+    conn::{self, config, machine},
 };
 
 /// Validated storage and connection plan for one H2 client.
@@ -59,33 +49,16 @@ impl<F> From<config::Validated<ClientRole>> for Plan<F> {
     }
 }
 
-impl<F: rules::Policy, C: session::Storage> domain::Plan<C> for Plan<F> {
-    type Key = Key;
-    type Block = conn::DataBlock;
-    type Permit = pool::Span<owners::Plain<pool::Width<1>>, pool::Owned, pool::Frozen>;
-    type Fields = F::Block;
-    type Selection = F::Selection;
-    type Connection = machine::Connection<ClientRole, F, C>;
-    type Domain<T> = Domain<T, F>;
-    type Build = conn::Build;
-    type Storage = alloc::Error;
-
-    const RETENTION: hold::Policy = INGRESS_RETENTION;
-    const MIN_PREFIX: usize = event::MIN_RETAINED_WRITE_PREFIX_CAPACITY;
-
-    fn open(self) -> Result<Self::Connection, Self::Build> {
+impl<F: rules::Policy> Plan<F> {
+    pub fn open<C: session::Storage>(self) -> Result<machine::Connection<ClientRole, F, C>, conn::Build> {
         machine::Connection::from_plan(self.config)
     }
 
-    fn open_seeded(self, seed: &random::Seed) -> Result<Self::Connection, Self::Build> {
+    pub fn open_seeded<C: session::Storage>(
+        self,
+        seed: &random::Seed,
+    ) -> Result<machine::Connection<ClientRole, F, C>, conn::Build> {
         machine::Connection::from_seed(self.config, hash::Seed::new(seed))
-    }
-
-    fn domain<T>(cap: capacity::Count) -> Result<Self::Domain<T>, Self::Storage> {
-        Ok(Domain {
-            inner: schedule::Runtime::try_bounded(cap, cap)?,
-            marker: marker::PhantomData,
-        })
     }
 }
 

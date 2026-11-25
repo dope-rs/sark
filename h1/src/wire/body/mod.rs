@@ -1,20 +1,13 @@
-pub(crate) mod chunked;
-pub(crate) mod fixed;
-pub(crate) mod ingress;
+pub mod chunked;
+pub mod fixed;
+pub mod ingress;
 mod shape;
-mod view;
-
-pub(crate) use view::View;
 
 use sark_core::body::admit::Length;
 
-/// A complete body retaining its exact decoder or completed storage borrow.
-pub(crate) struct Frame<'frame, 'd> {
-    pub(crate) consumed: usize,
-    pub(crate) body: Payload<'frame, 'd>,
-}
+pub use sark_core::body::Fragments;
 
-pub(crate) enum Payload<'frame, 'd> {
+pub enum Payload<'frame, 'd> {
     Inline(usize),
     Chunked(chunked::Borrowed<'frame>),
     Streamed(ingress::Finished<'frame, 'd>),
@@ -22,7 +15,7 @@ pub(crate) enum Payload<'frame, 'd> {
 }
 
 impl Payload<'_, '_> {
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         match self {
             Self::Inline(len) | Self::Discarded(len) => *len,
             Self::Chunked(body) => body.len(),
@@ -30,7 +23,7 @@ impl Payload<'_, '_> {
         }
     }
 
-    pub(crate) fn length(&self) -> Length {
+    pub fn length(&self) -> Length {
         match self {
             Self::Inline(len) => Length::Known(*len),
             Self::Chunked(..) | Self::Streamed(..) | Self::Discarded(..) => Length::Unknown,

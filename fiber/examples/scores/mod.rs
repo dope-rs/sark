@@ -1,12 +1,12 @@
 use cartel_redis::value::source::ScoredText;
+use o3::buffer::write::Sink;
+use sark_http::payload::response::exact::Overflow;
+use sark_json::writing::{TryEncode, TrySize};
 
-pub(crate) enum Scores<T> {
-    Rows(T),
-    Empty,
-}
+pub(super) struct Scores<T>(pub(super) T);
 
 #[sark_json::json(try_encode)]
-pub(crate) struct Entry<'a> {
+struct Entry<'a> {
     user: &'a [u8],
     score: f64,
 }
@@ -20,31 +20,26 @@ impl<'a> From<(&'a str, f64)> for Entry<'a> {
     }
 }
 
-pub(crate) struct Iter<I>(Option<I>);
-
-impl<'a, I: Iterator<Item = (&'a str, f64)>> Iterator for Iter<I> {
-    type Item = Entry<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.as_mut()?.next().map(Entry::from)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match &self.0 {
-            Some(iter) => iter.size_hint(),
-            None => (0, Some(0)),
+impl<T: ScoredText> TrySize for Scores<T> {
+    fn try_size(&self) -> Result<usize, Overflow> {
+        let mut size = 2;
+        for (i, row) in self.0.iter().enumerate() {
+            size = Overflow::try_add(size, usize::from(i != 0))?;
+            size = Overflow::try_add(size, Entry::from(row).try_size()?)?;
         }
+        Ok(size)
     }
 }
 
-impl<'a, T: ScoredText> IntoIterator for &'a Scores<T> {
-    type Item = Entry<'a>;
-    type IntoIter = Iter<T::Iter<'a>>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        Iter(match self {
-            Scores::Rows(rows) => Some(rows.iter()),
-            Scores::Empty => None,
-        })
+impl<T: ScoredText> TryEncode for Scores<T> {
+    fn try_write<W: Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
+        writer.write_slice(b"[")?;
+        for (i, row) in self.0.iter().enumerate() {
+            if i != 0 {
+                writer.write_slice(b",")?;
+            }
+            Entry::from(row).try_write(writer)?;
+        }
+        writer.write_slice(b"]")
     }
 }

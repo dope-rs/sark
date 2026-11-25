@@ -13,24 +13,20 @@ use common::{
         events::Log,
         tls::{self, HEADERS, RESPONSE, Shared, State},
     },
-    server::{self, recover},
+    server::{self},
 };
-use dope::{
-    core::{
-        driver::{
-            life::recovery::Policy,
-            route::{FrameworkTag, KeyTag, Tag, kind},
-            schedule, storage,
-        },
-        io::socket::Listener,
-    },
-    manifold::{
-        app::{Host, receive::limits::Budget},
-        timing,
-    },
-    net::wire,
-    runtime::{executor::session, topology},
-};
+use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
+use dope::core::driver::{schedule, storage};
+use dope::core::io::socket::Listener;
+use dope::manifold::app::Host;
+use dope::manifold::app::receive::limits::Budget;
+use dope::manifold::timing;
+use dope::manifold::network::wire;
+use dope::runtime::executor;
+use dope::runtime::executor::session;
+use dope::runtime::topology::lending;
+use dope::core::driver::settings::claim::Needs;
+use dope_test::scope::Run;
 use dope_fiber::task::storage::scope::Brand;
 use dope_test::{alloc::Tracker, harness::server::Pair, reclaim::Reports};
 use dope_tls::{
@@ -95,11 +91,11 @@ fn shares_driver_storage_with_h1() {
                     storage::Value::new(owner),
                     date::Clock::new().expect("H1 Date clock"),
                 );
-                let prepared = topology::Plan::new(storage, (h1, h2))
-                    .with_install(baseline)
+                let layout = Needs::from_tree(&(&h1, &h2))
+                    .and_then(|needs| needs.apply_to(baseline))
                     .expect("combined resource claims");
                 let mut reports =
-                    Reports::new(prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                    Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                 let calls = Cell::new(0);
                 let opens = Cell::new(0);
                 let terminals = Cell::new(0);
@@ -108,112 +104,134 @@ fn shares_driver_storage_with_h1() {
                     tls::server_config(reject_open.then_some(1)).expect("TLS server config"),
                 );
                 let mut finish = session::Completion::new();
-                prepared.enter_with(
-                    context,
-                    |worker| {
-                        worker.lend(|(h1, h2), stage| {
-                            let wire = stage.storage().0.bind(wire).expect("TLS binding");
-                            Brand::with(|h1_brand| {
-                                Brand::with(|h2_brand| {
-                                    h1.prepare_in(
-                                        stage,
-                                        wire::domain::Local::new(wire::Identity),
-                                        |h1, wait, stage| {
-                                            let tasks = h2.tasks((), 1);
-                                            let tasks = if phase == Some(deadline::Phase::Total) {
-                                                tasks.with_age(sark_core::life::session::Config::try_new(
-                                                    Duration::from_secs(1), Duration::from_secs(4),
-                                                ).expect("graceful lifetime before Total"))
-                                            } else { tasks };
-                                            tasks.observe(Log(&facts, |cause: &dyn std::fmt::Debug| {
-                                                assert_eq!(phase, Some(deadline::Phase::Handler));
-                                                assert_eq!(format!("{cause:?}"), "CriticalDeadline");
-                                                let facts = facts.take();
-                                                let last = facts.iter().rev().find(|event| event.0 == "head-admitted")
-                                                    .expect("final request admitted behind its partial trailer").1;
-                                                assert_eq!(facts.iter().filter(|event| event.0 == "head-admitted").count(), 2);
-                                                assert!(!facts.iter().any(|event| event.1 == last && event.0 == "input-finished"));
-                                                terminals.set(terminals.get() + 1);
-                                            })).report(
-                                                |failure: Failure<'_, '_, '_, Tls<roles::Server>, KeyTag<2>, Infallible, sark_h2::server::task::Build>| {
-                                                    match failure {
-                                                        Failure::Open(cause) => {
-                                                            let cause = cause.into_cause();
-                                                            assert!(matches!(
-                                                                cause,
-                                                                dope_tls::Error::Tls(rustls::Error::BadMaxFragmentSize)
-                                                            ), "{cause:?}");
-                                                            opens.set(opens.get() + 1);
-                                                        }
-                                                        Failure::Wire { id, cause } => {
-                                                            assert_eq!(id.index().get(), 0);
-                                                            let (cause, closing) = cause.into_parts();
-                                                            assert!(matches!(
-                                                                &cause,
-                                                                dope_tls::Error::Io(error)
-                                                                    if error.kind() == std::io::ErrorKind::UnexpectedEof
-                                                            ), "{cause:?}");
-                                                            assert!(closing.is_none(), "{closing:?}");
-                                                            terminals.set(terminals.get() + 1);
-                                                        }
-                                                        _ => panic!("unexpected H2 task wire failure"),
-                                                    }
-                                                },
-                                            ).prepare_in::<Tls<roles::Server>, _, _, _, _, _, _>(
-                                                stage, wire, |h2, _wait, stage| {
-                                                    let state = std::pin::pin!(State(Cell::new(0), half_close && phase.is_none()));
-                                                    let state = state.as_ref().get_ref();
-                                                    let h1_app = Shared::new::<wire::Identity, KeyTag<0>>(
-                                                        h1_brand, state,
-                                                        sark_fiber::Config::new(server::MAX_CONNECTIONS)
-                                                            .with_budget(Budget::new(Bound::new(4096), 0)),
-                                                    );
-                                                    let root = h1.build(h1_app, &mut stage.driver())
-                                                        .expect("late H1 listener");
-                                                    let h2_app = Shared::multiplexed::<Tls<roles::Server>, KeyTag<2>, _>(
-                                                        h2_brand, state, sark_fiber::Config::new(1),
-                                                    );
-                                                    if let Some(phase) = phase {
-                                                        let timer = deadline::config::Config::try_new(
-                                                            phase, Duration::from_secs(2),
-                                                        ).expect("H2 handler deadline").try_with(
-                                                            deadline::Phase::Head, Duration::from_secs(2),
-                                                        ).expect("partial HTTP head deadline");
-                                                        let listener = h2.build(h2_app, timer, &mut stage.driver())
-                                                            .expect("timed TLS listener");
-                                                        wait.watch().finish::<Infallible, _>(stage.with_app(
-                                                            &mut finish,
-                                                            server::accept::Listeners::new(root, Host::new(listener)),
-                                                            |app| wait.run(app),
-                                                        )).as_ref().map_err(run::Failure::cause).expect("timed TLS session");
-                                                    } else {
-                                                        let listener = h2.build(
-                                                            h2_app, sark_h2::server::task::timers::Disabled,
-                                                            &mut stage.driver(),
-                                                        ).expect("TLS listener");
-                                                        wait.watch().finish::<Infallible, _>(stage.with_app(
-                                                            &mut finish,
-                                                            server::accept::Listeners::new(root, Host::new(listener)),
-                                                            |app| wait.run(app),
-                                                        )).as_ref().map_err(run::Failure::cause).expect("TLS session");
-                                                    }
-                                                    calls.set(state.0.get());
-                                                },
-                                            ).expect("TLS listener preparation");
-                                        },
-                                    ).expect("H1 listener preparation");
-                                })
-                            });
+                let mut attempt = dope::core::driver::life::creation::Attempt::new();
+                let generation = executor::Build::try_build(context, &mut attempt, layout);
+                generation.as_ref().map_err(|cause| cause.kind()).expect("driver creation");
+                let generation = generation.ok().expect("checked driver creation");
+                let mut teardown = dope::core::driver::life::domain::Teardown::default();
+                {
+                    let result = executor::enter(
+                    generation, &mut teardown, storage,
+                    Run::new(|storage, mut session| {
+                    let wire = storage.pinned().get_ref().0.bind(wire).expect("TLS binding");
+                    Brand::with(|h1_brand| {
+                        Brand::with(|h2_brand| {
+                            {
+    let mut h1_watch = dope::manifold::network::listener::Watch::new();
+    let h1_hash = dope::runtime::random::HashState::new(&session.driver(),
+        dope::manifold::network::listener::Domain::for_listener(0));
+    let (h1, h1_deadline) = h1.prepare_in(
+        wire::domain::Local::new(wire::Identity), &storage.pinned().get_ref().1,
+        h1_hash, &mut session.driver(),
+    ).expect("H1 listener preparation");
+    let tasks = h2.tasks(1);
+    let tasks = if phase == Some(deadline::Phase::Total) {
+        tasks.with_age(sark_core::life::session::Config::try_new(
+            Duration::from_secs(1), Duration::from_secs(4),
+        ).expect("graceful lifetime before Total"))
+    } else { tasks };
+    {
+        let watch = dope::manifold::network::listener::Watch::new();
+        let hash = dope::runtime::random::HashState::new(&session.driver(),
+            dope::manifold::network::listener::Domain::for_listener(2));
+        let h2 = tasks.observe(Log(&facts, |cause: &dyn std::fmt::Debug| {
+        assert_eq!(phase, Some(deadline::Phase::Handler));
+        assert_eq!(format!("{cause:?}"), "CriticalDeadline");
+        let facts = facts.take();
+        let last = facts.iter().rev().find(|event| event.0 == "head-admitted")
+            .expect("final request admitted behind its partial trailer").1;
+        assert_eq!(facts.iter().filter(|event| event.0 == "head-admitted").count(), 2);
+        assert!(!facts.iter().any(|event| event.1 == last && event.0 == "input-finished"));
+        terminals.set(terminals.get() + 1);
+    })).report(
+        |failure: Failure<'_, '_, '_, Tls<roles::Server>, KeyTag<2>, Infallible, sark_h2::server::task::Build>| {
+            match failure {
+                Failure::Open(cause) => {
+                    let cause = cause.into_cause();
+                    assert!(matches!(
+                        cause,
+                        dope_tls::Error::Tls(rustls::Error::BadMaxFragmentSize)
+                    ), "{cause:?}");
+                    opens.set(opens.get() + 1);
+                }
+                Failure::Wire { id, cause } => {
+                    assert_eq!(id.index().get(), 0);
+                    let (cause, closing) = cause.into_parts();
+                    assert!(matches!(
+                        &cause,
+                        dope_tls::Error::Io(error)
+                            if error.kind() == std::io::ErrorKind::UnexpectedEof
+                    ), "{cause:?}");
+                    assert!(closing.is_none(), "{closing:?}");
+                    terminals.set(terminals.get() + 1);
+                }
+                _ => panic!("unexpected H2 task wire failure"),
+            }
+        },
+    ).prepare_in(wire, hash, &mut session.driver()).expect("TLS listener preparation");
+
+            let state = std::pin::pin!(State(Cell::new(0), half_close && phase.is_none()));
+            let state = state.as_ref().get_ref();
+            let h1_app = Shared::try_new::<wire::Identity, KeyTag<0>, _>(h1_brand,
+        state,
+        sark_fiber::Config::new(server::MAX_CONNECTIONS)
+                    .with_budget(Budget::new(Bound::new(4096), 0)),
+        h1.binding(session.driver().driver_ref()),
+        h1_deadline,
+        &storage.pinned().get_ref().1).expect("H1 application");
+            let (h1_watch_ref, wait) = h1_watch.split();
+    let root = h1.build(h1_app, h1_watch_ref, &mut session.driver())
+                .expect("late H1 listener");
+            if let Some(phase) = phase {
+                let timer = deadline::config::Config::try_new(
+                    phase, Duration::from_secs(2),
+                ).expect("H2 handler deadline").try_with(
+                    deadline::Phase::Head, Duration::from_secs(2),
+                ).expect("partial HTTP head deadline");
+                                   let prepared = h2.try_configure(timer, sark_h2::server::task::service::Native::new())
+                                       .expect("H2 protocol and retention");
+                                   let h2_app = Shared::try_multiplexed::<Tls<roles::Server>, KeyTag<2>, _>(
+                h2_brand, state, sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
+                let listener = prepared.build(h2_app, &watch, &mut session.driver()).expect("timed TLS listener");
+                let completed = match session.admit(None) {
+        Ok(session) => session.drive_until(server::accept::Listeners::new(root, Host::new(listener)), wait),
+        Err(failed) => failed.complete::<Infallible, _, _>(),
+    };
+    h1_watch.finish(completed.finish(&mut finish))
+        .as_ref().map_err(|cause| match cause {
+            lending::Error::Build(never) => match *never {},
+            lending::Error::Run(cause) => cause.cause(),
+        }).expect("timed TLS session").as_ref().expect("H1 native completion");
+            } else {
+                                   let prepared = h2.try_configure(sark_h2::server::task::timers::Disabled, sark_h2::server::task::service::Native::new())
+                                       .expect("H2 protocol and retention");
+                                   let h2_app = Shared::try_multiplexed::<Tls<roles::Server>, KeyTag<2>, _>(
+                h2_brand, state, sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
+                let listener = prepared.build(h2_app, &watch, &mut session.driver()).expect("TLS listener");
+                let completed = match session.admit(None) {
+        Ok(session) => session.drive_until(server::accept::Listeners::new(root, Host::new(listener)), wait),
+        Err(failed) => failed.complete::<Infallible, _, _>(),
+    };
+    h1_watch.finish(completed.finish(&mut finish))
+        .as_ref().map_err(|cause| match cause {
+            lending::Error::Build(never) => match *never {},
+            lending::Error::Run(cause) => cause.cause(),
+        }).expect("TLS session").as_ref().expect("H1 native completion");
+            }
+            calls.set(state.0.get());
+        
+    };
+};
                         })
-                    },
-                    Policy::new(|event| reports.push(event), recover),
-                    |result| {
-                        result
-                            .as_ref()
-                            .map_err(|error| error.cause())
-                            .expect("combined topology");
-                    },
+                    });
+                }),
+                    |event| reports.push(event),
                 );
+                    result
+                        .as_ref()
+                        .map_err(|error| error.cause())
+                        .expect("combined topology");
+                };
                 assert_eq!(
                     calls.get(),
                     if reject_open || phase == Some(deadline::Phase::Total) { 1 } else { 2 },
@@ -477,82 +495,87 @@ fn mixed_grpc(reject: bool, pressure: bool) {
                         .expect("one message output budget"),
                 ),
             ).expect("gRPC readiness bank");
-            let prepared = topology::Plan::new(storage::Value::new((owner, bank)), plan)
-                .for_install::<timing::Throughput>().expect("mixed resource claims");
+            let storage = storage::Value::new((owner, bank));
+            let layout = Needs::from_tree(&plan)
+                .and_then(|needs| needs.resolve::<timing::Throughput>()).expect("mixed resource claims");
             let mut reports = Reports::new(
-                prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+                layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE],
             );
             let mut finish = session::Completion::new();
             let terminal = Cell::new(None);
-            prepared.enter_with(
-                context,
-                |worker| worker.lend(|plan, stage| {
-                    let (owner, bank) = stage.storage();
-                    let wire = owner.bind(endpoint::Config::from(
-                        tls::server_config(None).expect("mixed TLS config"),
-                    )).expect("mixed TLS binding");
-                    plan.tasks((), 1).report(
-                        |failure: Failure<
-                            '_, '_, '_, Tls<roles::Server>, KeyTag<2>,
-                            sark_grpc::server::runtime::run::Failure,
-                            sark_h2::server::task::Build<sark_grpc::server::runtime::state::Error>,
-                        >| match failure {
-                            Failure::Wire { cause, .. } => panic!("mixed wire: {:?}", cause.into_parts().0),
-                            Failure::Construction(cause) => {
-                                assert!(matches!(cause, sark_h2::server::task::Build::Deadlines(
-                                    o3::depot::heap::Error::Allocation { capacity, error: o3::alloc::Exhausted, .. }
-                                ) if capacity.raw() == 2), "{cause:?}");
-                                assert!(terminal.replace(Some(true)).is_none());
-                            }
-                            Failure::Drive {
-                                cause: sark_h2::server::app::Error::Connection(
-                                    sark_h2::conn::Error::CriticalDeadline,
-                                ),
-                                ..
-                            } if !pressure => assert!(terminal.replace(Some(false)).is_none()),
-                            Failure::Drive {
-                                cause: sark_h2::server::app::Error::Connection(
-                                    sark_h2::conn::Error::HeaderDecodeFull { used: 1, limit: 1 },
-                                ),
-                                ..
-                            } if pressure => assert!(terminal.replace(Some(false)).is_none()),
-                            Failure::Drive { cause, .. } | Failure::Diagnostic { cause, .. } => {
-                                panic!("mixed drive: {cause:?}")
-                            }
-                            Failure::Output { cause, .. } => panic!("mixed output: {cause:?}"),
-                            Failure::Response { cause, .. } => panic!("mixed response: {cause:?}"),
-                            Failure::Open(cause) => panic!("mixed TLS open: {:?}", cause.into_cause()),
-                        },
-                    ).prepare_in::<Tls<roles::Server>, _, _, _, _, _, _>(
-                        stage, wire, |prepared, _wait, stage| {
-                            let state = std::pin::pin!(State(Cell::new(0), false));
-                            let state = state.as_ref().get_ref();
-                            Brand::with(|brand| {
-                                let factory = Shared::multiplexed::<Tls<roles::Server>, KeyTag<2>, _>(
-                                    brand, state, sark_fiber::Config::new(1),
-                                );
-                                let listener = prepared.build_with(
-                                    factory,
-                                    tls::Deadlines(deadline::config::Config::try_new(
-                                        deadline::Phase::Handler, Duration::from_secs(2),
-                                    ).expect("HTTP handler deadline").try_with(
-                                        deadline::Phase::Head, Duration::from_secs(2),
-                                    ).expect("partial HTTP head deadline"), reject),
-                                    mode::Direct.build(tls::Rpc, bank), &mut stage.driver(),
-                                ).expect("mixed TLS listener");
-                                stage.run_quiesce(
-                                    &mut finish, Host::new(listener), Duration::from_secs(2),
-                                ).expect("mixed session").expect("mixed drive");
-                            });
-                            assert_eq!(state.0.get(), if reject || pressure { 0 } else { 5 }, "HTTP siblings and follow-up");
-                        },
-                    ).expect("mixed TLS preparation");
-                }),
-                Policy::new(|event| reports.push(event), recover),
-                |result| {
-                    result.as_ref().map_err(|error| error.cause()).expect("mixed topology");
-                },
+            let mut attempt = dope::core::driver::life::creation::Attempt::new();
+            let generation = executor::Build::try_build(context, &mut attempt, layout);
+            generation.as_ref().map_err(|cause| cause.kind()).expect("driver creation");
+            let generation = generation.ok().expect("checked driver creation");
+            let mut teardown = dope::core::driver::life::domain::Teardown::default();
+            {
+                let result = executor::enter(
+                generation, &mut teardown, storage,
+                Run::new(|storage, mut session| {
+                let (owner, bank) = storage.pinned().get_ref();
+                let wire = owner.bind(endpoint::Config::from(
+                    tls::server_config(None).expect("mixed TLS config"),
+                )).expect("mixed TLS binding");
+                {
+                    let watch = dope::manifold::network::listener::Watch::new();
+                    let hash = dope::runtime::random::HashState::new(&session.driver(),
+                        dope::manifold::network::listener::Domain::for_listener(2));
+                    let prepared = plan.tasks(1).report(
+                    |failure: Failure<
+                        '_, '_, '_, Tls<roles::Server>, KeyTag<2>,
+                        sark_grpc::server::runtime::run::Failure,
+                        sark_h2::server::task::Build<sark_grpc::server::runtime::state::Error>,
+                    >| match failure {
+                        Failure::Wire { cause, .. } => panic!("mixed wire: {:?}", cause.into_parts().0),
+                        Failure::Construction(cause) => {
+                            assert!(matches!(cause, sark_h2::server::task::Build::Deadlines(
+                                o3::depot::heap::Error::Allocation { capacity, error: o3::alloc::Exhausted, .. }
+                            ) if capacity.raw() == 2), "{cause:?}");
+                            assert!(terminal.replace(Some(true)).is_none());
+                        }
+                        Failure::Drive {
+                            cause: sark_h2::server::app::Error::Connection(
+                                sark_h2::conn::Error::CriticalDeadline,
+                            ),
+                            ..
+                        } if !pressure => assert!(terminal.replace(Some(false)).is_none()),
+                        Failure::Drive {
+                            cause: sark_h2::server::app::Error::Connection(
+                                sark_h2::conn::Error::HeaderDecodeFull { used: 1, limit: 1 },
+                            ),
+                            ..
+                        } if pressure => assert!(terminal.replace(Some(false)).is_none()),
+                        Failure::Drive { cause, .. } | Failure::Diagnostic { cause, .. } => {
+                            panic!("mixed drive: {cause:?}")
+                        }
+                        Failure::Output { cause, .. } => panic!("mixed output: {cause:?}"),
+                        Failure::Response { cause, .. } => panic!("mixed response: {cause:?}"),
+                        Failure::Open(cause) => panic!("mixed TLS open: {:?}", cause.into_cause()),
+                    },
+                ).prepare_in(wire, hash, &mut session.driver()).expect("mixed TLS preparation");
+
+                        let state = std::pin::pin!(State(Cell::new(0), false));
+                        let state = state.as_ref().get_ref();
+                        Brand::with(|brand| {
+                                           let prepared = prepared.try_configure(tls::Deadlines(deadline::config::Config::try_new(
+                                deadline::Phase::Handler, Duration::from_secs(2),
+                            ).expect("HTTP handler deadline").try_with(
+                                deadline::Phase::Head, Duration::from_secs(2),
+                            ).expect("partial HTTP head deadline"), reject), mode::Direct.build(tls::Rpc, bank))
+                                               .expect("H2 protocol and retention");
+                                           let factory = Shared::try_multiplexed::<Tls<roles::Server>, KeyTag<2>, _>(
+                            brand, state, sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
+                            let listener = prepared.build(factory, &watch, &mut session.driver()).expect("mixed TLS listener");
+                            session.with_quiesce(&mut finish, Host::new(listener), Duration::from_secs(2), |app| app.run().map(|_| ())).expect("mixed session").expect("mixed drive");
+                        });
+                        assert_eq!(state.0.get(), if reject || pressure { 0 } else { 5 }, "HTTP siblings and follow-up");
+                    
+                };
+            }),
+                |event| reports.push(event),
             );
+                result.as_ref().map_err(|error| error.cause()).expect("mixed topology");
+            };
             assert!(reports.events().expect("mixed retirement").is_empty(), "{reports:?}");
             Ok::<_, Infallible>(terminal.get())
         },

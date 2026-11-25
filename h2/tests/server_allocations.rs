@@ -4,27 +4,31 @@ use std::{cell::Cell, pin::Pin};
 use common::{
     Repeater,
     capacity::try_start,
-    headers::Generated,
+    headers::{GET, Generated},
     protocol::{
-        Session,
         conn::{Control, Controls},
         session::Frame,
     },
     recipe::Lexical,
-    response::Body,
+    response::{self, Kind, Reply},
     retain::Frames,
 };
 use dope::core::driver::settings;
 use dope_test::alloc::Tracker;
 use o3::{
     base::cell::region,
-    buffer::{self, hold, hold::scope, pool::Pool, resident, storage},
+    buffer::{
+        self,
+        hold::scope,
+        pool::Pool,
+        resident, storage,
+    },
 };
-use sark_core::manifold::{schedule, stream::Boundary};
+use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole, ServerRole,
     conn::{
-        DataBlock, DataOutcome, Error,
+        DataOutcome,
         config::{Config, Validated, capacity},
         event::Event,
         machine::Connection,
@@ -32,18 +36,17 @@ use sark_h2::{
     frame::{
         Ack,
         numbers::{ErrorCode, SettingId},
+        payload::Payload,
     },
     server::{
         self,
-        response::Encoder,
         service::Route,
         sync::{Conn, Endpoint},
     },
 };
 use sark_http::{
     field::metadata::section::rules,
-    payload::response::{dispatch::Accept, status::Code},
-    request::body::Ref,
+    payload::response::status::Code,
 };
 
 #[global_allocator]
@@ -51,154 +54,110 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn inline_body_survives_flow_pressure() {
-    let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let budget = domain
-            .get_mut()
-            .try_budget(Config::default().inbound_capacity, token.proof())
-            .expect("ingress capacity");
-        for bounded in [false, true] {
-            let (mut server, stream) = Session::try_request(budget).expect("request");
-            let settings = Controls::new(Ack::Required)
-                .try_settings(&[(SettingId::InitialWindowSize as u16, 0)])
-                .expect("closed stream window");
-            server.ingress().ingest(&settings).expect("peer settings");
-            while server.ingress().poll_event().is_some() {}
-            server.transfer().drain(usize::MAX);
+    for kind in [Kind::Exact, Kind::Bounded] {
+        let mut domain = resident::Domain::new();
+        region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+            let calls = Cell::new(0);
             let encoded = Cell::new(0);
             let dropped = Cell::new(0);
-            let body = Body {
-                bytes: b"body",
-                len: 4,
-                encoded: &encoded,
-                dropped: &dropped,
-            };
-            let encoder = Encoder::new(&mut server, stream, Ref::from_slice(&[]));
-            let (prepared, allocations) = Tracker::count(|| {
-                if bounded {
-                    Accept::encoded::<false>(encoder, Code::OK, (), body)
-                } else {
-                    Accept::encoded::<true>(encoder, Code::OK, (), body)
-                }
-            });
-            let prepared = prepared.expect("inline response");
-            assert_eq!(allocations, 0);
-            assert_eq!((encoded.get(), dropped.get()), (1, 1));
-            let mut pending = prepared
-                .finish()
-                .expect("commit response")
-                .expect("inline body");
+            let allocations = Cell::new(0);
+            let status = Cell::new(Code::OK);
+            let plan = response::plan();
+            let budget = domain.get_mut().try_budget(plan.resident_len(), token.proof())
+                .expect("ingress capacity");
+            let endpoint = Endpoint::try_new(Route::new(Reply {
+                status: &status, kind, bytes: b"body", len: 4,
+                calls: &calls, encoded: &encoded, dropped: &dropped, allocations: &allocations,
+            }), plan).expect("endpoint");
+            let mut server = Conn::try_new(&endpoint).expect("server");
+            server.ingress().try_bind(budget).expect("ingress budget");
+            let mut client = Connection::<ClientRole>::try_new().expect("client");
+            let stream = client.streams().headers().request(GET, Boundary::End).expect("request");
+            server.ingress().ingest(client.output().first()).expect("request input");
+            server.ingress().ingest(
+                &Controls::new(Ack::Required)
+                    .try_settings(&[(SettingId::InitialWindowSize as u16, 0)])
+                    .expect("closed stream window"),
+            ).expect("peer settings");
             server.transfer().drain(usize::MAX);
-            assert!(matches!(
-                pending.turn(&mut server, stream).expect("blocked response"),
-                schedule::Turn::Blocked(DataBlock::StreamFlow)
-            ));
-            assert_eq!(pending.retention(), hold::Charge::from_commit(4, 0, 0));
+            server.drain_events();
+            assert_eq!((calls.get(), encoded.get(), dropped.get()), (1, 1, 1));
+            assert_eq!(allocations.get(), 0);
+            let (head, consumed) = Payload::parse(server.output().first()).expect("response HEADERS");
+            assert!(matches!(head, Payload::Headers(_)));
+            server.transfer().drain(consumed);
+            server.pump();
             assert!(server.output().is_empty());
-            let window = Control::new(stream.id().into_u32())
-                .try_window(2)
-                .expect("two bytes of credit");
+            assert!(server.status().stream_key(stream).is_some());
+            let window = Control::new(stream.into_u32()).try_window(2).expect("two bytes of credit");
             for (bytes, boundary, remaining) in
                 [(b"bo", Boundary::More, 2), (b"dy", Boundary::End, 0)]
             {
                 server.ingress().ingest(&window).expect("peer credit");
-                let turn = pending.turn(&mut server, stream).expect("response DATA");
-                assert!(
-                    turn == if remaining == 0 {
-                        schedule::Turn::Complete
-                    } else {
-                        schedule::Turn::Progress
-                    }
-                );
-                assert_eq!(
-                    pending.retention(),
-                    hold::Charge::from_commit(remaining, 0, 0)
-                );
-                let expected = Frame::new(stream.id().into_u32(), bytes)
-                    .try_data(boundary)
-                    .expect("expected DATA");
+                server.drain_events();
+                let expected = Frame::new(stream.into_u32(), bytes)
+                    .try_data(boundary).expect("expected DATA");
                 assert_eq!(server.output().first(), expected);
+                assert_eq!(server.status().stream_key(stream).is_some(), remaining != 0);
+                assert_eq!((calls.get(), encoded.get(), dropped.get()), (1, 1, 1));
                 server.transfer().drain(usize::MAX);
             }
-        }
-    });
+            server.close();
+        });
+    }
 }
 
 #[test]
 fn inline_body_capacity_and_errors() {
-    let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let budget = domain
-            .get_mut()
-            .try_budget(Config::default().inbound_capacity, token.proof())
-            .expect("ingress capacity");
-        for (bounded, len, written) in [
-            (false, 0, 0),
-            (false, 22, 22),
-            (false, 23, 23),
-            (true, 0, 0),
-            (true, 22, 21),
-            (true, 23, 23),
-        ] {
-            let (mut server, stream) = Session::try_request(budget).expect("request");
+    for (kind, len, written) in [
+        (Kind::Exact, 0, 0), (Kind::Exact, 22, 22), (Kind::Exact, 23, 23),
+        (Kind::Bounded, 0, 0), (Kind::Bounded, 22, 21), (Kind::Bounded, 23, 23),
+        (Kind::Exact, 4, 3),
+    ] {
+        let mut domain = resident::Domain::new();
+        region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+            let calls = Cell::new(0);
             let encoded = Cell::new(0);
             let dropped = Cell::new(0);
+            let allocations = Cell::new(0);
+            let status = Cell::new(Code::OK);
             let bytes = &[b'x'; 23][..written];
-            let body = Body {
-                bytes,
-                len,
-                encoded: &encoded,
-                dropped: &dropped,
-            };
-            let encoder = Encoder::new(&mut server, stream, Ref::from_slice(&[]));
-            let (prepared, allocations) = Tracker::count(|| {
-                if bounded {
-                    Accept::encoded::<false>(encoder, Code::OK, (), body)
-                } else {
-                    Accept::encoded::<true>(encoder, Code::OK, (), body)
-                }
-            });
-            let prepared = prepared.expect("admitted response");
-            assert_eq!(allocations, usize::from(len > 22));
-            assert_eq!((encoded.get(), dropped.get()), (1, 1));
-            let pending = prepared.finish().expect("commit response");
+            let plan = response::plan();
+            let budget = domain.get_mut().try_budget(plan.resident_len(), token.proof())
+                .expect("ingress capacity");
+            let endpoint = Endpoint::try_new(Route::new(Reply {
+                status: &status, kind, bytes, len,
+                calls: &calls, encoded: &encoded, dropped: &dropped, allocations: &allocations,
+            }), plan).expect("endpoint");
+            let mut server = Conn::try_new(&endpoint).expect("server");
+            server.ingress().try_bind(budget).expect("ingress budget");
+            let mut client = Connection::<ClientRole>::try_new().expect("client");
+            let stream = client.streams().headers().request(GET, Boundary::End).expect("request");
+            server.ingress().ingest(client.output().first()).expect("request input");
             server.transfer().drain(usize::MAX);
-            if written == 0 {
-                assert!(pending.is_none());
+            server.drain_events();
+            assert_eq!((calls.get(), encoded.get(), dropped.get()), (1, 1, 1));
+            assert_eq!(allocations.get(), usize::from(len > 22));
+            let (first, consumed) = Payload::parse(server.output().first()).expect("response");
+            if matches!(kind, Kind::Exact) && len != written {
+                assert!(matches!(first, Payload::RstStream(reset)
+                    if reset.stream_id() == stream && reset.error() == ErrorCode::InternalError));
+                assert_eq!(consumed, server.output().len());
             } else {
-                let mut pending = pending.expect("encoded body");
-                assert!(matches!(
-                    pending.turn(&mut server, stream).expect("response DATA"),
-                    schedule::Turn::Complete
-                ));
-                let expected = Frame::new(stream.id().into_u32(), bytes)
-                    .try_data(Boundary::End)
-                    .expect("expected DATA");
-                assert_eq!(server.output().first(), expected);
+                assert!(matches!(first, Payload::Headers(_)));
+                server.transfer().drain(consumed);
+                if written == 0 {
+                    assert!(server.output().is_empty());
+                } else {
+                    let expected = Frame::new(stream.into_u32(), bytes)
+                        .try_data(Boundary::End).expect("expected DATA");
+                    assert_eq!(server.output().first(), expected);
+                }
             }
-        }
-
-        let (mut server, stream) = Session::try_request(budget).expect("request");
-        let encoded = Cell::new(0);
-        let dropped = Cell::new(0);
-        let body = Body {
-            bytes: b"bad",
-            len: 4,
-            encoded: &encoded,
-            dropped: &dropped,
-        };
-        let encoder = Encoder::new(&mut server, stream, Ref::from_slice(&[]));
-        assert!(matches!(
-            Accept::encoded::<true>(encoder, Code::OK, (), body),
-            Err((Error::Build(storage::BuildError::Length(error)), returned))
-                if returned == stream
-                    && error.into_parts().0.get() == 4
-                    && error.into_parts().1 == 3
-        ));
-        assert_eq!((encoded.get(), dropped.get()), (1, 1));
-        assert!(server.output().is_empty());
-        assert!(server.status().has_key(stream));
-    });
+            assert!(server.status().stream_key(stream).is_none());
+            server.close();
+        });
+    }
 }
 
 #[test]

@@ -50,11 +50,15 @@ impl<T, Scope> Lower<T, Scope> {
     }
 }
 
-impl<T> http::Lower<T> {
-    pub(in crate::field) const fn from_token(owner: T) -> Self {
+impl<T: storage::Bytes> http::raw::Admit<T> for http::Lower<T> {
+    /// # Safety
+    /// These exact immutable bytes must already prove a nonempty lowercase HTTP token.
+    unsafe fn from_raw(owner: T) -> Self {
         Self::admitted(owner)
     }
+}
 
+impl<T> http::Lower<T> {
     pub fn into_inner(self) -> T {
         self.0
     }

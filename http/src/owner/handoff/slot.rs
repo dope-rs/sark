@@ -1,11 +1,11 @@
 use std::{convert::Infallible, marker::PhantomData};
 
-use o3::buffer::{bytes::scope, storage};
+use o3::buffer::{bytes::scope, hold, resident, segments::Shape, storage};
 
 use crate::{
-    owner::handoff::{Origin, Plan, Ready, stage},
-    payload::{fixed, owned},
-    request::{self, Id, body},
+    owner::handoff::{Origin, Selection, stage},
+    payload::fixed,
+    request::{Id, body},
 };
 
 /// Immutable request sources available while selecting a response body.
@@ -41,7 +41,7 @@ impl<'req, 'd> Slot<'req, 'd> {
     }
 }
 
-impl<'req, 'd, B> Slot<'req, 'd, (), B> {
+impl<'req, 'd, OldHead, B> Slot<'req, 'd, OldHead, B> {
     pub fn with_head<H: scope::Source>(self, head: H) -> Slot<'req, 'd, H, B> {
         Slot {
             origin: self.origin,
@@ -51,52 +51,49 @@ impl<'req, 'd, B> Slot<'req, 'd, (), B> {
 }
 
 impl<'req, 'd, H: scope::Source, B: stage::Body<'req, 'd>> Slot<'req, 'd, H, B> {
-    pub(crate) const fn clear(&self) -> Plan<'req, 'd, H::Selection, B> {
-        Plan::ready(self.origin, Ready::Empty)
+    pub(crate) const fn clear(&self) -> Selection<'d, H::Selection, B> {
+        Selection::Empty
     }
 
-    pub(crate) fn owned(&self, body: Vec<u8>) -> Plan<'req, 'd, H::Selection, B> {
+    pub(crate) fn shared(&self, body: storage::Shared) -> Selection<'d, H::Selection, B> {
         if body.is_empty() {
             self.clear()
         } else {
-            Plan::ready(self.origin, Ready::Owned(body))
+            Selection::Retained(body)
         }
     }
 
-    pub(crate) fn shared(&self, body: storage::Shared) -> Plan<'req, 'd, H::Selection, B> {
+    pub(crate) fn segmented(
+        &self,
+        body: Shape<resident::Shared<'d>>,
+    ) -> Selection<'d, H::Selection, B> {
         if body.is_empty() {
             self.clear()
         } else {
-            Plan::ready(self.origin, Ready::Retained(body))
+            Selection::Segmented(body)
         }
     }
 
-    pub(crate) fn segmented(&self, body: owned::Segments<'d>) -> Plan<'req, 'd, H::Selection, B> {
+    pub(crate) fn fixed(&self, body: fixed::Body<'d>) -> Selection<'d, H::Selection, B> {
         if body.is_empty() {
             self.clear()
         } else {
-            Plan::ready(self.origin, Ready::Segmented(body))
+            Selection::Fixed(body)
         }
     }
 
-    pub(crate) fn fixed(&self, body: fixed::Body<'d>) -> Plan<'req, 'd, H::Selection, B> {
-        if body.is_empty() {
-            self.clear()
-        } else {
-            Plan::ready(self.origin, Ready::Fixed(body))
-        }
-    }
-
-    pub(crate) fn request(&self, body: request::Segments<'d>) -> Plan<'req, 'd, H::Selection, B> {
+    pub(crate) fn request(
+        &self,
+        id: Id<'d>,
+        body: Shape<resident::Shared<'d>>,
+    ) -> Selection<'d, H::Selection, B> {
         if body.is_empty() {
             return self.clear();
         }
-        let (id, body) = body.into_parts();
-        let body = match self.origin {
-            Origin::Task(expected) if expected == id => Ready::Linked(body),
-            _ => Ready::Segmented(body),
-        };
-        Plan::ready(self.origin, body)
+        match self.origin {
+            Origin::Task(expected) if expected == id => Selection::Linked(body),
+            _ => Selection::Segmented(body),
+        }
     }
 }
 
@@ -110,5 +107,35 @@ impl<'req, 'd> Slot<'req, 'd, (), Infallible> {
             },
             head: (),
         }
+    }
+}
+
+impl<'req, 'd: 'req, H, B: stage::Body<'req, 'd>> Slot<'req, 'd, H, B> {
+    pub fn linked_shared(&self, body: &storage::Shared) -> hold::Charge {
+        body.backing().map_or_else(hold::Charge::default, |owner| {
+            if let Origin::Retained(request) = self.origin
+                && request.borrow().contains(owner)
+            {
+                hold::Charge::from_owner(owner.len(), owner.resident())
+            } else {
+                hold::Charge::default()
+            }
+        })
+    }
+
+    pub fn linked_segments(
+        &self,
+        body: &Shape<resident::Shared<'d>>,
+    ) -> Result<hold::Charge, hold::Overflow> {
+        let mut total = hold::Charge::default();
+        for segment in body.owners() {
+            let Some(owner) = segment.backing() else { continue; };
+            if let Origin::Retained(request) = self.origin
+                && request.borrow().contains(owner)
+            {
+                total = total.try_add(hold::Charge::from_owner(owner.len(), owner.resident()))?;
+            }
+        }
+        Ok(total)
     }
 }

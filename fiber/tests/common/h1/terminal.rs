@@ -36,8 +36,8 @@ impl Encode for Incomplete {
     }
 }
 
-#[sark_fiber::handler(pub)]
-async fn failed() -> Exact<(), Incomplete> {
+#[sark_fiber::handler]
+pub async fn failed() -> Exact<(), Incomplete> {
     Yield::new().await;
     Exact::new(Code::OK, (), Incomplete)
 }
@@ -48,8 +48,8 @@ pub struct Reply<'d> {
     body: fixed::Body<'d>,
 }
 
-#[sark_fiber::handler(pub)]
-async fn success() -> Reply<'d> {
+#[sark_fiber::handler]
+pub async fn success() -> Reply<'d> {
     Yield::new().await;
     Reply {
         status: Code::OK,
@@ -57,8 +57,8 @@ async fn success() -> Reply<'d> {
     }
 }
 
-#[sark_fiber::handler(pub)]
-fn next(state: &__W<'_>) -> Reply<'d> {
+#[sark_fiber::handler]
+pub fn next(state: &__W<'_>) -> Reply<'d> {
     state.0.set(state.0.get() + 1);
     Reply {
         status: Code::OK,

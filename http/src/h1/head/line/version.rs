@@ -19,7 +19,7 @@ impl Version {
         }
     }
 
-    pub const fn as_bytes(&self) -> &[u8] {
+    pub const fn as_bytes(&self) -> &'static [u8] {
         match self {
             Self::Ten => b"HTTP/1.0",
             Self::Eleven => b"HTTP/1.1",

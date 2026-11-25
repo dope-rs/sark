@@ -1,6 +1,6 @@
 use core::mem;
 
-use o3::buffer::{Residency as _, hold, resident, write::consume::Consume as _};
+use o3::buffer::{Residency as _, hold, resident, segments::Shape, write::consume::Consume as _};
 use sark_core::{
     life::{self, mode, owners},
     manifold::{schedule, stream::Boundary},
@@ -8,7 +8,6 @@ use sark_core::{
 use sark_http::{
     field::metadata::section::rules,
     owner::{self, cause, evidence},
-    payload::owned::{self, iter},
 };
 
 use crate::{
@@ -20,7 +19,7 @@ use crate::{
 enum State<'d> {
     Retained {
         current: resident::Shared<'d>,
-        segments: iter::Segments<'d>,
+        segments: Shape<resident::Shared<'d>>,
     },
     Inline(Inline),
 }
@@ -55,13 +54,13 @@ impl<'d> State<'d> {
                 } else {
                     hold::Charge::default()
                 };
-                let boundary = if iter::Segments::is_empty(segments) {
+                let boundary = if segments.is_empty() {
                     end
                 } else {
                     Boundary::More
                 };
                 let cap = payloads::Ledger::<resident::Shared<'d>>::MAX_MATERIALIZED_TAIL;
-                if current.len() > cap || segments.byte_len() > cap - current.len() {
+                if current.len() > cap || segments.len() > cap - current.len() {
                     let (outcome, body) = match conn.streams().retained().try_to(
                         stream,
                         mem::take(current),
@@ -77,8 +76,8 @@ impl<'d> State<'d> {
                     Self::retained(owner, stream, before, &body, outcome);
                     *current = match body {
                         Some(body) => body,
-                        None => match segments.next() {
-                            Some(body) => body.into(),
+                        None => match segments.pop_front() {
+                            Some(body) => body,
                             None => {
                                 *pending = None;
                                 return Ok(Some(outcome));
@@ -129,9 +128,9 @@ impl<'d> State<'d> {
         Self::buffered(owner, stream, before, more, outcome);
         if !more {
             if let Self::Retained { current, segments } = state
-                && let Some(next) = segments.next()
+                && let Some(next) = segments.pop_front()
             {
-                *current = next.into();
+                *current = next;
             } else {
                 *pending = None;
             }
@@ -210,30 +209,43 @@ pub struct Pending<'d> {
 }
 
 impl<'d> Pending<'d> {
-    pub(super) fn inline(body: Inline) -> Option<Self> {
-        (body.len() != 0).then_some(Self {
-            state: Some(State::Inline(body)),
-        })
+    pub(super) const fn empty() -> Self {
+        Self { state: None }
     }
 
-    pub(super) fn new(body: owned::Segments<'d>) -> Option<Self> {
-        let mut segments = body.into_iter();
-        let current = segments.next()?.into();
-        Some(Self {
-            state: Some(State::Retained { current, segments }),
-        })
-    }
-
-    pub(in crate::server) fn single(body: resident::Shared<'d>) -> Option<Self> {
-        if body.is_empty() {
-            return None;
+    pub(super) fn inline(body: Inline) -> Self {
+        Self {
+            state: if body.len() == 0 { None } else { Some(State::Inline(body)) },
         }
-        Some(Self {
-            state: Some(State::Retained {
-                current: body,
-                segments: owned::Segments::new().into_iter(),
-            }),
-        })
+    }
+
+    pub(super) fn new(mut segments: Shape<resident::Shared<'d>>) -> Self {
+        let state = match segments.pop_front() {
+            Some(current) => Some(State::Retained { current, segments }),
+            None => None,
+        };
+        Self { state }
+    }
+
+    pub(in crate::server) fn single(body: resident::Shared<'d>) -> Self {
+        let state = if body.is_empty() {
+            None
+        } else {
+            Some(State::Retained { current: body, segments: Shape::Empty })
+        };
+        Self { state }
+    }
+
+    pub(in crate::server) fn is_empty(&self) -> bool {
+        self.state.is_none()
+    }
+
+    pub(in crate::server) fn len(&self) -> usize {
+        match &self.state {
+            Some(State::Retained { current, segments }) => current.len() + segments.len(),
+            Some(State::Inline(body)) => body.len(),
+            None => 0,
+        }
     }
 
     #[doc(hidden)]
@@ -241,7 +253,7 @@ impl<'d> Pending<'d> {
         match &self.state {
             Some(State::Retained { current, segments }) => {
                 let current = hold::Charge::from_owner(current.len(), current.resident());
-                let tail = segments.charge();
+                let tail = hold::Charge::from(segments);
                 hold::Charge::from_commit(
                     current.logical_bytes.wrapping_add(tail.logical_bytes),
                     current.resident_bytes.wrapping_add(tail.resident_bytes),
@@ -304,7 +316,24 @@ impl<'d> Pending<'d> {
     }
 }
 
-const _: () = assert!(
-    mem::size_of::<Pending<'static>>()
-        == mem::size_of::<(resident::Shared<'static>, iter::Segments<'static>)>()
-);
+
+impl<'d> Pending<'d> {
+    pub(in crate::server) fn content(
+        body: sark_core::manifold::Content<'d>,
+    ) -> Result<Self, sark_http::payload::owned::Error> {
+        use o3::base::Either;
+        use sark_core::manifold::Bytes;
+        Ok(match body {
+            Either::Left(Bytes::Owned(mut body)) => {
+                let body = o3::buffer::storage::Shared::try_from(&mut body)
+                    .map_err(o3::buffer::storage::AllocError::Exhausted)
+                    .map_err(sark_http::payload::owned::Error::Storage)?;
+                Self::single(body.into())
+            }
+            Either::Left(Bytes::Retained(body)) => Self::single(body),
+            Either::Left(Bytes::Frozen(body)) => Self::single(body.into_shared().into()),
+            Either::Left(Bytes::Fixed(body)) => Self::single(resident::Shared::from(body.as_slice())),
+            Either::Right(body) => Self::new(body.into()),
+        })
+    }
+}

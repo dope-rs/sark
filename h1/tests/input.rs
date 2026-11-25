@@ -1,60 +1,42 @@
 pub mod common;
 
-use common::fields;
-use o3::buffer::{Complete as _, storage};
-use sark_core::route::guard::Reject as _;
-use sark_h1::{Input, wire::output};
-use sark_http::payload::response::{Fixed, headers::Entry, status::Code};
+use std::num::NonZero;
+
+use o3::buffer::{View, bytes::window::Snapshot};
+use sark_h1::Input;
+use sark_http::{
+    owner::handoff::{Selection, Slot},
+    payload::response::Body as _,
+};
 
 #[test]
-fn retains_guard_window() {
-    let mut bytes = [b'a'; 1024];
-    bytes[192..704].fill(b'b');
-    let owner = storage::Shared::try_copy(&bytes);
-    let owner = owner.expect("test operation must succeed");
-    let window = owner.view().try_get(128..896);
-    let window = window.expect("test operation must succeed");
-    let source = &window.as_slice()[64..576];
-    let fields: [Entry<'_>; 0] = [];
-    let response = Fixed::new(Code::OK, fields, source);
-    let mut output = [0; 128];
-    let result = output::Egress::bind(
-        o3::buffer::write::Slice::new(&mut output).reborrow(),
-        b"Mon, 01 Jan 2026 00:00:00 GMT",
-        Input::Buffered(window),
-        fields::RESPONSE,
-    )
-    .try_reject(response);
-    let Ok(output::Complete::Shared { body }) = result else {
-        panic!("guard response must retain its buffered owner");
-    };
-    assert_eq!(body.as_slice().as_ptr(), source.as_ptr());
-    drop(owner);
-    assert_eq!(body.as_slice(), &[b'b'; 512]);
-}
-
-#[test]
-fn copies_guard_window() {
-    let mut owner = [b'a'; 1024];
-    owner[192..704].fill(b'b');
-    let window = &owner[128..896];
-    let source = &window[64..576];
-    let fields: [Entry<'_>; 0] = [];
-    let response = Fixed::new(Code::OK, fields, source);
-    let mut output = [0; 128];
-    let result = output::Egress::bind(
-        o3::buffer::write::Slice::new(&mut output).reborrow(),
-        b"Mon, 01 Jan 2026 00:00:00 GMT",
-        Input::Borrowed(window),
-        fields::RESPONSE,
-    )
-    .try_reject(response);
-    let Ok(output::Complete::Owned { body, .. }) = result else {
-        panic!("guard response must copy its borrowed body");
-    };
-    assert_ne!(body.as_slice().as_ptr(), source.as_ptr());
-    owner.fill(0);
-    assert_eq!(body.as_slice(), &[b'b'; 512]);
+fn guard_retains_buffered_input_and_copies_a_borrow() {
+    for buffered in [true, false] {
+        let mut bytes = [b'a'; 1024];
+        bytes[192..704].fill(b'b');
+        let owner = Snapshot::try_copy(&bytes, NonZero::<usize>::MIN).expect("source");
+        let window = View::new(&owner).try_get(128..896).expect("guard window");
+        let input = if buffered {
+            Input::Buffered(window)
+        } else {
+            Input::Borrowed(&bytes[128..896])
+        };
+        let body = {
+            let source = &input.as_slice()[64..576];
+            let slot = Slot::ready(None).with_head(input);
+            let Selection::Head(selected) = source.try_resolve(&slot).expect("head selection") else {
+                panic!("guard source");
+            };
+            let body = selected
+                .try_retain_prefix(selected.as_slice().len())
+                .expect("retained head selection");
+            assert_eq!(body.as_slice().as_ptr() == source.as_ptr(), buffered);
+            body
+        };
+        drop(owner);
+        bytes.fill(0);
+        assert_eq!(body.as_slice(), &[b'b'; 512]);
+    }
 }
 
 #[test]
@@ -63,20 +45,15 @@ fn parses_original_window() {
     let mut bytes = b"ignored!".to_vec();
     bytes.extend_from_slice(wire);
     bytes.extend_from_slice(b"trailing");
-    let owner = storage::Shared::try_copy(&bytes).expect("source allocation");
-    let window = owner
-        .view()
+    let owner = Snapshot::try_copy(&bytes, NonZero::<usize>::MIN).expect("source allocation");
+    let window = View::new(&owner)
         .try_get(8..8 + wire.len())
         .expect("request window");
     for input in [Input::Borrowed(wire), Input::Buffered(window)] {
-        let (source, path, query) = {
-            let parsed = common::head::parsed(input, u8::MAX);
-            (
-                parsed.input().as_slice(),
-                parsed.request().path().expect("origin path"),
-                parsed.request().plan().query_span().expect("query span"),
-            )
-        };
+        let source = input.as_slice();
+        let parsed = common::head::parsed(source, u8::MAX);
+        let path = parsed.path().expect("origin path");
+        let query = parsed.plan().query_span().expect("query span");
         assert_eq!(source, wire);
         assert_eq!(source.as_ptr(), input.as_slice().as_ptr());
         assert_eq!(path, b"/route");

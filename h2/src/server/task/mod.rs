@@ -1,88 +1,48 @@
 //! Generated-task HTTP/2 execution with pre-FIN request construction.
-use crate::server::app as semantic;
 
 use core::convert::Infallible;
 
-use data::compose;
 use dope::{
     core::driver::route::Identity,
     manifold::network::listener::{conn, handler},
-    net::link::egress::data,
 };
-use ingress::errors;
 use o3::{
     alloc,
-    buffer::resident,
-    depot::{heap, queue::indexed::lanes::typed::Value},
+    buffer::{hold, resident},
+    mem::slot,
+    depot::heap,
 };
 use sark_core::{
-    body, decode, duplex, life,
+    decode, duplex, life,
     life::{exchange, mode, owners},
-    manifold::{schedule::typed, task::app::Runtime},
+    manifold::task::app::Runtime,
 };
 use sark_http::owner::{self, cause};
 
 use crate::{
-    conn::{DataBlock, event},
+    conn::event,
     frame::numbers,
-    server::response::Pending,
     stream,
 };
 
-type Reply<'d, R> = response::Response<
-    'd,
-    <R as decode::Decode>::Prepared,
-    <R as duplex::Application<'d>>::Duplex,
-    <R as Runtime<'d>>::Fixed,
->;
-
-type Data<'d, R> = response::Data<'d, <R as duplex::Application<'d>>::Duplex>;
 type Resident<'d, R> = response::Stored<
     'd,
-    <R as decode::Decode>::Prepared,
+    <R as decode::Decode<'d>>::Prepared,
     <R as duplex::Application<'d>>::Duplex,
     <R as Runtime<'d>>::Fixed,
 >;
-type Next<'d, R> = typed::Next<Reply<'d, R>, Data<'d, R>, Infallible, DataBlock>;
 
-type Built<'d, B> = body::BuildOutcome<
-    stream::Key,
-    <B as body::Build<'d>>::Output,
-    errors::Build<<B as body::Build<'d>>::StepError>,
->;
-
-type Borrowed<'a, 'd, R, F = <R as decode::Decode>::Plan> = book::Turn<
-    'a,
+type Book<'d, R> = book::Book<
     'd,
-    <R as decode::Decode>::Prepared,
-    <R as decode::Decode>::Routes,
-    F,
+    <R as decode::Decode<'d>>::Prepared,
+    <R as decode::Decode<'d>>::Guarded<crate::server::state::exchange::Accepted<'d>>,
     <R as Runtime<'d>>::Build,
     <R as duplex::Application<'d>>::Duplex,
     <R as Runtime<'d>>::Fixed,
 >;
 
-type Carrier<'d, R, D, F = <R as decode::Decode>::Plan, S = ()> = State<
-    'd,
-    <R as decode::Decode>::Prepared,
-    <R as decode::Decode>::Routes,
-    F,
-    <R as Runtime<'d>>::Build,
-    <R as duplex::Application<'d>>::Duplex,
-    <R as Runtime<'d>>::Fixed,
-    <D as timers::Policy<'d>>::State,
-    S,
->;
-
-type Retired<'a, 'b, 'd, ID, R, W, M, D, A = service::Native<R>> = conn::Retired<
-    'a,
-    'b,
-    'd,
-    ID,
-    W,
-    Carrier<'d, R, D, <A as semantic::Spec>::Fields, service::State<'d, ID, A>>,
-    data::Bound<<M as Transport<'d, ID>>::Output, <A as semantic::Spec>::Egress<'d>>,
->;
+type Carrier<'d, ID, R, M, D, A> =
+    crate::server::runtime::app::State<'d, ID, A, (R, M, D)>;
 
 mod app;
 mod book;
@@ -94,7 +54,7 @@ mod state;
 pub mod timers;
 pub mod works;
 
-pub use app::{App, retire::Retire};
+pub use app::retire::Retire;
 pub(in crate::server) use state::State;
 
 use crate::server::Target;
@@ -112,67 +72,85 @@ fn identify<C: Copy>(conn: C, stream: stream::Key) -> exchange::Id<C, stream::Ke
     exchange::Id::new(conn, stream)
 }
 
-fn release_pending<'d, C: Copy, M: life::Mode<C, stream::Key>>(
-    mode: &mut M,
-    exchange: exchange::Id<C, stream::Key>,
-    pending: Pending<'d>,
-    cause: cause::Staging,
-) {
-    if !M::ENABLED {
-        return;
-    }
-    let charge = pending.retention();
-    drop(pending);
-    owners::Projection::new(mode).apply(owner::Effect::new(
-        exchange,
-        charge,
-        owner::Change::StagingReleased(cause),
-    ));
-}
-
 pub trait Transport<'d, ID: Identity>: life::Mode<conn::Id<'d, ID>, stream::Key> {
-    type Output: data::raw::Payload<'d> + 'd;
+    type Tag: Copy + 'd;
+    type Write: event::Receipt<resident::Shared<'d>>;
+    type Receipt: Default;
 
-    fn release<B: resident::bound::Bound>(
-        egress: data::Bound<Self::Output, B>,
+    fn owned(stream: stream::Key) -> Self::Tag;
+    fn retained(write: Self::Write, charge: hold::Charge) -> (Self::Tag, Self::Receipt);
+
+    fn observe(
+        _: Self::Receipt,
+        _: &mut Self,
+        _: conn::Id<'d, ID>,
+        _: owner::Change,
+    ) {}
+
+    fn release(
+        egress: slot::Occupied<'_, resident::Shared<'d>>,
+        tag: Self::Tag,
         cause: handler::Disposition,
     ) -> Option<owner::Effect<stream::Key>>;
 }
 
 impl<'d, ID: Identity> Transport<'d, ID> for mode::Disabled {
-    type Output = resident::Shared<'d>;
+    type Tag = ();
+    type Write = ();
+    type Receipt = ();
 
-    fn release<B: resident::bound::Bound>(
-        _: data::Bound<Self::Output, B>,
+    fn owned(_: stream::Key) {}
+    fn retained(_: (), _: hold::Charge) -> ((), ()) { ((), ()) }
+
+    fn release(
+        _: slot::Occupied<'_, resident::Shared<'d>>,
+        _: (),
         _: handler::Disposition,
-    ) -> Option<owner::Effect<stream::Key>> {
-        None
-    }
+    ) -> Option<owner::Effect<stream::Key>> { None }
 }
 
 impl<'d, ID: Identity, O> Transport<'d, ID> for mode::Observed<O>
 where
     O: life::Observer<conn::Id<'d, ID>, stream::Key>,
 {
-    type Output = compose::Tagged<resident::Shared<'d>, stream::Key>;
+    type Tag = stream::Key;
+    type Write = (stream::Key, usize);
+    type Receipt = Option<event::Retirement>;
 
-    fn release<B: resident::bound::Bound>(
-        egress: data::Bound<Self::Output, B>,
+    fn owned(stream: stream::Key) -> stream::Key { stream }
+
+    fn retained((stream, bytes): Self::Write, charge: hold::Charge) -> (Self::Tag, Self::Receipt) {
+        (stream, Some(event::Retirement {
+            stream_id: stream,
+            charge: hold::Charge::from_owner(bytes, charge.resident_bytes),
+        }))
+    }
+
+    fn observe(
+        receipt: Self::Receipt,
+        mode: &mut Self,
+        conn: conn::Id<'d, ID>,
+        change: owner::Change,
+    ) {
+        if let Some(receipt) = receipt {
+            owners::Projection::new(mode).apply(owner::Effect::new(
+                identify(conn, receipt.stream_id), receipt.charge, change,
+            ));
+        }
+    }
+
+    fn release(
+        egress: slot::Occupied<'_, resident::Shared<'d>>,
+        tag: stream::Key,
         cause: handler::Disposition,
     ) -> Option<owner::Effect<stream::Key>> {
-        let (charge, tag) = {
-            let (owner, tag) = egress.into_inner().into_parts();
-            (data::raw::Payload::charge(&owner), tag)
-        };
+        let charge = dope::net::link::egress::data::raw::Payload::charge(&*egress);
+        drop(egress);
         let cause = match cause {
             handler::Disposition::Sent => cause::Transport::Sent,
             handler::Disposition::Closed => cause::Transport::Closed,
         };
-        Some(owner::Effect::new(
-            tag,
-            charge,
-            owner::Change::TransportReleased(cause),
-        ))
+        Some(owner::Effect::new(tag, charge, owner::Change::TransportReleased(cause)))
     }
 }
 
@@ -196,7 +174,7 @@ fn release_retired<C: Copy, M: life::Mode<C, stream::Key>>(
 }
 
 fn rejected<'d, R: Runtime<'d>>(
-    failure: sark_core::manifold::schedule::Insert<stream::Key, Next<'d, R>>,
+    failure: sark_core::manifold::schedule::Insert<stream::Key, Resident<'d, R>>,
 ) -> (stream::Key, numbers::ErrorCode) {
     use sark_core::manifold::schedule::Insert;
     match failure {

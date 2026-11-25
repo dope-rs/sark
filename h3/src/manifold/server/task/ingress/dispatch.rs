@@ -21,7 +21,7 @@ use crate::{
     conn::event,
     frame,
     manifold::{
-        self, owners, requests,
+        self, requests,
         server::{
             self, deadline,
             deadline::state::State,
@@ -44,7 +44,7 @@ pub(super) fn accept<'a, 'scope, 'd, R, O, L, E, B, const ID: u8, const RECONCIL
     R: Runtime<'d, Target = server::Handle<'d, ID>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     L: rotation::Policy<'d>,
     E: State<'d>,
     B: stream::Recv,

@@ -1,4 +1,4 @@
-use dope::core::driver::{life, life::recovery::Policy, settings};
+use dope::core::driver::{life, settings};
 use dope_test::scope::{Driver, Error};
 
 pub mod body;
@@ -16,7 +16,7 @@ pub fn with_scope(
     let mut reports = Vec::new();
     Driver::new(config).with_scope(
         run,
-        Policy::new(|event| reports.push(event), super::server::recover),
+        |event| reports.push(event),
         |result| {
             result.as_ref().map_err(Error::cause).expect("route driver");
         },

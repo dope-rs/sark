@@ -2,20 +2,7 @@
 
 use std::{mem, ops};
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    Order {
-        start: usize,
-        end: usize,
-        capacity: usize,
-    },
-    Bounds {
-        start: usize,
-        end: usize,
-        capacity: usize,
-    },
-}
+pub use sark_http::request::RangeError as Error;
 
 pub struct Target<'a> {
     raw: &'a [u8],
@@ -28,7 +15,7 @@ pub struct Capture<'a> {
 }
 
 impl<'a> Capture<'a> {
-    pub(in crate::request) const fn new(value: &'a [u8], start: usize) -> Self {
+    pub(crate) const fn new(value: &'a [u8], start: usize) -> Self {
         Self { value, start }
     }
 
@@ -47,21 +34,7 @@ impl<'a> Target<'a> {
     }
 
     pub fn get(&self, range: ops::Range<usize>) -> Result<&'a [u8], Error> {
-        let start = range.start;
-        let end = range.end;
-        let capacity = self.raw.len();
-        if start > end {
-            return Err(Error::Order {
-                start,
-                end,
-                capacity,
-            });
-        }
-        self.raw.get(start..end).ok_or(Error::Bounds {
-            start,
-            end,
-            capacity,
-        })
+        Error::get(self.raw, range)
     }
 
     pub fn try_capture(&self, range: ops::Range<usize>) -> Result<Capture<'a>, Error> {

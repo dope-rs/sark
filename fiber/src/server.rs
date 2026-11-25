@@ -1,27 +1,26 @@
 use std::{convert::Infallible, marker::PhantomData};
 
-use dope::{
-    core::{
-        BranchError,
-        driver::{life::recovery, route::Identity, settings, storage},
-    },
-    manifold::{self, app::receive, timing},
-    net::{
-        link::pool::{
-            change,
-            recv::{input, reserve},
-        },
-        wire::{self, domain},
-    },
-    runtime::{
-        executor::{self, session::Completion},
-        shutdown::Requested,
-        topology,
-    },
-};
+use dope::core::{BranchError, driver};
+use dope::core::driver::life::{creation, domain as generation};
+use dope::core::driver::route::Identity;
+use dope::core::driver::{settings, storage};
+use dope::manifold;
+use dope::manifold::app::receive;
+use dope::manifold::network::connection::pool::change;
+use dope::manifold::network::{listener, wire};
+use dope::manifold::network::listener::{handler, Watch};
+use dope::manifold::timing;
+use dope::manifold::timing::interval;
+use dope::manifold::network::connection::pool::recv::input;
+use dope::manifold::network::wire::domain;
+use dope::runtime::executor;
+use dope::runtime::executor::session;
+use dope::runtime::executor::session::Completion;
+use dope::runtime::shutdown::Requested;
+use dope::runtime::topology::lending;
 use dope_fiber::task::storage::scope::Brand;
 use sark_h1::server::{
-    date,
+    date, deadline::policies,
     listener::{bind, failure},
     run::{self, Plan},
 };
@@ -35,8 +34,13 @@ pub enum PrepareError {
 
 type Preparation<T> = Result<T, BranchError<run::prepare::Error, settings::errors::Claim>>;
 type Install<E> = BranchError<E, manifold::BuildError<bind::Error>>;
-type Outcome<'a, E, O, Q> =
-    Result<Requested<Q>, run::RunError<'a, Infallible, Install<E>, O, Requested<Q>, Q>>;
+pub type Outcome<'a, I, O, T, Q = ()> = Result<
+    lending::Result<'a, I, Result<T, listener::ExecutionError>>,
+    BranchError<
+        generation::Rejected<executor::create::Error<'a>, O>,
+        generation::Error<'a, Infallible, lending::Result<'a, I, Result<T, listener::ExecutionError>>, Q>,
+    >,
+>;
 
 /// Runs a generated HTTP/1 application in its worker's driver.
 pub trait Serve<S>: Sized {
@@ -49,35 +53,41 @@ pub trait Serve<S>: Sized {
     ) -> Plan<ID, Date, P, Self::Input>;
 
     #[doc(hidden)]
-    fn app<'brand: 'a, 'a, 'w, 'd: 'w + 'a, W, ID>(
+    fn try_app<'brand: 'a, 'a, 'w, 'c, 'd: 'w + 'a + 'c, W, ID, D>(
         brand: Brand<'brand>,
         state: &'a S,
         config: Self::Config,
-    ) -> impl bind::Bind<'w, 'd, ID, Wire = W, Input = Self::Input, Error = bind::Error> + 'a
+        binding: driver::Binding<'d>,
+        deadline: D,
+        clock: &'c date::Clock,
+    ) -> Result<
+        impl handler::Application<'d, ID, Wire = W, Input = Self::Input>
+            + handler::Runtime<'w, 'd, ID>
+            + sark_core::duplex::Application<'d>,
+        bind::Error,
+    >
     where
         W: input::Execution + 'd,
-        W::Receive: wire::receive::Policy<W, Reserve: reserve::Choice<W, W::Parked>>,
         ID: Identity + 'd,
+        D: policies::Policy<'d, ID>,
         S: failure::Policy<W>;
 
-    fn serve<ID, Date, P, C, T>(
+    fn serve<'owner, ID, Date, P, C>(
         plan: Plan<ID, Date, P>,
         context: C,
         state: S,
         config: Self::Config,
-        report: impl recovery::Observe,
-        finish: impl for<'a> FnOnce(
-            Outcome<
-                'a,
-                Infallible,
-                (
-                    Plan<ID, Date, P, Self::Input>,
-                    Run<'a, Self, S, wire::Identity, wire::Identity>,
-                ),
-                C::Shutdown,
-            >,
-        ) -> T,
-    ) -> Preparation<T>
+        attempt: &'owner mut creation::Attempt,
+        teardown: &'owner mut generation::Teardown,
+        completion: &'owner mut Completion,
+        report: impl FnMut(dope::core::io::Reclaimed),
+    ) -> Preparation<Outcome<
+        'owner,
+        Install<Infallible>,
+        ((), Run<'owner, Self, S, wire::Identity, wire::Identity, ID, Date, P>),
+        Requested<C::Shutdown>,
+        C::Shutdown,
+    >>
     where
         ID: Identity,
         Date: Identity,
@@ -85,37 +95,32 @@ pub trait Serve<S>: Sized {
         C: executor::Build,
         Self::Input: input::Mode<wire::Identity>,
     {
-        let prepared = Self::plan(plan).prepare(())?;
-        Ok(enter::<Self, _, _, _, _, _, _, _, _, _>(
-            prepared,
-            wire::Identity,
-            context,
-            state,
-            config,
-            report,
-            finish,
+        let (plan, clock, layout) = Self::plan(plan).prepare()?;
+        Ok(enter::<Self, _, _, _, _, _, _, _, _>(
+            plan, clock, layout, (), wire::Identity, context, state, config,
+            attempt, teardown, completion, report,
         ))
     }
 
-    fn serve_with<W, B, ID, Date, P, C, T>(
+    fn serve_with<'owner, W, B, ID, Date, P, C>(
         plan: Plan<ID, Date, P>,
         wire: B,
         context: C,
         state: S,
         config: Self::Config,
-        report: impl recovery::Observe,
-        finish: impl for<'a> FnOnce(
-            Outcome<
-                'a,
-                B::Error,
-                (Plan<ID, Date, P, Self::Input>, Run<'a, Self, S, W, B>),
-                C::Shutdown,
-            >,
-        ) -> T,
-    ) -> Preparation<T>
+        attempt: &'owner mut creation::Attempt,
+        teardown: &'owner mut generation::Teardown,
+        completion: &'owner mut Completion,
+        report: impl FnMut(dope::core::io::Reclaimed),
+    ) -> Preparation<Outcome<
+        'owner,
+        Install<B::Error>,
+        (storage::Value<domain::Owner<W, ID>>, Run<'owner, Self, S, W, B, ID, Date, P>),
+        Requested<C::Shutdown>,
+        C::Shutdown,
+    >>
     where
         W: input::Execution,
-        W::Receive: wire::receive::Policy<W, Reserve: reserve::Choice<W, W::Parked>>,
         W::Bootstrap: domain::Allocate<W> + domain::Bootstrap<W>,
         B: domain::Plan<W, ID>,
         ID: Identity,
@@ -126,24 +131,30 @@ pub trait Serve<S>: Sized {
         Self::Input: input::Mode<W>,
     {
         let plan = Self::plan(plan);
-        let owner = plan
-            .owner::<W>()
-            .map_err(|e| BranchError::First(run::prepare::Error::Resource(e)))?;
-        let prepared = plan.prepare(storage::Value::new(owner))?;
-        Ok(enter::<Self, _, W, _, _, _, _, _, _, _>(
-            prepared, wire, context, state, config, report, finish,
+        let owner = plan.owner::<W>()
+            .map_err(|cause| BranchError::First(run::prepare::Error::Resource(cause)))?;
+        let (plan, clock, layout) = plan.prepare()?;
+        Ok(enter::<Self, _, W, _, _, _, _, _, _>(
+            plan, clock, layout, storage::Value::new(owner), wire, context, state, config,
+            attempt, teardown, completion, report,
         ))
     }
 }
 
 /// The operation retained by a rejected driver entry.
-pub struct Run<'a, A: Serve<S>, S, W, B> {
-    finish: &'a mut Completion,
+pub struct Run<'r, A: Serve<S>, S, W, B, ID: Identity, Date: Identity, P>
+where
+    P: settings::Profile + timing::Policy,
+{
+    finish: &'r mut Completion,
     state: S,
     config: A::Config,
     wire: B,
+    plan: Plan<ID, Date, P, A::Input>,
+    clock: date::Clock,
     marker: PhantomData<fn() -> (A, W)>,
 }
+
 
 trait Binding<W: input::Execution, ID: Identity, B>: storage::Direct {
     type Error;
@@ -192,22 +203,28 @@ where
     }
 }
 
-fn enter<A, S, W, B, V, ID, Date, P, C, T>(
-    prepared: topology::Prepared<storage::With<V, date::Clock>, Plan<ID, Date, P, A::Input>>,
+
+fn enter<'owner, A, S, W, B, V, ID, Date, P, C>(
+    plan: Plan<ID, Date, P, A::Input>,
+    clock: date::Clock,
+    layout: settings::Config,
+    storage: V,
     wire: B,
     context: C,
     state: S,
     config: A::Config,
-    report: impl recovery::Observe,
-    finish: impl for<'a> FnOnce(
-        Outcome<'a, V::Error, (Plan<ID, Date, P, A::Input>, Run<'a, A, S, W, B>), C::Shutdown>,
-    ) -> T,
-) -> T
+    attempt: &'owner mut creation::Attempt,
+    teardown: &'owner mut generation::Teardown,
+    completion: &'owner mut Completion,
+    report: impl FnMut(dope::core::io::Reclaimed),
+) -> Outcome<
+    'owner, Install<V::Error>, (V, Run<'owner, A, S, W, B, ID, Date, P>),
+    Requested<C::Shutdown>, C::Shutdown,
+>
 where
     A: Serve<S>,
     S: failure::Policy<W>,
     W: input::Execution,
-    W::Receive: wire::receive::Policy<W, Reserve: reserve::Choice<W, W::Parked>>,
     A::Input: input::Mode<W>,
     V: Binding<W, ID, B>,
     ID: Identity,
@@ -215,40 +232,22 @@ where
     P: settings::Profile + timing::Policy,
     C: executor::Build,
 {
-    let mut completion = Completion::new();
-    let op = Run {
-        finish: &mut completion,
-        state,
-        config,
-        wire,
-        marker: PhantomData,
+    let op = Run { finish: completion, state, config, wire, plan, clock, marker: PhantomData };
+    let generation = match context.try_build(attempt, layout) {
+        Ok(generation) => generation,
+        Err(cause) => return Err(BranchError::First(generation::Rejected {
+            cause, operation: (storage, op),
+        })),
     };
-    prepared.enter(context, op, report, |outcome| {
-        finish(match outcome {
-            Ok(result) => result.map_err(run::RunError::Failure),
-            Err(error) => Err(run::RunError::from(error)),
-        })
-    })
+    executor::enter(generation, teardown, storage, op, report).map_err(BranchError::Second)
 }
 
-impl<'r, 'scope, 'life, 'p, 'd, A, S, W, B, V, ID, Date, P, Q, E>
-    topology::ops::Operation<
-        'd,
-        topology::Worker<
-            'scope,
-            'life,
-            'p,
-            'd,
-            storage::With<V, date::Clock>,
-            Plan<ID, Date, P, A::Input>,
-            Q,
-        >,
-    > for Run<'r, A, S, W, B>
+impl<'r, A, S, W, B, V, ID, Date, P, Q, E> executor::Op<V, Q>
+    for Run<'r, A, S, W, B, ID, Date, P>
 where
     A: Serve<S>,
     S: failure::Policy<W>,
     W: input::Execution,
-    W::Receive: wire::receive::Policy<W, Reserve: reserve::Choice<W, W::Parked>>,
     A::Input: input::Mode<W>,
     V: Binding<W, ID, B, Error = E>,
     ID: Identity,
@@ -256,40 +255,55 @@ where
     P: settings::Profile + timing::Policy,
     Q: executor::Startup,
 {
-    type Output = Result<Requested<Q>, run::Failure<'r, Install<E>, Requested<Q>>>;
-    fn run(
+    type Output = lending::Result<'r, Install<E>, Result<Requested<Q>, listener::ExecutionError>>;
+
+    fn run<'scope, 'life, 'p, 'd>(
         self,
-        worker: topology::Worker<
-            'scope,
-            'life,
-            'p,
-            'd,
-            storage::With<V, date::Clock>,
-            Plan<ID, Date, P, A::Input>,
-            Q,
-        >,
+        storage: storage::Loan<'life, 'p, 'd, V>,
+        mut session: session::Session<'scope, 'life, 'd, Q>,
     ) -> Self::Output
     where
+        'd: 'p,
+        'p: 'life,
+        'life: 'scope,
         Self: 'd,
+        V: 'd,
+        Q: 'd,
     {
-        let Self {
-            finish,
-            state,
-            config,
-            wire,
-            marker: _,
-        } = self;
-        worker.lend(|plan, stage| {
-            let wire = V::bind(&stage.storage().0, wire)
-                .map_err(|e| run::Failure::Install(BranchError::First(e)))?;
-            Brand::with(|brand| {
-                let app = A::app::<W, ID>(brand, &state, config);
-                plan.install(stage, wire, app, |root, wait, stage| {
-                    wait.watch()
-                        .finish(stage.with_app(finish, root, |app| wait.run(app)))
-                })
-                .map_err(|e| run::Failure::Install(BranchError::Second(e)))?
-            })
-        })
+        let Self { finish, state, config, wire, plan, clock, marker: _ } = self;
+        let wire = V::bind(storage.pinned().get_ref(), wire)
+            .map_err(|cause| lending::Error::Build(BranchError::First(cause)))?;
+        let (install, deadline) = plan.into_install(wire);
+        let mut watch = Watch::new();
+        let hash = dope::runtime::random::HashState::new(&session.driver(), listener::Domain::for_listener(ID::ID.raw()));
+        let completed = Brand::with(|brand| {
+            let prepared = install.prepare(hash, &mut session.driver())
+                .map_err(|cause| lending::Error::Build(
+                    BranchError::Second(manifold::BuildError::Create(cause)),
+                ))?;
+            let mut driver = session.driver();
+            let app = A::try_app::<W, ID, _>(
+                brand, &state, config, prepared.binding(driver.driver_ref()), deadline, &clock,
+            )
+            .map_err(|cause| lending::Error::Build(
+                BranchError::Second(manifold::BuildError::Factory(cause)),
+            ))?;
+            let (watch, wait) = watch.split();
+            let listener = prepared.build(app, watch, &mut driver)
+                .map_err(|cause| lending::Error::Build(
+                    BranchError::Second(manifold::BuildError::Create(cause)),
+                ))?;
+            let date = interval::Interval::<Date>::every_second(&mut driver)
+                .map_err(|cause| lending::Error::Build(
+                    BranchError::Second(manifold::BuildError::Create(cause)),
+                ))?;
+            let native = run::Root::new(listener, &clock, date);
+            let session = match session.admit(None) {
+                Ok(session) => session,
+                Err(failed) => return Ok(failed.complete()),
+            };
+            Ok(session.drive_until(native, wait))
+        })?;
+        watch.finish(completed.finish(finish))
     }
 }

@@ -1,11 +1,10 @@
 use std::time::Duration;
 
-use dope::core::driver::schedule::clock::timer::Timer;
 use sark_http::payload::response::status;
 
 use crate::common::{retained::State, route::body::OwnedReply};
-#[sark_fiber::handler(pub)]
-async fn wait_twice<'state>(state: &State<'state>, timer: Timer<'_>) -> OwnedReply {
+#[sark_fiber::handler]
+pub async fn wait_twice<'state>(state: &State<'state>, timer: Timer<'_>) -> OwnedReply {
     state.delay(timer, Duration::from_millis(50)).await;
     state.delay(timer, Duration::from_millis(50)).await;
     OwnedReply {

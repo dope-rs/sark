@@ -1,8 +1,4 @@
-use sark_http::{
-    field,
-    h1::{codec::decode::fields, field::Connection},
-    payload::response::status,
-};
+use sark_http::{field, h1::field::Connection, payload::response::status};
 
 use crate::upgrade::{Error, Header, Need, Negotiation, state};
 
@@ -12,10 +8,8 @@ pub struct Admission {
     accept: Option<[u8; 28]>,
 }
 
-impl<'input> fields::Sink<'input> for Admission {
-    type Error = Error;
-
-    fn push(&mut self, name: &'input [u8], value: &'input [u8]) -> Result<(), Self::Error> {
+impl Admission {
+    pub fn push(&mut self, name: &[u8], value: &[u8]) -> Result<(), Error> {
         if let Some(header) = Negotiation::from_name(name) {
             return Err(Error::Unsupported(header));
         }
@@ -35,18 +29,14 @@ impl<'input> fields::Sink<'input> for Admission {
         }
         Ok(())
     }
-}
 
-impl Admission {
     pub fn finish(
         self,
-        wire: u8,
+        wire: super::Version,
         status: status::Code,
         conn: Connection,
     ) -> Result<[u8; 28], Error> {
-        if wire != 1 {
-            return Err(Error::Version { actual: wire });
-        }
+        super::require_http11(wire)?;
         if status != status::Code::SWITCHING_PROTOCOLS {
             return Err(Error::Status(status));
         }

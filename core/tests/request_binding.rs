@@ -1,9 +1,8 @@
 pub mod common;
 
-use std::{convert::Infallible, ops};
+use std::{ ops};
 
 use common::requests::{HEAD_LEN, WIRE, ids, shorten, try_layout, try_retain};
-use dope_core::driver::life::recovery;
 use dope_test::{alloc::Tracker, scope};
 use o3::buffer::storage;
 use sark_core::request::{BindError, Head, View, frame, raw::Parsed};
@@ -67,12 +66,7 @@ fn splits_without_alloc() {
             let body = retained.into_body();
             assert_eq!(body.as_slice(), Some(&WIRE[HEAD_LEN..]));
         },
-        recovery::Policy::new(
-            |event| reports.push(event),
-            |error: recovery::Recovery<'_, '_>| -> Infallible {
-                panic!("native recovery: {:?}", error.cause())
-            },
-        ),
+        |event| reports.push(event),
         |result| {
             result
                 .as_ref()

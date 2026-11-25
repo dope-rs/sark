@@ -39,7 +39,7 @@ fn rejects_split_trailers() {
                     context,
                     listener,
                     common::recover,
-                    |result| result.expect("H2 server shutdown"),
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("H2 server resources");
             assert_eq!(calls.get(), 1);

@@ -16,7 +16,7 @@ type Entry<'a, 'd, ID, T> =
     slab::Slot<'a, Record<'d, ID, T>, Tag, { u32::MAX }, links::Hook, 0, NonZero<u32>>;
 
 /// Global generation-keyed H2 task storage.
-pub(in crate::server::task) struct Table<'d, ID: Identity, T> {
+pub struct Table<'d, ID: Identity, T> {
     tasks: slab::Slab<Record<'d, ID, T>, Tag, { u32::MAX }, links::Hook, 0, NonZero<u32>>,
 }
 

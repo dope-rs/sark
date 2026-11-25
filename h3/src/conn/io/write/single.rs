@@ -52,7 +52,7 @@ impl<'a, 'd, T: Stage<'d>> Single<'a, 'd, T> {
             Err(error) => return Err(mem::Rejected::new([entry], error)),
         };
         let slot =
-            match group::Batch::new(&mut queues.writes).and_then(|slots| slots.bind(lane, owner)) {
+            match group::Batch::new(&mut queues.writes).and_then(|slots| slots.bind([(lane, owner)])) {
                 Ok(slot) => slot,
                 Err(error) => {
                     return Err(mem::Rejected::new([entry], conn::Error::Egress(error)));
@@ -70,7 +70,7 @@ impl<'a, 'd, T: Stage<'d>> Single<'a, 'd, T> {
         self.change.commit();
         let write = self.entry.into_write(self.target);
         let retained = M::project(|| write.retained());
-        self.slot.insert(write);
+        self.slot.insert([write]);
         retained
     }
 }

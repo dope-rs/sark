@@ -28,27 +28,21 @@ impl<'a, 'table, 'field> Query<'a, 'table, 'field> {
     }
 
     pub(in crate::qpack::encoder) fn exact(
-        &self,
-        permit: &mut ledger::Admission<'_>,
+        &self, permit: &mut ledger::Admission<'_>,
     ) -> Option<qpack::Reference> {
-        permit.select(|permit| {
-            self.inner.exact(|position| {
-                let index = super::Delta::reference(self.base, position)?;
-                permit.accept(index)
-            })
-        })
+        match permit.select(*self.next, self.inner.staged_exact()) {
+            Some(index) => Some(index),
+            None => permit.select(self.base, self.inner.base_exact()),
+        }
     }
 
     pub(in crate::qpack::encoder) fn name(
-        &self,
-        permit: &mut ledger::Admission<'_>,
+        &self, permit: &mut ledger::Admission<'_>,
     ) -> Option<qpack::Reference> {
-        permit.select(|permit| {
-            self.inner.name(|position| {
-                let index = super::Delta::reference(self.base, position)?;
-                permit.accept(index)
-            })
-        })
+        match permit.select(*self.next, self.inner.staged_name()) {
+            Some(index) => Some(index),
+            None => permit.select(self.base, self.inner.base_name()),
+        }
     }
 
     pub(in crate::qpack::encoder) fn protect(&mut self, index: qpack::Reference) {
@@ -74,12 +68,20 @@ impl<'a, 'table, 'field> Query<'a, 'table, 'field> {
         else {
             return Ok(());
         };
-        let base = self.base;
-        let floor = *self.floor;
-        match self.inner.try_admit(|position| {
-            let index = super::Delta::reference(base, position);
-            index.is_some_and(|index| index.absolute() < floor)
-        }) {
+        let protected = if *self.floor < self.base {
+            let distance = self.base - *self.floor - 1;
+            delta::Position::Base(match usize::try_from(distance) {
+                Ok(relative) => relative,
+                Err(_) => usize::MAX,
+            })
+        } else {
+            let distance = *self.floor - self.base;
+            delta::Position::Staged(match usize::try_from(distance) {
+                Ok(ordinal) => ordinal,
+                Err(_) => usize::MAX,
+            })
+        };
+        match self.inner.try_admit(protected) {
             Ok(_) => {
                 *self.next = index.required().get();
                 *self.wire_len = wire;

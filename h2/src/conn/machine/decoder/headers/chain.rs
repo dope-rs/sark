@@ -282,7 +282,7 @@ fn continuation_frame(
     header: layout::Header,
     stream: stream::Nonzero,
 ) -> Result<frame::Block, conn::Error> {
-    use numbers::{Flags, Type};
+    use numbers::Type;
 
     let id = stream.get();
 
@@ -298,11 +298,7 @@ fn continuation_frame(
         }));
     }
     let len = header.length.into_usize();
-    let chain = if header.flags.contains(Flags::END_HEADERS) {
-        frame::Block::End
-    } else {
-        frame::Block::More
-    };
+    let chain = frame::Block::from_flags(header.flags);
     if len == 0 && matches!(chain, frame::Block::More) {
         return Err(conn::Error::Continuation(conn::Continuation::Empty(
             header.stream_id,

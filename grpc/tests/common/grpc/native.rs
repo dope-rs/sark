@@ -1,13 +1,10 @@
 use std::{cell::Cell, pin::Pin, task::Poll};
 
-use dope::{
-    core::driver::{route::KeyTag, schedule::clock::timer::Timer},
-    manifold::network::listener::conn,
-    net::{
-        link::pool::send,
-        wire::{Identity, terminal},
-    },
-};
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::schedule::clock::timer::Timer;
+use dope::manifold::network::listener::conn;
+use dope::manifold::network::connection::pool::send;
+use dope::manifold::network::wire::{Identity, terminal};
 use dope_fiber::{abi, context, net::server};
 use o3::buffer::{Source as _, write::consume::Consume as _};
 use sark_grpc::{
@@ -102,10 +99,9 @@ impl<'scope, 'w: 'scope, 'd: 'w> Peer<'scope, 'w, 'd> {
                 Write::ConnectionClosed { .. } => panic!("peer write: connection closed"),
                 Write::ConnectionFailed { .. } => panic!("peer write: connection failed"),
                 Write::Rejected(send::Rejected::ConnectionUnavailable(_)) => panic!("peer write: unavailable send"),
-                Write::Rejected(send::Rejected::PendingUnavailable(_)) => panic!("peer write: unavailable pending send"),
                 Write::Rejected(send::Rejected::Egress(cause)) => panic!("peer write capacity: {:?}", cause.cause),
                 Write::Invalid(cause) => panic!("peer write load: {:?}", cause.error()),
-                Write::Admission(cause) => panic!("peer write admission: {:?}", cause.cause()),
+                Write::Admission(cause) => panic!("peer write admission: {:?}", cause.error()),
             });
         })
     }

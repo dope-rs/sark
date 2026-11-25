@@ -5,10 +5,6 @@ use std::{
     time::Duration,
 };
 
-use dope::{
-    core::driver::life::recovery,
-    runtime::{executor::session::Completion, topology::ops::Run},
-};
 use dope_test::harness::server::Pair;
 
 pub mod common;
@@ -38,12 +34,11 @@ fn reply_precedes_eof() {
                             failed: &|error| failure.set(Some(error)),
                         },
                     };
-                    let server = server::try_new(Echo::config(bound.local_addr()), sink, bound)?;
-                    server.enter(
-                        context,
-                        Run(&mut Completion::new()),
-                        recovery::Policy::new(|_| {}, common::recover),
-                        |result| assert!(matches!(result, Ok(Ok(_)))),
+                    let (config, app, layout) = server::try_new(Echo::config(bound.local_addr()), sink)?;
+                    server::run(
+                        config, app, bound, layout, context,
+                        |app, wait| { app.drive_until(wait).expect("server drive"); },
+                        |_| {},
                     );
                     assert_eq!(calls.get(), 1);
                     let failure = failure.take();

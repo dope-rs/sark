@@ -1,4 +1,4 @@
-use core::{mem, num::NonZero, ops::Deref};
+use core::{mem, num::NonZero};
 
 use o3::{
     buffer,
@@ -29,31 +29,9 @@ pub struct Retained<
     pub(super) conn: &'a mut machine::Connection<R, F, C, A, E>,
 }
 
-pub(in crate::conn::machine) trait Body:
-    Deref<Target = storage::Shared>
-{
-    fn try_take(self, complete: bool) -> Result<storage::Shared, rc::Error>;
-}
-
-impl Body for &storage::Shared {
-    fn try_take(self, _: bool) -> Result<storage::Shared, rc::Error> {
-        self.try_clone()
-    }
-}
-
-impl Body for &mut storage::Shared {
-    fn try_take(self, complete: bool) -> Result<storage::Shared, rc::Error> {
-        if complete {
-            Ok(mem::take(self))
-        } else {
-            self.try_clone()
-        }
-    }
-}
-
-pub(super) struct Parts<'a, B: Body> {
+pub(super) struct Parts<'a> {
     pub(super) prefix: &'a [u8],
-    pub(super) body: B,
+    pub(super) body: &'a mut storage::Shared,
     pub(super) off: usize,
     len: usize,
 }
@@ -77,7 +55,7 @@ const _: () = {
     assert!(align_of::<Retained<'static, crate::ClientRole>>() == align_of::<usize>());
 };
 
-impl<B: Body> Parts<'_, B> {
+impl Parts<'_> {
     pub(super) fn try_take<C: session::Storage>(
         self,
         amount: usize,
@@ -88,7 +66,11 @@ impl<B: Body> Parts<'_, B> {
         let body = if used == 0 {
             None
         } else {
-            let mut body = self.body.try_take(amount == self.len)?;
+            let mut body = if amount == self.len {
+                mem::take(self.body)
+            } else {
+                self.body.try_clone()?
+            };
             body.consume_max(self.off);
             let part = buffer::raw::Segment::prefix(body, used);
             Some(C::from(part))
@@ -97,7 +79,7 @@ impl<B: Body> Parts<'_, B> {
     }
 }
 
-impl<B: Body> streams::Source for Parts<'_, B> {
+impl streams::Source for Parts<'_> {
     fn len(&self) -> usize {
         self.len
     }
@@ -140,11 +122,11 @@ where
     }
 
     /// Queues a copied prefix and retained owner range without copying the body.
-    pub(in crate::conn::machine) fn try_parts(
+    pub fn try_parts(
         &mut self,
         key: stream::Key,
         prefix: &[u8],
-        body: impl Body,
+        body: &mut storage::Shared,
         off: usize,
         boundary: Boundary,
     ) -> Result<conn::DataOutcome, conn::Error> {

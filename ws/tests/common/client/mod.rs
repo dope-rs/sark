@@ -1,7 +1,7 @@
 pub mod topology;
 use std::{cell, net, task};
 
-use dope::{core::driver::life::recovery, runtime::executor::drive};
+use dope::{ runtime::executor::drive};
 use dope_fiber::abi;
 use dope_test::fibers;
 use sark_ws::{
@@ -9,7 +9,9 @@ use sark_ws::{
     client::{channel, headers, mode},
 };
 
-enum Failure {
+#[derive(Debug)]
+pub enum Failure {
+    Topology(topology::Error),
     Runtime(drive::Error),
     Guard(fibers::Run),
     Wait(topology::WaitError),
@@ -81,7 +83,7 @@ impl Probe {
         self
     }
 
-    pub fn run(self, goal: Goal<'_>, policy: impl recovery::Observe) -> Observation {
+    pub fn run(self, goal: Goal<'_>, policy: impl FnMut(dope::core::io::Reclaimed)) -> Result<Observation, Failure> {
         let state = cell::Cell::new(Observation::default());
         let hook = Capture {
             state: &state,
@@ -89,8 +91,7 @@ impl Probe {
             remove_headers: self.remove_headers,
         };
         let result = topology::Plan::new(self.address, self.config, 1, 16).enter(
-            |domain| {
-                domain.run(channel::App::<_, mode::Observe>::new(hook), |mut app| {
+            channel::App::<_, mode::Observe>::new(hook), |mut app| {
                     let closing = matches!(goal, Goal::Close);
                     if !closing {
                         app.wait()
@@ -126,19 +127,10 @@ impl Probe {
                         }))
                         .map_err(Failure::Guard)?;
                     seen.map(|()| state.take()).ok_or(Failure::Deadline)
-                })
-            },
+                },
             policy,
-            |result| match result.expect("WebSocket execution") {
-                Ok(observed) => observed,
-                Err(Failure::Runtime(cause)) => panic!("WebSocket probe: Runtime({cause:?})"),
-                Err(Failure::Guard(cause)) => panic!("WebSocket probe: Guard({cause:?})"),
-                Err(Failure::Wait(cause)) => panic!("WebSocket probe: Wait({cause:?})"),
-                Err(Failure::Client(cause)) => panic!("WebSocket probe: Client({cause:?})"),
-                Err(Failure::Deadline) => panic!("WebSocket probe: Deadline"),
-            },
         );
-        result.expect("WebSocket topology")
+        result.map_err(Failure::Topology)?
     }
 }
 

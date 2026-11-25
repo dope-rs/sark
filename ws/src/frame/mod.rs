@@ -2,7 +2,7 @@ use std::num;
 
 use o3::buffer::{
     storage,
-    write::{Init as _, consume},
+    write::{Init as _, SpareExt as _, consume},
 };
 
 mod raw;
@@ -308,8 +308,13 @@ impl<'p> Frame<'p> {
     /// Builds one exact-capacity shared owner. A masked payload is read and
     /// written once; freezing transfers the same allocation into egress.
     pub fn try_owned(self) -> Result<storage::Shared, storage::BuildError<consume::Error>> {
-        storage::Exact::try_build(self.plan.wire_len, |out| out.try_init(&self))
-            .map(storage::Exact::into_shared)
+        let mut owned = storage::Owned::try_with(self.plan.wire_len)?;
+        let mut spare = owned.spare();
+        let mut writer = spare.bounded();
+        writer.try_init(&self).map_err(storage::BuildError::Build)?;
+        writer.commit();
+        spare.commit();
+        Ok(owned.freeze())
     }
 }
 

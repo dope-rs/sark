@@ -4,7 +4,7 @@ pub mod common;
 
 use sark_grpc::{
     metadata::Metadata,
-    protocol::{Block, request},
+    protocol::{request, response},
 };
 use sark_http::field::metadata::map::Owned;
 
@@ -12,8 +12,9 @@ use sark_http::field::metadata::map::Owned;
 fn emits_binary_unpadded() {
     let metadata = headers::try_sensitive_metadata().expect("sensitive metadata");
 
-    let fields =
-        Block::request(b"/service/method", None, &metadata).expect("valid request metadata");
+    let fields = headers::collect(
+        request::Fields::new(b"/service/method", None, &metadata).expect("valid request metadata"),
+    );
     let trace = fields
         .iter()
         .find(|field| field.name == b"trace-bin")
@@ -63,10 +64,30 @@ fn roundtrips_large_binary() {
     metadata
         .push(b"trace-bin", raw)
         .expect("bounded binary metadata");
-    let fields = Block::request(b"/service/method", None, &metadata).expect("request fields");
+    let fields = headers::collect(
+        request::Fields::new(b"/service/method", None, &metadata).expect("request fields"),
+    );
     let head = request::Head::from_fields(&fields).expect("decoded request fields");
 
     assert_eq!(head.metadata().values(b"trace-bin").next(), Some(raw));
+}
+
+#[test]
+fn emits_large_metadata() {
+    let mut metadata = Metadata::new();
+    metadata
+        .push(b"x-large", &[b'a'; 1_024])
+        .expect("valid large metadata");
+    let fields = headers::collect(response::Fields::new(&metadata));
+    assert_eq!(fields.iter().count(), 3);
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == b"x-large")
+            .expect("large metadata")
+            .value,
+        &[b'a'; 1_024]
+    );
 }
 
 #[test]

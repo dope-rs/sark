@@ -1,15 +1,70 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, num::NonZero, time::Duration};
 
 pub use clap::Error;
 use clap::{Arg, ArgMatches, Command, error::ErrorKind, parser::MatchesError};
 
-pub struct Bind {
+pub struct Redis {
     pub bind: SocketAddr,
+    pub upstream: SocketAddr,
 }
 
-pub struct Redis {
-    pub bind: Bind,
-    pub redis_addr: SocketAddr,
+pub struct Smoke {
+    pub bind: SocketAddr,
+    pub connections: NonZero<u16>,
+    pub duration: Duration,
+    pub deadline: Duration,
+}
+
+impl Smoke {
+    pub fn try_parse(capacity: usize) -> Result<Self, Error> {
+        let mut args = Command::new("standalone_smoke")
+            .arg(address("bind", "SARK_SMOKE_ADDR", "127.0.0.1:0"))
+            .arg(
+                argument("connections", "SARK_SMOKE_CONNS", "4")
+                    .value_parser(str::parse::<NonZero<u16>>),
+            )
+            .arg(
+                argument("seconds", "SARK_SMOKE_DURATION_SECS", "2")
+                    .value_parser(str::parse::<NonZero<u64>>),
+            )
+            .arg(
+                Arg::new("deadline")
+                    .long("deadline")
+                    .env("SARK_SMOKE_DEADLINE_SECS")
+                    .value_parser(str::parse::<NonZero<u64>>),
+            )
+            .try_get_matches()?;
+        let bind = socket(&mut args, "bind")?;
+        let connections: NonZero<u16> = value("connections", args.try_remove_one("connections"))?;
+        if usize::from(connections.get()) > capacity {
+            return Err(Error::raw(
+                ErrorKind::InvalidValue,
+                format_args!("--connections exceeds listener capacity {capacity}"),
+            ));
+        }
+        let duration = value("seconds", args.try_remove_one::<NonZero<u64>>("seconds"))?.get();
+        let deadline = match args
+            .try_remove_one::<NonZero<u64>>("deadline")
+            .map_err(|error| Error::raw(ErrorKind::InvalidValue, error))?
+        {
+            Some(value) => value.get(),
+            None => duration
+                .checked_add(5)
+                .ok_or_else(|| Error::raw(ErrorKind::InvalidValue, "deadline overflows"))?,
+        };
+        if deadline <= duration || deadline <= 2 {
+            return Err(Error::raw(
+                ErrorKind::InvalidValue,
+                "--deadline must exceed --seconds and the two-second startup timeout",
+            ));
+        }
+        Ok(Self {
+            bind,
+            connections,
+            duration: Duration::from_secs(duration),
+            deadline: Duration::from_secs(deadline),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -19,37 +74,26 @@ pub enum PickPolicy {
 }
 
 pub struct Postgres {
-    pub bind: Bind,
-    pub pg_addr: SocketAddr,
-    pub pg_user: String,
-    pub pg_password: String,
-    pub pg_database: String,
-    pub pg_pick_policy: PickPolicy,
+    pub bind: SocketAddr,
+    pub addr: SocketAddr,
+    pub user: String,
+    pub secret: String,
+    pub database: String,
+    pub policy: PickPolicy,
 }
 
-impl Bind {
-    pub fn try_parse() -> Result<Self, Error> {
-        Self::take(&mut command("download").try_get_matches()?)
-    }
-
-    fn take(matches: &mut ArgMatches) -> Result<Self, Error> {
-        Ok(Self {
-            bind: value("bind", matches.try_remove_one::<SocketAddr>("bind"))?,
-        })
-    }
+pub fn download_bind() -> Result<SocketAddr, Error> {
+    socket(&mut command("download").try_get_matches()?, "bind")
 }
 
 impl Redis {
     pub fn try_parse() -> Result<Self, Error> {
         let mut matches = command("redis")
-            .arg(argument("redis-addr", "127.0.0.1:6379").value_parser(str::parse::<SocketAddr>))
+            .arg(address("redis-addr", "REDIS_ADDR", "127.0.0.1:6379"))
             .try_get_matches()?;
         Ok(Self {
-            bind: Bind::take(&mut matches)?,
-            redis_addr: value(
-                "redis-addr",
-                matches.try_remove_one::<SocketAddr>("redis-addr"),
-            )?,
+            bind: socket(&mut matches, "bind")?,
+            upstream: socket(&mut matches, "redis-addr")?,
         })
     }
 }
@@ -57,43 +101,42 @@ impl Redis {
 impl Postgres {
     pub fn try_parse() -> Result<Self, Error> {
         let mut matches = command("pg")
-            .arg(argument("pg-addr", "127.0.0.1:5432").value_parser(str::parse::<SocketAddr>))
-            .arg(argument("pg-user", "postgres"))
+            .arg(address("pg-addr", "PG_ADDR", "127.0.0.1:5432"))
+            .arg(argument("pg-user", "PG_USER", "postgres"))
             .arg(
-                argument("pg-password", "postgres")
+                argument("pg-password", "PG_PASSWORD", "postgres")
+                    .hide_env_values(true)
                     .hide_default_value(true)
                     .allow_hyphen_values(true),
             )
-            .arg(argument("pg-database", "postgres"))
-            .arg(argument("pg-pick-policy", "round-robin").value_parser(policy))
+            .arg(argument("pg-database", "PG_DATABASE", "postgres"))
+            .arg(argument("pg-pick-policy", "PG_PICK_POLICY", "round-robin").value_parser(policy))
             .try_get_matches()?;
         Ok(Self {
-            bind: Bind::take(&mut matches)?,
-            pg_addr: value("pg-addr", matches.try_remove_one::<SocketAddr>("pg-addr"))?,
-            pg_user: value("pg-user", matches.try_remove_one::<String>("pg-user"))?,
-            pg_password: value(
-                "pg-password",
-                matches.try_remove_one::<String>("pg-password"),
-            )?,
-            pg_database: value(
-                "pg-database",
-                matches.try_remove_one::<String>("pg-database"),
-            )?,
-            pg_pick_policy: value(
-                "pg-pick-policy",
-                matches.try_remove_one::<PickPolicy>("pg-pick-policy"),
-            )?,
+            bind: socket(&mut matches, "bind")?,
+            addr: socket(&mut matches, "pg-addr")?,
+            user: value("pg-user", matches.try_remove_one("pg-user"))?,
+            secret: value("pg-password", matches.try_remove_one("pg-password"))?,
+            database: value("pg-database", matches.try_remove_one("pg-database"))?,
+            policy: value("pg-pick-policy", matches.try_remove_one("pg-pick-policy"))?,
         })
     }
 }
 
 fn command(name: &'static str) -> Command {
-    Command::new(name)
-        .arg(argument("bind", "127.0.0.1:8080").value_parser(str::parse::<SocketAddr>))
+    Command::new(name).arg(address("bind", "BIND", "127.0.0.1:8080"))
 }
 
-fn argument(name: &'static str, default: &'static str) -> Arg {
-    Arg::new(name).long(name).default_value(default)
+fn argument(name: &'static str, env: &'static str, default: &'static str) -> Arg {
+    Arg::new(name).long(name).default_value(default).env(env)
+}
+
+fn address(name: &'static str, env: &'static str, default: &'static str) -> Arg {
+    argument(name, env, default).value_parser(str::parse::<SocketAddr>)
+}
+
+fn socket(matches: &mut ArgMatches, id: &str) -> Result<SocketAddr, Error> {
+    value(id, matches.try_remove_one(id))
 }
 
 fn value<T>(id: &str, result: Result<Option<T>, MatchesError>) -> Result<T, Error> {

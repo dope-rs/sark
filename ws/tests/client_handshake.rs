@@ -5,9 +5,9 @@ use common::upgrade::client::{
 use dope_test::alloc::Tracker;
 use sark_http::{
     h1::{
-        codec::decode::{fields::Sink as _, response},
+        codec::decode::response,
         field::Connection,
-        head::ParseError,
+        head::{ParseError, line::Version},
     },
     payload::response::status,
 };
@@ -66,7 +66,11 @@ fn failed_field_keeps_state() {
             })),
         );
         assert_eq!(
-            fields.finish(1, status::Code::SWITCHING_PROTOCOLS, Connection::default()),
+            fields.finish(
+                Version::Eleven,
+                status::Code::SWITCHING_PROTOCOLS,
+                Connection::default()
+            ),
             Err(error),
         );
     }
@@ -110,41 +114,42 @@ fn close_blocks_upgrade() {
 #[test]
 fn splits_keep_admission() {
     use sark_http::{
-        h1::{
-            codec::decode::fields::Sink,
-            head::{Limit, response::State},
-        },
+        h1::head::{Limit, response::State},
         payload::response::Method,
     };
     let head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c/1, websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
-    State::with(
+    let mut parser = State::new(
         Vec::new(),
         Method::Other,
         Limit::RESPONSE.with_bytes(16 * 1024),
-        |mut source, mut progress| {
-            let mut fields = Admission::default();
-            for split in 0..head.len() {
-                let (next, parts) = progress
-                    .advance(&source, |field| fields.entry(field))
-                    .expect("response fragment");
-                assert!(parts.is_none(), "split {split}");
-                progress = next;
-                source
-                    .try_extend(&head[split..split + 1])
-                    .expect("append head");
-            }
-            let (_, head) = progress
-                .advance(&source, |field| fields.entry(field))
-                .expect("complete response");
-            let head = head
-                .expect("complete response")
-                .admit()
-                .expect("response framing");
-            assert!(
-                matches!(fields.finish(head.version(), head.status(), head.control().connection()),
-                Ok(accept) if accept == *ACCEPT)
-            );
-        },
+    );
+    let mut fields = Admission::default();
+    for (split, byte) in head.iter().enumerate() {
+        let mut progress = parser.progress();
+        while let Some(field) = progress.read::<upgrade::Error>().expect("response fragment") {
+            fields
+                .push(field.name(), field.value())
+                .expect("upgrade field");
+        }
+        assert!(progress.parts().is_none(), "split {split}");
+        parser
+            .try_extend(std::slice::from_ref(byte))
+            .expect("append head");
+    }
+    let mut progress = parser.progress();
+    while let Some(field) = progress.read::<upgrade::Error>().expect("complete response") {
+        fields
+            .push(field.name(), field.value())
+            .expect("upgrade field");
+    }
+    let head = progress
+        .parts()
+        .expect("complete response")
+        .admit()
+        .expect("response framing");
+    assert!(
+        matches!(fields.finish(head.version(), head.status(), head.control().connection()),
+        Ok(accept) if accept == *ACCEPT)
     );
 }
 

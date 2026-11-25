@@ -14,11 +14,11 @@ use common::{
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code, Reason,
-    client::{call::unary, config::Limits, session::Session},
+    client::{config::Limits, session::Session},
     details::{Diagnostic, Fault},
     message::{Compression, Frame},
     metadata::Metadata,
-    protocol::{Block, request, response, section},
+    protocol::{request, response, section},
 };
 use sark_h2::{ServerRole, client, conn::machine::Connection};
 use sark_http::field::metadata::map::Owned;
@@ -82,15 +82,19 @@ fn rejects_response_encoding_locally() {
                 let mut server = Connection::<ServerRole>::try_new().expect("server");
                 let streams = transfer::try_request(&mut client, &mut server)
                     .expect("request transfer");
-                let mut fields = Block::response(&Metadata::new()).expect("response fields");
-                fields.push(b"grpc-encoding", b"gzip").expect("encoding");
-                if matches!(boundary, Boundary::End) {
-                    fields.push(b"grpc-status", b"0").expect("terminal status");
-                }
+                let extra = (
+                    [headers::field(b"grpc-encoding", b"gzip")],
+                    matches!(boundary, Boundary::End)
+                        .then(|| headers::field(b"grpc-status", b"0")),
+                );
                 server
                     .streams()
                     .headers()
-                    .respond(streams[0], &fields, boundary)
+                    .respond(
+                        streams[0],
+                        (response::Fields::new(&Metadata::new()), extra),
+                        boundary,
+                    )
                     .expect("unsupported response encoding");
                 Response::new(&mut server, streams[1])
                     .try_respond(FIRST_RESPONSE)
@@ -98,7 +102,7 @@ fn rejects_response_encoding_locally() {
                 transfer::try_response(&mut client, &mut server)
                     .expect("encoding rejection is local to its call");
 
-                let status = unary::Session::try_poll(&mut client, &calls[0])
+                let status = client.try_poll(&calls[0])
                     .err()
                     .expect("unsupported response encoding");
                 assert_eq!(status.code(), Code::Internal);
@@ -106,7 +110,7 @@ fn rejects_response_encoding_locally() {
                     Diagnostic::from(&status),
                     Diagnostic::SectionStored(Fault::ResponseEncoding)
                 ));
-                let response = unary::Session::try_poll(&mut client, &calls[1])
+                let response = client.try_poll(&calls[1])
                     .expect("concurrent call")
                     .expect("concurrent completion");
                 assert_eq!(
@@ -130,14 +134,15 @@ fn admits_only_plain_response_frames() {
                     let mut server = Connection::<ServerRole>::try_new().expect("server");
                     let streams = transfer::try_request(&mut client, &mut server)
                         .expect("request transfer");
-                    let mut fields = Block::response(&Metadata::new()).expect("response fields");
-                    if let Some(encoding) = encoding {
-                        fields.push(b"grpc-encoding", encoding).expect("encoding");
-                    }
+                    let extra = encoding.map(|value| headers::field(b"grpc-encoding", value));
                     server
                         .streams()
                         .headers()
-                        .respond(streams[0], &fields, Boundary::More)
+                        .respond(
+                            streams[0],
+                            (response::Fields::new(&Metadata::new()), extra),
+                            Boundary::More,
+                        )
                         .expect("plain response head");
                     let mut frame = Vec::new();
                     Bytes::try_frame(compression, FIRST_RESPONSE, &mut frame).expect("frame");
@@ -150,14 +155,14 @@ fn admits_only_plain_response_frames() {
                         .expect("frame rejection stays local");
                     match compression {
                         Compression::Plain => {
-                            let response = unary::Session::try_poll(&mut client, &calls[0])
+                            let response = client.try_poll(&calls[0])
                                 .expect("call")
                                 .expect("completion");
                             let message: Frame<_> = response.message.expect("plain message");
                             assert_eq!(message.payload.contiguous(), Some(FIRST_RESPONSE));
                         }
                         Compression::Compressed => {
-                            let failure = unary::Session::try_poll(&mut client, &calls[0])
+                            let failure = client.try_poll(&calls[0])
                                 .err()
                                 .expect("compressed flag");
                             assert!(matches!(

@@ -132,7 +132,6 @@ pub const REJECTED_REQUESTS: [(&[u8], &[u8]); 6] = [
 pub const OWNERS: audit::Capability = audit::Capability::PRE_ADMISSION_BYTES
     .union(audit::Capability::PRE_ADMISSION_CHUNKS)
     .union(audit::Capability::REQUEST_OWNERS)
-    .union(audit::Capability::TRANSPORT_RESPONSE_OWNER_BYTES)
     .union(audit::Capability::RESPONSE_STAGING_OWNER_BYTES);
 
 fn capture(state: audit::Snapshot, failed: &Cell<Option<audit::Snapshot>>) {

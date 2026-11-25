@@ -1,13 +1,13 @@
 //! Fixed-capacity, driver-local execution for multiplexed tasks.
 
-use core::{num::NonZero, pin, task::Poll};
+use core::{pin, task::Poll};
 
 use crate::server::runtime::schedule::{self, start};
 use dope::{
     core::driver::{
         self,
         route::KeyTag,
-        schedule::{app::Work, ready::task::owner},
+        schedule::app::Work,
     },
     manifold::network::listener::conn::Id,
 };
@@ -18,25 +18,17 @@ use dope_fiber::{
 };
 use sark_core::manifold::server::drain::Progress;
 
-pub(in crate::server) type Tasks<'s, 'd, D, F, T> =
-    Scope<'s, pin::Pin<&'s mut set::Tasks<'d, F, T, D>>>;
+pub(in crate::server) type Tasks<'brand, 's, 'd, D, F, T> =
+    Scope<'brand, pin::Pin<&'s mut set::Tasks<'d, F, T, D>>>;
 
-pub(in crate::server) fn with<'d, D, F: abi::Fiber<'d>, T: Copy, O>(
-    capacity: NonZero<u32>,
-    owners: owner::Capacity,
-    run: impl for<'s> FnOnce(Tasks<'s, 'd, D, F, T>) -> O,
-) -> Result<O, schedule::Error> {
-    set::Tasks::with(capacity, owners, run)
-}
-
-pub(in crate::server) fn start_with<'s, 'd, D, F, T, Observe>(
-    tasks: &mut Tasks<'s, 'd, D, F, T>,
+pub(in crate::server) fn start_with<'brand, 's, 'd, D, F, T, Observe>(
+    tasks: &mut Tasks<'brand, 's, 'd, D, F, T>,
     task: F,
     owner: Id<'d, KeyTag<0>>,
     target: T,
     ctx: schedule::Context<'_, '_, '_, 'd>,
     observe: Observe,
-) -> Result<start::Start<set::Id<'s, 'd, D>, F::Output>, start::Error>
+) -> Result<start::Start<set::Id<'brand, 'd, D>, F::Output>, start::Error>
 where
     F: abi::Fiber<'d>,
     T: Copy,
@@ -51,8 +43,8 @@ where
     })
 }
 
-pub(in crate::server) fn drive_with<'s, 'd, D, F, T, Observe>(
-    tasks: &mut Tasks<'s, 'd, D, F, T>,
+pub(in crate::server) fn drive_with<'brand, 's, 'd, D, F, T, Observe>(
+    tasks: &mut Tasks<'brand, 's, 'd, D, F, T>,
     active: Id<'d, KeyTag<0>>,
     work: Work<'_, 'd>,
     driver: &mut driver::Context<'_, 'd>,

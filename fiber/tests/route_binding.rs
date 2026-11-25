@@ -2,11 +2,12 @@ pub mod common;
 
 use std::{hint, mem, num::NonZero};
 
-use dope::{
-    core::driver::{Binding, route::KeyTag, schedule::ready::task::owner, settings},
-    manifold::app::receive::limits::Budget,
-    net::wire::{self, Identity},
-};
+use dope::core::driver::{Binding, settings};
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::schedule::ready::task::owner;
+use dope::manifold::app::receive::limits::Budget;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::Identity;
 use dope_fiber::task::storage::scope::Brand;
 use dope_test::alloc::Tracker;
 use o3::buffer::hold::limits::Bound;

@@ -142,7 +142,6 @@ where
 {
     use common::grpc::session::fairness::{CHECK, Fairness};
     use dope::core::driver::{
-        life::recovery,
         route::{Epoch, KeyTag, indices::SlotIndex},
         settings,
     };
@@ -285,10 +284,7 @@ where
             assert!(matches!(A::activity(&reused), schedule::Quiescence::Quiet));
             error
         },
-        recovery::Policy::new(
-            |event| panic!("unexpected native event: {event:?}"),
-            common::recover,
-        ),
+        |event| panic!("unexpected native event: {event:?}"),
         |result| match result {
             Ok(error) => error,
             Err(error) => panic!("driver scope: {:?}", error.cause()),

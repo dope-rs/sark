@@ -15,24 +15,18 @@ use common::grpc::{
     settings::Settings,
     wire::Peer,
 };
-use dope::{core::driver::route::KeyTag, net::wire};
 use dope_test::harness::server::Pair;
 use sark_core::manifold::stream::{Boundary, Section};
 use sark_grpc::{
     Code,
     server::{
         config::{Limits, Output},
-        runtime::{run, state},
     },
 };
 use sark_h2::{
     conn,
     frame::numbers::ErrorCode,
     hpack::encode::fields,
-    server::runtime::{
-        self,
-        app::{Failure, Report},
-    },
     stream::Id,
 };
 
@@ -45,30 +39,16 @@ fn reports_write_failure() {
             let calls = Cell::new(0);
             let reports = Cell::new(0);
             let observed = Cell::new(None);
-            let report = Report::new(
-                |failure: Failure<
-                    '_,
-                    '_,
-                    '_,
-                    wire::Identity,
-                    KeyTag<0>,
-                    run::Failure,
-                    runtime::Build<state::Error>,
-                >| {
-                    if let Failure::Diagnostic { cause, .. } = failure {
-                        observed.set(Some(cause));
-                        reports.set(reports.get() + 1);
-                    }
-                },
-            );
+            let report = common::grpc::settings::Diagnostic {
+                reports: &reports, observed: &observed,
+            };
             let retired = settings
                 .try_report(
                     Borrowed(&calls),
                     context,
                     listener,
                     report,
-                    common::recover,
-                    |result| result.expect("gRPC runtime"),
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("gRPC server");
             assert!(
@@ -112,40 +92,14 @@ fn active_write() {
         move |context, listener| {
             let calls = Cell::new(0);
             let reports = Cell::new(0);
-            let report = Report::new(
-                |failure: Failure<
-                    '_,
-                    '_,
-                    '_,
-                    wire::Identity,
-                    KeyTag<0>,
-                    run::Failure,
-                    runtime::Build<state::Error>,
-                >| {
-                    if let Failure::Diagnostic { cause, .. } = failure {
-                        assert!(matches!(
-                            cause,
-                            app::Error::Connection(conn::Error::HeaderEncode(
-                                fields::Error::List {
-                                    used: 0,
-                                    name: 7,
-                                    value: 3,
-                                    limit: 1,
-                                }
-                            ))
-                        ));
-                        reports.set(reports.get() + 1);
-                    }
-                },
-            );
+            let report = common::grpc::settings::Rejected(&reports);
             let retired = settings
                 .try_report(
                     Active(&calls),
                     context,
                     listener,
                     report,
-                    common::recover,
-                    |result| result.expect("gRPC runtime"),
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("gRPC server");
             assert!(
@@ -177,9 +131,9 @@ fn response_phase() {
         pair.run(
             move |context, listener| {
                 let retired = settings
-                    .try_serve_on(AfterMessage, context, listener, common::recover, |result| {
-                        result.expect("gRPC runtime")
-                    })
+                    .try_serve_on(AfterMessage, context, listener,
+                        |cause| panic!("{cause:?}"),
+                    )
                     .expect("gRPC server");
                 assert!(
                     retired.is_empty(),

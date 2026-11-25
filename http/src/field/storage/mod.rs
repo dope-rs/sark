@@ -114,6 +114,12 @@ impl Bytes for Shared {
     }
 }
 
+impl Bytes for crate::request::Bytes<'_> {
+    fn as_bytes(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 impl Bytes for Cow<'_, str> {
     fn as_bytes(&self) -> &[u8] {
         self.as_ref().as_bytes()

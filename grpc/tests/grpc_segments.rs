@@ -7,14 +7,12 @@ use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Status,
     client::{
-        call::unary::Session as _,
         config::Limits,
-        io::{Session as _, ingress::Session as _},
         session::Session,
     },
     message::{Compression, Frame},
     metadata::Metadata,
-    protocol::{Block, section},
+    protocol::{response, section, trailer},
 };
 use sark_h2::{
     ServerRole, client,
@@ -43,12 +41,14 @@ fn fragments_keep_owners() {
                 })
                 .expect("request stream id");
 
-            let headers =
-                Block::response(&Metadata::new()).expect("empty response metadata must encode");
             server
                 .streams()
                 .headers()
-                .respond(stream, &headers, Boundary::More)
+                .respond(
+                    stream,
+                    response::Fields::new(&Metadata::new()),
+                    Boundary::More,
+                )
                 .expect("response headers must queue");
             let payload = b"segmented-message";
             let header =
@@ -58,12 +58,14 @@ fn fragments_keep_owners() {
                 .try_parts(stream, &header, payload, Boundary::More)
                 .expect("split response payload must queue");
             assert!(matches!(sent, DataOutcome::Sent(count) if count.get() == header.len() + payload.len()));
-            let trailers = Block::trailers(&Status::ok(), &Metadata::new())
-                .expect("successful empty trailers must encode");
+
             server
                 .streams()
                 .headers()
-                .trail(stream, &trailers)
+                .trail(
+                    stream,
+                    trailer::Fields::new(&Status::ok(), &Metadata::new()).expect("valid trailers"),
+                )
                 .expect("response trailers must queue");
 
             let wire = server.output().first().to_vec();
@@ -139,12 +141,14 @@ fn header_accepts_fragments() {
                 })
                 .expect("request stream id");
 
-            let headers =
-                Block::response(&Metadata::new()).expect("empty response metadata must encode");
             server
                 .streams()
                 .headers()
-                .respond(stream, &headers, Boundary::More)
+                .respond(
+                    stream,
+                    response::Fields::new(&Metadata::new()),
+                    Boundary::More,
+                )
                 .expect("response headers must queue");
             let payload = b"fragmented-header";
             let header =
@@ -154,12 +158,14 @@ fn header_accepts_fragments() {
                 .try_parts(stream, &header, payload, Boundary::More)
                 .expect("fragmented response payload must queue");
             assert!(matches!(sent, DataOutcome::Sent(count) if count.get() == header.len() + payload.len()));
-            let trailers = Block::trailers(&Status::ok(), &Metadata::new())
-                .expect("successful empty trailers must encode");
+
             server
                 .streams()
                 .headers()
-                .trail(stream, &trailers)
+                .trail(
+                    stream,
+                    trailer::Fields::new(&Status::ok(), &Metadata::new()).expect("valid trailers"),
+                )
                 .expect("response trailers must queue");
 
             for byte in server.output().first().chunks(1) {

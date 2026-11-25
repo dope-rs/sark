@@ -212,7 +212,7 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub(crate) fn reason(self) -> Reset {
+    pub fn reason(self) -> Reset {
         match self {
             Self::Cancel => Reset::Cancelled,
             Self::RefusedStream => Reset::Refused,

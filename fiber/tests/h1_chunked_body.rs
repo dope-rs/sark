@@ -34,12 +34,12 @@ fn waits_once() -> Result<(), Error> {
         let mut fixed = Peer::try_connect(bind)?;
         fixed.socket
             .write_all(
-                b"POST /public/expect HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n",
+                b"POST /public/expect?offset=1&offset=2 HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n",
             )
             ?;
         assert_eq!(fixed.try_response()?, (100, Vec::new()));
         fixed.socket.write_all(b"body")?;
-        assert_eq!(fixed.try_response()?, (200, b"body".to_vec()));
+        assert_eq!(fixed.try_response()?, (200, b"ody".to_vec()));
 
         let mut chunked = Peer::try_connect(bind)?;
         chunked.socket
@@ -52,18 +52,42 @@ fn waits_once() -> Result<(), Error> {
         assert_eq!(chunked.try_response()?, (200, b"body".to_vec()));
 
         let mut ready = Peer::try_connect(bind)?;
-        ready.socket
-            .write_all(
-                b"POST /expect HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\nbody",
-            )
-            ?;
+        ready.socket.write_all(
+            b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\nPOST /expect HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nExpect: 100-cont",
+        )?;
+        assert_eq!(ready.try_response()?, (200, b"pong".to_vec()));
+        ready
+            .socket
+            .write_all(b"inue\r\n\r\nbodyGET /ping HTTP/1.1\r\nHost: local\r\n\r\n")?;
         assert_eq!(ready.try_response()?, (200, b"body".to_vec()));
+        assert_eq!(ready.try_response()?, (200, b"pong".to_vec()));
 
         let mut bad = Peer::try_connect(bind)?;
         bad.socket.write_all(
             b"POST /expect HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nExpect: fancy\r\n\r\n",
         )?;
         assert_eq!(bad.try_response()?.0, 400);
+        Ok(())
+    })
+}
+
+#[test]
+fn query_precedes_chunk_data() -> Result<(), Error> {
+    serve(None, |bind| {
+        for (offset, framing, status) in [
+            ("x", "Transfer-Encoding: chunked\r\n\r\n", 400),
+            ("x", "Transfer-Encoding: chunked\r\n\r\n100001\r\n", 400),
+            ("1", "Transfer-Encoding: chunked\r\n\r\n100001\r\n", 413),
+            ("x", "Content-Length: 1048577\r\n\r\n", 413),
+        ] {
+            let mut peer = Peer::try_connect(bind)?;
+            let wire = format!("POST /expect?offset={offset} HTTP/1.1\r\nHost: local\r\n{framing}");
+            assert_eq!(peer.try_exchange(wire.as_bytes())?, (status, Vec::new()));
+            assert!(matches!(
+                peer.try_response(),
+                Err(Error::Closed { buffered: 0 })
+            ));
+        }
         Ok(())
     })
 }
@@ -164,9 +188,10 @@ fn invalid_is_atomic() -> Result<(), Error> {
     serve(None, |bind| {
         let mut bad = Peer::try_connect(bind)?;
         bad.socket.write_all(
-            b"POST /discard HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcX\n0\r\n\r\n",
-        )
-        ?;
+            b"POST /expect HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n",
+        )?;
+        assert_eq!(bad.try_response()?.0, 100);
+        bad.socket.write_all(b"3\r\nabcX\n0\r\n\r\n")?;
         assert_eq!(bad.try_response()?.0, 400);
         assert!(bad.buffered.is_empty());
         assert_eq!(bad.socket.read(&mut [0; 1])?, 0);
@@ -212,16 +237,22 @@ fn close_ends_pipeline() -> Result<(), Error> {
 }
 
 #[test]
-fn async_discard_pipeline() -> Result<(), Error> {
-    serve(None, |bind| {
-        let mut peer = Peer::try_connect(bind)?;
-        let mut requests = Request::new("/async/discard").fixed(b"x");
+fn publishes_mixed_pipeline_in_order() -> Result<(), Error> {
+    let buffers = Buffer::try_from(16 * 1024_usize).expect("bounded socket buffers");
+    serve(Some(buffers), |bind| {
+        let mut peer = Peer::try_bounded(bind)?;
+        let ping = b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\n";
+        let body: Vec<_> = (0..=8 * 1024_u32).flat_map(u32::to_be_bytes).collect();
+        let mut requests = ping.to_vec();
+        requests.extend_from_slice(&Request::new("/async/discard").fixed(b"x"));
         requests.extend_from_slice(&Request::new("/async/discard").chunked(&[b"x"], false));
-        requests.extend_from_slice(b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\n");
+        requests.extend_from_slice(&Request::new("/async/contiguous").fixed(&body));
+        requests.extend_from_slice(ping);
         peer.socket.write_all(&requests)?;
 
-        for expected in [b"1".as_slice(), b"1", b"pong"] {
-            assert_eq!(peer.try_response()?, (200, expected.to_vec()));
+        for expected in [b"pong".as_slice(), b"1", b"1", &body, b"pong"] {
+            let (status, payload) = peer.try_response()?;
+            assert_eq!((status, payload.as_slice()), (200, expected));
         }
         assert!(peer.buffered.is_empty());
         Ok(())

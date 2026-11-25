@@ -151,16 +151,11 @@ pub const STATIC: &[Entry<'static>] = &[
 ];
 
 pub trait Admit: Sized {
-    fn h3(connect: Connect, fields: &[(head::Name, &[u8])]) -> (Option<block::Plan>, Validation);
     fn fields(self, fields: &[(head::Name, &[u8])]) -> (Option<block::Plan>, Validation);
     fn response(version: Version, status: Span<'_>) -> block::Outcome;
 }
 
 impl Admit for Gate {
-    fn h3(connect: Connect, fields: &[(head::Name, &[u8])]) -> (Option<block::Plan>, Validation) {
-        Self::new(Kind::Request, connect, Version::Three).fields(fields)
-    }
-
     fn fields(mut self, fields: &[(head::Name, &[u8])]) -> (Option<block::Plan>, Validation) {
         for (name, value) in fields {
             let check = self.accept_name(*name);

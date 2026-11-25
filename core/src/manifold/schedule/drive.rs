@@ -1,13 +1,13 @@
 use o3::depot::{
     array::Index,
-    queue::indexed::lanes::{Table, entry},
+    queue::indexed::lanes::Table,
 };
 
 use crate::manifold::{
     self,
     schedule::{
-        Block, CONTROL_READY, ControlTurn, DATA_READY, Driver, LANES, Report, Settlement, Step,
-        Terminal, Wait, WorkClass, policy::Policy,
+        Block, CONTROL_READY, DATA_READY, Driver, LANES, Report, Step, Wait, WorkClass,
+        policy::Policy,
     },
 };
 
@@ -167,25 +167,24 @@ where
 
     fn turn(&mut self, source: Index<LANES>, class: WorkClass) -> Turn<K> {
         let driver = &mut *self.driver;
-        let Some(mut current) = self.domain.front(source) else {
+        let Some(current) = self.domain.front(source) else {
             return Turn::Empty;
         };
         let Some(permit) = driver.permit() else {
             return Turn::Blocked;
         };
         let stream = current.key();
-        let result = match class {
-            WorkClass::Control => driver
-                .control(permit, stream, current.get_mut())
-                .map(ControlTurn::into_parts),
-            WorkClass::Data => driver
-                .data(permit, stream, current.get_mut())
-                .map(|step| (step, WorkClass::Data)),
+        let (step, activity) = driver.turn(permit, current, class).into_parts();
+        let effect = match step {
+            Step::Complete => Effect::Complete,
+            Step::Blocked(block)
+                if matches!((activity, block.wait()), (WorkClass::Data, Wait::Egress)) =>
+            {
+                Effect::BlockData
+            }
+            Step::Progress(_) | Step::Blocked(_) | Step::Idle => Effect::None,
         };
-        let outcome = match result {
-            Ok((step, activity)) => borrowed(driver, current, stream, step, activity),
-            Err(error) => finish(driver, current, stream, Terminal::Failed(error), class),
-        };
+        let outcome = TurnOutcome::new(stream, activity, effect);
         Turn::Ready(outcome)
     }
 }
@@ -200,61 +199,6 @@ pub(super) enum Effect {
     None,
     Complete,
     BlockData,
-}
-
-fn borrowed<K, T, D>(
-    driver: &mut D,
-    current: entry::Occupied<'_, K, T, LANES>,
-    stream: K,
-    step: Step<D::Block>,
-    activity: WorkClass,
-) -> TurnOutcome<K>
-where
-    K: manifold::raw::Key,
-    D: Driver<T, Key = K>,
-{
-    match step {
-        Step::Complete => finish(driver, current, stream, Terminal::Complete, activity),
-        Step::Progress(next) => {
-            current.move_to_back(next.ready_lane());
-            TurnOutcome::new(stream, activity, Effect::None)
-        }
-        Step::Blocked(block) => {
-            let wait = block.wait();
-            let blocked = matches!((wait, activity), (Wait::Egress, WorkClass::Data));
-            if !blocked || current.lane() != Some(DATA_READY) {
-                current.move_to_back(activity.blocked_lane(Some(wait)));
-            }
-            if blocked {
-                TurnOutcome::new(stream, activity, Effect::BlockData)
-            } else {
-                TurnOutcome::new(stream, activity, Effect::None)
-            }
-        }
-        Step::Idle => finish(driver, current, stream, Terminal::Idle, activity),
-    }
-}
-
-fn finish<K, T, D>(
-    driver: &mut D,
-    mut current: entry::Occupied<'_, K, T, LANES>,
-    stream: K,
-    terminal: Terminal<D::Error>,
-    activity: WorkClass,
-) -> TurnOutcome<K>
-where
-    K: manifold::raw::Key,
-    D: Driver<T, Key = K>,
-{
-    let effect = match &terminal {
-        Terminal::Complete => Effect::Complete,
-        Terminal::Idle | Terminal::Failed(_) => Effect::None,
-    };
-    match driver.settle(stream, current.get_mut(), terminal) {
-        Settlement::Keep(()) => current.unlink(),
-        Settlement::Remove => current.discard(),
-    }
-    TurnOutcome::new(stream, activity, effect)
 }
 
 pub(super) struct TurnOutcome<K> {

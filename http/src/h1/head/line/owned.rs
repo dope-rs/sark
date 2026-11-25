@@ -1,7 +1,7 @@
 use std::ops::ControlFlow;
 
 use o3::{
-    buffer::{self, Complete as _, bytes::window::Snapshot, storage, write},
+    buffer::{self, bytes::window::Snapshot, storage, write},
     mem::Rejected,
 };
 
@@ -15,11 +15,33 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) struct Parts {
+pub struct Parts {
     pub(super) target: span::Span,
     pub(super) plan: target::Target,
     pub(super) version: Version,
     pub(super) matched: Option<method::Known>,
+}
+
+impl Parts {
+    pub const fn target_span(self) -> span::Span {
+        self.target
+    }
+
+    pub const fn plan(self) -> target::Target {
+        self.plan
+    }
+
+    pub const fn version(self) -> Version {
+        self.version
+    }
+
+    pub const fn matched(self) -> Option<method::Known> {
+        self.matched
+    }
+
+    pub const fn end(self) -> usize {
+        self.target.end() + 11
+    }
 }
 
 /// An append-only input retaining the exact request line already admitted.
@@ -50,21 +72,25 @@ impl<const MAX: usize> Owned<MAX> {
         }
     }
 
+    pub const fn metadata(&self) -> Parts {
+        self.parts
+    }
+
+    pub const fn matched(&self) -> Option<method::Known> {
+        self.parts.matched
+    }
+
+    pub fn path(&self) -> Option<&[u8]> {
+        self.parts.plan.route_path(self.source.as_ref())
+    }
+
     pub(in crate::h1::head) fn into_source(self) -> Snapshot<MAX> {
         self.source
     }
 
-    /// Transfers the same backing while binding line views to its immutable loan.
-    pub fn with_shared<T>(
-        self,
-        emit: impl for<'a> FnOnce(buffer::View<'a, storage::Shared>, Request<'a>) -> T,
-    ) -> T {
-        let source = self.source.freeze();
-        let request = Request {
-            source: source.as_ref(),
-            parts: self.parts,
-        };
-        emit(source.view(), request)
+    /// Borrows the same source as the admitted line.
+    pub fn view(&self) -> buffer::View<'_, Snapshot<MAX>> {
+        buffer::View::new(&self.source)
     }
 }
 
@@ -89,3 +115,35 @@ impl<const MAX: usize> write::Sink for Owned<MAX> {
 // SAFETY: the private Snapshot retains the exact initialized source; shared access
 // preserves its prefix, and every write::Sink operation only appends.
 unsafe impl<const MAX: usize> buffer::raw::Source for Owned<MAX> {}
+
+impl<const MAX: usize> std::borrow::Borrow<Parts> for Owned<MAX> {
+    fn borrow(&self) -> &Parts {
+        &self.parts
+    }
+}
+
+impl<const MAX: usize> From<Owned<MAX>> for Parts {
+    fn from(owner: Owned<MAX>) -> Self {
+        let Owned { source, parts } = owner;
+        drop(source);
+        parts
+    }
+}
+
+impl<'a> From<(Request<'a>, std::num::NonZero<usize>)> for Parts {
+    fn from((line, _): (Request<'a>, std::num::NonZero<usize>)) -> Self {
+        line.metadata()
+    }
+}
+
+impl<'a, const MAX: usize> TryFrom<(Request<'a>, std::num::NonZero<usize>)>
+    for Owned<MAX>
+{
+    type Error = storage::AllocError;
+
+    fn try_from(
+        (line, capacity): (Request<'a>, std::num::NonZero<usize>),
+    ) -> Result<Self, Self::Error> {
+        line.try_line_snapshot(capacity)
+    }
+}

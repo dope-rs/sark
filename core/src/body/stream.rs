@@ -1,319 +1,282 @@
 use core::num::NonZero;
-
-use sark_http::payload::owned;
-
+use o3::{buffer::{resident, segments::Shape}, mem::slot};
 use crate::{
     body::{
-        self, admit, credit, flow, ingress,
-        input::{self, Parts},
+        self, admit, buffered, credit::{self, Loan}, flow,
+        flow::{Construction, Progress}, ingress, Ready,
     },
     manifold::stream::Boundary,
+    route,
 };
 
-/// Incremental builder and the exact accounting state of its input.
-pub struct Stream<'d, B: body::Build<'d>, O: credit::Origin = credit::raw::Stored> {
-    pub(in crate::body) state: ingress::State<O>,
-    pub(in crate::body) flow: flow::Flow<'d, B>,
+pub enum Drive<L, E> {
+    NeedInput,
+    Pending,
+    Ready(Ready<L>),
+    Failed { loan: L, error: flow::Error<E> },
+    Rejected { loan: L, error: body::Error },
 }
 
-/// Input ownership after one incremental stream transition.
-#[must_use = "consume returned input owners or continue with the successor stream"]
-pub enum Push<D, B, E> {
-    Accepted(B),
-    Discarded {
-        build: B,
-        input: D,
-    },
-    Refused {
-        build: B,
-        input: D,
-        error: body::Error,
-    },
-    Failed {
-        build: B,
-        error: body::Error,
-    },
-    Rejected {
-        build: B,
-        error: E,
-    },
+pub struct Stream<C> {
+    pub(in crate::body) state: ingress::State,
+    pub(in crate::body) build: C,
 }
 
-impl<D, B, E> Push<D, B, E> {
-    /// Changes only the builder owner, retaining the exact input and failure.
-    pub fn map<C>(self, map: impl FnOnce(B) -> C) -> Push<D, C, E> {
-        match self {
-            Self::Accepted(build) => Push::Accepted(map(build)),
-            Self::Discarded { build, input } => Push::Discarded {
-                build: map(build),
-                input,
-            },
-            Self::Refused {
-                build,
-                input,
-                error,
-            } => Push::Refused {
-                build: map(build),
-                input,
-                error,
-            },
-            Self::Failed { build, error } => Push::Failed {
-                build: map(build),
-                error,
-            },
-            Self::Rejected { build, error } => Push::Rejected {
-                build: map(build),
-                error,
-            },
-        }
-    }
-}
-
-/// The exact owner produced by one cooperative construction and admission turn.
-#[must_use = "consume the output or retain the successor stream"]
-pub enum Drive<'d, B: body::Build<'d>, O: credit::Origin = credit::raw::Stored> {
-    NeedInput(Stream<'d, B, O>),
-    Pending(Stream<'d, B, O>),
-    Ready(flow::Ready<'d, B, O>),
-    Failed {
-        stream: Stream<'d, B, O>,
-        error: flow::Error<B::StepError>,
-    },
-    Rejected {
-        stream: Stream<'d, B, O>,
-        error: body::Error,
-    },
-}
-
-#[must_use = "consume the admitted output or retain the rejected ready owner"]
-pub enum Admission<'d, B: body::Build<'d>, E, O: credit::Origin = credit::raw::Stored> {
-    Accepted(B::Output),
-    Rejected {
-        ready: flow::Ready<'d, B, O>,
-        evidence: E,
-        error: body::Error,
-    },
-}
-
-impl<'d, B: body::Build<'d>> Stream<'d, B> {
-    pub fn new(open: admit::Track<admit::Open>, build: B) -> Self {
+impl<C> Stream<C> {
+    pub fn new(open: admit::Track<admit::Open>, build: C) -> Self {
         Self {
             state: ingress::State::new(admit::Start::Open(open), credit::raw::Stored::new()),
-            flow: flow::Flow::new(build),
+            build,
         }
     }
 
-    pub fn finished(done: admit::Track<admit::Finished>, build: B) -> Self {
-        let state = ingress::State::new(admit::Start::Finished(done), credit::raw::Stored::new());
-        let flow = flow::Flow::from_done(build, state.logical_len());
-        Self { state, flow }
+    pub fn into_release<O: credit::Origin>(
+        loan: Loan<slot::Occupied<'_, Self>, O>,
+    ) -> credit::Release<O> {
+        let Loan { value, origin } = loan;
+        let amount = value.state.credit;
+        drop(value);
+        credit::Release::new(amount, origin)
     }
 }
 
-impl<'d, B: body::Build<'d>, O: credit::Origin> Stream<'d, B, O> {
-    pub fn start(
-        open: admit::Track<admit::Open>,
-        build: B,
-        ledger: &credit::raw::Ledger<'_, O>,
-    ) -> Self {
-        Self {
-            state: ingress::State::new(admit::Start::Open(open), ledger.origin()),
-            flow: flow::Flow::new(build),
-        }
+impl<'d, B: route::TaskBuild<'d>> body::Build<'d> for Stream<Construction<'d, B>> {
+    type Output = B::Output;
+    type StepError = B::StepError;
+
+    fn reject(error: Self::StepError) -> route::Reject {
+        B::reject(error)
     }
 
-    pub fn ended(
-        done: admit::Track<admit::Finished>,
-        build: B,
-        ledger: &credit::raw::Ledger<'_, O>,
-    ) -> Self {
-        let state = ingress::State::new(admit::Start::Finished(done), ledger.origin());
-        let flow = flow::Flow::from_done(build, state.logical_len());
-        Self { state, flow }
-    }
-
-    pub(super) const fn from_parts(state: ingress::State<O>, flow: flow::Flow<'d, B>) -> Self {
-        Self { state, flow }
-    }
-
-    pub const fn max_body(&self) -> usize {
+    fn max_body(&self) -> usize {
         self.state.max_body()
     }
 
-    pub const fn retention(&self) -> admit::Retention {
-        self.state.retention()
+    fn try_discard(&mut self, bytes: usize) -> Result<(), body::Error> {
+        self.state.track.try_discard(bytes)
     }
 
-    pub fn discard<E: credit::Evidence>(
-        self,
+    fn try_end(&mut self) -> Result<(), body::Error> {
+        self.build.finish_input::<false>(&mut self.state.track)
+    }
+
+    fn try_exact(&mut self, len: usize) -> Result<(), body::Error> {
+        self.state.try_exact(len)?;
+        self.build.finish_input::<false>(&mut self.state.track)
+    }
+
+    fn try_step<'a, O: credit::Origin, E: credit::Evidence>(
+        loan: Loan<&'a mut Self, O>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
-    ) -> credit::Discard<O> {
-        self.into_release().try_discard(ledger, event)
-    }
-
-    pub fn abandon<E: credit::Evidence>(self, event: E) {
-        self.into_release().discard(event);
-    }
-
-    pub fn into_release(self) -> credit::Release<O> {
-        self.state.abandon()
-    }
-
-    pub fn try_discard<E>(
-        self,
-        ledger: &mut credit::raw::Ledger<'_, O>,
-        event: E,
-        _: owned::Segments<'d>,
-        bytes: usize,
-        boundary: Boundary,
-    ) -> body::Transfer<Self, body::Error>
-    where
-        E: credit::Evidence,
-    {
-        let Self { mut state, flow } = self;
-        let transfer = {
-            let mut turn = ingress::Turn::new(&mut state, ledger, event);
-            if turn.state().retention() != admit::Retention::Discarded {
-                body::Transfer::Rejected {
-                    build: flow,
-                    error: body::Error::SegmentMismatch,
-                }
-            } else {
-                match turn.try_advance(bytes) {
-                    Err(error) => body::Transfer::Rejected { build: flow, error },
-                    Ok(advance) => {
-                        advance.commit();
-                        match boundary {
-                            Boundary::More => body::Transfer::Accepted(flow),
-                            Boundary::End => flow.try_finish(turn.state_mut()),
-                        }
-                    }
-                }
-            }
-        };
-        transfer.map(|flow| Self { state, flow })
-    }
-
-    pub fn try_push<D, I, E, F>(
-        self,
-        ledger: &mut credit::raw::Ledger<'_, O>,
-        event: E,
-        input: input::Input<D>,
-        boundary: Boundary,
-        (rmax, cmax): (credit::Limits, credit::Limits),
-        parts: F,
-    ) -> Push<D, Self, <B as body::Push<'d>>::Error>
-    where
-        B: body::Push<'d>,
-        I: Parts<'d>,
-        E: credit::Evidence,
-        F: FnOnce(D) -> I,
-    {
-        let Self { mut state, flow } = self;
-        let (data, bytes, chunks) = input.into_parts();
-        let pushed = {
-            let mut turn = ingress::Turn::new(&mut state, ledger, event);
-            match turn.state().retention() {
-                admit::Retention::Discarded => match turn.try_advance(bytes) {
-                    Ok(advance) => {
-                        advance.commit();
-                        match boundary {
-                            Boundary::End => match flow.try_finish(turn.state_mut()) {
-                                body::Transfer::Accepted(flow) => Push::Discarded {
-                                    build: flow,
-                                    input: data,
-                                },
-                                body::Transfer::Rejected { build, error } => Push::Refused {
-                                    build,
-                                    input: data,
-                                    error,
-                                },
-                            },
-                            Boundary::More => Push::Discarded {
-                                build: flow,
-                                input: data,
-                            },
-                        }
-                    }
-                    Err(error) => Push::Refused {
-                        build: flow,
-                        input: data,
-                        error,
+        budget: NonZero<usize>,
+    ) -> Drive<Loan<&'a mut Self, O>, Self::StepError> {
+        let Loan { value, origin } = loan;
+        let Stream { state, build } = &mut *value;
+        let ready = match build.step(budget, state.track.boundary()) {
+            Progress::NeedInput { released } => {
+                let result = ingress::Turn::from_account(
+                    state, ledger.amount(), &mut *event,
+                ).try_release(released, credit::Disposition::Discarded);
+                return match result {
+                    Ok(()) if state.is_finished() => Drive::Failed {
+                        loan: Loan { value, origin },
+                        error: flow::Error::LengthMismatch,
                     },
-                },
-                admit::Retention::Retained => {
-                    let transfer = flow.try_push(&mut turn, parts(data), bytes, chunks, rmax, cmax);
-                    match transfer {
-                        flow::Push::Accepted(flow) => match boundary {
-                            Boundary::End => match flow.try_finish(turn.state_mut()) {
-                                body::Transfer::Accepted(flow) => Push::Accepted(flow),
-                                body::Transfer::Rejected { build, error } => {
-                                    Push::Failed { build, error }
-                                }
-                            },
-                            Boundary::More => Push::Accepted(flow),
-                        },
-                        flow::Push::Failed { build, error } => Push::Failed { build, error },
-                        flow::Push::Rejected { build, error } => Push::Rejected { build, error },
-                    }
-                }
+                    Ok(()) => Drive::NeedInput,
+                    Err(error) => Drive::Failed {
+                        loan: Loan { value, origin },
+                        error: flow::Error::Credit(error),
+                    },
+                };
             }
+            Progress::Pending { released } => {
+                let result = ingress::Turn::from_account(
+                    state, ledger.amount(), &mut *event,
+                ).try_release(released, credit::Disposition::Discarded);
+                return match result {
+                    Ok(()) => Drive::Pending,
+                    Err(error) => Drive::Failed {
+                        loan: Loan { value, origin },
+                        error: flow::Error::Credit(error),
+                    },
+                };
+            }
+            Progress::Failed { error, released } => {
+                let result = ingress::Turn::from_account(
+                    state, ledger.amount(), &mut *event,
+                ).try_release(released, credit::Disposition::Discarded);
+                return Drive::Failed {
+                    loan: Loan { value, origin },
+                    error: match result {
+                        Ok(()) => flow::Error::Build(error),
+                        Err(release) => flow::Error::Release { build: error, error: release },
+                    },
+                };
+            }
+            Progress::Built { ready, released } => {
+                if let Err(error) = ingress::Turn::from_account(
+                    state, ledger.amount(), &mut *event,
+                ).try_release(released, credit::Disposition::Discarded) {
+                    return Drive::Failed {
+                        loan: Loan { value, origin },
+                        error: flow::Error::Credit(error),
+                    };
+                }
+                ready
+            }
+            Progress::Ready(ready) => ready,
         };
-        pushed.map(|flow| Self { state, flow })
+        let Ready(_) = ready;
+        if !state.is_finished() {
+            return Drive::Rejected {
+                loan: Loan { value, origin },
+                error: body::Error::InputIncomplete,
+            };
+        }
+        event.build_ready();
+        Drive::Ready(Ready(Loan { value, origin }))
     }
 
-    pub fn try_finish<E: credit::Evidence>(
-        self,
-        ledger: &mut credit::raw::Ledger<'_, O>,
-        event: E,
-    ) -> body::Transfer<Self, body::Error> {
-        let Self { mut state, flow } = self;
-        let transfer = {
-            let mut turn = ingress::Turn::new(&mut state, ledger, event);
-            flow.try_finish(turn.state_mut())
-        };
-        transfer.map(|flow| Self { state, flow })
-    }
-
-    /// Finishes with the carrier's final logical total, including prior input.
-    pub fn try_exact<E: credit::Evidence>(
-        self,
-        ledger: &mut credit::raw::Ledger<'_, O>,
-        event: E,
-        len: usize,
-    ) -> body::Transfer<Self, body::Error> {
-        let Self { mut state, flow } = self;
-        let transfer = {
-            let mut turn = ingress::Turn::new(&mut state, ledger, event);
-            flow.try_exact(&mut turn, len)
-        };
-        transfer.map(|flow| Self { state, flow })
-    }
-
-    pub fn try_drive<E: credit::Evidence>(
-        self,
+    fn try_admit<'a, O: credit::Origin, E: credit::Evidence>(
+        ready: Ready<Loan<&'a mut Self, O>>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         mut event: E,
-        budget: NonZero<usize>,
-    ) -> (Drive<'d, B, O>, E) {
-        let Self { state, flow } = self;
-        let step = flow.try_drive(state, ledger, &mut event, budget);
-        (step, event)
+    ) -> Result<Ready<&'a mut Self, true>, (Loan<&'a mut Self, O>, E, body::Error)> {
+        let Ready(Loan { value, origin }) = ready;
+        match ingress::Turn::from_account(
+            &mut value.state, ledger.amount(), &mut event,
+        ).try_drain(credit::Disposition::Admitted) {
+            Ok(()) => Ok(Ready(value)),
+            Err(error) => Err((Loan { value, origin }, event, error)),
+        }
     }
 
-    pub fn try_step<E: credit::Evidence>(
-        self,
+    fn into_output(ready: Ready<slot::Occupied<'_, Self>, true>) -> Self::Output {
+        flow::raw::output_slot(ready).into_inner()
+    }
+
+    fn drop_ready(ready: Ready<slot::Occupied<'_, Self>, true>) {
+        drop(flow::raw::output_slot(ready));
+    }
+
+    fn cancel<O: credit::Origin, E: credit::Evidence>(
+        loan: Loan<slot::Occupied<'_, Self>, O>,
+        event: E,
+    ) {
+        Self::into_release(loan).discard(event);
+    }
+
+    fn abandon<O: credit::Origin, E: credit::Evidence>(
+        loan: Loan<slot::Occupied<'_, Self>, O>,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        event: &mut E,
-        budget: NonZero<usize>,
-    ) -> Drive<'d, B, O> {
-        let (step, _) = self.try_drive(ledger, event, budget);
-        step
+        event: E,
+    ) -> Result<(), credit::Error> {
+        Self::into_release(loan).try_abandon(ledger, event)
     }
 }
 
-const _: () = assert!(
-    core::mem::size_of::<Push<usize, usize, u8>>()
-        <= core::mem::size_of::<Push<usize, usize, body::Error>>()
-);
+impl<'d, B: route::TaskBuild<'d>> Stream<Construction<'d, B>> {
+    pub fn finished(done: admit::Track<admit::Finished>, mut build: B) -> Self {
+        build.finish_input(done.len());
+        Self {
+            state: ingress::State::new(
+                admit::Start::Finished(done), credit::raw::Stored::new(),
+            ),
+            build: Construction::new(build),
+        }
+    }
+
+    pub fn from_parts(state: ingress::State, build: Construction<'d, B>) -> Self {
+        Self { state, build }
+    }
+
+    pub fn finish_seed(&mut self, boundary: Boundary) -> Result<(), body::Error> {
+        if matches!(boundary, Boundary::End) {
+            self.build.finish_input::<true>(&mut self.state.track)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'d, B: route::Push<'d>> Stream<Construction<'d, B>> {
+    pub fn try_seed<S: buffered::Store<'d, Output = Shape<resident::Shared<'d>>>>(
+        &mut self,
+        storage: Option<S>,
+        boundary: Boundary,
+    ) -> Result<(), buffered::Transition<B::Error>> {
+        let flow::State::Building(build) = &mut self.build.state else {
+            return Err(buffered::Transition::Body(body::Error::InputFinished));
+        };
+        match storage {
+            Some(storage) => {
+                let input = S::finish(Some(storage));
+                if input.len() != self.state.logical_len() {
+                    return Err(buffered::Transition::Body(body::Error::SegmentMismatch));
+                }
+                if !input.is_empty() {
+                    build.push(input).map_err(buffered::Transition::Build)?;
+                }
+            }
+            None if self.state.retention() == admit::Retention::Retained
+                && self.state.logical_len() != 0 =>
+            {
+                return Err(buffered::Transition::Body(body::Error::SegmentMismatch));
+            }
+            None => {}
+        }
+        self.finish_seed(boundary).map_err(buffered::Transition::Body)
+    }
+}
+
+pub enum Push<D, E, C = core::convert::Infallible> {
+    Accepted,
+    Discarded(C),
+    Refused { input: D, error: body::Error },
+    Failed(body::Error),
+    Rejected(E),
+}
+
+impl<'d, B, D> body::Push<'d, D> for Stream<Construction<'d, B>>
+where
+    B: route::Push<'d>,
+    D: body::receive::Data<'d, Storage: buffered::Store<'d, Output = Shape<resident::Shared<'d>>>>,
+{
+    type Error = B::Error;
+
+    fn reject_push(error: Self::Error) -> route::Reject {
+        B::reject_push(error)
+    }
+
+    fn try_push<O: credit::Origin, E: credit::Evidence>(
+        loan: &mut Loan<&mut Self, O>,
+        ledger: &mut credit::raw::Ledger<'_, O>,
+        event: &mut E,
+        input: D,
+        rmax: credit::Limits,
+        cmax: credit::Limits,
+    ) -> Push<D, Self::Error> {
+        let input = input.into_output();
+        let bytes = input.len();
+        let chunks = input.count();
+        let Stream { state, build } = &mut *loan.value;
+        let flow::State::Building(build) = &mut build.state else {
+            return Push::Failed(body::Error::InputFinished);
+        };
+        let mut turn = ingress::Turn::from_account(state, ledger.amount(), event);
+        let next = match turn.try_advance(bytes) {
+            Ok(next) => next,
+            Err(error) => return Push::Failed(error),
+        };
+        let amount = credit::Amount::new(bytes, chunks);
+        let next = match next.try_reserve(amount, rmax, cmax) {
+            Ok(next) => next.commit(),
+            Err(error) => return Push::Failed(body::Error::Credit(error)),
+        };
+        if !input.is_empty() && let Err(error) = build.push(input) {
+            return Push::Rejected(error);
+        }
+        next.commit();
+        Push::Accepted
+    }
+}

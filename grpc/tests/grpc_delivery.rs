@@ -6,18 +6,17 @@ use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code,
     client::{
-        call::unary::Session as _,
         config::Limits,
-        io::{Session as _, ingress::Session as _},
         session::Session,
     },
     metadata::Metadata,
-    protocol::{Block, section},
+    protocol::section,
 };
 use sark_h2::{
     ServerRole, client,
     conn::{event::Event, machine::Connection},
 };
+use common::headers;
 
 #[test]
 fn owns_terminal_trailers() {
@@ -40,22 +39,13 @@ fn owns_terminal_trailers() {
                 })
                 .expect("request stream id");
 
-            let mut fields = Block::new();
-            fields
-                .push(b":status", b"200")
-                .expect("literal status field");
-            fields
-                .push(b"content-type", b"application/grpc+proto")
-                .expect("literal content type field");
-            fields
-                .push(b"x-terminal", b"owned")
-                .expect("literal terminal field");
-            fields
-                .push(b"grpc-status", b"3")
-                .expect("literal gRPC status field");
-            fields
-                .push(b"grpc-message", b"terminal%20failure")
-                .expect("literal gRPC message field");
+            let fields = [
+                headers::status(b"200"),
+                headers::field(b"content-type", b"application/grpc+proto"),
+                headers::field(b"x-terminal", b"owned"),
+                headers::field(b"grpc-status", b"3"),
+                headers::field(b"grpc-message", b"terminal%20failure"),
+            ];
             server
                 .streams()
                 .headers()

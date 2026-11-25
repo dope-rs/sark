@@ -1,97 +1,71 @@
 use std::{
-    convert, marker,
+    convert,
+    mem::MaybeUninit,
+    ops::Range,
     process::{ExitCode, Termination},
-    time::Duration,
+    task::Poll,
 };
 
-use dope::core::{
-    BranchError,
-    driver::{route::KeyTag, settings::errors::Claim},
-    platform::affinity::Cpu,
-};
-use sark_h1::server::run::prepare;
+use dope::core::{BranchError, platform::affinity::Cpu};
 
 mod error;
 use error::Error;
 pub mod input;
+mod listener;
 mod worker;
 
-use dope::{
-    core::driver::route::table::conn,
-    runtime::{process, shutdown},
+use dope::runtime::process;
+use o3::buffer::{
+    storage,
+    write::{self, Sink as _},
 };
 use sark::http::payload::response::{
-    dispatch::{Stream, chunk::Chunk},
+    dispatch::{Stream, chunk},
     headers::Entry,
 };
-use sark_fiber::server::Serve as _;
-use sark_fiber::{
-    Throughput,
-    fiber::{IntoStream as _, IterStream},
+use sark_fiber::{abi, context};
+use sark_http::{
+    field::{self, Value},
+    h1::codec::numbers::Wire as _,
 };
-use sark_h1::server::{listener, run};
-use sark_http::field::{self, Value};
 
 #[sark::request]
 struct Request {
     #[path]
-    pub n: usize,
+    pub n: storage::Shared,
 }
 
-const MAX_CONNECTIONS: usize = 1024;
-const HTTP_LISTENER_ID: u8 = 0;
-const DATE_UPDATER_ID: u8 = 1;
+use listener::CONNECTIONS;
 
-struct Server {
-    plan: run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
+struct Chunks(Range<usize>);
+
+type LineError<'d> = BranchError<storage::BuildError<write::consume::Error>, chunk::Empty<'d>>;
+
+fn line<'d>(index: usize) -> Result<chunk::Chunk<'d>, LineError<'d>> {
+    let mut digits = [MaybeUninit::uninit(); 20];
+    let digits = index.decimal_uninit(&mut digits);
+    let owner = storage::Owned::try_build(b"chunk \n".len() + digits.len(), |out| {
+        out.write_slices([b"chunk ", digits, b"\n"])
+    })
+    .map_err(BranchError::First)?;
+    chunk::Chunk::try_new(owner.freeze().into()).map_err(BranchError::Second)
 }
 
-type Setup = BranchError<BranchError<prepare::Error, Claim>, worker::Error>;
+impl<'d> abi::Stream<'d> for Chunks {
+    type Item = Result<chunk::Chunk<'d>, LineError<'d>>;
 
-impl Server {
-    fn run<'run>(
-        self,
-        context: process::Context<'run>,
-    ) -> Result<shutdown::Requested<process::Shutdown<'run>>, Setup> {
-        let output = std::cell::Cell::new(None);
-        DownloadApp::serve(
-            self.plan,
-            context,
-            (),
-            sark_fiber::Config::new(MAX_CONNECTIONS),
-            worker::observe(&output),
-            |result| worker::finish_run(result, &output),
-        )
-        .map_err(Setup::First)?
-        .map_err(Setup::Second)
-    }
-}
-
-struct Chunks<'d> {
-    remaining: usize,
-    marker: marker::PhantomData<&'d ()>,
-}
-
-impl<'d> Iterator for Chunks<'d> {
-    type Item = Chunk<'d>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        self.remaining -= 1;
-        Some(Chunk::from(b"chunk\n"))
+    fn poll_next(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(call.into_fiber().get_mut().0.next().map(line))
     }
 }
 
 #[sark::handler]
-fn download(request: Request) -> Stream<IterStream<Chunks<'d>>, [Entry<'static>; 1]> {
-    Chunks {
-        remaining: request.n.min(10_000),
-        marker: marker::PhantomData,
-    }
-    .into_stream()
-    .headers([Entry::new(
+fn download(request: Request) -> Stream<Chunks, [Entry<'static>; 1]> {
+    let count = std::str::from_utf8(request.n.as_ref())
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(10);
+    Stream::new(Some(Chunks(0..count))).headers([Entry::new(
         sark::header_name!("content-type"),
         field::literal!(Value::try_bytes(b"text/plain; charset=utf-8")),
     )])
@@ -99,33 +73,28 @@ fn download(request: Request) -> Stream<IterStream<Chunks<'d>>, [Entry<'static>;
 
 sark::define_route! {
     DownloadApp: () => {
-        GET "/download/:n" => request(path) stream(capacity = MAX_CONNECTIONS) download,
+        GET "/download/:n" => request(path) stream(capacity = CONNECTIONS) download,
     }
 }
 
 fn start<'signal>(
     signal: o3::mem::slot::Vacant<'signal, dope::core::platform::signal::Receiver>,
-) -> Result<(), Error<'signal, convert::Infallible, Setup>> {
-    let input::Bind { bind } = input::Bind::try_parse().map_err(Error::Input)?;
-
-    let server = listener::Config::<KeyTag<HTTP_LISTENER_ID>, Throughput>::tcp(
-        bind,
-        conn::Capacity::fixed::<MAX_CONNECTIONS>(),
-        Duration::from_secs(10),
-    );
+) -> Result<(), Error<'signal, convert::Infallible, listener::Error>> {
+    let bind = input::download_bind().map_err(Error::Input)?;
 
     error::write(format_args!(
         "sark download example: GET http://{bind}/download/<n>"
     ))
     .map_err(Error::Output)?;
 
-    let plan = server.plan::<KeyTag<DATE_UPDATER_ID>>();
     let cpus = Cpu::current().map_err(Error::Affinity)?;
     let layout = process::Layout::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
     layout
-        .try_assign([Server { plan }])
+        .try_assign([listener::plan(bind)])
         .map_err(Error::Create)?
-        .run(signal, Server::run)
+        .run(signal, |plan, context| {
+            listener::serve::<DownloadApp, _>(plan, context, CONNECTIONS)
+        })
         .map_err(Error::Run)
 }
 

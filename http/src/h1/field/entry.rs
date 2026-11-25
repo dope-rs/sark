@@ -1,5 +1,6 @@
 use crate::{
     field::{head, scan::Match},
+    h1::field::{cursor::Line, syntax::Error},
     request::span,
 };
 
@@ -21,20 +22,6 @@ impl<'owner> Entry<'owner> {
         let rest = end.suffix().strip_prefix(b"\n")?;
         let colon = Match::find(b':', end.prefix())?;
         Some((colon.prefix(), colon.suffix(), rest))
-    }
-
-    pub(super) fn new(
-        name: span::Retained<'owner>,
-        value: span::Retained<'owner>,
-        line: span::Span,
-    ) -> Self {
-        Self {
-            name: name.bytes(),
-            value: value.bytes(),
-            name_span: name.span(),
-            value_span: value.span(),
-            line_span: line,
-        }
     }
 
     pub(crate) fn kind(&self) -> head::Name {
@@ -62,6 +49,29 @@ impl<'owner> Entry<'owner> {
 
     pub const fn line_span(&self) -> span::Span {
         self.line_span
+    }
+}
+
+impl Line {
+    pub fn bind(self, bytes: &[u8]) -> Result<Entry<'_>, Error> {
+        let start = self.start as usize;
+        let raw = (self.raw - self.start) as usize;
+        let end = (self.end - self.start) as usize;
+        let name = bytes.get(..raw - 1).ok_or(Error::Invalid)?;
+        let untrimmed = bytes.get(raw..end).ok_or(Error::Invalid)?;
+        let trimmed = untrimmed.trim_ascii_start();
+        let value_start = self.end as usize - trimmed.len();
+        let value = crate::field::Error::trim_ows(trimmed);
+        Ok(Entry {
+            name,
+            value,
+            name_span: span::Span::from_range(start..self.raw as usize - 1)
+                .map_err(|_| Error::Invalid)?,
+            value_span: span::Span::checked(value_start, value.len())
+                .map_err(|_| Error::Invalid)?,
+            line_span: span::Span::from_range(start..self.end as usize + 2)
+                .map_err(|_| Error::Invalid)?,
+        })
     }
 }
 

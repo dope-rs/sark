@@ -1,31 +1,18 @@
 use std::{num, task};
 
-use dope::{
-    core::{
-        Errno,
-        driver::route::{Identity, KeyTag},
-    },
-    manifold::{
-        app::receive,
-        client::{close, conn, deadline},
-    },
-    net::link::{
-        egress::{
-            self, load,
-            metadata::{self, batch},
-            reserve::exact,
-        },
-        event,
-        pool::change::opening,
-    },
-    runtime::client,
-};
+use dope::core::Errno;
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::manifold::app::receive;
+use dope::manifold::client::{close, conn, deadline, open};
+use dope::manifold::network::connection::event;
+use dope::manifold::network::connection::egress::metadata::batch;
+use dope::manifold::network::connection::egress::reserve::exact;
+use dope::runtime::client;
 use dope_fiber::{abi, wait};
 use o3::{
     alloc,
     base::cell::{local, region},
     buffer::{
-        hold,
         resident::staging,
         storage,
         write::consume::{self, scope},
@@ -39,8 +26,7 @@ pub mod headers;
 #[doc(hidden)]
 pub mod protocol;
 #[doc(hidden)]
-pub use logic::Logic;
-mod logic;
+pub use protocol::Logic;
 pub mod mode;
 mod outbound;
 pub mod send;
@@ -66,12 +52,12 @@ pub enum Layout {
 #[derive(Debug)]
 pub enum Error {
     NotConnected,
-    Exhausted(opening::Exhaustion),
+    Exhausted(open::Exhaustion),
     Closing,
-    Admission(egress::Admission),
+    Admission(dope::net::link::egress::Admission),
     Inactive,
-    Incomplete(egress::Credit),
-    Load(load::Error),
+    Incomplete(dope::net::link::egress::Credit),
+    Load(dope::net::link::egress::load::Error),
     Rejected(batch::Rejected<storage::Shared>),
     Header(headers::Error),
     Agent(field::Error),
@@ -80,12 +66,12 @@ pub enum Error {
     Target(target::Error),
     Layout(Layout),
     Staging(staging::Error),
-    Lanes(metadata::Count),
+    Lanes(dope::net::link::egress::lane::Count),
     Entries {
         actual: usize,
         cause: num::TryFromIntError,
     },
-    Retention(egress::ResidentOut),
+    Retention(dope::net::link::egress::ResidentOut),
     Entropy(Errno),
     Plan(crate::frame::PlanError),
     Batch(batch::Empty),
@@ -148,7 +134,7 @@ pub enum CloseReason {
     Protocol,
     Io(Errno),
     Transport,
-    Egress(egress::Rejection),
+    Egress(dope::net::link::egress::Rejection),
     Reserve(exact::Failure),
     Capacity(close::Capacity),
     EndpointRetired,
@@ -171,7 +157,7 @@ impl CloseReason {
         match self {
             Self::RemoteClose { .. } => close::Reason::Remote,
             Self::Decode(
-                Fault::Frame(crate::inbound::Fault::Allocation(_)) | Fault::Retention(_),
+                Fault::Frame(crate::inbound::Fault::Allocation(_)),
             ) => close::Reason::Local(close::LocalOrigin::ResourceFailure),
             Self::Decode(_) | Self::Protocol => close::Reason::Protocol,
             Self::Io(_) => close::Reason::Transport,
@@ -200,7 +186,6 @@ pub enum Fault {
     Open(response::Error<crate::upgrade::Error>),
     Handshake(crate::upgrade::Error),
     Input(scope::Error),
-    Retention(hold::Error),
     OpenTail { actual: usize },
     Frame(crate::inbound::Fault),
     FrameTail { actual: usize },
@@ -210,7 +195,6 @@ impl Fault {
     pub(crate) const fn close_code(&self) -> crate::inbound::Code {
         match self {
             Self::Frame(cause) => cause.code(),
-            Self::Retention(_) => crate::inbound::Code::Internal,
             _ => crate::inbound::Code::Protocol,
         }
     }
@@ -227,7 +211,7 @@ pub trait Observer: Handshake {
 }
 
 pub trait Egress<'d, ID: Identity = KeyTag<0>> {
-    fn open(&mut self, send: &mut send::Sender<'_, '_, '_, 'd, ID>);
+    fn open(&mut self, send: &mut send::Sender<'_, 'd, ID>);
     fn message(&mut self, msg: Message<'_>);
     fn close(&mut self, closed: Closed);
 }
@@ -247,7 +231,7 @@ pub trait Handler<'d> {
 #[derive(Debug)]
 pub enum Active<E> {
     Wait(E),
-    Exhausted(opening::Exhaustion),
+    Exhausted(open::Exhaustion),
 }
 
 impl Active<wait::Error<'_>> {
@@ -260,21 +244,21 @@ impl Active<wait::Error<'_>> {
 }
 
 /// Copyable WebSocket operations scoped to the installed connector.
-pub struct Handle<'app, 'life: 'app, 'e: 'life, 'd: 'e, B: ?Sized, ID: Identity = KeyTag<0>> {
-    port: &'life channel::Port<'e, 'd, ID>,
+pub struct Handle<'app, 'life: 'app, 'd: 'life, B: ?Sized, ID: Identity = KeyTag<0>> {
+    port: &'life channel::Port<'d, ID>,
     _bound: client::Bound<'app, 'd, B>,
 }
 
-impl<B: ?Sized, ID: Identity> Copy for Handle<'_, '_, '_, '_, B, ID> {}
+impl<B: ?Sized, ID: Identity> Copy for Handle<'_, '_, '_, B, ID> {}
 
-impl<B: ?Sized, ID: Identity> Clone for Handle<'_, '_, '_, '_, B, ID> {
+impl<B: ?Sized, ID: Identity> Clone for Handle<'_, '_, '_, B, ID> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<'app, 'life: 'app, 'e: 'life, 'd: 'e, B: ?Sized, ID: Identity>
-    Handle<'app, 'life, 'e, 'd, B, ID>
+impl<'app, 'life: 'app, 'd: 'life, B: ?Sized, ID: Identity>
+    Handle<'app, 'life, 'd, B, ID>
 {
     pub fn wait_active<'b>(
         &'b self,
@@ -303,7 +287,7 @@ impl<'app, 'life: 'app, 'e: 'life, 'd: 'e, B: ?Sized, ID: Identity>
     }
 
     /// Claims the connector's sole capacity waiter until the driver is dropped.
-    pub fn try_driver(&self) -> Result<send::Driver<'app, 'life, 'e, 'd, B, ID>, send::Claimed> {
+    pub fn try_driver(&self) -> Result<send::Driver<'app, 'life, 'd, B, ID>, send::Claimed> {
         if self.port.shared.claimed.replace(true) {
             return Err(send::Claimed);
         }

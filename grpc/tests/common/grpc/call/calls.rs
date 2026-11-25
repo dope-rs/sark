@@ -10,7 +10,7 @@ use sark_grpc::{
     details::{Diagnostic, Fault},
     message::{self, Compression, Frame},
     metadata::Metadata,
-    protocol::Block,
+    protocol::{response, trailer},
 };
 use sark_h2::{
     ServerRole,
@@ -19,6 +19,8 @@ use sark_h2::{
     stream::Id,
 };
 use sark_http::field::metadata::map::record::Entry;
+
+use crate::common::headers;
 
 pub const FIRST_RESPONSE: &[u8] = b"first";
 pub const SECOND_RESPONSE: &[u8] = b"second";
@@ -230,11 +232,14 @@ impl<'a> Response<'a> {
     }
 
     pub fn try_header(&mut self) -> Result<(), Error> {
-        let headers = Block::response(&Metadata::new()).map_err(Error::Status)?;
         self.server
             .streams()
             .headers()
-            .respond(self.stream, &headers, Boundary::More)
+            .respond(
+                self.stream,
+                response::Fields::new(&Metadata::new()),
+                Boundary::More,
+            )
             .map_err(Error::Protocol)
     }
 
@@ -245,20 +250,17 @@ impl<'a> Response<'a> {
         code: Field<'_>,
         boundary: Boundary,
     ) -> Result<(), Error> {
-        let mut headers = Block::new();
-        headers.push(b":status", status).map_err(Error::Status)?;
-        if let Some(media) = media {
-            headers
-                .push(b"content-type", media)
-                .map_err(Error::Status)?;
-        }
-        if let Some(code) = code {
-            headers.push(b"grpc-status", code).map_err(Error::Status)?;
-        }
+        let fields = (
+            [headers::status(status)],
+            (
+                media.map(|value| headers::field(b"content-type", value)),
+                code.map(|value| headers::field(b"grpc-status", value)),
+            ),
+        );
         self.server
             .streams()
             .headers()
-            .respond(self.stream, &headers, boundary)
+            .respond(self.stream, fields, boundary)
             .map_err(Error::Protocol)
     }
 
@@ -293,16 +295,15 @@ impl<'a> Response<'a> {
     }
 
     pub fn try_trailers(&mut self, code: Option<Code>) -> Result<(), Error> {
-        let trailers = match code {
-            Some(code) => Block::trailers(&Status::from_code(code), &Metadata::new())
-                .map_err(Error::Status)?,
-            None => Block::new(),
-        };
-        self.server
-            .streams()
-            .headers()
-            .trail(self.stream, &trailers)
-            .map_err(Error::Protocol)
+        match code {
+            Some(code) => self.server.streams().headers().trail(
+                self.stream,
+                trailer::Fields::new(&Status::from_code(code), &Metadata::new())
+                    .map_err(Error::Status)?,
+            ),
+            None => self.server.streams().headers().trail(self.stream, []),
+        }
+        .map_err(Error::Protocol)
     }
 
     pub fn try_status(
@@ -311,22 +312,23 @@ impl<'a> Response<'a> {
         boundary: Boundary,
         invalid: &[Entry<'_>],
     ) -> Result<(), Error> {
-        let mut fields = match section {
-            Section::Initial => Block::response(&Metadata::new()).map_err(Error::Status)?,
-            Section::Trailing => {
-                self.try_header()?;
-                Block::new()
-            }
-        };
-        for &field in invalid {
-            fields.push_entry(field).map_err(Error::Status)?;
+        if matches!(section, Section::Trailing) {
+            self.try_header()?;
         }
+        let fields = invalid
+            .iter()
+            .map(|field| headers::field(field.name, field.value).with_index(field.indexing))
+            .collect::<Vec<_>>();
         match section {
             Section::Initial => {
                 self.server
                     .streams()
                     .headers()
-                    .respond(self.stream, &fields, boundary)
+                    .respond(
+                        self.stream,
+                        (response::Fields::new(&Metadata::new()), &fields),
+                        boundary,
+                    )
             }
             Section::Trailing => self.server.streams().headers().trail(self.stream, &fields),
         }

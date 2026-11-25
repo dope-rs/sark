@@ -1,10 +1,10 @@
-use o3::buffer::resident::bound;
+use o3::{base::Either, buffer::resident::bound};
 
 use crate::{
     field, payload,
     payload::{
         fixed::Body,
-        response::{self, encoded, headers, status::Code},
+        response::{self, declared, encoded, headers, status::Code},
     },
 };
 
@@ -12,164 +12,123 @@ pub mod chunk;
 
 pub enum Sync {}
 pub enum Polled {}
+#[derive(Debug)]
 pub enum Never {}
 
-pub trait Dispatch {
-    type Output<'d, E: Sink<'d>, S>;
+pub trait Transaction<'req, 'd>: Sized {
+    type Stream;
+    type Done;
 
-    fn fold<'d, E: Sink<'d>, S, T>(
-        output: Self::Output<'d, E, S>,
-        sync: impl FnOnce(E::Output) -> T,
-        stream: impl FnOnce(E::Stream<S>) -> T,
-    ) -> T;
-}
-
-impl Dispatch for Sync {
-    type Output<'d, E: Sink<'d>, S> = E::Output;
-
-    fn fold<'d, E: Sink<'d>, S, T>(
-        output: Self::Output<'d, E, S>,
-        sync: impl FnOnce(E::Output) -> T,
-        _: impl FnOnce(E::Stream<S>) -> T,
-    ) -> T {
-        sync(output)
-    }
-}
-
-impl Dispatch for Polled {
-    type Output<'d, E: Sink<'d>, S> = E::Stream<S>;
-
-    fn fold<'d, E: Sink<'d>, S, T>(
-        output: Self::Output<'d, E, S>,
-        _: impl FnOnce(E::Output) -> T,
-        stream: impl FnOnce(E::Stream<S>) -> T,
-    ) -> T {
-        stream(output)
-    }
-}
-
-/// One of two synchronous response shapes without allocation or type erasure.
-pub enum Either<L, R> {
-    Left(L),
-    Right(R),
-}
-
-/// Response writes retain only the destination's storage lifetime.
-pub trait Accept<'d>: Sized {
-    type Output;
-    type Error;
-
-    fn fixed<H, B>(self, status: Code, headers: H, body: B) -> Result<Self::Output, Self::Error>
+    fn fixed<H, B>(self, status: Code, fields: H, body: B) -> Self::Done
     where
         H: field::Source<headers::Application>,
         B: response::Body<'d>;
 
-    fn statics<'body, H>(
+    fn statics<'body: 'd, H>(self, status: Code, fields: H, body: Body<'body>) -> Self::Done
+    where
+        H: field::Source<headers::Application>;
+
+    fn sized_static<'body: 'd, H, const N: usize>(
         self,
         status: Code,
-        headers: H,
-        body: Body<'body>,
-    ) -> Result<Self::Output, Self::Error>
+        fields: H,
+        body: &'body [u8; N],
+    ) -> Self::Done
     where
         H: field::Source<headers::Application>,
-        'body: 'd,
     {
-        self.fixed(status, headers, body)
+        self.statics(status, fields, Body::new(body))
     }
 
     fn encoded<const EXACT: bool>(
         self,
         status: Code,
-        headers: impl field::Source<headers::Application>,
+        fields: impl field::Source<headers::Application>,
         body: impl encoded::Source<EXACT>,
-    ) -> Result<Self::Output, Self::Error>;
-}
+    ) -> Self::Done;
 
-/// A destination that also transfers ownership of a body stream.
-pub trait Sink<'d>: Accept<'d> {
-    type Stream<S>;
-
-    fn stream<H, S>(
+    fn stream(
         self,
         status: Code,
-        headers: H,
-        stream: Option<S>,
-    ) -> Result<Self::Stream<S>, Self::Error>
-    where
-        H: field::Source<headers::Application>;
+        fields: impl field::Source<headers::Application>,
+        source: Option<Self::Stream>,
+    ) -> Self::Done;
 }
 
-pub trait Emit<'req, 'd>: Sized {
-    type Kind: Dispatch;
+pub trait Response<'req, 'd, D = ()>: Sized {
+    type Kind;
     type Stream;
     type Bound: bound::Bound + 'd;
 
     const BODY: payload::Kind;
+    const DECLARED: Option<declared::Head<Self>> = None;
 
-    fn emit<S>(
-        self,
-        sink: S,
-    ) -> Result<<Self::Kind as Dispatch>::Output<'d, S, Self::Stream>, S::Error>
-    where
-        S: Sink<'d>;
+    fn consume<W: Transaction<'req, 'd, Stream = Self::Stream>>(self, writer: W) -> W::Done;
 }
 
-#[doc(hidden)]
-pub trait Complete<'req, 'd>: Sized {
-    type Bound: bound::Bound + 'd;
-
-    const BODY: payload::Kind;
-
-    fn complete<S>(self, sink: S) -> Result<S::Output, S::Error>
-    where
-        S: Accept<'d>;
+pub trait Success {
+    const STATUS: Code;
+    const FIELDS: headers::Group<'static>;
 }
 
-impl<'req, 'd, T: Complete<'req, 'd>> Emit<'req, 'd> for T {
+impl<'req, 'd, D: Success, B: response::Body<'d>> Response<'req, 'd, D> for B {
     type Kind = Sync;
     type Stream = Never;
-    type Bound = T::Bound;
-
-    const BODY: payload::Kind = T::BODY;
-
-    fn emit<S: Sink<'d>>(self, sink: S) -> Result<S::Output, S::Error> {
-        self.complete(sink)
-    }
-}
-
-impl<'req, 'd, T, E> Complete<'req, 'd> for Result<T, E>
-where
-    T: Complete<'req, 'd>,
-    E: Complete<'req, 'd>,
-{
-    type Bound = bound::Max<T::Bound, E::Bound>;
+    type Bound = <B as response::Body<'d>>::Bound;
 
     const BODY: payload::Kind = payload::Kind::Inline;
 
-    fn complete<S: Accept<'d>>(self, sink: S) -> Result<S::Output, S::Error> {
-        match self {
-            Ok(output) => output.complete(sink),
-            Err(error) => error.complete(sink),
-        }
+    fn consume<W: Transaction<'req, 'd, Stream = Never>>(self, writer: W) -> W::Done {
+        writer.fixed(D::STATUS, D::FIELDS, self)
     }
 }
 
-impl<'req, 'd, L, R> Complete<'req, 'd> for Either<L, R>
+impl<'req, 'd, D: Success> Response<'req, 'd, D> for () {
+    type Kind = Sync;
+    type Stream = Never;
+    type Bound = bound::AtMost<0>;
+
+    const BODY: payload::Kind = payload::Kind::Inline;
+
+    fn consume<W: Transaction<'req, 'd, Stream = Never>>(self, writer: W) -> W::Done {
+        writer.statics(D::STATUS, D::FIELDS, Body::new(b""))
+    }
+}
+
+impl<'req, 'd, D, L, R> Response<'req, 'd, D> for Either<L, R>
 where
-    L: Complete<'req, 'd>,
-    R: Complete<'req, 'd>,
+    L: Response<'req, 'd, D, Kind = Sync, Stream = Never>,
+    R: Response<'req, 'd, D, Kind = Sync, Stream = Never>,
 {
+    type Kind = Sync;
+    type Stream = Never;
     type Bound = bound::Max<L::Bound, R::Bound>;
 
     const BODY: payload::Kind = payload::Kind::Inline;
 
-    fn complete<S>(self, sink: S) -> Result<S::Output, S::Error>
-    where
-        S: Accept<'d>,
-    {
+    fn consume<W: Transaction<'req, 'd, Stream = Never>>(self, writer: W) -> W::Done {
         match self {
-            Self::Left(output) => output.complete(sink),
-            Self::Right(output) => output.complete(sink),
+            Self::Left(value) => <L as Response<'req, 'd, D>>::consume(value, writer),
+            Self::Right(value) => <R as Response<'req, 'd, D>>::consume(value, writer),
+        }
+    }
+}
+
+impl<'req, 'd, D, T, E> Response<'req, 'd, D> for Result<T, E>
+where
+    T: Response<'req, 'd, D, Kind = Sync, Stream = Never>,
+    E: Response<'req, 'd, (), Kind = Sync, Stream = Never>,
+{
+    type Kind = Sync;
+    type Stream = Never;
+    type Bound = bound::Max<T::Bound, E::Bound>;
+
+    const BODY: payload::Kind = payload::Kind::Inline;
+
+    fn consume<W: Transaction<'req, 'd, Stream = Never>>(self, writer: W) -> W::Done {
+        match self {
+            Ok(value) => <T as Response<'req, 'd, D>>::consume(value, writer),
+            Err(error) => <E as Response<'req, 'd, ()>>::consume(error, writer),
         }
     }
 }
@@ -205,22 +164,16 @@ impl<S> Stream<S> {
     }
 }
 
-impl<'req, 'd, S, H: field::Source<headers::Application>> Emit<'req, 'd> for Stream<S, H> {
+impl<'req, 'd, D, S, H: field::Source<headers::Application>> Response<'req, 'd, D>
+    for Stream<S, H>
+{
     type Kind = Polled;
     type Stream = S;
     type Bound = bound::Unbounded;
 
     const BODY: payload::Kind = payload::Kind::Stream;
 
-    fn emit<E>(self, sink: E) -> Result<E::Stream<S>, E::Error>
-    where
-        E: Sink<'d>,
-    {
-        let Self {
-            status,
-            headers,
-            stream,
-        } = self;
-        sink.stream(status, headers, stream)
+    fn consume<W: Transaction<'req, 'd, Stream = S>>(self, writer: W) -> W::Done {
+        writer.stream(self.status, self.headers, self.stream)
     }
 }

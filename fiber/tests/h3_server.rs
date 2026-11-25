@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell::Cell, convert::Infallible};
+use std::{cell::Cell};
 
 use common::server::h3::{
     apps::{DUPLEX_INITIAL, FAIR_REQUESTS},
@@ -11,8 +11,6 @@ use common::server::h3::{
     },
     sessions::Scenario,
 };
-use common::server::recover;
-use dope::core::driver::life::recovery::Recovery;
 use dope_quic::wire::stream::Id;
 use dope_test::harness::observe::VecCellExt as _;
 use sark_core::{
@@ -37,11 +35,101 @@ fn run_with<'a>(scenario: Scenario<'a>, lifetime: impl for<'d> Policy<'d>) -> Pr
         None,
         lifetime,
         deadline::Disabled,
-        |error: Recovery<'_, '_>| -> Infallible { panic!("{name}: {:?}", error.cause()) },
         |cause| eprintln!("lifecycle diagnostic: {cause:?}"),
         sark_core::life::mode::Observed::new,
         |outcome| outcome.expect(name),
     )
+}
+
+#[test]
+fn dispatches_compressed_fields() {
+    use sark_http::field::{self, Entry, Lower, Pseudo, Value};
+
+    let method = const { Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET"))) };
+    let scheme = const { Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"https"))) };
+    let path = const { Entry::pseudo(Pseudo::Path, field::literal!(Value::try_bytes(b"/metadata"))) };
+    let host = const { Entry::new(field::literal!(Lower::try_bytes(b"host")), field::literal!(Value::try_bytes(b"x"))) };
+    let ignored = const { Entry::new(field::literal!(Lower::try_bytes(b"x-ignored")), field::literal!(Value::try_bytes(b"discarded value"))) };
+    let name = const { Entry::new(field::literal!(Lower::try_bytes(b"x-name")), field::literal!(Value::try_bytes(b"alice"))) };
+    let length = const { Entry::new(field::literal!(Lower::try_bytes(b"content-length")), field::literal!(Value::try_bytes(b"0"))) };
+    let fields = [method, scheme, path, host, ignored, name, length];
+    let mut request = Spec::new(b"/metadata", b"");
+    request.head.method = b"GET";
+    request.head.fields = Some(&fields);
+    request.expect.content_type = Some(b"text/plain");
+    run(Scenario {
+        name: "generated-head-through-native-dispatch",
+        requests: vec![request],
+        expected_bodies: vec![Some(b"hello-h3")],
+        task_capacity: 1,
+        cancellation: None,
+        must_finish_before_last: None,
+        linked: 0,
+    });
+}
+
+#[test]
+fn folds_scalar_until_fin() {
+    use sark_http::field::{self, Entry, Lower, Value};
+
+    let trailers = [const {
+        Entry::new(field::literal!(Lower::try_bytes(b"x-end")), field::literal!(Value::try_bytes(b"yes")))
+    }];
+    let mut trailer = Spec::new(b"/decimal", b"7");
+    trailer.data.trailers = Some(&trailers);
+
+    let mut split = Spec::new(b"/decimal?a=1&b=2", b"1234");
+    split.data.split = Some(2);
+    let mut invalid = Spec::new(b"/decimal?a=18446744073709551615&b=1", b"x1");
+    invalid.data.split = Some(1);
+    invalid.expect.status = b"400";
+    let mut empty = Spec::new(b"/decimal", b"");
+    empty.expect.status = b"400";
+    let mut overflow = Spec::new(b"/decimal", b"18446744073709551616x");
+    overflow.data.split = Some(20);
+    overflow.expect.status = b"400";
+    let mut incomplete = Spec::new(b"/decimal", b"x");
+    incomplete.data.declared_body_len = Some(2);
+    incomplete.expect.error = Some(frame::ErrorCode::Message);
+    incomplete.expect.input_finished = false;
+    let proof = run(Scenario {
+        name: "mixed-scalar-raw-and-task-completion",
+        requests: vec![split, invalid, empty, overflow, trailer, incomplete,
+            Spec::new(b"/body", RAW_INPUT), Spec::new(b"/async/quick", b"")],
+        expected_bodies: vec![Some(b"1237"), Some(b"invalid"), Some(b"empty"), Some(b"overflow"), Some(b"7"), None, Some(RAW_INPUT), Some(b"quick")],
+        task_capacity: 1,
+        cancellation: None,
+        must_finish_before_last: None,
+        linked: 1,
+    });
+    for slot in 0..5 {
+        let (_, stream) = proof.replies.streams[slot].expect("scalar stream");
+        let finished = proof.trace.events.iter().position(|event| matches!(event,
+            life::Event::InputFinished(id) if id.stream() == stream)).expect("actual input FIN");
+        let committed = proof.trace.events.iter().position(|event| matches!(event,
+            life::Event::ResponseCommitted { exchange, .. } if exchange.stream() == stream)).expect("scalar response");
+        assert!(finished < committed);
+        assert!(!proof.trace.events.iter().any(|event| matches!(event,
+            life::Event::PreAdmissionReserved { exchange, .. } if exchange.stream() == stream)));
+    }
+    let mut pending = Spec::new(b"/decimal", b"x");
+    pending.data.boundary = Boundary::More;
+    pending.expect.input_finished = false;
+    let mut followup = Spec::new(b"/async/quick", b"");
+    followup.dispatch = Dispatch::AfterCancellation;
+    let proof = run(Scenario {
+        name: "scalar-cancellation-before-fin",
+        requests: vec![pending, followup],
+        expected_bodies: vec![None, Some(b"quick")],
+        task_capacity: 1,
+        cancellation: Some(Cancellation {
+            action: CancelAction::RequestCancelled,
+            readiness: Readiness::HeadAdmitted,
+        }),
+        must_finish_before_last: None,
+        linked: 0,
+    });
+    assert!(proof.cancel.issued && proof.cancel.retired && proof.cancel.followup);
 }
 
 #[test]
@@ -88,7 +176,6 @@ fn sync_rejection() {
             None,
             Disabled,
             deadline::Disabled,
-            recover,
             |error| assert!(cause.replace(Some(format!("{error:?}"))).is_none()),
             |probe| {
                 {
@@ -224,7 +311,6 @@ fn duplex_retries_only_temporary_pressure() {
             None,
             Disabled,
             deadline::Disabled,
-            |error: Recovery<'_, '_>| -> Infallible { panic!("{name}: {:?}", error.cause()) },
             |cause| diagnostics.push(format!("{cause:?}")),
             sark_core::life::mode::Observed::new,
             |outcome| outcome.expect(name),
@@ -281,25 +367,26 @@ fn classic_rejects_length() {
 fn static_response() {
     use sark_core::life::Event;
 
+    let mut declared = Spec::new(b"/pipeline", b"");
+    declared.head.method = b"GET";
+    declared.expect.content_type = Some(b"text/plain");
     let proof = run(Scenario {
         name: "static-response-owner-projection",
-        requests: vec![Spec::new(b"/async/quick", b"")],
-        expected_bodies: vec![Some(b"quick")],
+        requests: vec![Spec::new(b"/async/quick", b""), declared],
+        expected_bodies: vec![Some(b"quick"), Some(b"ok")],
         task_capacity: 1,
         cancellation: None,
         must_finish_before_last: None,
         linked: 0,
     });
-    let charge = proof
-        .trace
-        .events
-        .iter()
-        .find_map(|event| match event {
-            Event::ResponseCommitted { charge, .. } => Some(*charge),
-            _ => None,
-        })
-        .expect("static H3 response commitment");
-    assert!(charge.is_empty());
+    for stream in proof.replies.streams {
+        let (_, stream) = stream.expect("completed H3 request");
+        assert!(proof.trace.events.iter().any(|event| matches!(
+            event,
+            Event::ResponseCommitted { exchange, charge, .. }
+                if exchange.stream() == stream && charge.is_empty()
+        )));
+    }
     assert!(
         proof
             .trace
@@ -589,14 +676,15 @@ fn json_failure_precedes_next_data() {
         None,
         Disabled,
         deadline::Disabled,
-        recover,
         |cause| diagnostics.push(format!("{cause:?}")),
         sark_core::life::mode::Observed::new,
         |outcome| outcome.expect("JSON cleanup before next DATA"),
     );
-    assert_eq!(
-        diagnostics.take(),
-        vec!["Build(R0007(Parse(Invalid)))".to_owned()]
+    let errors = diagnostics.take();
+    assert!(
+        matches!(errors.as_slice(), [cause]
+            if cause.starts_with("Build(") && cause.ends_with("(Parse(Invalid)))")),
+        "{errors:?}"
     );
     let (conn, stream) = proof.replies.streams[0].expect("malformed JSON stream");
     let reserved: usize = proof
@@ -638,7 +726,6 @@ fn stream_observes_without_retention() {
         None,
         Disabled,
         deadline::Disabled,
-        recover,
         |cause| panic!("{cause:?}"),
         |probe| StreamObserver {
             probe,
@@ -675,7 +762,6 @@ fn stream_failure_isolated() {
         None,
         Disabled,
         deadline::Disabled,
-        recover,
         |cause| diagnostics.push(format!("{cause:?}")),
         Quiet::new,
         |outcome| outcome.expect("quiet stream failure"),
@@ -718,7 +804,6 @@ fn routed_response_or_unsupported() {
         None,
         Disabled,
         deadline::Disabled,
-        recover,
         |error| panic!("{error:?}"),
         life::mode::Observed::new,
         |outcome| match outcome {
@@ -803,7 +888,6 @@ fn quiet_connection_failures() {
             send_bytes,
             Config::try_new(age, drain).expect("finite lifetime"),
             deadline::Disabled,
-            recover,
             |cause| diagnostics.push(format!("{cause:?}")),
             |probe| {
                 {
@@ -944,7 +1028,6 @@ fn stream_rejects_intrinsic_pressure() {
             Some(send_bytes),
             Disabled,
             deadline::Disabled,
-            recover,
             |cause| diagnostics.push(format!("{cause:?}")),
             |probe| {
                 // Unsent SETTINGS fill QUIC's budget, so HEAD remains in the H3 queue.

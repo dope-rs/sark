@@ -1,8 +1,8 @@
 use super::OwnedReply;
 use sark_http::payload::response::status;
 
-#[sark_fiber::handler(pub)]
-fn echo() -> OwnedReply {
+#[sark_fiber::handler]
+pub fn echo() -> OwnedReply {
     OwnedReply {
         status: status::Code::OK,
         body: Vec::from(&b"echoed"[..]),

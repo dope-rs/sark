@@ -2,6 +2,12 @@ use std::{mem::MaybeUninit, num::NonZero};
 
 pub mod raw;
 
+pub(crate) const fn decimal_length(length: usize) -> ([u8; 20], usize) {
+    let mut digits = [0; 20];
+    let len = raw::decimal(length, &mut digits).len();
+    (digits, digits.len() - len)
+}
+
 pub trait Wire {
     fn decimal_len(self) -> NonZero<usize>;
 

@@ -10,6 +10,7 @@ readme.workspace = true
 license.workspace = true
 
 [dependencies]
+dope-manifold.workspace = true
 dope-core.workspace = true
 dope-net.workspace = true
 sark-http.workspace = true

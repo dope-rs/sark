@@ -7,15 +7,13 @@ use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code, Status,
     client::{
-        call::{bidi, response::Session as _},
         config::Input,
-        io::{Session as _, ingress::Session as _},
         receive::Response,
         session::Session,
     },
     message::Compression,
     metadata::Metadata,
-    protocol::{Block, section},
+    protocol::{response, section, trailer},
 };
 use sark_h2::{
     ServerRole, client,
@@ -37,13 +35,13 @@ fn retains_owner_order() {
         .max()
         .expect("payload fixture is non-empty");
     let limits = Settings::try_ingress(1, 1, 1, 1, max_len).expect("ingress limits");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
-            let stream = bidi::Session::open(&mut client, b"/svc/Stream", None, &Metadata::new())
+            let stream = client.open_bidi(b"/svc/Stream", None, &Metadata::new())
                 .expect("open bidi stream");
-            let response = bidi::Session::finish(&mut client, stream).expect("finish bidi send");
+            let response = client.finish(stream).expect("finish bidi send");
             let request = client.outbound().to_vec();
             client
                 .drain(request.len())
@@ -60,11 +58,15 @@ fn retains_owner_order() {
                     _ => None,
                 })
                 .expect("request stream id");
-            let headers = Block::response(&Metadata::new()).expect("valid response headers");
+
             server
                 .streams()
                 .headers()
-                .respond(id, &headers, Boundary::More)
+                .respond(
+                    id,
+                    response::Fields::new(&Metadata::new()),
+                    Boundary::More,
+                )
                 .expect("send response headers");
             let head =
                 storage::Shared::try_copy(server.output().first()).expect("copy response headers");
@@ -102,12 +104,14 @@ fn retains_owner_order() {
             client
                 .ingest_owned(wire)
                 .expect("delivery pressure is resumable");
-            let trailers =
-                Block::trailers(&Status::ok(), &Metadata::new()).expect("valid trailers");
+
             server
                 .streams()
                 .headers()
-                .trail(id, &trailers)
+                .trail(
+                    id,
+                    trailer::Fields::new(&Status::ok(), &Metadata::new()).expect("valid trailers"),
+                )
                 .expect("send response trailers");
             let tail =
                 storage::Shared::try_copy(server.output().first()).expect("copy response trailers");
@@ -115,12 +119,12 @@ fn retains_owner_order() {
                 .ingest_owned(tail)
                 .expect("trailers wait behind retained messages");
             assert!(matches!(
-                client.try_poll(&response).expect("response head event"),
+                client.poll_stream(&response).expect("response head event"),
                 Some(Response::Headers { .. })
             ));
             for (payload, address) in payloads.into_iter().zip(expected) {
                 let event = client
-                    .try_poll(&response)
+                    .poll_stream(&response)
                     .expect("poll response message")
                     .expect("response message event");
                 assert!(
@@ -140,7 +144,7 @@ fn retains_owner_order() {
                 }
             }
             let event = client
-                .try_poll(&response)
+                .poll_stream(&response)
                 .expect("poll response trailers")
                 .expect("response trailer event");
             assert!(
@@ -151,9 +155,9 @@ fn retains_owner_order() {
                 assert_eq!(status.code(), Code::Ok);
                 assert_eq!(status.message(), None);
             }
-            assert!(client.try_poll(&response).is_err());
+            assert!(client.poll_stream(&response).is_err());
 
-            (bidi::Session::open(&mut client, b"/svc/Next", None, &Metadata::new()))
+            (client.open_bidi(b"/svc/Next", None, &Metadata::new()))
                 .as_ref()
                 .expect("terminal replay releases the exact in-flight slot");
         },
@@ -166,13 +170,13 @@ fn pull_holds_blocked_owner() {
     let defaults = Input::default();
     let limits = Settings::try_ingress(1, defaults.completed(), 1, 2, defaults.bytes())
         .expect("ingress limits");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
-            let stream = bidi::Session::open(&mut client, b"/svc/Stream", None, &Metadata::new())
+            let stream = client.open_bidi(b"/svc/Stream", None, &Metadata::new())
                 .expect("open bidi stream");
-            let response = bidi::Session::finish(&mut client, stream).expect("finish bidi send");
+            let response = client.finish(stream).expect("finish bidi send");
             let request = client.outbound().to_vec();
             client
                 .drain(request.len())
@@ -190,11 +194,14 @@ fn pull_holds_blocked_owner() {
                 })
                 .expect("request stream id");
 
-            let headers = Block::response(&Metadata::new()).expect("valid response headers");
             server
                 .streams()
                 .headers()
-                .respond(id, &headers, Boundary::More)
+                .respond(
+                    id,
+                    response::Fields::new(&Metadata::new()),
+                    Boundary::More,
+                )
                 .expect("send response headers");
             let head_len = server.output().len();
             let head =
@@ -249,7 +256,7 @@ fn pull_holds_blocked_owner() {
             assert!(expected < retained.as_ref().as_ptr().wrapping_add(retained.len()));
 
             assert!(matches!(
-                client.try_poll(&response).expect("response head event"),
+                client.poll_stream(&response).expect("response head event"),
                 Some(Response::Headers { .. })
             ));
             let mut source = iter::from_fn(|| owner.take());
@@ -259,7 +266,7 @@ fn pull_holds_blocked_owner() {
             assert!(owner.is_none());
 
             let event = client
-                .try_poll(&response)
+                .poll_stream(&response)
                 .expect("poll first message")
                 .expect("first message event");
             assert!(
@@ -270,7 +277,7 @@ fn pull_holds_blocked_owner() {
                 assert_eq!(message.payload.contiguous(), Some(b"first".as_slice()));
             }
             let event = client
-                .try_poll(&response)
+                .poll_stream(&response)
                 .expect("poll second message")
                 .expect("second message event");
             assert!(
