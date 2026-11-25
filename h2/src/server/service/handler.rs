@@ -1,11 +1,13 @@
 use o3::buffer::resident::bound;
 use sark_http::payload::response::dispatch;
 
-use crate::server::service::{Bounded, Request};
+use crate::server::service::{Request, Route};
 
 /// Synchronous handler whose output remains in the request's lifetime domain.
-pub trait Handler {
-    type Output<'req, 'd>: dispatch::Complete<'req, 'd>
+pub trait Handler: Sized {
+    type Output<'req, 'd>: dispatch::Response<
+        'req, 'd, Route<Self>, Kind = dispatch::Sync, Stream = dispatch::Never,
+    >
     where
         Self: 'req,
         'd: 'req;
@@ -13,15 +15,7 @@ pub trait Handler {
     /// Maximum resident backing bytes retained by one response owner.
     type Egress<'d>: bound::Bound + 'd;
 
-    fn handle<'req, 'd, 'id>(&'req self, request: Request<'req, 'd, 'id>) -> Self::Output<'req, 'd>
+    fn handle<'req, 'd>(&'req self, request: Request<'req, 'd>) -> Self::Output<'req, 'd>
     where
         'd: 'req;
-
-    /// Selects the resident bound enforced by the server's egress admission.
-    fn with_bound<const N: usize>(self) -> Bounded<Self, N>
-    where
-        Self: Sized,
-    {
-        Bounded::new(self)
-    }
 }

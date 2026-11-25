@@ -98,6 +98,13 @@ pub struct Fields {
 }
 
 impl Fields {
+    pub fn target(
+        &self,
+        range: ops::Range<usize>,
+    ) -> Option<crate::request::query::Entries<'_, true>> {
+        crate::request::query::Entries::target(&self.storage, range)
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         self.storage.as_ref()
     }
@@ -120,10 +127,16 @@ pub struct Bytes<S = pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::
 }
 
 /// Moves immutable field storage into one owner identity without changing its format.
-pub trait Scope: AsRef<[u8]> + Sized {
-    type Scoped<'id>: AsRef<[u8]> + Into<scope::Owner<'id, storage::Shared>>;
+pub trait Scope: crate::request::Source {
+    type Scoped<'id>: crate::request::Source + Into<scope::Owner<'id, storage::Shared>>;
 
-    fn scope<T>(self, use_head: impl for<'id> FnOnce(Self::Scoped<'id>) -> T) -> T;
+    fn bind<'id>(self, identity: scope::Owner<'id, ()>) -> Self::Scoped<'id>;
+
+    fn unbind<'id>(head: Self::Scoped<'id>) -> Self;
+
+    fn source<'req, 'id: 'req>(
+        head: &'req Self::Scoped<'id>,
+    ) -> scope::View<'req, 'id>;
 }
 
 impl Bytes {
@@ -139,8 +152,36 @@ impl Scope for Bytes {
         scope::Owner<'id, pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>>,
     >;
 
-    fn scope<T>(self, use_head: impl for<'id> FnOnce(Self::Scoped<'id>) -> T) -> T {
-        scope::Owner::with(self.storage, |storage| use_head(Bytes { storage }))
+    fn bind<'id>(self, identity: scope::Owner<'id, ()>) -> Self::Scoped<'id> {
+        Bytes { storage: identity.bind(self.storage) }
+    }
+
+    fn unbind<'id>(head: Self::Scoped<'id>) -> Self {
+        Self { storage: head.storage.into_inner() }
+    }
+
+    fn source<'req, 'id: 'req>(
+        head: &'req Self::Scoped<'id>,
+    ) -> scope::View<'req, 'id> {
+        head.storage.view()
+    }
+}
+
+impl Scope for storage::Shared {
+    type Scoped<'id> = scope::Owner<'id, storage::Shared>;
+
+    fn bind<'id>(self, identity: scope::Owner<'id, ()>) -> Self::Scoped<'id> {
+        identity.bind(self)
+    }
+
+    fn unbind<'id>(head: Self::Scoped<'id>) -> Self {
+        head.into_inner()
+    }
+
+    fn source<'req, 'id: 'req>(
+        head: &'req Self::Scoped<'id>,
+    ) -> scope::View<'req, 'id> {
+        head.view()
     }
 }
 
@@ -159,20 +200,6 @@ impl<S: AsRef<[u8]>> AsRef<[u8]> for Bytes<S> {
 impl From<Bytes> for storage::Shared {
     fn from(value: Bytes) -> Self {
         value.storage.into_shared()
-    }
-}
-
-impl<'id>
-    Bytes<scope::Owner<'id, pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>>>
-{
-    pub fn view(&self) -> scope::View<'_, 'id> {
-        self.storage.view()
-    }
-
-    pub fn into_inner(self) -> Bytes {
-        Bytes {
-            storage: self.storage.into_inner(),
-        }
     }
 }
 

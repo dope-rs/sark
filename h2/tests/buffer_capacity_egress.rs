@@ -8,7 +8,7 @@ use sark_h2::{
 };
 use sark_http::field;
 
-use crate::common::headers::entry;
+use crate::common::headers::{self, entry};
 
 pub mod common;
 
@@ -58,7 +58,8 @@ fn large_block_grows_output() {
 
 #[test]
 fn continuation_retries() {
-    use sark_core::manifold::client::io::{self, Prepared as _, Write as _};
+    use sark_core::manifold::client::io;
+    use sark_h2::conn::event::Write;
     use sark_h2::frame::{
         self,
         layout::Header,
@@ -98,28 +99,26 @@ fn continuation_retries() {
                 Boundary::End,
             )
             .expect("retain framed headers");
-        let queued = client.outbound_len();
+        let queued = client.output().len();
         let prefixes = pool::Pool::try_new(1, 256).expect("transfer prefix pool");
         let prepared = client
-            .prepare(prefixes.cursor().expect("prefix slot"))
+            .transfer().prepare(prefixes.cursor().expect("prefix slot"))
             .ok()
             .expect("prepare retained headers");
         let offered = prepared.try_bind().expect("bind retained headers");
         assert!(matches!(&offered, io::Offer::Body(_)));
         drop(offered);
         assert_eq!(prefixes.available(), 1);
-        assert_eq!(client.outbound_len(), queued);
+        assert_eq!(client.output().len(), queued);
 
         let mut prefix = [0; 256];
-        let (len, body) = match client.take(&mut prefix).expect("retry retained headers") {
-            io::Output::Split {
-                prefix_len: len,
-                body,
-            } => Some((len, body)),
-            io::Output::Buffered(_) => None,
+        let (len, body) = match client.transfer().take_plain(&mut prefix).expect("retry retained headers") {
+            Write::Split { prefix_len: len, body, .. }
+            | Write::Owned { prefix_len: len, body, .. } => Some((len, body)),
+            Write::Buffered(_) => None,
         }
         .expect("retained headers");
-        assert_eq!(client.outbound_len(), 0);
+        assert_eq!(client.output().len(), 0);
         let first = Header::parse(body.as_slice()).expect("HEADERS frame");
         assert_eq!(
             (
@@ -184,14 +183,7 @@ fn request_reuses_id() {
             .ping([opaque; 8])
             .expect("fill request output with a ping");
     }
-    let headers = [
-        field::literal!(entry(b":method", b"GET")),
-        field::literal!(entry(b":scheme", b"http")),
-        field::literal!(entry(b":path", b"/")),
-        field::literal!(entry(b":authority", b"x")),
-    ];
-
-    let error = client.streams().headers().request(headers, Boundary::End);
+    let error = client.streams().headers().request(headers::GET, Boundary::End);
     assert!(
         error.as_ref().is_err_and(|error| matches!(error,
             Error::OutputAppend(cause)
@@ -207,7 +199,7 @@ fn request_reuses_id() {
         (client
             .streams()
             .headers()
-            .request(headers, Boundary::End)
+            .request(headers::GET, Boundary::End)
             .expect("reuse the first stream id after rejection"))
             == (Id::FIRST_CLIENT)
     );
@@ -216,7 +208,7 @@ fn request_reuses_id() {
         client
             .streams()
             .headers()
-            .request(headers, Boundary::End)
+            .request(headers::GET, Boundary::End)
             .expect("advance the stream id after admission"),
         Id::new(3).expect("second client stream")
     );

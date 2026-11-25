@@ -44,13 +44,14 @@ impl<'a> RawOutput<'a> {
         indexing: Indexing,
     ) -> Result<(), Error> {
         let budget = subtract(self.remaining, 32)?;
-        self.fields.try_write_as::<Error>(indexing, |writer| {
-            let name_len = name.write_to(writer, budget)?;
-            let limit = subtract(budget, name_len)?;
-            let data_len = value.write_to(writer, limit)?;
-            self.remaining = subtract(limit, data_len)?;
-            Ok(name_len)
-        })
+        let mut field = self.fields.try_field()?;
+        let mut writer = field.payload();
+        let name_len = name.write_to(&mut writer, budget)?;
+        let limit = subtract(budget, name_len)?;
+        let data_len = value.write_to(&mut writer, limit)?;
+        self.remaining = subtract(limit, data_len)?;
+        writer.commit();
+        Ok(field.finish(name_len, indexing)?)
     }
 
     pub(super) fn push_proven(
@@ -60,15 +61,16 @@ impl<'a> RawOutput<'a> {
     ) -> Result<(), Error> {
         let limit = subtract(subtract(self.remaining, 32)?, name.len())?;
         self.remaining = subtract(limit, value.len())?;
-        self.fields.try_write::<Error>(|writer| {
-            let (name_a, name_b) = name.parts();
-            write::Sink::write_slice(writer, name_a)?;
-            write::Sink::write_slice(writer, name_b)?;
-            let (value_a, value_b) = value.parts();
-            write::Sink::write_slice(writer, value_a)?;
-            write::Sink::write_slice(writer, value_b)?;
-            Ok(name.len())
-        })
+        let mut field = self.fields.try_field()?;
+        let mut writer = field.payload();
+        let (name_a, name_b) = name.parts();
+        write::Sink::write_slice(&mut writer, name_a)?;
+        write::Sink::write_slice(&mut writer, name_b)?;
+        let (value_a, value_b) = value.parts();
+        write::Sink::write_slice(&mut writer, value_a)?;
+        write::Sink::write_slice(&mut writer, value_b)?;
+        writer.commit();
+        Ok(field.finish(name.len(), Indexing::Allowed)?)
     }
 }
 

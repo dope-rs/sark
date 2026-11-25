@@ -15,7 +15,7 @@ pub struct Borrowed<'a> {
 }
 
 impl<'d> client::Egress<'d> for Borrowed<'_> {
-    fn open(&mut self, _: &mut Sender<'_, '_, '_, 'd>) {
+    fn open(&mut self, _: &mut Sender<'_, 'd>) {
         self.events.record(Event::Opened);
     }
 

@@ -77,3 +77,17 @@ impl<'d> Stage<'d> for Entry<'d> {
         self.plan.into_write(target, self.boundary)
     }
 }
+
+impl<'d, T: Stage<'d>> Stage<'d> for o3::mem::slot::Occupied<'_, T> {
+    fn class(&self) -> budget::WriteClass {
+        (**self).class()
+    }
+
+    fn charge(&self) -> output::WriteCharge {
+        (**self).charge()
+    }
+
+    fn into_write(self, target: stream::Target) -> plan::Record<'d> {
+        self.into_inner().into_write(target)
+    }
+}

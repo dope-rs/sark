@@ -169,7 +169,7 @@ impl<'d> Table<'d> {
 
         let active = self.entries.len();
         let limit = self.limit.capacity().get();
-        match self.entries.entry(id.number(), |entry| entry.id == id) {
+        match self.entries.try_entry(id.number(), |entry| entry.id == id) {
             Some(flat::Entry::Occupied(slot)) => {
                 let recv = &mut slot.into_mut().recv;
                 recv.verify(supplied)?;
@@ -244,7 +244,7 @@ impl<'d> Table<'d> {
         };
         let active = self.entries.len();
         let limit = self.limit.capacity().get();
-        match self.entries.entry(id.number(), |entry| entry.id == id) {
+        match self.entries.try_entry(id.number(), |entry| entry.id == id) {
             Some(flat::Entry::Occupied(entry)) => {
                 let entry = entry.into_mut();
                 entry.recv.verify(Some(token))?;
@@ -290,7 +290,7 @@ impl<'d> Table<'d> {
             return self.critical.get_mut(id);
         }
         let active = self.entries.len();
-        let slot = match self.entries.entry(id.number(), |entry| entry.id == id) {
+        let slot = match self.entries.try_entry(id.number(), |entry| entry.id == id) {
             Some(flat::Entry::Occupied(slot)) => slot,
             Some(flat::Entry::Vacant(_)) | None => return None,
         };
@@ -436,7 +436,7 @@ impl<'d> Table<'d> {
         retain: bool,
     ) -> Result<Option<(event::Token, usize)>, conn::Error> {
         let Some(flat::Entry::Occupied(mut slot)) =
-            self.entries.entry(id.number(), |entry| entry.id == id)
+            self.entries.try_entry(id.number(), |entry| entry.id == id)
         else {
             return Ok(None);
         };

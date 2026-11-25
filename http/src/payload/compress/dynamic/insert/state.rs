@@ -23,17 +23,14 @@ pub(super) struct Length(u32);
 struct Packed(u32);
 
 impl State {
-    pub(in crate::payload::compress::dynamic) fn begin(&mut self, tail: Cursor) {
-        self.tail = tail;
-        self.len = Length::ZERO;
-        self.packed_name = Packed::UNFINISHED;
-        self.name = block::Scan::new();
-        self.value = block::Value::new();
-    }
-
-    pub(in crate::payload::compress::dynamic) fn invalidate(&mut self, tail: Cursor) {
-        self.tail = tail;
-        self.len = Length::INACTIVE;
+    pub(in crate::payload::compress::dynamic) const fn new(tail: Cursor) -> Self {
+        Self {
+            tail,
+            len: Length::ZERO,
+            packed_name: Packed::UNFINISHED,
+            name: block::Scan::new(),
+            value: block::Value::new(),
+        }
     }
 
     pub(super) const fn is_finished(&self) -> bool {
@@ -75,7 +72,6 @@ impl State {
 }
 
 impl Length {
-    const INACTIVE: Self = Self(u32::MAX);
     const ZERO: Self = Self(0);
 
     pub(super) const fn get(self) -> u32 {
@@ -114,13 +110,7 @@ impl Packed {
 
 impl Default for State {
     fn default() -> Self {
-        Self {
-            tail: Cursor::ZERO,
-            len: Length::INACTIVE,
-            packed_name: Packed::UNFINISHED,
-            name: block::Scan::new(),
-            value: block::Value::new(),
-        }
+        Self::new(Cursor::ZERO)
     }
 }
 

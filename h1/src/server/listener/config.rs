@@ -1,16 +1,16 @@
 use std::{marker, net::SocketAddr, time};
 
-use dope::{
-    core::{
-        driver::{
-            route::{Identity, table::conn},
-            settings,
-        },
-        io::socket::{self, option::Switch},
-    },
-    manifold::{network::listener::config, timing},
-    net::tcp,
-};
+use dope::core::driver::route::Identity;
+use dope::core::driver::route::table::conn;
+use dope::core::driver::settings;
+use dope::core::io::socket;
+use dope::core::io::socket::option::Switch;
+use dope::manifold::app::env;
+use dope::manifold::network::listener;
+use dope::manifold::network::listener::{config, handler};
+use dope::manifold::timing;
+use dope::manifold::network::connection::pool::recv::input;
+use dope::net::tcp;
 use sark_core::life::session;
 
 use crate::server::{deadline::policies, run::Plan};
@@ -20,7 +20,7 @@ use crate::server::{deadline::policies, run::Plan};
 pub struct Config<ListenerId: Identity, P> {
     pub(in crate::server) listener: config::Prepared<tcp::Tcp>,
     pub(super) head_timeout: time::Duration,
-    pub(super) session_lifetime: Option<session::Config>,
+    lifetime: handler::Lifetime,
     pub(super) profile: marker::PhantomData<(P, ListenerId)>,
 }
 
@@ -32,7 +32,7 @@ where
         Self {
             listener,
             head_timeout: head,
-            session_lifetime: None,
+            lifetime: handler::Lifetime::persistent(),
             profile: marker::PhantomData,
         }
     }
@@ -61,18 +61,24 @@ where
 
     /// Overrides the profile's connection age with a validated maximum age and drain window.
     pub fn with_age(mut self, config: session::Config) -> Self {
-        self.session_lifetime = Some(config);
+        self.lifetime = handler::Lifetime::graceful(config.age(), config.drain());
         self
     }
 
-    pub(crate) fn into_parts(
+    pub(in crate::server) fn into_install<'w, 'd, W: input::Execution, R>(
         self,
-    ) -> (
-        config::Prepared<tcp::Tcp>,
-        time::Duration,
-        Option<session::Config>,
-    ) {
-        (self.listener, self.head_timeout, self.session_lifetime)
+        bound: Option<socket::Listener>,
+        wire: R,
+        deadline: impl policies::Policy<'d, ListenerId>,
+    ) -> listener::Install<'w, ListenerId, env::Bundle<tcp::Tcp, W, P>, R> {
+        let timing = match deadline.timeout(self.head_timeout) {
+            Some(timeout) => handler::Timing::timeout(timeout),
+            None => handler::Timing::managed(),
+        };
+        listener::Install::new(self.listener, wire)
+            .with_bound(bound)
+            .with_life(self.lifetime)
+            .with_timing(timing)
     }
 
     /// Uses the configured window for the complete request input, without renewal on progress.
@@ -86,7 +92,7 @@ impl<ListenerId: Identity, P> Clone for Config<ListenerId, P> {
         Self {
             listener: self.listener,
             head_timeout: self.head_timeout,
-            session_lifetime: self.session_lifetime,
+            lifetime: self.lifetime,
             profile: marker::PhantomData,
         }
     }

@@ -48,9 +48,6 @@ pub(super) struct Admission<'a> {
     selection: Selection,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Candidate(qpack::Reference);
-
 pub(super) struct Tracked<'a> {
     slot: compact::Entry<store::Table<'a, store::Free>>,
     counts: Counts,
@@ -100,9 +97,27 @@ impl<'a> Admission<'a> {
     /// Publishes only the winner found while this admission stays unchanged.
     pub(super) fn select(
         &mut self,
-        find: impl FnOnce(&Self) -> Option<Candidate>,
+        end: u64,
+        candidates: impl Iterator<Item = usize>,
     ) -> Option<qpack::Reference> {
-        let Candidate(index) = find(self)?;
+        let mut best = None;
+        for relative in candidates {
+            let Some(required) = end.checked_sub(relative as u64)
+                .and_then(core::num::NonZero::new) else {
+                continue;
+            };
+            let index = qpack::Reference::from_count(required);
+            if matches!(self.selection, Selection::Received | Selection::ReceivedRange(_))
+                && !index.is_received(self.received)
+            {
+                continue;
+            }
+            best = Some(match best {
+                Some(current) => index.max(current),
+                None => index,
+            });
+        }
+        let index = best?;
         self.selection = match self.selection {
             Selection::Received => Selection::ReceivedRange(Range::new(index)),
             Selection::ReceivedRange(range) => {
@@ -127,17 +142,6 @@ impl<'a> Admission<'a> {
             Selection::Blocked(range) => Selection::Blocked(Range::extend(range, index)),
         };
         Some(index)
-    }
-
-    pub(super) fn accept(&self, index: qpack::Reference) -> Option<Candidate> {
-        if matches!(
-            self.selection,
-            Selection::Received | Selection::ReceivedRange(_)
-        ) && !index.is_received(self.received)
-        {
-            return None;
-        }
-        Some(Candidate(index))
     }
 
     pub(super) fn required(&self) -> u64 {

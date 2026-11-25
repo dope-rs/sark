@@ -1,40 +1,30 @@
 use sark_core::decode::{exec, request, state};
 
-use crate::server::{payload::Buffer, state::exchange::Accepted};
+use sark_core::body::Policy;
+use crate::server::state::exchange::{Accepted, Buffered, Data, Receiving};
 
-pub(crate) struct Sync<'d, P>
+pub(crate) fn receive<'d, P>(
+    request: <P::Family as state::Family<'d, P>>::State<Accepted<'d>>,
+) -> request::Body<Buffered<'d, P>>
 where
-    P: request::Synchronous,
+    P: request::Synchronous<'d>,
 {
-    request: <P::Family as state::Family<P>>::State<Accepted<'d>>,
-}
-
-impl<'d, P> Sync<'d, P>
-where
-    P: request::Synchronous,
-{
-    pub(crate) const fn new(request: <P::Family as state::Family<P>>::State<Accepted<'d>>) -> Self {
-        Self { request }
-    }
-
-    pub(crate) fn take(self) -> request::Body<request::Admitted<exec::Sync, P, Buffer<'d>>> {
-        <P::Family as state::Homogeneous<P, exec::Sync>>::fold(self.request, Take)
-    }
+    <P::Family as state::Homogeneous<'d, P, exec::Sync>>::fold(request, Take)
 }
 
 struct Take;
 
-impl<'d, P> exec::Fold<P, Accepted<'d>, exec::Sync> for Take
+impl<'d, P> exec::Fold<'d, P, Accepted<'d>, exec::Sync> for Take
 where
-    P: request::Synchronous,
+    P: request::Synchronous<'d>,
 {
-    type Output = request::Body<request::Admitted<exec::Sync, P, Buffer<'d>>>;
+    type Output = request::Body<Buffered<'d, P>>;
 
-    fn open<S: state::Slot<P>>(self, slot: S, body: Buffer<'d>) -> Self::Output {
-        request::Body::Open(slot.admit(body))
+    fn open<S: state::Slot<'d, P, Kind = exec::Sync>>(self, slot: S, body: <S::Body as Policy>::Receiving<'d, Data<'d>>) -> Self::Output {
+        request::Body::Open(slot.open::<Receiving<'d>>(body))
     }
 
-    fn finished<S: state::Slot<P>>(self, slot: S, body: Buffer<'d>) -> Self::Output {
-        request::Body::Finished(slot.admit(body))
+    fn finished<S: state::Slot<'d, P, Kind = exec::Sync>>(self, slot: S, body: <S::Body as Policy>::Receiving<'d, Data<'d>>) -> Self::Output {
+        request::Body::Finished(slot.open::<Receiving<'d>>(body))
     }
 }

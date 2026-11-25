@@ -55,7 +55,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Send<'a, 'd, P, A> {
         let conn = self.conn;
         let target = target.into();
         let pending = conn.stage(target, TYPE_HEADERS, None, fields, boundary)?;
-        pending.open().commit()
+        pending.commit(None, Boundary::More)
     }
 
     pub fn data(
@@ -171,7 +171,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Send<'a, 'd, P, A> {
             &mut conn.qpack.pending_encoder,
             encoder_capacity,
         );
-        let retained = pending.open().commit()?;
+        let retained = pending.commit(None, Boundary::More)?;
         promise.commit();
         Ok(retained)
     }
@@ -232,10 +232,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Send<'a, 'd, P, A> {
         let conn = self.conn;
         let stream = conn.session.control.ok_or(conn::Error::ControlMissing)?;
         let prefix = output::WritePrefix::try_encode(&control)?;
-        conn.queues.enqueue(
-            stream,
-            Entry::single(budget::WriteClass::Critical, prefix, Boundary::More),
-        )
+        conn.queues.enqueue(stream, prefix)
     }
 }
 

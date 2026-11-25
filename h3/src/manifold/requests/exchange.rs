@@ -30,7 +30,3 @@ pub(in crate::manifold) enum Stop<T> {
     Task(T),
 }
 
-pub(in crate::manifold) enum Drained<T, O: credit::Origin = credit::raw::Stored> {
-    Task(T),
-    Exchange { pending: Option<credit::Release<O>> },
-}

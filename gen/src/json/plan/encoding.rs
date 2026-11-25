@@ -5,7 +5,6 @@ use crate::{
 };
 
 pub(in crate::json) struct Names {
-    pub(super) input: syn::Lifetime,
     pub(super) sink: syn::Ident,
     pub(super) writer: syn::Ident,
     pub(super) size: syn::Ident,
@@ -19,7 +18,6 @@ impl Names {
     pub(in crate::json) fn new(generics: &syn::Generics) -> Self {
         let names = types::Generics::new(generics.clone());
         Self {
-            input: names.lifetime("__w"),
             sink: names.ident("__W"),
             writer: names.local("__w"),
             size: names.local("__size"),
@@ -61,26 +59,23 @@ fn write(
 ) -> proc_macro2::TokenStream {
     let ns_json = &paths.json;
     let (imp, _, bounds) = generics.split_for_impl();
-    let lifetime = &names.input;
     let sink = &names.sink;
     let writer = &names.writer;
     let open = writes
         .is_empty()
-        .then(|| call(names, quote::quote!(put), quote::quote!(b"{")));
-    let close = call(names, quote::quote!(put), quote::quote!(b"}"));
+        .then(|| call(names, quote::quote!(write_slice), quote::quote!(b"{")));
+    let close = call(names, quote::quote!(write_slice), quote::quote!(b"}"));
     quote::quote! {
         impl #imp #ns_json::writing::TryEncode for #target #bounds {
-            fn try_write<#lifetime, #sink: #ns_json::o3::buffer::write::Sink>(
+            fn try_write<#sink: #ns_json::o3::buffer::write::Sink>(
                 &self,
-                mut #writer: #ns_json::writing::Writer<#lifetime, #sink>,
-            ) -> ::core::ops::ControlFlow<
-                #ns_json::writing::Failure<#lifetime, #sink>,
-                #ns_json::writing::Writer<#lifetime, #sink>,
-            > {
+                #writer: &mut #sink,
+            ) -> ::core::result::Result<(), <#sink as #ns_json::o3::buffer::write::Sink>::Error> {
+                use #ns_json::writing::Write as _;
                 #open
                 #( #writes )*
                 #close
-                ::core::ops::ControlFlow::Continue(#writer)
+                ::core::result::Result::Ok(())
             }
         }
     }
@@ -114,7 +109,7 @@ pub(in crate::json) fn call(
     value: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let writer = &names.writer;
-    quote::quote!(#writer = #writer.#method(#value)?;)
+    quote::quote!(#writer.#method(#value)?;)
 }
 
 pub(super) struct Emission {
@@ -188,8 +183,8 @@ impl Value {
                 call(names, quote::quote!(put_f64), access),
             ),
             Self::Bool => {
-                let yes = call(names, quote::quote!(put), quote::quote!(b"true"));
-                let no = call(names, quote::quote!(put), quote::quote!(b"false"));
+                let yes = call(names, quote::quote!(write_slice), quote::quote!(b"true"));
+                let no = call(names, quote::quote!(write_slice), quote::quote!(b"false"));
                 Emission::new(
                     quote::quote!(if #access { 4usize } else { 5usize }),
                     quote::quote! {
@@ -210,7 +205,7 @@ impl Value {
                 };
                 Emission::new(
                     quote::quote!(#ns_json::writing::TrySize::try_size(#access)?),
-                    quote::quote!(#writer = #ns_json::writing::TryEncode::try_write(#access, #writer)?;),
+                    quote::quote!(#ns_json::writing::TryEncode::try_write(#access, #writer)?;),
                 )
             }
         }
@@ -336,7 +331,7 @@ impl Emission {
                 quote::quote!((#access).len()),
                 call(
                     names,
-                    quote::quote!(put),
+                    quote::quote!(write_slice),
                     quote::quote!((#value).as_slice()),
                 ),
             ),
@@ -365,9 +360,9 @@ impl Emission {
         let size = &names.len;
         let first = &names.first;
         let item = &names.item;
-        let open = call(names, quote::quote!(put), quote::quote!(b"["));
-        let comma = call(names, quote::quote!(put), quote::quote!(b","));
-        let close = call(names, quote::quote!(put), quote::quote!(b"]"));
+        let open = call(names, quote::quote!(write_slice), quote::quote!(b"["));
+        let comma = call(names, quote::quote!(write_slice), quote::quote!(b","));
+        let close = call(names, quote::quote!(write_slice), quote::quote!(b"]"));
         Self::new(
             quote::quote! {{
                 use ::core::iter::IntoIterator as _;
@@ -404,7 +399,7 @@ impl Emission {
         let len = self.len;
         let write = self.write;
         let value = &names.value;
-        let null = call(names, quote::quote!(put), quote::quote!(b"null"));
+        let null = call(names, quote::quote!(write_slice), quote::quote!(b"null"));
         Self::new(
             quote::quote! {
                 match &#access {

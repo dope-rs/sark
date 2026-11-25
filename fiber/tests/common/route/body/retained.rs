@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use dope::core::driver::schedule::clock::timer::Timer;
 use sark_http::payload::response::status;
 
 use crate::common::{retained::State, route::body::OwnedReply as Reply};
@@ -18,8 +17,8 @@ pub struct EchoReq {
     pub marker: storage::Shared,
 }
 
-#[sark_fiber::handler(pub)]
-async fn echo_handler<'state>(request: EchoReq, state: &State<'state>, timer: Timer<'_>) -> Reply {
+#[sark_fiber::handler]
+pub async fn echo_handler<'state>(request: EchoReq, state: &State<'state>, timer: Timer<'_>) -> Reply {
     let user_ptr = request.user_id.as_slice().as_ptr();
     let team_ptr = request.team_id.as_slice().as_ptr();
     let mark_ptr = request.marker.as_slice().as_ptr();

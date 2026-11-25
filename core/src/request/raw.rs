@@ -1,9 +1,8 @@
 use std::ops;
 
-use o3::buffer::{bytes::scope, pool, pool::owners, storage};
+use o3::buffer::{bytes::scope, resident, segments::Shape, storage};
 use sark_http::{
-    field::metadata::section::storage::Bytes,
-    payload::owned,
+    field::metadata::{packed, section::storage::{Bytes, Scope}},
     request,
     request::{Id, Layout, Source},
 };
@@ -39,6 +38,248 @@ pub struct Parsed<H, R: route::Schema> {
     owner: H,
     params: R::RawParams,
     headers: R::RawHeaders,
+}
+
+pub trait Projection<R: route::Schema>: sealed::Projection {
+    type Data<O: Source>;
+    type Selection<'id>;
+    type Source<'req, 'id: 'req>: scope::Source<Selection = Self::Selection<'id>>;
+
+    fn borrow<O: Source>(head: &Self::Data<O>) -> Self::Data<&[u8]>;
+    fn retained(head: &Self::Data<storage::Shared>) -> usize;
+    fn retain(head: Self::Data<Bytes>) -> Self::Data<storage::Shared>;
+
+    fn bind<'id, O: Scope>(
+        head: Self::Data<O>,
+        identity: scope::Owner<'id, ()>,
+    ) -> Self::Data<O::Scoped<'id>>;
+
+    fn unbind<'id, O: Scope>(head: Self::Data<O::Scoped<'id>>) -> Self::Data<O>;
+
+    fn source<'req, 'id: 'req, O: Scope>(
+        head: &'req Self::Data<O::Scoped<'id>>,
+    ) -> Self::Source<'req, 'id>;
+
+    fn resolve<'id, O: Scope>(
+        head: Self::Data<O::Scoped<'id>>,
+        selected: Self::Selection<'id>,
+    ) -> storage::Shared;
+}
+
+pub trait Read<R: route::Schema>: Projection<R> {
+    type Input<O: Source>;
+
+    fn read<O: Source>(input: Self::Input<O>) -> Self::Data<O>;
+    fn project<O: Source>(head: Parsed<Head<O, R::Frame>, R>) -> Self::Data<O>;
+    fn view<O: Source>(head: &Parsed<Head<O, R::Frame>, R>) -> Self::Data<&[u8]>;
+}
+
+pub enum Wire {}
+pub struct Values<T>(std::marker::PhantomData<T>);
+
+mod sealed {
+    pub trait Projection {}
+    impl Projection for super::Wire {}
+    impl Projection for sark_http::field::metadata::packed::Decoded {}
+    impl<T> Projection for super::Values<T> {}
+}
+
+impl<R: route::Schema> Read<R> for Wire {
+    type Input<O: Source> = Parsed<Head<O, R::Frame>, R>;
+
+    fn read<O: Source>(input: Self::Input<O>) -> Self::Data<O> {
+        input
+    }
+
+    fn project<O: Source>(head: Parsed<Head<O, R::Frame>, R>) -> Self::Data<O> {
+        head
+    }
+
+    fn view<O: Source>(head: &Parsed<Head<O, R::Frame>, R>) -> Self::Data<&[u8]> {
+        head.borrow()
+    }
+}
+
+impl<R: route::Schema> Projection<R> for Wire {
+    type Data<O: Source> = Parsed<Head<O, R::Frame>, R>;
+    type Selection<'id> = scope::Range<'id>;
+    type Source<'req, 'id: 'req> = scope::View<'req, 'id>;
+
+    fn borrow<O: Source>(head: &Self::Data<O>) -> Self::Data<&[u8]> {
+        head.borrow()
+    }
+
+    fn retained(head: &Self::Data<storage::Shared>) -> usize {
+        head.owner.as_ref().len()
+    }
+
+    fn retain(head: Self::Data<Bytes>) -> Self::Data<storage::Shared> {
+        head.retain()
+    }
+
+    fn bind<'id, O: Scope>(
+        head: Self::Data<O>,
+        identity: scope::Owner<'id, ()>,
+    ) -> Self::Data<O::Scoped<'id>> {
+        let Parsed { owner, params, headers } = head;
+        let Head { owner, target, authority, route } = owner;
+        Parsed {
+            owner: Head {
+                owner: O::bind(owner, identity),
+                target,
+                authority,
+                route,
+            },
+            params,
+            headers,
+        }
+    }
+
+    fn unbind<'id, O: Scope>(head: Self::Data<O::Scoped<'id>>) -> Self::Data<O> {
+        let Parsed { owner, params, headers } = head;
+        let Head { owner, target, authority, route } = owner;
+        Parsed {
+            owner: Head {
+                owner: O::unbind(owner),
+                target,
+                authority,
+                route,
+            },
+            params,
+            headers,
+        }
+    }
+
+    fn source<'req, 'id: 'req, O: Scope>(
+        head: &'req Self::Data<O::Scoped<'id>>,
+    ) -> scope::View<'req, 'id> {
+        O::source(&head.owner.owner)
+    }
+
+    fn resolve<'id, O: Scope>(
+        head: Self::Data<O::Scoped<'id>>,
+        selected: scope::Range<'id>,
+    ) -> storage::Shared {
+        let owner: scope::Owner<'id, storage::Shared> = head.owner.owner.into();
+        owner.project(selected)
+    }
+}
+
+impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeaders> + Copy>
+    Read<R> for Values<T>
+{
+    type Input<O: Source> = R::RawHeaders;
+
+    fn read<O: Source>(input: R::RawHeaders) -> T {
+        T::from(input)
+    }
+
+    fn project<O: Source>(head: Parsed<Head<O, R::Frame>, R>) -> T {
+        let projected = <Self as Read<R>>::read::<O>(head.headers);
+        drop(head);
+        projected
+    }
+
+    fn view<O: Source>(head: &Parsed<Head<O>, R>) -> T {
+        T::from(*head.headers())
+    }
+}
+
+impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeaders> + Copy>
+    Projection<R> for Values<T>
+{
+    type Data<O: Source> = T;
+    type Selection<'id> = std::convert::Infallible;
+    type Source<'req, 'id: 'req> = ();
+
+    fn borrow<O: Source>(head: &T) -> T {
+        *head
+    }
+
+    fn retained(_: &T) -> usize {
+        0
+    }
+
+    fn retain(head: T) -> T {
+        head
+    }
+
+    fn bind<'id, O: Scope>(head: T, _: scope::Owner<'id, ()>) -> T {
+        head
+    }
+
+    fn unbind<'id, O: Scope>(head: T) -> T {
+        head
+    }
+
+    fn source<'req, 'id: 'req, O: Scope>(_: &'req T) {}
+
+    fn resolve<'id, O: Scope>(_: T, selected: std::convert::Infallible) -> storage::Shared {
+        match selected {}
+    }
+}
+
+impl<R: route::Schema> Projection<R> for packed::Decoded {
+    type Data<O: Source> = Head<packed::Decoded<O>, R::Frame>;
+    type Selection<'id> = scope::Range<'id>;
+    type Source<'req, 'id: 'req> = scope::View<'req, 'id>;
+
+    fn borrow<O: Source>(head: &Self::Data<O>) -> Self::Data<&[u8]> {
+        Head {
+            owner: head.owner.borrow(),
+            target: head.target,
+            authority: head.authority,
+            route: head.route,
+        }
+    }
+
+    fn retained(head: &Self::Data<storage::Shared>) -> usize {
+        head.owner.as_bytes().len()
+    }
+
+    fn retain(head: Self::Data<Bytes>) -> Self::Data<storage::Shared> {
+        Head {
+            owner: head.owner.retain(),
+            target: head.target,
+            authority: head.authority,
+            route: head.route,
+        }
+    }
+
+    fn bind<'id, O: Scope>(
+        head: Self::Data<O>,
+        identity: scope::Owner<'id, ()>,
+    ) -> Self::Data<O::Scoped<'id>> {
+        Head {
+            owner: <packed::Decoded<O> as Scope>::bind(head.owner, identity),
+            target: head.target,
+            authority: head.authority,
+            route: head.route,
+        }
+    }
+
+    fn unbind<'id, O: Scope>(head: Self::Data<O::Scoped<'id>>) -> Self::Data<O> {
+        Head {
+            owner: <packed::Decoded<O> as Scope>::unbind(head.owner),
+            target: head.target,
+            authority: head.authority,
+            route: head.route,
+        }
+    }
+
+    fn source<'req, 'id: 'req, O: Scope>(
+        head: &'req Self::Data<O::Scoped<'id>>,
+    ) -> scope::View<'req, 'id> {
+        <packed::Decoded<O> as Scope>::source(&head.owner)
+    }
+
+    fn resolve<'id, O: Scope>(
+        head: Self::Data<O::Scoped<'id>>,
+        selected: scope::Range<'id>,
+    ) -> storage::Shared {
+        let owner: scope::Owner<'id, storage::Shared> = head.owner.into();
+        owner.project(selected)
+    }
 }
 
 impl<O: Source, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Head<O, F>, R> {
@@ -119,7 +360,7 @@ impl<F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Head<storage::Shared, 
 }
 
 impl<'d, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Parts<'d, F>, R> {
-    pub fn with_body(self, body: body::Body<owned::Segments<'d>>) -> Parsed<Retained<'d, F>, R> {
+    pub fn with_body(self, body: body::Body<Shape<resident::Shared<'d>>>) -> Parsed<Retained<'d, F>, R> {
         Parsed {
             owner: Retained {
                 parts: self.owner,
@@ -132,7 +373,7 @@ impl<'d, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Parts<'d, F>, R> {
 }
 
 impl<'d, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Retained<'d, F>, R> {
-    pub fn into_parts(self) -> (Parsed<Parts<'d, F>, R>, body::Body<owned::Segments<'d>>) {
+    pub fn into_parts(self) -> (Parsed<Parts<'d, F>, R>, body::Body<Shape<resident::Shared<'d>>>) {
         let (parts, body) = self.owner.into_parts();
         (
             Parsed {
@@ -145,58 +386,3 @@ impl<'d, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Retained<'d, F>, R
     }
 }
 
-impl<F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Head<Bytes, F>, R> {
-    pub fn scope<T>(
-        self,
-        use_head: impl for<'id> FnOnce(
-            Parsed<
-                Head<
-                    Bytes<
-                        scope::Owner<
-                            'id,
-                            pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
-                        >,
-                    >,
-                    F,
-                >,
-                R,
-            >,
-        ) -> T,
-    ) -> T {
-        let Self {
-            owner,
-            params,
-            headers,
-        } = self;
-        owner.scope(|owner| {
-            use_head(Parsed {
-                owner,
-                params,
-                headers,
-            })
-        })
-    }
-}
-
-impl<F: proof::Proof, R: route::Schema<Frame = F>>
-    Parsed<
-        Head<
-            Bytes<
-                scope::Owner<
-                    '_,
-                    pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
-                >,
-            >,
-            F,
-        >,
-        R,
-    >
-{
-    pub fn into_inner(self) -> Parsed<Head<Bytes, F>, R> {
-        Parsed {
-            owner: self.owner.into_inner(),
-            params: self.params,
-            headers: self.headers,
-        }
-    }
-}

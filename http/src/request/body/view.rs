@@ -1,6 +1,6 @@
 use o3::buffer::{resident, storage};
 
-use crate::{owner::handoff::stage::Body as _, request::body};
+use crate::request::body;
 
 /// A contiguous projection retaining its original storage owner.
 #[derive(Clone, Copy)]
@@ -22,14 +22,14 @@ impl<'req, 'd> View<'req, 'd> {
 
 impl<'req, 'd> From<View<'req, 'd>> for body::Ref<'req, 'd> {
     fn from(view: View<'req, 'd>) -> Self {
-        let owner = match view {
+        let (owner, len) = match view {
             View::Slice(bytes) => return Self::from_slice(bytes),
-            View::Resident(owner) => body::Retained::Resident(owner),
-            View::Shared(owner) => body::Retained::Shared(owner),
+            View::Resident(owner) => (body::Retained::Resident(owner), owner.len()),
+            View::Shared(owner) => (body::Retained::Shared(owner), owner.len()),
         };
         Self {
             storage: body::RefStorage::Retained(owner),
-            len: owner.defer(),
+            len,
         }
     }
 }

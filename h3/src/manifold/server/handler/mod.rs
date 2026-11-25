@@ -1,6 +1,6 @@
 //! QUIC mux handler that drives generated HTTP/3 tasks.
 use dope::core::{
-    driver::{self, result::SubmitCause, schedule},
+    driver::{result::SubmitCause, schedule},
     io::datagram::{ReceiveError, Residency},
 };
 
@@ -33,7 +33,7 @@ use sark_core::{
         mode::Observed,
         session,
     },
-    manifold::task::app::{Bind, Runtime},
+    manifold::task::app::Runtime,
 };
 use sark_http::{field::metadata::block, payload::compress::dynamic::hash};
 use schedule::ready::task::owner;
@@ -70,24 +70,19 @@ impl<'d, R, M, L, E, Q> Handler<'d, R, M, L, E, Q>
 where
     R: Runtime<'d>,
 {
-    pub(super) fn try_bind<T>(
-        binding: driver::Binding<'d>,
-        router: T,
+    pub fn new(
+        router: R,
         mut config: server::Setup,
         observer: M,
         lifetime: L,
         deadline: E,
         seed: hash::Seed,
-    ) -> Result<Self, T::Error>
-    where
-        T: Bind<'d, Runtime = R>,
-    {
-        let router = Bind::try_bind(router, binding)?;
+    ) -> Self {
         match <R as duplex::Application<'d>>::CONNECT {
             block::Connect::Disabled => {}
             block::Connect::Enabled => config.protocol.set_connect(),
         }
-        Ok(Self {
+        Self {
             router,
             observer,
             config,
@@ -96,7 +91,7 @@ where
             deadline,
             driver: marker::PhantomData,
             packet: marker::PhantomData,
-        })
+        }
     }
     fn accept<const ID: u8, const FLUSH: bool, B>(
         event: stream::Event<'_, Self, ID, B, resident::Shared<'d>, id::Driver<'d>>,
@@ -108,7 +103,7 @@ where
         R: Runtime<'d, Target = server::Handle<'d, ID>>,
         M: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        M::Retention: owners::Handoff,
+        M::Retention: dope_quic::stream::release::Mode,
         B: Retain<'d>,
         Self: handler::Handler<
                 ID,
@@ -225,7 +220,7 @@ where
     B: Retain<'d>,
     Self: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
 {
     fn closing(event: closing::Event<'_, Self, ID, B, resident::Shared<'d>, id::Driver<'d>>) {
         let (this, _, handle) = event.into();
@@ -238,7 +233,7 @@ impl<'d, R, O, L, E, Q, const ID: u8, B> close::Sink<ID, B, resident::Shared<'d>
 where
     R: Runtime<'d, Target = server::Handle<'d, ID>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     Self: handler::Handler<
             ID,
             B,
@@ -297,19 +292,22 @@ where
     }
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8, B> release::Sink<ID, B, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, R, O, L, E, Q, const ID: u8, B, M> release::Sink<ID, B, resident::Shared<'d>, id::Driver<'d>>
     for Handler<'d, R, O, L, E, Q>
 where
     R: Runtime<'d>,
     B: Retain<'d>,
     Self: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
-    O::Retention: owners::Handoff,
+    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
+    M: dope_quic::stream::release::Mode,
 {
     fn release(event: release::Event<'_, Self, ID, id::Driver<'d>>) -> app::Readiness {
         let (this, handle, release) = event.into_parts();
         let mut proof = owners::Projection::new(this.project().observer, handle);
-        proof.released(release);
+        let retained = M::project(|| release.charge);
+        dope_quic::stream::release::Sink::release(
+            &mut proof, retained, release.source, release.cause,
+        );
         app::Readiness::Preserve
     }
 }
@@ -320,7 +318,7 @@ where
     R: Runtime<'d, Target = server::Handle<'d, ID>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     Self: handler::Handler<
             ID,
             B,
@@ -380,7 +378,7 @@ where
     R: Runtime<'d, Target = server::Handle<'d, ID>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     Self: handler::Handler<
             ID,
             B,
@@ -442,7 +440,7 @@ where
             Connection = server::Session<'d, R, L, E::State, O::Retention>,
             Create = Self,
         >,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     L: rotation::Policy<'d>,
     E: deadline::Policy<'d>,
     E::State: State<'d>,

@@ -4,7 +4,7 @@ use sark_http::{
     o3::buffer::resident::bound,
     payload::{
         fixed::Body,
-        response::{Fixed, Static, dispatch, headers::Entry, status::Code},
+        response::{Fixed, Static, headers::Entry, status::Code},
     },
 };
 
@@ -21,19 +21,19 @@ impl Repeater {
 impl Handler for Repeater {
     type Egress<'d> = bound::Unbounded;
     type Output<'req, 'd>
-        = dispatch::Either<Fixed<[Entry<'req>; 1], storage::Shared>, Static<'d, [Entry<'req>; 0]>>
+        = Result<Fixed<[Entry<'req>; 1], storage::Shared>, Static<'d, [Entry<'req>; 0]>>
     where
         Self: 'req,
         'd: 'req;
 
-    fn handle<'req, 'd, 'id>(&'req self, _: Request<'req, 'd, 'id>) -> Self::Output<'req, 'd>
+    fn handle<'req, 'd>(&'req self, _: Request<'req, 'd>) -> Self::Output<'req, 'd>
     where
         'd: 'req,
     {
         match self.try_reply() {
-            Ok(reply) => dispatch::Either::Left(reply),
+            Ok(reply) => Ok(reply),
             Err(rc::Error::Exhausted) => {
-                dispatch::Either::Right(Static::new(Code::SERVICE_UNAVAILABLE, [], Body::new(b"")))
+                Err(Static::new(Code::SERVICE_UNAVAILABLE, [], Body::new(b"")))
             }
         }
     }

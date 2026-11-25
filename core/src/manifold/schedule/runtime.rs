@@ -6,8 +6,8 @@ use crate::manifold::{
     self,
     schedule::{
         Activation, Block, CONNECTION_WAIT, CONTROL_CONNECTION_WAIT, CONTROL_EGRESS_WAIT,
-        CONTROL_READY, CONTROL_STREAM_WAIT, DATA_READY, Driver, Egress, InsertResult, Occupied,
-        Records, Report, STREAM_WAIT, Settlement, Terminal, Turn, Vacant, Wait, Wake, data,
+        CONTROL_READY, CONTROL_STREAM_WAIT, DATA_READY, Driver, InsertResult, Occupied,
+        Records, Report, STREAM_WAIT, Vacant, Wake,
         drive::Drive, policy::Policy,
     },
 };
@@ -55,10 +55,9 @@ impl<K: manifold::raw::Key, T, B: Block> Runtime<K, T, B> {
         Ok(())
     }
 
-    /// Constructs an idle record only after admitting its exact storage position.
-    pub fn try_store(&mut self, stream: K, make: impl FnOnce() -> T) -> InsertResult<K, ()> {
-        self.records.try_vacant(stream, ())?.0.insert(make());
-        Ok(())
+    pub fn try_vacant(&mut self, stream: K) -> Result<Vacant<'_, K, T, B>, super::Insert<K, ()>> {
+        let (slot, ()) = self.records.try_vacant(stream, ())?;
+        Ok(Vacant::new(slot))
     }
 
     pub fn wake(&mut self, wake: Wake<K>) -> usize {
@@ -92,16 +91,6 @@ impl<K: manifold::raw::Key, T, B: Block> Runtime<K, T, B> {
         self.policy.release_data();
     }
 
-    pub fn resume(&mut self, mut poll: impl FnMut() -> Option<Wake<K>>, egress: Egress) {
-        while let Some(wake) = poll() {
-            self.wake(wake);
-        }
-        match egress {
-            Egress::Unchanged => {}
-            Egress::Released => self.wake_egress(),
-        }
-    }
-
     pub fn clear(&mut self) {
         self.records.slots.clear();
         self.policy.reset();
@@ -114,60 +103,20 @@ impl<K: manifold::raw::Key, T, B: Block> Runtime<K, T, B> {
         Drive::new(&mut self.records.slots, &mut self.policy, driver).run::<false>()
     }
 
-    pub fn try_drive_data<C, D>(
-        &mut self,
-        context: &mut C,
-        driver: &mut D,
-    ) -> Result<Report, D::Failure>
+    pub fn drive_round<D>(&mut self, driver: &mut D) -> Report
     where
-        D: data::Driver<C, T, Key = K, Block = B>,
+        D: Driver<T, Key = K, Block = B>,
     {
-        let mut report = Report::default();
-        let mut left = self.records.len();
-        while left != 0 && !self.policy.is_blocked() {
-            let Some(mut current) = self.records.slots.front(DATA_READY) else {
-                break;
-            };
-            if !driver.can_continue() {
-                break;
-            }
-            left -= 1;
-            let stream = current.key();
-            let turn = driver.turn(context, stream, current.get_mut());
-            let (terminal, lane, blocked) = match turn {
-                Ok(Turn::Complete) => (Some(Terminal::Complete), None, false),
-                Ok(Turn::Idle) => (Some(Terminal::Idle), None, false),
-                Ok(Turn::Progress) => (None, Some(DATA_READY), false),
-                Ok(Turn::Blocked(block)) => match block.wait() {
-                    Wait::Connection => (None, Some(CONNECTION_WAIT), false),
-                    Wait::Stream => (None, Some(STREAM_WAIT), false),
-                    Wait::Egress => (None, None, true),
-                },
-                Err(error) => (Some(Terminal::Failed(error)), None, false),
-            };
-            let complete = matches!(&terminal, Some(Terminal::Complete));
-            if let Some(terminal) = terminal {
-                let (settlement, result) =
-                    driver.settle(context, stream, current.get_mut(), terminal);
-                match settlement {
-                    Settlement::Keep(()) => current.unlink(),
-                    Settlement::Remove => {
-                        let value = current.remove();
-                        driver.remove(value);
-                    }
-                }
-                result?;
-            } else if let Some(lane) = lane {
-                current.move_to_back(lane);
-            }
-            report.turns += 1;
-            report.completed += usize::from(complete);
-            if blocked {
-                self.policy.block_data();
-            }
-        }
-        Ok(report)
+        Drive::new(&mut self.records.slots, &mut self.policy, driver).run::<true>()
     }
+
+    pub fn front_data(&mut self) -> Option<Occupied<'_, K, T, B>> {
+        if self.policy.is_blocked() {
+            return None;
+        }
+        Some(Occupied::new(self.records.slots.front(DATA_READY)?, &mut self.policy))
+    }
+
 }
 
 impl<K: manifold::raw::Key, T, B: Block> ops::Deref for Runtime<K, T, B> {

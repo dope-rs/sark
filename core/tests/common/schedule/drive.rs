@@ -1,4 +1,4 @@
-use std::{convert::Infallible, num::NonZero};
+use std::num::NonZero;
 
 use o3::depot::arena::slab::key;
 use sark_core::manifold::schedule;
@@ -17,21 +17,8 @@ pub struct Driver {
     pub probes: usize,
 }
 
-impl schedule::Settle<usize> for Driver {
-    type Key = key::Handle;
-    type Error = Infallible;
-
-    fn settle(
-        &mut self,
-        _: key::Handle,
-        _: &mut usize,
-        _: schedule::Terminal<Infallible>,
-    ) -> schedule::Settlement<()> {
-        schedule::Settlement::Keep(())
-    }
-}
-
 impl schedule::Driver<usize> for Driver {
+    type Key = key::Handle;
     type Block = Block;
     type Permit = NonZero<usize>;
 
@@ -41,65 +28,28 @@ impl schedule::Driver<usize> for Driver {
         Some(NonZero::<usize>::MIN)
     }
 
-    fn control(
-        &mut self,
-        permit: NonZero<usize>,
-        _: Self::Key,
-        value: &mut usize,
-    ) -> Result<schedule::ControlTurn<Block>, Infallible> {
-        *value += permit.get();
-        Ok(schedule::ControlTurn::new(
-            schedule::Turn::Progress,
-            schedule::WorkClass::Control,
-        ))
-    }
-
-    fn data(
-        &mut self,
-        permit: NonZero<usize>,
-        _: key::Handle,
-        value: &mut usize,
-    ) -> Result<schedule::DataTurn<Block>, Infallible> {
-        *value += permit.get();
-        Ok(schedule::DataTurn::Progress(schedule::WorkClass::Data))
-    }
-}
-
-impl schedule::data::Driver<(), usize> for Driver {
-    type Key = key::Handle;
-    type Block = Block;
-    type Error = usize;
-    type Failure = usize;
-
-    fn can_continue(&self) -> bool {
-        self.remaining != 0
-    }
-
     fn turn(
         &mut self,
-        _: &mut (),
-        _: key::Handle,
-        value: &mut usize,
-    ) -> Result<schedule::Turn<Block>, usize> {
-        self.probes += 1;
-        *value += 1;
-        Err(*value)
+        permit: NonZero<usize>,
+        mut slot: schedule::Entry<'_, Self::Key, usize>,
+        class: schedule::WorkClass,
+    ) -> schedule::ControlTurn<Block> {
+        match class {
+            schedule::WorkClass::Control => {
+        *slot.get_mut() += permit.get();
+        schedule::ControlTurn::progress(schedule::WorkClass::Control).apply(slot)
+    
+            }
+            schedule::WorkClass::Data => {
+        *slot.get_mut() += permit.get();
+        schedule::ControlTurn::fused(
+            schedule::Turn::Progress,
+            schedule::WorkClass::Data,
+        ).apply(slot)
+    
+            }
+        }
     }
 
-    fn settle(
-        &mut self,
-        _: &mut (),
-        _: key::Handle,
-        _: &mut usize,
-        terminal: schedule::Terminal<usize>,
-    ) -> (schedule::Settlement<()>, Result<(), usize>) {
-        let schedule::Terminal::Failed(error) = terminal else {
-            unreachable!("terminal")
-        };
-        (schedule::Settlement::Remove, Err(error))
-    }
 
-    fn remove(&mut self, value: usize) {
-        self.probes += value;
-    }
 }

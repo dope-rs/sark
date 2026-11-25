@@ -1,5 +1,6 @@
 use std::{borrow::BorrowMut, marker::PhantomData, num::NonZero, slice};
 
+use dope_core::driver::schedule::clock;
 use miniz_oxide::inflate::{
     TINFLStatus,
     core::{DecompressorOxide, decompress, inflate_flags},
@@ -26,25 +27,25 @@ pub(super) struct Chunk<'a, S> {
 }
 
 impl<'a, S: BorrowMut<Cursor<'a>>> Chunk<'a, S> {
-    pub(super) fn next<const CHECK: bool, E>(
+    pub(super) fn next<const N: usize, E: Copy>(
         mut source: S,
         segments: &mut impl Iterator<Item = &'a [u8]>,
-        check: &mut impl FnMut() -> Result<(), E>,
+        checks: &[clock::Check<'_, E>; N],
     ) -> Result<Step<'a, S>, Checked<Error, E>> {
         let cursor = source.borrow_mut();
         let len = loop {
             if let Some(len) = NonZero::new(cursor.current.len()) {
                 break len;
             }
-            if CHECK {
-                check().map_err(Checked::Check)?;
+            for check in checks {
+                check.check().map_err(Checked::Check)?;
             }
             cursor.current = match segments.next() {
                 Some(current) => current,
                 None => return Ok(Step::End(End(cursor.consumed))),
             };
         };
-        let len = if CHECK {
+        let len = if N != 0 {
             len.min(NonZero::<usize>::MIN.saturating_add(STEP - 1))
         } else {
             len
@@ -104,13 +105,13 @@ impl<'a, S: BorrowMut<Cursor<'a>>> Chunk<'a, S> {
 }
 
 impl<'a> Chunk<'a, Cursor<'a>> {
-    pub(super) fn inflate<const CHECK: bool>(
+    pub(super) fn inflate<const N: usize>(
         self,
         decoder: &mut DecompressorOxide,
         output: &mut [u8],
         written: usize,
     ) -> (Cursor<'a>, TINFLStatus, usize, usize) {
-        let length = if CHECK {
+        let length = if N != 0 {
             written.saturating_add(STEP).min(output.len())
         } else {
             output.len()
@@ -159,99 +160,105 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn byte<const CHECK: bool, E>(
+    fn byte<const N: usize, E: Copy>(
         &mut self,
         segments: &mut impl Iterator<Item = &'a [u8]>,
         part: Part,
-        check: &mut impl FnMut() -> Result<(), E>,
+        checks: &[clock::Check<'_, E>; N],
     ) -> Result<u8, Checked<Error, E>> {
-        let chunk = match Chunk::next::<CHECK, E>(self, segments, check)? {
+        let chunk = match Chunk::next::<N, E>(self, segments, checks)? {
             Step::Chunk(chunk) => chunk,
             Step::End(end) => return Err(end.error(part).into()),
         };
         Ok(chunk.byte())
     }
 
-    fn header_byte<const CHECK: bool, E>(
+    fn header_byte<const N: usize, E: Copy, const H: usize>(
         &mut self,
         segments: &mut impl Iterator<Item = &'a [u8]>,
         part: Part,
-        checksum: &mut impl FnMut(&[u8]),
-        check: &mut impl FnMut() -> Result<(), E>,
+        checksum: &mut [Hasher; H],
+        checks: &[clock::Check<'_, E>; N],
     ) -> Result<u8, Checked<Error, E>> {
-        let byte = self.byte::<CHECK, E>(segments, part, check)?;
-        checksum(slice::from_ref(&byte));
+        let byte = self.byte::<N, E>(segments, part, checks)?;
+        for checksum in &mut *checksum {
+            checksum.update(slice::from_ref(&byte));
+        }
         Ok(byte)
     }
 
-    fn header_bytes<const CHECK: bool, E>(
+    fn header_bytes<const N: usize, E: Copy, const H: usize>(
         &mut self,
         segments: &mut impl Iterator<Item = &'a [u8]>,
         mut bytes: usize,
         part: Part,
-        checksum: &mut impl FnMut(&[u8]),
-        check: &mut impl FnMut() -> Result<(), E>,
+        checksum: &mut [Hasher; H],
+        checks: &[clock::Check<'_, E>; N],
     ) -> Result<(), Checked<Error, E>> {
         while bytes != 0 {
-            if CHECK {
-                check().map_err(Checked::Check)?;
+            for check in checks {
+                check.check().map_err(Checked::Check)?;
             }
-            let chunk = match Chunk::next::<CHECK, E>(&mut *self, segments, check)? {
+            let chunk = match Chunk::next::<N, E>(&mut *self, segments, checks)? {
                 Step::Chunk(chunk) => chunk,
                 Step::End(end) => return Err(end.error(part).into()),
             };
             let prefix = chunk.prefix(bytes);
-            checksum(prefix);
+            for checksum in &mut *checksum {
+                checksum.update(prefix);
+            }
             bytes -= prefix.len();
         }
         Ok(())
     }
 
-    fn header_zero<const CHECK: bool, E>(
+    fn header_zero<const N: usize, E: Copy, const H: usize>(
         &mut self,
         segments: &mut impl Iterator<Item = &'a [u8]>,
         part: Part,
-        checksum: &mut impl FnMut(&[u8]),
-        check: &mut impl FnMut() -> Result<(), E>,
+        checksum: &mut [Hasher; H],
+        checks: &[clock::Check<'_, E>; N],
     ) -> Result<(), Checked<Error, E>> {
         loop {
-            if CHECK {
-                check().map_err(Checked::Check)?;
+            for check in checks {
+                check.check().map_err(Checked::Check)?;
             }
-            let chunk = match Chunk::next::<CHECK, E>(&mut *self, segments, check)? {
+            let chunk = match Chunk::next::<N, E>(&mut *self, segments, checks)? {
                 Step::Chunk(chunk) => chunk,
                 Step::End(end) => return Err(end.error(part).into()),
             };
             let (prefix, ended) = chunk.zero();
-            checksum(prefix);
+            for checksum in &mut *checksum {
+                checksum.update(prefix);
+            }
             if ended {
                 return Ok(());
             }
         }
     }
 
-    pub(super) fn u32<const CHECK: bool, E>(
+    pub(super) fn u32<const N: usize, E: Copy>(
         &mut self,
         segments: &mut impl Iterator<Item = &'a [u8]>,
         part: Part,
-        check: &mut impl FnMut() -> Result<(), E>,
+        checks: &[clock::Check<'_, E>; N],
     ) -> Result<u32, Checked<Error, E>> {
         let mut bytes = [0; 4];
         for byte in &mut bytes {
-            *byte = self.byte::<CHECK, E>(segments, part, check)?;
+            *byte = self.byte::<N, E>(segments, part, checks)?;
         }
         Ok(u32::from_le_bytes(bytes))
     }
 
-    pub(super) fn remaining<const CHECK: bool, E>(
+    pub(super) fn remaining<const N: usize, E: Copy>(
         &mut self,
         segments: &mut impl Iterator<Item = &'a [u8]>,
-        check: &mut impl FnMut() -> Result<(), E>,
+        checks: &[clock::Check<'_, E>; N],
     ) -> Result<Count, E> {
         let mut bytes = Count::Exact(self.current.len());
         for segment in segments {
-            if CHECK {
-                check()?;
+            for check in checks {
+                check.check()?;
             }
             bytes = bytes.add(segment.len());
         }
@@ -260,23 +267,23 @@ impl<'a> Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    pub(super) fn header<const CHECK: bool, E>(
+    pub(super) fn header<const N: usize, E: Copy>(
         &mut self,
         segments: &mut impl Iterator<Item = &'a [u8]>,
         checksum: Option<&Hasher>,
-        check: &mut impl FnMut() -> Result<(), E>,
+        checks: &[clock::Check<'_, E>; N],
     ) -> Result<(), Checked<Error, E>> {
         let offset = self.consumed;
-        let first = self.byte::<CHECK, E>(segments, Part::Header, check)?;
-        let second = self.byte::<CHECK, E>(segments, Part::Header, check)?;
-        let method = self.byte::<CHECK, E>(segments, Part::Header, check)?;
-        let flags = self.byte::<CHECK, E>(segments, Part::Header, check)?;
-        let head_4 = self.byte::<CHECK, E>(segments, Part::Header, check)?;
-        let head_5 = self.byte::<CHECK, E>(segments, Part::Header, check)?;
-        let head_6 = self.byte::<CHECK, E>(segments, Part::Header, check)?;
-        let head_7 = self.byte::<CHECK, E>(segments, Part::Header, check)?;
-        let head_8 = self.byte::<CHECK, E>(segments, Part::Header, check)?;
-        let head_9 = self.byte::<CHECK, E>(segments, Part::Header, check)?;
+        let first = self.byte::<N, E>(segments, Part::Header, checks)?;
+        let second = self.byte::<N, E>(segments, Part::Header, checks)?;
+        let method = self.byte::<N, E>(segments, Part::Header, checks)?;
+        let flags = self.byte::<N, E>(segments, Part::Header, checks)?;
+        let head_4 = self.byte::<N, E>(segments, Part::Header, checks)?;
+        let head_5 = self.byte::<N, E>(segments, Part::Header, checks)?;
+        let head_6 = self.byte::<N, E>(segments, Part::Header, checks)?;
+        let head_7 = self.byte::<N, E>(segments, Part::Header, checks)?;
+        let head_8 = self.byte::<N, E>(segments, Part::Header, checks)?;
+        let head_9 = self.byte::<N, E>(segments, Part::Header, checks)?;
 
         if [first, second] != [0x1f, 0x8b] {
             return Err(Error::Header {
@@ -303,16 +310,24 @@ impl<'a> Cursor<'a> {
             .into());
         }
         if flags & FLAG_HEADER_CRC == 0 {
-            return self.header_tail::<CHECK, E>(segments, flags, |_| {}, check);
+            return self.header_tail::<N, E, 0>(segments, flags, [], checks);
         }
-        let mut checksum = checksum.cloned().unwrap_or_default();
+        let mut checksum = match checksum {
+            Some(checksum) => checksum.clone(),
+            None => Hasher::default(),
+        };
         checksum.update(&[
             first, second, method, flags, head_4, head_5, head_6, head_7, head_8, head_9,
         ]);
-        self.header_tail::<CHECK, E>(segments, flags, |bytes| checksum.update(bytes), check)?;
+        self.header_tail::<N, E, 1>(
+            segments,
+            flags,
+            std::array::from_mut(&mut checksum),
+            checks,
+        )?;
         let offset = self.consumed;
-        let low = self.byte::<CHECK, E>(segments, Part::HeaderChecksum, check)?;
-        let high = self.byte::<CHECK, E>(segments, Part::HeaderChecksum, check)?;
+        let low = self.byte::<N, E>(segments, Part::HeaderChecksum, checks)?;
+        let high = self.byte::<N, E>(segments, Part::HeaderChecksum, checks)?;
         let expected = u16::from_le_bytes([low, high]);
         let actual = (checksum.finalize() & u32::from(u16::MAX)) as u16;
         if actual != expected {
@@ -325,29 +340,30 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
-    fn header_tail<const CHECK: bool, E>(
+    fn header_tail<const N: usize, E: Copy, const H: usize>(
         &mut self,
         segments: &mut impl Iterator<Item = &'a [u8]>,
         flags: u8,
-        mut checksum: impl FnMut(&[u8]),
-        check: &mut impl FnMut() -> Result<(), E>,
+        mut checksum: impl BorrowMut<[Hasher; H]>,
+        checks: &[clock::Check<'_, E>; N],
     ) -> Result<(), Checked<Error, E>> {
+        let checksum = checksum.borrow_mut();
         if flags & FLAG_EXTRA != 0 {
-            let low = self.header_byte::<CHECK, E>(segments, Part::Extra, &mut checksum, check)?;
-            let high = self.header_byte::<CHECK, E>(segments, Part::Extra, &mut checksum, check)?;
-            self.header_bytes::<CHECK, E>(
+            let low = self.header_byte::<N, E, H>(segments, Part::Extra, checksum, checks)?;
+            let high = self.header_byte::<N, E, H>(segments, Part::Extra, checksum, checks)?;
+            self.header_bytes::<N, E, H>(
                 segments,
                 usize::from(u16::from_le_bytes([low, high])),
                 Part::Extra,
-                &mut checksum,
-                check,
+                checksum,
+                checks,
             )?;
         }
         if flags & FLAG_NAME != 0 {
-            self.header_zero::<CHECK, E>(segments, Part::Name, &mut checksum, check)?;
+            self.header_zero::<N, E, H>(segments, Part::Name, checksum, checks)?;
         }
         if flags & FLAG_COMMENT != 0 {
-            self.header_zero::<CHECK, E>(segments, Part::Comment, &mut checksum, check)?;
+            self.header_zero::<N, E, H>(segments, Part::Comment, checksum, checks)?;
         }
         Ok(())
     }

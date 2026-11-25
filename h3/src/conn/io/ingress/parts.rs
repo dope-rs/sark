@@ -4,7 +4,6 @@ use dope_quic::wire::{
     stream::{Id, Kind},
     varint,
 };
-use sark_core::manifold::stream::Boundary;
 use sark_http::field::metadata::section::{rules, state::Selected};
 
 use crate::{
@@ -48,14 +47,9 @@ impl<'d, P: rules::Policy, A: rules::Push> Parts<'_, 'd, P, A> {
     }
 
     pub(super) fn cancel_push(&mut self, push_id: varint::VarInt) -> Result<(), conn::Error> {
-        use write::budget::WriteClass;
-
         let target = self.session.control.ok_or(conn::Error::ControlMissing)?;
         let prefix = output::WritePrefix::try_encode(&frame::Control::cancel_push(push_id))?;
-        self.queues.enqueue(
-            target,
-            write::Entry::single(WriteClass::Critical, prefix, Boundary::More),
-        )
+        self.queues.enqueue(target, prefix)
     }
 
     pub(super) fn check_goaway(&self, id: u64) -> Result<(), conn::Error> {

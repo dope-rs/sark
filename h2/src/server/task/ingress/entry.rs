@@ -1,11 +1,10 @@
 use o3::depot::queue::indexed::keyed;
 use sark_core::{
-    body::{self, stream::Stream},
     decode::{request, state},
 };
 
 use crate::{
-    server::{state::exchange, task::ingress::states::Buffered},
+    server::{state::exchange, task::ingress::Buffered},
     stream,
 };
 
@@ -16,17 +15,16 @@ pub(in crate::server::task) enum Build {}
 #[repr(u8)]
 pub(in crate::server::task) enum Entry<'d, P, F, B>
 where
-    P: request::Prepared,
-    F: state::Family<P>,
-    B: body::Build<'d>,
+    P: request::Prepared<'d>,
+    F: state::body::Flow<exchange::Accepted<'d>>,
 {
     Routed {
-        state: exchange::Routed<'d, P, F>,
+        state: request::Guarded<F>,
         link: keyed::Link<stream::Key, Admission>,
     },
     Buffered(Buffered<'d, P>),
     Streaming {
-        body: Stream<'d, B>,
+        body: B,
         link: keyed::Link<stream::Key, Build>,
     },
 }

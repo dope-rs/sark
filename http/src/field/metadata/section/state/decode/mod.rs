@@ -471,32 +471,24 @@ impl Sink<rules::Discard> for fixed::Discard {
                 let field = Authority::try_new(lease, scratch, self, name, value, indexing)?;
                 field.push::<A>();
             }
-            fixed::Omit::Discard(known) => self.discard::<A>(
-                known,
-                record::View::new(name, value).with_index(indexing),
-                lease.as_slice(),
-                scratch.authority(),
-            ),
+            fixed::Omit::Discard(known) => {
+                self.retain::<A>(
+                    known,
+                    record::View::new(name, value).with_index(indexing),
+                    lease.as_slice(),
+                    scratch.authority(),
+                );
+            }
             fixed::Omit::Skip => {}
         }
         Ok(())
     }
 
     fn seal(
-        mut self,
+        self,
         input: lower::Input<storage::Fields>,
         scratch: &mut storage::Scratch,
     ) -> Result<Decoded<rules::Discard>, lower::Error> {
-        let mut writer = input.try_seal()?;
-        let sealed = fixed::Discard::seal(&mut self, &mut writer.lease);
-        scratch.clear();
-        let outcome = self.core.control.finish();
-        Ok(Decoded::new(
-            writer.finish(),
-            (),
-            sealed,
-            outcome,
-            self.core.control.framing(),
-        ))
+        Ok(self.finish_fields(input.try_seal()?, scratch))
     }
 }

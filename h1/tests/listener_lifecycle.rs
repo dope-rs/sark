@@ -6,23 +6,18 @@ use common::{
     app::{App, Facts, PREFIX},
     session::handoffs,
 };
-use dope::{
-    core::{
-        driver::{
-            life::recovery::Policy,
-            route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
-        },
-        io::socket::{Backlog, option},
-    },
-    manifold::{
-        app::{Host, env::Bundle},
-        network::listener::{Listener, config, topology::Direct},
-        timing::Throughput,
-    },
-    net::{tcp, wire::Identity},
-    runtime::topology,
-};
+use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
+use dope::core::driver::route::table::conn::Capacity;
+use dope::core::io::socket::{Backlog, option};
+use dope::manifold::app::Host;
+use dope::manifold::app::env::Bundle;
+use dope::manifold::network::listener::{Listener, config};
+use dope::manifold::network::wire::{Identity, domain};
+use dope::manifold::timing::Throughput;
+use dope::manifold::network::connection::egress;
+use dope::net::tcp;
 use dope_test::{
+    alloc::Tracker,
     fibers,
     harness::{
         GUARD,
@@ -31,6 +26,14 @@ use dope_test::{
     },
     reclaim,
 };
+
+#[global_allocator]
+static ALLOCATOR: Tracker = Tracker::new();
+
+#[test]
+fn rejected_suffix_reclaims_unpublished_output() {
+    check_listener(false, 1, b"D", 2);
+}
 
 #[test]
 fn closes_and_retries() {
@@ -42,56 +45,62 @@ fn closes_and_retries() {
         (false, 1, true),
         (false, 0, true),
     ] {
-        type Env = Bundle<tcp::Tcp, Identity, Throughput>;
-        let facts = Facts::default();
-        let reason =
-            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
-        let setup = Direct::<KeyTag<0>, Env, _>::new(
-            config::Prepared {
-                connections: Capacity::fixed::<2>(),
-                per_ip: None,
-                direct_flights: flights.into(),
-                bind: ([127, 0, 0, 1], 0).into(),
-                backlog: Backlog::fixed::<8>(),
-                stream: Default::default(),
-                transport: Default::default(),
-                egress: Default::default(),
+        check_listener(early, flights, if reject { b"C" } else { b"AB" }, 1);
+    }
+}
+
+fn check_listener(early: bool, flights: usize, input: &[u8], peers: u8) {
+    type Env = Bundle<tcp::Tcp, Identity, Throughput>;
+    let bound = input == b"C";
+    let rejected = input != b"AB";
+    let facts = Facts::default();
+    let reason =
+        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let config = config::Prepared {
+            connections: Capacity::fixed::<2>(),
+            per_ip: None,
+            direct_flights: flights.into(),
+            bind: ([127, 0, 0, 1], 0).into(),
+            backlog: Backlog::fixed::<8>(),
+            stream: Default::default(),
+            transport: Default::default(),
+            egress: if input == b"D" {
+                dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::fixed::<0, 0>())
+            } else {
+                dope::net::link::egress::Config::default()
             },
-            App {
-                reason: &reason,
-                facts: &facts,
-                close_early: early,
-            },
-        );
-        let prepared = topology::Plan::new((), setup)
-            .for_install::<Throughput>()
-            .expect("listener operation");
-        let mut reports = reclaim::Reports::<1>::new(
-            prepared.layout(),
-            [<FrameworkTag<kind::Any> as Tag>::ROUTE],
-        );
-        let mut done = Default::default();
-        let (prepared, completion, timeout) = (prepared, &mut done, GUARD);
-        prepared.with_local(
-            |worker| {
-                worker.lend(|setup, stage| {
-                    setup.install(stage, |root, stage| {
-                        let (root, wait) = root.into_parts();
-                        let result = topology::lending::Stage::with_quiesce(
-                            stage,
-                            completion,
-                            root,
-                            timeout,
-                            |mut app| {
-                                let addr = app.inspect(Host::manifold, |server| {
-                                    Listener::local_addr(server.get_ref())
-                                });
+        };
+    let layout = dope::core::driver::settings::claim::Needs::from_tree(
+        &dope::manifold::network::listener::topology::Layout::<KeyTag<0>, dope::manifold::app::receive::Coupled>::new(config.connections()),
+    ).and_then(|needs| needs.resolve::<Throughput>()).expect("listener layout");
+    let mut reports =
+        reclaim::Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut done = Default::default();
+    dope_test::scope::Driver::new(layout).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
+            let install = dope::manifold::network::listener::Install::<KeyTag<0>, Env, _>::new(
+                config, domain::Local::new(Identity),
+            );
+            let hash = dope::runtime::random::HashState::new(
+                &session.driver(), dope::manifold::network::listener::Domain::for_listener(0),
+            );
+            let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
+            let watch = dope::manifold::network::listener::Watch::new();
+            let native = prepared.build(App {
+            reason: &reason,
+            facts: &facts,
+            close_early: early,
+        }, &watch, &mut session.driver()).expect("listener build");
+            let result = session.with_quiesce(&mut done, Host::new(native), GUARD, |mut app| {
+                            let addr = app.inspect(Host::manifold, |server| {
+                                Listener::local_addr(server.get_ref())
+                            });
+                            for closed in 1..=peers {
                                 Peer::at(addr)
                                     .with(
                                         |socket| {
-                                            socket
-                                                .write_all(if reject { b"C" } else { b"AB" })
-                                                .expect("listener operation");
+                                            socket.write_all(input).expect("listener operation");
                                             socket
                                                 .shutdown(Shutdown::Write)
                                                 .expect("listener operation");
@@ -104,12 +113,16 @@ fn closes_and_retries() {
                                         |peer| {
                                             assert_eq!(
                                                 fibers::TEST
-                                                    .try_wait(&mut app, &facts.closed, 1)
+                                                    .try_wait(
+                                                        &mut app,
+                                                        &facts.closed,
+                                                        closed.into()
+                                                    )
                                                     .expect("listener progress"),
                                                 fibers::Wait::Reached
                                             );
                                             let reply = peer.finish().expect("listener operation");
-                                            if reject {
+                                            if rejected {
                                                 assert!(reply.is_empty());
                                             } else {
                                                 assert_eq!(&reply[..PREFIX.len()], PREFIX);
@@ -118,58 +131,48 @@ fn closes_and_retries() {
                                         },
                                     )
                                     .expect("listener operation");
-                            },
-                        );
-                        assert!(wait.watch().error().is_none(), "listener accept");
-                        result
-                    })
-                })
-            },
-            Policy::new(|report| reports.push(report), common::recover),
-            |result| {
-                let installed = result
-                    .as_ref()
-                    .map_err(topology::EnterError::cause)
-                    .expect("listener topology");
-                let session = installed.as_ref().expect("listener installation");
-                session
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("listener session");
-            },
-        );
-        assert_eq!(facts.routed.get(), 1);
-        assert_eq!(facts.rejected.get(), 1);
-        if reject {
-            assert_eq!(facts.permits.get(), 0);
-            assert_eq!(facts.deferred.get(), 0);
-            assert_eq!(facts.committed.get(), 0);
-            assert!(facts.failure.get().is_some());
-        } else {
-            assert!(facts.permits.get() > 0);
-            assert!(facts.deferred.get() > 0);
-            assert_eq!(facts.committed.get(), 1);
-            assert!(facts.failure.get().is_none());
-        }
-        assert_eq!(facts.released.get(), 1);
-        assert_eq!(facts.closed.hits(), 1);
-        assert_eq!(
-            facts.checks.each_ref().map(Cell::get),
-            [
-                facts.deferred.get(),
-                facts.committed.get(),
-                1,
-                usize::from(reject),
-                usize::from(reject),
-                usize::from(reject),
-                1,
-            ]
-        );
-        assert!(
-            reports.events().expect("valid reclamation").is_empty(),
-            "{reports:?}"
-        );
+                            }
+                        
+            });
+            assert!(watch.error().is_none(), "listener accept");
+            result.as_ref().map_err(|error| error.cause()).expect("listener session");
+        }),
+        |event| reports.push(event),
+        |result| { result.as_ref().map_err(|error| error.cause()).expect("driver retirement"); },
+    );
+    assert_eq!(facts.closed.hits(), u32::from(peers));
+    let peers = usize::from(peers);
+    assert_eq!(facts.routed.get(), peers);
+    assert_eq!(facts.rejected.get(), peers);
+    if rejected {
+        assert_eq!(facts.permits.get(), 0);
+        assert_eq!(facts.deferred.get(), 0);
+        assert_eq!(facts.committed.get(), 0);
+    } else {
+        assert!(facts.permits.get() > 0);
+        assert!(facts.deferred.get() > 0);
+        assert_eq!(facts.committed.get(), peers);
     }
+    assert_eq!(facts.failure.get().is_some(), bound);
+    assert_eq!(facts.output.get().is_some(), !bound);
+    assert_eq!(facts.released.get(), peers);
+    let bounded = usize::from(bound) * peers;
+    assert_eq!(
+        facts.checks.each_ref().map(Cell::get),
+        [
+            facts.deferred.get(),
+            facts.committed.get(),
+            peers,
+            bounded,
+            bounded,
+            bounded,
+            peers,
+        ]
+    );
+    assert!(
+        reports.events().expect("valid reclamation").is_empty(),
+        "{reports:?}"
+    );
 }
 
 #[test]
@@ -181,7 +184,6 @@ fn switch_moves_tail_once() {
     let closed = Gate::new();
     let raw = Cell::new(Vec::new());
     let owner = Cell::new(None);
-    let rejected = Cell::new(None);
 
     let send_buf = (option::Buffer::try_from(1024)).expect("socket send buffer");
     let config = config::Prepared {
@@ -198,35 +200,28 @@ fn switch_moves_tail_once() {
         transport: Default::default(),
         egress: Default::default(),
     };
-    let setup = Direct::<KeyTag<0>, Env, _>::new(
-        config,
-        handoffs::App {
-            sent: sent.clone(),
-            moved: moved.clone(),
-            closed: closed.clone(),
-            raw: &raw,
-            owner: &owner,
-            rejected: &rejected,
-        },
-    );
-    let prepared = topology::Plan::new((), setup)
-        .for_install::<Throughput>()
-        .expect("handoff listener layout");
+    let layout = dope::core::driver::settings::claim::Needs::from_tree(
+        &dope::manifold::network::listener::topology::Layout::<KeyTag<0>, dope::manifold::app::receive::Gated>::new(config.connections()),
+    ).and_then(|needs| needs.resolve::<Throughput>()).expect("listener layout");
     let mut reports =
-        reclaim::Reports::<1>::new(prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        reclaim::Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     let mut done = Default::default();
-    let (prepared, completion, timeout) = (prepared, &mut done, GUARD);
-    prepared.with_local(
-        |worker| {
-            worker.lend(|setup, stage| {
-                setup.install(stage, |root, stage| {
-                    let (root, wait) = root.into_parts();
-                    let result = topology::lending::Stage::with_quiesce(
-                        stage,
-                        completion,
-                        root,
-                        timeout,
-                        |mut app| {
+    dope_test::scope::Driver::new(layout).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
+            let install = dope::manifold::network::listener::Install::<KeyTag<0>, Env, _>::new(
+                config, domain::Local::new(Identity),
+            );
+            let hash = dope::runtime::random::HashState::new(
+                &session.driver(), dope::manifold::network::listener::Domain::for_listener(0),
+            );
+            let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
+            let watch = dope::manifold::network::listener::Watch::new();
+            let native = prepared.build(handoffs::App {
+                sent: sent.clone(), moved: moved.clone(), closed: closed.clone(),
+                raw: &raw, owner: &owner,
+            }, &watch, &mut session.driver()).expect("listener build");
+            let result = session.with_quiesce(&mut done, Host::new(native), GUARD, |mut app| {
                             let addr = app.inspect(Host::manifold, |server| {
                                 Listener::local_addr(server.get_ref())
                             });
@@ -278,30 +273,17 @@ fn switch_moves_tail_once() {
                             assert_eq!(reply.as_slice(), handoffs::SWITCH_BYTES.as_slice());
                             assert_eq!(owner.get(), Some(7));
                             assert_eq!(raw.take().as_slice(), b"taillater");
-                        },
-                    );
-                    assert!(wait.watch().error().is_none(), "listener accept");
-                    result
-                })
-            })
-        },
-        Policy::new(|report| reports.push(report), common::recover),
-        |result| {
-            let installed = result
-                .as_ref()
-                .map_err(topology::EnterError::cause)
-                .expect("listener topology");
-            let session = installed.as_ref().expect("listener installation");
-            session
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("listener session");
-        },
+                        
+            });
+            assert!(watch.error().is_none(), "listener accept");
+            result.as_ref().map_err(|error| error.cause()).expect("listener session");
+        }),
+        |event| reports.push(event),
+        |result| { result.as_ref().map_err(|error| error.cause()).expect("driver retirement"); },
     );
     assert!(
         reports.events().expect("valid reclamation").is_empty(),
         "unexpected reclaimed server operations: {reports:?}"
     );
-    assert!(rejected.get().is_none(), "preflight: {:?}", rejected.get());
     assert_eq!((sent.hits(), moved.hits(), closed.hits()), (1, 1, 1));
 }

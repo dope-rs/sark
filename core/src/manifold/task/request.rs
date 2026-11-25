@@ -1,15 +1,12 @@
-use crate::{request, route};
+use o3::buffer::{resident, segments::Shape, storage};
+use sark_http::request::Id;
+use crate::{body, request, route};
 
-/// Protocol-neutral input entering one generated task handler.
-#[doc(hidden)]
-pub enum Input<'d, R: route::Spec<Request: route::Own>> {
-    Buffered(
-        request::raw::Parsed<
-            request::Retained<'d, <R::Request as route::Schema>::Frame>,
-            R::Request,
-        >,
-    ),
-    Ready {
-        request: route::Built<'d, <R::Request as route::Own>::Task<'d>>,
+pub enum Input<'d, R: route::Own> {
+    Buffered {
+        head: <R::Head as request::raw::Projection<R>>::Data<storage::Shared>,
+        id: Id<'d>,
+        body: body::Body<Shape<resident::Shared<'d>>>,
     },
+    Ready { request: R::Ready<'d> },
 }

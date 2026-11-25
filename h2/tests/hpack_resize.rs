@@ -86,7 +86,7 @@ fn decoder_clamps_limit() {
     let mut decoder = Decoder::try_new(128).expect("HPACK decoder capacity");
     decoder.set_max_size(usize::MAX);
     let mut update = Vec::new();
-    PrefixedInt::<5>::new(129).encode(0x20, &mut update);
+    assert!(PrefixedInt::<5>::new(129).try_encode(0x20, &mut update).is_ok());
     let mut fields = 0;
     let result = decoder.decode_limit(&update, |_, _| fields += 1);
     assert!(matches!(

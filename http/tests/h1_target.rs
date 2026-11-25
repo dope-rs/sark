@@ -1,5 +1,5 @@
 use sark_http::{
-    h1::{field::expect, framing, target},
+    h1::{field::expect, framing, head::line::Version, target},
     request,
     request::span,
     uri,
@@ -39,14 +39,15 @@ fn host_validation() {
 }
 
 #[test]
-fn request_plan() {
+fn request_authority() {
     use target::Form::{Absolute, Asterisk, Authority, Origin};
+    use target::Policy::{AllowEmpty, Require};
     use target::Source::{Empty, Host, Target};
 
     let request = target::Request::default();
     let auth = request.try_host(b"example.com").expect("Host");
     let empty = request.try_host(b"").expect("empty Host");
-    let version = b"HTTP/1.1";
+    let version = Version::Eleven;
     assert!(auth.try_host(b"other.example") == Err(target::HostError::Duplicate));
     assert!(auth.try_host(b"x:bad") == Err(target::HostError::Authority(uri::Error::InvalidPort)));
     for (request, method, uri, form, source) in [
@@ -62,26 +63,25 @@ fn request_plan() {
         (auth, "CONNECT", "origin.example:443", Authority, Target),
         (auth, "OPTIONS", "*", Asterisk, Host),
     ] {
-        let plan = request
-            .finish(method.as_bytes(), uri.as_bytes(), version)
-            .expect("request target");
+        let target = target::Target::parse(method.as_bytes(), uri.as_bytes()).expect("target");
+        assert!(target.form() == form, "{method} {uri}");
         assert!(
-            (plan.target_form(), plan.source()) == (form, source),
+            request.finish(target, version, Require) == Ok(source),
             "{method} {uri}"
         );
     }
-    assert!(request.finish(b"GET", b"/", version) == Err(target::Error::MissingHost));
-    let plan = empty.finish(b"GET", b"/", version).expect("empty Host");
-    assert!(plan.source() == Empty);
-    assert!(plan.require() == Err(target::Error::EmptyAuthority));
+    let root = target::Target::parse(b"GET", b"/").expect("root");
+    assert!(request.finish(root, version, AllowEmpty) == Err(target::Error::MissingHost));
+    assert!(empty.finish(root, version, AllowEmpty) == Ok(Empty));
+    assert!(empty.finish(root, version, Require) == Err(target::Error::EmptyAuthority));
     for uri in ["origin.example", "origin.example:"] {
         assert!(
-            auth.finish(b"CONNECT", uri.as_bytes(), version) == Err(target::Error::InvalidTarget)
+            target::Target::parse(b"CONNECT", uri.as_bytes()) == Err(target::Error::InvalidTarget)
         );
     }
-    assert!(auth.finish(b"GET", b"*", version) == Err(target::Error::InvalidTarget));
+    assert!(target::Target::parse(b"GET", b"*") == Err(target::Error::InvalidTarget));
     assert!(
-        auth.finish(b"GET", b"/%zz", version)
+        target::Target::parse(b"GET", b"/%zz")
             == Err(target::Error::Path(path::Error::Escape {
                 at: 1,
                 first: Some(b'z'),
@@ -126,6 +126,11 @@ fn target_projection() {
         (shifted.authority().expect("shifted authority span"))
             == ((span::Span::checked(24, 14)).expect("test operation must succeed"))
     );
+
+    let opaque = b"urn:example";
+    let target = target::Target::parse(b"GET", opaque).expect("absolute URI");
+    assert!(target.form() == target::Form::Absolute);
+    assert_eq!(target.route_path(opaque), None);
 
     let connect = b"origin.example:443";
     let plan = (target::Target::parse(b"CONNECT", connect)).expect("test operation must succeed");
@@ -210,12 +215,12 @@ fn request_admission() {
         auth,
         expect,
         target,
-        b"HTTP/1.1",
+        Version::Eleven,
         target::Policy::Require,
     ))
     .expect("test operation must succeed");
     assert!((admit.target()) == (target));
-    assert!((admit.authority().source()) == (target::Source::Host));
+    assert!((admit.authority()) == (target::Source::Host));
     assert!((admit.body()) == (framing::RequestBody::Fixed(7)));
     assert!((admit.expectation()) == (expect::Decision::Continue));
 
@@ -232,7 +237,7 @@ fn request_admission() {
             target::Request::default(),
             expect::State::default(),
             target,
-            b"HTTP/1.1",
+            Version::Eleven,
             target::Policy::Require,
         ) == Err(framing::RequestError::Authority(target::Error::MissingHost))
     );
@@ -251,7 +256,7 @@ fn layout_projection() {
         auth,
         expect::State::default(),
         target,
-        b"HTTP/1.1",
+        Version::Eleven,
         target::Policy::Require,
     ))
     .expect("test operation must succeed");
@@ -279,7 +284,7 @@ fn layout_projection() {
         auth,
         expect::State::default(),
         target,
-        b"HTTP/1.1",
+        Version::Eleven,
         target::Policy::Require,
     ))
     .expect("test operation must succeed")
@@ -309,7 +314,7 @@ fn layout_projection() {
         auth,
         expect::State::default(),
         target,
-        b"HTTP/1.1",
+        Version::Eleven,
         target::Policy::Require,
     ))
     .expect("test operation must succeed")

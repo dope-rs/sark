@@ -27,7 +27,10 @@ fn parses_complete_line() {
     assert_eq!(line.method(), b"GET");
     assert_eq!(line.target(), b"/items?ignored=yes");
     assert_eq!(line.path(), Some(b"/items".as_slice()));
-    assert_eq!(line.query(), Some(b"ignored=yes".as_slice()));
+    assert_eq!(
+        line.query().map(|query| query.as_bytes()),
+        Some(b"ignored=yes".as_slice())
+    );
     assert!((line.version()) == (Version::Eleven));
     assert_eq!(&raw[line.end()..], b"Host: example\r\n\r\n");
 }
@@ -154,7 +157,10 @@ fn stops_before_headers() {
         .expect("valid request line")
         .expect("complete request line");
     assert_eq!(line.path(), Some(b"/%2f".as_slice()));
-    assert_eq!(line.query(), Some(b"q=??".as_slice()));
+    assert_eq!(
+        line.query().map(|query| query.as_bytes()),
+        Some(b"q=??".as_slice())
+    );
     assert_eq!(line.end(), 24);
 }
 

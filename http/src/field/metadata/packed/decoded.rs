@@ -26,6 +26,19 @@ impl Decoded {
 }
 
 impl<const PREFIX: usize> Decoded<pool::Span, PREFIX> {
+    pub fn target(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<crate::request::query::Entries<'_, true>> {
+        crate::request::query::Entries::target(&self.storage, range)
+    }
+
+    pub fn freeze(self) -> Decoded<storage::Bytes, PREFIX> {
+        Decoded {
+            storage: storage::Bytes::new(self.storage.freeze()),
+        }
+    }
+
     /// Consumes the record proof and returns its exclusively owned storage.
     pub fn into_lease(self) -> pool::Span {
         self.storage
@@ -39,6 +52,12 @@ impl<const PREFIX: usize> From<Decoded<pool::Span, PREFIX>> for Shared {
 }
 
 impl<S: AsRef<[u8]>, const PREFIX: usize> Decoded<S, PREFIX> {
+    pub fn borrow(&self) -> Decoded<&[u8], PREFIX> {
+        Decoded {
+            storage: self.storage.as_ref(),
+        }
+    }
+
     pub fn iter(&self) -> Iter<'_> {
         // SAFETY: Finished admits PREFIX bytes; frozen and scoped owners preserve
         // that extent without exposing mutable storage.
@@ -70,9 +89,47 @@ impl<S: AsRef<[u8]>, const PREFIX: usize> Decoded<S, PREFIX> {
     pub fn try_to_owned(&self) -> Result<Vec<Owned>, alloc::Error> {
         let mut fields = Vec::new();
         for field in self.iter() {
-            alloc::try_vacant(&mut fields)?(Owned::try_from(field)?);
+            alloc::try_vacant(&mut fields)?.insert(Owned::try_from(field)?);
         }
         Ok(fields)
+    }
+}
+
+impl<const PREFIX: usize> Decoded<storage::Bytes, PREFIX> {
+    pub fn retain(self) -> Decoded<Shared, PREFIX> {
+        Decoded {
+            storage: self.storage.into(),
+        }
+    }
+}
+
+impl<S: storage::Scope, const PREFIX: usize> storage::Scope for Decoded<S, PREFIX> {
+    type Scoped<'id> = Decoded<S::Scoped<'id>, PREFIX>;
+
+    fn bind<'id>(self, identity: scope::Owner<'id, ()>) -> Self::Scoped<'id> {
+        Decoded {
+            storage: S::bind(self.storage, identity),
+        }
+    }
+
+    fn unbind<'id>(head: Self::Scoped<'id>) -> Self {
+        Decoded {
+            storage: S::unbind(head.storage),
+        }
+    }
+
+    fn source<'req, 'id: 'req>(
+        head: &'req Self::Scoped<'id>,
+    ) -> scope::View<'req, 'id> {
+        S::source(&head.storage)
+    }
+}
+
+impl<'id, S: Into<scope::Owner<'id, Shared>>, const PREFIX: usize>
+    From<Decoded<S, PREFIX>> for scope::Owner<'id, Shared>
+{
+    fn from(head: Decoded<S, PREFIX>) -> Self {
+        head.storage.into()
     }
 }
 
@@ -128,81 +185,30 @@ const _: () = assert!(
 );
 const _: () = assert!(mem::size_of::<Option<Decoded>>() == mem::size_of::<Decoded>());
 
-impl<const PREFIX: usize> storage::Scope for Decoded<pool::Span, PREFIX> {
-    type Scoped<'id> = Decoded<
-        scope::Owner<'id, pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>>,
-        PREFIX,
-    >;
-
-    fn scope<T>(self, use_head: impl for<'id> FnOnce(Self::Scoped<'id>) -> T) -> T {
-        // Freeze before issuing an identity; a scoped or shared owner cannot
-        // recover the mutable lease through the unscoped consuming boundary.
-        scope::Owner::with(self.storage.freeze(), |storage| {
-            use_head(Decoded { storage })
-        })
-    }
-}
-
-impl<'id, const PREFIX: usize>
-    Decoded<
-        scope::Owner<'id, pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>>,
-        PREFIX,
-    >
-{
-    pub fn view(&self) -> scope::View<'_, 'id> {
-        self.storage.view()
-    }
-}
-
-impl<'id, const PREFIX: usize>
-    From<
-        Decoded<
-            scope::Owner<'id, pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>>,
-            PREFIX,
-        >,
-    > for scope::Owner<'id, Shared>
-{
-    fn from(
-        head: Decoded<
-            scope::Owner<'id, pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>>,
-            PREFIX,
-        >,
-    ) -> Self {
-        head.storage.into_shared()
-    }
+pub struct Record<'a> {
+    output: edit::Edit<'a, { Prefix::LEN }>,
 }
 
 impl<const PREFIX: usize> storage::Writer<Decoded<pool::Span, PREFIX>> {
-    /// Commits a field after its producer supplies the name boundary.
-    pub fn try_write<E>(
-        &mut self,
-        write: impl FnOnce(&mut spans::Writer<'_, '_>) -> Result<usize, E>,
-    ) -> Result<(), E>
-    where
-        E: From<Error>,
-    {
-        self.try_write_as(crate::field::Indexing::Allowed, write)
+    pub fn try_field(&mut self) -> Result<Record<'_>, Error> {
+        let output =
+            edit::Edit::try_new(self.lease.spare(), &[0; Prefix::LEN]).map_err(Error::Write)?;
+        Ok(Record { output })
+    }
+}
+
+impl<'a> Record<'a> {
+    pub fn payload(&mut self) -> spans::Writer<'_, 'a> {
+        self.output.bounded()
     }
 
-    pub fn try_write_as<E>(
-        &mut self,
-        indexing: crate::field::Indexing,
-        write: impl FnOnce(&mut spans::Writer<'_, '_>) -> Result<usize, E>,
-    ) -> Result<(), E>
-    where
-        E: From<Error>,
-    {
-        let mut output =
-            edit::Edit::try_new(self.lease.spare(), &[0; Prefix::LEN]).map_err(Error::Write)?;
-        let mut payload = output.bounded();
-        let name = write(&mut payload)?;
-        payload.commit();
-        let payload = output.len() - Prefix::LEN;
+    pub fn finish(mut self, name: usize, indexing: crate::field::Indexing) -> Result<(), Error> {
+        let payload = self.output.len() - Prefix::LEN;
         let value = payload
             .checked_sub(name)
             .ok_or(Error::Layout([0, name, payload]))?;
-        *output.prefix() = Prefix::try_new(name, value, indexing)?.to_bytes();
-        output.commit();
+        *self.output.prefix() = Prefix::try_new(name, value, indexing)?.to_bytes();
+        self.output.commit();
         Ok(())
     }
 }

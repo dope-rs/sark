@@ -1,46 +1,34 @@
-use dope::{core::io::transfer, manifold::client::session::codec};
-use o3::{
-    buffer,
-    buffer::{
-        hold,
-        hold::scope::Bound,
-        resident,
-        storage::Owned,
-        write::consume::{self, scope},
-    },
+use dope::{
+    core::driver::route::Identity,
+    manifold::client::session::{codec, turns},
+};
+use o3::buffer::{
+    self, hold, hold::scope::Bound, pool, resident, storage::Owned, write::consume,
 };
 use sark_http::h1::codec::decode::{chunks, trailer};
 
-use crate::protocol::{
-    Error,
-    codec::{
-        output::{self, Completion, Output},
-        pending,
-        prepared::{Item, More, Stage},
-        retain,
-        state::Framing,
-    },
-    response,
+use crate::{
+    exchange::Reuse,
+    protocol::{Error, response},
+    session::{Connector, Kind, route::Route},
+};
+use super::{
+    State,
+    output::{self, Completion},
+    pending,
+    raw::{Current, Delivery, more},
+    retain,
+    state::Framing,
 };
 
-/// Transfer-decoding state for one chunked response body.
 pub(super) struct Chunks<'d> {
-    pub(super) decoder: Decoding<'d>,
-    pub(super) pending: pending::Pending<'d>,
+    decoder: Decoding<'d>,
+    pending: pending::Pending<'d>,
 }
 
-pub(super) enum Decoding<'d> {
+enum Decoding<'d> {
     Body(chunks::Decoder),
     Trailers(trailer::State<'d>),
-}
-
-type End<'id> = scope::End<'id, { transfer::MAX_BYTES as u32 }>;
-
-enum BodyStep<'id, 'input, 'd, R: buffer::Cursor + 'input> {
-    More(Option<End<'id>>),
-    Trailers(trailer::Pending<'input>, End<'id>),
-    Chunk(&'input [u8], End<'id>),
-    Done(Option<Bound<'input, 'd, R>>, End<'id>),
 }
 
 impl<'d> Chunks<'d> {
@@ -51,151 +39,17 @@ impl<'d> Chunks<'d> {
         }
     }
 
-    pub(super) fn prepare<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        self,
-        framing: &mut Framing<'d>,
-        buf: &codec::Input<'id, 'input, 'd, R>,
-    ) -> Result<Stage<'id, 'input, 'd, R>, Error> {
-        let Self { decoder, pending } = self;
-        let stage = match decoder {
-            Decoding::Body(decoder) => Self::body(decoder, pending, framing, buf),
-            Decoding::Trailers(state) => Self::trailers(state, pending, framing, buf),
-        }?;
-        *framing = Framing::Failed;
-        Ok(stage)
-    }
-
-    fn body<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        mut decoder: chunks::Decoder,
-        pending: pending::Pending<'d>,
-        framing: &mut Framing<'d>,
-        buf: &codec::Input<'id, 'input, 'd, R>,
-    ) -> Result<Stage<'id, 'input, 'd, R>, Error> {
-        let mark = decoder;
-        let step = (|| {
-            let plan = decoder
-                .decode_max(buf.as_slice(), output::DATA_LIMIT)
-                .map_err(Error::Chunk)?;
-            let event = match plan.into_trailer() {
-                Ok(trailer) => {
-                    let consumed = buf.try_consumed(trailer.consumed()).map_err(Error::Input)?;
-                    return Ok(BodyStep::Trailers(trailer, consumed));
-                }
-                Err(plan) => plan.commit(&mut decoder),
-            };
-            match event {
-                chunks::Event::NeedMore(consumed) => {
-                    let consumed = consumed
-                        .map(|count| buf.try_consumed(count))
-                        .transpose()
-                        .map_err(Error::Input)?;
-                    Ok(BodyStep::More(consumed))
-                }
-                chunks::Event::Chunk {
-                    consumed, bytes, ..
-                } => {
-                    let consumed = buf.try_consumed(consumed).map_err(Error::Input)?;
-                    Ok(BodyStep::Chunk(bytes, consumed))
-                }
-                chunks::Event::Done { consumed, fields } => {
-                    let consumed = buf.try_consumed(consumed).map_err(Error::Input)?;
-                    let section = fields.section();
-                    let fields = if section.is_empty() {
-                        None
-                    } else {
-                        let start = section.as_ptr().addr() - buf.as_ptr().addr();
-                        Some(
-                            buf.try_plan(start..start + section.len())
-                                .map_err(Error::Range)?
-                                .bind(retain::RESPONSE),
-                        )
-                    };
-                    Ok(BodyStep::Done(fields, consumed))
-                }
-            }
-        })();
-        let state = Self {
-            decoder: Decoding::Body(mark),
-            pending,
-        };
-        let step = match step {
-            Ok(step) => step,
-            Err(error) => {
-                *framing = Framing::Chunked(state);
-                return Err(error);
-            }
-        };
-        Ok(match step {
-            BodyStep::More(consumed) => Stage::More(More::Ready(
-                Self {
-                    decoder: Decoding::Body(decoder),
-                    ..state
-                },
-                consumed,
-            )),
-            BodyStep::Trailers(trailer, consumed) => Stage::More(More::Store {
-                chunks: state,
-                trailer,
-                consumed,
-            }),
-            BodyStep::Chunk(bytes, consumed) => {
-                Stage::Item(Item::chunk(state, decoder, bytes, consumed, framing, buf)?)
-            }
-            BodyStep::Done(fields, consumed) => Stage::Item(Item::Complete {
-                fields,
-                chunks: state,
-                consumed,
-            }),
-        })
-    }
-
-    fn trailers<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        state: trailer::State<'d>,
-        pending: pending::Pending<'d>,
-        framing: &mut Framing<'d>,
-        buf: &codec::Input<'id, 'input, 'd, R>,
-    ) -> Result<Stage<'id, 'input, 'd, R>, Error> {
-        let plan = match state.prepare(buf.as_slice()) {
-            Ok(plan) => plan,
-            Err(rejected) => {
-                let (state, error) = rejected.into_parts();
-                *framing = Framing::Chunked(Self {
-                    decoder: Decoding::Trailers(state),
-                    pending,
-                });
-                return Err(Error::Trailer(error));
-            }
-        };
-        let plan = match plan.try_map(|count| buf.try_consumed(count)) {
-            Ok(plan) => plan,
-            Err(rejected) => {
-                let (state, error) = rejected.into_parts();
-                *framing = Framing::Chunked(Self {
-                    decoder: Decoding::Trailers(state),
-                    pending,
-                });
-                return Err(Error::Input(error));
-            }
-        };
-        Ok(match plan.split() {
-            Ok(plan) => Stage::Item(Item::Append { plan, pending }),
-            Err(plan) => Stage::More(More::Append { plan, pending }),
-        })
-    }
-
-    pub(super) fn grow<P>(
+    fn grow<T>(
         budget: resident::Budget<'d>,
-        plan: &mut trailer::Plan<'_, 'd, P>,
+        plan: &mut trailer::Plan<'_, 'd, T>,
         error: consume::Error,
     ) -> Result<(), Error> {
         let (required, _) = error.into_parts();
         let owner = Self::allocate(budget, plan.len() + required.get(), usize::MAX)?;
-        plan.try_grow(owner)
-            .map_err(|rejected| Error::TrailerStore(rejected.discard()))
+        plan.try_grow(owner).map_err(|rejected| Error::TrailerStore(rejected.discard()))
     }
 
-    /// Bounds retained capacity after the final empty line is removed.
-    pub(super) fn allocate(
+    fn allocate(
         budget: resident::Budget<'d>,
         required: usize,
         maximum: usize,
@@ -213,13 +67,319 @@ impl<'d> Chunks<'d> {
         Owned::try_allocate(&budget, capacity)
             .map_err(|error| Error::Retention(hold::Error::Resident(error)))
     }
+}
 
-    pub(super) fn complete(
-        data: Option<resident::Shared<'d>>,
-        fields: Option<response::Fields<resident::Shared<'d>>>,
-    ) -> Output<'d> {
-        let data = data.map(|data| Ok(response::Event::Data(response::Data::from_owner(data))));
-        let trailer = fields.map(|fields| Ok(response::Event::Trailers(fields)));
-        Output::events([data, trailer], Completion::Complete)
+impl<'s, 'd: 's, ID: Identity + 's, P, O>
+    Connector<'s, ID, P, O>
+where
+    P: Kind<'d, ID>,
+    P::Tag: 's,
+    P::State: 's,
+{
+    pub(super) fn chunks<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+        &self,
+        current: &mut Option<Current<'s, 'd, ID, P>>,
+        state: &mut State<'d>,
+        ctx: &mut turns::Context<'_, 'd, Reuse, pool::Cursor, ID>,
+        chunks: Chunks<'d>,
+        input: &codec::Input<'id, 'input, 'd, R>,
+    ) -> Result<codec::Parse<'id, Delivery<'s, 'd, ID, P>>, Delivery<'s, 'd, ID, P>>
+    where
+        P: Route<'d, ID>,
+    {
+        let Chunks {
+            decoder,
+            mut pending,
+        } = chunks;
+        match decoder {
+            Decoding::Body(mut decoder) => {
+                let mark = decoder;
+                let plan = match decoder.decode_max(input.as_slice(), output::DATA_LIMIT) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        state.framing = Framing::Chunked(Chunks {
+                            decoder: Decoding::Body(mark),
+                            pending,
+                        });
+                        return Err(self.failure(current, state, ctx, Error::Chunk(error)));
+                    }
+                };
+                let event = match plan.into_trailer() {
+                    Ok(trailer) => {
+                        let consumed = match input.try_consumed(trailer.consumed()) {
+                            Ok(consumed) => consumed,
+                            Err(error) => {
+                                state.framing = Framing::Chunked(Chunks {
+                                    decoder: Decoding::Body(mark),
+                                    pending,
+                                });
+                                return Err(self.failure(current, state, ctx, Error::Input(error)));
+                            }
+                        };
+                        state.framing = Framing::Failed;
+                        let owner = match Chunks::allocate(state.budget, trailer.len(), trailer::Pending::CAPACITY) {
+                            Ok(owner) => owner,
+                            Err(error) => {
+                                state.framing = Framing::Chunked(Chunks {
+                                    decoder: Decoding::Body(mark),
+                                    pending,
+                                });
+                                return Err(self.failure(current, state, ctx, error));
+                            }
+                        };
+                        let trailers = match trailer.try_store(owner) {
+                            Ok(trailers) => trailers,
+                            Err(rejected) => {
+                                let error = Error::TrailerStore(rejected.discard());
+                                state.framing = Framing::Chunked(Chunks {
+                                    decoder: Decoding::Body(mark),
+                                    pending,
+                                });
+                                return Err(self.failure(current, state, ctx, error));
+                            }
+                        };
+                        state.framing = Framing::Chunked(Chunks {
+                            decoder: Decoding::Trailers(trailers),
+                            pending,
+                        });
+                        return Ok(more(input, Some(consumed)));
+                    }
+                    Err(plan) => plan.commit(&mut decoder),
+                };
+                match event {
+                    chunks::Event::NeedMore(consumed) => {
+                        let consumed = match consumed.map(|count| input.try_consumed(count)).transpose() {
+                            Ok(consumed) => consumed,
+                            Err(error) => {
+                                state.framing = Framing::Chunked(Chunks {
+                                    decoder: Decoding::Body(mark),
+                                    pending,
+                                });
+                                return Err(self.failure(current, state, ctx, Error::Input(error)));
+                            }
+                        };
+                        state.framing = Framing::Chunked(Chunks {
+                            decoder: Decoding::Body(decoder),
+                            pending,
+                        });
+                        Ok(more(input, consumed))
+                    }
+                    chunks::Event::Chunk { consumed, bytes, .. } => {
+                        let consumed = match input.try_consumed(consumed) {
+                            Ok(consumed) => consumed,
+                            Err(error) => {
+                                state.framing = Framing::Chunked(Chunks {
+                                    decoder: Decoding::Body(mark),
+                                    pending,
+                                });
+                                return Err(self.failure(current, state, ctx, Error::Input(error)));
+                            }
+                        };
+                        let count = if pending.is_empty() && bytes.len() == output::DATA_LIMIT {
+                            0
+                        } else {
+                            bytes.len().min(pending.remaining())
+                        };
+                        let (copied, tail) = bytes.split_at(count);
+                        let tail = if tail.is_empty() {
+                            None
+                        } else {
+                            let start = tail.as_ptr().addr() - input.as_ptr().addr();
+                            match input.try_plan(start..start + tail.len()) {
+                                Ok(tail) => Some(tail.bind(retain::RESPONSE)),
+                                Err(error) => {
+                                    state.framing = Framing::Chunked(Chunks {
+                                        decoder: Decoding::Body(mark),
+                                        pending,
+                                    });
+                                    return Err(self.failure(current, state, ctx, Error::Range(error)));
+                                }
+                            }
+                        };
+                        state.framing = Framing::Failed;
+                        let retained = match tail.map(Bound::try_into).transpose() {
+                            Ok(retained) => retained,
+                            Err(error) => {
+                                state.framing = Framing::Chunked(Chunks {
+                                    decoder: Decoding::Body(mark),
+                                    pending,
+                                });
+                                return Err(self.failure(current, state, ctx, Error::Retention(error)));
+                            }
+                        };
+                        if !copied.is_empty()
+                            && let Err(error) = pending.extend(state.budget, copied)
+                        {
+                            state.framing = Framing::Chunked(Chunks {
+                                decoder: Decoding::Body(mark),
+                                pending,
+                            });
+                            drop(retained);
+                            return Err(self.failure(current, state, ctx, error));
+                        }
+                        let first = pending.take_full();
+                        state.framing = Framing::Chunked(Chunks {
+                            decoder: Decoding::Body(decoder),
+                            pending,
+                        });
+                        let events = [first, retained].map(|data| {
+                            data.map(|data| Ok(response::Event::Data(response::Data::from_owner(data))))
+                        });
+                        Ok(codec::Parse::Item {
+                            head: self.events(current, ctx, events, Completion::Pending),
+                            consumed,
+                        })
+                    }
+                    chunks::Event::Done { consumed, fields } => {
+                        let consumed = match input.try_consumed(consumed) {
+                            Ok(consumed) => consumed,
+                            Err(error) => {
+                                state.framing = Framing::Chunked(Chunks {
+                                    decoder: Decoding::Body(mark),
+                                    pending,
+                                });
+                                return Err(self.failure(current, state, ctx, Error::Input(error)));
+                            }
+                        };
+                        let section = fields.section();
+                        let fields = if section.is_empty() {
+                            None
+                        } else {
+                            let start = section.as_ptr().addr() - input.as_ptr().addr();
+                            match input.try_plan(start..start + section.len()) {
+                                Ok(fields) => Some(fields.bind(retain::RESPONSE)),
+                                Err(error) => {
+                                    state.framing = Framing::Chunked(Chunks {
+                                        decoder: Decoding::Body(mark),
+                                        pending,
+                                    });
+                                    return Err(self.failure(current, state, ctx, Error::Range(error)));
+                                }
+                            }
+                        };
+                        state.framing = Framing::Failed;
+                        let fields = match fields.map(Bound::try_into).transpose() {
+                            Ok(fields) => fields.map(response::Fields::admit),
+                            Err(error) => {
+                                state.framing = Framing::Chunked(Chunks {
+                                    decoder: Decoding::Body(mark),
+                                    pending,
+                                });
+                                return Err(self.failure(current, state, ctx, Error::Retention(error)));
+                            }
+                        };
+                        let data = match pending.finish() {
+                            Ok(data) => data,
+                            Err(error) => {
+                                drop(fields);
+                                drop(pending);
+                                return Err(self.failure(current, state, ctx, error));
+                            }
+                        };
+                        state.framing = Framing::Head;
+                        let events = [
+                            data.map(|data| Ok(response::Event::Data(response::Data::from_owner(data)))),
+                            fields.map(|fields| Ok(response::Event::Trailers(fields))),
+                        ];
+                        Ok(codec::Parse::Item {
+                            head: self.events(current, ctx, events, Completion::Complete),
+                            consumed,
+                        })
+                    }
+                }
+            }
+            Decoding::Trailers(trailers) => {
+                let plan = match trailers.prepare(input.as_slice()) {
+                    Ok(plan) => plan,
+                    Err(rejected) => {
+                        let (trailers, error) = rejected.into_parts();
+                        state.framing = Framing::Chunked(Chunks {
+                            decoder: Decoding::Trailers(trailers),
+                            pending,
+                        });
+                        return Err(self.failure(current, state, ctx, Error::Trailer(error)));
+                    }
+                };
+                match plan.split() {
+                    Err((mut plan, count)) => {
+                        let consumed = match count.map(|count| input.try_consumed(count)).transpose() {
+                            Ok(consumed) => consumed,
+                            Err(error) => {
+                                state.framing = Framing::Chunked(Chunks {
+                                    decoder: Decoding::Trailers(plan.cancel()),
+                                    pending,
+                                });
+                                return Err(self.failure(current, state, ctx, Error::Input(error)));
+                            }
+                        };
+                        state.framing = Framing::Failed;
+                        loop {
+                            match plan.try_append() {
+                                Ok(()) => {
+                                    state.framing = Framing::Chunked(Chunks {
+                                        decoder: Decoding::Trailers(plan.cancel()), pending,
+                                    });
+                                    return Ok(more(input, consumed));
+                                }
+                                Err(error) => if let Err(error) = Chunks::grow(state.budget, &mut plan, error) {
+                                    state.framing = Framing::Chunked(Chunks {
+                                        decoder: Decoding::Trailers(plan.cancel()), pending,
+                                    });
+                                    return Err(self.failure(current, state, ctx, error));
+                                },
+                            }
+                        }
+                    }
+                    Ok((mut plan, count)) => {
+                        let consumed = match input.try_consumed(count) {
+                            Ok(consumed) => consumed,
+                            Err(error) => {
+                                state.framing = Framing::Chunked(Chunks {
+                                    decoder: Decoding::Trailers(plan.cancel()),
+                                    pending,
+                                });
+                                return Err(self.failure(current, state, ctx, Error::Input(error)));
+                            }
+                        };
+                        state.framing = Framing::Failed;
+                        loop {
+                            let error = match plan.try_append() {
+                                Ok(append) => match pending.finish() {
+                                    Ok(data) => {
+                                        let owner = append.commit().into_owner();
+                                        let fields = (!owner.is_empty()).then(|| response::Fields::admit(owner.freeze()));
+                                        state.framing = Framing::Head;
+                                        let events = [
+                                            data.map(|data| Ok(response::Event::Data(response::Data::from_owner(data)))),
+                                            fields.map(|fields| Ok(response::Event::Trailers(fields))),
+                                        ];
+                                        return Ok(codec::Parse::Item {
+                                            head: self.events(current, ctx, events, Completion::Complete),
+                                            consumed,
+                                        });
+                                    }
+                                    Err(error) => {
+                                        plan = append.cancel();
+                                        error
+                                    }
+                                },
+                                Err(rejected) => {
+                                    let (retained, error) = rejected.into_parts();
+                                    plan = retained;
+                                    match Chunks::grow(state.budget, &mut plan, error) {
+                                        Ok(()) => continue,
+                                        Err(error) => error,
+                                    }
+                                }
+                            };
+                            state.framing = Framing::Chunked(Chunks {
+                                decoder: Decoding::Trailers(plan.cancel()), pending,
+                            });
+                            return Err(self.failure(current, state, ctx, error));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

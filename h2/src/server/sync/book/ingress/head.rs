@@ -1,9 +1,10 @@
-use std::ops::ControlFlow;
+use std::{mem::{self, MaybeUninit}, ops::ControlFlow};
 
-use o3::buffer::hold::evidence::Off;
+use o3::{mem::slot};
 use sark_core::{
-    decode::{self, exec, request, state},
-    manifold::{schedule::typed, stream::Boundary},
+    decode::{self, request, state},
+    life,
+    manifold::{schedule, stream::Boundary, task::response::State},
 };
 use sark_http::{
     field::metadata::section::{
@@ -11,20 +12,18 @@ use sark_http::{
         state::{RetainedHead, Selected},
     },
     payload::response::status::Code,
-    request::body::Ref,
 };
 
 use crate::{
-    conn::{self, event},
+    conn,
     frame::numbers,
     server::{
         self, payload,
-        payload::Buffer,
-        response,
-        state::exchange::{Accepted, Deferred, Rejected, Routed, Sync, admit},
+        response::{self, Count, Encoder, Head},
+        state::exchange::{Accepted, Deferred, Routed, receive},
         sync::{
             self,
-            book::{self, Control, Delayed, driver::Driver, ingress::Ingress, phase::Phase},
+            book::{self, Delayed, driver::Driver, ingress::Ingress, phase::{Phase, Vacancy}},
         },
     },
     stream,
@@ -33,117 +32,134 @@ use crate::{
 type Retained<P> = RetainedHead<<P as section::Policy>::Block, Selected<P>>;
 
 pub(in crate::server::sync) trait Begin<'d, R>:
-    request::Selection<R::Prepared>
+    request::Selection
 where
-    R: decode::Decode<Prepared: request::Synchronous, Head: request::Head<Start = Self>>,
+    R: decode::Decode<'d, Prepared: request::Synchronous<'d>, Head: request::Head<'d, Start = Self>>,
 {
-    fn begin(
+    fn begin<O: Copy>(
         self,
         ingress: &mut Ingress<'_, 'd, R>,
         router: &R,
         stream: stream::Key,
         limits: server::Config,
-        report: &mut impl FnMut(conn::Error),
+        owner: O,
+        report: &mut impl crate::server::app::Diagnostic<std::convert::Infallible, O>,
     );
 
-    fn resume<B, D: FnMut(conn::Error)>(
-        driver: &mut Driver<'_, 'd, R, B, D>,
+    fn resume<B, O: Copy, D: crate::server::app::Diagnostic<std::convert::Infallible, O>>(
+        driver: &mut Driver<'_, 'd, R, B, O, D>,
+        vacant: Vacancy<'_, 'd, R>,
         stream: stream::Key,
         routed: Delayed<'d, R>,
-    ) -> Control<'d, R>;
+    ) -> schedule::ControlTurn<conn::DataBlock>;
 }
 
 impl<'a, 'd: 'a, R> Ingress<'a, 'd, R>
 where
-    R: decode::Decode,
-    R::Prepared: request::Synchronous,
-    <<R::Head as request::Head>::Start as request::Selection<R::Prepared>>::Deferred<
-        Routed<'d, R::Prepared, R::Routes>,
-    >: Deferred<'d, R::Prepared, R::Routes>,
+    R: decode::Decode<'d>,
+    R::Prepared: request::Synchronous<'d>,
+    <<R::Head as request::Head<'d>>::Start as request::Selection>::Deferred<
+        Routed<'d, R>,
+    >: Deferred<'d, R>,
 {
     fn try_route(
         &mut self,
         stream: stream::Key,
-        route: Routed<'d, R::Prepared, R::Routes>,
-    ) -> Result<(), Routed<'d, R::Prepared, R::Routes>>
+        route: Routed<'d, R>,
+    ) -> Result<(), Routed<'d, R>>
     where
-        <R::Head as request::Head>::Start: request::Selection<
-                R::Prepared,
-                Deferred<Routed<'d, R::Prepared, R::Routes>> = Routed<'d, R::Prepared, R::Routes>,
-            >,
+        <R::Head as request::Head<'d>>::Start: request::Selection<Deferred<Routed<'d, R>> = Routed<'d, R>>,
     {
         let Some(slot) = self.book.runtime.vacant(stream) else {
             return Err(route);
         };
-        slot.insert(typed::Next::Control(
-            Phase::Routed(route),
-            Some(crate::conn::DataBlock::Egress),
-        ));
+        slot.insert(Phase::Routed(route), Some(conn::DataBlock::Egress));
         Ok(())
     }
 
-    fn guard(
+    fn guard<O: Copy>(
         &mut self,
         router: &R,
         stream: stream::Key,
-        routed: request::Guarded<<R::Routes as state::Family<R::Prepared>>::State<state::Routed>>,
-        report: &mut impl FnMut(conn::Error),
-    ) -> Option<request::Body<request::Admitted<exec::Sync, R::Prepared, Buffer<'d>>>>
+        routed: request::Guarded<R::Guarded<state::Routed>>,
+        owner: O,
+        report: &mut impl crate::server::app::Diagnostic<std::convert::Infallible, O>,
+    ) -> Option<request::Body<crate::server::state::exchange::Buffered<'d, R::Prepared>>>
     where
-        R: decode::Guarded,
+        R: decode::Guarded<'d>,
     {
-        let encoder = response::Encoder::new(self.connection, stream, Ref::from_slice(&[]));
-        match admit::run::<R, _, Off, event::Ignore, _>(router, routed, encoder) {
-            Ok(ControlFlow::Continue(plan)) => Some(Sync::new(plan).take()),
-            Ok(ControlFlow::Break((reject, input))) => {
-                // SAFETY: this newly rejected head has not charged any DATA.
-                if let Err(error) = unsafe { book::raw::discard(input, &mut self.book.credit) } {
-                    if let ControlFlow::Break(head) = reject {
-                        head.discard(self.connection);
+        // A fresh guard can finish empty even when Book has no free slot.
+        // The original late admission therefore retains one local destination.
+        let mut storage = MaybeUninit::<Head<'d>>::uninit();
+        let next = 'admission: {
+            let writer = Encoder::<_, _, life::mode::Disabled, _, _>::new(
+                self.connection, stream, slot::Vacant::new(&mut storage),
+                State::Complete(life::Outcome::Rejected), Count::Pending, (), (),
+            );
+            let (reply, input) =
+                match router.try_admit::<_, _, Accepted<'d>>(routed, writer) {
+                    ControlFlow::Continue(plan) => break 'admission Ok(Some(receive::<R::Prepared>(plan))),
+                    ControlFlow::Break((reply, input)) => (reply, input),
+                };
+            let reply = match reply {
+                Ok((staged, head)) =>
+                    match staged.connection.streams().headers().try_commit(stream) {
+                        Ok(progress) => Ok((staged, head, progress)),
+                        Err(error) => {
+                            drop(head);
+                            drop(staged);
+                            Err((sync::response(dope::core::BranchError::First(error), owner, report), stream))
+                        }
+                    },
+                Err((error, failed)) => Err((sync::response(error, owner, report), failed)),
+            };
+            // Release rejected input after guard/header commit and before late admission.
+            if let Err(error) = unsafe { book::raw::discard(input, &mut self.book.credit) } {
+                if let Ok((staged, head, progress)) = reply {
+                    match progress {
+                        ControlFlow::Break(_) => drop(staged),
+                        ControlFlow::Continue(()) => mem::forget(staged),
                     }
-                    self.reset(stream, error.code());
-                    return None;
+                    drop(head);
                 }
-                match reject {
-                    ControlFlow::Break(head) => {
-                        let Some(slot) = self.book.runtime.vacant(stream) else {
-                            head.discard(self.connection);
-                            self.reset(stream, numbers::ErrorCode::EnhanceYourCalm);
-                            return None;
-                        };
-                        slot.insert(typed::Next::Control(
-                            Phase::Head(head),
-                            Some(crate::conn::DataBlock::Egress),
-                        ));
-                    }
-                    ControlFlow::Continue(receipt) => {
-                        if let Some(send) = receipt.into_pending()
-                            && let Err(failure) = self
-                                .book
-                                .runtime
-                                .try_insert(stream, typed::Next::Data(send, None))
-                        {
-                            self.reject(failure);
+                break 'admission Err(dope::core::BranchError::First((error.code(), stream)));
+            }
+            match reply {
+                Ok((staged, head, ControlFlow::Break(_))) => {
+                    let Some(slot) = self.book.runtime.vacant(stream) else {
+                        drop(staged);
+                        drop(head);
+                        break 'admission Err(dope::core::BranchError::First((numbers::ErrorCode::EnhanceYourCalm, stream)));
+                    };
+                    slot.insert(Phase::Head(head.into_inner()), Some(conn::DataBlock::Egress));
+                    mem::forget(staged);
+                }
+                Ok((staged, head, ControlFlow::Continue(()))) => {
+                    mem::forget(staged);
+                    if head.pending.is_empty() {
+                        drop(head);
+                    } else {
+                        let pending = response::raw::into_pending(head);
+                        if let Err(failure) = self.book.runtime.try_insert(
+                            stream, Phase::Body(pending), schedule::Activation::data(None),
+                        ) {
+                            break 'admission Err(dope::core::BranchError::Second(failure));
                         }
                     }
                 }
-                None
+                Err(error) => break 'admission Err(dope::core::BranchError::First(error)),
             }
-            Err((error, failed, input)) => {
-                let error = sync::response(error, report);
-                // SAFETY: this failed fresh head has not charged any DATA.
-                let error = match unsafe { book::raw::discard(input, &mut self.book.credit) } {
-                    Ok(()) => error,
-                    Err(error) => error.code(),
-                };
-                self.reset(failed, error);
-                None
-            }
+            Ok(None)
+        };
+        match next {
+            Ok(input) => input,
+            Err(dope::core::BranchError::First((error, failed))) => { self.reset(failed, error); None }
+            Err(dope::core::BranchError::Second(failure)) => { self.reject(failure); None }
         }
     }
 
     fn status(&mut self, stream: stream::Key, status: Code, limits: server::Config) {
-        let phase = Phase::Status(response::Status::new(status));
+        let phase = Phase::Status(status);
         self.admit(stream, phase, limits);
     }
 
@@ -154,7 +170,7 @@ where
         head: Retained<R::Plan>,
         boundary: Boundary,
         limits: server::Config,
-    ) -> Option<<R::Head as request::Head>::Start> {
+    ) -> Option<<R::Head as request::Head<'d>>::Start> {
         let head = match router.try_head(head) {
             Ok(head) => head,
             Err(error) => {
@@ -175,7 +191,7 @@ where
     fn store(
         &mut self,
         stream: stream::Key,
-        body: request::Body<request::Admitted<exec::Sync, R::Prepared, Buffer<'d>>>,
+        body: request::Body<crate::server::state::exchange::Buffered<'d, R::Prepared>>,
         limits: server::Config,
     ) {
         match body {
@@ -190,7 +206,7 @@ where
                 if let Err(input) = self.try_receive(stream, input) {
                     // SAFETY: failed initial insertion returns this uncharged body.
                     let error = match unsafe {
-                        book::raw::discard(Rejected::Body(input.into_body()), &mut self.book.credit)
+                        book::raw::discard_buffered(input, &mut self.book.credit)
                     } {
                         Ok(()) => numbers::ErrorCode::EnhanceYourCalm,
                         Err(error) => error.code(),
@@ -204,37 +220,35 @@ where
     fn plain<T>(&mut self, stream: stream::Key, request: request::Plain<T>, limits: server::Config)
     where
         T:
-            state::Admission<
-                    Accepted<'d>,
-                    Output = <<R::Prepared as request::Prepared>::Family as state::Family<
+            state::Admission<'d, R::Prepared, Accepted<'d>,
+                    Output = <<R::Prepared as request::Prepared<'d>>::Family as state::Family<'d, 
                         R::Prepared,
                     >>::State<Accepted<'d>>,
                 >,
     {
-        let admitted = state::Admission::<Accepted<'d>>::admit(request.into_state());
-        self.store(stream, Sync::new(admitted).take(), limits)
+        let admitted = state::Admission::<'d, R::Prepared, Accepted<'d>>::admit(request.into_state());
+        self.store(stream, receive::<R::Prepared>(admitted), limits)
     }
 
-    fn checked(
+    fn checked<O: Copy>(
         &mut self,
         router: &R,
         stream: stream::Key,
-        request: request::Guarded<<R::Routes as state::Family<R::Prepared>>::State<state::Routed>>,
+        request: request::Guarded<R::Guarded<state::Routed>>,
         limits: server::Config,
-        report: &mut impl FnMut(conn::Error),
+        owner: O,
+        report: &mut impl crate::server::app::Diagnostic<std::convert::Infallible, O>,
     ) where
-        R: decode::Guarded,
-        <R::Head as request::Head>::Start: request::Selection<
-                R::Prepared,
-                Deferred<Routed<'d, R::Prepared, R::Routes>> = Routed<'d, R::Prepared, R::Routes>,
-            >,
+        R: decode::Guarded<'d>,
+        <R::Head as request::Head<'d>>::Start: request::Selection<Deferred<Routed<'d, R>> = Routed<'d, R>>,
     {
         if self.connection.output().len() >= limits.max_outbound_bytes
             || !self.connection.streams().headers().is_ready()
         {
-            if let Err(input) = self.try_route(stream, Routed::new(request)) {
+            let request = request::Guarded::new(R::defer_guarded::<Accepted<'d>>(request.into_state()));
+            if let Err(input) = self.try_route(stream, request) {
                 // SAFETY: failed initial insertion returns this uncharged route.
-                let error = match unsafe { book::raw::discard_route(input, &mut self.book.credit) }
+                let error = match unsafe { book::raw::discard_route::<R>(input, &mut self.book.credit) }
                 {
                     Ok(()) => numbers::ErrorCode::EnhanceYourCalm,
                     Err(error) => error.code(),
@@ -243,7 +257,7 @@ where
             }
             return;
         }
-        let body = match self.guard(router, stream, request, report) {
+        let body = match self.guard(router, stream, request, owner, report) {
             Some(body) => body,
             None => return,
         };
@@ -253,92 +267,95 @@ where
 
 impl<'d, R, U> Begin<'d, R> for request::Plain<U>
 where
-    R: decode::Decode,
-    R::Head: request::Head<Start = Self>,
-    R::Prepared: request::Synchronous,
-    U: state::Flow<R::Prepared, state::Routed, Family = R::Routes>
-        + state::Admission<
-            Accepted<'d>,
-            Output = <<R::Prepared as request::Prepared>::Family as state::Family<R::Prepared>>::State<Accepted<'d>>,
+    R: decode::Decode<'d>,
+    R::Head: request::Head<'d, Start = Self>,
+    R::Prepared: request::Synchronous<'d>,
+    U: state::Admission<'d, R::Prepared, Accepted<'d>,
+            Output = <<R::Prepared as request::Prepared<'d>>::Family as state::Family<'d, R::Prepared>>::State<Accepted<'d>>,
         >,
 {
-    fn begin(
+    fn begin<O: Copy>(
         self,
         ingress: &mut Ingress<'_, 'd, R>,
         _: &R,
         stream: stream::Key,
         limits: server::Config,
-        _: &mut impl FnMut(conn::Error),
+        _: O,
+        _: &mut impl crate::server::app::Diagnostic<std::convert::Infallible, O>,
     ) {
         ingress.plain(stream, self, limits);
     }
 
-    fn resume<B, D: FnMut(conn::Error)>(
-        _: &mut Driver<'_, 'd, R, B, D>,
+    fn resume<B, O: Copy, D: crate::server::app::Diagnostic<std::convert::Infallible, O>>(
+        _: &mut Driver<'_, 'd, R, B, O, D>,
+        _: Vacancy<'_, 'd, R>,
         _: stream::Key,
         never: Delayed<'d, R>,
-    ) -> Control<'d, R> {
+    ) -> schedule::ControlTurn<conn::DataBlock> {
         match never {}
     }
 }
 
 impl<'d, R> Begin<'d, R>
-    for request::Guarded<<R::Routes as state::Family<R::Prepared>>::State<state::Routed>>
+    for request::Guarded<R::Guarded<state::Routed>>
 where
-    R: decode::Guarded,
-    R::Head: request::Head<Start = Self>,
-    R::Prepared: request::Synchronous,
+    R: decode::Guarded<'d>,
+    R::Head: request::Head<'d, Start = Self>,
+    R::Prepared: request::Synchronous<'d>,
 {
-    fn begin(
+    fn begin<O: Copy>(
         self,
         ingress: &mut Ingress<'_, 'd, R>,
         router: &R,
         stream: stream::Key,
         limits: server::Config,
-        report: &mut impl FnMut(conn::Error),
+        owner: O,
+        report: &mut impl crate::server::app::Diagnostic<std::convert::Infallible, O>,
     ) {
-        ingress.checked(router, stream, self, limits, report);
+        ingress.checked(router, stream, self, limits, owner, report);
     }
 
-    fn resume<B, D: FnMut(conn::Error)>(
-        driver: &mut Driver<'_, 'd, R, B, D>,
+    fn resume<B, O: Copy, D: crate::server::app::Diagnostic<std::convert::Infallible, O>>(
+        driver: &mut Driver<'_, 'd, R, B, O, D>,
+        vacant: Vacancy<'_, 'd, R>,
         stream: stream::Key,
         routed: Delayed<'d, R>,
-    ) -> Control<'d, R> {
-        driver.routed(stream, routed)
+    ) -> schedule::ControlTurn<conn::DataBlock> {
+        driver.routed(vacant, stream, routed)
     }
 }
 
 impl<'d, R, U> Begin<'d, R>
-    for request::Start<U, <R::Routes as state::Family<R::Prepared>>::State<state::Routed>>
+    for request::Start<U, R::Guarded<state::Routed>>
 where
-    R: decode::Guarded,
-    R::Head: request::Head<Start = Self>,
-    R::Prepared: request::Synchronous,
-    U: state::Admission<
-            Accepted<'d>,
-            Output = <<R::Prepared as request::Prepared>::Family as state::Family<R::Prepared>>::State<Accepted<'d>>,
+    R: decode::Guarded<'d>,
+    R::Head: request::Head<'d, Start = Self>,
+    R::Prepared: request::Synchronous<'d>,
+    U: state::Admission<'d, R::Prepared, Accepted<'d>,
+            Output = <<R::Prepared as request::Prepared<'d>>::Family as state::Family<'d, R::Prepared>>::State<Accepted<'d>>,
         >,
 {
-    fn begin(
+    fn begin<O: Copy>(
         self,
         ingress: &mut Ingress<'_, 'd, R>,
         router: &R,
         stream: stream::Key,
         limits: server::Config,
-        report: &mut impl FnMut(conn::Error),
+        owner: O,
+        report: &mut impl crate::server::app::Diagnostic<std::convert::Infallible, O>,
     ) {
         match self {
             request::Start::Plain(request) => ingress.plain(stream, request, limits),
-            request::Start::Guarded(request) => ingress.checked(router, stream, request, limits, report),
+            request::Start::Guarded(request) => ingress.checked(router, stream, request, limits, owner, report),
         }
     }
 
-    fn resume<B, D: FnMut(conn::Error)>(
-        driver: &mut Driver<'_, 'd, R, B, D>,
+    fn resume<B, O: Copy, D: crate::server::app::Diagnostic<std::convert::Infallible, O>>(
+        driver: &mut Driver<'_, 'd, R, B, O, D>,
+        vacant: Vacancy<'_, 'd, R>,
         stream: stream::Key,
         routed: Delayed<'d, R>,
-    ) -> Control<'d, R> {
-        driver.routed(stream, routed)
+    ) -> schedule::ControlTurn<conn::DataBlock> {
+        driver.routed(vacant, stream, routed)
     }
 }

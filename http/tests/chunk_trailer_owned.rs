@@ -1,4 +1,4 @@
-use std::{convert::Infallible, pin::Pin};
+use std::pin::Pin;
 
 use o3::{
     base::cell::region,
@@ -30,15 +30,7 @@ fn growth_keeps_admission() {
             .prepare(b"\r\n\r\nNEXT")
             .ok()
             .expect("admitted suffix");
-        let mut checks = 0;
-        let plan = plan
-            .try_map(|count| {
-                checks += 1;
-                Ok::<_, Infallible>(count)
-            })
-            .ok()
-            .expect("bound input");
-        let plan = plan.split().ok().expect("complete trailer");
+        let (plan, consumed) = plan.split().ok().expect("complete trailer");
         let (mut plan, error) = plan.try_append().err().expect("capacity").into_parts();
         let (required, available) = error.into_parts();
         assert_eq!((required.get(), available), (4, 0));
@@ -47,9 +39,8 @@ fn growth_keeps_admission() {
             .expect("same prefix");
         let plan = plan.try_append().ok().expect("capacity").cancel();
         assert_eq!(plan.len(), 4);
-        let (owner, consumed) = plan.try_append().ok().expect("retained admission").commit();
+        let owner = plan.try_append().ok().expect("retained admission").commit();
         assert_eq!(consumed.get(), 4);
-        assert_eq!(checks, 1);
         assert_eq!(
             owner.fields().collect::<Vec<_>>(),
             [(b"X".as_slice(), b"a".as_slice())]

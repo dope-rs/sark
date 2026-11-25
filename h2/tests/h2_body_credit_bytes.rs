@@ -29,7 +29,9 @@ fn rejects_connection_bytes() {
                 .expect("H2 peer reset"),
             ErrorCode::EnhanceYourCalm,
         );
-    });
+    },
+        |cause| panic!("{cause:?}"),
+    );
 }
 
 #[test]
@@ -109,7 +111,9 @@ fn returns_fragment_owners() {
                 .expect("H2 response body"),
             b"ccdd"
         );
-    });
+    },
+        |cause| panic!("{cause:?}"),
+    );
 }
 
 #[test]
@@ -155,7 +159,9 @@ fn headers_reserve_no_bytes() {
             .try_cancel(key, ErrorCode::Cancel)
             .expect("cancel pending stream");
         client.try_flush(socket).expect("H2 peer flush");
-    });
+    },
+        |cause| panic!("{cause:?}"),
+    );
 }
 
 #[test]
@@ -207,5 +213,7 @@ fn releases_mismatch_budget() {
                 .expect("H2 response body"),
             b"next"
         );
-    });
+    },
+        |cause| panic!("{cause:?}"),
+    );
 }

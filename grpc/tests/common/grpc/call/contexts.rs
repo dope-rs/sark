@@ -22,6 +22,8 @@ impl Drop for Owner {
 
 pub struct Echo;
 
+pub struct NoMessage;
+
 pub struct First;
 
 pub struct FirstOnly<'a>(pub &'a Cell<Vec<(usize, Option<usize>)>>);
@@ -85,6 +87,28 @@ impl UnaryFn<Owner> for Echo {
     ) -> Response<Self::Response> {
         context.calls += 1;
         Response::new(request.body)
+    }
+}
+
+impl UnaryFn for NoMessage {
+    type Response = Vec<u8>;
+    type Codec = Bytes;
+
+    fn unary<'a, S: buffer::raw::Segment + 'a>(
+        &mut self,
+        _: &mut (),
+        _: Request<<Self::Codec as Codec>::Decode<'a, S>>,
+    ) -> Response<Self::Response> {
+        let mut response = Response::empty(Status::ok());
+        response
+            .metadata
+            .push(b"x-initial", b"kept")
+            .expect("initial metadata");
+        response
+            .trailers
+            .push(b"x-trailing", b"kept")
+            .expect("trailing metadata");
+        response
     }
 }
 

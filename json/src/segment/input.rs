@@ -4,7 +4,6 @@ use o3::{
     alloc::{self, BoxUninitExt as _, VecExt as _},
     buffer::{resident, segments, storage},
 };
-use sark_http::payload::{owned, response::Body as _};
 
 use crate::{Error, segment::Push};
 
@@ -62,7 +61,7 @@ impl<'d> Split<'d> {
                 .try_retain()
                 .map_err(Error::Retain)?;
             // SAFETY: new reserved end - next slots; each successful step consumes one.
-            (unsafe { alloc::raw::VecExt::vacancy(&mut self.output.segments) })(Part {
+            (unsafe { alloc::raw::Vacant::new(&mut self.output.segments) }).insert(Part {
                 owner,
                 start: start - self.range.start,
                 end: end - self.range.start,
@@ -81,8 +80,8 @@ pub(super) struct Part<'d> {
 }
 
 impl<'d> Part<'d> {
-    pub(super) fn is_empty(&self) -> bool {
-        self.owner.is_empty()
+    pub(super) fn len(&self) -> usize {
+        self.owner.len()
     }
     /// Byte range this segment covers; contiguous with its neighbours.
     pub(super) fn range(&self) -> ops::Range<usize> {
@@ -91,8 +90,8 @@ impl<'d> Part<'d> {
 
     /// Takes this segment's bytes, leaving it empty. A later walk of the same
     /// segment reports nothing, so releasing twice cannot double count.
-    pub(super) fn take(&mut self) -> usize {
-        mem::take(&mut self.owner).len()
+    pub(super) fn clear(&mut self) {
+        drop(mem::take(&mut self.owner));
     }
 }
 
@@ -138,6 +137,14 @@ impl<'d> Input<'d> {
         self.admitted
     }
 
+    pub(super) fn try_json(owner: storage::Shared) -> crate::Result<Self> {
+        let mut input = Self::new(std::iter::once(owner))?;
+        let part = input.segments.first().ok_or(Error::Invalid)?;
+        crate::Raw::try_new(part.owner.as_slice()).map_err(o3::mem::Rejected::discard)?;
+        input.admitted = true;
+        Ok(input)
+    }
+
     pub(super) fn new<I, O>(owners: I) -> crate::Result<Self>
     where
         I: IntoIterator<Item = O>,
@@ -163,7 +170,7 @@ impl<'d> Input<'d> {
             len = len
                 .checked_add(add)
                 .ok_or(Error::InputLength { current: len, add })?;
-            alloc::try_vacant(&mut segments).map_err(Error::Allocation)?(Part {
+            alloc::try_vacant(&mut segments).map_err(Error::Allocation)?.insert(Part {
                 owner,
                 start,
                 end: len,
@@ -176,17 +183,18 @@ impl<'d> Input<'d> {
         })
     }
 
-    pub(super) fn try_new(owners: owned::Segments<'d>) -> Result<Self, alloc::Error> {
+    pub(super) fn try_new(
+        mut owners: segments::Shape<resident::Shared<'d>>,
+    ) -> Result<Self, alloc::Error> {
         let capacity = owners.count().into_raw() as usize;
         let mut segments: Vec<Part<'d>> = alloc::VecExt::try_new(capacity)?;
         let len = owners.len();
-        let mut owners = owners.into_iter();
         let mut start = 0usize;
-        while let Some(owner) = owners.next() {
-            let owner = resident::Shared::from(owner);
-            let end = len - owners.byte_len();
-            // SAFETY: this sealed owner iterator yields exactly the reserved count.
-            (unsafe { alloc::raw::VecExt::vacancy(&mut segments) })(Part { owner, start, end });
+        while let Some(owner) = owners.pop_front() {
+            // The original shape bounds every disjoint prefix by its admitted total.
+            let end = start.wrapping_add(owner.len());
+            // SAFETY: this same shape transfers exactly the reserved owner count.
+            (unsafe { alloc::raw::Vacant::new(&mut segments) }).insert(Part { owner, start, end });
             start = end;
         }
         Ok(Self {
@@ -219,7 +227,7 @@ impl<'d> Input<'d> {
         match alloc::try_vacant(&mut self.segments) {
             Ok(slot) => {
                 self.len = end;
-                slot(Part { owner, start, end });
+                slot.insert(Part { owner, start, end });
                 Ok(())
             }
             Err(error) => Err(Push::Allocation { error, owner }),

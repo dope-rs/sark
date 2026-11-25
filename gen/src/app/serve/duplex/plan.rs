@@ -51,16 +51,6 @@ impl State {
         }
     }
 
-    pub(in crate::app::serve) fn clock(
-        self,
-        generics: &crate::types::Generics,
-    ) -> proc_macro2::TokenStream {
-        let [v_date] = generics.locals(["date"]);
-        match self {
-            Self::Disabled => quote::quote!(#v_date.as_ref().get_ref()),
-            Self::Enabled => quote::quote!(#v_date.as_ref().get_ref().0),
-        }
-    }
 }
 
 impl Id {
@@ -239,7 +229,7 @@ impl<'spec> Plan<'spec> {
                 #[inline(always)]
                 fn receive(
                     &mut self,
-                    #v_input: #ns_http::payload::owned::Segments<'d>,
+                    #v_input: #ns_http::o3::buffer::segments::Shape<#ns_http::o3::buffer::resident::Shared<'d>>,
                     #v_output: #ns_core::o3::buffer::write::Slice<'_, &mut ::core::primitive::usize>,
                     #v_scratch: &mut ::std::vec::Vec<::core::primitive::u8>,
                 ) -> #ns_core::duplex::Action<'d> {

@@ -3,7 +3,6 @@ use std::ops;
 use dope_quic::wire::{stream::Id, varint};
 use o3::buffer::{resident, segments};
 use sark_core::manifold::stream::Boundary;
-use sark_http::payload::response::Body as _;
 
 use crate::{
     conn::{
@@ -149,12 +148,12 @@ impl<'d> Recv<'d> {
     pub(in crate::conn) fn take_payload(
         &mut self,
         range: ops::Range<usize>,
-        len: usize,
         mode: conn::CreditMode,
         budget: &mut conn::ByteBudget,
-    ) -> Result<(crate::Payload<'d>, usize), conn::Error> {
-        let payload = self.buf.take_payload(range, len)?;
-        let header = len - payload.len();
+    ) -> Result<(segments::Shape<resident::Shared<'d>>, usize), conn::Error> {
+        let header = range.start;
+        let len = range.end;
+        let payload = self.buf.take_payload(range)?;
         budget.release(header)?;
         let release = match (self.credit, mode) {
             (conn::CreditMode::Open, _) => 0,

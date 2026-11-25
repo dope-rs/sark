@@ -9,56 +9,57 @@ use o3::{buffer::resident, depot::queue::resident::Fixed};
 
 use crate::{
     client::{
-        manifold::{channel::Handle, error, handle, ops::send},
-        receive::Unary as _,
+        manifold::{channel::Handle, error, handle},
+        receive::{self, Unary as _},
     },
     metadata,
 };
 
-enum Phase<'app, 'life, 'e, 'd: 'app, P: ?Sized + 'app, ID: Identity> {
-    Starting(queue::Registration<'life, 'd, Fixed<1>>),
+enum Phase<'target, 'app, 'life, 'd: 'app, P: ?Sized + 'app, M, ID: Identity> {
+    Starting {
+        handle: Handle<'app, 'life, 'd, P, ID>,
+        path: &'target [u8],
+        target: Option<&'target [u8]>,
+        metadata: &'target metadata::Metadata,
+        message: &'target M,
+        lease: queue::Registration<'life, 'd, Fixed<1>>,
+    },
     Calling {
-        call: handle::Unary<'app, 'life, 'e, 'd, P, ID>,
+        call: handle::Unary<'app, 'life, 'd, P, ID>,
         lease: table::Registration<'life, 'd>,
     },
 }
 
 #[doc(hidden)]
 #[pin_project::pin_project(PinnedDrop)]
-pub struct Unary<'target, 'app, 'life, 'e, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity>
+pub struct Unary<'target, 'app, 'life, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity>
 where
     'd: 'app + 'target,
 {
-    handle: Handle<'app, 'life, 'e, 'd, P, ID>,
-    path: &'target [u8],
-    target: Option<&'target [u8]>,
-    metadata: &'target metadata::Metadata,
     codec: D,
-    message: &'target D::Encode,
-    phase: Phase<'app, 'life, 'e, 'd, P, ID>,
+    phase: Phase<'target, 'app, 'life, 'd, P, D::Encode, ID>,
 }
 
 #[pin_project::pinned_drop]
-impl<'target, 'app, 'life, 'e, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> PinnedDrop
-    for Unary<'target, 'app, 'life, 'e, 'd, P, D, ID>
+impl<'target, 'app, 'life, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> PinnedDrop
+    for Unary<'target, 'app, 'life, 'd, P, D, ID>
 where
     'd: 'app + 'target,
 {
     fn drop(self: pin::Pin<&mut Self>) {
-        let this = self.project();
-        if let Phase::Starting(lease) = this.phase {
-            this.handle.port.shared.sender_waiters.cancel(lease);
+        if let Phase::Starting { handle, lease, .. } = self.project().phase {
+            handle.port.shared.sender_waiters.cancel(lease);
         }
     }
 }
 
-impl<'target, 'app, 'life, 'e, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity>
-    Unary<'target, 'app, 'life, 'e, 'd, P, D, ID>
+impl<'target, 'app, 'life, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity>
+    Unary<'target, 'app, 'life, 'd, P, D, ID>
 where
     'd: 'app + 'target,
 {
     pub(super) fn new(
-        handle: Handle<'app, 'life, 'e, 'd, P, ID>,
+        handle: Handle<'app, 'life, 'd, P, ID>,
         path: &'target [u8],
         target: Option<&'target [u8]>,
         metadata: &'target metadata::Metadata,
@@ -66,19 +67,21 @@ where
         message: &'target D::Encode,
     ) -> Self {
         Self {
-            handle,
-            path,
-            target,
-            metadata,
             codec,
-            message,
-            phase: Phase::Starting(queue::Registration::new()),
+            phase: Phase::Starting {
+                handle,
+                path,
+                target,
+                metadata,
+                message,
+                lease: queue::Registration::new(),
+            },
         }
     }
 }
 
-impl<'target, 'app, 'life, 'e, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> abi::Fiber<'d>
-    for Unary<'target, 'app, 'life, 'e, 'd, P, D, ID>
+impl<'target, 'app, 'life, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> abi::Fiber<'d>
+    for Unary<'target, 'app, 'life, 'd, P, D, ID>
 where
     'd: 'app + 'target,
 {
@@ -93,25 +96,32 @@ where
         let token = driver.state_token();
         loop {
             match &mut this.phase {
-                Phase::Starting(lease) => {
-                    match handle::poll_sender(this.handle.port, &wake, lease, || {
-                        let mut sender = send::Sender::new(token, this.handle.port)?;
-                        sender
-                            .try_unary(
-                                this.path,
-                                this.target,
-                                this.metadata,
-                                &mut this.codec,
-                                this.message,
-                            )
-                            .map(|call| call.map(|call| (call, sender.connection())))
-                    }) {
-                        task::Poll::Ready(Ok((started, conn))) => {
+                Phase::Starting {
+                    handle,
+                    path,
+                    target,
+                    metadata,
+                    message,
+                    lease,
+                } => {
+                    let result = handle::poll_sender(
+                        handle.port,
+                        &wake,
+                        lease,
+                        handle.try_start::<receive::UnaryKey, _>(
+                            token,
+                            path,
+                            *target,
+                            metadata,
+                            &mut this.codec,
+                            message,
+                        ),
+                    );
+                    match result {
+                        task::Poll::Ready(Ok(started)) => {
                             lease.clear();
-                            let scope =
-                                handle::Scope::new(this.handle.port, conn, this.handle.bound);
                             this.phase = Phase::Calling {
-                                call: handle::Unary::new(scope, started),
+                                call: started,
                                 lease: table::Registration::new(),
                             };
                         }
@@ -128,8 +138,8 @@ where
                         lease.clear();
                     }
                     return match result {
-                        task::Poll::Ready(Ok(result)) => task::Poll::Ready(
-                            result
+                        task::Poll::Ready(Ok(value)) => task::Poll::Ready(
+                            value
                                 .into_decoded(&mut this.codec)
                                 .map_err(error::Error::Protocol),
                         ),

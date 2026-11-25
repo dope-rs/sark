@@ -10,7 +10,6 @@ use sark_h2::{
         event::Event,
         machine::Connection,
     },
-    server::response::{Encoder, Pending},
     stream::{Id, Key},
 };
 use sark_http::{
@@ -18,8 +17,7 @@ use sark_http::{
         self,
         metadata::section::rules::{Policy, Push, RejectPush, RetainRaw},
     },
-    payload::response::{dispatch::Accept, headers::set::Set, status::Code},
-    request::body::Ref,
+    payload::response::status::Code,
 };
 
 use crate::common::{INITIAL_SETTINGS, headers::entry};
@@ -148,18 +146,17 @@ impl<'d> Session<'_, ServerRole, RetainRaw, resident::Shared<'d>, RejectPush> {
 }
 
 impl<'d, P: Policy> Session<'_, ServerRole, P, resident::Shared<'d>, RejectPush> {
-    pub fn try_finish(self) -> Result<Option<Pending<'d>>, ReplyError> {
+    pub fn try_finish(self) -> Result<(), ReplyError> {
         let conn = self.conn;
         let id = match conn.ingress().poll_event() {
             Some(Event::Headers { stream_id: id, .. }) => id,
             _ => return Err(ReplyError::MissingHeaders),
         };
-        let encoder = Encoder::new(conn, id, Ref::from_slice(&[]));
-        let prepared = Accept::fixed(encoder, Code::NO_CONTENT, Set::<0>::new(), Vec::new())
-            .map_err(|(error, stream)| ReplyError::Prepare(error, stream))?;
-        let pending = prepared.finish().map_err(ReplyError::Protocol)?;
+        conn.streams().headers()
+            .respond_key(id, field::Response::new(Code::NO_CONTENT, ()), Boundary::End)
+            .map_err(ReplyError::Protocol)?;
         conn.transfer().drain(usize::MAX);
-        Ok(pending)
+        Ok(())
     }
 }
 
@@ -179,6 +176,5 @@ pub enum ReplyError {
     Config(config::Error),
     Build(Build),
     Protocol(Error),
-    Prepare(Error, Key),
     MissingHeaders,
 }

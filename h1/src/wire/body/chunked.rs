@@ -3,25 +3,19 @@ use std::{collections, mem};
 use sark_core::body::admit::Retention;
 use sark_http::h1::chunk::{self, Boundary};
 
-use crate::wire::body::{Payload, fixed, ingress, shape::Shape};
-
-pub(crate) struct Complete<'frame, 'd> {
-    /// Wire bytes consumed from the current transport input.
-    pub(crate) consumed: usize,
-    pub(crate) body: Payload<'frame, 'd>,
-}
+use crate::wire::body::{Fragments, Payload, fixed, ingress, shape::Shape};
 
 /// The exact completed decoder, frozen until its source-bound frame is consumed.
-pub(crate) struct Borrowed<'frame> {
+pub struct Borrowed<'frame> {
     source: &'frame Chunked,
 }
 
 impl<'frame> Borrowed<'frame> {
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.source.decoder.body_bytes()
     }
 
-    pub(in crate::wire) fn into_ranges(self) -> &'frame [(u32, u32)] {
+    pub fn into_ranges(self) -> &'frame [(u32, u32)] {
         &self.source.ranges
     }
 }
@@ -47,7 +41,7 @@ impl From<ingress::Error> for Decode {
 
 /// Per-connection chunk framing with borrowed one-shot ranges and owned
 /// cross-transport payload pages.
-pub(crate) struct Chunked {
+pub struct Chunked {
     decoder: chunk::Framer,
     limits: chunk::Limit,
     ranges: Vec<(u32, u32)>,
@@ -79,14 +73,15 @@ impl Chunked {
             boundary: Boundary::End,
         }
     }
-    pub(crate) fn decode<'frame, 'd>(
+    pub(crate) fn decode<'frame, 'd, F: Fragments>(
         &'frame mut self,
         input: crate::Input<'_>,
         head: usize,
         max: usize,
         keep: Retention,
+        fragments: &mut F,
         store: &'frame mut ingress::Ingress<'d>,
-    ) -> Result<Option<Complete<'frame, 'd>>, Decode> {
+    ) -> Result<Option<(usize, Payload<'frame, 'd>)>, Decode> {
         if !matches!(self.progress, Progress::Idle) {
             return Err(Decode::Framing);
         }
@@ -105,20 +100,21 @@ impl Chunked {
         }
         store.start(keep, Shape::Segmented);
         self.progress = Progress::Borrowed;
-        self.drive(input, suffix, keep, Flow::Borrowed, store)
+        self.drive(input, suffix, keep, Flow::Borrowed, fragments, store)
     }
 
-    fn drive<'frame, 'd>(
+    fn drive<'frame, 'd, F: Fragments>(
         &'frame mut self,
         input: crate::Input<'_>,
         mut suffix: &[u8],
         keep: Retention,
         mut flow: Flow,
+        fragments: &mut F,
         store: &'frame mut ingress::Ingress<'d>,
-    ) -> Result<Option<Complete<'frame, 'd>>, Decode> {
+    ) -> Result<Option<(usize, Payload<'frame, 'd>)>, Decode> {
         let req = input.as_slice();
 
-        let consumed = if let Retention::Discarded = keep {
+        let consumed = if !F::READ && keep == Retention::Discarded {
             let before = self.decoder.wire_bytes();
             let scanned = self
                 .decoder
@@ -131,11 +127,10 @@ impl Chunked {
             req.len() - suffix.len() + (self.decoder.wire_bytes() - before)
         } else {
             loop {
-                let (next, event) = self
+                let event = self
                     .decoder
                     .decode(suffix, &self.limits, usize::MAX)
                     .map_err(Decode::Wire)?;
-                self.decoder = next;
                 let used = match &event {
                     chunk::Fragment::More(consumed) => *consumed,
                     chunk::Fragment::Trailer(consumed)
@@ -161,7 +156,9 @@ impl Chunked {
                         ..
                     } => {
                         if !chunk.is_empty() {
-                            if matches!(flow, Flow::Streamed) {
+                            if F::READ {
+                                fragments.push(chunk);
+                            } else if matches!(flow, Flow::Streamed) {
                                 store.push_segment(chunk, boundary)?;
                             } else if self.ranges.len() == crate::MAX_CHUNK_PAYLOAD_RANGES {
                                 self.promote(input, keep, store)?;
@@ -181,29 +178,30 @@ impl Chunked {
         let body = match (flow, keep) {
             (Flow::Borrowed, Retention::Retained) => {
                 self.progress = Progress::Complete;
-                Payload::Chunked(Borrowed { source: self }, ())
+                Payload::Chunked(Borrowed { source: self })
             }
             (Flow::Borrowed, Retention::Discarded) => {
                 self.progress = Progress::Complete;
-                Payload::Discarded(body_len, ())
+                Payload::Discarded(body_len)
             }
             (Flow::Streamed, Retention::Retained) => {
                 let body = store.finish()?;
                 self.progress = Progress::Complete;
-                Payload::Streamed(body, ())
+                Payload::Streamed(body)
             }
             (Flow::Streamed, Retention::Discarded) => {
                 store.finish()?;
                 self.progress = Progress::Complete;
-                Payload::Discarded(body_len, ())
+                Payload::Discarded(body_len)
             }
         };
-        Ok(Some(Complete { consumed, body }))
+        Ok(Some((consumed, body)))
     }
 
     pub(crate) fn resume(
         &mut self,
         wire: &[u8],
+        fragments: &mut impl Fragments,
         store: &mut ingress::Ingress<'_>,
     ) -> Result<Option<fixed::Complete>, Decode> {
         let Progress::Streamed(keep) = self.progress else {
@@ -214,9 +212,10 @@ impl Chunked {
             wire,
             keep,
             Flow::Streamed,
+            fragments,
             store,
         )? {
-            Some(done) => done.consumed,
+            Some((consumed, _)) => consumed,
             None => return Ok(None),
         };
         Ok(Some(fixed::Complete {
@@ -275,15 +274,15 @@ impl Chunked {
         Ok(())
     }
 
-    pub(crate) fn into_ranges(mut self) -> Vec<(u32, u32)> {
+    pub(crate) fn take_ranges(&mut self) -> Vec<(u32, u32)> {
         self.ranges.clear();
-        self.ranges
+        mem::take(&mut self.ranges)
     }
 }
 
 const _: () = {
     assert!(mem::size_of::<Flow>() == 1);
-    assert!(mem::size_of::<Complete<'static, 'static>>() == 3 * mem::size_of::<usize>());
+    assert!(mem::size_of::<(usize, Payload<'static, 'static>)>() == 3 * mem::size_of::<usize>());
     assert!(mem::size_of::<Progress>() == 1);
     assert!(mem::size_of::<Borrowed<'static>>() == mem::size_of::<usize>());
 };

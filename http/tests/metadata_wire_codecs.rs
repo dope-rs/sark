@@ -26,7 +26,7 @@ fn rfc_authority() {
         .try_measure()
         .expect("representable encoding");
     let mut encoded = Vec::with_capacity(source.encoded_len());
-    source.encode(&mut encoded);
+    source.try_encode(&mut encoded).expect("huffman output");
     assert_eq!(source.encoded_len(), expected.len());
     assert_eq!(encoded, expected);
     assert!(matches!(Encoded::new(&encoded).decode(Vec::new()), Ok(decoded) if decoded == raw));
@@ -39,7 +39,7 @@ fn every_symbol_round_trips() {
         .try_measure()
         .expect("representable encoding");
     let mut encoded = Vec::new();
-    source.encode(&mut encoded);
+    source.try_encode(&mut encoded).expect("huffman output");
     assert_eq!(source.encoded_len(), encoded.len());
     assert!(matches!(Encoded::new(&encoded).decode(Vec::new()), Ok(decoded) if decoded == raw));
     assert!(matches!(Encoded::new(&encoded).decoded_len(), Ok(len) if len == raw.len()));
@@ -50,7 +50,7 @@ fn split_state_round_trips() {
     let raw: Vec<u8> = (0..=u8::MAX).collect();
     let source = Source::new(&raw);
     let mut encoded = Vec::new();
-    source.encode(&mut encoded);
+    source.try_encode(&mut encoded).expect("huffman output");
 
     for split in 0..=encoded.len() {
         let (decoder, decoded, head) = (Decoder::new()
@@ -109,9 +109,11 @@ fn rejects_eos_padding() {
 #[test]
 fn separates_sink_failure() {
     let mut encoded = Vec::new();
-    Source::new(huffman::SHORT).encode(&mut encoded);
+    Source::new(huffman::SHORT)
+        .try_encode(&mut encoded)
+        .expect("huffman output");
     let failure = Encoded::new(&encoded)
-        .decode_with(Err::<(), _>)
+        .write_to(huffman::Reject)
         .expect_err("failing sink must reject the encoded input");
     assert!(failure.cause == DecodeError::Sink(b'a'));
     assert_eq!(failure.progress.consumed(), 0);
@@ -122,7 +124,9 @@ fn separates_sink_failure() {
 fn owner_paths_match() {
     let raw = huffman::RETAINED;
     let mut encoded = Vec::new();
-    Source::new(raw).encode(&mut encoded);
+    Source::new(raw)
+        .try_encode(&mut encoded)
+        .expect("huffman output");
     let encoded = Encoded::new(&encoded);
 
     assert!(matches!(encoded.decoded_len(), Ok(len) if len == raw.len()));
@@ -150,7 +154,9 @@ fn owner_paths_match() {
 #[test]
 fn short_owner_rolls_back() {
     let mut encoded = Vec::new();
-    Source::new(huffman::LONG).encode(&mut encoded);
+    Source::new(huffman::LONG)
+        .try_encode(&mut encoded)
+        .expect("huffman output");
     let mut owner =
         (storage::Owned::try_with(3)).expect("the three-byte destination must allocate");
     let mut writer = owner.spare();
@@ -306,7 +312,7 @@ where
     for &value in integer::VALUES {
         let integer = PrefixedInt::<BITS>::new(value);
         let mut encoded = Vec::new();
-        integer.encode(prefix, &mut encoded);
+        assert!(integer.try_encode(prefix, &mut encoded).is_ok());
         assert_eq!(integer.encoded_len().get(), encoded.len());
         assert!(PrefixedInt::<BITS>::decode(&encoded) == Ok((integer, integer.encoded_len())));
         assert_eq!(integer.pack::<11>(prefix).as_ref(), encoded);

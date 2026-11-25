@@ -1,15 +1,15 @@
 use std::{convert::Infallible, mem, num::NonZero, ops};
 
-use o3::buffer::{self, Cursor as _, bytes::scope, hold, storage, write::consume::Consume};
+use o3::buffer::{self, Cursor as _, bytes::scope, storage, write::consume::Consume};
 use storage::range;
 
-use crate::wire::InputError;
+use crate::wire::{InputError, recv};
 
 /// A request window retaining its source borrow and validated bounds.
 #[derive(Clone, Copy)]
 pub enum Input<'a> {
     Borrowed(&'a [u8]),
-    Buffered(buffer::View<'a, storage::Shared>),
+    Buffered(buffer::View<'a, recv::Buffer>),
 }
 
 impl<'a> Input<'a> {
@@ -20,7 +20,7 @@ impl<'a> Input<'a> {
         }
     }
 
-    pub(crate) fn try_get(&self, range: ops::Range<usize>) -> Result<Self, range::Error> {
+    pub fn try_get(&self, range: ops::Range<usize>) -> Result<Self, range::Error> {
         match self {
             Self::Borrowed(bytes) => {
                 let bytes = bytes.try_get(range)?;
@@ -30,7 +30,7 @@ impl<'a> Input<'a> {
         }
     }
 
-    pub(crate) fn advance(&mut self, used: usize) -> Result<(), InputError> {
+    pub fn advance(&mut self, used: usize) -> Result<(), InputError> {
         let len = self.as_slice().len();
         *self = self
             .try_get(used..len)
@@ -39,7 +39,7 @@ impl<'a> Input<'a> {
     }
 
     /// Advances the retained window by the largest fitting prefix.
-    pub(crate) fn consume_max(&mut self, max: usize) -> usize {
+    pub fn consume_max(&mut self, max: usize) -> usize {
         match self {
             Self::Borrowed(bytes) => {
                 let used = bytes.len().min(max);
@@ -57,6 +57,12 @@ impl<'a> Input<'a> {
         }
     }
 
+    pub fn try_retain_prefix(self, len: usize) -> Result<storage::Shared, InputError> {
+        self.try_get(0..len)
+            .map_err(InputError::Range)?
+            .try_retain()
+    }
+
     pub(crate) fn try_head(self, len: NonZero<u32>) -> Result<storage::Shared, InputError> {
         use crate::wire::body::ingress;
 
@@ -65,9 +71,7 @@ impl<'a> Input<'a> {
             .map_err(InputError::Range)?
         {
             Self::Buffered(view)
-                if <storage::Shared as hold::raw::Retain<'_>>::resident(&view)
-                    .saturating_sub(view.len())
-                    > ingress::PAGE_BYTES =>
+                if view.resident().saturating_sub(view.len()) > ingress::PAGE_BYTES =>
             {
                 storage::Shared::try_copy(view.as_slice()).map_err(InputError::Storage)
             }

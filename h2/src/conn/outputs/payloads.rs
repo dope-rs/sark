@@ -297,7 +297,7 @@ impl<C: session::Storage> Ledger<C> {
         &mut self,
         owner: u64,
     ) -> Result<Entry<'_, C>, group::Error<1>> {
-        let slot = group::Batch::new(&mut self.records)?.bind(Index::at::<0>(), owner)?;
+        let slot = group::Batch::new(&mut self.records)?.bind([(Index::at::<0>(), owner)])?;
         Ok(Entry {
             slot,
             bytes: &mut self.bytes,
@@ -305,8 +305,34 @@ impl<C: session::Storage> Ledger<C> {
         })
     }
 
-    pub(in crate::conn) fn clear(&mut self, release: impl FnMut(Shared<C>)) {
-        self.records.clear(release);
+    pub(in crate::conn) fn clear<R, I, M>(
+        &mut self,
+        state: &mut crate::conn::machine::ops::state::State<R>,
+        connection: I,
+        mode: &mut M,
+    )
+    where
+        R: crate::Role,
+        I: Copy,
+        M: sark_core::life::Mode<I, stream::Key>,
+    {
+        self.records.clear(|payload| match payload {
+            Shared::Wire(_) => {}
+            Shared::Data(data) => {
+                let body_len = data.body.as_ref().map_or(0, |body| body.as_ref().len());
+                let resident = data.body.as_ref().map_or(0, |body| body.resident());
+                drop(data.body);
+                let stream = data.credit.stream();
+                state.cancel_flow(data.credit);
+                sark_core::life::owners::Projection::new(mode).apply(
+                    sark_http::owner::Effect::new(
+                        sark_core::life::exchange::Id::new(connection, stream),
+                        hold::Charge::from_owner(body_len, resident),
+                        sark_http::owner::Change::StagingReleased(sark_http::owner::cause::Staging::Closed),
+                    ),
+                );
+            }
+        });
         self.bytes = 0;
         self.resident = 0;
     }
@@ -364,7 +390,7 @@ impl<C: session::Storage> Entry<'_, C> {
     pub(in crate::conn) fn insert(self, payload: Shared<C>) {
         *self.bytes += payload.data_len();
         *self.resident += payload.resident();
-        self.slot.insert(payload);
+        self.slot.insert([payload]);
     }
 }
 

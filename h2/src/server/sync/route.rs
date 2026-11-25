@@ -39,14 +39,14 @@ impl<R> Route<R> {
     }
 }
 
-impl<R> app::Spec for Route<R>
+impl<'d, R> app::Spec<'d> for Route<R>
 where
-    R: decode::Decode,
-    R::Prepared: request::Synchronous,
+    R: decode::Decode<'d>,
+    R::Prepared: request::Synchronous<'d>,
 {
     type Failure = Infallible;
     type Fields = R::Plan;
-    type Egress<'d> = R::Egress<'d>;
+    type Egress = R::Egress;
 
     fn layout(&self) -> app::Layout {
         app::Layout::new(
@@ -71,65 +71,42 @@ where
         Book::try_new(streams)
     }
 
-    fn drive<H>(
+    fn reserve<'work>(_: dope::core::driver::schedule::app::Work<'work, 'd>) -> impl Sized + 'work {}
+
+    fn drive<H: app::Exchange<'d, Self, crate::conn::event::Ignore, O>, P: app::Diagnostic<Infallible, O>>(
         &mut self,
         state: &mut Self::State,
         carrier: &mut Connection<'d, Self>,
         turn: &mut app::Turn<'_, '_, '_, 'd, O>,
         egress: schedule::Egress,
-        context: &mut H,
-        _: impl FnMut(
-            &mut H,
-            &mut Connection<'d, Self>,
-            &mut drain::Events<'_, 'd>,
-            Option<&Self::Selection>,
-        ) -> Result<Option<Event<Connection<'d, Self>>>, crate::conn::Error>,
-        _: impl FnMut(&mut H, schedule::Wake<crate::stream::Key>),
-        finish: impl FnOnce(&mut H, &mut Connection<'d, Self>),
-        mut report: impl FnMut(&mut H, app::Error<Self::Failure>),
+        _: &mut H,
+        report: &mut P,
     ) -> Result<drain::Progress, app::Error<Self::Failure>> {
-        let mut report = |error| report(context, app::Error::Connection(error));
+        let owner = turn.owner();
+        let work = turn.work();
         if matches!(egress, schedule::Egress::Released) {
             match Self::State::has_input(carrier) {
                 true => {
-                    self.router.pump::<true, _>(
-                        state,
-                        carrier,
-                        self.limits,
-                        egress,
-                        || turn.work().permit(),
-                        &mut report,
+                    self.router.pump::<true, _, _, _>(
+                        state, carrier, self.limits, egress, work, owner, report,
                     );
                 }
                 false => {
-                    self.router.pump::<false, _>(
-                        state,
-                        carrier,
-                        self.limits,
-                        egress,
-                        || turn.work().permit(),
-                        &mut report,
+                    self.router.pump::<false, _, _, _>(
+                        state, carrier, self.limits, egress, work, owner, report,
                     );
                 }
             }
         }
-        let progress = self
-            .router
-            .drive(state, carrier, self.limits, turn.work(), &mut report);
+        let progress = self.router.drive(state, carrier, self.limits, work, owner, report);
         if !Self::State::has_events(carrier) {
-            self.router.pump::<false, _>(
-                state,
-                carrier,
-                self.limits,
-                schedule::Egress::Unchanged,
-                || turn.work().permit(),
-                &mut report,
+            self.router.pump::<false, _, _, _>(
+                state, carrier, self.limits, schedule::Egress::Unchanged, work, owner, report,
             );
         }
         if Self::State::has_events(carrier) || state.has_ready() {
             turn.wake().wake();
         }
-        finish(context, carrier);
         Ok(progress)
     }
 

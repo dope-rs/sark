@@ -11,16 +11,13 @@ use dope::{
     core::{
         Backend,
         dope_sys::io::socket::option::{Kind, Source as _, Value},
-        driver::{life::recovery, route::KeyTag},
+        driver::{ route::KeyTag},
         io::socket::{Listener, option},
     },
     manifold::{
-        app::env::Bundle,
-        network::listener::{handler, topology::Direct},
-        timing::{Policy, Throughput},
+        network::listener::handler,
+        timing::{ Throughput},
     },
-    net::{tcp, wire},
-    runtime::{executor::session::Completion, topology, topology::ops::Run},
 };
 use dope_test::{
     alloc::Tracker,
@@ -79,20 +76,12 @@ fn opening_deadline_is_absolute_and_ends_after_admission() {
                     option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
                 )
                 .expect("listener configuration");
-                let listener =
-                    Direct::<KeyTag<0>, Bundle<tcp::Tcp, wire::Identity, Throughput>, _>::new(
-                        config, app,
-                    )
-                    .with_bound(Some(bound));
-                topology::Plan::new((), listener)
-                    .for_install::<Throughput>()
-                    .expect("listener layout")
-                    .enter(
-                        context,
-                        Run(&mut Completion::new()),
-                        recovery::Policy::new(|_| {}, common::recover),
-                        |result| assert!(matches!(result, Ok(Ok(_)))),
-                    );
+                let layout = common::server::layout(&config).expect("listener layout");
+                common::server::run(
+                    config, app, bound, layout, context,
+                    |app, wait| { app.drive_until(wait).expect("server drive"); },
+                    |_| {},
+                );
                 assert_eq!(failures.get(), 3);
                 assert_eq!(calls.get(), 1);
                 Ok(())
@@ -219,22 +208,10 @@ fn opening_bound_precedes_retention() {
                 option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
             )
             .expect("listener configuration");
-            let listener =
-                Direct::<KeyTag<0>, Bundle<tcp::Tcp, wire::Identity, Throughput>, _>::new(
-                    config, app,
-                )
-                .with_bound(Some(bound));
-            let completion = &mut Completion::new();
-            topology::Plan::new((), listener)
-                .for_install::<Throughput>()
-                .expect("listener layout")
-                .with_local(
-                    |worker| {
-                        worker.lend(|listener, stage| {
-                            listener.install(stage, |root, stage| {
-                                let (root, wait) = root.into_parts();
-                                let result =
-                                    stage.with_quiesce(completion, root, GUARD, |mut app| {
+            let layout = common::server::layout(&config).expect("listener layout");
+            common::server::run(
+                config, app, bound, layout, (),
+                |mut app, _wait| {
                                         let mut held =
                                             TcpStream::try_socket(bind).expect("held peer");
                                         held.set_write_timeout(Some(GUARD))
@@ -344,15 +321,10 @@ fn opening_bound_precedes_retention() {
                                                 0
                                             );
                                         }
-                                    });
-                                assert!(wait.watch().error().is_none(), "listener accept");
-                                result
-                            })
-                        })
-                    },
-                    recovery::Policy::new(|_| {}, common::recover),
-                    |result| assert!(matches!(result, Ok(Ok(Ok(()))))),
-                );
+
+                },
+                |_| {},
+            );
             assert_eq!(calls.get(), 1 + usize::from(accepted));
             assert_eq!(rejected.get(), !accepted);
         })

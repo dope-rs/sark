@@ -1,21 +1,16 @@
-use std::{cell::Cell, convert::Infallible, fmt, time::Duration};
+use std::{cell::Cell, fmt, time::Duration};
 
 use dope::{
     core::{
         BranchError,
         driver::{
-            life::recovery,
             route::{Identity, KeyTag},
-            schedule::clock::timer::Timer,
             settings::errors::Claim,
         },
         io::socket::Listener,
     },
-    manifold::{self, network::listener::conn},
-    runtime::{
-        executor,
-        topology::{self, error},
-    },
+    manifold::network::listener::conn,
+    runtime::executor,
 };
 use dope_fiber::task::{
     storage::scope::Brand,
@@ -26,11 +21,10 @@ use sark_core::{
     body, deadline,
     life::{self, audit},
 };
-use sark_fiber::{
-    Config,
-    dope::net::{wire, wire::domain},
-};
-use sark_h1::server::{listener::bind, run, run::prepare};
+use sark_fiber::Config;
+use sark_fiber::dope::manifold::network::wire;
+use sark_fiber::dope::manifold::network::wire::domain;
+use sark_h1::server::{run, run::prepare};
 use sark_http::payload::response::status;
 
 use crate::common::{retained::NestedReq, server};
@@ -54,8 +48,8 @@ pub struct Reply {
     pub body: Vec<u8>,
 }
 
-#[sark_fiber::handler(pub)]
-pub(crate) fn complete(request: Challenge, state: &State) -> Reply {
+#[sark_fiber::handler]
+pub fn complete(request: Challenge, state: &State) -> Reply {
     if request.challenge != state.challenge {
         state.invalid.set(true);
     }
@@ -66,8 +60,8 @@ pub(crate) fn complete(request: Challenge, state: &State) -> Reply {
     }
 }
 
-#[sark_fiber::handler(pub)]
-pub(crate) async fn cancel(request: Challenge, state: &State, timer: Timer<'_>) -> Reply {
+#[sark_fiber::handler]
+pub async fn cancel(request: Challenge, state: &State, timer: Timer<'_>) -> Reply {
     if request.challenge.as_slice() != state.challenge {
         state.invalid.set(true);
     }
@@ -82,8 +76,8 @@ pub(crate) async fn cancel(request: Challenge, state: &State, timer: Timer<'_>) 
     }
 }
 
-#[sark_fiber::handler(pub)]
-async fn invalid_json(_: NestedReq, state: &State) -> Reply {
+#[sark_fiber::handler]
+pub async fn invalid_json(_: NestedReq, state: &State) -> Reply {
     state.invalid.set(true);
     Reply {
         status: status::Code::INTERNAL_SERVER_ERROR,
@@ -99,7 +93,7 @@ sark_fiber::define_route! {
     }
 }
 
-pub fn observed<C, O, R>(
+pub fn observed<C, O>(
     plan: run::Plan<
         KeyTag<{ server::HTTP_LISTENER_ID }>,
         KeyTag<{ server::DATE_UPDATER_ID }>,
@@ -109,58 +103,54 @@ pub fn observed<C, O, R>(
     listener: Listener,
     state: &State,
     probe: O,
-    policy: impl recovery::Observe,
-    finish: impl for<'a> FnOnce(
-        Result<(), error::Run<'a, Infallible, manifold::BuildError<bind::Error>>>,
-    ) -> R,
-) -> Result<R, BranchError<prepare::Error, Claim>>
+    policy: impl FnMut(dope::core::io::Reclaimed),
+    terminal: fn(&dyn fmt::Debug) -> !,
+) -> Result<(), BranchError<prepare::Error, Claim>>
 where
     C: executor::Build,
     for<'d> O: life::Observer<conn::Id<'d, KeyTag<{ server::HTTP_LISTENER_ID }>>, u64>,
 {
-    use executor::session;
-
-    let prepared = plan.with_bound(listener).prepare(())?;
-    let mut report = session::Completion::new();
-    let complete = &mut report;
-    let result = prepared.enter_with(
-        context,
-        move |scope| {
-            scope.lend(|plan, stage| {
-                Brand::with(|brand| {
-                    let app = Routes::with_observer(
-                        brand,
-                        state,
-                        Config::new(server::MAX_CONNECTIONS),
-                        probe,
-                    );
-                    plan.install(
-                        stage,
-                        domain::Local::new(wire::Identity),
-                        app,
-                        |root, _wait, stage| {
-                            let result = stage
-                                .run_quiesce(complete, root, Duration::from_secs(2))
-                                .map_err(topology::Failure::Run)?;
-                            result.map_err(|error| {
-                                topology::Failure::Run(session::Error::Drive(error))
-                            })
-                        },
-                    )
-                    .map_err(topology::Failure::Install)?
-                })
-            })
-        },
+    use dope::{
+        core::driver::life::{creation::Attempt, domain::Teardown},
+        manifold::{network::listener as native, timing::interval::Interval},
+        runtime::{executor::session, random::HashState},
+    };
+    let (plan, clock, layout) = plan.with_bound(listener).prepare()?;
+    let mut finish = session::Completion::new();
+    let mut attempt = Attempt::new();
+    let generation = match context.try_build(&mut attempt, layout) {
+        Ok(generation) => generation,
+        Err(cause) => terminal(&("driver creation", cause.kind())),
+    };
+    let mut teardown = Teardown::default();
+    let result = executor::enter(
+        generation, &mut teardown, (),
+        dope_test::scope::Run::new(|_, mut session| Brand::with(|brand| {
+            let (install, deadline) = plan.into_install(domain::Local::new(wire::Identity));
+            let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
+            let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
+            let binding = prepared.binding(session.driver().driver_ref());
+            let app = Routes::try_with_observer(
+                brand, state, Config::new(server::MAX_CONNECTIONS), probe,
+                binding, deadline, &clock,
+            ).expect("observed app");
+            let watch = native::Watch::new();
+            let listener = prepared.build(app, &watch, &mut session.driver()).expect("listener build");
+            let date = Interval::<KeyTag<{ server::DATE_UPDATER_ID }>>::every_second(&mut session.driver()).expect("Date interval");
+            let root = run::Root::new(listener, &clock, date);
+            let outcome = session.with_quiesce(&mut finish, root, Duration::from_secs(2), |app| app.run());
+            match &outcome {
+                Ok(Ok(_)) => {}
+                Ok(Err(cause)) => terminal(&("drive", cause)),
+                Err(cause) => terminal(&("session", cause.cause())),
+            }
+            drop(outcome);
+            assert!(watch.error().is_none(), "listener accept");
+        })),
         policy,
-        |result| {
-            let result = match result {
-                Ok(result) => result.map_err(topology::RunError::Failure),
-                Err(error) => Err(topology::RunError::from(error)),
-            };
-            finish(result.as_ref().copied().map_err(topology::RunError::cause))
-        },
     );
-    Ok(result)
+    result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
+    Ok(())
 }
 
 /// Nested materialization needs more than finish_body's budget to reach
@@ -254,7 +244,10 @@ impl<'d, ID: Identity, D: Fn(&dyn fmt::Debug)> life::Observer<conn::Id<'d, ID>, 
 
     fn audit(&mut self, _: conn::Id<'d, ID>, state: audit::Snapshot) {
         use sark_core::life::audit::Capability;
-        if !state.is_zero(Capability::TASK_COMPLETION_SLOTS) && self.1.get().is_none() {
+        if state.capabilities().contains(Capability::TASK_COMPLETION_SLOTS)
+            && !state.is_zero(Capability::TASK_COMPLETION_SLOTS)
+            && self.1.get().is_none()
+        {
             self.1.set(Some(state));
         }
     }

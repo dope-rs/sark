@@ -10,12 +10,12 @@ use crate::client::channel::Port;
 
 /// Admits future dials while this port has no selected connection.
 /// Install with `sync::Preserve` to retain already submitted and live connections.
-pub struct Demand<'a, 'e, 'd, I, ID: Identity = KeyTag<0>> {
-    pub(super) port: &'a Port<'e, 'd, ID>,
+pub struct Demand<'a, 'd, I, ID: Identity = KeyTag<0>> {
+    pub(super) port: &'a Port<'d, ID>,
     pub(super) endpoint: PhantomData<fn() -> I>,
 }
 
-impl<'d, I, ID: Identity> discover::Demand<'d> for Demand<'_, '_, 'd, I, ID> {
+impl<'d, I, ID: Identity> discover::Demand<'d> for Demand<'_, 'd, I, ID> {
     type Endpoint = I;
 
     fn is_needed(&self, _: &region::Token<region::Identity<'d, 1>>) -> bool {

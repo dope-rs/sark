@@ -12,9 +12,9 @@ fn tokens_keep_offsets() {
             let field = entries.next().expect("query field");
             assert_eq!(field.name(), *name);
             assert_eq!(field.name_range(), *range);
-            let actual = field.try_value().expect("value");
-            assert_eq!(actual.as_ref(), *value);
-            assert_eq!(actual.as_ref().as_ptr(), RAW[span.start..].as_ptr());
+            let (actual, start) = field.value();
+            assert_eq!((actual, start), (*value, span.start));
+            assert_eq!(actual.as_ptr(), RAW[span.start..].as_ptr());
             let actual = field.try_span().expect("span");
             assert_eq!(actual.start()..actual.end(), *span);
         }

@@ -1,3 +1,4 @@
+use o3::buffer::{resident, segments::Shape};
 use book::input;
 use dope_quic::{conn::id, stream, wire::stream::Id};
 use requests::book;
@@ -10,7 +11,7 @@ use sark_core::{
 use crate::{
     frame,
     manifold::{
-        self, Phase, owners, requests,
+        self, Phase, requests,
         server::{
             self, deadline, deadline::state::State, failure, rotation, task::ingress::item::Item,
         },
@@ -20,7 +21,7 @@ use crate::{
 pub(in crate::manifold::server) fn push<'d, A, L, E, const ID: u8, O, R, const RECONCILE: bool>(
     item: Item<'_, '_, 'd, A, O, L, E, R, ID, RECONCILE>,
     id: requests::Id,
-    data: crate::Payload<'d>,
+    data: Shape<resident::Shared<'d>>,
     boundary: Boundary,
 ) where
     A: app::Runtime<'d, Target = server::Handle<'d, ID>>,
@@ -28,7 +29,7 @@ pub(in crate::manifold::server) fn push<'d, A, L, E, const ID: u8, O, R, const R
     E: State<'d>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     R: stream::Retain<'d>,
 {
     let Item {
@@ -44,26 +45,17 @@ pub(in crate::manifold::server) fn push<'d, A, L, E, const ID: u8, O, R, const R
     let progress = bytes != 0;
     let span = exchange::Id::new(handle, id.stream_id());
     let proof = life.body(span);
-    let pushed = state.requests.push(id, data, boundary, proof);
-    let done = match pushed {
-        input::Push::Accepted { completion: done } => {
-            // A building request retains the stream's existing DATA barrier
-            // until its next NeedInput transition. Other streams stay runnable.
-            let released = if matches!(
-                state.requests.phase(id.identity(), id.slot()),
-                Phase::Building
-            ) {
-                state.h3.ingress().release(quic, id.stream_id(), bytes)
-            } else {
-                state.h3.ingress().consumed(quic, id.stream_id(), bytes)
-            };
-            if let Err(error) = released {
-                manifold::close_connection_scoped(quic, error.code());
-                return;
-            }
-            done
-        }
-        input::Push::Queued => Boundary::More,
+    let (released, done) = match state.requests.push(id, data, boundary, proof) {
+        input::Push::Consumed => (
+            state.h3.ingress().consumed(quic, id.stream_id(), bytes),
+            boundary,
+        ),
+        // NeedInput resumes this stream after its builder has driven the admitted DATA.
+        input::Push::Building => (
+            state.h3.ingress().release(quic, id.stream_id(), bytes),
+            Boundary::More,
+        ),
+        input::Push::Queued => (Ok(()), Boundary::More),
         input::Push::Inactive {
             phase: Phase::Stopped,
             ..
@@ -98,6 +90,10 @@ pub(in crate::manifold::server) fn push<'d, A, L, E, const ID: u8, O, R, const R
             return;
         }
     };
+    if let Err(error) = released {
+        manifold::close_connection_scoped(quic, error.code());
+        return;
+    }
     match boundary {
         Boundary::More => {
             if progress

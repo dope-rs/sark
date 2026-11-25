@@ -1,10 +1,10 @@
 //! Linear H1 application binding after listener validation.
 
-use dope::{
-    core::{driver, driver::route::Identity},
-    manifold::network::listener::handler,
-    net::{link::egress::data, wire},
-};
+use dope::core::driver;
+use dope::core::driver::route::Identity;
+use dope::manifold::network::listener::handler;
+use dope::net::link::egress::data;
+use dope::manifold::network::wire;
 use o3::alloc;
 use sark_core::duplex;
 

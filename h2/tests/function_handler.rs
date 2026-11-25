@@ -4,7 +4,7 @@ use std::{iter, pin::Pin};
 
 use common::{
     headers::{self, Generated},
-    recipe::Reply,
+    recipe::Named,
 };
 use dope::core::driver::settings::Receive;
 use o3::{base::cell::region, buffer::resident};
@@ -18,11 +18,10 @@ use sark_h2::{
     conn::{event::Event, machine::Connection},
     server::{
         self,
-        service::{FromFn, Handler, Route},
+        service::Route,
         sync::{Conn, Endpoint},
     },
 };
-use sark_http::payload::response::Static;
 
 #[test]
 fn dispatches_named() {
@@ -44,9 +43,7 @@ fn dispatches_named() {
             .get_mut()
             .try_budget(capacity, token.proof())
             .expect("ingress capacity");
-        let handler = FromFn::new(Static::reply).with_bound::<4096>();
-        assert_eq!(size_of_val(&handler), 0);
-        let endpoint = Endpoint::try_new(Route::new(handler), plan).expect("endpoint");
+        let endpoint = Endpoint::try_new(Route::new(Named), plan).expect("endpoint");
         let mut server = Conn::try_new(&endpoint).expect("server connection");
         server.ingress().try_bind(budget).expect("ingress budget");
         let mut client = Connection::<ClientRole>::try_new().expect("client connection");
@@ -77,7 +74,7 @@ fn dispatches_named() {
 
 #[test]
 fn admitted_content_length() {
-    let route = Route::new(FromFn::new(Static::reply).with_bound::<4096>());
+    let route = Route::new(Named);
     for (limit, expected) in [
         (5, None),
         (

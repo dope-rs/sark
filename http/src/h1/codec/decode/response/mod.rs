@@ -6,11 +6,11 @@ use o3::alloc;
 use crate::{
     field::Lower,
     h1::{
-        codec::decode::{chunks, fields},
+        codec::decode::chunks,
         framing,
         head::{Limit, ParseError, response},
     },
-    payload::response::{Method, Response, headers::List, status},
+    payload::response::{Method, Response, headers::{List, list}, status},
 };
 
 mod head;
@@ -53,35 +53,28 @@ impl Decoder {
         Ok(Some(head))
     }
 
-    pub fn parse<'input, F: fields::Sink<'input>>(
-        &self,
-        buf: &'input [u8],
-        max: usize,
-        mut fields: F,
-    ) -> Parsed<Head<F>, F::Error> {
-        let Some(plan) = response::Parts::parse(
+    pub fn collect<'field>(&self, buf: &[u8]) -> Parsed<Head<List<'field>>, list::Error> {
+        let mut source = response::State::new(
             buf,
             self.request,
-            Limit::RESPONSE.with_bytes(max),
-            |field| fields.entry(field),
-        )
-        .map_err(Error::Head)?
-        else {
+            Limit::RESPONSE.with_bytes(buf.len()),
+        );
+        let mut parser = source.progress();
+        let mut fields = List::new();
+        while let Some(field) = parser.read().map_err(Error::Head)? {
+            fields.try_entry(field).map_err(ParseError::Sink).map_err(Error::Head)?;
+        }
+        let Some(plan) = parser.parts() else {
             return Ok(None);
         };
         let head = plan.admit().map_err(Error::Framing)?;
-        let head = Head::from(head, fields);
-        Ok(Some(head))
-    }
-
-    pub fn collect<'field>(&self, buf: &[u8]) -> Parsed<Head<List<'field>>, fields::Error> {
-        self.parse(buf, buf.len(), List::new())
+        Ok(Some(Head::from(head, fields)))
     }
 
     fn collect_body<'input, 'field>(
         &self,
         buf: &'input [u8],
-    ) -> Parsed<(Head<List<'field>>, &'input [u8]), fields::Error> {
+    ) -> Parsed<(Head<List<'field>>, &'input [u8]), list::Error> {
         let Some(head) = self.collect(buf)? else {
             return Ok(None);
         };
@@ -91,7 +84,7 @@ impl Decoder {
         Ok(Some((head, body)))
     }
 
-    pub fn decode<'field>(&self, buf: &[u8]) -> Parsed<Collected<'field>, fields::Error> {
+    pub fn decode<'field>(&self, buf: &[u8]) -> Parsed<Collected<'field>, list::Error> {
         let Some((head, body)) = self.collect_body(buf)? else {
             return Ok(None);
         };
@@ -126,7 +119,7 @@ impl Decoder {
         }
     }
 
-    pub fn finish<'field>(&self, buf: &[u8]) -> Result<Collected<'field>, Error<fields::Error>> {
+    pub fn finish<'field>(&self, buf: &[u8]) -> Result<Collected<'field>, Error<list::Error>> {
         let (head, body) = self.collect_body(buf)?.ok_or(Error::IncompleteHead)?;
 
         match head.payload {

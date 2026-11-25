@@ -3,17 +3,17 @@ use dope::{
     manifold::{
         app::env,
         network::listener::{self, handler},
+        timing::interval::Interval,
     },
 };
 
-use crate::server::{date, listener::bind::Bind};
+use crate::server::date;
 
-/// Installed listener and its independently stored Date tick.
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
 #[doc(hidden)]
-pub struct Root<'n, 'p, 's, 'w, 'd: 'w, ListenerId: Identity, DateId: Identity, A, E>
+pub struct Root<'watch, 'w, 'd: 'w, ListenerId: Identity, DateId: Identity, A, E>
 where
     A: handler::Application<'d, ListenerId, Wire = E::Wire>
         + handler::Runtime<'w, 'd, ListenerId>,
@@ -21,11 +21,24 @@ where
 {
     #[pin]
     #[manifold]
-    pub(super) listener: listener::Listener<'n, 'p, 's, 'w, 'd, ListenerId, A, E>,
+    pub(super) listener: listener::Listener<'watch, 'w, 'd, ListenerId, A, E>,
     #[pin]
     #[app]
     pub(super) date: date::Root<'w, 'd, DateId>,
 }
 
-pub(super) type Bound<'n, 'p, 's, 'w, 'd, ID, Date, F, D, E> =
-    Root<'n, 'p, 's, 'w, 'd, ID, Date, <F as Bind<'w, 'd, ID>>::Application<'w, D>, E>;
+impl<'watch, 'w, 'd: 'w, ListenerId: Identity, DateId: Identity, A, E>
+    Root<'watch, 'w, 'd, ListenerId, DateId, A, E>
+where
+    A: handler::Application<'d, ListenerId, Wire = E::Wire>
+        + handler::Runtime<'w, 'd, ListenerId>,
+    E: env::Spec,
+{
+    pub fn new(
+        listener: listener::Listener<'watch, 'w, 'd, ListenerId, A, E>,
+        clock: &'w date::Clock,
+        interval: Interval<'d, DateId>,
+    ) -> Self {
+        Self { listener, date: date::Root::new(clock, interval) }
+    }
+}

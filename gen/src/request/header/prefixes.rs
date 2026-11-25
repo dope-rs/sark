@@ -9,28 +9,23 @@ use crate::{
 pub(in crate::request) fn build(
     paths: &Paths,
     fields: &values::FieldPlan,
-    request: &proc_macro2::Ident,
     slot: &proc_macro2::Ident,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    let ns_core = &paths.core;
+    let ns_http = &paths.http;
     use quote::quote;
-    let [prefix, rest, probe, word] = ["prefix", "rest", "__probe", "__probe_word"].map(local);
+    let [rest, probe, word] = ["rest", "__probe", "__probe_word"].map(local);
 
-    let plan = Plan::new(fields, slot)?;
-    let dispatch = plan.cases();
+    let plan = Plan::new(fields, slot, paths)?;
+    let dispatch = plan.cases(paths);
     Ok(quote! {
-        impl #ns_core::route::field::header::Policy<#request<'static>> for #slot {
-            fn prefix<__P>(#prefix: __P) -> __P::Output
-            where
-                __P: #ns_core::request::field::Prefix<Self>,
-            {
-                let #rest = #prefix.rest();
-                let ::core::option::Option::Some(#probe) = #rest.first_chunk::<8>() else {
-                    return #prefix.short();
-                };
-                let #word = ::core::primitive::u64::from_le_bytes(*#probe);
-                #dispatch
-            }
+        fn prefix(
+            #rest: &[::core::primitive::u8],
+        ) -> #ns_http::request::Prefix<Self::Header> {
+            let ::core::option::Option::Some(#probe) = #rest.first_chunk::<8>() else {
+                return #ns_http::request::Prefix::Short;
+            };
+            let #word = ::core::primitive::u64::from_le_bytes(*#probe);
+            #dispatch
         }
     })
 }
@@ -40,10 +35,14 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(fields: &values::FieldPlan, kind: &proc_macro2::Ident) -> syn::Result<Self> {
+    fn new(
+        fields: &values::FieldPlan,
+        kind: &proc_macro2::Ident,
+        paths: &Paths,
+    ) -> syn::Result<Self> {
         let mut buckets: BTreeMap<u8, BTreeMap<Probe, Vec<Case>>> = BTreeMap::new();
         for entry in fields.entries() {
-            let (first, probe, case) = Case::new(entry, kind)?;
+            let (first, probe, case) = Case::new(entry, kind, paths)?;
             buckets
                 .entry(first)
                 .or_default()
@@ -54,7 +53,7 @@ impl Plan {
         Ok(Self { buckets })
     }
 
-    fn cases(self) -> proc_macro2::TokenStream {
+    fn cases(self, paths: &Paths) -> proc_macro2::TokenStream {
         let word = local("__probe_word");
         let mut arms = Vec::new();
         for (first, groups) in self.buckets {
@@ -62,14 +61,14 @@ impl Plan {
                 .into_iter()
                 .map(|(probe, cases)| Group { probe, cases })
                 .collect();
-            let body = Self::bucket(groups);
+            let body = Self::bucket(groups, paths);
             arms.push(quote::quote! {
                 #first => {
                     #body
                 }
             });
         }
-        let fallback = Self::miss(0);
+        let fallback = Self::miss(0, paths);
         quote::quote! {
             match (#word as ::core::primitive::u8) | 0x20 {
                 #( #arms, )*
@@ -80,7 +79,7 @@ impl Plan {
         }
     }
 
-    fn bucket(groups: Vec<Group>) -> proc_macro2::TokenStream {
+    fn bucket(groups: Vec<Group>, paths: &Paths) -> proc_macro2::TokenStream {
         let mut layouts: BTreeMap<Layout, Vec<Group>> = BTreeMap::new();
         for group in groups {
             layouts
@@ -93,20 +92,20 @@ impl Plan {
             .map(|(layout, groups)| Layer { layout, groups })
             .collect();
         layers.sort_by_key(|layer| layer.layout.active.count_ones());
-        Self::layers(&layers)
+        Self::layers(&layers, paths)
     }
 
-    fn layers(layers: &[Layer]) -> proc_macro2::TokenStream {
+    fn layers(layers: &[Layer], paths: &Paths) -> proc_macro2::TokenStream {
         let [key, word] = ["__probe_key", "__probe_word"].map(local);
         let Some((layer, rest)) = layers.split_first() else {
-            return Self::miss(0);
+            return Self::miss(0, paths);
         };
         let mask = layer.layout.mask;
         let active = layer.layout.active;
         let mut arms = Vec::new();
         for group in &layer.groups {
             let word = group.probe.word;
-            let fallback = Self::miss(group.probe.len);
+            let fallback = Self::miss(group.probe.len, paths);
             let body = group.emit(&fallback);
             arms.push(quote::quote! {
                 #word => {
@@ -114,7 +113,7 @@ impl Plan {
                 }
             });
         }
-        let fallback = Self::layers(rest);
+        let fallback = Self::layers(rest, paths);
         quote::quote! {
             let #key = (#word | #mask) & #active;
             match #key {
@@ -126,9 +125,9 @@ impl Plan {
         }
     }
 
-    fn miss(start: usize) -> proc_macro2::TokenStream {
-        let prefix = local("prefix");
-        quote::quote! { return #prefix.miss(#start); }
+    fn miss(start: usize, paths: &Paths) -> proc_macro2::TokenStream {
+        let ns_http = &paths.http;
+        quote::quote! { return #ns_http::request::Prefix::Miss(#start); }
     }
 }
 
@@ -144,7 +143,11 @@ struct Group {
 }
 
 impl Case {
-    fn new(entry: &values::FieldSpec, kind: &proc_macro2::Ident) -> syn::Result<(u8, Probe, Self)> {
+    fn new(
+        entry: &values::FieldSpec,
+        kind: &proc_macro2::Ident,
+        paths: &Paths,
+    ) -> syn::Result<(u8, Probe, Self)> {
         let Some(first) = entry.bytes.first().copied() else {
             return Err(syn::Error::new_spanned(
                 &entry.ident,
@@ -154,8 +157,10 @@ impl Case {
         let variant = &entry.variant;
         let len = entry.bytes.len();
         let (probe, tail) = Probe::new(&entry.bytes);
-        let prefix = local("prefix");
-        let body = quote::quote! { return #prefix.user(#kind::#variant, #len); };
+        let ns_http = &paths.http;
+        let body = quote::quote! {
+            return #ns_http::request::Prefix::User(#kind::#variant, #len);
+        };
         Ok((
             first.to_ascii_lowercase() | 0x20,
             probe,

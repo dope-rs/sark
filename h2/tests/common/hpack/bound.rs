@@ -18,8 +18,8 @@ impl<'a> String<'a> {
         match self.encoding {
             Encoding::Huffman => {
                 let measured = Source::new(self.bytes).try_measure()?;
-                PrefixedInt::<7>::new(measured.encoded_len() as u64).encode(0x80, out);
-                measured.encode(out);
+                assert!(PrefixedInt::<7>::new(measured.encoded_len() as u64).try_encode(0x80, out).is_ok());
+                measured.try_encode(out).expect("huffman output");
             }
             Encoding::Plain => Self::plain(self.bytes, out),
         }
@@ -27,7 +27,7 @@ impl<'a> String<'a> {
     }
 
     fn plain(bytes: &[u8], out: &mut Vec<u8>) {
-        PrefixedInt::<7>::new(bytes.len() as u64).encode(0x00, out);
+        assert!(PrefixedInt::<7>::new(bytes.len() as u64).try_encode(0x00, out).is_ok());
         out.extend_from_slice(bytes);
     }
 }
@@ -69,8 +69,8 @@ impl<'a> Literal<'a> {
         let len = len
             .checked_add(4)
             .ok_or(TailError::Length { encoded: len })?;
-        PrefixedInt::<7>::new(len as u64).encode(0x80, &mut block);
-        measured.encode(&mut block);
+        assert!(PrefixedInt::<7>::new(len as u64).try_encode(0x80, &mut block).is_ok());
+        measured.try_encode(&mut block).expect("huffman output");
         block.extend_from_slice(&[0xff; 4]);
         Ok(block)
     }

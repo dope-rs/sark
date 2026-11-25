@@ -1,7 +1,9 @@
 use std::process::{ExitCode, Termination};
 
 use cartel_redis::{api::Client, client::nonempty, value::source};
-use sark_http::payload::response::status;
+use o3::buffer::write::{Sink, consume};
+use sark_http::payload::response::{Encode, exact, status::Code};
+use sark_json::writing::{Size, Write as _};
 
 mod error;
 pub mod input;
@@ -13,70 +15,94 @@ const HTTP_LISTENER_ID: u8 = 0;
 const DATE_UPDATER_ID: u8 = 1;
 const REDIS_CONNECTOR_ID: u8 = 2;
 const VISIT_KEY: &[u8] = b"sark:visits";
-#[sark_json::json(try_encode)]
-struct Body<E: source::Error> {
-    ok: bool,
-    visits: i64,
-    #[field(nested)]
-    error: store::Failure<E>,
+#[sark::response(exact)]
+#[header("content-type", "text/plain; charset=utf-8")]
+#[header("x-redis-key", "sark:visits")]
+struct Response<B: exact::Body> {
+    status: Code,
+    body: B,
 }
 
-#[sark::response(json)]
-#[header("content-type", "application/json")]
-struct Response<E: source::Error> {
-    status: status::Code,
-    body: Body<E>,
+struct Visits(i64);
+
+impl exact::Body for Visits {
+    fn encoded_len(&self) -> usize {
+        b"Visits: \n".len() + self.0.json_size()
+    }
 }
 
-impl<E: source::Error> Response<E> {
-    fn new(status: status::Code, ok: bool, visits: i64, error: store::Failure<E>) -> Self {
+impl Encode for Visits {
+    fn encode<W: Sink<Error = consume::Error>>(self, out: &mut W) -> Result<(), consume::Error> {
+        out.write_slice(b"Visits: ")?;
+        out.put_i64(self.0)?;
+        out.write_slice(b"\n")
+    }
+}
+
+struct Line<T>(T);
+
+impl<T: AsRef<[u8]>> exact::Body for Line<T> {
+    fn encoded_len(&self) -> usize {
+        self.0.as_ref().len() + 1
+    }
+}
+
+impl<T: AsRef<[u8]>> Encode for Line<T> {
+    fn encode<W: Sink<Error = consume::Error>>(self, out: &mut W) -> Result<(), consume::Error> {
+        out.write_slices([self.0.as_ref(), b"\n"])
+    }
+}
+
+struct Failure<E>(E);
+
+impl<E: source::Error> AsRef<[u8]> for Failure<E> {
+    fn as_ref(&self) -> &[u8] {
+        store::reply_message(&self.0)
+    }
+}
+
+type Error<E> = Response<Line<Failure<E>>>;
+
+impl<E: source::Error> From<E> for Error<E> {
+    fn from(error: E) -> Self {
         Self {
-            status,
-            body: Body { ok, visits, error },
+            status: Code::BAD_GATEWAY,
+            body: Line(Failure(error)),
         }
     }
-
-    fn success(visits: i64) -> Self {
-        Self::new(status::Code::OK, true, visits, store::Failure::Empty)
-    }
-
-    fn failure(error: E) -> Self {
-        Self::new(
-            status::Code::BAD_GATEWAY,
-            false,
-            0,
-            store::Failure::Reply(error),
-        )
-    }
 }
 
 #[sark::handler]
-async fn visit<C>(redis: &C) -> Response<C::Error>
+async fn visit<C>(redis: &C) -> Result<Response<Visits>, Error<C::Error>>
 where
     C: Client<'_, REDIS_CONNECTOR_ID>,
 {
-    match redis.basic().incr(VISIT_KEY).await {
-        Ok(visits) => Response::success(visits),
-        Err(error) => Response::failure(error),
-    }
+    let visits = redis.basic().incr(VISIT_KEY).await?;
+    Ok(Response {
+        status: Code::OK,
+        body: Visits(visits),
+    })
 }
 
 #[sark::handler]
-async fn reset<C>(redis: &C) -> Response<C::Error>
+async fn reset<C>(redis: &C) -> Result<Response<Line<&'static [u8]>>, Error<C::Error>>
 where
     C: Client<'_, REDIS_CONNECTOR_ID>,
 {
-    let keys = nonempty::Slice::from_ref(&VISIT_KEY);
-    match redis.basic().del(keys).await {
-        Ok(_) => Response::success(0),
-        Err(error) => Response::failure(error),
-    }
+    redis
+        .basic()
+        .del(nonempty::Slice::from_ref(&VISIT_KEY))
+        .await?;
+    Ok(Response {
+        status: Code::OK,
+        body: Line(b"reset".as_slice()),
+    })
 }
 
 sark::define_route! {
     App<C>: C where C: Client<'_, REDIS_CONNECTOR_ID> => {
         GET "/" => async(capacity = MAX_CONNECTIONS, body = discarded) visit,
-        POST "/reset" => async(capacity = MAX_CONNECTIONS, body = discarded) reset,
+        GET "/reset" => async(capacity = MAX_CONNECTIONS, body = discarded) reset,
     }
 }
 

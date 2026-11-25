@@ -2,21 +2,14 @@ pub mod common;
 
 use std::{hint, mem, num::NonZero};
 
-use dope::{
-    core::{
-        BranchError,
-        driver::{
-            Binding, life::recovery::Policy, route::KeyTag, schedule::ready::task::owner, settings,
-        },
-    },
-    manifold::app::receive::limits::Budget,
-    net::wire::{self, Identity},
-};
+use dope::core::driver::{Binding, settings};
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::schedule::ready::task::owner;
+use dope::manifold::app::receive::limits::Budget;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::Identity;
 use dope_fiber::task::storage::scope::Brand;
-use dope_test::{
-    alloc::Tracker,
-    scope::{Driver, Error},
-};
+use dope_test::alloc::Tracker;
 use o3::buffer::hold::limits::Bound;
 use sark_core::{decode::Decode, duplex};
 use sark_fiber::{Config, EmptyState};
@@ -26,8 +19,7 @@ use sark_http::field::metadata::block;
 
 use crate::common::{
     h1::{
-        DUPLEX_STATE, FiberApplication, Layout as _, MultiDuplexApplication, PortableRouter,
-        Session, SingleDuplexApplication,
+        DUPLEX_STATE, Layout as _, MultiDuplexApplication, Session, SingleDuplexApplication,
     },
     h2::{
         apps::Layout as _,
@@ -37,22 +29,18 @@ use crate::common::{
         body::tunnels::{self, ConnectFirst, WebsocketFirst, WebsocketOnly},
         glue::agnostic::{self, AgnApp},
         metadata::{DecodeExt as _, EntriesExt as _},
+        skip::SkipDispatch,
     },
 };
-use common::server::recover;
+use common::route::with_scope;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn router_is_zst() {
-    assert_eq!(mem::size_of::<PortableRouter>(), 0);
-}
-
-#[test]
 fn duplex_layout_is_exact() {
     let layout = Brand::with(|brand| {
-        FiberApplication::new::<Identity, KeyTag<0>>(brand, EmptyState::REF, Config::new(1))
+        SkipDispatch::new::<Identity, KeyTag<0>>(brand, &(), Config::new(1))
             .dimensions(policies::HeadOnly)
     });
     let budget = Budget::new(Bound::new(4096), 0);
@@ -139,9 +127,10 @@ fn duplex_layout_is_exact() {
 
 #[test]
 fn duplex_bind_no_gzip() {
-    let mut reports = Vec::new();
-    Driver::new(settings::Config::for_profile::<sark_fiber::Throughput>()).with_driver(
-        |driver| {
+    with_scope(
+        settings::Config::for_profile::<sark_fiber::Throughput>(),
+        |scope| {
+            let driver = scope.context();
             let clock = date::Clock::new().expect("HTTP date clock");
             let binding = Binding::new(
                 driver.driver_ref().timer(),
@@ -162,25 +151,15 @@ fn duplex_bind_no_gzip() {
             assert_eq!(allocs, 0);
             hint::black_box(&bound);
         },
-        Policy::new(|event| reports.push(event), recover),
-        |result| {
-            result
-                .as_ref()
-                .map_err(|error| match error {
-                    Error::Create(error) => BranchError::First(error.kind()),
-                    Error::Close(error) => BranchError::Second(error.cause()),
-                })
-                .expect("driver");
-        },
     );
-    assert!(reports.is_empty(), "driver retirement: {reports:?}");
 }
 
 #[test]
 fn routes_without_alloc() {
-    let mut reports3 = Vec::new();
-    Driver::new(settings::Config::for_profile::<sark_fiber::Throughput>()).with_driver(
-        |driver| {
+    with_scope(
+        settings::Config::for_profile::<sark_fiber::Throughput>(),
+        |scope| {
+            let driver = scope.context();
             let binding = Binding::new(
                 driver.driver_ref().timer(),
                 owner::Capacity::new(NonZero::<u32>::MIN),
@@ -248,20 +227,6 @@ fn routes_without_alloc() {
                 ));
             }
         },
-        Policy::new(|event| reports3.push(event), recover),
-        |result| {
-            result
-                .as_ref()
-                .map_err(|error| match error {
-                    Error::Create(error) => BranchError::First(error.kind()),
-                    Error::Close(error) => BranchError::Second(error.cause()),
-                })
-                .expect("driver");
-        },
-    );
-    assert!(
-        reports3.is_empty(),
-        "identity-only scope returned I/O: {reports3:?}"
     );
 }
 

@@ -33,10 +33,6 @@ impl<O: credit::Origin> State<O> {
         self.track.retention()
     }
 
-    pub(super) const fn stream(&self) -> admit::Stream {
-        self.track.stream()
-    }
-
     pub(super) const fn logical_len(&self) -> usize {
         self.track.len()
     }
@@ -47,17 +43,6 @@ impl<O: credit::Origin> State<O> {
 
     pub const fn credit(&self) -> credit::Amount {
         self.credit
-    }
-
-    pub(super) fn try_ready(self) -> Result<Self, Self> {
-        match self.track.boundary() {
-            Boundary::End => Ok(self),
-            Boundary::More => Err(self),
-        }
-    }
-
-    pub(super) fn try_end(&mut self) -> Result<usize, body::Error> {
-        self.track.try_end()
     }
 
     pub(super) fn try_exact(&mut self, len: usize) -> Result<(), body::Error> {
@@ -185,10 +170,6 @@ impl<'state, 'ledger, E: credit::Evidence, O: credit::Origin> Turn<'state, 'ledg
     }
 
     pub fn state(&self) -> &State<O> {
-        self.state
-    }
-
-    pub(super) fn state_mut(&mut self) -> &mut State<O> {
         self.state
     }
 

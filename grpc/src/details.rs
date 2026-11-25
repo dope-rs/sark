@@ -13,7 +13,7 @@ use prost::encoding::{self, DecodeContext, int32};
 use sark_core::{
     deadline,
     manifold::{
-        client::{domain, event},
+        client::event,
         schedule,
     },
 };
@@ -38,12 +38,6 @@ use crate::{
     server::{calls, runtime::schedule::start},
     status::repr::Repr,
 };
-
-#[derive(Debug)]
-pub enum RequestError {
-    Connection(conn::Error),
-    Progress(consume::Error),
-}
 
 #[derive(Debug)]
 pub enum Buffered {
@@ -144,10 +138,7 @@ pub enum Diagnostic<'a> {
     Fields(&'a plain::Error),
     Pack(&'a map::Error),
     Connection(&'a conn::Error),
-    Drive(&'a domain::Failure<conn::Error, stream::Key>),
-    /// Preserves the output failure and any failure while resetting it.
-    /// Progress counts refer to the buffer checked by that operation.
-    RequestProgress(&'a domain::Failure<RequestError, stream::Key>),
+    Settle { terminal: &'a conn::Error, stream: stream::Key },
     Timeout(&'a timeout::Error),
     Clock(&'a clock::Range),
     DeadlineBook(&'a heap::Error),
@@ -269,8 +260,7 @@ impl<'a> From<&'a Status> for Diagnostic<'a> {
             Repr::Fields(error) => Self::Fields(error),
             Repr::Pack(error) => Self::Pack(error),
             Repr::Connection(error) => Self::Connection(error),
-            Repr::Drive(error) => Self::Drive(error),
-            Repr::RequestProgress(failure) => Self::RequestProgress(failure),
+            Repr::Settle { terminal, stream } => Self::Settle { terminal, stream: *stream },
             Repr::Clock(error) => Self::Clock(error),
             Repr::DeadlineBook(error) => Self::DeadlineBook(error),
             Repr::Deadline(error) => Self::Deadline(error),

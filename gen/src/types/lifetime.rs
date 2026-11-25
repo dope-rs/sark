@@ -88,13 +88,24 @@ impl<'a> Lifetimes<'a> {
         named
     }
 
-    /// Counts explicit `'_` lifetime slots for the expansion to bind.
-    pub(crate) fn placeholders(&self) -> usize {
-        let mut count = 0;
+    pub(crate) fn driver(&self, bind_placeholders: bool) -> syn::Result<bool> {
+        let mut reserved = false;
+        let mut driver = false;
         self.visit(|lifetime| {
-            count += usize::from(lifetime.is_some_and(|lifetime| lifetime.ident == "_"));
+            let Some(lifetime) = lifetime else { return };
+            match lifetime.ident.to_string().as_str() {
+                "d" | "r#d" => reserved = true,
+                "_" if bind_placeholders => driver = true,
+                _ => {}
+            }
         });
-        count
+        if reserved {
+            return Err(syn::Error::new_spanned(
+                self.ty,
+                "write the driver lifetime as `'_`; `d` is reserved for the expansion",
+            ));
+        }
+        Ok(driver)
     }
 
     fn visit(&self, visit: impl FnMut(Option<&syn::Lifetime>)) {

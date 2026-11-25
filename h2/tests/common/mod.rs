@@ -25,8 +25,3 @@ pub use repeater::Repeater;
 
 pub mod tls;
 
-pub fn recover(
-    failure: dope::core::driver::life::recovery::Recovery<'_, '_>,
-) -> std::convert::Infallible {
-    failure.abort()
-}

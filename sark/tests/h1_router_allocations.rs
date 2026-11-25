@@ -1,6 +1,6 @@
-use std::{convert::Infallible, num::NonZero};
+use std::{ num::NonZero};
 
-use dope::core::driver::{self, life::recovery, schedule::ready::task::owner};
+use dope::core::driver::{self, schedule::ready::task::owner};
 use dope_test::scope;
 use sark::{
     core::{
@@ -21,8 +21,8 @@ use sark::{
 
 pub mod common;
 
-use common::router::{ParamReq, ParamReqHeadersRaw, ParamReqParamsRaw};
-use sark::core::body::admit::{Length, Plan, Retention, Stream};
+use common::router::{ParamReq, ParamReqParamsRaw};
+use sark::core::body::admit::{Length, Plan, Retention};
 
 #[test]
 fn retained_metadata() {
@@ -57,14 +57,9 @@ fn retained_metadata() {
             );
             let ids = request::Seq::new(binding.sequence());
             let blen = wire.len() - hlen;
-            let track = Plan::new(
-                Retention::Retained,
-                blen,
-                Length::Known(blen),
-                Stream::Buffered,
-            )
-            .try_admit(blen, blen)
-            .expect("test body admission");
+            let track = Plan::new(Retention::Retained, blen, Length::Known(blen))
+                .try_admit(blen, blen)
+                .expect("test body admission");
             let request = owner;
             let tail = request
                 .try_clone()
@@ -80,7 +75,7 @@ fn retained_metadata() {
                 Parsed::<_, ParamReq>::new(
                     head,
                     <ParamReqParamsRaw as route::Params>::from_match((PathCapture::new(6, 13),)),
-                    ParamReqHeadersRaw::default(),
+                    (),
                 )
             };
             let req = parsed
@@ -106,12 +101,7 @@ fn retained_metadata() {
             );
             assert_eq!(req.payload.as_slice().as_ptr(), ptr.wrapping_add(hlen));
         },
-        recovery::Policy::new(
-            |event| reports.push(event),
-            |failure: recovery::Recovery<'_, '_>| -> Infallible {
-                panic!("native recovery: {:?}", failure.cause())
-            },
-        ),
+        |event| reports.push(event),
         |result| {
             result
                 .as_ref()

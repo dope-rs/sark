@@ -1,58 +1,70 @@
 use std::convert::Infallible;
 
-pub type Stream<'d, R, A> = <<R as route::Task<'d, A>>::Output as dispatch::Emit<'d, 'd>>::Stream;
-
-pub type Emitted<'d, S, B> = Result<
-    (
-        <S as decode::Encode<'d, 'd>>::Prepared,
-        Option<B>,
-        life::Outcome,
-    ),
-    (
-        <S as decode::Encode<'d, 'd>>::Error,
-        <S as decode::Cancel>::Target,
-    ),
->;
-
-pub type Prepared<'d, S> = Result<
-    (<S as decode::Encode<'d, 'd>>::Prepared, State),
-    (
-        <S as decode::Encode<'d, 'd>>::Error,
-        <S as decode::Cancel>::Target,
-    ),
->;
-
-pub type Complete<'d, S> = Result<
-    (<S as decode::Encode<'d, 'd>>::Prepared, life::Outcome),
-    (
-        <S as decode::Encode<'d, 'd>>::Error,
-        <S as decode::Cancel>::Target,
-    ),
->;
-
+use o3::mem::slot;
 use sark_http::{
-    payload::response::{Response, dispatch, dispatch::chunk::Chunk},
+    payload::response::dispatch::{self, Never, Transaction},
     request::Id,
 };
+use crate::{life, route::Reject};
 
-use crate::{
-    decode, life,
-    route::{self, Reject},
-};
-
-pub enum Outcome<T> {
-    Response(T),
-    Rejected(Reject),
+pub trait Completion<'d>: Sized {
+    fn consume<W: Transaction<'d, 'd, Stream = Never>>(
+        self,
+        writer: W,
+    ) -> (W::Done, life::Outcome);
 }
 
-pub enum Event<'d, E> {
-    /// The initial response is held for emission. A polled task yields this exactly once,
-    /// before body events; it cannot publish informational heads or trailers.
-    Head,
-    Chunk(Chunk<'d>),
-    Failed(E),
-    /// The source ended and its runtime task slot and quota were released before handoff.
-    End,
+impl<'d> Completion<'d> for Infallible {
+    fn consume<W: Transaction<'d, 'd, Stream = Never>>(
+        self,
+        _: W,
+    ) -> (W::Done, life::Outcome) {
+        match self {}
+    }
+}
+
+/// Consumes one queued response into its protocol and stream destinations.
+pub trait Destination<'d>: Sized {
+    type Done;
+
+    fn consume<'s, D, V, E>(
+        self,
+        id: Id<'d>,
+        value: Result<V, E>,
+        stream: slot::Vacant<'s, V::Stream>,
+    ) -> (Self::Done, Option<slot::Occupied<'s, V::Stream>>)
+    where
+        V: dispatch::Response<'d, 'd, D>,
+        E: Into<Reject>;
+}
+
+/// The actual destination of a fixed or streaming response.
+pub trait StreamSlot {
+    type Stream;
+    type Owner;
+
+    fn insert(self, source: Option<Self::Stream>) -> Self::Owner;
+}
+
+impl StreamSlot for () {
+    type Stream = Never;
+    type Owner = ();
+
+    fn insert(self, source: Option<Never>) {
+        match source {
+            None => {}
+            Some(never) => match never {},
+        }
+    }
+}
+
+impl<'a, S> StreamSlot for slot::Vacant<'a, S> {
+    type Stream = S;
+    type Owner = Option<slot::Occupied<'a, S>>;
+
+    fn insert(self, source: Option<S>) -> Self::Owner {
+        source.map(|source| self.insert(source))
+    }
 }
 
 pub enum State {
@@ -66,84 +78,4 @@ pub enum Access<T> {
     /// The stream exists but has no held value for this operation.
     Active,
     Ready(T),
-}
-
-/// Route-specific result retained by one generated task.
-pub struct Output<'d, R: route::Task<'d, A>, A> {
-    id: Id<'d>,
-    outcome: Outcome<R::Output>,
-}
-
-impl<'d, R: route::Task<'d, A>, A> Output<'d, R, A> {
-    pub const fn response(id: Id<'d>, response: R::Output) -> Self {
-        Self {
-            id,
-            outcome: Outcome::Response(response),
-        }
-    }
-
-    pub const fn rejected(id: Id<'d>, reject: Reject) -> Self {
-        Self {
-            id,
-            outcome: Outcome::Rejected(reject),
-        }
-    }
-
-    pub fn into_parts(self) -> (Id<'d>, Outcome<R::Output>) {
-        (self.id, self.outcome)
-    }
-
-    pub fn emit<S>(self, make: impl FnOnce(Id<'d>) -> S) -> Emitted<'d, S, Stream<'d, R, A>>
-    where
-        S: decode::Streaming<'d, 'd>,
-    {
-        let sink = make(self.id);
-        match self.outcome {
-            Outcome::Response(response) => {
-                let emitted = dispatch::Emit::emit(response, sink)?;
-                let (prepared, stream) =
-                    <<R::Output as dispatch::Emit<'d, 'd>>::Kind as dispatch::Dispatch>::fold::<
-                        S,
-                        Stream<'d, R, A>,
-                        _,
-                    >(emitted, |prepared| (prepared, None), S::split_stream);
-                Ok((prepared, stream, life::Outcome::Completed))
-            }
-            Outcome::Rejected(reject) => {
-                let prepared = dispatch::Complete::complete(Response::new(reject.status()), sink)?;
-                Ok((prepared, None, life::Outcome::Rejected))
-            }
-        }
-    }
-}
-/// A completed fixed response whose task slot has already been released.
-pub trait Completion<'d>: Sized {
-    fn emit<E: decode::Encode<'d, 'd>>(self, make: impl FnOnce(Id<'d>) -> E) -> Complete<'d, E>;
-}
-
-impl<'d, R, A> Completion<'d> for Output<'d, R, A>
-where
-    R: route::Task<'d, A>,
-    R::Output: dispatch::Complete<'d, 'd>,
-{
-    fn emit<E: decode::Encode<'d, 'd>>(self, make: impl FnOnce(Id<'d>) -> E) -> Complete<'d, E> {
-        let sink = make(self.id);
-        let (prepared, outcome) = match self.outcome {
-            Outcome::Response(response) => (
-                dispatch::Complete::complete(response, sink)?,
-                life::Outcome::Completed,
-            ),
-            Outcome::Rejected(reject) => (
-                dispatch::Complete::complete(Response::new(reject.status()), sink)?,
-                life::Outcome::Rejected,
-            ),
-        };
-        Ok((prepared, outcome))
-    }
-}
-
-impl<'d> Completion<'d> for Infallible {
-    fn emit<E: decode::Encode<'d, 'd>>(self, _: impl FnOnce(Id<'d>) -> E) -> Complete<'d, E> {
-        match self {}
-    }
 }

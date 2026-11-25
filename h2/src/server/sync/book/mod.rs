@@ -7,58 +7,36 @@ mod table;
 use o3::{
     alloc,
     buffer::resident,
-    depot::{capacity, queue::indexed::lanes::typed::Value},
+    depot::capacity,
 };
 use sark_core::{
     body::credit,
-    decode::{self, exec, request},
-    manifold::schedule::typed,
+    decode::{self, request},
+    manifold::schedule,
 };
 use sark_http::field::metadata::section::rules;
 
 use crate::{
     conn::{self, event, machine},
-    frame::numbers,
-    server::{payload::Buffer, response, state::exchange::Routed},
+    server::state::exchange::Routed,
     stream,
 };
 
 type Delayed<'d, R> =
-    <<<R as decode::Decode>::Head as request::Head>::Start as request::Selection<
-        <R as decode::Decode>::Prepared,
-    >>::Deferred<Routed<'d, <R as decode::Decode>::Prepared, <R as decode::Decode>::Routes>>;
+    <<<R as decode::Decode<'d>>::Head as request::Head<'d>>::Start as request::Selection>::Deferred<Routed<'d, R>>;
 
-type Receiving<'d, R> = request::Admitted<exec::Sync, <R as decode::Decode>::Prepared, Buffer<'d>>;
-
-type State<'d, R> = Value<phase::Phase<'d, R>, response::Pending<'d>, Receiving<'d, R>>;
-
-type Next<'d, R> =
-    typed::Next<phase::Phase<'d, R>, response::Pending<'d>, Receiving<'d, R>, conn::DataBlock>;
-
-type Control<'d, R> = typed::Control<
-    phase::Phase<'d, R>,
-    response::Pending<'d>,
-    Receiving<'d, R>,
-    conn::DataBlock,
-    numbers::ErrorCode,
->;
+type Receiving<'d, R> = crate::server::state::exchange::Buffered<'d, <R as decode::Decode<'d>>::Prepared>;
 
 /// Per-connection synchronous exchange book.
-pub struct Book<'d, R: decode::Decode> {
-    pub(in crate::server::sync) runtime: typed::Runtime<
-        stream::Key,
-        phase::Phase<'d, R>,
-        response::Pending<'d>,
-        Receiving<'d, R>,
-        conn::DataBlock,
-    >,
+pub struct Book<'d, R: decode::Decode<'d>> {
+    pub(in crate::server::sync) runtime: schedule::Runtime<stream::Key, phase::Phase<'d, R>, conn::DataBlock>,
     credit: credit::raw::Account,
 }
 
-impl<'d, R: decode::Decode> Book<'d, R> {
+impl<'d, R: decode::Decode<'d>> Book<'d, R> {
     pub(super) fn try_new(cap: capacity::Count) -> Result<Self, alloc::Error> {
         Ok(Self {
-            runtime: typed::Runtime::try_bounded(cap, cap)?,
+            runtime: schedule::Runtime::try_bounded(cap, cap)?,
             credit: credit::raw::Account::new(),
         })
     }

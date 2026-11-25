@@ -30,12 +30,6 @@ pub enum Status {
     Suspended,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Drain {
-    No,
-    Yes,
-}
-
 /// Ownership result of one retained receive handoff.
 #[must_use]
 #[derive(PartialEq, Eq)]
@@ -174,12 +168,12 @@ where
 
     pub fn event(mut self, id: Id) -> Result<(), R::Error> {
         let token = event::Token::from(id);
-        self.pump(id, Some(token), Drain::Yes)
+        self.pump(id, Some(token))
     }
 
     pub fn token(mut self, id: Id, token: u64) -> Result<(), R::Error> {
         let token = event::Token::new(token).ok_or(conn::Error::Identity { raw: token })?;
-        self.pump(id, Some(token), Drain::Yes)
+        self.pump(id, Some(token))
     }
 
     pub fn credit(&mut self) -> Result<(), R::Error> {
@@ -191,13 +185,13 @@ where
                 self.recv.release(id, bytes)?;
             }
             if matches!(resume, io::Resume::Ready) {
-                self.pump(id, None, Drain::No)?;
+                self.pump(id, None)?;
             }
         }
         Ok(())
     }
 
-    fn pump(&mut self, id: Id, token: Option<event::Token>, drain: Drain) -> Result<(), R::Error> {
+    fn pump(&mut self, id: Id, token: Option<event::Token>) -> Result<(), R::Error> {
         if io::Receive::new(self.conn).is_blocked(id) {
             return Ok(());
         }
@@ -206,7 +200,7 @@ where
                 Receive::Pending => return Ok(()),
                 Receive::Finished => {
                     io::Receive::new(self.conn).finish(id, token)?;
-                    if matches!(drain, Drain::Yes) {
+                    if token.is_some() {
                         self.credit()?;
                     }
                     return Ok(());
@@ -227,7 +221,7 @@ where
                     state?
                 }
             };
-            if matches!(drain, Drain::Yes) {
+            if token.is_some() {
                 self.credit()?;
             }
             if state == Status::Suspended {

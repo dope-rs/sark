@@ -1,18 +1,12 @@
-use crate::manifold::owners;
 use o3::{
     alloc,
-    base::cell::region,
     buffer::{resident, segments},
 };
 use sark_core::manifold::task::app;
 use sark_core::{body::credit, life::audit};
 
-use crate::manifold::{
-    encoder,
-    requests::{self, entries, exchange, task},
-};
+use crate::manifold::requests::{self, entries, exchange};
 
-mod build;
 pub(in crate::manifold) mod claim;
 pub(in crate::manifold) mod input;
 mod ready;
@@ -20,14 +14,14 @@ mod registry;
 pub(in crate::manifold) mod settings;
 pub(in crate::manifold) mod timers;
 
-pub(in crate::manifold) struct Book<'d, A: app::Runtime<'d>, M: owners::Handoff> {
+pub(in crate::manifold) struct Book<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> {
     entries: entries::Entries<'d, A, M>,
     body_credit: credit::raw::Account,
     limits: settings::Limits,
     segments: segments::Pool<resident::Shared<'d>>,
 }
 
-impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Book<'d, A, M> {
+impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Book<'d, A, M> {
     pub(in crate::manifold) fn try_new(plan: settings::Plan) -> Result<Self, alloc::Error> {
         let (slots, cap, limits) = plan.into_parts();
         let cap = cap.get();
@@ -94,20 +88,42 @@ impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Book<'d, A, M> {
         })
     }
 
-    pub(in crate::manifold) fn try_finish<E: credit::Evidence, F>(
+    pub(in crate::manifold) fn try_finish<
+        O, D, B: dope_quic::stream::Recv, const ID: u8, const RECONCILE: bool,
+    >(
         &mut self,
         id: requests::Id,
-        proof: impl FnOnce(crate::manifold::Phase) -> E,
-        response: impl FnOnce(task::Buffered<'d, A::Prepared>) -> Result<encoder::Pending<'d, M>, F>,
-    ) -> Result<exchange::Termination<F>, exchange::Error> {
-        let live = self
-            .entries
-            .identify(id)
-            .map_err(exchange::Error::Request)?;
-        let proof = proof(live.phase());
+        h3: &mut crate::manifold::Session<'d, A::Plan>,
+        app: &A,
+        life: &mut O,
+        handle: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, ID>,
+        deadline: &mut D,
+        quic: &mut dope_quic::conn::scope::Access<
+            '_, ID, B, RECONCILE, o3::buffer::resident::Shared<'d>,
+        >,
+        now: dope::core::driver::schedule::clock::Moment<'d>,
+    ) -> Result<
+        exchange::Termination<Result<crate::frame::ErrorCode, crate::conn::Error>>,
+        exchange::Error,
+    >
+    where
+        O: sark_core::life::Mode<
+            dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, ID>,
+            dope_quic::wire::stream::Id,
+            Retention = M,
+        >,
+        D: crate::manifold::server::deadline::state::State<'d>,
+    {
+        let live = self.entries.identify(id).map_err(exchange::Error::Request)?;
+        let flow = sark_core::life::exchange::Id::new(handle, id.stream_id());
+        if live.phase() != crate::manifold::Phase::Stopped {
+            life.observe(sark_core::life::Event::InputFinished(flow));
+        }
+        let proof = life.body(flow);
         self.body_credit.scope(|mut ledger| {
-            // SAFETY: the selected live slot and account belong to this book.
-            unsafe { ledger.bind(live) }.try_finish(&mut ledger, proof, response)
+            unsafe { ledger.bind(live) }.try_finish::<O, _, _, _, ID, RECONCILE>(
+                &mut ledger, proof, h3, app, deadline, quic, now,
+            )
         })
     }
 
@@ -115,7 +131,7 @@ impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Book<'d, A, M> {
         &mut self,
         id: requests::Id,
         proof: E,
-    ) -> Result<exchange::Stop<task::Owned<'d, A::Task, M>>, requests::Error> {
+    ) -> Result<exchange::Stop<entries::live::raw::Reply<'_, 'd, A, M>>, requests::Error> {
         let live = self.entries.identify(id)?;
         self.body_credit.scope(|mut ledger| {
             // SAFETY: the selected live slot and account belong to this book.
@@ -124,33 +140,17 @@ impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Book<'d, A, M> {
     }
 
     /// Consumes every entry and its credit and queue roots before certifying closure.
-    pub(in crate::manifold) fn drain_owned(
+    pub(in crate::manifold) fn drain_owned<C: Copy, O>(
         self,
-        mut drain: impl for<'id, 'account> FnMut(
-            requests::Id,
-            exchange::Drained<task::Owned<'d, A::Task, M>, region::Identity<'id>>,
-            &mut credit::raw::Ledger<'account, region::Identity<'id>>,
-        ),
-    ) -> audit::Snapshot {
-        let Self {
-            entries,
-            body_credit: mut credit,
-            ..
-        } = self;
-        let residual = credit.scope(|mut ledger| {
-            entries.drain(|id, entry| {
-                let drained = match entry.drain() {
-                    Some(exchange::Drained::Task(task)) => exchange::Drained::Task(task),
-                    Some(exchange::Drained::Exchange { pending }) => exchange::Drained::Exchange {
-                        // SAFETY: each release is consumed from this book's own
-                        // entry while its sole issuing account remains loaned.
-                        pending: pending.map(|release| unsafe { ledger.bind(release) }),
-                    },
-                    None => return,
-                };
-                drain(id, drained, &mut ledger);
-            })
-        });
+        app: std::pin::Pin<&mut A>,
+        life: &mut O,
+        handle: C,
+    ) -> audit::Snapshot
+    where
+        O: sark_core::life::Mode<C, dope_quic::wire::stream::Id, Retention = M>,
+    {
+        let Self { entries, body_credit: mut credit, .. } = self;
+        let residual = credit.scope(|mut ledger| entries.drain(&mut ledger, app, life, handle));
         let held = credit.retained();
         audit::Snapshot::default().request(
             residual.entries,
@@ -159,4 +159,5 @@ impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Book<'d, A, M> {
             residual.ready,
         )
     }
+
 }

@@ -1,5 +1,6 @@
 use crate::server::app::{self, Capacity, Spec};
-use std::marker;
+use dope::{core::driver::route::Identity, manifold::network::listener::conn::Id};
+use super::Http;
 
 use sark_core::manifold::schedule;
 use sark_http::payload::compress::dynamic::hash;
@@ -12,18 +13,18 @@ use crate::{
     },
 };
 
-pub struct State<'d, A, O>
+pub struct State<'d, ID: Identity, A, H: Http<'d, ID> = ()>
 where
-    A: app::Application<'d, crate::conn::event::Ignore, O>,
+    A: app::Application<'d, H::Evidence, Id<'d, ID>>,
 {
-    pub(in crate::server::runtime) carrier: Connection<'d, A>,
-    pub(in crate::server::runtime) app: A::State,
-    owner: marker::PhantomData<fn(O) -> O>,
+    pub(in crate::server) carrier: Connection<'d, A, H::Evidence>,
+    pub(in crate::server) http: H::State,
+    pub(in crate::server) app: <A as app::Application<'d, H::Evidence, Id<'d, ID>>>::State,
 }
 
-impl<'d, A, O> State<'d, A, O>
+impl<'d, ID: Identity, A> State<'d, ID, A>
 where
-    A: app::Application<'d, crate::conn::event::Ignore, O>,
+    A: app::Application<'d, crate::conn::event::Ignore, Id<'d, ID>>,
 {
     pub(super) fn try_new(
         app: &A,
@@ -37,8 +38,8 @@ where
         let app = app.state(capacity).map_err(runtime::Build::App)?;
         Ok(Self {
             carrier,
+            http: (),
             app,
-            owner: marker::PhantomData,
         })
     }
 
@@ -57,11 +58,11 @@ where
     }
 }
 
-impl<'d, A, O> output::State<'d> for State<'d, A, O>
+impl<'d, ID: Identity, A> output::State<'d> for State<'d, ID, A>
 where
-    A: app::Application<'d, crate::conn::event::Ignore, O>,
+    A: app::Application<'d, crate::conn::event::Ignore, Id<'d, ID>>,
 {
-    type Fields = <A as Spec>::Fields;
+    type Fields = <A as Spec<'d>>::Fields;
     type Evidence = event::Ignore;
 
     fn protocol(&mut self) -> &mut Connection<'d, A> {

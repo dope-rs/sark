@@ -22,7 +22,7 @@ pub(in crate::wire) struct Head<'a, H, F> {
     pub(in crate::wire) framing: F,
 }
 
-pub(in crate::wire) trait Count: Copy + Default {
+pub trait Count: Copy + Default {
     fn add(&mut self) -> Result<(), Error>;
 }
 
@@ -66,21 +66,19 @@ fn count_group<C: Count>(total: &mut C, group: &headers::Group<'_>) -> Result<()
     Ok(())
 }
 
-impl<H, F> Head<'_, H, F>
-where
-    H: field::Source<headers::Application>,
-    F: framing::Framing,
-{
+impl framing::Padded {
     pub(in crate::wire) fn plan(
-        &self,
+        response: Context,
+        status: Code,
+        headers: &impl field::Source<headers::Application>,
         server: Server,
         dated: Date,
     ) -> Result<(usize, usize), Error> {
         let mut measure = Measure::default();
-        self.headers.emit(&mut measure);
-        measure.add(Writer::status_len(self.status));
-        measure.add(self.framing.wire_len());
-        measure.add(self.response.connection_field().len());
+        headers.emit(&mut measure);
+        measure.add(Writer::status_len(status));
+        measure.add(Self::WIRE_LEN);
+        measure.add(response.connection_field().len());
         match server {
             Server::Omit => {}
             Server::Include => measure.add(consts::SERVER.len()),
@@ -96,7 +94,13 @@ where
         measure.add(consts::CRLF.len());
         measure.finish()
     }
+}
 
+impl<H, F> Head<'_, H, F>
+where
+    H: field::Source<headers::Application>,
+    F: framing::Framing,
+{
     pub(in crate::wire) fn emit<C: Count>(
         &self,
         out: &mut Writer<'_>,
@@ -198,15 +202,16 @@ impl<'field, C: Count> field::Sink<'field, headers::Application> for Fields<'_, 
             let len = encoded.encoded_len();
             self.out.put(name)?;
             self.out.put(b": ")?;
-            let current = self.out.len();
+            let current = self.out.out.len();
+            let start = self.out.start;
             let mut split = self
                 .out
                 .out
                 .try_split(0, len)
-                .map_err(|error| Writer::failure(current, error))?;
+                .map_err(|error| Writer::failure(current - start, error))?;
             let mut value = split.body();
             encoded
-                .try_write(|bytes| value.write_slice(bytes))
+                .try_write(&mut value)
                 .map_err(Error::ValueCapacity)?;
             split.try_commit().map_err(Error::ValueCapacity)?;
             self.out.put(consts::CRLF)?;
@@ -274,13 +279,31 @@ const _: () = assert!(mem::size_of::<Option<Error>>() <= 3 * mem::size_of::<usiz
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\n";
 
-pub(in crate::wire) struct Writer<'a> {
+pub struct Writer<'a> {
     out: write::Slice<'a, &'a mut usize>,
+    start: usize,
 }
 
 impl<'a> Writer<'a> {
-    pub(in crate::wire) fn exact(out: write::Slice<'a, &'a mut usize>) -> Self {
-        Self { out }
+    pub fn exact(out: write::Slice<'a, &'a mut usize>) -> Self {
+        let start = out.len();
+        Self { out, start }
+    }
+
+    pub fn reborrow(&mut self) -> write::Slice<'_, &mut usize> {
+        self.out.reborrow()
+    }
+
+    pub(in crate::wire) fn stage(&mut self) -> write::Stage<'_, 'a, &'a mut usize> {
+        self.out.stage()
+    }
+
+    pub(in crate::wire) fn try_split(
+        &mut self,
+        head: usize,
+        body: usize,
+    ) -> Result<write::Split<'_, 'a, &'a mut usize>, write::consume::Error> {
+        self.out.try_split(head, body)
     }
 
     pub(in crate::wire) fn status_len(status: Code) -> usize {
@@ -291,19 +314,14 @@ impl<'a> Writer<'a> {
         }
     }
 
-    pub(in crate::wire) fn len(&self) -> usize {
-        self.out.len()
-    }
-
-    pub(in crate::wire) fn finish(self) -> usize {
-        self.out.finish()
+    pub fn len(&self) -> usize {
+        self.out.len() - self.start
     }
 
     pub(in crate::wire) fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let current = self.out.len();
         self.out
             .write_slice(bytes)
-            .map_err(|error| Self::failure(current, error))
+            .map_err(|error| Self::failure(self.len(), error))
     }
 
     pub(in crate::wire) fn put_decimal(&mut self, value: usize) -> Result<(), Error> {

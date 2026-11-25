@@ -1,49 +1,31 @@
-use std::{cell::Cell, convert::Infallible};
-
-use dope_core::driver::{life::recovery, schedule, settings};
+use dope_core::driver::{ schedule, settings};
 use dope_test::scope::{self, Driver};
 use sark_core::manifold::server::drain;
 
 #[test]
-fn retained_event_waits() {
+fn event_budget_records_progress() {
     let mut reports1 = Vec::new();
     Driver::new(settings::Config::default()).with_scope(
         |scope| {
             let (_, _, mut sched) = scope.split();
             let active = sched.begin();
             let work = active.turn().app();
-            let calls = Cell::new(0);
-            drain::Events::fair(work, |mut drain| {
-                assert!(matches!(drain.next_ready::<()>(|| None), Err(drain::Empty)));
-                assert_eq!(work.remaining(), schedule::LIMIT / 2 - 1);
-                for expected in 1..schedule::LIMIT / 2 {
-                    let permit = drain.permit().expect("an event turn remains available");
-                    let item = permit.run(|| {
-                        calls.set(calls.get() + 1);
-                        expected
-                    });
-                    assert_eq!(item, expected);
+            {
+                let _share = work.share::<2>();
+                let mut drain = drain::Events::new(work);
+                for _ in 0..schedule::LIMIT / 2 {
+                    let _permit = drain.permit().expect("an event turn remains available");
                 }
-
-                let deferred = drain.next_ready(|| {
-                    calls.set(calls.get() + 1);
-                    Some(11)
-                });
-                assert!(matches!(deferred, Ok(None)));
-                assert_eq!(calls.get(), schedule::LIMIT / 2 - 1);
+                assert!(drain.permit().is_none());
+                assert_eq!(work.remaining(), 0);
 
                 let report = drain.finish();
                 assert!(report.has_drained());
                 assert!(report.is_exhausted());
-            });
+            }
             assert_eq!(work.remaining(), schedule::LIMIT / 2);
         },
-        recovery::Policy::new(
-            |event| reports1.push(event),
-            |error: recovery::Recovery<'_, '_>| -> Infallible {
-                panic!("native recovery: {:?}", error.cause())
-            },
-        ),
+        |event| reports1.push(event),
         |result| {
             result
                 .as_ref()

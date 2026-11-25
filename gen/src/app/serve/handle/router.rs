@@ -32,9 +32,18 @@ pub(in crate::app) fn build(paths: &Paths, spec: &spec::Spec) -> proc_macro2::To
             connect.register(item.entry)
         });
     let head = head::Head::build(paths, spec, &methods, entries, connect);
-    let decode = decode::Decode::build(paths, spec, &methods, &head, entries, quote!(self));
+    let family = super::task::body::family(
+        &quote!(()),
+        &quote!(::core::convert::Infallible),
+        &quote!(::core::convert::Infallible),
+    );
+    let decode = decode::Decode::build(
+        paths, spec, &methods, &head, entries, quote!(self), &family,
+        &syn::Lifetime::new("'d", proc_macro2::Span::call_site()),
+    );
     let vis = &spec.vis;
     let state_ty = spec.state.ty();
+    let schema = spec.route_plan.check_schema(paths, spec);
     let lives = &spec.state_generics.lifetimes;
     let decls = &spec.state_generics.parameters;
     let values = &spec.state_generics.arguments;
@@ -44,17 +53,17 @@ pub(in crate::app) fn build(paths: &Paths, spec: &spec::Spec) -> proc_macro2::To
         #( #clauses, )*
         #( #routes )*
     };
-    let (decl, args, router) = match &spec.state {
+    let (args, router) = match &spec.state {
         spec::State::Empty(_) => (
             quote!(),
-            quote!(),
             quote! {
-                #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::default::Default)]
-                #vis struct #name;
+                #[derive(::core::clone::Clone, ::core::marker::Copy)]
+                #vis struct #name(());
 
                 impl #name {
                     #vis const fn new() -> Self {
-                        Self
+                        #schema
+                        Self(())
                     }
                 }
 
@@ -75,18 +84,23 @@ pub(in crate::app) fn build(paths: &Paths, spec: &spec::Spec) -> proc_macro2::To
 
                 impl #decl #name #args
                 where
-                    #( #clauses, )*
+                    #bounds
                 {
                     #[inline(always)]
                     #vis const fn new(#v_state: &#l_state #state_ty) -> Self {
+                        #schema
                         Self { #f_state: #v_state }
                     }
                 }
             };
-            (decl, args, router)
+            (args, router)
         }
     };
-    let decoder = decode.implement(paths, &decl, quote!(#name #args where #bounds));
+    let decoder_decl = match &spec.state {
+        spec::State::Empty(_) => quote!(<'d>),
+        spec::State::Bound(_) => quote!(<'d, #l_state, #( #lives: #l_state, )* #( #decls, )*>),
+    };
+    let decoder = decode.implement(paths, &decoder_decl, quote!(#name #args where #bounds));
 
     quote! {
         #decoder

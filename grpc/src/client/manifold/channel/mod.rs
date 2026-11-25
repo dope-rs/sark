@@ -1,142 +1,68 @@
-use std::{cell, num::NonZero, ops};
+use o3::base::Either;
+use std::{cell, num::NonZero, ops::ControlFlow};
 
-use dope::{
-    core::driver::{
-        self,
-        route::{Identity, KeyTag},
-        schedule::{Progress, app, ready::wake},
-    },
-    manifold::{
-        client::{conn, port, session::ingress},
-        service::bindings::endpoint,
-    },
-    net::link::egress::data::{compose, pair},
-    runtime::client,
-};
+use dope::core::driver;
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::core::driver::schedule::app;
+use dope::core::driver::schedule::ready::wake;
+use dope::manifold::app::{Host, creation, env};
+use dope::manifold::client::{conn, port, session};
+use dope::manifold::client::session::codec::staging;
+use dope::manifold::client::session::ingress;
+use dope::manifold::network::client::Pool;
+use dope::manifold::network::client::topology::plan;
+use dope::manifold::service;
+use dope::manifold::service::{bindings, health, sync};
+use dope::manifold::service::bindings::endpoint;
+use dope::net;
+use dope::manifold::network::connection::egress::pair;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::domain;
+use dope::runtime::client;
+use dope::runtime::random::HashState;
 use o3::{
     base::cell::region,
     buffer::{pool, resident},
     depot::queue::resident::Fixed,
-    mem::quota,
 };
 use sark_h2::stream;
 use wake::{fanout, queue, table};
 
 use crate::client::{
-    manifold::{conn::State, ops::cancels, settings},
-    receive::{self, policies::Notify},
+    manifold::{Driver, conn::State, ops::cancels, settings},
 };
 
-mod binding;
 mod handle;
 mod unary;
 
-#[doc(hidden)]
-pub use binding::Binding;
 pub use handle::Handle;
 pub use unary::Unary;
 
 pub(in crate::client::manifold) struct Shared<'d, ID: Identity> {
     pub(in crate::client::manifold) change_waiters: fanout::Set<'d>,
     pub(in crate::client::manifold) sender_waiters: queue::Queue<'d, Fixed<1>>,
-    pub(in crate::client::manifold) completion_waiters: table::Table<'d>,
+    completion_waiters: table::Table<'d>,
     sender_wake: cell::Cell<SenderWake>,
     state: region::Value<region::Identity<'d, 1>, State<'d, ID>>,
     pub(in crate::client::manifold) cancels: cancels::Queue<'d, ID>,
 }
 
-/// The exact state/table pair borrowed from one channel allocation.
-pub(in crate::client::manifold) struct Access<'a, 'life, 'd, ID: Identity> {
-    shared: &'life Shared<'d, ID>,
-    state: &'a mut State<'d, ID>,
-}
-
-impl<'a, 'life: 'a, 'd, ID: Identity> Access<'a, 'life, 'd, ID> {
-    pub(in crate::client::manifold) fn shared(&self) -> &'life Shared<'d, ID> {
-        self.shared
-    }
-
-    pub(in crate::client::manifold) fn with<'call, R>(
-        &'call mut self,
-        run: impl for<'scope> FnOnce(&mut State<'d, ID>, &mut Notify<'scope, 'life, 'd>) -> R,
-    ) -> R {
-        table::Table::with_source(self, |state, scope, sink| {
-            run(state, &mut Notify::new(receive::Scope::new(scope), sink))
-        })
-    }
-
-    fn drain(&mut self) -> cancels::Empty<'life, 'd, ID> {
-        let shared = self.shared;
-        self.with(|state, done| {
-            let mut changed = None;
-            let idle = loop {
-                let (conn, call) = match shared.cancels.pop() {
-                    Ok(call) => call,
-                    Err(idle) => break idle,
-                };
-                if let Some(session) = state.get_mut(conn) {
-                    call.cancel(session, done);
-                    changed = Some(conn);
-                }
-            };
-            if let Some(conn) = changed {
-                if let Some(session) = state.get_mut(conn) {
-                    session.state.refill(done);
-                }
-                shared.wake_space(state);
-                state.signal(conn);
-            }
-            idle
-        })
-    }
-
-    pub(in crate::client::manifold) fn register<T>(
-        &mut self,
-        conn: conn::Id<'d, ID>,
-        key: cancels::Key,
-        stream: stream::Key,
-        value: T,
-    ) -> cancels::Registered<T> {
-        let idle = self.drain();
-        idle.register(conn, key, stream, value)
-    }
-}
-
-impl<'d, ID: Identity> ops::Deref for Access<'_, '_, 'd, ID> {
-    type Target = State<'d, ID>;
-
-    fn deref(&self) -> &Self::Target {
-        self.state
-    }
-}
-
-impl<ID: Identity> ops::DerefMut for Access<'_, '_, '_, ID> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.state
-    }
-}
-
-const _: () = assert!(
-    core::mem::size_of::<Access<'static, 'static, 'static, KeyTag<0>>>()
-        == 2 * core::mem::size_of::<usize>()
-);
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SenderWake {
     None,
-    Capacity(usize),
+    Capacity(NonZero<usize>),
     All,
 }
 
 impl<'d, ID: Identity> Shared<'d, ID> {
-    pub(in crate::client::manifold) fn progress(&self) -> Progress<'d> {
+    pub(in crate::client::manifold) fn progress(&self) -> ControlFlow<()> {
         if self.change_waiters.has_pending()
             || self.sender_wake.get() != SenderWake::None
             || self.completion_waiters.is_draining()
         {
-            Progress::Runnable
+            ControlFlow::Break(())
         } else {
-            Progress::Quiescent
+            ControlFlow::Continue(())
         }
     }
 
@@ -153,13 +79,15 @@ impl<'d, ID: Identity> Shared<'d, ID> {
     }
 
     pub(in crate::client::manifold) fn wake_space(&self, state: &State<'d, ID>) {
-        if !self.sender_waiters.has_waiters() {
-            return;
+        if self.sender_waiters.has_waiters() {
+            self.publish_capacity(state.owner_cap());
         }
-        let slots = state.owner_cap();
-        if slots == 0 {
+    }
+
+    pub(in crate::client::manifold) fn publish_capacity(&self, slots: usize) {
+        let Some(slots) = NonZero::new(slots) else {
             return;
-        }
+        };
         self.sender_wake.set(match self.sender_wake.get() {
             SenderWake::None => SenderWake::Capacity(slots),
             SenderWake::Capacity(pending) => SenderWake::Capacity(pending.max(slots)),
@@ -181,38 +109,24 @@ impl<'d, ID: Identity> Shared<'d, ID> {
                 wake::Drain::Exhausted => return,
             }
         }
-        let wake = || {
-            work.run(|| match self.sender_waiters.wake_one::<0>() {
-                wake::Once::Empty => None,
-                wake::Once::Woke => Some(()),
-            })
-        };
-        match self.sender_wake.get() {
-            SenderWake::None => {}
-            SenderWake::All => {
-                loop {
-                    match wake() {
-                        quota::Admission::Item(()) => {}
-                        quota::Admission::Empty => break,
-                        quota::Admission::Exhausted => return,
-                    }
-                }
-                self.sender_wake.set(SenderWake::None);
+        let mut pending = self.sender_wake.get();
+        while pending != SenderWake::None {
+            let Some(lease) = work.lease() else {
+                self.sender_wake.set(pending);
+                return;
+            };
+            if self.sender_waiters.wake_one::<0>() == wake::Once::Empty {
+                break;
             }
-            SenderWake::Capacity(mut count) => {
-                while count != 0 {
-                    match wake() {
-                        quota::Admission::Item(()) => count -= 1,
-                        quota::Admission::Empty => break,
-                        quota::Admission::Exhausted => {
-                            self.sender_wake.set(SenderWake::Capacity(count));
-                            return;
-                        }
-                    }
-                }
-                self.sender_wake.set(SenderWake::None);
+            drop(lease.commit());
+            if let SenderWake::Capacity(count) = &mut pending {
+                let Some(left) = NonZero::new(count.get() - 1) else {
+                    break;
+                };
+                *count = left;
             }
         }
+        self.sender_wake.set(SenderWake::None);
         loop {
             match self.completion_waiters.drain_one(work) {
                 wake::Drain::Woke => {}
@@ -226,19 +140,51 @@ impl<'d, ID: Identity> Shared<'d, ID> {
         &'a self,
         token: &'a mut region::Token<region::Identity<'d, 1>>,
     ) -> &'a mut State<'d, ID> {
-        self.source(token).state
+        table::Table::with_source(
+            raw::Source { shared: self, token: &mut *token },
+            |state, scope, sink| {
+                self.drain(state, &(scope, sink));
+            },
+        );
+        token.borrow_mut(&self.state)
     }
 
-    pub(in crate::client::manifold) fn source<'a, 'life: 'a>(
-        &'life self,
-        token: &'a mut region::Token<region::Identity<'d, 1>>,
-    ) -> Access<'a, 'life, 'd, ID> {
-        let mut source = Access {
-            shared: self,
-            state: token.borrow_mut(&self.state),
+    pub(in crate::client::manifold) fn drain(
+        &self,
+        state: &mut State<'d, ID>,
+        done: &impl crate::client::receive::policies::Policy,
+    ) -> cancels::Empty<'_, 'd, ID> {
+        let mut changed = None;
+        let idle = loop {
+            let (conn, call) = match self.cancels.pop() {
+                Ok(call) => call,
+                Err(idle) => break idle,
+            };
+            if let Some(session) = state.get_mut(conn) {
+                call.cancel(session, done);
+                changed = Some(conn);
+            }
         };
-        source.drain();
-        source
+        if let Some(conn) = changed {
+            if let Some(session) = state.get_mut(conn) {
+                session.state.refill(done);
+            }
+            self.wake_space(state);
+            state.signal(conn);
+        }
+        idle
+    }
+
+    pub(in crate::client::manifold) fn register<T>(
+        &self,
+        state: &mut State<'d, ID>,
+        conn: conn::Id<'d, ID>,
+        key: cancels::Key,
+        stream: stream::Key,
+        value: T,
+        done: &impl crate::client::receive::policies::Policy,
+    ) -> cancels::Registered<T> {
+        self.drain(state, done).register(conn, key, stream, value)
     }
 
     pub(in crate::client::manifold) fn try_new(
@@ -265,18 +211,45 @@ impl<'d, ID: Identity> Shared<'d, ID> {
     }
 }
 
-pub struct Port<'e, 'd, ID: Identity = KeyTag<0>> {
+pub struct Port<'d, ID: Identity = KeyTag<0>> {
     pub(in crate::client::manifold) ingress: ingress::Plan<ingress::Local>,
     pub(in crate::client::manifold) io:
-        port::Port<'e, 'd, compose::Either<pool::Cursor, pair::Source<resident::Shared<'d>>>, ID>,
+        port::Port<'d, Either<pool::Cursor, pair::Source<resident::Shared<'d>>>, ID>,
     pub(in crate::client::manifold) shared: Shared<'d, ID>,
 }
 
-impl<'life, 'e: 'life, 'd: 'life, ID: Identity + 'life>
-    endpoint::Provider<'life, 'd, ID, { u32::MAX as usize }> for Port<'e, 'd, ID>
+
+impl<'d, ID: Identity + 'd> Port<'d, ID> {
+    pub fn try_bind<'life, E>(
+        &'life self,
+        plan: plan::Plan<ID, { u32::MAX as usize }, plan::Standard, plan::Local<staging::Direct>>,
+        set: service::Snapshot<service::Endpoint<
+            <E::Transport as net::Transport>::Addr, <E::Transport as net::Transport>::Addr,
+        >>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<Host<Pool<
+        'd, 'd, ID, { u32::MAX as usize },
+        bindings::Bound<'life, 'd, Self, Driver, ID, { u32::MAX as usize }>,
+        sync::Preserve, <E::Transport as net::Transport>::Addr, E,
+    >>, creation::Error>
+    where
+        E: env::Spec<Wire = wire::Identity>,
+        E::Transport: net::Transport<Addr: Eq>,
+    {
+        let target = bindings::Bound::bind(self, Driver::new());
+        let setup = session::Setup::new(target, self.ingress);
+        let hash = HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
+        plan.bind(domain::Local::new(wire::Identity), hash)
+            .prepare::<_, _, sync::Preserve, _, E, 16>(setup, set, driver)
+            .map(Host::new)
+    }
+}
+
+impl<'life, 'd: 'life, ID: Identity + 'life>
+    endpoint::Provider<'life, 'd, ID, { u32::MAX as usize }> for Port<'d, ID>
 {
     type Client<'app, P: ?Sized + 'app>
-        = Handle<'app, 'life, 'e, 'd, P, ID>
+        = Handle<'app, 'life, 'd, P, ID>
     where
         'life: 'app,
         'd: 'app;
@@ -293,16 +266,52 @@ impl<'life, 'e: 'life, 'd: 'life, ID: Identity + 'life>
     }
 }
 
-// SAFETY: Shared is the only constructor of Access and borrows its own State.
-// Its completion table is built from that State's immutable protocol limits;
-// every reconnect creates receive claims from the same retained plan. Access
-// keeps the original state/table pair borrowed throughout each scoped operation.
-unsafe impl<'a, 'state: 'a, 'life: 'state, 'd: 'life, ID: Identity>
-    table::raw::Source<'a, 'life, 'd> for &'a mut Access<'state, 'life, 'd, ID>
-{
-    type State = State<'d, ID>;
+pub(in crate::client::manifold) mod raw {
+    use super::{Shared, State, region, table};
+    use crate::client::receive::{self, policies::Policy};
+    use dope::core::driver::route::Identity;
+    use o3::base::num::bounded;
+    use table::raw::Index as _;
 
-    fn parts(self) -> (&'a mut Self::State, &'life table::Table<'d>) {
-        (self.state, &self.shared.completion_waiters)
+    pub(in crate::client::manifold) struct Source<'a, 'target, 'd, ID: Identity> {
+        pub(in crate::client::manifold) shared: &'target Shared<'d, ID>,
+        pub(in crate::client::manifold) token: &'a mut region::Token<region::Identity<'d, 1>>,
+    }
+
+    // State and its table use the same immutable Limits. Reconnection retains
+    // that plan, and the region token keeps the exact state exclusively borrowed.
+    unsafe impl<'a, 'target: 'a, 'd: 'target, ID: Identity>
+        table::raw::Source<'a, 'target, 'd> for Source<'a, 'target, 'd, ID>
+    where
+        State<'d, ID>: 'a,
+    {
+        type State = State<'d, ID>;
+
+        fn parts(self) -> (&'a mut Self::State, &'target table::Table<'d>) {
+            (
+                self.token.borrow_mut(&self.shared.state),
+                &self.shared.completion_waiters,
+            )
+        }
+    }
+
+    pub(in crate::client::manifold) struct Index<'scope>(
+        pub(in crate::client::manifold) receive::Index,
+        pub(in crate::client::manifold) table::Scope<'scope>,
+    );
+
+    // Only indices admitted by the source's Claims are branded in its scope.
+    // Limits admits unary + stream slots <= u32::MAX; each live index is smaller.
+    unsafe impl<'scope> table::raw::Index<'scope> for Index<'scope> {
+        fn index(self) -> bounded::U32<0, { u32::MAX - 1 }> {
+            let Self(index, _scope) = self;
+            unsafe { bounded::raw::u32(index.index() as u32) }
+        }
+    }
+
+    impl<'scope> Policy for (table::Scope<'scope>, table::Sink<'scope, '_, '_>) {
+        fn complete(&self, index: receive::Index) {
+            Index(index, self.0).wake(&self.1);
+        }
     }
 }

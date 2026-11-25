@@ -1,7 +1,5 @@
 use std::arch::aarch64;
 
-use dope_core::dope_sys::thread;
-
 use crate::payload::crc32::Backend;
 
 /// Constructed only after the CPU admits IEEE CRC instructions.
@@ -10,7 +8,7 @@ pub(super) struct Aarch64(());
 
 impl Backend for Aarch64 {
     fn admit() -> Option<Self> {
-        match <dope_core::Backend as thread::Thread>::try_crc32() {
+        match dope_core::try_crc32() {
             Ok(true) => Some(Self(())),
             Ok(false) | Err(_) => None,
         }

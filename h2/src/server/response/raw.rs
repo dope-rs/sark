@@ -60,3 +60,71 @@ const _: () = {
     assert!(size_of::<Inline>() + size_of::<usize>() == size_of::<resident::Shared<'static>>());
     assert!(align_of::<Inline>() == align_of::<usize>());
 };
+
+pub(in crate::server::response) fn head<'a, 'd>(
+    mut target: o3::mem::slot::Vacant<'a, super::Head<'d>>,
+    state: sark_core::manifold::task::response::State,
+    count: super::Count,
+) -> o3::mem::slot::Occupied<'a, super::Head<'d>> {
+    let target_ptr = target.get_mut().as_mut_ptr();
+    // SAFETY: the caller's vacancy retains this exact final head field exclusively.
+    unsafe {
+        std::ptr::addr_of_mut!((*target_ptr).pending).write(super::Pending::empty());
+        std::ptr::addr_of_mut!((*target_ptr).state).write(state);
+        std::ptr::addr_of_mut!((*target_ptr).linked).write(o3::buffer::hold::Charge::default());
+        std::ptr::addr_of_mut!((*target_ptr).copied).write(false);
+        std::ptr::addr_of_mut!((*target_ptr).count).write(count);
+        target.assume_init()
+    }
+}
+
+#[repr(C)]
+struct HeadLayout<'d> {
+    tag: u8,
+    head: super::Head<'d>,
+}
+
+#[repr(C)]
+struct BodyLayout<'d> {
+    tag: u8,
+    pending: super::Pending<'d>,
+    state: sark_core::manifold::task::response::State,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(HeadLayout<'_>, head)
+        + std::mem::offset_of!(super::Head<'_>, pending)
+        == std::mem::offset_of!(BodyLayout<'_>, pending));
+    assert!(std::mem::offset_of!(HeadLayout<'_>, head)
+        + std::mem::offset_of!(super::Head<'_>, state)
+        == std::mem::offset_of!(BodyLayout<'_>, state));
+};
+
+/// # Safety
+/// T has a repr(u8) variant containing only Head at this exact value address.
+pub(in crate::server) unsafe fn head_ptr<'d, T>(
+    value: std::ptr::NonNull<T>,
+) -> std::ptr::NonNull<super::Head<'d>> {
+    unsafe { value.byte_add(std::mem::offset_of!(HeadLayout<'d>, head)).cast() }
+}
+
+/// # Safety
+/// T has a repr(u8) variant containing only Head; its old payload is consumed.
+pub(in crate::server) unsafe fn destination<'a, 'd, T>(
+    vacant: &mut sark_core::manifold::schedule::Vacancy<'a, crate::stream::Key, T>,
+) -> o3::mem::slot::Vacant<'a, super::Head<'d>> {
+    let value = unsafe { head_ptr(vacant.as_mut_ptr()) };
+    unsafe {
+        o3::mem::slot::Vacant::new(
+            &mut *value.as_ptr().cast::<MaybeUninit<super::Head<'d>>>(),
+        )
+    }
+}
+
+pub(in crate::server) fn into_pending<'d>(
+    head: o3::mem::slot::Occupied<'_, super::Head<'d>>,
+) -> super::Pending<'d> {
+    let mut vacant = head.into_uninit();
+    // Only Pending owns destruction; the remaining Head fields are plain facts.
+    unsafe { std::ptr::addr_of!((*vacant.get_mut().as_mut_ptr()).pending).read() }
+}

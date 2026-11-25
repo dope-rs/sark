@@ -8,28 +8,33 @@ use crate::{
     },
     macros::tokens::local,
     runtime::paths::Paths,
+    types,
 };
 
 mod flow;
 
 pub(in crate::app::serve::handle) struct State {
-    pub(in crate::app::serve::handle) prepared: syn::Ident,
+    pub(in crate::app::serve::handle) prepared: TokenStream,
+    pub(in crate::app::serve::handle) prepared_ident: syn::Ident,
+    pub(in crate::app::serve::handle) scope: types::Generics,
     pub(in crate::app::serve::handle) request: syn::Ident,
     pub(in crate::app::serve::handle) guarded: syn::Ident,
-    pub(in crate::app::serve::handle) routes: syn::Ident,
+    pub(in crate::app::serve::handle) guarded_routed: TokenStream,
+    pub(in crate::app::serve::handle) guarded_methods: TokenStream,
     pub(in crate::app::serve::handle) definition: TokenStream,
 }
 
-struct Case {
+struct Case<'a> {
+    entry: &'a spec::Entry,
     guarded: bool,
     kind: spec::Kind,
     open: syn::Ident,
     finished: syn::Ident,
     open_fn: syn::Ident,
     done_fn: syn::Ident,
-    end_fn: syn::Ident,
     variants: TokenStream,
-    each: TokenStream,
+    inspect: TokenStream,
+    policy: TokenStream,
     fold: TokenStream,
     body: TokenStream,
     finish: TokenStream,
@@ -41,33 +46,54 @@ impl State {
         spec: &spec::Spec,
         head: &head::Head,
         entries: &[serve::RouteSpec<'_, M>],
+        family_items: &TokenStream,
     ) -> Self {
         use quote::{format_ident, quote};
 
         let ns_core = &paths.core;
+        let ns_http = &paths.http;
         let [v_body, v_slot] = ["body", "slot"].map(local);
-        let [v_each, v_fold, v_visit] = ["each", "fold", "visit"].map(local);
+        let [v_fold, v_visit] = ["fold", "visit"].map(local);
         let [v_head, v_len] = ["head", "content_length"].map(local);
         let [v_bound, v_limit, v_error, v_state] =
             ["boundary", "limit", "error", "state"].map(local);
 
-        let vis = &spec.vis;
+        let scope = spec.request_scope(entries.iter().map(|item| item.entry));
+        let driver_scope = spec.driver_scope(entries.iter().map(|item| item.entry));
+        let driver_parameters = driver_scope.declaration();
+        let driver_lives = &driver_scope.lifetimes;
+        let driver_params = &driver_scope.parameters;
+        let arguments = scope.application();
+        let lives = &scope.lifetimes;
+        let args = &scope.arguments;
+        let bounds = spec.request_bounds(paths, entries.iter().map(|item| item.entry));
+        let environment = spec.state_generics.lifetime("env");
+        let [phase, payload_type, fold] = spec.state_generics.idents(["__Phase", "__Payload", "__Fold"]);
         let selected = &head.names.prepared_ident;
-        let prepared = format_ident!("{}Prepared", spec.name);
+        let (prepared_ident, prepared) = spec.prepared(entries.iter().map(|item| item.entry));
         let ident = format_ident!("{}Request", spec.name);
         let family = format_ident!("{}RequestFamily", spec.name);
         let all_p = entries.iter().all(|item| item.entry.guards.is_empty());
         let all_g = entries.iter().all(|item| !item.entry.guards.is_empty());
         let mixed = !all_p && !all_g;
-        let (plain, guarded, routes) = if mixed {
-            (
-                format_ident!("{}Plain", spec.name),
-                format_ident!("{}Guarded", spec.name),
-                format_ident!("{}GuardedFamily", spec.name),
-            )
-        } else {
-            (ident.clone(), ident.clone(), family.clone())
-        };
+        let plain = if mixed { format_ident!("{}Plain", spec.name) } else { ident.clone() };
+        let guarded = format_ident!("{}Guarded", spec.name);
+        let plain_scope = spec.request_scope(entries.iter()
+            .filter(|item| !mixed || item.entry.guards.is_empty()).map(|item| item.entry));
+        let guarded_scope = spec.request_scope(entries.iter()
+            .filter(|item| !mixed || !item.entry.guards.is_empty()).map(|item| item.entry));
+        let plain_lives = &plain_scope.lifetimes;
+        let plain_args = &plain_scope.arguments;
+        let guarded_lives = &guarded_scope.lifetimes;
+        let guarded_args = &guarded_scope.arguments;
+        let guarded_params = &guarded_scope.parameters;
+        let guarded_bounds = spec.request_bounds(paths, entries.iter()
+            .filter(|item| !item.entry.guards.is_empty()).map(|item| item.entry));
+        let mut guard_variants = Vec::new();
+        let mut guard_bodies = Vec::new();
+        let mut guard_inspect = Vec::new();
+        let mut guard_finish = Vec::new();
+        let mut guard_defer = Vec::new();
         let mut cases = Vec::with_capacity(entries.len());
         let mut admits = Vec::new();
         let mut start = Vec::with_capacity(entries.len());
@@ -77,67 +103,114 @@ impl State {
             let variant = &item.prepared;
             let slot = &item.request;
             let route = &entry.route;
+            let schema = entry.schema(paths, spec.state.ty(), &environment);
+            let slot_arguments = spec.request_scope(::core::iter::once(entry)).application();
             let open = format_ident!("{variant}Open");
             let finished = format_ident!("{variant}Finished");
-            let [open_ty, done_ty, open_fn, done_fn, end_fn] = match item.kind {
-                spec::Kind::Sync => ["SyncOpen", "SyncFinished", "sync_open", "sync_done", "sync"],
-                spec::Kind::Fiber => ["TaskOpen", "TaskFinished", "task_open", "task_done", "task"],
+            let [open_ty, done_ty, open_fn, done_fn] = match item.kind {
+                spec::Kind::Sync => ["SyncOpen", "SyncFinished", "sync_open", "sync_done"],
+                spec::Kind::Fiber => ["TaskOpen", "TaskFinished", "task_open", "task_done"],
                 spec::Kind::Stream => [
                     "UnsupportedOpen",
                     "UnsupportedFinished",
                     "reject_open",
                     "reject_done",
-                    "reject",
                 ],
                 spec::Kind::Duplex => [
                     "DuplexOpen",
                     "DuplexFinished",
                     "duplex_open",
                     "duplex_done",
-                    "duplex",
                 ],
             }
             .map(|name| syn::Ident::new(name, proc_macro2::Span::call_site()));
+            let policy = quote!(<#schema as #ns_core::route::Schema>::Body);
+            let index = (item.kind == spec::Kind::Sync).then(|| quote!(<#policy>));
             let variants = quote! {
-                #open(#slot, F::#open_ty),
-                #finished(#slot, F::#done_ty),
-            };
-            let each = quote! {
-                Self::#open(#v_slot, #v_body) => #v_each.#open_fn(#v_slot, #v_body),
-                Self::#finished(#v_slot, #v_body) => #v_each.#done_fn(#v_slot, #v_body),
+                #open(#slot #slot_arguments, #phase::#open_ty #index),
+                #finished(#slot #slot_arguments, #phase::#done_ty #index),
             };
             let fold = quote! {
                 Self::#open(#v_slot, #v_body) => #v_fold.#open_fn(#v_slot, #v_body),
                 Self::#finished(#v_slot, #v_body) => #v_fold.#done_fn(#v_slot, #v_body),
             };
             let body = quote! {
-                Self::#open(.., #v_body) => #v_visit.apply(
+                Self::#open(.., #v_body) => #v_visit.apply::<#policy>(
                     #ns_core::decode::state::body::Value::#open_ty(#v_body),
                 ),
-                Self::#finished(.., #v_body) => #v_visit.apply(
+                Self::#finished(.., #v_body) => #v_visit.apply::<#policy>(
                     #ns_core::decode::state::body::Value::#done_ty(#v_body),
                 ),
             };
+            let inspect = quote! {
+                Self::#open(.., #v_body) => #v_visit.apply::<#policy>(
+                    #ns_core::decode::state::body::Mut::#open_ty(#v_body),
+                ),
+                Self::#finished(.., #v_body) => #v_visit.apply::<#policy>(
+                    #ns_core::decode::state::body::Mut::#done_ty(#v_body),
+                ),
+            };
+            let ended = if item.kind == spec::Kind::Sync {
+                quote!(#phase::sync::<#policy>(#v_body))
+            } else { quote!(#v_body) };
             let finish = quote! {
-                Self::#open(#v_slot, #v_body) => ::core::result::Result::Ok(Self::#finished(
-                    #v_slot, <F as #ns_core::decode::state::Finish>::#end_fn(#v_body),
-                )),
-                Self::#finished(#v_slot, #v_body) =>
-                    ::core::result::Result::Err(Self::#finished(#v_slot, #v_body)),
+                Self::#open(#v_slot, #v_body) =>
+                    ::core::result::Result::Ok(Self::#finished(#v_slot, #ended)),
+                Self::#finished(..) => ::core::result::Result::Err(self),
             };
             let gated = !entry.guards.is_empty();
             let subset = if gated { &guarded } else { &plain };
-            if !gated {
-                let (input, payload) = match item.kind {
-                    spec::Kind::Duplex => (quote!(()), quote!(::core::default::Default::default())),
-                    _ => (
-                        quote!(#v_body),
-                        quote!(::core::convert::From::from(#v_body)),
-                    ),
+            let (input, first, last) = match item.kind {
+                spec::Kind::Sync => (
+                    quote!(#v_body),
+                    quote!(#payload_type::sync_open::<#policy>(#v_body)),
+                    quote!(#payload_type::sync_done::<#policy>(#v_body)),
+                ),
+                spec::Kind::Duplex => (
+                    quote!(()),
+                    quote!(::core::default::Default::default()),
+                    quote!(::core::default::Default::default()),
+                ),
+                spec::Kind::Fiber | spec::Kind::Stream => (
+                    quote!(#v_body),
+                    quote!(::core::convert::From::from(#v_body)),
+                    quote!(::core::convert::From::from(#v_body)),
+                ),
+            };
+            if gated {
+                let raw = quote! {
+                    #ns_core::request::raw::Parsed<
+                        #ns_core::request::Head<
+                            #ns_http::field::metadata::section::storage::Bytes,
+                            <#schema as #ns_core::route::Schema>::Frame,
+                        >,
+                        #schema,
+                    >
                 };
+                let length = (item.kind == spec::Kind::Duplex)
+                    .then(|| quote!(::core::option::Option<::core::primitive::usize>,));
+                let extra = (item.kind == spec::Kind::Duplex).then(|| quote!(#v_len,));
+                guard_variants.push(quote! {
+                    #open(#raw, #length #phase::#open_ty #index),
+                    #finished(#raw, #length #phase::#done_ty #index),
+                });
+                guard_bodies.push(body.clone());
+                guard_inspect.push(inspect.clone());
+                guard_finish.push(quote! {
+                    #guarded::#open(#v_head, #extra #v_body) =>
+                        ::core::result::Result::Ok(#guarded::#finished(#v_head, #extra #ended)),
+                    #guarded::#finished(..) => ::core::result::Result::Err(#v_state),
+                });
+                guard_defer.push(quote! {
+                    #guarded::#open(#v_head, #extra #input) =>
+                        #guarded::#open(#v_head, #extra #first),
+                    #guarded::#finished(#v_head, #extra #input) =>
+                        #guarded::#finished(#v_head, #extra #last),
+                });
+            } else {
                 admits.push(quote! {
-                    Self::#open(#v_slot, #input) => #ident::#open(#v_slot, #payload),
-                    Self::#finished(#v_slot, #input) => #ident::#finished(#v_slot, #payload),
+                    Self::#open(#v_slot, #input) => #ident::#open(#v_slot, #first),
+                    Self::#finished(#v_slot, #input) => #ident::#finished(#v_slot, #last),
                 });
             }
 
@@ -149,17 +222,21 @@ impl State {
                     quote! { #slot { head: #v_head } }
                 }
             };
-            let method = gated.then(|| entry.method.http_token(paths));
             let started = |phase: &syn::Ident, body: TokenStream| {
-                let state = quote! { #subset::#phase(#req_slot, #body) };
+                let state = if gated {
+                    let extra = (item.kind == spec::Kind::Duplex).then(|| quote!(#v_len,));
+                    quote! { #guarded::#phase(#v_head, #extra #body) }
+                } else {
+                    quote! { #subset::#phase(#req_slot, #body) }
+                };
                 if all_p {
                     quote! { #ns_core::decode::request::Plain::new(#state) }
                 } else if all_g {
-                    quote! { #ns_core::decode::request::Guarded::new(#state, #method) }
+                    quote! { #ns_core::decode::request::Guarded::new(#state) }
                 } else if !gated {
                     quote! { #ns_core::decode::request::Start::plain(#state) }
                 } else {
-                    quote! { #ns_core::decode::request::Start::guarded(#state, #method) }
+                    quote! { #ns_core::decode::request::Start::guarded(#state) }
                 }
             };
             match item.kind {
@@ -178,12 +255,9 @@ impl State {
                     let done_v = started(&finished, quote!(#v_body));
                     start.push(quote! {
                         Self::#variant(#v_head, #v_len) => match #ns_core::body::admit::Plan::new(
-                            <<#route as #ns_core::route::Spec>::Request
-                                as #ns_core::route::Schema>::BODY_RETENTION,
-                            <#route as #ns_core::route::Spec>::MAX_BODY,
+                            <#schema as #ns_core::route::Schema>::BODY_RETENTION,
+                            #route::MAX_BODY,
                             #ns_core::body::admit::Length::from_option(#v_len),
-                            <<<#route as #ns_core::route::Spec>::Request
-                                as #ns_core::route::Own>::Mode as #ns_core::route::Mode>::STREAM,
                         ).try_start(#v_limit, #v_bound) {
                             ::core::result::Result::Ok(
                                 #ns_core::body::admit::Start::Open(#v_body),
@@ -201,30 +275,37 @@ impl State {
                 }
             }
             cases.push(Case {
+                entry,
                 guarded: gated,
                 kind: item.kind,
                 open,
                 finished,
                 open_fn,
                 done_fn,
-                end_fn,
                 variants,
-                each,
+                inspect,
+                policy,
                 fold,
                 body,
                 finish,
             });
         }
 
+        let guarded_type = |phase: TokenStream| if all_p {
+            quote!(::core::convert::Infallible)
+        } else {
+            quote!(#guarded<#( #guarded_lives, )* #( #guarded_args, )* #phase>)
+        };
+        let guarded_routed = guarded_type(quote!(#ns_core::decode::state::Routed));
         let start_ty = if all_p {
-            quote!(#ns_core::decode::request::Plain<#plain<#ns_core::decode::state::Routed>>)
+            quote!(#ns_core::decode::request::Plain<#plain<#( #plain_lives, )* #( #plain_args, )* #ns_core::decode::state::Routed>>)
         } else if all_g {
-            quote!(#ns_core::decode::request::Guarded<#guarded<#ns_core::decode::state::Routed>>)
+            quote!(#ns_core::decode::request::Guarded<#guarded_routed>)
         } else {
             quote! {
                 #ns_core::decode::request::Start<
-                    #plain<#ns_core::decode::state::Routed>,
-                    #guarded<#ns_core::decode::state::Routed>,
+                    #plain<#( #plain_lives, )* #( #plain_args, )* #ns_core::decode::state::Routed>,
+                    #guarded_routed,
                 >
             }
         };
@@ -248,11 +329,13 @@ impl State {
                     (
                         quote!(#kind),
                         quote! {
-                        impl #ns_core::decode::state::Homogeneous<#prepared, #kind> for #family {
+                        impl #driver_parameters #ns_core::decode::state::Homogeneous<'d, #prepared, #kind> for #family
+                        where #bounds
+                        {
                             fn fold<
-                                F: #ns_core::decode::state::Set,
-                                T: #ns_core::decode::exec::Fold<#prepared, F, #kind>,
-                            >(#v_state: #ident<F>, #v_fold: T) -> T::Output {
+                                #phase: #ns_core::decode::state::Set,
+                                #fold: #ns_core::decode::exec::Fold<'d, #prepared, #phase, #kind>,
+                            >(#v_state: #ident<#( #lives, )* #( #args, )* #phase>, #v_fold: #fold) -> #fold::Output {
                                 match #v_state { #( #kinds )* }
                             }
                         }
@@ -264,55 +347,77 @@ impl State {
                     proc_macro2::TokenStream::new(),
                 ),
             };
-        let core = flow::render(paths, vis, &prepared, &ident, &family, cases.iter());
-        let subsets = mixed.then(|| {
+        let core = flow::render(paths, spec, &driver_scope, &bounds, &prepared, &ident, &family, family_items, cases.iter());
+        let plain_subset = mixed.then(|| {
             let plain_f = format_ident!("{}PlainFamily", spec.name);
-            let p = flow::render(
-                paths,
-                vis,
-                &prepared,
-                &plain,
-                &plain_f,
-                cases.iter().filter(|case| !case.guarded),
-            );
-            let g = flow::render(
-                paths,
-                vis,
-                &prepared,
-                &guarded,
-                &routes,
-                cases.iter().filter(|case| case.guarded),
-            );
-            quote!(#p #g)
+            flow::render(paths, spec, &driver_scope, &bounds, &prepared, &plain,
+                &plain_f, family_items, cases.iter().filter(|case| !case.guarded))
         });
+        let guarded_definition = (!all_p).then(|| {
+            let vis = &spec.vis;
+            let visitor = spec.state_generics.ident("__Visitor");
+            quote! {
+                #[doc(hidden)]
+                #vis enum #guarded<#( #guarded_lives, )* #( #guarded_params, )* #phase: #ns_core::decode::state::Set>
+                where #guarded_bounds
+                { #( #guard_variants )* }
+                impl<#( #guarded_lives, )* #( #guarded_params, )* #phase: #ns_core::decode::state::Set>
+                    #ns_core::decode::state::body::Flow<#phase>
+                    for #guarded<#( #guarded_lives, )* #( #guarded_args, )* #phase>
+                where #guarded_bounds
+                {
+                    fn fold<#visitor: #ns_core::decode::state::body::Fold<#phase>>(
+                        self, #v_visit: #visitor,
+                    ) -> #visitor::Output { match self { #( #guard_bodies )* } }
+                    fn inspect<#visitor: #ns_core::decode::state::body::Inspect<#phase>>(
+                        &mut self, #v_visit: #visitor,
+                    ) -> #visitor::Output { match self { #( #guard_inspect )* } }
+                }
+            }
+        });
+        let guarded_type = guarded_type(quote!(#phase));
+        let guarded_methods = quote! {
+            type Guarded<#phase: #ns_core::decode::state::Set> = #guarded_type;
+            fn defer_guarded<#payload_type: #ns_core::decode::state::admit::Payload>(
+                #v_state: Self::Guarded<#ns_core::decode::state::Routed>,
+            ) -> Self::Guarded<#payload_type> {
+                match #v_state { #( #guard_defer )* }
+            }
+            fn finish_guarded<#phase: #ns_core::decode::state::admit::End>(
+                #v_state: Self::Guarded<#phase>,
+            ) -> ::core::result::Result<Self::Guarded<#phase>, Self::Guarded<#phase>> {
+                match #v_state { #( #guard_finish )* }
+            }
+        };
         let admission = (!all_g).then(|| {
             quote! {
-                impl<G: #ns_core::decode::state::admit::Payload>
-                    #ns_core::decode::state::Admission<G> for #plain<#ns_core::decode::state::Routed>
+                impl<#( #driver_lives, )* #( #driver_params, )* #payload_type: #ns_core::decode::state::admit::Payload>
+                    #ns_core::decode::state::Admission<'d, #prepared, #payload_type> for #plain<#( #plain_lives, )* #( #plain_args, )* #ns_core::decode::state::Routed>
+                where #bounds
                 {
-                    type Output = #ident<G>;
+                    type Output = #ident<#( #lives, )* #( #args, )* #payload_type>;
                     fn admit(self) -> Self::Output {
                         match self { #( #admits )* }
                     }
                 }
             }
         });
-        let prepared_variants = entries.iter().map(|item| &item.prepared);
-        let prepared_slots = entries.iter().map(|item| &item.request);
         let tokens = quote! {
-            #[doc(hidden)]
-            #vis enum #prepared { #( #prepared_variants(#prepared_slots), )* }
-
-            impl #ns_core::decode::request::Prepared for #prepared {
+            impl #driver_parameters #ns_core::decode::request::Prepared<'d> for #prepared
+            where #bounds
+            {
                 type Execution = #exec;
                 type Family = #family;
             }
             #uniform
             #core
-            #subsets
+            #plain_subset
+            #guarded_definition
             #admission
 
-            impl #ns_core::decode::request::Head for #selected {
+            impl #driver_parameters #ns_core::decode::request::Head<'d> for #selected #arguments
+            where #bounds
+            {
                 type Prepared = #prepared;
                 type Start = #start_ty;
 
@@ -333,9 +438,12 @@ impl State {
         };
         Self {
             prepared,
+            prepared_ident,
+            scope,
             request: ident,
             guarded,
-            routes,
+            guarded_routed,
+            guarded_methods,
             definition: tokens,
         }
     }

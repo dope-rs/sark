@@ -45,7 +45,7 @@ impl Ledger {
         recv: &mut recv::Receive<'_, 'scope, ID, B, RECONCILE, D>,
     ) -> Result<(), Credit> {
         let hash = id.number();
-        match self.entries.entry(hash, |entry| entry.stream_id == id) {
+        match self.entries.try_entry(hash, |entry| entry.stream_id == id) {
             None => {
                 return Err(Credit::Capacity {
                     stream_id: id,

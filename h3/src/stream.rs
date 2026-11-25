@@ -45,21 +45,6 @@ impl From<Id> for Target {
     }
 }
 
-/// An abandoned response's routing identity, retained for its original driver.
-/// It cannot be reused as authority to send on another connection.
-#[repr(transparent)]
-pub struct Cancellation(Target);
-
-impl Cancellation {
-    pub(crate) const fn new(target: Target) -> Self {
-        Self(target)
-    }
-
-    pub const fn stream_id(&self) -> Id {
-        self.0.stream_id()
-    }
-}
-
 /// Owner-tagged H3 target that may outlive one QUIC connection access.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

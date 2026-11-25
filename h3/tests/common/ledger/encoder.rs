@@ -21,7 +21,7 @@ impl Encoder for encoder::Encoder {
 
     fn try_feedback(&mut self, input: Instruction) -> Result<(), stream::Error> {
         let mut wire = Vec::new();
-        input.encode(&mut wire);
+        assert!(input.try_encode(&mut wire).is_ok());
         let used = self.ingest(&wire)?;
         assert_eq!(used, wire.len());
         Ok(())

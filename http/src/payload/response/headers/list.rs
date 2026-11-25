@@ -4,10 +4,17 @@ use o3::alloc;
 
 use crate::{
     field::{self, Lower, Value, storage},
-    h1::{codec::decode::fields, field::Entry},
+    h1::field::Entry,
 };
 
 type Field<'field, N> = (N, Value<Cow<'field, [u8]>>);
+
+#[derive(Debug)]
+pub enum Error {
+    Name(storage::Error),
+    Value(storage::Error),
+    Allocation(alloc::Error),
+}
 
 #[derive(PartialEq, Eq)]
 pub struct List<'field, N = Lower<Cow<'field, str>>> {
@@ -40,7 +47,7 @@ impl<'field, N> List<'field, N> {
     }
 
     fn try_append(&mut self, field: Field<'field, N>) -> Result<(), alloc::Error> {
-        alloc::try_vacant(&mut self.entries)?(field);
+        alloc::try_vacant(&mut self.entries)?.insert(field);
         Ok(())
     }
 }
@@ -66,25 +73,23 @@ impl<Scope: Copy> field::Source<Scope> for List<'_, storage::Lower<Cow<'_, str>,
     }
 }
 
-impl<'input> fields::Sink<'input> for List<'_> {
-    type Error = fields::Error;
-
-    fn push(&mut self, name: &'input [u8], value: &'input [u8]) -> Result<(), Self::Error> {
-        let name = Lower::try_copy(name).map_err(fields::Error::Name)?;
-        let value = Value::try_copy(value).map_err(fields::Error::Value)?;
+impl List<'_> {
+    pub fn try_push(&mut self, name: &[u8], value: &[u8]) -> Result<(), Error> {
+        let name = Lower::try_copy(name).map_err(Error::Name)?;
+        let value = Value::try_copy(value).map_err(Error::Value)?;
         self.try_append((name, value))
-            .map_err(fields::Error::Allocation)
+            .map_err(Error::Allocation)
     }
 
-    fn entry(&mut self, field: Entry<'input>) -> Result<(), Self::Error> {
+    pub fn try_entry(&mut self, field: Entry<'_>) -> Result<(), Error> {
         let name = Lower::try_entry(field)
             .map_err(storage::Error::Allocation)
-            .map_err(fields::Error::Name)?;
+            .map_err(Error::Name)?;
         let value = Value::try_entry(field)
             .map_err(storage::Error::Allocation)
-            .map_err(fields::Error::Value)?;
+            .map_err(Error::Value)?;
         self.try_append((name, value))
-            .map_err(fields::Error::Allocation)
+            .map_err(Error::Allocation)
     }
 }
 
@@ -96,3 +101,5 @@ impl<'a, 'field, N> IntoIterator for &'a List<'field, N> {
         self.iter()
     }
 }
+
+const _: () = assert!(core::mem::size_of::<Error>() <= 3 * core::mem::size_of::<usize>());

@@ -4,7 +4,18 @@ pub mod response;
 mod state;
 
 pub use key::Key;
-use sark_http::{field::base64, h1::framing, payload::response::status};
+use sark_http::{
+    field::base64,
+    h1::{framing, head::line::Version},
+    payload::response::status,
+};
+
+fn require_http11(version: Version) -> Result<(), Error> {
+    match version {
+        Version::Eleven => Ok(()),
+        Version::Ten => Err(Error::Version { actual: 0 }),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldError {

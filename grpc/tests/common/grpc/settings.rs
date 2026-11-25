@@ -1,50 +1,37 @@
-use std::{convert, net};
+use std::net;
 
-use dope::{
-    core::{
-        BranchError,
-        driver::{
-            life::recovery,
-            route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn},
-            settings::{self, errors},
-        },
-        io::{
-            Reclaimed, socket,
-            socket::{Listener, option},
-        },
-    },
-    manifold::{
-        self,
-        app::env::{self, quota},
-        network::listener::{config::Flights, handler::failures, topology::Direct},
-        timing,
-    },
-    net::{tcp, wire},
-    runtime::{
-        executor,
-        executor::session::Completion,
-        topology::{self, error, lending},
-    },
-};
+use dope::core::driver::life::creation::Attempt;
+use dope::core::driver::life::domain::Teardown;
+use dope::core::driver::route::{FrameworkTag, Identity, KeyTag, Tag, kind};
+use dope::core::driver::route::table::conn;
+use dope::core::driver::settings;
+use dope::core::driver::settings::claim::Needs;
+use dope::core::driver::settings::errors;
+use dope::core::io::{Reclaimed, socket};
+use dope::core::io::socket::{Listener, option};
+use dope::manifold;
+use dope::manifold::app::env;
+use dope::manifold::app::env::quota;
+use dope::manifold::network::{listener, wire};
+use dope::manifold::network::listener::config::Flights;
+use dope::manifold::network::listener::handler::{Application, Runtime, failures};
+use dope::manifold::timing;
+use dope::net::tcp;
+use dope::manifold::network::wire::domain;
+use dope::runtime::executor;
+use dope::runtime::executor::session::Completion;
+use dope::runtime::random::HashState;
+use dope::runtime::topology::lending;
 use dope_test::reclaim::{self, Reports};
 use o3::alloc;
-use sark_grpc::server::{Bank, Plan, config::Limits, mode, service::handler::Handler};
-use sark_h2::{
-    conn::config,
-    server,
-    server::{runtime, runtime::modes},
+use sark_grpc::server::{
+    Bank, Plan, config::Limits, mode,
+    runtime::{direct, run, state::active},
+    service::handler::Handler,
 };
+use sark_h2::server::{self, runtime, runtime::app::App};
 
 const H2: u8 = 0;
-
-type Prepared<F> = topology::Prepared<
-    (),
-    Direct<
-        KeyTag<H2>,
-        env::Bundle<tcp::Tcp, wire::Identity, timing::Throughput>,
-        runtime::Local<F, modes::Serve<convert::Infallible>>,
-    >,
->;
 
 #[derive(Debug)]
 pub enum Error {
@@ -53,13 +40,6 @@ pub enum Error {
     Layout(errors::Claim),
     Reclaim(reclaim::Error),
 }
-
-type Run<'a> = error::Run<
-    'a,
-    convert::Infallible,
-    manifold::BuildError<BranchError<convert::Infallible, config::Error>>,
-    manifold::network::listener::ExecutionError,
->;
 
 /// Test-only H2 transport settings paired with gRPC semantic limits.
 #[derive(Clone)]
@@ -109,13 +89,29 @@ impl Settings {
         )
     }
 
-    pub fn try_prepare<F>(&self, listener: Listener, service: F) -> Result<Prepared<F>, Error> {
-        self.h2::<KeyTag<H2>>()
-            .map_err(Error::Config)?
-            .with_bound(listener)
-            .with_plain::<_, modes::Serve<convert::Infallible>>(service)
-            .for_install::<timing::Throughput>()
-            .map_err(Error::Layout)
+    pub fn bind<'a, 'watch, 'd, H: Handler, R>(
+        plan: runtime::Plan<KeyTag<H2>>,
+        app: Plan<'a, H, mode::Direct, R>,
+        watch: &'watch listener::Watch<'d>,
+        driver: &mut dope::core::driver::Context<'_, 'd>,
+    ) -> Result<
+        listener::Listener<
+            'watch, 'd, 'd, KeyTag<H2>,
+            App<'d, KeyTag<H2>, run::Service<'a, direct::Policy<H, active::Entry<'a>>>, wire::Identity, R>,
+            env::Bundle<tcp::Tcp, wire::Identity, timing::Throughput>,
+        >,
+        manifold::BuildError<sark_h2::conn::config::Error>,
+    >
+    where
+        App<'d, KeyTag<H2>, run::Service<'a, direct::Policy<H, active::Entry<'a>>>, wire::Identity, R>:
+            Application<'d, KeyTag<H2>, Wire = wire::Identity>
+                + Runtime<'d, 'd, KeyTag<H2>>,
+    {
+        let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
+        let app = app.build::<wire::Identity, KeyTag<H2>>(protocol).map_err(manifold::BuildError::Factory)?;
+        let hash = HashState::new(driver, listener::Domain::for_listener(H2));
+        let prepared = install.prepare(hash, driver).map_err(manifold::BuildError::Create)?;
+        prepared.build(app, watch, driver).map_err(manifold::BuildError::Create)
     }
 
     pub fn try_serve_on<H: Handler, C: executor::Build>(
@@ -123,14 +119,14 @@ impl Settings {
         handler: H,
         context: C,
         listener: Listener,
-        recover: impl recovery::Recover,
-        done: impl for<'a> FnOnce(Result<(), Run<'a>>),
+        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<Vec<Reclaimed>, Error>
     where
-        for<'a> Plan<'a, H, mode::Direct>:
-            modes::Direct<modes::Serve<convert::Infallible>, wire::Identity, KeyTag<H2>>,
+        for<'a, 'd> App<'d, KeyTag<H2>, run::Service<'a, direct::Policy<H, active::Entry<'a>>>>:
+            Application<'d, KeyTag<H2>, Wire = wire::Identity>
+                + Runtime<'d, 'd, KeyTag<H2>>,
     {
-        self.try_report(handler, context, listener, failures::Close, recover, done)
+        self.try_report(handler, context, listener, failures::Close, terminal)
     }
 
     pub fn try_report<H: Handler, C: executor::Build, R>(
@@ -139,38 +135,110 @@ impl Settings {
         context: C,
         listener: Listener,
         report: R,
-        recover: impl recovery::Recover,
-        done: impl for<'a> FnOnce(Result<(), Run<'a>>),
+        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<Vec<Reclaimed>, Error>
     where
-        for<'a> Plan<'a, H, mode::Direct, R>:
-            modes::Direct<modes::Serve<convert::Infallible>, wire::Identity, KeyTag<H2>>,
+        for<'a, 'd> App<'d, KeyTag<H2>, run::Service<'a, direct::Policy<H, active::Entry<'a>>>, wire::Identity, R>:
+            Application<'d, KeyTag<H2>, Wire = wire::Identity>
+                + Runtime<'d, 'd, KeyTag<H2>>,
     {
         let bank = Bank::try_new(self.connections.count(), self.limits).map_err(Error::Bank)?;
-        let prepared = self.try_prepare(
-            listener,
-            Plan::new(handler, &bank, mode::Direct).report(report),
-        )?;
-        let mut reports =
-            Reports::<_>::new(prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        let app = Plan::new(handler, &bank, mode::Direct).report(report);
+        let plan = self.h2::<KeyTag<H2>>().map_err(Error::Config)?.with_bound(listener);
+        let layout = Needs::from_tree(&plan)
+            .and_then(|needs| needs.apply_to(settings::Config::for_profile::<timing::Throughput>()))
+            .map_err(Error::Layout)?;
+        let mut reports = Reports::<_>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        let mut attempt = Attempt::new();
+        let mut teardown = Teardown::default();
         let mut finish = Completion::new();
-        prepared.enter_with(
-            context,
-            |worker| {
-                worker
-                    .with(lending::Clean(&mut finish))
-                    .map_err(topology::Failure::Install)?
-                    .map_err(|error| error.map_install(|never| match never {}))
-            },
-            recovery::Policy::new(|report| reports.push(report), recover),
-            |result| {
-                let result = match result {
-                    Ok(result) => result.map_err(topology::RunError::Failure),
-                    Err(error) => Err(topology::RunError::from(error)),
+        let generation = match context.try_build(&mut attempt, layout) {
+            Ok(generation) => generation,
+            Err(cause) => terminal(&("driver", cause.kind())),
+        };
+        let outcome = executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            dope_test::scope::Run::new(|_, mut session| {
+                let mut watch = listener::Watch::new();
+                let completed = {
+                    let (watch, wait) = watch.split();
+                    let native = Self::bind(plan, app, watch, &mut session.driver())
+                        .map_err(lending::Error::Build)?;
+                    match session.admit(None) {
+                        Ok(session) => session.drive_until(dope::manifold::app::Host::new(native), wait),
+                        Err(failed) => failed.complete(),
+                    }
                 };
-                done(result.as_ref().copied().map_err(topology::RunError::cause));
-            },
+                watch.finish(completed.finish(&mut finish))
+            }),
+            |event| reports.push(event),
         );
+        match &outcome {
+            Ok(Ok(Ok(_))) => {}
+            Ok(Ok(Err(cause))) => terminal(&("gRPC execution", cause)),
+            Ok(Err(lending::Error::Build(cause))) => terminal(&("gRPC construction", cause)),
+            Ok(Err(lending::Error::Run(cause))) => terminal(&("gRPC session", cause.cause())),
+            Err(cause) => terminal(&("gRPC native retirement", cause.cause())),
+        }
+        drop(outcome);
         reports.into_events().map_err(Error::Reclaim)
     }
 }
+
+pub struct Diagnostic<'a> {
+    pub reports: &'a std::cell::Cell<usize>,
+    pub observed: &'a std::cell::Cell<Option<
+        sark_h2::server::app::Error<sark_grpc::server::runtime::run::Failure>,
+    >>,
+}
+
+impl<O> sark_h2::server::app::Response<O> for Diagnostic<'_> {}
+
+impl<O> sark_h2::server::app::Diagnostic<sark_grpc::server::runtime::run::Failure, O>
+    for Diagnostic<'_>
+{
+    fn diagnostic(
+        &mut self,
+        _: O,
+        cause: sark_h2::server::app::Error<sark_grpc::server::runtime::run::Failure>,
+    ) {
+        self.observed.set(Some(cause));
+        self.reports.set(self.reports.get() + 1);
+    }
+}
+
+impl<'d> sark_h2::server::runtime::app::Fault<
+    'd, wire::Identity, sark_grpc::server::runtime::run::Failure,
+    KeyTag<H2>, sark_h2::server::runtime::Build<sark_grpc::server::runtime::state::Error>,
+> for Diagnostic<'_> {}
+
+pub struct Rejected<'a>(pub &'a std::cell::Cell<usize>);
+
+impl<O> sark_h2::server::app::Response<O> for Rejected<'_> {}
+
+impl<O> sark_h2::server::app::Diagnostic<sark_grpc::server::runtime::run::Failure, O>
+    for Rejected<'_>
+{
+    fn diagnostic(
+        &mut self,
+        _: O,
+        cause: sark_h2::server::app::Error<sark_grpc::server::runtime::run::Failure>,
+    ) {
+        assert!(matches!(
+            cause,
+            sark_h2::server::app::Error::Connection(
+                sark_h2::conn::Error::HeaderEncode(sark_h2::hpack::encode::fields::Error::List {
+                    used: 0, name: 7, value: 3, limit: 1,
+                })
+            )
+        ));
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+impl<'d> sark_h2::server::runtime::app::Fault<
+    'd, wire::Identity, sark_grpc::server::runtime::run::Failure,
+    KeyTag<H2>, sark_h2::server::runtime::Build<sark_grpc::server::runtime::state::Error>,
+> for Rejected<'_> {}

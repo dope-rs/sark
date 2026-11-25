@@ -1,35 +1,23 @@
 pub mod common;
 
-use std::{
-    convert::{self, Infallible},
-    num::NonZero,
-    ops::ControlFlow,
-    slice,
-};
+use std::{convert::Infallible, num::NonZero, slice};
 
-use common::head::{self, OWNED_PREFIX, OWNED_SUFFIX, OWNED_TAIL, Request, SETS};
+use common::head::{self, OWNED_HEAD, Request, SETS};
 use dope_test::alloc::Tracker;
-use o3::buffer::write::Sink as _;
-use sark_h1::{
-    Input,
-    session::{Outcome, Permit, RouteOutcome},
-    wire::{
-        head::{Block, Error, line},
-        parsing::{
-            self,
-            framing::{Head, HeadProgress, PendingHead},
-            raw,
-        },
-    },
-};
-
+use sark_core::request::raw::Wire;
+use sark_h1::wire::head::Storage;
 use sark_http::{
-    field::{head::Error::ContentLength, text::IntError},
+    field::{head::{Error::ContentLength, Flags}, text::IntError},
     h1::{
-        codec::canned,
-        head::line::Version,
+        field::{self, Cursor, syntax},
+        head::{
+            Admission as _, Error, MAX_BYTES,
+            line::{self, Version}, request::Fields,
+        },
+        target,
     },
 };
+use sark_ws::upgrade::request::Admission as Upgrade;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -38,70 +26,44 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn setters_and_owner() {
     SETS.set(Vec::new());
     let mut input = b"GET / HTTP/1.1\r\nHost: local\r\nX-Count: once\r\nX-Other: ".to_vec();
-    let source = head::parsed(Input::Borrowed(&input), u8::MAX);
-    let mut pending =
-        match Head::<Request, head::Admission>::start::<false>(raw::Bound::empty(&source))
-            .ok()
-            .expect("fields")
-        {
-            HeadProgress::Pending(pending) => Some(pending),
-            HeadProgress::Complete(_) => None,
-        }
-        .expect("pending fields");
+    let line = head::parsed(&input, u8::MAX);
+    let mut cursor = Cursor::after(&line, 128).expect("field start");
+    let (mut raw, mut admission, mut canonical, mut flags) =
+        ((), head::Admission::default(), Fields::default(), Flags::default());
+    assert!(field::read::<Request, head::Admission, false>(
+        &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
+        &input, line.version(),
+    ).ok().flatten().is_none());
+    let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+        line, NonZero::new(input.len()).expect("nonempty line"),
+    ).expect("owned fields");
     let values = SETS.take();
     assert_eq!(values.as_slice(), [b"once"]);
     SETS.set(values);
     input.fill(b'!');
     for byte in b"fragmented" {
-        let outcome = pending
-            .try_resume::<Infallible, Infallible, _>(
-                Input::Borrowed(slice::from_ref(byte)),
-                Permit::new(),
-                convert::identity,
-                |_, _| Outcome::Close(canned::NOT_FOUND).into(),
-            )
-            .ok()
-            .expect("head resumed");
-        pending = match outcome {
-            RouteOutcome::AwaitHead { pending, .. } => Some(pending),
-            _ => None,
-        }
-        .expect("pending field");
+        assert!(head::resume::<Request, head::Admission, false>(
+            &mut source, &mut cursor, &mut raw, &mut admission, &mut canonical, &mut flags,
+            slice::from_ref(byte),
+        ).ok().flatten().is_none());
     }
-    let outcome = pending
-        .try_resume::<Infallible, Infallible, _>(
-            Input::Borrowed(b"\r\n\r\n"),
-            Permit::new(),
-            convert::identity,
-            |head, _| {
-                let (head, admission) = head.into_admission();
-                assert_eq!((admission.fields, admission.finishes), (3, 1));
-                assert_eq!(
-                    admission
-                        .other
-                        .expect("field span")
-                        .get(head.source().input().as_slice()),
-                    Some(b"fragmented".as_slice())
-                );
-                let whole = Head::<common::Request, head::Admission>::parse::<false>(
-                    raw::Bound::empty(head.source()),
-                )
-                .ok()
-                .flatten()
-                .expect("whole head");
-                assert_eq!(whole.into_admission().1.other, admission.other);
-                assert!(
-                    head.source()
-                        .input()
-                        .as_slice()
-                        .starts_with(b"GET / HTTP/1.1\r\nHost: local\r\nX-Count: once\r\n")
-                );
-                Outcome::Close(canned::NOT_FOUND).into()
-            },
-        )
-        .ok()
-        .expect("head resumed");
-    assert!(matches!(outcome, RouteOutcome::Outcome(Outcome::Close(_))));
+    let end = head::resume::<Request, head::Admission, false>(
+        &mut source, &mut cursor, &mut raw, &mut admission, &mut canonical, &mut flags,
+        b"\r\n\r\n",
+    ).ok().flatten().expect("head end");
+    assert_eq!(end.wire_len().get() as usize, source.as_ref().len());
+    let body = canonical.admit_target(
+        source.request().plan(), source.request().version(), target::Policy::Require,
+    ).expect("target").body();
+    let admitted = admission.finish((), &canonical, body).expect("admitted fields");
+    assert_eq!((admitted.fields, admitted.finishes), (3, 1));
+    assert_eq!(
+        admitted.other.expect("field span").get(source.as_ref()),
+        Some(b"fragmented".as_slice()),
+    );
+    assert!(source.as_ref().starts_with(
+        b"GET / HTTP/1.1\r\nHost: local\r\nX-Count: once\r\n",
+    ));
     assert_eq!(SETS.take().as_slice(), [b"once"]);
 }
 
@@ -110,24 +72,22 @@ fn captured_list_members() {
     let wire = head::CSV_FIELD;
     for split in Request::PREFIX.len()..=wire.len() {
         SETS.set(Vec::new());
-        let source = head::parsed(Input::Borrowed(&wire[..split]), u8::MAX);
-        match Head::<Request>::start::<false>(raw::Bound::empty(&source))
-            .ok()
-            .expect("admitted field")
-        {
-            HeadProgress::Complete(_) => assert_eq!(split, wire.len()),
-            HeadProgress::Pending(pending) => {
-                let outcome = pending.try_resume::<Infallible, Infallible, _>(
-                    Input::Borrowed(&wire[split..]),
-                    Permit::new(),
-                    convert::identity,
-                    |_, _| Outcome::Close(canned::NOT_FOUND).into(),
-                );
-                assert!(matches!(
-                    outcome,
-                    Ok(RouteOutcome::Outcome(Outcome::Close(_)))
-                ));
-            }
+        let line = head::parsed(&wire[..split], u8::MAX);
+        let mut cursor = Cursor::after(&line, 128).expect("field start");
+        let (mut raw, mut admission, mut canonical, mut flags) =
+            ((), (), Fields::default(), Flags::default());
+        let result = field::read::<Request, (), false>(
+            &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
+            &wire[..split], line.version(),
+        ).ok().expect("fields");
+        if result.is_none() {
+            let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+                line, NonZero::new(split).expect("nonempty prefix"),
+            ).expect("owned prefix");
+            assert!(head::resume::<Request, (), false>(
+                &mut source, &mut cursor, &mut raw, &mut admission,
+                &mut canonical, &mut flags, &wire[split..],
+            ).ok().flatten().is_some());
         }
         assert_eq!(SETS.take().as_slice(), [b",gzip,"]);
     }
@@ -136,30 +96,24 @@ fn captured_list_members() {
 #[test]
 fn bad_field_rejects() {
     SETS.set(Vec::new());
-    let source = head::parsed(
-        Input::Borrowed(b"GET / HTTP/1.1\r\nHost: local\r\nContent-Length: "),
-        u8::MAX,
-    );
-    let pending = match Head::<Request>::start::<false>(raw::Bound::empty(&source))
-        .ok()
-        .expect("fields")
-    {
-        HeadProgress::Pending(pending) => Some(pending),
-        HeadProgress::Complete(_) => None,
-    }
-    .expect("pending fields");
-    let outcome = pending.try_resume::<Infallible, Infallible, _>(
-        Input::Borrowed(b"invalid\r\n"),
-        Permit::new(),
-        convert::identity,
-        |_, _| Outcome::Close(canned::NOT_FOUND).into(),
-    );
+    let bytes = b"GET / HTTP/1.1\r\nHost: local\r\nContent-Length: ";
+    let line = head::parsed(bytes, u8::MAX);
+    let mut cursor = Cursor::after(&line, 128).expect("field start");
+    let (mut raw, mut admission, mut canonical, mut flags) =
+        ((), (), Fields::default(), Flags::default());
+    assert!(field::read::<Request, (), false>(
+        &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
+        bytes, line.version(),
+    ).ok().flatten().is_none());
+    let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+        line, NonZero::new(bytes.len()).expect("nonempty prefix"),
+    ).expect("owned prefix");
     assert!(matches!(
-        outcome,
-        Err(parsing::Request::Head(Error::Line(line::Error::Field {
-            cause: ContentLength(IntError::InvalidByte),
-            ..
-        })))
+        head::resume::<Request, (), false>(
+            &mut source, &mut cursor, &mut raw, &mut admission,
+            &mut canonical, &mut flags, b"invalid\r\n",
+        ),
+        Err(Error::Field { cause: ContentLength(IntError::InvalidByte), .. })
     ));
     assert!(SETS.take().is_empty());
 }
@@ -169,61 +123,61 @@ fn upgrade_errors_follow_canonical_field_admission() {
     let allowed = Request::upgrade_limit(false);
     let limit = Request::upgrade_limit(true);
     let rejected = Request::bounded(64, 0);
-    for (wire, expected, through) in head::INVALID_UPGRADES
-        .into_iter()
+    for (wire, expected, through) in head::INVALID_UPGRADES.into_iter()
         .map(|(wire, error)| (wire, Some(error), wire.len()))
         .chain([
-            (
-                allowed.as_slice(),
-                Some(sark_ws::upgrade::Error::Connection),
-                allowed.len(),
-            ),
+            (allowed.as_slice(), Some(sark_ws::upgrade::Error::Connection), allowed.len()),
             (limit.as_slice(), None, limit.len()),
-            (
-                rejected.as_slice(),
-                Some(sark_ws::upgrade::Error::Connection),
-                Request::PREFIX.len(),
-            ),
+            (rejected.as_slice(), Some(sark_ws::upgrade::Error::Connection), Request::PREFIX.len()),
         ])
     {
         for split in Request::PREFIX.len()..=through {
-            let source = head::parsed(Input::Borrowed(&wire[..split]), u8::MAX);
+            SETS.set(Vec::new());
+            let line = head::parsed(&wire[..split], u8::MAX);
+            let full = head::parsed(wire, u8::MAX);
+            let mut cursor = Cursor::after(&line, 128).expect("field start");
+            let (mut raw, mut admission, mut canonical, mut flags) =
+                ((), Upgrade::default(), Fields::default(), Flags::default());
             let measurement = Tracker::begin();
-            let error = match Head::<Request, sark_h1::route::duplex::Upgrade>::start::<false>(
-                raw::Bound::empty(&source),
-            ) {
+            let result = field::read::<Request, Upgrade, false>(
+                &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
+                &wire[..split], line.version(),
+            );
+            let result = match result {
+                Ok(None) => {
+                    let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+                        line, NonZero::new(split).expect("nonempty prefix"),
+                    ).expect("owned prefix");
+                    head::resume::<Request, Upgrade, false>(
+                        &mut source, &mut cursor, &mut raw, &mut admission,
+                        &mut canonical, &mut flags, &wire[split..],
+                    )
+                }
+                result => result,
+            };
+            let error: Error<Infallible, sark_ws::upgrade::Error> = match result {
                 Err(error) => error,
-                Ok(HeadProgress::Pending(pending)) => match pending
-                    .try_resume::<Infallible, Infallible, _>(
-                        Input::Borrowed(&wire[split..]),
-                        Permit::new(),
-                        convert::identity,
-                        |_, _| panic!("invalid opening reached the handler"),
-                    ) {
-                    Err(error) => error,
-                    Ok(_) => panic!("invalid opening did not fail immediately"),
-                },
-                Ok(HeadProgress::Complete(_)) => panic!("invalid opening admitted"),
+                Ok(Some(_)) => {
+                    let body = canonical.admit_target(
+                        full.plan(), full.version(), target::Policy::Require,
+                    ).expect("canonical target").body();
+                    let error = <Upgrade as sark_http::h1::head::Admission>::finish(
+                        admission, &full, &canonical, body,
+                    ).err().expect("invalid opening");
+                    Error::Admission(error)
+                }
+                Ok(None) => panic!("invalid opening did not fail"),
             };
             let allocation = measurement.finish();
             assert!(allocation.allocated_bytes < 32 * 1024 + 256, "{allocation:?}");
-            if expected.is_none() {
-                assert!(matches!(
+            match expected {
+                Some(expected) => assert!(matches!(error, Error::Admission(actual) if actual == expected)),
+                None => assert!(matches!(
                     error,
-                    parsing::Request::Head(
-                        Error::Fields {
-                            actual: 129,
-                            limit: 128
-                        } | Error::Syntax(sark_http::h1::field::syntax::Error::TooMany)
-                    )
-                ));
+                    Error::Fields { actual: 129, limit: 128 }
+                    | Error::Syntax(syntax::Error::TooMany)
+                )),
             }
-            let actual = match error.into_consume::<Infallible>() {
-                Outcome::Failed(sark_h1::wire::Failure::Upgrade(error)) => Some(error),
-                Outcome::Close(reply) if reply.as_slice() == canned::BAD_REQUEST.as_slice() => None,
-                _ => panic!("opening error lost"),
-            };
-            assert_eq!(actual, expected);
         }
     }
 }
@@ -233,144 +187,111 @@ fn transfer_coding_admission() {
     for &(coding, supported) in head::TRANSFER_CODINGS {
         let wire = Request::transfer(coding);
         for split in Request::TRANSFER_PREFIX.len()..=wire.len() {
-            let source = head::parsed(Input::Borrowed(&wire[..split]), u8::MAX);
-            let result = match Head::<Request>::start::<false>(raw::Bound::empty(&source)) {
-                Ok(HeadProgress::Complete(_)) => Ok(()),
-                Ok(HeadProgress::Pending(pending)) => pending
-                    .try_resume::<Infallible, Infallible, _>(
-                        Input::Borrowed(&wire[split..]),
-                        Permit::new(),
-                        convert::identity,
-                        |_, _| {
-                            assert!(supported, "unsupported coding reached the handler");
-                            Outcome::Close(canned::NOT_FOUND).into()
-                        },
-                    )
-                    .map(|outcome| {
-                        assert!(matches!(
-                            outcome,
-                            RouteOutcome::Outcome(Outcome::Close(reply))
-                                if reply.as_slice() == canned::NOT_FOUND.as_slice()
-                        ));
-                    }),
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(()) => assert!(supported, "accepted {coding:?} split at {split}"),
-                Err(error) => {
-                    assert!(!supported, "rejected {coding:?} split at {split}");
-                    assert!(matches!(
-                        error,
-                        parsing::Request::Head(Error::UnsupportedTransferEncoding)
-                    ));
-                    assert!(matches!(
-                        error.into_consume::<Infallible>(),
-                        Outcome::Close(reply)
-                            if reply.as_slice() == canned::NOT_IMPLEMENTED.as_slice()
-                    ));
-                }
+            let line = head::parsed(&wire[..split], u8::MAX);
+            let mut cursor = Cursor::after(&line, 128).expect("field start");
+            let (mut raw, mut admission, mut canonical, mut flags) =
+                ((), (), Fields::default(), Flags::default());
+            let result = field::read::<Request, (), false>(
+                &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
+                &wire[..split], line.version(),
+            ).ok().expect("valid coding");
+            if result.is_none() {
+                let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+                    line, NonZero::new(split).expect("nonempty prefix"),
+                ).expect("owned prefix");
+                assert!(head::resume::<Request, (), false>(
+                    &mut source, &mut cursor, &mut raw, &mut admission,
+                    &mut canonical, &mut flags, &wire[split..],
+                ).ok().flatten().is_some());
             }
+            assert_eq!(!canonical.message.has_other_transfer_coding(), supported);
         }
     }
 }
 
 #[test]
 fn http10_ignores_upgrade() {
-    let wire =
-        b"GET / HTTP/1.0\r\nHost: local\r\nConnection: upgrade\r\nUpgrade: web socket\r\n\r\n";
+    let wire = b"GET / HTTP/1.0\r\nHost: local\r\nConnection: upgrade\r\nUpgrade: web socket\r\n\r\n";
     for split in [wire.len(), wire.len() - 8, wire.len() - 3] {
         SETS.set(Vec::new());
-        let source = head::parsed(Input::Borrowed(&wire[..split]), u8::MAX);
-        match Head::<Request>::start::<false>(raw::Bound::empty(&source))
-            .ok()
-            .expect("HTTP/1.0 fields")
-        {
-            HeadProgress::Complete(_) => assert_eq!(split, wire.len()),
-            HeadProgress::Pending(pending) => {
-                let outcome = pending.try_resume::<Infallible, Infallible, _>(
-                    Input::Borrowed(&wire[split..]),
-                    Permit::new(),
-                    convert::identity,
-                    |head, _| {
-                        assert_eq!(head.source().request().version(), Version::Ten);
-                        Outcome::Close(canned::NOT_FOUND).into()
-                    },
-                );
-                assert!(matches!(
-                    outcome,
-                    Ok(RouteOutcome::Outcome(Outcome::Close(_)))
-                ));
-            }
+        let line = head::parsed(&wire[..split], u8::MAX);
+        let mut cursor = Cursor::after(&line, 128).expect("field start");
+        let (mut raw, mut admission, mut canonical, mut flags) =
+            ((), (), Fields::default(), Flags::default());
+        let result = field::read::<Request, (), false>(
+            &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
+            &wire[..split], line.version(),
+        ).ok().expect("HTTP/1.0 fields");
+        if result.is_none() {
+            let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+                line, NonZero::new(split).expect("nonempty prefix"),
+            ).expect("owned prefix");
+            assert!(head::resume::<Request, (), false>(
+                &mut source, &mut cursor, &mut raw, &mut admission,
+                &mut canonical, &mut flags, &wire[split..],
+            ).ok().flatten().is_some());
+            assert_eq!(source.request().version(), Version::Ten);
         }
         assert_eq!(SETS.take().as_slice(), [b"web socket"]);
     }
-
-    let source = head::parsed(
-        Input::Borrowed(b"GET / HTTP/1.0\r\nHost: local\r\nUpgrade: web"),
-        u8::MAX,
-    );
-    let pending = match Head::<Request>::start::<false>(raw::Bound::empty(&source))
-        .ok()
-        .expect("pending fields")
-    {
-        HeadProgress::Pending(pending) => Some(pending),
-        HeadProgress::Complete(_) => None,
-    }
-    .expect("fragmented field");
-    let outcome = pending.try_resume::<Infallible, Infallible, _>(
-        Input::Borrowed(b"\0socket\r\n\r\n"),
-        Permit::new(),
-        convert::identity,
-        |_, _| Outcome::Close(canned::NOT_FOUND).into(),
-    );
+    SETS.set(Vec::new());
+    let bytes = b"GET / HTTP/1.0\r\nHost: local\r\nUpgrade: web";
+    let line = head::parsed(bytes, u8::MAX);
+    let mut cursor = Cursor::after(&line, 128).expect("field start");
+    let (mut raw, mut admission, mut canonical, mut flags) =
+        ((), (), Fields::default(), Flags::default());
+    assert!(field::read::<Request, (), false>(
+        &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
+        bytes, line.version(),
+    ).ok().flatten().is_none());
+    let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+        line, NonZero::new(bytes.len()).expect("nonempty prefix"),
+    ).expect("owned prefix");
     assert!(matches!(
-        outcome,
-        Err(parsing::Request::Head(Error::Syntax(
-            sark_http::h1::field::syntax::Error::Value { actual: 0, .. }
-        )))
+        head::resume::<Request, (), false>(
+            &mut source, &mut cursor, &mut raw, &mut admission,
+            &mut canonical, &mut flags, b"\0socket\r\n\r\n",
+        ),
+        Err(Error::Syntax(syntax::Error::Value { actual: 0, .. }))
     ));
+
 }
 
 #[test]
 fn whole_and_split() {
     SETS.set(Vec::new());
-    for field in Request::LONG_FIELDS {
+    for field_name in Request::LONG_FIELDS {
         for width in [8191, 8192, 8193] {
-            let input = Request::long(width, field);
-            let source = head::parsed(Input::Borrowed(&input), u8::MAX);
-            let complete = Head::<Request>::start::<false>(raw::Bound::empty(&source));
-            assert_eq!(
-                matches!(complete, Ok(HeadProgress::Complete(_))),
-                width <= 8192
-            );
-            assert!(SETS.take().is_empty());
-            for split in [Request::PREFIX.len() + field.len(), input.len() - 3] {
-                let source = head::parsed(Input::Borrowed(&input[..split]), u8::MAX);
-                let pending = match Head::<Request>::start::<false>(raw::Bound::empty(&source)) {
-                    Ok(HeadProgress::Pending(pending)) => Some(pending),
-                    Err(parsing::Request::Head(Error::Line(line::Error::Limit {
-                        observed: 8194,
-                        limit: 8192,
-                    }))) if width > 8192 => continue,
-                    _ => None,
-                }
-                .expect("pending field");
-                let outcome = pending.try_resume::<Infallible, Infallible, _>(
-                    Input::Borrowed(&input[split..]),
-                    Permit::new(),
-                    convert::identity,
-                    |_, _| Outcome::Close(canned::NOT_FOUND).into(),
+            let bytes = Request::long(width, field_name);
+            for split in [bytes.len(), Request::PREFIX.len() + field_name.len(), bytes.len() - 3] {
+                let line = head::parsed(&bytes[..split], u8::MAX);
+                let mut cursor = Cursor::after(&line, 128).expect("field start");
+                let (mut raw, mut admission, mut canonical, mut flags) =
+                    ((), (), Fields::default(), Flags::default());
+                let result = field::read::<Request, (), false>(
+                    &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
+                    &bytes[..split], line.version(),
                 );
+                let result = match result {
+                    Ok(None) => {
+                        let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+                            line, NonZero::new(split).expect("nonempty prefix"),
+                        ).expect("owned prefix");
+                        head::resume::<Request, (), false>(
+                            &mut source, &mut cursor, &mut raw, &mut admission,
+                            &mut canonical, &mut flags, &bytes[split..],
+                        )
+                    }
+                    result => result,
+                };
                 assert!(if width <= 8192 {
-                    matches!(outcome, Ok(RouteOutcome::Outcome(Outcome::Close(reply)))
-                        if reply.as_slice() == canned::NOT_FOUND.as_slice())
+                    matches!(result, Ok(Some(_)))
+                } else if split == bytes.len() {
+                    matches!(result, Err(Error::Limit { limit: 8192, .. }))
+                } else if split == bytes.len() - 3 {
+                    matches!(result, Err(Error::Limit { observed: 8194, limit: 8192 }))
                 } else {
-                    matches!(
-                        outcome,
-                        Err(parsing::Request::Head(Error::Syntax(
-                            sark_http::h1::field::syntax::Error::TooLong
-                        )))
-                    )
+                    matches!(result, Err(Error::Syntax(syntax::Error::TooLong)))
                 });
             }
         }
@@ -379,63 +300,88 @@ fn whole_and_split() {
 }
 
 #[test]
-fn owned_line_keeps_head() {
-    SETS.set(Vec::new());
-    let mut source =
-        parsing::Source::try_with(NonZero::new(128).expect("capacity")).expect("source");
-    source.write_slice(OWNED_PREFIX).expect("prefix");
-    let pointer = source.as_ref().as_ptr();
-    let source = match parsing::Owned::try_parse(source, u8::MAX)
-        .ok()
-        .expect("line")
-    {
-        ControlFlow::Continue(source) => Some(source),
-        ControlFlow::Break(_) => None,
+fn split_head_excludes_following_bytes() {
+    let wire = [OWNED_HEAD, b"\r\n"].concat();
+    for left in [6, 3, 2, 1] {
+        SETS.set(Vec::new());
+        let (first, next) = wire.split_at(OWNED_HEAD.len() - left);
+        let line = head::parsed(first, u8::MAX);
+        let mut cursor = Cursor::after(&line, 128).expect("field start");
+        let (mut raw, mut admission, mut canonical, mut flags) =
+            ((), (), Fields::default(), Flags::default());
+        assert!(field::read::<Request, (), false>(
+            &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
+            first, line.version(),
+        ).ok().flatten().is_none());
+        let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+            line, NonZero::new(first.len()).expect("nonempty prefix"),
+        ).expect("owned prefix");
+        assert!(head::resume::<Request, (), false>(
+            &mut source, &mut cursor, &mut raw, &mut admission,
+            &mut canonical, &mut flags, next,
+        ).ok().flatten().is_some());
+        assert_eq!(source.as_ref(), OWNED_HEAD);
+        assert_eq!(SETS.take().as_slice(), [b"once"]);
     }
-    .expect("complete");
-    let outcome = PendingHead::<Request>::try_start::<Infallible, Infallible, _>(
-        raw::Bound::empty(source),
-        Permit::new(),
-        convert::identity,
-        |_, _| Outcome::Close(canned::BAD_REQUEST).into(),
-    )
-    .ok()
-    .expect("headers");
-    let pending = match outcome {
-        RouteOutcome::AwaitHead { pending, .. } => Some(pending),
-        _ => None,
+}
+
+#[test]
+fn split_header_storage_precedes_fields() {
+    let bytes = b"GET /pipeline HTTP/1.1\r\nHost: a";
+    let mut suffix = [b'x'; 93];
+    suffix[..9].copy_from_slice(b"\r\nX-Pad: ");
+    suffix[89..].copy_from_slice(b"\r\n\r\n");
+    for fail in [false, true] {
+        let line = head::parsed(bytes, u8::MAX);
+        let mut cursor = Cursor::after(&line, 128).expect("field start");
+        let (mut raw, mut admission, mut canonical, mut flags) =
+            ((), (), Fields::default(), Flags::default());
+        assert!(field::read::<Request, (), false>(
+            &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
+            bytes, line.version(),
+        ).ok().flatten().is_none());
+        let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+            line, NonZero::new(bytes.len()).expect("nonempty prefix"),
+        ).expect("owned prefix");
+        if fail {
+            suffix[2] = b' ';
+            let outcome = Tracker::fail_after(0, || head::resume::<Request, (), false>(
+                &mut source, &mut cursor, &mut raw, &mut admission,
+                &mut canonical, &mut flags, &suffix,
+            ));
+            assert!(matches!(outcome, Err(Error::Storage(
+                o3::buffer::storage::AllocError::Exhausted(_)
+            ))));
+        } else {
+            let (outcome, growth) = Tracker::count(|| head::resume::<Request, (), false>(
+                &mut source, &mut cursor, &mut raw, &mut admission,
+                &mut canonical, &mut flags, &suffix,
+            ));
+            assert!(matches!(outcome, Ok(Some(_))));
+            assert_eq!(growth, 1);
+        }
     }
-    .expect("pending");
-    let outcome = pending.try_resume::<Infallible, Infallible, _>(
-        Input::Borrowed(OWNED_SUFFIX),
-        Permit::new(),
-        convert::identity,
-        |head, _| {
-            assert_eq!(head.source().input().as_slice().as_ptr(), pointer);
-            assert!(head.source().input().as_slice().ends_with(OWNED_TAIL));
-            Outcome::Close(canned::NOT_FOUND).into()
-        },
-    );
-    assert!(
-        matches!(outcome, Ok(RouteOutcome::Outcome(Outcome::Close(reply)))
-        if reply.as_slice() == canned::NOT_FOUND.as_slice())
-    );
-    assert_eq!(SETS.take().as_slice(), [b"once"]);
 }
 
 #[test]
 fn bounds_head_length() {
-    let mut accepted = common::Request::field_block(64 * 1024);
-    accepted.resize(accepted.len() + 64 * 1024, 0xa5);
-    assert!(matches!(
-        Block::<()>::parse::<common::Request, false>(&accepted, 0, 128, Version::Eleven),
-        Ok(Some(_))
-    ));
-    let rejected = common::Request::field_block(64 * 1024 + 1);
-    assert!(matches!(
-        Block::<()>::parse::<common::Request, false>(&rejected, 0, 128, Version::Eleven),
-        Err(Error::Length { len }) if len == 64 * 1024 + 1
-    ));
+    for extra in [0, 1] {
+        let mut input = Request::field_block(MAX_BYTES + extra);
+        if extra == 0 {
+            input.resize(input.len() + MAX_BYTES, 0xa5);
+        }
+        let (mut raw, mut admission, mut canonical, mut flags) =
+            ((), (), Fields::default(), Flags::default());
+        let result = field::read::<Request, (), false>(
+            &mut raw, &mut admission, &mut canonical, &mut flags,
+            &mut Cursor::fields(128), &input, Version::Eleven,
+        );
+        assert!(if extra == 0 {
+            matches!(result, Ok(Some(_)))
+        } else {
+            matches!(result, Err(Error::Length { len }) if len == MAX_BYTES + 1)
+        });
+    }
 }
 
 #[test]
@@ -444,125 +390,76 @@ fn route_bound_precedes_retention() {
     for extra in [0, 1] {
         let wire = Request::bounded(LIMIT, extra);
         for split in [16, LIMIT - 2, wire.len()] {
-            let source = head::parsed(Input::Borrowed(&wire[..split]), u8::MAX);
-            let measurement = Tracker::begin();
-            let started = Head::<Request, head::Admission>::start::<false>(raw::Bound::empty(&source));
-            let allocation = measurement.finish();
-            match (split == wire.len(), started) {
-                (true, Ok(HeadProgress::Complete(head))) => {
-                    assert_eq!(extra, 0);
-                    assert_eq!(allocation.allocations, 0);
-                    assert_eq!(head.into_admission().1.finishes, 1);
-                }
-                (false, Ok(HeadProgress::Pending(pending))) => {
+            let line = head::parsed(&wire[..split], u8::MAX);
+            let mut cursor = Cursor::after(&line, 128).expect("field start");
+            let (mut raw, mut admission, mut canonical, mut flags) =
+                ((), head::Admission::default(), Fields::default(), Flags::default());
+            let (result, allocations) = Tracker::count(|| field::read::<Request, head::Admission, false>(
+                &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
+                &wire[..split], line.version(),
+            ));
+            assert_eq!(allocations, 0);
+            let result = match result {
+                Ok(None) => {
+                    let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+                        line, NonZero::new(split).expect("nonempty prefix"),
+                    ).expect("owned prefix");
                     let measurement = Tracker::begin();
-                    let outcome = pending.try_resume::<Infallible, Infallible, _>(
-                        Input::Borrowed(&wire[split..]),
-                        Permit::new(),
-                        convert::identity,
-                        |head, _| {
-                            assert_eq!(extra, 0);
-                            let (head, admission) = head.into_admission();
-                            assert_eq!(admission.finishes, 1);
-                            assert_eq!(head.source().input().as_slice(), wire);
-                            Outcome::Close(canned::NOT_FOUND).into()
-                        },
+                    let result = head::resume::<Request, head::Admission, false>(
+                        &mut source, &mut cursor, &mut raw, &mut admission,
+                        &mut canonical, &mut flags, &wire[split..],
                     );
                     let allocation = measurement.finish();
                     if extra == 0 {
-                        assert!(matches!(
-                            outcome,
-                            Ok(RouteOutcome::Outcome(Outcome::Close(_)))
-                        ));
+                        assert_eq!(source.as_ref(), &wire[..LIMIT]);
                     } else {
-                        assert!(
-                            matches!(outcome, Err(parsing::Request::Head(Error::Length { len })) if len == wire.len())
-                        );
-                        assert!(
-                            allocation.allocated_bytes < 2 * LIMIT + 256,
-                            "{allocation:?}"
-                        );
+                        assert!(allocation.allocated_bytes < 2 * LIMIT + 256, "{allocation:?}");
                     }
+                    result
                 }
-                (true, Err(parsing::Request::Head(Error::Length { len }))) => {
-                    assert_eq!(extra, 1);
-                    assert_eq!(len, wire.len());
-                    assert_eq!(allocation.allocations, 0);
-                }
-                _ => panic!("header admission"),
+                result => result,
+            };
+            if extra == 0 {
+                assert!(matches!(result, Ok(Some(end)) if end.wire_len().get() as usize == LIMIT));
+                let line = head::parsed(&wire, u8::MAX);
+                let body = canonical.admit_target(
+                    line.plan(), line.version(), target::Policy::Require,
+                ).expect("canonical target").body();
+                assert_eq!(admission.finish((), &canonical, body).expect("admission").finishes, 1);
+            } else {
+                assert!(matches!(result, Err(Error::Length { len }) if len == wire.len()));
             }
         }
-    }
-    let limit = 64 * 1024;
-    for extra in [0, 1] {
-        let wire = Request::bounded(limit, extra);
-        let source = head::parsed(Input::Borrowed(&wire[..16]), u8::MAX);
-        let RouteOutcome::AwaitReject { pending, .. } =
-            parsing::Rejected::start::<Infallible, Infallible, Infallible>(
-                &source,
-                Permit::new(),
-                canned::NOT_FOUND,
-            )
-        else {
-            panic!("pending rejected head");
-        };
-        let measurement = Tracker::begin();
-        let outcome = pending.resume::<Infallible, Infallible, Infallible>(
-            Input::Borrowed(&wire[16..]),
-            Permit::new(),
-        );
-        let allocation = measurement.finish();
-        let expected = if extra == 0 {
-            canned::NOT_FOUND
-        } else {
-            canned::PAYLOAD_TOO_LARGE
-        };
-        assert!(matches!(
-            outcome,
-            RouteOutcome::Outcome(Outcome::Close(reply)) if reply.as_slice() == expected.as_slice()
-        ));
-        assert!(
-            allocation.allocated_bytes < 2 * limit + 256,
-            "{allocation:?}"
-        );
     }
 }
 
 #[test]
 fn keeps_prefix_cursor() {
     SETS.set(Vec::new());
-    assert!(matches!(
-        Block::<()>::parse::<head::Request<4>, false>(
-            head::PREFIX_HOST,
-            0,
-            16,
-            Version::Eleven
-        ),
-        Ok(Some(_))
-    ));
-    assert!(matches!(
-        Block::<()>::parse::<head::Request<5>, false>(
-            head::PREFIX_HOST,
-            0,
-            16,
-            Version::Eleven
-        ),
-        Err(Error::Line(line::Error::Name {
-            offset: 5,
-            actual: b' '
-        }))
-    ));
-    assert!(matches!(
-        Block::<()>::parse::<head::Request<8>, false>(
-            head::PREFIX_LENGTH,
-            0,
-            16,
-            Version::Eleven
-        ),
-        Err(Error::Line(line::Error::Field {
-            cause: ContentLength(IntError::InvalidByte),
-            ..
-        }))
-    ));
+    for start in [4, 5, 8] {
+        let (mut raw, mut admission, mut canonical, mut flags) =
+            ((), (), Fields::default(), Flags::default());
+        let result = match start {
+            4 => field::read::<Request<4>, (), false>(
+                &mut raw, &mut admission, &mut canonical, &mut flags,
+                &mut Cursor::fields(16), head::PREFIX_HOST, Version::Eleven,
+            ),
+            5 => field::read::<Request<5>, (), false>(
+                &mut raw, &mut admission, &mut canonical, &mut flags,
+                &mut Cursor::fields(16), head::PREFIX_HOST, Version::Eleven,
+            ),
+            _ => field::read::<Request<8>, (), false>(
+                &mut raw, &mut admission, &mut canonical, &mut flags,
+                &mut Cursor::fields(16), head::PREFIX_LENGTH, Version::Eleven,
+            ),
+        };
+        assert!(match start {
+            4 => matches!(result, Ok(Some(_))),
+            5 => matches!(result, Err(Error::Name { offset: 5, actual: b' ' })),
+            _ => matches!(result, Err(Error::Field {
+                cause: ContentLength(IntError::InvalidByte), ..
+            })),
+        });
+    }
     assert!(SETS.take().is_empty());
 }

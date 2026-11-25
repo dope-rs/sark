@@ -20,16 +20,16 @@ pub struct XmlReply {
     pub body: Vec<u8>,
 }
 
-#[sark_fiber::handler(pub)]
-pub(crate) fn xml() -> XmlReply {
+#[sark_fiber::handler]
+pub fn xml() -> XmlReply {
     XmlReply {
         status: status::Code::OK,
         body: XML.to_vec(),
     }
 }
 
-#[sark_fiber::handler(pub)]
-pub(crate) fn chunk() -> Stream<'req, IterStream<array::IntoIter<Chunk<'d>, 1>>> {
+#[sark_fiber::handler]
+pub fn chunk() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 1>>> {
     [Chunk::from(b"ok")].into_stream()
 }
 

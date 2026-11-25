@@ -4,6 +4,7 @@ use sark_http::{
     h1::{
         field::{self, expect},
         framing,
+        head::line::Version,
     },
 };
 
@@ -66,31 +67,44 @@ fn response_control() {
     let keep = field::KeepAlive::default();
 
     let fixed = framing::ResponseBody::Fixed(0);
-    let h11 = framing::Control::new(1, 200, fixed, field::Connection::default(), keep);
+    let h11 = framing::Control::new(
+        Version::Eleven,
+        200,
+        fixed,
+        field::Connection::default(),
+        keep,
+    );
     assert!(h11.is_reusable());
     assert_eq!(h11.timeout(), None);
 
-    let h10 = framing::Control::new(0, 200, fixed, field::Connection::default(), keep);
+    let h10 = framing::Control::new(Version::Ten, 200, fixed, field::Connection::default(), keep);
     assert!(!h10.is_reusable());
     assert_eq!(h10.timeout(), None);
 
     let persist = (field::Connection::default().try_push(b"keep-alive"))
         .expect("test operation must succeed");
-    assert!(framing::Control::new(0, 200, fixed, persist, keep).is_reusable());
+    assert!(framing::Control::new(Version::Ten, 200, fixed, persist, keep).is_reusable());
 
     let close = (field::Connection::default().try_push(b"keep-alive, close"))
         .expect("test operation must succeed");
-    assert!(!framing::Control::new(1, 200, fixed, close, keep).is_reusable());
+    assert!(!framing::Control::new(Version::Eleven, 200, fixed, close, keep).is_reusable());
 
     let upgrade =
         (field::Connection::default().try_push(b"upgrade")).expect("test operation must succeed");
-    assert!(!framing::Control::new(1, 200, fixed, upgrade, keep).is_reusable());
+    assert!(!framing::Control::new(Version::Eleven, 200, fixed, upgrade, keep).is_reusable());
     assert!(
-        !framing::Control::new(1, 101, framing::ResponseBody::None, persist, keep).is_reusable()
+        !framing::Control::new(
+            Version::Eleven,
+            101,
+            framing::ResponseBody::None,
+            persist,
+            keep
+        )
+        .is_reusable()
     );
     assert!(
         !framing::Control::new(
-            1,
+            Version::Eleven,
             200,
             framing::ResponseBody::UntilEof,
             field::Connection::default(),

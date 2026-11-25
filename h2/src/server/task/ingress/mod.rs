@@ -1,4 +1,4 @@
-use std::num::NonZero;
+use std::{num::NonZero, pin::Pin, ptr::NonNull};
 
 use o3::{
     depot,
@@ -9,10 +9,9 @@ use o3::{
     },
 };
 use sark_core::{
-    body,
     body::{
         credit,
-        stream::{Admission, Drive, Stream},
+        stream::Drive,
     },
     decode::{request, state},
 };
@@ -21,7 +20,7 @@ use variant::Variant;
 use crate::{
     server::{
         state::exchange,
-        task::{Built, ingress::entry::Entry},
+        task::ingress::entry::Entry,
     },
     stream,
 };
@@ -34,41 +33,58 @@ mod data;
 pub(in crate::server::task) mod entry;
 pub(super) mod errors;
 pub(super) mod raw;
-mod states;
 mod variant;
 
-pub(super) use data::{Data, Discard, Progress, Route, Schedule};
-pub(in crate::server::task) use states::{Buffered, Receiving};
+pub(super) use data::{Data, Progress, Schedule, discard};
+pub(in crate::server::task) use crate::server::state::exchange::{Buffered, Receiving};
 
-pub(super) struct Routes<'a, 'd, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>> {
-    entries: &'a direct::Table<stream::Key, Entry<'d, P, F, B>>,
-    selected: (stream::Key, &'a keyed::Link<stream::Key, entry::Admission>),
-    queue: &'a mut keyed::Fifo<stream::Key, entry::Admission>,
+pub(super) struct Queue<'a, E, Q> {
+    entries: &'a direct::Table<stream::Key, E>,
+    selected: (stream::Key, &'a keyed::Link<stream::Key, Q>),
+    queue: &'a mut keyed::Fifo<stream::Key, Q>,
 }
 
-pub(super) struct Streams<'a, 'd, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>> {
-    entries: &'a direct::Table<stream::Key, Entry<'d, P, F, B>>,
-    selected: (stream::Key, &'a keyed::Link<stream::Key, entry::Build>),
-    queue: &'a mut keyed::Fifo<stream::Key, entry::Build>,
+type Routes<'a, E> = Queue<'a, E, entry::Admission>;
+pub(super) type Streams<'a, E> = Queue<'a, E, entry::Build>;
+
+impl<'a, E, Q> Queue<'a, E, Q> {
+    fn selected<M>(
+        vacant: &'a direct::Vacant<'_, stream::Key, E, M>,
+        link: &'a keyed::Link<stream::Key, Q>,
+        queue: &'a mut keyed::Fifo<stream::Key, Q>,
+    ) -> Self {
+        Self {
+            entries: vacant.table(),
+            selected: (vacant.key(), link),
+            queue,
+        }
+    }
+
+    fn push(
+        vacant: &direct::Vacant<'_, stream::Key, E>,
+        queue: &mut keyed::Fifo<stream::Key, Q>,
+    ) -> keyed::Link<stream::Key, Q>
+    where
+        Q: Variant<E>,
+    {
+        let link = keyed::Link::from(links::Index::from(vacant.key()));
+        let owner = Queue::selected(vacant, &link, queue);
+        // SAFETY: the fresh link is detached, and the original FIFO owns its neighbors.
+        unsafe { keyed::Slot::<_, _, false>::from_source(depot::raw::Proof::new(owner)) }
+            .push::<false>();
+        link
+    }
 }
 
-impl<'d, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>> Routes<'_, 'd, P, F, B> {
+impl<'d, P: request::Prepared<'d>, F: state::body::Flow<exchange::Accepted<'d>>, B>
+    Routes<'_, Entry<'d, P, F, B>>
+{
     fn insert(
         vacant: Vacancy<'_, 'd, P, F, B>,
         queue: &mut keyed::Fifo<stream::Key, entry::Admission>,
-        state: exchange::Routed<'d, P, F>,
+        state: request::Guarded<F>,
     ) {
-        use links::Index;
-        let key = vacant.key();
-        let link = keyed::Link::from(Index::from(key));
-        let owner = Routes {
-            entries: vacant.table(),
-            selected: (key, &link),
-            queue,
-        };
-        // SAFETY: the new link is vacant; this exclusive admission root owns its neighbors.
-        unsafe { keyed::Slot::<_, _, false>::from_source(depot::raw::Proof::new(owner)) }
-            .push::<false>();
+        let link = Self::push(&vacant, queue);
         vacant.insert(Entry::Routed { state, link });
     }
 
@@ -77,58 +93,34 @@ impl<'d, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>> Routes<'
         link: &keyed::Link<stream::Key, entry::Admission>,
         queue: &mut keyed::Fifo<stream::Key, entry::Admission>,
     ) {
-        let owner = Routes {
-            entries: vacant.table(),
-            selected: (vacant.key(), link),
-            queue,
-        };
+        let owner = Routes::selected(&vacant, link, queue);
         // SAFETY: every routed state is an admission member until this consuming removal.
         unsafe { keyed::Slot::from_source(depot::raw::Proof::new(owner)) }.remove();
     }
 }
 
-impl<'a, 'd, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>>
-    Streams<'a, 'd, P, F, B>
+impl<'a, 'd, P: request::Prepared<'d>, F: state::body::Flow<exchange::Accepted<'d>>, B>
+    Streams<'a, Entry<'d, P, F, B>>
 {
-    fn new(
-        vacant: &'a Vacancy<'_, 'd, P, F, B>,
-        link: &'a keyed::Link<stream::Key, entry::Build>,
-        queue: &'a mut keyed::Fifo<stream::Key, entry::Build>,
-    ) -> Result<keyed::Slot<Self, entry::Build>, keyed::Slot<Self, entry::Build, false>> {
-        let owner = Self {
-            entries: vacant.table(),
-            selected: (vacant.key(), link),
-            queue,
-        };
-        keyed::Slot::try_new(owner)
-    }
-
     pub(in crate::server::task) fn insert(
         vacant: Vacancy<'a, 'd, P, F, B>,
-        queue: &mut keyed::Fifo<stream::Key, entry::Build>,
-        body: Stream<'d, B>,
+        queue: &'a mut keyed::Fifo<stream::Key, entry::Build>,
+        body: B,
         schedule: Schedule,
-    ) -> Occupied<'a, 'd, P, F, B> {
-        use links::Index;
-        let key = vacant.key();
-        let link = keyed::Link::from(Index::from(key));
-        if let Schedule::Ready = schedule {
-            let owner = Streams {
-                entries: vacant.table(),
-                selected: (key, &link),
-                queue,
-            };
-            // SAFETY: the new stream link is vacant in this original build root.
-            unsafe { keyed::Slot::<_, _, false>::from_source(depot::raw::Proof::new(owner)) }
-                .push::<false>();
-        }
-        vacant.insert(Entry::Streaming { body, link })
+    ) -> Turn<'a, 'd, P, F, B> {
+        let link = match schedule {
+            Schedule::Ready => Self::push(&vacant, queue),
+            Schedule::Idle => keyed::Link::from(links::Index::from(vacant.key())),
+        };
+        let mut occupied = vacant.insert(Entry::Streaming { body, link });
+        let (body, link) = unsafe { entry::Build::parts(&mut occupied) };
+        Turn { occupied, body, link, queue }
     }
 }
 
 // SAFETY: Build permanently pairs the streaming FIFO with its direct table.
-unsafe impl<'d, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>>
-    depot::raw::KeySource<entry::Build> for &mut Build<'_, 'd, P, F, B>
+unsafe impl<'d, P: request::Prepared<'d>, F: state::body::Flow<exchange::Accepted<'d>>, B>
+    depot::raw::KeySource<entry::Build> for Build<'_, 'd, P, F, B>
 {
     type Key = stream::Key;
     fn fifo(&self) -> &keyed::Fifo<stream::Key, entry::Build> {
@@ -136,236 +128,199 @@ unsafe impl<'d, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>>
     }
 }
 
-// SAFETY: the selected link and original table loan remain borrowed until this admission turn ends.
-unsafe impl<'d, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>>
-    depot::raw::KeyOwner<entry::Admission> for Routes<'_, 'd, P, F, B>
-{
+// SAFETY: the exact table, selected link, and original FIFO remain borrowed in the same plane.
+unsafe impl<E, Q: Variant<E>> depot::raw::KeyOwner<Q> for Queue<'_, E, Q> {
     type Key = stream::Key;
-    type Fifo = keyed::Fifo<stream::Key, entry::Admission>;
-    fn parts(&self) -> (stream::Key, &keyed::Link<stream::Key, entry::Admission>) {
+    type Fifo = keyed::Fifo<stream::Key, Q>;
+    fn parts(&self) -> (stream::Key, &keyed::Link<stream::Key, Q>) {
         self.selected
     }
-    fn fifo(&self) -> &keyed::Fifo<stream::Key, entry::Admission> {
+    fn fifo(&self) -> &Self::Fifo {
         self.queue
     }
     fn link(
-        live: depot::raw::Proof<(&Self, links::Index), Initialized<entry::Admission>>,
-    ) -> &keyed::Link<stream::Key, entry::Admission> {
+        live: depot::raw::Proof<(&Self, links::Index), Initialized<Q>>,
+    ) -> &keyed::Link<stream::Key, Q> {
         let live = unsafe { live.map(|(owner, index)| (owner.entries, index)) };
-        Variant::<exchange::Routed<'d, P, F>, entry::Admission>::link(direct::Table::project(live))
+        Q::link(live)
     }
 }
 
-// SAFETY: the selected streaming link and original table loan retain the exact build plane.
-unsafe impl<'d, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>>
-    depot::raw::KeyOwner<entry::Build> for Streams<'_, 'd, P, F, B>
-{
-    type Key = stream::Key;
-    type Fifo = keyed::Fifo<stream::Key, entry::Build>;
-    fn parts(&self) -> (stream::Key, &keyed::Link<stream::Key, entry::Build>) {
-        self.selected
-    }
-    fn fifo(&self) -> &keyed::Fifo<stream::Key, entry::Build> {
-        self.queue
-    }
-    fn link(
-        live: depot::raw::Proof<(&Self, links::Index), Initialized<entry::Build>>,
-    ) -> &keyed::Link<stream::Key, entry::Build> {
-        let live = unsafe { live.map(|(owner, index)| (owner.entries, index)) };
-        Variant::<Stream<'d, B>, entry::Build>::link(direct::Table::project(live))
-    }
-}
-
-pub(super) struct Turn<
-    'a,
-    'd,
-    P: request::Prepared,
-    F: state::Family<P>,
-    B: body::Build<'d>,
-    Q = (),
-> {
-    slot: Slot<'a, 'd, P, F, B, Q>,
-    body: Stream<'d, B>,
-}
-
-struct Slot<'a, 'd, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>, Q = ()> {
-    vacant: Vacancy<'a, 'd, P, F, B, Q>,
-    link: keyed::Link<stream::Key, entry::Build>,
+pub(super) struct Turn<'a, 'd, P: request::Prepared<'d>, F: state::body::Flow<exchange::Accepted<'d>>, B, Q = ()> {
+    occupied: Occupied<'a, 'd, P, F, B, Q>,
+    body: NonNull<B>,
+    link: NonNull<keyed::Link<stream::Key, entry::Build>>,
     queue: &'a mut keyed::Fifo<stream::Key, entry::Build>,
 }
 
-impl<'a, 'd, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>> Turn<'a, 'd, P, F, B> {
-    fn try_new(
-        occupied: Occupied<'a, 'd, P, F, B>,
-        queue: &'a mut keyed::Fifo<stream::Key, entry::Build>,
-    ) -> Option<Self> {
-        let (vacant, value) = occupied.take();
-        let Entry::Streaming { body, link } = value else {
-            vacant.insert(value);
-            return None;
-        };
-        let slot = Slot {
-            vacant,
-            link,
-            queue,
-        };
-        match keyed::Slot::try_new(slot) {
-            Ok(member) => Some(Self {
-                slot: member.release(),
-                body,
-            }),
-            Err(vacant) => {
-                let (slot, link) = vacant.release();
-                slot.insert(Entry::Streaming { body, link });
-                None
-            }
-        }
-    }
-}
-
-impl<'a, 'd, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>, Q>
+impl<'a, 'd, P: request::Prepared<'d>, F: state::body::Flow<exchange::Accepted<'d>>, B, Q>
     Turn<'a, 'd, P, F, B, Q>
 {
-    fn drive<E: credit::Evidence>(
-        self,
+    fn select(
+        mut occupied: Occupied<'a, 'd, P, F, B, Q>,
+        queue: &'a mut keyed::Fifo<stream::Key, entry::Build>,
+    ) -> Option<Self> {
+        let Entry::Streaming { body, link } = occupied.get_mut() else {
+            return None;
+        };
+        let body = NonNull::from(body);
+        let link = NonNull::from(link);
+        Some(Self { occupied, body, link, queue })
+    }
+
+    pub(in crate::server::task) fn key(&self) -> stream::Key {
+        self.occupied.key()
+    }
+
+    pub(in crate::server::task) fn drive<ID, R, M, Fm>(
+        mut self,
         credit: &mut credit::raw::Account,
         budget: NonZero<usize>,
-        evidence: E,
-    ) -> Built<'d, B> {
-        let Self { slot, body } = self;
-        let key = slot.vacant.key();
+        mut router: Pin<&mut R>,
+        tasks: &mut super::registry::Table<'d, ID, R::Task>,
+        index: &mut super::registry::Index,
+        connection: dope::manifold::network::listener::conn::Id<'d, ID>,
+        parent: dope::core::driver::schedule::ready::Target<'d>,
+        mode: &mut M,
+        native: &mut crate::conn::machine::Connection<
+            crate::ServerRole, Fm, o3::buffer::resident::Shared<'d>,
+        >,
+        responses: &mut sark_core::manifold::schedule::Runtime<
+            stream::Key, super::Resident<'d, R>, crate::conn::DataBlock,
+        >,
+    ) -> Option<(stream::Key, crate::frame::numbers::ErrorCode)>
+    where
+        ID: dope::core::driver::route::Identity + 'd,
+        Fm: sark_http::field::metadata::section::rules::Policy,
+        R: sark_core::manifold::task::app::Runtime<
+            'd, Prepared = P, Build = B, Target = super::Target<'d, ID>
+        >,
+        M: crate::server::state::Transitions<
+            dope::manifold::network::listener::conn::Id<'d, ID>
+        >,
+    {
+        use dope::core::driver::schedule::ready::task::owner;
+        use sark_core::life::{self, Observer as _};
+        let key = self.key();
+        let call = super::identify(connection, key);
         credit.scope(|mut ledger| {
-            // SAFETY: Turn retains the body selected from the incoming table that
-            // its Build/Data root permanently pairs with this exact Book account.
-            let body = unsafe { ledger.bind(body) };
-            let (step, mut evidence) = body.try_drive(&mut ledger, evidence, budget);
-            // SAFETY: the body transition retains the original slot, link, and FIFO membership.
-            let member = unsafe { keyed::Slot::from_source(depot::raw::Proof::new(slot)) };
-            match step {
-                Drive::Pending(body) => {
-                    // SAFETY: the pending builder returns to its original Book slot.
-                    let body = unsafe { ledger.store(body) };
-                    member.move_to_back().release().store(body);
-                    body::BuildOutcome::Pending
+            let mut evidence = mode.body(call);
+            let loan = unsafe { ledger.bind_mut(&mut *self.body.as_ptr()) };
+            let error = 'building: { match R::try_step(loan, &mut ledger, &mut evidence, budget) {
+                Drive::Pending => {
+                    unsafe { keyed::Slot::from_source(depot::raw::Proof::new(&mut self)) }
+                        .move_to_back();
+                    return None;
                 }
-                Drive::NeedInput(body) => {
-                    let (slot, link) = member.remove().release();
-                    // SAFETY: the unscheduled builder returns to its original Book slot.
-                    let body = unsafe { ledger.store(body) };
-                    slot.insert(Entry::Streaming { body, link });
-                    body::BuildOutcome::Pending
+                Drive::NeedInput => {
+                    unsafe { keyed::Slot::from_source(depot::raw::Proof::new(&mut self)) }
+                        .remove();
+                    return None;
+                }
+                Drive::Failed { loan, error } => {
+                    drop(loan);
+                    drop(evidence);
+                    errors::Build::Step(error)
                 }
                 Drive::Ready(ready) => {
-                    let (slot, _) = member.remove().release();
-                    let key = slot.key();
-                    match ready.try_admit(&mut ledger, evidence) {
-                        Admission::Accepted(build) => body::BuildOutcome::Ready { key, build },
-                        Admission::Rejected {
-                            ready,
-                            mut evidence,
-                            error,
-                        } => {
-                            let release =
-                                ready.discard(&mut ledger, &mut evidence).abandon(evidence);
-                            body::BuildOutcome::Failed {
-                                key,
-                                error: errors::Build::rejected(error, release),
+                    unsafe { keyed::Slot::from_source(depot::raw::Proof::new(&mut self)) }
+                        .remove();
+                    let ready = {
+                        match R::try_admit(ready, &mut ledger, evidence) {
+                            Ok(ready) => ready,
+                            Err((loan, evidence, error)) => {
+                                let vacant = self.occupied.into_uninit();
+                                let loan = unsafe { loan.into_slot() };
+                                let release = R::release(loan).try_abandon(&mut ledger, evidence);
+                                drop(vacant);
+                                break 'building errors::Build::rejected(error, release);
                             }
                         }
-                    }
+                    };
+                    let vacant = self.occupied.into_uninit();
+                    let ready = unsafe { ready.into_slot() };
+                    crate::server::state::Transitions::started(mode, call);
+                    let task = tasks.vacant(index, connection, key);
+                    let result = match task {
+                        Ok(task) => {
+                            let (target, task) = task.target();
+                            match R::try_built(
+                                router.as_mut(), ready, target,
+                                owner::Owner::from(connection), parent,
+                            ) {
+                                Ok(value) => { task.insert(value); Ok(()) }
+                                Err(error) => Err(errors::reject_code(R::rejection(&error))),
+                            }
+                        }
+                        Err(error) => {
+                            drop(task);
+                            super::app::reset_output(
+                                router.as_mut(), tasks, index, connection,
+                                native, responses, mode, key, error.code(),
+                            );
+                            R::drop_ready(ready);
+                            drop(vacant);
+                            return None;
+                        }
+                    };
+                    drop(vacant);
+                    return match result {
+                        Ok(()) => {
+                            mode.observe(life::Event::TaskAdmitted(call));
+                            None
+                        }
+                        Err(error) => Some((key, error)),
+                    };
                 }
-                Drive::Failed {
-                    stream: body,
-                    error,
-                } => {
-                    // SAFETY: failure retains the original builder in its exact Book slot.
-                    let body = unsafe { ledger.store(body) };
-                    member.release().store(body);
-                    body::BuildOutcome::Failed {
-                        key,
-                        error: errors::Build::Step(error),
-                    }
+                Drive::Rejected { loan, error } => {
+                    unsafe { keyed::Slot::from_source(depot::raw::Proof::new(&mut self)) }
+                        .remove();
+                    let vacant = self.occupied.into_uninit();
+                    let loan = unsafe { loan.into_slot() };
+                    let release = R::release(loan).try_abandon(&mut ledger, evidence);
+                    drop(vacant);
+                    errors::Build::rejected(error, release)
                 }
-                Drive::Rejected {
-                    stream: body,
-                    error,
-                } => {
-                    let (slot, _) = member.remove().release();
-                    let key = slot.key();
-                    let release = body
-                        .into_release()
-                        .try_discard(&mut ledger, &mut evidence)
-                        .abandon(evidence);
-                    body::BuildOutcome::Failed {
-                        key,
-                        error: errors::Build::rejected(error, release),
-                    }
+            } };
+            if let Some(observer) = mode.observer() {
+                match &error {
+                    errors::Build::Step(error) => observer.diagnostic(error),
+                    errors::Build::Admit(error) => observer.diagnostic(error),
+                    errors::Build::AdmitRelease { error, release } =>
+                        observer.diagnostic(&(error, release)),
                 }
             }
+            Some((key, error.code::<R>()))
         })
     }
 }
 
-impl<'a, 'd, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>, Q>
-    Slot<'a, 'd, P, F, B, Q>
-{
-    fn store(self, body: Stream<'d, B>) {
-        self.vacant.insert(Entry::Streaming {
-            body,
-            link: self.link,
-        });
-    }
-}
-
-// SAFETY: this capability retains the actual removed slot, link, and original FIFO loan.
-unsafe impl<'d, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>, Q>
-    depot::raw::KeyOwner<entry::Build> for Slot<'_, 'd, P, F, B, Q>
+unsafe impl<'d, P: request::Prepared<'d>, F: state::body::Flow<exchange::Accepted<'d>>, B, Q>
+    depot::raw::KeyOwner<entry::Build> for &mut Turn<'_, 'd, P, F, B, Q>
 {
     type Key = stream::Key;
     type Fifo = keyed::Fifo<stream::Key, entry::Build>;
+
     fn parts(&self) -> (stream::Key, &keyed::Link<stream::Key, entry::Build>) {
-        (self.vacant.key(), &self.link)
+        (self.occupied.key(), unsafe { self.link.as_ref() })
     }
-    fn fifo(&self) -> &keyed::Fifo<stream::Key, entry::Build> {
-        self.queue
-    }
+
+    fn fifo(&self) -> &Self::Fifo { self.queue }
+
     fn link(
         live: depot::raw::Proof<(&Self, links::Index), Initialized<entry::Build>>,
     ) -> &keyed::Link<stream::Key, entry::Build> {
-        let live = unsafe { live.map(|(owner, index)| (owner.vacant.table(), index)) };
-        Variant::<Stream<'d, B>, entry::Build>::link(direct::Table::project(live))
-    }
-}
-
-// SAFETY: only a committed cursor restores the membership capability.
-unsafe impl<'d, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>, Q>
-    depot::raw::KeyFinish<true, entry::Build> for Slot<'_, 'd, P, F, B, Q>
-{
-    type Output = Self;
-    unsafe fn finish(self) -> Self {
-        self
-    }
-}
-
-// SAFETY: detachment releases the actual slot and its now-vacant link.
-unsafe impl<'a, 'd, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>, Q>
-    depot::raw::KeyFinish<false, entry::Build> for Slot<'a, 'd, P, F, B, Q>
-{
-    type Output = (
-        Vacancy<'a, 'd, P, F, B, Q>,
-        keyed::Link<stream::Key, entry::Build>,
-    );
-    unsafe fn finish(self) -> Self::Output {
-        (self.vacant, self.link)
+        let live = unsafe { live.map(|(owner, index)| (owner.occupied.table(), index)) };
+        entry::Build::link(live)
     }
 }
 
 pub(super) struct Build<'a, 'd, P, F, B>
 where
-    P: request::Prepared,
-    F: state::Family<P>,
-    B: body::Build<'d>,
+    P: request::Prepared<'d>,
+    F: state::body::Flow<exchange::Accepted<'d>>,
 {
+
     entries: &'a mut direct::Table<stream::Key, Entry<'d, P, F, B>>,
     ready: &'a mut keyed::Fifo<stream::Key, entry::Build>,
     credit: &'a mut credit::raw::Account,
@@ -373,57 +328,32 @@ where
 
 impl<'a, 'd, P, F, B> Build<'a, 'd, P, F, B>
 where
-    P: request::Prepared,
-    F: state::Family<P>,
-    B: body::Build<'d>,
+    P: request::Prepared<'d>,
+    F: state::body::Flow<exchange::Accepted<'d>>,
 {
-    pub(in crate::server::task) fn drive<E, Map>(
-        &mut self,
-        budget: NonZero<usize>,
-        evidence: Map,
-    ) -> Built<'d, B>
-    where
-        E: credit::Evidence,
-        Map: FnOnce(stream::Key) -> E,
-    {
-        let Some(live) = keyed::Fifo::first(self) else {
-            return body::BuildOutcome::Idle;
-        };
-        // SAFETY: the original build root retains all disjoint loans and its exact queue plane.
+    pub(in crate::server::task) fn first(
+        self,
+    ) -> Option<(Turn<'a, 'd, P, F, B, entry::Build>, &'a mut credit::raw::Account)> {
+        let live = keyed::Fifo::first(self)?;
         let live = unsafe {
             live.map(|(build, index)| {
-                (
-                    (&mut *build.entries, (&mut *build.ready, &mut *build.credit)),
-                    index,
-                )
+                ((build.entries, (build.ready, build.credit)), index)
             })
         };
-        let (occupied, (queue, credit)) = direct::Occupied::from_live(live);
-        let key = occupied.key();
-        let (vacant, body, link) = Variant::<Stream<'d, B>, entry::Build>::take(occupied);
-        Turn {
-            slot: Slot {
-                vacant,
-                link,
-                queue,
-            },
-            body,
-        }
-        .drive(credit, budget, evidence(key))
+        let (mut occupied, (queue, credit)) = direct::Occupied::from_live(live);
+        let (body, link) = unsafe { entry::Build::parts(&mut occupied) };
+        Some((Turn { occupied, body, link, queue }, credit))
     }
 
-    pub(in crate::server::task) fn drive_for<E: credit::Evidence>(
-        &mut self,
-        stream: stream::Key,
-        budget: NonZero<usize>,
-        evidence: E,
-    ) -> Built<'d, B> {
-        let occupied = match self.entries.entry(stream) {
-            Some(occupied) => occupied,
-            None => return body::BuildOutcome::Idle,
-        };
-        // SAFETY: these are the exact entry, queue, and account retained together
-        // by this Build owner from its original Book selection.
-        unsafe { raw::drive_entry(occupied, self.ready, self.credit, budget, evidence) }
+    pub(in crate::server::task) fn select(
+        self,
+        key: stream::Key,
+    ) -> Option<(Turn<'a, 'd, P, F, B>, &'a mut credit::raw::Account)> {
+        let occupied = self.entries.entry(key)?;
+        let mut selected = Turn::select(occupied, self.ready)?;
+        if keyed::Slot::try_new(&mut selected).is_err() {
+            return None;
+        }
+        Some((selected, self.credit))
     }
 }

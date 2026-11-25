@@ -1,3 +1,4 @@
+use o3::buffer::{resident, segments::Shape};
 use core::{hash, mem};
 use std::num;
 
@@ -16,7 +17,7 @@ use sark_http::{
 
 use crate::frame;
 
-pub enum Event<'d, S = Selected<rules::RetainRaw>, B = packed::Decoded, I: Identity = Id> {
+pub enum Event<'d, S = Selected<rules::RetainRaw>, B = packed::Decoded, I: Identity = Id, C = Id> {
     Settings(frame::Settings),
     Headers {
         message: Message<I>,
@@ -25,7 +26,7 @@ pub enum Event<'d, S = Selected<rules::RetainRaw>, B = packed::Decoded, I: Ident
     },
     Data {
         message: Message<I>,
-        data: crate::Payload<'d>,
+        data: Shape<resident::Shared<'d>>,
     },
     PushPromise {
         message: Message<I>,
@@ -58,7 +59,7 @@ pub enum Event<'d, S = Selected<rules::RetainRaw>, B = packed::Decoded, I: Ident
     /// Decoder feedback naming an abandoned field-section carrier. Resolve its
     /// application lifetime before further output; this is a wire identity.
     QpackCancelled {
-        stream_id: Id,
+        stream_id: C,
     },
     PushHeaders {
         message: Message<I>,
@@ -69,7 +70,7 @@ pub enum Event<'d, S = Selected<rules::RetainRaw>, B = packed::Decoded, I: Ident
     PushData {
         message: Message<I>,
         push_id: u64,
-        data: crate::Payload<'d>,
+        data: Shape<resident::Shared<'d>>,
     },
     GoAway {
         id: u64,
@@ -107,20 +108,7 @@ pub enum Completion<I = Id> {
     Stopped { stream: I, code: errors::Code },
 }
 
-impl<S, B, I: Identity> Event<'_, S, B, I> {
-    pub(crate) fn is_detached(&self) -> bool {
-        matches!(
-            self,
-            Self::Reset {
-                origin: Origin::Wire,
-                ..
-            } | Self::Stopped {
-                origin: Origin::Wire,
-                ..
-            }
-        )
-    }
-
+impl<S, B, I: Identity, C> Event<'_, S, B, I, C> {
     pub fn completion(&self) -> Completion<I> {
         match self {
             Self::Headers { message, .. }
@@ -179,93 +167,6 @@ impl<S, B, I: Identity> Event<'_, S, B, I> {
             | Self::QpackCancelled { .. }
             | Self::GoAway { .. } => None,
         }
-    }
-}
-
-impl<'d, S, B, I: Identity> Event<'d, S, B, I> {
-    /// Reprojects the one resident identity without changing event ownership.
-    pub fn map_identity<J: Identity, E>(
-        self,
-        mut map: impl FnMut(I) -> Result<J, E>,
-    ) -> Result<Event<'d, S, B, J>, E> {
-        Ok(match self {
-            Self::Settings(settings) => Event::Settings(settings),
-            Self::Headers {
-                message,
-                head,
-                section,
-            } => Event::Headers {
-                message: message.try_map(&mut map)?,
-                head,
-                section,
-            },
-            Self::Data { message, data } => Event::Data {
-                message: message.try_map(&mut map)?,
-                data,
-            },
-            Self::PushPromise {
-                message,
-                push_id,
-                head,
-            } => Event::PushPromise {
-                message: message.try_map(&mut map)?,
-                push_id,
-                head,
-            },
-            Self::CancelPush { push_id } => Event::CancelPush { push_id },
-            Self::Finished { stream_id: stream } => Event::Finished {
-                stream_id: map(stream)?,
-            },
-            Self::Reset {
-                stream_id: stream,
-                error_code: code,
-                origin,
-                released,
-            } => Event::Reset {
-                stream_id: map(stream)?,
-                error_code: code,
-                origin,
-                released,
-            },
-            Self::Rejected {
-                stream_id: stream,
-                error,
-            } => Event::Rejected {
-                stream_id: map(stream)?,
-                error,
-            },
-            Self::Stopped {
-                stream_id: stream,
-                error_code: code,
-                origin,
-            } => Event::Stopped {
-                stream_id: map(stream)?,
-                error_code: code,
-                origin,
-            },
-            Self::QpackCancelled { stream_id } => Event::QpackCancelled { stream_id },
-            Self::PushHeaders {
-                message,
-                push_id,
-                head,
-                section,
-            } => Event::PushHeaders {
-                message: message.try_map(&mut map)?,
-                push_id,
-                head,
-                section,
-            },
-            Self::PushData {
-                message,
-                push_id,
-                data,
-            } => Event::PushData {
-                message: message.try_map(&mut map)?,
-                push_id,
-                data,
-            },
-            Self::GoAway { id } => Event::GoAway { id },
-        })
     }
 }
 
@@ -357,7 +258,7 @@ pub struct Message<I: Identity = Id> {
 }
 
 impl<I: Identity> Message<I> {
-    pub(super) fn new(identity: I, boundary: Boundary) -> Self {
+    pub(crate) fn new(identity: I, boundary: Boundary) -> Self {
         Self {
             packed: identity.pack(boundary),
         }
@@ -371,9 +272,6 @@ impl<I: Identity> Message<I> {
         I::unpack(self.packed).1
     }
 
-    fn try_map<J: Identity, E>(self, map: impl FnOnce(I) -> Result<J, E>) -> Result<Message<J>, E> {
-        Ok(Message::new(map(self.stream_id())?, self.boundary()))
-    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

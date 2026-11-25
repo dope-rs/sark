@@ -11,7 +11,6 @@ pub(super) struct Bound<P> {
     pub(super) kind: Kind,
     pub(super) value: usize,
     pub(super) retention: admit::Retention,
-    pub(super) stream: admit::Stream,
     pub(super) phase: P,
 }
 
@@ -21,7 +20,6 @@ impl<P> Bound<P> {
             kind: self.kind,
             value: self.value,
             retention: self.retention,
-            stream: self.stream,
             phase: map(self.phase),
         }
     }

@@ -2,7 +2,7 @@ use core::{mem, num::NonZero};
 
 use dope::core::Errno;
 use o3::{alloc, buffer::resident, depot::capacity};
-use sark_core::manifold::{client::io, schedule, stream};
+use sark_core::manifold::{schedule, stream};
 
 use crate::{
     Endpoint,
@@ -157,14 +157,6 @@ impl DataOutcome {
         match NonZero::<usize>::new(written) {
             Some(written) => Self::Sent(written),
             None => Self::Ended,
-        }
-    }
-
-    pub(in crate::conn) fn write(self) -> io::Outcome<DataBlock> {
-        match self {
-            Self::Sent(written) => io::Outcome::Written(written.get()),
-            Self::Ended => io::Outcome::Written(0),
-            Self::Blocked(block) => io::Outcome::Blocked(block),
         }
     }
 }

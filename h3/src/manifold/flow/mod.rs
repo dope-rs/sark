@@ -1,5 +1,4 @@
 use sark_http::field::metadata::section::rules;
-mod commit;
 mod egress;
 mod ingress;
 pub(in crate::manifold) mod report;
@@ -24,7 +23,7 @@ use send::admit;
 use stream::send;
 
 use crate::{
-    conn::io::write::{self, Gate},
+    conn::io::write::Gate,
     link::{self, Flush, Receive},
     manifold::{self, credits, owners},
 };
@@ -97,11 +96,55 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const RECONCILE: bool>
         B: stream::Retain<'d>,
     {
         let (flush, done) = link::pump(h3, |write| -> Result<_, manifold::Error> {
-            let commit = commit::Commit {
-                report: owners::Projection::new(&mut *life, handle),
+            let target = write.get().target();
+            let id = target.stream_id();
+            let mut table = self.scope.streams();
+            let outcome = if let Some(key) = target.key() {
+                let handle = table
+                    .resident()
+                    .bind(self.owner, Local::new(id, key))
+                    .map_err(resident::Error::Stale)?;
+                table.try_write(handle, write)
+            } else {
+                let id = table.view().resolve_send(id).map_err(resident::Error::Stream)?;
+                match table.send().try_admit(id, write) {
+                    admit::Outcome::Admitted(admitted) => admit::Outcome::Admitted(admitted),
+                    admit::Outcome::Discarded(discarded) => admit::Outcome::Discarded(discarded),
+                    admit::Outcome::Blocked { owner } => admit::Outcome::Blocked { owner },
+                    admit::Outcome::Failed { owner, error } => admit::Outcome::Failed {
+                        owner,
+                        error: resident::Error::Stream(error),
+                    },
+                }
             };
-            match self.send(write, commit) {
-                admit::Outcome::Retained(done) | admit::Outcome::Discarded(done) => Ok(Some(done)),
+            match outcome {
+                admit::Outcome::Admitted(admitted) => {
+                    let done = admitted.get().completion();
+                    let charge = if O::ENABLED {
+                        admitted.get().retained()
+                    } else {
+                        Default::default()
+                    };
+                    let source = admitted.source();
+                    let admitted = admitted.into_parts();
+                    owners::Projection::new(&mut *life, handle).admitted(charge, source.id());
+                    admitted.commit();
+                    Ok(Some(done))
+                }
+                admit::Outcome::Discarded(discarded) => {
+                    let done = discarded.get().completion();
+                    let charge = if O::ENABLED {
+                        discarded.get().retained()
+                    } else {
+                        Default::default()
+                    };
+                    let source = discarded.source();
+                    let cause = discarded.cause();
+                    discarded.commit();
+                    owners::Projection::new(&mut *life, handle)
+                        .discarded(charge, source.id(), cause);
+                    Ok(Some(done))
+                }
                 admit::Outcome::Blocked { .. } => Ok(None),
                 admit::Outcome::Failed { error, .. } => Err(error.into()),
             }
@@ -118,62 +161,7 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const RECONCILE: bool>
         Ok(report::Report::new(flush, done))
     }
 
-    fn send<'q, C: admit::Commit<Shared<'d>, write::Front<'q, 'd>>>(
-        &mut self,
-        write: write::Front<'q, 'd>,
-        commit: C,
-    ) -> admit::Outcome<Shared<'d>, C, resident::Error, write::Front<'q, 'd>> {
-        let target = write.get().target();
-        let id = target.stream_id();
-        let handle = match target.key() {
-            Some(key) => {
-                let local = Local::new(id, key);
-                let handle = match self.scope.streams().resident().bind(self.owner, local) {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        return admit::Outcome::Failed {
-                            owner: write,
-                            commit,
-                            error: resident::Error::Stale(error),
-                        };
-                    }
-                };
-                Some(handle)
-            }
-            None => None,
-        };
-        let mut table = self.scope.streams();
-        if let Some(handle) = handle {
-            table.try_write(handle, write, commit)
-        } else {
-            let id = match table.view().resolve_send(id) {
-                Ok(id) => id,
-                Err(error) => {
-                    return admit::Outcome::Failed {
-                        owner: write,
-                        commit,
-                        error: resident::Error::Stream(error),
-                    };
-                }
-            };
-            match table.send().try_admit(id, write, commit) {
-                admit::Outcome::Retained(held) => admit::Outcome::Retained(held),
-                admit::Outcome::Discarded(gone) => admit::Outcome::Discarded(gone),
-                admit::Outcome::Blocked { owner, commit } => {
-                    admit::Outcome::Blocked { owner, commit }
-                }
-                admit::Outcome::Failed {
-                    owner,
-                    commit,
-                    error,
-                } => admit::Outcome::Failed {
-                    owner,
-                    commit,
-                    error: resident::Error::Stream(error),
-                },
-            }
-        }
-    }
+
 }
 
 impl<'d, 'a, 'scope, const ID: u8, B, const RECONCILE: bool> link::Recv<'d>

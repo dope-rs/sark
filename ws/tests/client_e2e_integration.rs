@@ -10,12 +10,11 @@ use common::{
     peer::Peer as _,
 };
 use dope::core::{
-    driver::{life::recovery, settings},
+    driver::{ settings},
     io::Reclaimed,
 };
 use dope_test::harness::{
     observe::Trace,
-    scenario::run::{Entry, Task as _},
     signals::{Gate, Progress as _},
 };
 use sark_ws::{
@@ -25,11 +24,11 @@ use sark_ws::{
 };
 
 #[test]
-fn terminal_frames_keep_diagnostics() {
+fn terminal_frames_keep_diagnostics() -> Result<(), common::client::Failure> {
     for (wire, expected) in common::protocol::TERMINAL {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind peer");
         let address = listener.local_addr().expect("peer address");
-        let peer = Entry(move || {
+        let peer = move || {
             let (mut stream, _) = listener.accept().expect("accept client");
             let request = app::Upgrade::new(&stream).try_head().expect("upgrade head");
             let accept = app::Head::new(&request).try_accept().expect("upgrade key");
@@ -38,25 +37,30 @@ fn terminal_frames_keep_diagnostics() {
                 .expect("upgrade response");
             stream.write_all(wire).expect("malformed frame");
             std::io::copy(&mut stream, &mut std::io::sink()).expect("client terminates");
-        });
-        peer.with(|| {
+        };
+        dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+            let result = (|| {
             let seen = common::client::Probe::new(
                 address,
                 client::Config::new("localhost", "/").expect("configuration"),
             )
             .run(
                 common::client::Goal::Close,
-                recovery::Policy::new(|_| {}, common::recover),
-            );
+                |_| {},
+            )?;
             assert!(seen.is_open());
             assert!(matches!(
                 seen.close(),
                 Some(client::CloseReason::Decode(client::Fault::Frame(actual)))
                     if *actual == expected
             ));
+            Ok::<_, common::client::Failure>(())
+        })();
+            (result, join.finish())
         })
-        .expect("peer");
+        .expect("peer").0?;
     }
+    Ok(())
 }
 
 #[test]
@@ -65,7 +69,7 @@ fn outbound_retains_layout() {
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind peer");
     let address = listener.local_addr().expect("peer address");
-    let peer = Entry(move || {
+    let peer = move || {
         let (mut stream, _) = listener.accept().expect("accept client");
         let request = app::Upgrade::new(&stream)
             .try_head()
@@ -91,8 +95,9 @@ fn outbound_retains_layout() {
             stream.try_client(&mut frames).expect("client frame"),
             (true, 8, Vec::new())
         );
-    });
-    peer.with(|| {
+    };
+    dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+        let result = (|| {
         let opened = Gate::new();
         let closed = Gate::new();
         let messages = Gate::new();
@@ -101,8 +106,6 @@ fn outbound_retains_layout() {
         let config = config.message(FRAGMENTS.len() * 2).outbound(126);
         topology::Plan::new(address, config, 1, 1)
             .enter(
-                |domain| {
-                    domain.run(
                         channel::App::<_, mode::Egress>::new(Closing {
                             open: &|_| {},
                             close: &|closed| {
@@ -140,13 +143,12 @@ fn outbound_retains_layout() {
                                     == dope_test::fibers::Wait::Reached
                             );
                         },
-                    )
-                },
-                recovery::Policy::new(|_| {}, common::recover),
-                |result| result.expect("WebSocket execution"),
+                |_| {},
             )
             .expect("WebSocket operation");
         assert_eq!(messages.hits(), 0);
+    })();
+        (result, join.finish())
     })
     .expect("peer");
 }
@@ -157,7 +159,7 @@ fn controls_wait_capacity() {
     {
         let bound = TcpListener::bind("127.0.0.1:0").expect("bind raw WebSocket peer");
         let addr = bound.local_addr().expect("raw peer address");
-        let peer = Entry(move || {
+        let peer = move || {
             let (mut stream, _) = bound.accept().expect("accept WebSocket client");
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
@@ -212,9 +214,10 @@ fn controls_wait_capacity() {
                 stream.try_client(&mut buf).expect("client frame"),
                 (true, 0x8, close.to_vec())
             );
-        });
+        };
 
-        peer.with(|| {
+        dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+            let result = (|| {
             let ping = Gate::new();
             let close = Gate::new();
             let reason = Rc::new(Trace::<_, 1>::new());
@@ -224,8 +227,6 @@ fn controls_wait_capacity() {
             topology::Plan::new(addr, config, 1, 1)
                 .with_backoff((Duration::from_millis(10), Duration::from_millis(100)))
                 .enter(
-                    |domain| {
-                        domain.run(
                             channel::App::<_, mode::Egress>::new(Saturating {
                                 ping: ping.clone(),
                                 close: close.clone(),
@@ -256,13 +257,7 @@ fn controls_wait_capacity() {
                                 assert_eq!(ping.hits(), 1);
                                 assert_eq!(close.hits(), 1);
                             },
-                        )
-                    },
-                    recovery::Policy::new(
-                        |event| retired.push(event),
-                        common::recover,
-                    ),
-                    |result| result.expect("WebSocket execution"),
+                    |event| retired.push(event),
                 )
                 .expect("WebSocket operation");
 
@@ -277,6 +272,8 @@ fn controls_wait_capacity() {
                 }] if reason == "bye"
             ));
 
+        })();
+            (result, join.finish())
         })
         .expect("raw WebSocket peer");
     };
@@ -297,7 +294,7 @@ fn borrowed_handler_retires() {
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind borrowed peer");
     let address = listener.local_addr().expect("borrowed peer address");
-    let peer = Entry(move || {
+    let peer = move || {
         let (mut stream, _) = listener.accept().expect("accept borrowed client");
         let request = app::Upgrade::new(&stream)
             .try_head()
@@ -313,9 +310,10 @@ fn borrowed_handler_retires() {
             .write_all(b"\x8a\x04loan\x88\x02\x03\xe8")
             .expect("send borrowed events");
         std::io::copy(&mut stream, &mut std::io::sink()).expect("borrowed client terminates");
-    });
+    };
 
-    peer.with(|| {
+    dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+        let result = (|| {
         let events = Trace::new();
         let closed = Gate::new();
         let mut retired = Vec::new();
@@ -325,8 +323,6 @@ fn borrowed_handler_retires() {
         topology::Plan::new(address, config, 1, 1)
             .with_receive(settings::Receive::fixed::<1024, { 64 * 1024 }>())
             .enter(
-                |domain| {
-                    domain.run(
                         channel::App::<_, mode::Egress>::new(Borrowed {
                             events: &events,
                             closed: &closed,
@@ -340,10 +336,7 @@ fn borrowed_handler_retires() {
                                     == dope_test::fibers::Wait::Reached
                             );
                         },
-                    )
-                },
-                recovery::Policy::new(|event| retired.push(event), common::recover),
-                |result| result.expect("WebSocket execution"),
+                |event| retired.push(event),
             )
             .expect("WebSocket operation");
 
@@ -356,6 +349,8 @@ fn borrowed_handler_retires() {
                 .iter()
                 .all(|event| matches!(event, Reclaimed::Shutdown))
         );
+    })();
+        (result, join.finish())
     })
     .expect("borrowed peer");
 }

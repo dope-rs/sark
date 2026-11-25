@@ -1,10 +1,6 @@
 use core::convert::Infallible;
 
-use crate::h1::head::ParseError;
-
-mod head;
-
-pub use head::Head;
+use crate::h1::head::{Limit, ParseError, request::Parts};
 
 #[derive(PartialEq, Eq)]
 pub enum Admission {
@@ -16,7 +12,7 @@ pub enum Admission {
 impl Admission {
     #[cold]
     pub fn admit(input: &[u8]) -> Self {
-        match Head::scan(input, input.len()).map(|head| head.is_some()) {
+        match Parts::scan(input, Limit::DEFAULT.with_bytes(input.len())).map(|head| head.is_some()) {
             Ok(true) => Self::Ready,
             Ok(false) => Self::NeedMore,
             Err(cause) => Self::Bad(cause),

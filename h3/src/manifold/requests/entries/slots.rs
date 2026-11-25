@@ -1,45 +1,53 @@
-use crate::manifold::owners;
 use sark_core::manifold::task::app;
-use std::mem;
 
 use entries::status;
 use o3::depot::{
     arena::{hash::runtime, slab::key},
     queue::{indexed::keyed, links},
 };
-use sark_core::body::{self, stream::Stream};
+use sark_core::{
+    body::{self, Ready},
+};
 use sark_http::payload::response::{Method, status::Code};
 
 use crate::manifold::{
     Phase, encoder, requests,
     requests::{
         duplex, entries,
-        entries::{Destination, Detached, Member, Occupied, Tag},
-        exchange, task,
+        entries::{Detached, Member, Occupied, Tag},
+        task,
     },
 };
 
 /// Allocation-free state of one resident HTTP/3 request.
-pub(in crate::manifold::requests) enum Entry<'d, A: app::Runtime<'d>, M: owners::Handoff> {
+#[repr(u8)]
+pub(in crate::manifold) enum Entry<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> {
     Reserved,
     Pending(entries::Buffered<'d, A::Prepared>),
-    Building(Stream<'d, A::Build>),
-    Deferred(task::Input<'d, A::Prepared, <A::Build as body::Build<'d>>::Output>),
+    Building(A::Build),
+    Built(Ready<A::Build, true>),
+    Deferred(sark_core::decode::request::Admitted<
+        sark_core::decode::exec::Task,
+        A::Prepared,
+        body::Body<o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>>,
+    >),
     Responding(Code),
     Duplex(duplex::State<'d, A::Duplex>),
     Active(task::Active<'d, A::Task, M>),
     Response(encoder::Pending<'d, M>),
     Closing(encoder::Pending<'d, M>),
-    Stopped,
+    Stopped = STOPPED,
 }
 
-impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Entry<'d, A, M> {
+pub(super) const STOPPED: u8 = 10;
+
+impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Entry<'d, A, M> {
     pub(in crate::manifold::requests) const fn phase(&self) -> Phase {
         match self {
             Self::Reserved => Phase::Reserved,
             Self::Pending(_) => Phase::Pending,
             Self::Building(_) => Phase::Building,
-            Self::Deferred(_) => Phase::Deferred,
+            Self::Built(_) | Self::Deferred(_) => Phase::Deferred,
             Self::Responding(_) | Self::Response(_) | Self::Closing(_) => Phase::Responding,
             Self::Duplex(_) => Phase::Duplex,
             Self::Active(_) => Phase::Active,
@@ -47,29 +55,9 @@ impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Entry<'d, A, M> {
         }
     }
 
-    pub(in crate::manifold::requests) fn drain(
-        self,
-    ) -> Option<exchange::Drained<task::Owned<'d, A::Task, M>>> {
-        Some(match self {
-            Self::Reserved | Self::Deferred(_) | Self::Responding(_) | Self::Duplex(_) => {
-                exchange::Drained::Exchange { pending: None }
-            }
-            Self::Pending(body) => exchange::Drained::Exchange {
-                pending: Some(body.into_release()),
-            },
-            Self::Building(body) => exchange::Drained::Exchange {
-                pending: Some(body.into_release()),
-            },
-            Self::Active(active) => exchange::Drained::Task(task::Owned::Active(active)),
-            Self::Response(response) | Self::Closing(response) => {
-                exchange::Drained::Task(task::Owned::Response(response))
-            }
-            Self::Stopped => return None,
-        })
-    }
 }
 
-pub(in crate::manifold::requests::entries) struct Slot<'d, A: app::Runtime<'d>, M: owners::Handoff>
+pub(in crate::manifold::requests::entries) struct Slot<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode>
 {
     pub(super) identity: requests::Identity,
     pub(super) finished: bool,
@@ -79,7 +67,7 @@ pub(in crate::manifold::requests::entries) struct Slot<'d, A: app::Runtime<'d>, 
     pub(super) ready: keyed::Link<key::Handle<runtime::Domain<Tag>>, runtime::Indexed>,
 }
 
-impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Slot<'d, A, M> {
+impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Slot<'d, A, M> {
     pub(super) fn new(
         identity: requests::Identity,
         index: links::Index,
@@ -100,14 +88,14 @@ pub(in crate::manifold::requests::entries) enum State<
     'a,
     'd,
     A: app::Runtime<'d>,
-    M: owners::Handoff,
+    M: dope_quic::stream::release::Mode,
 > {
     Ready(Member<'a, 'd, A, M>),
     Blocked(Member<'a, 'd, A, M>),
     Idle(Detached<'a, 'd, A, M>),
 }
 
-impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> State<'a, 'd, A, M> {
+impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> State<'a, 'd, A, M> {
     pub(super) fn key(&self) -> key::Handle<runtime::Domain<Tag>> {
         self.owner().entry.key()
     }
@@ -116,50 +104,22 @@ impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> State<'a, 'd, A, M> {
         self.owner().entry.get()
     }
 
-    pub(super) fn get_mut(&mut self) -> &mut Entry<'d, A, M> {
+    pub(super) fn get_mut(&mut self) -> &mut Slot<'d, A, M> {
         match self {
-            Self::Ready(member) | Self::Blocked(member) => &mut member.owner.entry.get_mut().entry,
-            Self::Idle(vacant) => &mut vacant.owner.entry.get_mut().entry,
+            Self::Ready(member) | Self::Blocked(member) => member.owner.entry.get_mut(),
+            Self::Idle(vacant) => vacant.owner.entry.get_mut(),
         }
     }
 
-    pub(super) fn run<R>(
-        mut self,
-        change: impl FnOnce(Entry<'d, A, M>) -> Destination<Entry<'d, A, M>, R>,
-    ) -> R {
-        let entry = self.get_mut();
-        let current = mem::replace(entry, Entry::Stopped);
-        let (value, next) = match change(current) {
-            Destination::Stay(entry, out) => (entry, Destination::Stay((), out)),
-            Destination::Ready(entry, out) => (entry, Destination::Ready((), out)),
-            Destination::Blocked(entry, out) => (entry, Destination::Blocked((), out)),
-            Destination::Rotate(entry, out) => (entry, Destination::Rotate((), out)),
-            Destination::Idle(entry, out) => (entry, Destination::Idle((), out)),
-            Destination::Remove(out) => (Entry::Stopped, Destination::Remove(out)),
-        };
-        *entry = value;
-        match next {
-            Destination::Stay((), out) => out,
-            Destination::Ready((), out) => {
-                self.ready();
-                out
-            }
-            Destination::Blocked((), out) => {
-                self.block();
-                out
-            }
-            Destination::Rotate((), out) => {
-                self.ready().rotate();
-                out
-            }
-            Destination::Idle((), out) => {
-                self.idle();
-                out
-            }
-            Destination::Remove(out) => {
-                self.idle().owner.entry.remove();
-                out
-            }
+    pub(super) fn remove(self) {
+        self.idle().owner.entry.discard();
+    }
+
+    pub(super) fn stop(self) {
+        if self.get().finished {
+            self.remove();
+        } else {
+            self.idle();
         }
     }
 
@@ -171,11 +131,19 @@ impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> State<'a, 'd, A, M> {
         }
     }
 
-    pub(super) fn block(self) -> Self {
-        match self {
-            Self::Blocked(member) => Self::Blocked(member),
-            change => Self::Blocked(change.idle().route().push::<true>()),
+    pub(super) fn wake_if_idle(self) {
+        if let Self::Idle(vacant) = self {
+            vacant.push::<false>();
         }
+    }
+
+    pub(super) fn block(self) {
+        let detached = match self {
+            Self::Blocked(_) => return,
+            Self::Ready(member) => member.remove(),
+            Self::Idle(vacant) => vacant,
+        };
+        detached.route().push::<true>();
     }
 
     pub(super) fn idle(self) -> Detached<'a, 'd, A, M> {

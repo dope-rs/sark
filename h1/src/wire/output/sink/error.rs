@@ -20,7 +20,6 @@ use crate::wire::response;
 /// Exact leaf failure while encoding or retaining an HTTP/1 response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    Allocation(alloc::Exhausted),
     Wire(response::Error),
     Overflow { base: usize, added: usize },
     Encoding { actual: usize },
@@ -37,8 +36,7 @@ pub enum Error {
 impl Error {
     pub fn body<'a>(&self) -> fixed::Body<'a> {
         match self {
-            Self::Allocation(_)
-            | Self::Build(storage::BuildError::Exhausted(_))
+            Self::Build(storage::BuildError::Exhausted(_))
             | Self::Owner(owned::Error::Metadata(alloc::Error::Exhausted))
             | Self::Owner(owned::Error::Retain(_))
             | Self::Owner(owned::Error::Storage(storage::AllocError::Exhausted(_)))
@@ -56,6 +54,12 @@ impl Error {
                 canned::INTERNAL_SERVER_ERROR
             }
         }
+    }
+}
+
+impl From<Error> for crate::wire::Failure {
+    fn from(error: Error) -> Self {
+        Self::Output(error)
     }
 }
 

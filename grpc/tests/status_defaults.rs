@@ -6,7 +6,7 @@ use sark_grpc::{
 use sark_http::field::{Indexing, base64};
 pub mod common;
 
-use sark_grpc::{Code, Reason, Status, protocol::Block};
+use sark_grpc::{Code, Reason, Status, protocol::trailer};
 use sark_http::field::{Encode as _, base64::Encoder, metadata::map::Owned};
 
 #[test]
@@ -28,7 +28,9 @@ fn encodes_status_codes() {
     for value in 0..=16 {
         let code = Code::from_u8(value).expect("defined status code");
         let status = Status::from_code(code);
-        let fields = Block::trailers(&status, &Metadata::new()).expect("status trailers");
+        let fields = headers::collect(
+            trailer::Fields::new(&status, &Metadata::new()).expect("status trailers"),
+        );
         let field = fields
             .iter()
             .find(|field| field.name == b"grpc-status")
@@ -49,7 +51,8 @@ fn owns_wire_status() {
         status.metadata().values(b"x-trace").next(),
         Some(b"42".as_slice())
     );
-    let output = Block::trailers(&status, &Metadata::new()).expect("output status");
+    let output =
+        headers::collect(trailer::Fields::new(&status, &Metadata::new()).expect("output status"));
     assert!(output.iter().all(|field| field.indexing == Indexing::Never));
 }
 
@@ -58,7 +61,7 @@ fn folds_large_details() {
     let raw = headers::LARGE;
     let encoder = Encoder::padded(raw);
     let mut encoded = Vec::with_capacity(encoder.encoded_len());
-    encoder.write(|block| encoded.extend_from_slice(block));
+    encoder.try_write(&mut encoded).expect("field emission");
     let fields = vec![
         Owned::try_new(b"grpc-status", b"3").expect("owned field"),
         Owned::try_new(b"grpc-status-details-bin", &encoded).expect("owned field"),
@@ -103,7 +106,9 @@ fn rejects_control_values() {
 fn omits_local_message() {
     let metadata = Metadata::new();
     let source = Status::from_code(Code::InvalidArgument);
-    let fields = Block::trailers(&source, &metadata).expect("local status forms valid trailers");
+    let fields = headers::collect(
+        trailer::Fields::new(&source, &metadata).expect("local status forms valid trailers"),
+    );
     assert!(
         fields
             .iter()

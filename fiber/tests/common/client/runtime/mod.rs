@@ -1,12 +1,12 @@
 use std::convert::Infallible;
 
 use dope::{
-    core::driver::{schedule::clock, settings::errors},
+    core::driver::{life::domain, schedule::clock, settings::errors},
     manifold::app::creation,
-    runtime::{executor::session, topology},
+    runtime::topology::lending,
 };
 use dope_test::fibers;
-use sark_fiber::client::{config, dynamic::channel};
+use sark_client::{config, dynamic::channel};
 
 #[derive(Debug)]
 pub enum Failure {
@@ -24,29 +24,19 @@ impl From<Infallible> for Failure {
     }
 }
 
-type Output<'report, T> = Result<session::Result<'report, T>, Failure>;
-
-fn finish<'report, I, R, Q>(
+fn finish<'report, R, Q>(
     result: Result<
-        Output<'report, R>,
-        topology::EnterError<'_, Infallible, I, Output<'report, R>, Q>,
+        lending::Result<'report, Failure, R>,
+        domain::Error<'_, Infallible, lending::Result<'report, Failure, R>, Q>,
     >,
+    terminal: fn(&dyn std::fmt::Debug) -> !,
 ) -> R {
-    let session = match result {
-        Ok(output) => Ok(output),
-        Err(ref error) => Err(error.kind().map(|output| {
-            output
-                .as_ref()
-                .map(|session| session.as_ref().map(|_| ()).map_err(session::Error::cause))
-        })),
+    match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(lending::Error::Build(error))) => terminal(&("client setup", &error)),
+        Ok(Err(lending::Error::Run(error))) => terminal(&("client session", error.cause())),
+        Err(error) => terminal(&("client native retirement", error.cause())),
     }
-    .expect("client topology")
-    .expect("client setup");
-    match session {
-        Ok(value) => Ok(value),
-        Err(ref error) => Err(error.cause()),
-    }
-    .expect("client session")
 }
 
 pub mod calls;

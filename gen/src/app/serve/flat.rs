@@ -7,6 +7,9 @@ pub(super) struct Flat {
     pub(super) definition: TokenStream,
     pub(super) ty: TokenStream,
     pub(super) mode: syn::Ident,
+    pub(super) parameters: TokenStream,
+    pub(super) generic: TokenStream,
+    pub(super) body_tags: Vec<usize>,
 }
 
 pub(super) fn name(spec: &crate::app::spec::Spec, queued: bool) -> syn::Ident {
@@ -15,6 +18,10 @@ pub(super) fn name(spec: &crate::app::spec::Spec, queued: bool) -> syn::Ident {
         spec.name,
         if queued { "Queued" } else { "Direct" }
     )
+}
+
+pub(super) fn body_layout(spec: &crate::app::spec::Spec) -> syn::Ident {
+    format_ident!("__{}QueuedBody", spec.name)
 }
 
 pub(super) fn end(task: serve::Task<'_, '_>) -> syn::Ident {
@@ -26,37 +33,6 @@ pub(super) fn end(task: serve::Task<'_, '_>) -> syn::Ident {
         format_ident!("EndSync")
     } else {
         format_ident!("EndFixed")
-    }
-}
-
-pub(super) fn staged(
-    spec: &crate::app::spec::Spec,
-    exec: &serve::Execution<'_, '_>,
-    head: bool,
-    value: TokenStream,
-) -> TokenStream {
-    let phase = name(spec, false);
-    let mut patterns = Vec::new();
-    let mut ends = Vec::new();
-    for (task, fiber) in exec.fibers() {
-        if head {
-            let head = task.phase("Head");
-            patterns.push(quote!(#phase::#head(_)));
-        }
-        if fiber.stream {
-            let body = task.phase("Body");
-            patterns.push(quote!(#phase::#body(_)));
-            let end = end(*task);
-            if !ends.contains(&end) {
-                patterns.push(quote!(#phase::#end { .. }));
-                ends.push(end);
-            }
-        }
-    }
-    if patterns.is_empty() {
-        quote!(false)
-    } else {
-        quote!(matches!(#value, #(#patterns)|*))
     }
 }
 
@@ -116,15 +92,15 @@ pub(super) fn remove(
         let body = task.phase("Body");
         let end = end(*task);
         let phases = match &task.route.mode {
-            serve::Mode::Fiber { fiber, .. } if queued && !fiber.stream => quote!(#flat::#future(_)),
+            serve::Mode::Fiber { fiber, .. } if queued && !fiber.stream => quote!(#flat::#future { .. }),
             serve::Mode::Fiber { fiber, .. } if fiber.stream => {
-                quote!(#flat::#future(_) | #flat::#head(..) | #flat::#body(..) | #flat::#end { .. })
+                quote!(#flat::#future { .. } | #flat::#head { .. } | #flat::#body { .. } | #flat::#end { .. })
             }
-            serve::Mode::Fiber { .. } => quote!(#flat::#future(_) | #flat::#head(_) | #flat::#end { .. }),
-            serve::Mode::Stream { .. } => quote!(#flat::#body(_) | #flat::#end { .. }),
-            _ => unreachable!("task"),
+            serve::Mode::Fiber { .. } => quote!(#flat::#future { .. } | #flat::#head { .. }),
+            serve::Mode::Stream { .. } => quote!(#flat::#body { .. } | #flat::#end { .. }),
+            serve::Mode::Sync | serve::Mode::Duplex { .. } => return None,
         };
-        Some(quote!(#phases => Some(#index),))
+        Some(quote!(#phases => Some(&mut #quotas[#index]),))
     }).collect();
     if arms.is_empty() {
         return quote!(#entry.remove(););
@@ -139,7 +115,229 @@ pub(super) fn remove(
     quote! {
         let #quota = match #entry.get() { #(#arms)* #other };
         #entry.remove();
-        if let Some(#quota) = #quota { #quotas[#quota] += 1; }
+        if let Some(#quota) = #quota { *#quota += 1; }
+    }
+}
+
+fn direct(
+    paths: &Paths,
+    spec: &crate::app::spec::Spec,
+    exec: &serve::Execution<'_, '_>,
+) -> Flat {
+    let ns = &paths.fiber;
+    let http = &paths.http;
+    let h1 = &paths.h1;
+    let flat = name(spec, false);
+    let projection = format_ident!("{}Projection", flat);
+    let mode = format_ident!("{}Mode", flat);
+    if exec.tasks().is_empty() {
+        return Flat {
+            definition: TokenStream::new(), ty: quote!(()), mode,
+            parameters: TokenStream::new(), generic: quote!(()), body_tags: Vec::new(),
+        };
+    }
+    let lifetime = (!exec.fibers().is_empty()).then(|| quote!('d,));
+    let mut params = Vec::new();
+    let mut args = Vec::new();
+    let mut variants = Vec::new();
+    let mut ends = Vec::new();
+    for task in exec.tasks().iter().copied() {
+        match &task.route.mode {
+            serve::Mode::Fiber { fiber, .. } => {
+                let future = task.phase("Future");
+                let head = task.phase("Head");
+                let f = task.phase("F");
+                let o = task.phase("O");
+                let actual = &fiber.future;
+                let output = task.fiber_output(paths, spec.state.ty());
+                params.push(quote!(#f));
+                params.push(quote!(#o));
+                args.push(quote!(#actual));
+                args.push(output);
+                variants.push(quote! {
+                    #future {
+                        #[pin]
+                        future: #f,
+                        id: #http::request::Id<'d>,
+                        response: #h1::wire::response::Context,
+                    },
+                    #head {
+                        completed: #o,
+                        id: #http::request::Id<'d>,
+                        response: #h1::wire::response::Context,
+                    },
+                });
+                if !fiber.stream {
+                    continue;
+                }
+                let route = task.route();
+                let state = spec.state.ty();
+                args.push(quote! {
+                    <<#route as #ns::manifold::runtime::TaskRoute<'d, #state>>::Output
+                        as #http::payload::response::dispatch::Response<'d, 'd, #route>>::Stream
+                });
+            }
+            serve::Mode::Stream { .. } => {
+                args.push(crate::app::spec::store_stream(paths, task.route(), spec.state.ty()).0);
+            }
+            serve::Mode::Sync | serve::Mode::Duplex { .. } => continue,
+        }
+        let body = task.phase("Body");
+        let s = task.phase("S");
+        let end = end(task);
+        params.push(quote!(#s));
+        variants.push(quote! {
+            #body {
+                #[pin]
+                stream: #s,
+            },
+        });
+        if !ends.contains(&end) {
+            variants.push(quote! {
+                #end {},
+            });
+            ends.push(end);
+        }
+    }
+    Flat {
+        definition: quote! {
+            #[#ns::pin_project::pin_project(project = #projection)]
+            enum #flat<#lifetime #(#params),*> {
+                #(#variants)*
+            }
+        },
+        ty: quote!(#flat<#lifetime #(#args),*>),
+        mode,
+        parameters: quote!(#(#params),*),
+        generic: quote!(#flat<#lifetime #(#params),*>),
+        body_tags: Vec::new(),
+    }
+}
+
+pub(super) fn queued(
+    paths: &Paths,
+    spec: &crate::app::spec::Spec,
+    exec: &serve::Execution<'_, '_>,
+) -> Flat {
+    let ns = &paths.fiber;
+    let http = &paths.http;
+    let flat = name(spec, true);
+    let projection = format_ident!("{}Projection", flat);
+    let mode = format_ident!("{}Mode", flat);
+    let mut params = Vec::new();
+    let mut args = Vec::new();
+    let mut variants = Vec::new();
+    let mut body_tags = Vec::new();
+    let mut ordinal = 0usize;
+    let mut held = Vec::new();
+    let mut ends = Vec::new();
+    for (task, fiber) in exec.fibers() {
+        let future = task.phase("Future");
+        let f = task.phase("F");
+        let actual = &fiber.future;
+        params.push(quote!(#f));
+        args.push(quote!(#actual));
+        variants.push(quote! {
+            #future {
+                #[pin] future: #f,
+                id: #http::request::Id<'d>,
+            },
+        });
+        ordinal += 1;
+        let error = if fiber.stream { quote!(Active) } else { quote!(Absent) };
+        held.push(quote! {
+            #projection::#future { .. } =>
+                Err(#ns::dope_fiber::task::storage::fixed::schedule::result::Error::#error),
+        });
+        if fiber.stream {
+            let head = task.phase("Head");
+            let body = task.phase("Body");
+            let end = end(*task);
+            let o = task.phase("O");
+            let s = task.phase("S");
+            let route = task.route();
+            let state = spec.state.ty();
+            let output = task.fiber_output(paths, state);
+            params.push(quote!(#o));
+            args.push(output);
+            params.push(quote!(#s));
+            args.push(quote! {
+                <<#route as #ns::manifold::runtime::TaskRoute<'d, #state>>::Output
+                    as #http::payload::response::dispatch::Response<'d, 'd, #route>>::Stream
+            });
+            body_tags.push(ordinal + 1);
+            ordinal += 2;
+            variants.push(quote! {
+                #head { completed: #o, id: #http::request::Id<'d>, held: bool },
+                #body { #[pin] stream: #s, held: bool },
+            });
+            held.push(quote! {
+                #projection::#head { held, .. } | #projection::#body { held, .. } => Ok(held),
+            });
+            if !ends.contains(&end) {
+                variants.push(quote!(#end { held: bool },));
+                ordinal += 1;
+                held.push(quote!(#projection::#end { held } => Ok(held),));
+                ends.push(end);
+            }
+        }
+    }
+    if variants.is_empty() {
+        return Flat {
+            definition: TokenStream::new(),
+            ty: quote!(()),
+            mode,
+            parameters: TokenStream::new(),
+            generic: quote!(()),
+            body_tags,
+        };
+    }
+    let repr = if u8::try_from(ordinal - 1).is_ok() {
+        quote!(u8)
+    } else if u16::try_from(ordinal - 1).is_ok() {
+        quote!(u16)
+    } else if u32::try_from(ordinal - 1).is_ok() {
+        quote!(u32)
+    } else {
+        quote!(usize)
+    };
+    let layout = body_layout(spec);
+    let fields = (!body_tags.is_empty()).then(|| quote! {
+        #[repr(C)]
+        struct #layout<S> {
+            tag: #repr,
+            stream: ::core::mem::MaybeUninit<S>,
+            held: ::core::mem::MaybeUninit<bool>,
+        }
+    });
+    Flat {
+        definition: quote! {
+            #[#ns::pin_project::pin_project(project = #projection)]
+            #[repr(#repr)]
+            enum #flat<'d, #(#params),*> { #(#variants)* }
+            #fields
+
+            struct #mode;
+
+            // SAFETY: each returned flag belongs to that retained phase.
+            unsafe impl<'d, #(#params),*>
+                #ns::dope_fiber::task::storage::fixed::schedule::Mode<'d, #flat<'d, #(#params),*>>
+                for #mode
+            {
+                const INITIAL: Self = Self;
+
+                fn held<'a>(&'a mut self, fiber: ::core::pin::Pin<&'a mut #flat<'d, #(#params),*>>)
+                    -> Result<&'a mut bool, #ns::dope_fiber::task::storage::fixed::schedule::result::Error>
+                {
+                    match fiber.project() { #(#held)* }
+                }
+            }
+        },
+        ty: quote!(#flat<'d, #(#args),*>),
+        mode,
+        parameters: quote!(#(#params),*),
+        generic: quote!(#flat<'d, #(#params),*>),
+        body_tags,
     }
 }
 
@@ -149,262 +347,5 @@ pub(super) fn build(
     exec: &serve::Execution<'_, '_>,
     queued: bool,
 ) -> Flat {
-    let ns = &paths.fiber;
-    let core = &paths.core;
-    let http = &paths.http;
-    let flat = name(spec, queued);
-    let projection = format_ident!("{}Projection", flat);
-    let mode = format_ident!("{}Mode", flat);
-    let event = format_ident!("{}Event", flat);
-    let completed = format_ident!("{}Completed", flat);
-    let fixed = format_ident!("__{}Fixed", spec.name);
-    let mixed = exec.fibers().iter().any(|(_, fiber)| fiber.stream);
-    let mut params = Vec::new();
-    let mut impl_params = Vec::new();
-    let mut args = Vec::new();
-    let mut bounds = Vec::new();
-    let mut variants = Vec::new();
-    let mut polls = Vec::new();
-    let mut held = Vec::new();
-    let mut ends = Vec::new();
-    let mut fixed_types = Vec::new();
-    let mut errors = Vec::new();
-    let mut failures = Vec::new();
-    for task in exec.tasks().iter().copied() {
-        let fiber = match &task.route.mode {
-            serve::Mode::Fiber { fiber, .. } => Some(fiber),
-            _ if queued => continue,
-            _ => None,
-        };
-        let future = task.phase("Future");
-        let head = task.phase("Head");
-        let body = task.phase("Body");
-        let end = end(task);
-        let f = task.phase("F");
-        let o = task.phase("O");
-        let s = task.phase("S");
-        let has_stream = fiber.is_none_or(|fiber| fiber.stream);
-        if let Some(fiber) = fiber {
-            let actual = &fiber.future;
-            let output = task.fiber_output(paths, spec.state.ty());
-            params.push(quote!(#f));
-            impl_params.push(quote!(#f));
-            args.push(quote!(#actual));
-            impl_params.push(quote!(#o));
-            if !queued || fiber.stream {
-                params.push(quote!(#o));
-                args.push(output);
-            }
-            bounds.push(quote!(#f: #ns::dope_fiber::abi::Fiber<'d, Output = #o>,));
-            variants.push(quote!(#future(#[pin] #f),));
-            let complete = if queued && !fiber.stream {
-                let variant = task.variant();
-                fixed_types.push(quote!(#o));
-                let output = quote!(#fixed::#variant(output));
-                let output = if mixed {
-                    quote!(#completed::Fixed(#output))
-                } else {
-                    output
-                };
-                quote!(::core::ops::ControlFlow::Break(#output))
-            } else {
-                let flag = queued.then(|| quote!(, true));
-                let flag_type = queued.then(|| quote!(, bool));
-                variants.push(quote!(#head(#o #flag_type),));
-                let output = if queued {
-                    quote!(::core::ops::ControlFlow::Continue(#event::Head))
-                } else {
-                    quote!(Some(#event::Head))
-                };
-                polls.push(quote!(#projection::#head(..) => ::core::task::Poll::Pending,));
-                quote!({ this.set(#flat::#head(output #flag)); #output })
-            };
-            polls.push(quote! {
-                #projection::#future(future) => {
-                    // SAFETY: this variant owns the unfinished pinned child and consumes one admission.
-                    match unsafe { #ns::dope_fiber::context::raw::Live::new(future) }.admitted(admit) {
-                        ::core::task::Poll::Pending => ::core::task::Poll::Pending,
-                        ::core::task::Poll::Ready(output) => ::core::task::Poll::Ready(#complete),
-                    }
-                }
-            });
-            if queued {
-                let error = if fiber.stream {
-                    quote!(Active)
-                } else {
-                    quote!(Absent)
-                };
-                held.push(quote!(#projection::#future(_) => Err(#ns::dope_fiber::task::storage::fixed::schedule::result::Error::#error),));
-            }
-        }
-        if has_stream {
-            let stream = if fiber.is_some() {
-                let route = task.route();
-                let state = spec.state.ty();
-                quote!(#core::manifold::task::response::Stream<'d, #route, #state>)
-            } else {
-                task.store_stream(paths).0
-            };
-            params.push(quote!(#s));
-            impl_params.push(quote!(#s));
-            args.push(stream);
-            bounds.push(quote!(#s: #ns::dope_fiber::abi::Stream<'d, Item: ::core::convert::TryInto<#http::payload::response::dispatch::chunk::Chunk<'d>, Error: ::core::fmt::Debug>>,));
-            let error = task.phase("Error");
-            errors.push(quote!(<<#s as #ns::dope_fiber::abi::Stream<'d>>::Item as ::core::convert::TryInto<#http::payload::response::dispatch::chunk::Chunk<'d>>>::Error));
-            failures.push(error.clone());
-            let flag_type = queued.then(|| quote!(, bool));
-            let flag = queued.then(|| quote!(, held));
-            variants.push(quote!(#body(#[pin] #s #flag_type),));
-            let check = queued.then(|| {
-                quote!(if *held {
-                    return ::core::task::Poll::Pending;
-                })
-            });
-            let pause = queued.then(|| quote!(*held = true;));
-            let item = if queued {
-                quote!(::core::ops::ControlFlow::Continue(item))
-            } else {
-                quote!(Some(item))
-            };
-            let finish = if queued {
-                quote!(::core::ops::ControlFlow::Break(#completed::#end))
-            } else {
-                quote!({ this.set(#flat::#end {}); None })
-            };
-            polls.push(quote! {
-                #projection::#body(stream #flag) => {
-                    #check
-                    // SAFETY: Body owns the pinned live stream; EOF ends its polling authority.
-                    match unsafe { #ns::dope_fiber::context::raw::Live::new(stream) }.admitted_next(admit) {
-                        ::core::task::Poll::Pending => ::core::task::Poll::Pending,
-                        ::core::task::Poll::Ready(Some(item)) => {
-                            #pause
-                            let item = match ::core::convert::TryInto::try_into(item) {
-                                Ok(chunk) => #event::Chunk(chunk),
-                                Err(cause) => #event::#error(cause),
-                            };
-                            ::core::task::Poll::Ready(#item)
-                        }
-                        ::core::task::Poll::Ready(None) => ::core::task::Poll::Ready(#finish),
-                    }
-                }
-            });
-            if queued {
-                held.push(
-                    quote!(#projection::#head(_, held) | #projection::#body(_, held) => Ok(held),),
-                );
-            }
-        }
-        if !queued || has_stream {
-            if !ends.contains(&end) {
-                let field = queued.then(|| quote!(held: bool));
-                variants.push(quote!(#end { #field },));
-                let finish = if queued {
-                    quote!(::core::ops::ControlFlow::Break(#completed::#end))
-                } else {
-                    quote!(None)
-                };
-                let guard = queued.then(|| {
-                    quote!(if *held {
-                        return ::core::task::Poll::Pending;
-                    })
-                });
-                let pattern = queued.then(|| quote!(held));
-                polls.push(quote!(#projection::#end { #pattern } => { #guard ::core::task::Poll::Ready(#finish) },));
-                if queued {
-                    held.push(quote!(#projection::#end { held } => Ok(held),));
-                }
-                ends.push(end);
-            }
-        }
-    }
-    let ty = quote!(#flat<#(#args),*>);
-    if variants.is_empty() {
-        return Flat {
-            definition: TokenStream::new(),
-            ty: quote!(()),
-            mode,
-        };
-    }
-    let error_params: Vec<_> = failures
-        .iter()
-        .enumerate()
-        .map(|(i, _)| format_ident!("E{i}"))
-        .collect();
-    let event_def = (!queued || mixed).then(|| {
-        quote! {
-            enum #event<'d, #(#error_params),*> {
-                Head,
-                Chunk(#http::payload::response::dispatch::chunk::Chunk<'d>),
-                #(#failures(#error_params),)*
-            }
-        }
-    });
-    let item = quote!(#event<'d, #(#errors),*>);
-    let enum_def = quote! {
-        #[#ns::pin_project::pin_project(project = #projection)]
-        enum #flat<#(#params),*> { #(#variants)* }
-    };
-    let definition = if queued {
-        // Fixed outputs are transient: the native scheduler retires their slots first.
-        let fixed_arg = (!fixed_types.is_empty()).then(|| quote!(#fixed<#(#fixed_types),*>));
-        let fixed_param = fixed_arg.as_ref().map(|_| quote!(C));
-        let fixed_variant = fixed_arg.as_ref().map(|_| quote!(Fixed(C),));
-        let complete_def =
-            mixed.then(|| quote!(enum #completed<#fixed_param> { #fixed_variant #(#ends,)* }));
-        let output = if mixed {
-            quote!(#completed<#fixed_arg>)
-        } else {
-            quote!(#fixed_arg)
-        };
-        let item = if mixed {
-            item
-        } else {
-            quote!(::core::convert::Infallible)
-        };
-        quote! {
-            #enum_def
-            #event_def
-            #complete_def
-            struct #mode;
-            // SAFETY: phase transitions consume completed children and held flags gate retained items.
-            unsafe impl<'d, #(#impl_params),*> #ns::dope_fiber::task::storage::fixed::schedule::Mode<'d, #flat<#(#params),*>> for #mode
-            where #(#bounds)*
-            {
-                type Output = #output;
-                type Item = #item;
-                const INITIAL: Self = Self;
-                fn poll(&mut self, call: #ns::dope_fiber::context::PollCall<'_, '_, 'd, #flat<#(#params),*>>)
-                    -> ::core::task::Poll<::core::ops::ControlFlow<Self::Output, Self::Item>>
-                {
-                    let (mut this, admit) = call.into_admit();
-                    match this.as_mut().project() { #(#polls)* }
-                }
-                fn held<'a>(&'a mut self, fiber: ::core::pin::Pin<&'a mut #flat<#(#params),*>>)
-                    -> Result<&'a mut bool, #ns::dope_fiber::task::storage::fixed::schedule::result::Error>
-                {
-                    match fiber.project() { #(#held)* }
-                }
-            }
-        }
-    } else {
-        quote! {
-            #enum_def
-            #event_def
-            impl<'d, #(#params),*> #ns::dope_fiber::abi::Stream<'d> for #flat<#(#params),*>
-            where #(#bounds)*
-            {
-                type Item = #item;
-                fn poll_next(call: #ns::dope_fiber::context::PollCall<'_, '_, 'd, Self>) -> ::core::task::Poll<Option<Self::Item>> {
-                    let (mut this, admit) = call.into_admit();
-                    match this.as_mut().project() { #(#polls)* }
-                }
-            }
-        }
-    };
-    Flat {
-        definition,
-        ty,
-        mode,
-    }
+    if queued { self::queued(paths, spec, exec) } else { direct(paths, spec, exec) }
 }

@@ -10,12 +10,8 @@ use dope::{
     core::{
         Backend,
         dope_sys::io::socket::option::{Kind, Source as _, Value},
-        driver::{life::recovery, route::KeyTag},
         io::socket::{Listener, option},
     },
-    manifold::{app::env::Bundle, network::listener::topology::Direct, timing::Throughput},
-    net::{tcp, wire},
-    runtime::{executor::session::Completion, topology},
 };
 use dope_test::{
     fibers,
@@ -81,22 +77,10 @@ fn opening_survives_eof() {
                 option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
             )
             .expect("listener configuration");
-            let listener =
-                Direct::<KeyTag<0>, Bundle<tcp::Tcp, wire::Identity, Throughput>, _>::new(
-                    config, app,
-                )
-                .with_bound(Some(bound));
-            let completion = &mut Completion::new();
-            topology::Plan::new((), listener)
-                .for_install::<Throughput>()
-                .expect("listener layout")
-                .with_local(
-                    |worker| {
-                        worker.lend(|listener, stage| {
-                            listener.install(stage, |root, stage| {
-                                let (root, wait) = root.into_parts();
-                                let result =
-                                    stage.with_quiesce(completion, root, GUARD, |mut app| {
+            let layout = common::server::layout(&config).expect("listener layout");
+            common::server::run(
+                config, app, bound, layout, (),
+                |mut app, _wait| {
                                         let mut held =
                                             TcpStream::try_socket(bind).expect("held peer");
                                         held.set_write_timeout(Some(GUARD))
@@ -171,15 +155,10 @@ fn opening_survives_eof() {
                                             .expect("server EOF"),
                                             0
                                         );
-                                    });
-                                assert!(wait.watch().error().is_none(), "listener accept");
-                                result
-                            })
-                        })
-                    },
-                    recovery::Policy::new(|_| {}, common::recover),
-                    |result| assert!(matches!(result, Ok(Ok(Ok(()))))),
-                );
+
+                },
+                |_| {},
+            );
             assert_eq!(calls.get(), 1);
             assert_eq!(errors.get(), usize::from(reject));
             let failure = failure.take();

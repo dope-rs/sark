@@ -122,7 +122,7 @@ fn rejects_huffman_tail() {
     String::new(b"x", Encoding::Plain)
         .try_encode(&mut block)
         .expect("literal");
-    PrefixedInt::<7>::new(4).encode(0x80, &mut block);
+    assert!(PrefixedInt::<7>::new(4).try_encode(0x80, &mut block).is_ok());
     block.extend_from_slice(&[0xff; 4]);
     let mut decoder = Decoder::try_new(4096).expect("HPACK decoder capacity");
     decoder.set_max_list(Some(0));

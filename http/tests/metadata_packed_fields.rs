@@ -23,80 +23,64 @@ use sark_http::{
             section::storage,
         },
     },
-    payload::response::headers::{
-        self, Error, Name,
-        head::{Head, Template},
-        set::Set,
-    },
+    payload::response::headers::{self, Error, Name},
 };
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn generated_is_atomic() {
+fn generated_is_atomic() -> Result<(), map::Error> {
     let mut fields = map::Fields::new();
-    (fields.push(b"x-stable", b"retained"))
-        .as_ref()
-        .expect("test operation must succeed");
+    fields.push(b"x-stable", b"retained")?;
     let stable = fields.as_bytes().to_vec();
 
     for written in 0..=1 {
-        let error = fields.push_encoded(b"x-generated", 4, |writer| {
-            writer.write_slice(&b"short"[..written])?;
-            writer.write_slice(&b"short"[written..])
-        });
-        std::assert_matches!(
-            error,
-            Err(map::Error::Write(error))
-                if error.into_parts() == (NonZero::new(5 - written).expect("nonempty write"), 4 - written)
+        let mut writer = fields.try_entry(b"x-generated", 4, field::Indexing::Allowed)?;
+        writer.write_slice(&b"short"[..written]).map_err(map::Error::Write)?;
+        let error = writer.write_slice(&b"short"[written..]).expect_err("value too large");
+        assert_eq!(
+            error.into_parts(),
+            (NonZero::new(5 - written).expect("nonempty write"), 4 - written),
         );
+        drop(writer);
         assert_eq!(fields.as_bytes(), stable);
     }
 
+    let mut writer = fields.try_entry(b"x-generated", 6, field::Indexing::Allowed)?;
+    writer.write_slice(b"short").map_err(map::Error::Write)?;
     assert_eq!(
-        fields.push_encoded(b"x-generated", 6, |writer| writer.write_slice(b"short")),
-        Err(map::Error::ValueLengthMismatch {
-            expected: 6,
-            actual: 5,
-        })
+        writer.commit(),
+        Err(map::Error::ValueLengthMismatch { expected: 6, actual: 5 }),
     );
     assert_eq!(fields.as_bytes(), stable);
 
-    fields
-        .push_encoded(b"x-generated", 5, |writer| {
-            let error = writer.write_slice(b"longer").expect_err("rejected write");
-            assert_eq!(error.into_parts(), (NonZero::new(6).expect("nonempty"), 5));
-            writer.write_slice(b"exact")
-        })
-        .expect("callback recovered before publication");
+    let mut writer = fields.try_entry(b"x-generated", 5, field::Indexing::Allowed)?;
+    let error = writer.write_slice(b"longer").expect_err("rejected write");
+    assert_eq!(error.into_parts(), (NonZero::new(6).expect("nonempty"), 5));
+    writer.write_slice(b"exact").map_err(map::Error::Write)?;
+    writer.commit()?;
     assert_eq!(fields.get(b"x-generated"), Some(b"exact".as_slice()));
+    Ok(())
 }
 
 #[test]
-fn nested_keep_owners() {
+fn nested_keep_owners() -> Result<(), map::Error> {
     let mut first = map::Fields::new();
-    first
-        .push(b"x-stable", b"retained")
-        .expect("existing field");
+    first.push(b"x-stable", b"retained")?;
     let mut second = map::Fields::new();
-    first
-        .push_encoded(b"a", 1, |left| {
-            second
-                .push_encoded(b"other", 2, |right| {
-                    left.write_slice(b"A")?;
-                    right.write_slice(b"BC")
-                })
-                .expect("second field");
-            Ok(())
-        })
-        .expect("first field");
-    assert!(
-        first
-            .iter()
-            .eq([Entry::new(b"x-stable", b"retained"), Entry::new(b"a", b"A"),])
-    );
+    let mut left = first.try_entry(b"a", 1, field::Indexing::Allowed)?;
+    let mut right = second.try_entry(b"other", 2, field::Indexing::Allowed)?;
+    left.write_slice(b"A").map_err(map::Error::Write)?;
+    right.write_slice(b"BC").map_err(map::Error::Write)?;
+    right.commit()?;
+    left.commit()?;
+    assert!(first.iter().eq([
+        Entry::new(b"x-stable", b"retained"),
+        Entry::new(b"a", b"A"),
+    ]));
     assert!(second.iter().eq([Entry::new(b"other", b"BC")]));
+    Ok(())
 }
 
 #[test]
@@ -174,11 +158,11 @@ fn retains_never_index() {
     let [entry, encoded] = indexing::FIELDS;
     let mut fields = map::Fields::new();
     fields.push_entry(entry).expect("entry");
-    fields
-        .push_with(encoded.name, encoded.value.len(), encoded.indexing, |out| {
-            out.write_slice(encoded.value)
-        })
-        .expect("encoded value");
+    let mut writer = fields
+        .try_entry(encoded.name, encoded.value.len(), encoded.indexing)
+        .expect("value capacity");
+    writer.write_slice(encoded.value).expect("encoded value");
+    writer.commit().expect("complete value");
     let entries = fields.iter().collect::<Vec<_>>();
     let decoded = packed::Decoded::try_decode(&entries).expect("metadata fixture");
     let owned = decoded.try_to_owned().expect("owned metadata fixture");
@@ -193,14 +177,13 @@ fn retains_never_index() {
             .with_index(entry.indexing)
         })
         .collect::<Vec<_>>();
-    let template = Template::new(&entries);
     let mut output = map::Fields::new();
     let mut store = indexing::Store {
         fields: &mut output,
         result: Ok(()),
     };
-    Head::new(&template, Set::<0>::new()).emit(&mut store);
-    store.result.expect("stored template fields");
+    entries.emit(&mut store);
+    store.result.expect("stored fields");
     assert!(output.iter().eq(indexing::FIELDS));
 }
 

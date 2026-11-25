@@ -24,31 +24,30 @@ pub struct State<'d> {
 
 /// Newly admitted input retained with its original owner through capacity growth.
 #[must_use = "append the admitted bytes to transfer their framing proof"]
-pub struct Plan<'input, 'd, P = Phase<NonZero<usize>>> {
+pub struct Plan<'input, 'd, P = Phase> {
     state: State<'d>,
     bytes: &'input [u8],
     next: P,
 }
 
-pub struct Phase<T>(Next<T>);
+pub struct Phase(Next);
 
-enum Next<T> {
+enum Next {
     More {
         cursor: trailer::Cursor,
-        consumed: Option<T>,
+        consumed: Option<NonZero<usize>>,
     },
-    Complete(T),
+    Complete(NonZero<usize>),
 }
 
-pub struct More<T> {
+pub struct More {
     cursor: trailer::Cursor,
-    consumed: Option<T>,
 }
 
-pub struct Ready<T>(T);
+pub struct Ready;
 
 #[must_use]
-pub struct Append<'input, 'd, T>(Plan<'input, 'd, Ready<T>>);
+pub struct Append<'input, 'd>(Plan<'input, 'd, Ready>);
 
 /// The exact completed trailer owner, excluding the terminating empty line.
 pub struct Complete<'d> {
@@ -112,45 +111,29 @@ impl<'d> State<'d> {
 }
 
 impl<'input, 'd> Plan<'input, 'd> {
-    /// Binds each consumed prefix to its caller's linear input proof once.
-    pub fn try_map<T, E>(
+    pub fn split(
         self,
-        bind: impl FnOnce(NonZero<usize>) -> Result<T, E>,
-    ) -> Result<Plan<'input, 'd, Phase<T>>, Rejected<State<'d>, E>> {
-        let next = match self.next.0 {
-            Next::More { cursor, consumed } => {
-                let consumed = match consumed.map(bind).transpose() {
-                    Ok(consumed) => consumed,
-                    Err(error) => return Err(Rejected::new(self.state, error)),
-                };
-                Next::More { cursor, consumed }
-            }
-            Next::Complete(consumed) => match bind(consumed) {
-                Ok(consumed) => Next::Complete(consumed),
-                Err(error) => return Err(Rejected::new(self.state, error)),
-            },
-        };
-        Ok(Plan {
-            state: self.state,
-            bytes: self.bytes,
-            next: Phase(next),
-        })
-    }
-}
-
-impl<'input, 'd, T> Plan<'input, 'd, Phase<T>> {
-    pub fn split(self) -> Result<Plan<'input, 'd, Ready<T>>, Plan<'input, 'd, More<T>>> {
+    ) -> Result<
+        (Plan<'input, 'd, Ready>, NonZero<usize>),
+        (Plan<'input, 'd, More>, Option<NonZero<usize>>),
+    > {
         match self.next.0 {
-            Next::Complete(consumed) => Ok(Plan {
-                state: self.state,
-                bytes: self.bytes,
-                next: Ready(consumed),
-            }),
-            Next::More { cursor, consumed } => Err(Plan {
-                state: self.state,
-                bytes: self.bytes,
-                next: More { cursor, consumed },
-            }),
+            Next::Complete(consumed) => Ok((
+                Plan {
+                    state: self.state,
+                    bytes: self.bytes,
+                    next: Ready,
+                },
+                consumed,
+            )),
+            Next::More { cursor, consumed } => Err((
+                Plan {
+                    state: self.state,
+                    bytes: self.bytes,
+                    next: More { cursor },
+                },
+                consumed,
+            )),
         }
     }
 }
@@ -181,18 +164,18 @@ impl<'d, P> Plan<'_, 'd, P> {
     }
 }
 
-impl<'d, T> Plan<'_, 'd, More<T>> {
-    pub fn try_append(&mut self) -> Result<Option<T>, consume::Error> {
+impl<'d> Plan<'_, 'd, More> {
+    pub fn try_append(&mut self) -> Result<(), consume::Error> {
         let mut spare = self.state.source.spare();
         spare.write_slice(self.bytes)?;
         spare.commit();
         self.state.parser = self.next.cursor;
         self.bytes = &[];
-        Ok(self.next.consumed.take())
+        Ok(())
     }
 }
 
-impl<'input, 'd, T> Plan<'input, 'd, Ready<T>> {
+impl<'input, 'd> Plan<'input, 'd, Ready> {
     /// Borrows completed field lines before appending or releasing either source.
     pub fn fields(&self) -> [&[u8]; 2] {
         let prefix = self.state.source.as_slice();
@@ -210,7 +193,7 @@ impl<'input, 'd, T> Plan<'input, 'd, Ready<T>> {
         }
     }
 
-    pub fn try_append(self) -> Result<Append<'input, 'd, T>, Rejected<Self, consume::Error>> {
+    pub fn try_append(self) -> Result<Append<'input, 'd>, Rejected<Self, consume::Error>> {
         let source = &self.state.source;
         match consume::Error::check(self.bytes.len(), source.capacity() - source.len()) {
             Ok(()) => Ok(Append(self)),
@@ -219,12 +202,12 @@ impl<'input, 'd, T> Plan<'input, 'd, Ready<T>> {
     }
 }
 
-impl<'input, 'd, T> Append<'input, 'd, T> {
-    pub fn cancel(self) -> Plan<'input, 'd, Ready<T>> {
+impl<'input, 'd> Append<'input, 'd> {
+    pub fn cancel(self) -> Plan<'input, 'd, Ready> {
         self.0
     }
 
-    pub fn commit(self) -> (Complete<'d>, T) {
+    pub fn commit(self) -> Complete<'d> {
         let plan = self.0;
         let mut source = plan.state.source;
         let start = source.len();
@@ -239,7 +222,7 @@ impl<'input, 'd, T> Append<'input, 'd, T> {
             }
             source.set_len(start + bytes.len() - 2);
         }
-        (Complete { source }, plan.next.0)
+        Complete { source }
     }
 }
 

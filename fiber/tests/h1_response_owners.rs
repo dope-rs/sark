@@ -2,7 +2,6 @@ use dope_test::harness::peer::Peer as TcpPeer;
 
 pub mod common;
 
-use core::mem;
 use std::{
     cell::Cell,
     io::{Read, Write},
@@ -15,44 +14,34 @@ use common::{
     route::{
         chunked::peer::Peer,
         keep::{
-            self, KeepAliveDispatch, LARGE_STATIC_BODY,
-            events::{Identity, IdentityLog, Log, diagnose},
+            self, LARGE_STATIC_BODY,
+            events::{Identity, IdentityLog},
         },
     },
     server,
 };
-use dope::{core::driver::route::KeyTag, net::wire};
-use sark_fiber::Config;
 
 #[test]
 fn rejects_one_exchange() {
-    let (harness, server) = server::Plan::isolated();
-    let mut events = Vec::new();
+    let events = keep::record(|cause| panic!("server: {cause:?}"), |bind| {
+        let mut socket = TcpStream::connect(bind).expect("connect observed H1 rejection");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set rejection deadline");
+        socket
+            .write_all(b"GET /miss")
+            .expect("write partial request line");
+        thread::sleep(Duration::from_millis(20));
+        socket
+            .write_all(b"ing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .expect("finish rejected head");
 
-    harness
-        .run(
-            |context, listener| keep::try_record(server, context, listener, &mut events),
-            |bind| {
-                let mut socket = TcpStream::connect(bind).expect("connect observed H1 rejection");
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("set rejection deadline");
-                socket
-                    .write_all(b"GET /missing HTTP/1.1\r\nHo")
-                    .expect("write partial rejected head");
-                thread::sleep(Duration::from_millis(20));
-                socket
-                    .write_all(b"st: x\r\nConnection: close\r\n\r\n")
-                    .expect("finish rejected head");
-
-                let mut response = String::new();
-                socket
-                    .read_to_string(&mut response)
-                    .expect("read rejection response");
-                assert!(response.contains("404 Not Found"), "response: {response}");
-            },
-        )
-        .expect("rejects_one_exchange server shutdown");
+        let mut response = String::new();
+        socket
+            .read_to_string(&mut response)
+            .expect("read rejection response");
+        assert!(response.contains("404 Not Found"), "response: {response}");
+    });
 
     for expected in [
         "exchange-opened",
@@ -78,43 +67,53 @@ fn rejects_one_exchange() {
 
 #[test]
 fn keeps_connection_open() {
-    let (harness, server) = server::Plan::isolated();
-    let mut events = Vec::new();
+    let events = keep::record(|cause| panic!("server: {cause:?}"), |bind| {
+        let socket = TcpPeer::at(bind)
+            .try_read(Duration::from_secs(2))
+            .expect("keep-alive peer");
+        let mut peer = Peer::new(socket);
+        for turn in 1..=2 {
+            let (status, body) = peer
+                .try_exchange(b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+                .expect("keep-alive response");
+            assert_eq!(
+                (status, body.as_slice()),
+                (200, b"pong".as_slice()),
+                "request {turn}"
+            );
+        }
 
-    harness
-        .run(
-            |context, listener| keep::try_record(server, context, listener, &mut events),
-            |bind| {
-                let mut sock = TcpPeer::at(bind).try_connect().expect("connect");
-                sock.read_wait(Some(Duration::from_secs(2)))
-                    .expect("set keep-alive deadline");
+        peer.socket
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .expect("write closing request");
+        let mut last = Vec::new();
+        peer.socket
+            .read_to_end(&mut last)
+            .expect("read closing response");
+        let last = String::from_utf8(last).expect("closing response text");
+        assert!(last.contains("200 OK"), "last: {}", last);
 
-                sock.write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
-                    .expect("write first keep-alive request");
-                let mut buffered = Vec::new();
-                let (status, body) = Peer::new(&mut sock, &mut buffered)
-                    .try_response()
-                    .expect("first keep-alive response");
-                assert_eq!(status, 200);
-                assert_eq!(body, b"pong");
-
-                sock.write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
-                    .expect("write second keep-alive request");
-                let (status, body) = Peer::new(&mut sock, &mut buffered)
-                    .try_response()
-                    .expect("second keep-alive response");
-                assert_eq!(status, 200);
-                assert_eq!(body, b"pong");
-
-                sock.write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-                    .expect("write closing request");
-                let mut last = Vec::new();
-                sock.read_to_end(&mut last).expect("read closing response");
-                let last = String::from_utf8(last).expect("closing response text");
-                assert!(last.contains("200 OK"), "last: {}", last);
-            },
-        )
-        .expect("keeps_connection_open server shutdown");
+        for (request, connection) in [
+            (b"GET /ping HTTP/1.0\r\nHost: local\r\n\r\n".as_slice(), None),
+            (b"GET /ping HTTP/1.0\r\nHost: local\r\nConnection: keep-alive\r\n\r\n".as_slice(), Some("Connection: keep-alive")),
+            (b"GET /ping HTTP/1.0\r\nHost: local\r\nConnection: keep-alive, close\r\n\r\n".as_slice(), None),
+            (b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\n".as_slice(), None),
+            (b"GET /ping HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n".as_slice(), Some("Connection: close")),
+        ] {
+            use server::peer::Endpoint as _;
+            let wire = bind.try_request(&[request]).expect("versioned response");
+            let wire = std::str::from_utf8(&wire).expect("versioned response bytes");
+            let (head, body) = wire.split_once("\r\n\r\n").expect("response head");
+            assert!(head.starts_with(if request.starts_with(b"GET /ping HTTP/1.0") {
+                "HTTP/1.0 200 OK\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\n"
+            }));
+            assert_eq!(head.lines().find(|line| line.starts_with("Connection:")), connection);
+            assert!(!head.contains("Transfer-Encoding:"));
+            assert_eq!(body, "pong");
+        }
+    });
 
     for expected in ["session-opened", "session-established", "session-closed"] {
         assert!(events.contains(&expected), "missing {expected}: {events:?}");
@@ -129,7 +128,7 @@ fn keeps_connection_open() {
     ] {
         assert_eq!(
             events.iter().filter(|event| **event == expected).count(),
-            3,
+            8,
             "unexpected {expected} sequence: {events:?}",
         );
     }
@@ -155,8 +154,9 @@ fn orders_owner_release() {
                     server,
                     context,
                     listener,
-                    IdentityLog(Cell::from_mut(&mut events), &audits, diagnose),
+                    IdentityLog(Cell::from_mut(&mut events), &audits),
                     &audits,
+                    |cause| panic!("server: {cause:?}"),
                 )
             },
             |bind| {
@@ -164,10 +164,10 @@ fn orders_owner_release() {
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .expect("set pipeline deadline");
-                socket
-                    .write_all(b"GET /large HTTP/1.1\r\nHo")
-                    .expect("write incomplete first head");
-                thread::sleep(Duration::from_millis(20));
+                for part in [b"GET /lar".as_slice(), b"ge HTTP/1.1\r\nHo"] {
+                    socket.write_all(part).expect("write incomplete first head");
+                    thread::sleep(Duration::from_millis(20));
+                }
                 socket
                     .write_all(
                         b"st: x\r\n\r\n\
@@ -189,113 +189,52 @@ fn orders_owner_release() {
         )
         .expect("orders_owner_release server shutdown");
 
-    let opened = Identity::select(&events, |event| match event {
-        Identity::Opened(ordinal) => Some(ordinal),
-        _ => None,
-    });
-    let handoffs = Identity::select(&events, |event| match event {
-        Identity::Handoff(ordinal, _) => Some(ordinal),
-        _ => None,
-    });
-    let released = Identity::select(&events, |event| match event {
-        Identity::Released(ordinal, _) => Some(ordinal),
-        _ => None,
-    });
-    let retired = Identity::select(&events, |event| match event {
-        Identity::Retired(ordinal) => Some(ordinal),
-        _ => None,
-    });
-    assert_eq!(opened, [1, 2], "pipelined exchanges");
-    assert_eq!(
-        Identity::select(&events, |event| match event {
-            Identity::Committed(ordinal) => Some(ordinal),
-            _ => None,
-        }),
-        [1, 2]
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, Identity::StagingReleased(_)))
-    );
-    assert_eq!(handoffs, [1, 2], "pipelined handoffs");
-    assert_eq!(released, [1, 2], "pipelined final owners");
-    assert_eq!(retired, [1, 2], "pipelined retirements");
-    let handed = Identity::select(&events, |event| match event {
-        Identity::Handoff(_, charge) => Some(charge),
-        _ => None,
-    });
-    let released = Identity::select(&events, |event| match event {
-        Identity::Released(_, charge) => Some(charge),
-        _ => None,
-    });
-    assert!(handed == released, "transport charge drift");
-    assert!(
-        handed
-            .iter()
-            .all(|charge| !charge.is_empty() && charge.owners == 1),
-        "large responses must carry one exact runtime owner",
-    );
-    let first = events
-        .iter()
-        .position(|event| matches!(event, Identity::Released(1, _)))
-        .expect("first final-owner release");
-    let second = events
-        .iter()
-        .position(|event| *event == Identity::Opened(2))
-        .expect("second exchange open");
-    assert!(
-        first < second,
-        "the second H1 identity advanced while the first owner was live: {events:?}",
-    );
-    let last = events
-        .iter()
-        .position(|event| matches!(event, Identity::Released(2, _)))
-        .expect("second final-owner release");
-    assert!(
-        last < events
-            .iter()
-            .position(|event| *event == Identity::Closed)
-            .expect("pipelined H1 session close"),
-        "the H1 session retired before its last owner: {events:?}",
-    );
+    let mut events = events.into_iter();
+    for id in [1, 2] {
+        assert_eq!(events.next(), Some(Identity::Opened(id)));
+        assert_eq!(events.next(), Some(Identity::Committed(id)));
+        assert_eq!(events.next(), Some(Identity::Retired(id)));
+        let Some(Identity::Handoff(sent, charge)) = events.next() else {
+            panic!("missing transport handoff for exchange {id}");
+        };
+        assert_eq!(sent, id);
+        assert!(!charge.is_empty() && charge.owners == 1);
+        assert_eq!(events.next(), Some(Identity::Released(id, charge)));
+    }
+    assert_eq!(events.next(), Some(Identity::Closed));
+    assert_eq!(events.next(), None);
 }
 
 #[test]
 fn static_stays_borrowed() {
-    let (harness, server) = server::Plan::isolated();
-    let mut events = Vec::new();
-
-    harness
-        .run(
-            |context, listener| keep::try_record(server, context, listener, &mut events),
-            |bind| {
-                let mut socket = TcpStream::connect(bind).expect("connect static H1 client");
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("set static response deadline");
-                socket
-                    .write_all(
-                        b"GET /large-static HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
-                    )
-                    .expect("write static request");
-                let mut response = Vec::new();
-                socket
-                    .read_to_end(&mut response)
-                    .expect("read static response");
-                assert!(
-                    response.windows(6).any(|window| window == b"200 OK"),
-                    "missing success response",
-                );
-                let body = response
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .map(|head_end| &response[head_end + 4..])
-                    .expect("complete response head");
-                assert_eq!(body, LARGE_STATIC_BODY);
-            },
-        )
-        .expect("static_stays_borrowed server shutdown");
+    let events = keep::record(|cause| panic!("server: {cause:?}"), |bind| {
+        let mut socket = TcpStream::connect(bind).expect("connect static H1 client");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set static response deadline");
+        socket
+            .write_all(b"GET /large-static HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+            .expect("write static request");
+        let mut response = Vec::new();
+        socket
+            .read_to_end(&mut response)
+            .expect("read static response");
+        assert!(
+            response.windows(6).any(|window| window == b"200 OK"),
+            "missing success response",
+        );
+        let body = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|head_end| &response[head_end + 4..])
+            .expect("complete response head");
+        assert_eq!(body, LARGE_STATIC_BODY);
+        let head = &response[..response.len() - body.len()];
+        assert!(head.windows(b"content-encoding: identity\r\n".len())
+            .any(|field| field == b"content-encoding: identity\r\n"));
+        assert!(!head.windows(b"content-encoding: gzip\r\n".len())
+            .any(|field| field == b"content-encoding: gzip\r\n"));
+    });
 
     for name in ["response-handoff", "response-transport-released"] {
         assert_eq!(
@@ -307,59 +246,31 @@ fn static_stays_borrowed() {
 }
 
 #[test]
-fn disabled_omits_ledger() {
-    let disabled = KeepAliveDispatch::new::<wire::Identity, KeyTag<0>>(
-        &(),
-        Config::new(server::MAX_CONNECTIONS),
-    );
-    let events = Cell::new(Vec::new());
-    let audits = Cell::new(None);
-    let observer = Log(&events, &audits, diagnose);
-    let observed = KeepAliveDispatch::with_observer::<wire::Identity, KeyTag<0>, _>(
-        &(),
-        Config::new(server::MAX_CONNECTIONS),
-        observer,
-    );
-    assert_eq!(
-        mem::size_of_val(&observed),
-        mem::size_of_val(&disabled) + mem::size_of_val(&observer),
-    );
-}
-
-#[test]
 fn suspended_body_owns() {
-    let (harness, server) = server::Plan::isolated();
-    let mut events = Vec::new();
+    let events = keep::record(|cause| panic!("server: {cause:?}"), |bind| {
+        let mut socket = TcpStream::connect(bind).expect("connect observed H1 body");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set body response deadline");
+        socket
+            .write_all(b"POST /body HTTP/1.1\r\nHost: x\r\nContent-Len")
+            .expect("write partial body head");
+        thread::sleep(Duration::from_millis(20));
+        socket
+            .write_all(b"gth: 12\r\nConnection: close\r\n\r\n")
+            .expect("finish body head");
+        thread::sleep(Duration::from_millis(20));
+        socket.write_all(b"first-").expect("write first body part");
+        thread::sleep(Duration::from_millis(20));
+        socket.write_all(b"second").expect("write second body part");
 
-    harness
-        .run(
-            |context, listener| keep::try_record(server, context, listener, &mut events),
-            |bind| {
-                let mut socket = TcpStream::connect(bind).expect("connect observed H1 body");
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("set body response deadline");
-                socket
-                    .write_all(b"POST /body HTTP/1.1\r\nHost: x\r\nContent-Len")
-                    .expect("write partial body head");
-                thread::sleep(Duration::from_millis(20));
-                socket
-                    .write_all(b"gth: 12\r\nConnection: close\r\n\r\n")
-                    .expect("finish body head");
-                thread::sleep(Duration::from_millis(20));
-                socket.write_all(b"first-").expect("write first body part");
-                thread::sleep(Duration::from_millis(20));
-                socket.write_all(b"second").expect("write second body part");
-
-                let mut response = String::new();
-                socket
-                    .read_to_string(&mut response)
-                    .expect("read body response");
-                assert!(response.contains("200 OK"), "response: {response}");
-                assert!(response.ends_with("body:12"), "response: {response}");
-            },
-        )
-        .expect("suspended_body_owns server shutdown");
+        let mut response = String::new();
+        socket
+            .read_to_string(&mut response)
+            .expect("read body response");
+        assert!(response.contains("200 OK"), "response: {response}");
+        assert!(response.ends_with("body:12"), "response: {response}");
+    });
 
     let reserved = events
         .iter()

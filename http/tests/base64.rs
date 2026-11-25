@@ -3,7 +3,7 @@ pub mod common;
 use std::ops;
 
 use common::wire::base64::{VECTORS, encode, try_decode};
-use o3::buffer::write::{Sink as _, Staged};
+use o3::buffer::write::Staged;
 use sark_http::field::{
     Encode as _,
     base64::{Decoder, Encoded, Encoder, Error},
@@ -18,9 +18,7 @@ fn accepts_padding_forms() {
             let len = value.encoded_len();
             let mut out = Vec::with_capacity(len);
             let mut writer = Staged::try_new(&mut out, len).expect("admitted capacity");
-            value
-                .try_write(|bytes| writer.write_slice(bytes))
-                .expect("field emission");
+            value.try_write(&mut writer).expect("field emission");
             writer.try_complete().expect("exact field length").commit();
             assert_eq!(out, expected);
         }

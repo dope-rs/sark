@@ -1,14 +1,13 @@
 use core::ops;
 
-use o3::buffer::pool;
-use state::range::Authority;
+use state::{decode::Decoded, range::Authority};
 
 use crate::field::{
     head,
     metadata::{
         block,
         map::record,
-        section::{rules, state},
+        section::{rules, state, storage},
     },
 };
 
@@ -40,11 +39,6 @@ impl Raw {
         ((), status)
     }
 
-    pub fn finish_plan(self) -> ((), block::Validation, Option<block::Plan>) {
-        let (plan, status) = self.core.control.finish().into_parts();
-        ((), status, plan)
-    }
-
     #[doc(hidden)]
     pub fn accept(&mut self, proof: block::Name) -> block::Validation {
         self.core.control.accept_name(proof.head())
@@ -73,16 +67,6 @@ impl Raw {
 }
 
 impl Discard {
-    pub fn finish(self) -> ((), block::Validation) {
-        let status = self.core.control.finish().validation();
-        ((), status)
-    }
-
-    pub fn finish_plan(self) -> ((), block::Validation, Option<block::Plan>) {
-        let (plan, status) = self.core.control.finish().into_parts();
-        ((), status, plan)
-    }
-
     #[doc(hidden)]
     pub fn route(&self, proof: block::Name) -> Omit {
         let known = proof.head();
@@ -98,17 +82,6 @@ impl Discard {
     #[doc(hidden)]
     pub fn accept(&mut self, proof: block::Name) -> block::Validation {
         self.core.control.accept_name(proof.head())
-    }
-
-    #[doc(hidden)]
-    pub fn discard<A: rules::Push>(
-        &mut self,
-        known: head::Name,
-        field: record::View<'_>,
-        retained: &[u8],
-        scratch: &[u8],
-    ) {
-        self.core.check::<A>(known, field, retained, scratch);
     }
 
     #[doc(hidden)]
@@ -130,15 +103,24 @@ impl Discard {
         }
     }
 
-    pub fn seal(&mut self, retained: &mut pool::Span) -> block::Validation {
-        let (plan, check) = self.core.control.finish().into_parts();
-        if check != block::Validation::Valid
-            || plan.is_none_or(|plan| plan.form() != block::Form::Connect)
+    pub(super) fn finish_fields(
+        self,
+        mut writer: storage::Writer<storage::Fields>,
+        scratch: &mut storage::Scratch,
+    ) -> Decoded<rules::Discard> {
+        let outcome = self.core.control.finish();
+        if !matches!(outcome, block::Outcome::Request(plan) if plan.form() == block::Form::Connect)
         {
-            retained.truncate(0);
-            self.core.authority = Authority::absent();
+            writer.lease.truncate(0);
         }
-        check
+        scratch.clear();
+        Decoded::new(
+            writer.finish(),
+            (),
+            outcome.validation(),
+            outcome,
+            self.core.control.framing(),
+        )
     }
 }
 

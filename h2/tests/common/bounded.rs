@@ -16,7 +16,7 @@ impl<const LIMIT: usize> Handler for Oversized<'_, LIMIT> {
         Self: 'req,
         'd: 'req;
 
-    fn handle<'req, 'd, 'id>(&'req self, _: Request<'req, 'd, 'id>) -> Self::Output<'req, 'd>
+    fn handle<'req, 'd>(&'req self, _: Request<'req, 'd>) -> Self::Output<'req, 'd>
     where
         'd: 'req,
     {

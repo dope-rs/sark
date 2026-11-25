@@ -5,13 +5,15 @@ use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code, Status,
     metadata::Metadata,
-    protocol::{Block, request, response, trailer},
+    protocol::{request, response, trailer},
 };
 use sark_h2::{
     ClientRole, ServerRole,
     conn::{event, machine::Connection},
 };
 use sark_http::field::metadata::{map::Owned, packed::prefix::Prefix};
+
+pub mod common;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -124,31 +126,11 @@ fn response_reuse_is_zero() {
 }
 
 #[test]
-fn blocks_pack_once() {
-    let metadata = Metadata::new();
-
-    let (request, (allocs, _)) = Tracker::usage(|| {
-        Block::request(b"/svc/Method", Some(b"localhost"), &metadata).expect("valid request block")
-    });
-    assert_eq!(allocs, 1);
-    assert_eq!(request.iter().count(), 6);
-
-    let (response, (allocs, _)) =
-        Tracker::usage(|| Block::response(&metadata).expect("valid response block"));
-    assert_eq!(allocs, 1);
-    assert_eq!(response.iter().count(), 2);
-
-    let (trailers, (allocs, _)) =
-        Tracker::usage(|| Block::trailers(&Status::ok(), &metadata).expect("valid trailer block"));
-    assert_eq!(allocs, 1);
-    assert_eq!(trailers.iter().count(), 1);
-}
-
-#[test]
 fn decode_packs_once() {
     let metadata = Metadata::new();
-    let fields =
-        Block::request(b"/svc/Method", Some(b"localhost"), &metadata).expect("valid request block");
+    let fields = common::headers::collect(
+        request::Fields::new(b"/svc/Method", Some(b"localhost"), &metadata).expect("valid request fields"),
+    );
     let (head, (allocs, _)) = Tracker::usage(|| request::Head::from_fields(&fields));
     let head = head.expect("decoded request");
     assert_eq!(allocs, 1);
@@ -174,38 +156,6 @@ fn decode_packs_once() {
     assert_eq!(
         first, second,
         "the retained message borrow must stay stable"
-    );
-}
-
-#[test]
-fn large_meta_packs_once() {
-    let mut metadata = Metadata::new();
-    metadata
-        .push(b"x-large", &[b'a'; 1_024])
-        .expect("valid large metadata");
-    let capacity = Prefix::LEN
-        + b":status".len()
-        + b"200".len()
-        + Prefix::LEN
-        + b"content-type".len()
-        + b"application/grpc+proto".len()
-        + Prefix::LEN
-        + b"x-large".len()
-        + 1_024;
-
-    let (headers, (allocs, bytes)) =
-        Tracker::usage(|| Block::response(&metadata).expect("valid response block"));
-
-    assert_eq!(allocs, 1);
-    assert_eq!(bytes, capacity);
-    assert_eq!(headers.iter().count(), 3);
-    assert_eq!(
-        headers
-            .iter()
-            .find(|field| field.name == b"x-large")
-            .expect("large metadata field")
-            .value,
-        &[b'a'; 1_024]
     );
 }
 

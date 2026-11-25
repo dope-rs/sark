@@ -8,7 +8,9 @@ pub mod scan;
 pub mod storage;
 pub mod text;
 
-use std::{convert::Infallible, iter::Copied, marker::PhantomData, slice};
+use std::{iter::Copied, marker::PhantomData, slice};
+
+use o3::buffer::write;
 
 pub use storage::{Name, Value};
 pub type Lower<T> = storage::Lower<T, ()>;
@@ -62,32 +64,12 @@ impl Indexing {
     }
 }
 
-/// Writes one generated field value into its protocol encoder.
-pub trait Writer {
-    fn write_byte(&mut self, byte: u8);
-
-    fn write_slice(&mut self, bytes: &[u8]);
-}
-
 /// A generated field value with an exact encoded length.
 pub trait Encode: encoded::Encoded {
     fn encoded_len(&self) -> usize;
 
     /// Stops at the first rejected fragment and preserves its exact error.
-    fn try_write<E>(self, emit: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E>;
-
-    fn encode(self, out: &mut impl Writer)
-    where
-        Self: Sized,
-    {
-        match self.try_write(|bytes| {
-            out.write_slice(bytes);
-            Ok::<_, Infallible>(())
-        }) {
-            Ok(()) => {}
-            Err(never) => match never {},
-        }
-    }
+    fn try_write<W: write::Sink>(self, out: &mut W) -> Result<(), W::Error>;
 }
 
 /// Receives one synchronous semantic field plan without staging storage.
@@ -139,25 +121,28 @@ impl<T: storage::Bytes> Encode for Value<T> {
         self.as_bytes().len()
     }
 
-    fn try_write<E>(self, mut emit: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    fn try_write<W: write::Sink>(self, out: &mut W) -> Result<(), W::Error> {
         let Self(owner) = self;
-        emit(owner.as_bytes())
-    }
-}
-
-impl<W: Writer + ?Sized> Writer for &mut W {
-    fn write_byte(&mut self, byte: u8) {
-        (**self).write_byte(byte);
-    }
-
-    fn write_slice(&mut self, bytes: &[u8]) {
-        (**self).write_slice(bytes);
+        out.write_slice(owner.as_bytes())
     }
 }
 
 impl<Scope: Copy, S: Source<Scope> + ?Sized> Source<Scope> for &S {
     fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>) {
         (**self).emit(sink);
+    }
+}
+
+impl<Scope: Copy, A: Source<Scope>, B: Source<Scope>> Source<Scope> for (A, B) {
+    fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>) {
+        self.0.emit(sink);
+        self.1.emit(sink);
+    }
+}
+
+impl<Scope: Copy> Source<Scope> for Option<Entry<'_, Scope>> {
+    fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>) {
+        self.as_slice().emit(sink);
     }
 }
 
@@ -306,6 +291,14 @@ pub enum Pseudo {
 }
 
 impl<'a> Entry<'a> {
+    pub const fn content_length<const N: usize>() -> Entry<'static> {
+        let digits = &const { crate::h1::codec::numbers::decimal_length(N) };
+        Entry::from_record(record::Entry::new(
+            head::Name::ContentLength.wire(),
+            digits.0.split_at(digits.1).1,
+        ))
+    }
+
     pub(in crate::field) const fn from_record(field: record::Entry<'a>) -> Self {
         Self(field, PhantomData)
     }

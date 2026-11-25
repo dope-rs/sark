@@ -2,24 +2,19 @@
 
 use std::{cell, marker::PhantomData, time};
 
-use dope::{
-    core::{
-        driver,
-        driver::{
-            route::{Identity, KeyTag},
-            schedule::{app::Work, ready::wake},
-            settings::errors,
-        },
-    },
-    manifold::{
-        app::dispatch::identity,
-        client::{conn, port, session::ingress},
-        network::client::topology::plan,
-        service::{bindings::endpoint, health},
-    },
-    net::link::{egress, egress::metadata::LaneCount, pool::change::opening},
-    runtime::client,
-};
+use dope::core::driver;
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::core::driver::schedule::app::Work;
+use dope::core::driver::schedule::ready::wake;
+use dope::core::driver::settings::errors;
+use dope::manifold::app::dispatch::identity;
+use dope::manifold::client::{conn, open, port};
+use dope::manifold::network::client::topology::plan;
+use dope::manifold::service::bindings::endpoint;
+use dope::manifold::service::health;
+use dope::manifold::network::connection::egress;
+use dope::net::link::egress::lane::LaneCount;
+use dope::runtime::client;
 use dope_fiber::{wait, wait::Capacity};
 use egress::metadata::batch;
 use o3::buffer::storage;
@@ -50,7 +45,7 @@ pub(super) enum Connection {
 
 pub(super) struct SharedState<'d, ID: Identity> {
     pub(super) conn_id: identity::Binding<conn::Id<'d, ID>, Connection>,
-    pub(super) exhausted: cell::Cell<Option<opening::Exhaustion>>,
+    pub(super) exhausted: cell::Cell<Option<open::Exhaustion>>,
     pub(super) active_waiters: wait::Queue<'d>,
     pub(super) send_waiter: store::Slot<'d>,
     pub(super) send_plan: cell::Cell<Option<batch::Plan>>,
@@ -80,7 +75,7 @@ impl<'d, ID: Identity> SharedState<'d, ID> {
         self.wake_pending.set(true);
     }
 
-    pub(super) fn exhaust(&self, cause: opening::Exhaustion) {
+    pub(super) fn exhaust(&self, cause: open::Exhaustion) {
         if self.exhausted.get().is_none() {
             self.exhausted.set(Some(cause));
         }
@@ -133,19 +128,18 @@ impl<'d, ID: Identity> SharedState<'d, ID> {
     }
 }
 
-pub struct Port<'e, 'd, ID: Identity = KeyTag<0>> {
+pub struct Port<'d, ID: Identity = KeyTag<0>> {
     pub(super) codec: protocol::Codec,
-    pub(super) ingress: ingress::Plan<ingress::Local>,
-    pub(super) egress: egress::Config,
+    pub(super) egress: dope::net::link::egress::Config,
     pub(super) shared: SharedState<'d, ID>,
-    pub(super) io: port::Port<'e, 'd, storage::Shared, ID>,
+    pub(super) io: port::Port<'d, storage::Shared, ID>,
 }
 
-impl<'life, 'e: 'life, 'd: 'e, ID: Identity + 'life>
-    endpoint::Provider<'life, 'd, ID, { u32::MAX as usize }> for Port<'e, 'd, ID>
+impl<'life, 'd: 'life, ID: Identity + 'life>
+    endpoint::Provider<'life, 'd, ID, { u32::MAX as usize }> for Port<'d, ID>
 {
     type Client<'app, B: ?Sized + 'app>
-        = crate::client::Handle<'app, 'life, 'e, 'd, B, ID>
+        = crate::client::Handle<'app, 'life, 'd, B, ID>
     where
         'life: 'app,
         'd: 'app;
@@ -165,8 +159,8 @@ impl<'life, 'e: 'life, 'd: 'e, ID: Identity + 'life>
     }
 }
 
-impl<'e, 'd, ID: Identity> Port<'e, 'd, ID> {
-    pub fn demand<I>(&self) -> Demand<'_, 'e, 'd, I, ID> {
+impl<'d, ID: Identity> Port<'d, ID> {
+    pub fn demand<I>(&self) -> Demand<'_, 'd, I, ID> {
         Demand {
             port: self,
             endpoint: PhantomData,
@@ -174,7 +168,7 @@ impl<'e, 'd, ID: Identity> Port<'e, 'd, ID> {
     }
 
     /// Reports the selected connection before any permanent opening failure.
-    pub fn active(&self) -> Result<bool, opening::Exhaustion> {
+    pub fn active(&self) -> Result<bool, open::Exhaustion> {
         if matches!(self.shared.conn_id.current(), Some((_, Connection::Open))) {
             Ok(true)
         } else {
@@ -201,7 +195,7 @@ impl<'e, 'd, ID: Identity> Port<'e, 'd, ID> {
     }
 }
 
-impl Port<'_, '_, KeyTag<0>> {
+impl Port<'_, KeyTag<0>> {
     pub fn factory(
         config: Config,
         lanes: usize,

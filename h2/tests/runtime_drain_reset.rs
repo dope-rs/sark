@@ -2,14 +2,9 @@ pub mod common;
 
 use std::{cell::Cell, convert::Infallible, num::NonZero, time::Duration};
 
-use common::{headers::Generated, recipe::Lexical};
+use common::{headers::Generated, recipe::Lexical, session::Serve as _};
 use dope::{
-    core::driver::life::recovery::{Policy, Recovery},
-    manifold::{
-        network::listener::handler::{self, failures},
-        timing,
-    },
-    runtime::{executor::session::Completion, topology::ops},
+    manifold::network::listener::handler,
 };
 use dope_test::harness::{peer::Peer, server::Pair};
 use o3::base::time::Positive;
@@ -18,7 +13,6 @@ use sark_h2::{
     ClientRole,
     conn::{event::Event, machine::Connection},
     frame::numbers::ErrorCode,
-    server::{runtime::modes, service::Route},
 };
 
 #[test]
@@ -28,38 +22,18 @@ fn reset_completes_drain() {
         .run(
             |source, listener| {
                 let calls = Cell::new(0);
-                let mut reports = Vec::new();
-                let prepared = Lexical::try_plan()
+                let plan = Lexical::try_plan()
                     .expect("H2 plan")
                     .with_streams(NonZero::new(1).expect("one physical stream"))
-                    .with_bound(listener)
                     .with_life(handler::Lifetime::graceful(
                         Positive::from_millis::<250>(),
                         Positive::from_secs::<10>(),
-                    ))
-                    .with_plain::<_, modes::Sync>((Route::new(Lexical(&calls)), failures::Close))
-                    .for_install::<timing::Throughput>()
-                    .expect("H2 layout");
-                prepared.enter(
-                    source,
-                    ops::Run(&mut Completion::new()),
-                    Policy::new(
-                        |event| reports.push(event),
-                        |failure: Recovery<'_, '_>| -> Infallible {
-                            panic!("native retirement: {:?}", failure.cause())
-                        },
-                    ),
-                    |result| {
-                        let _ = result
-                            .as_ref()
-                            .map_err(|error| error.cause())
-                            .expect("H2 runtime")
-                            .as_ref()
-                            .map_err(|error| error.cause())
-                            .expect("H2 execution");
-                    },
-                );
-                assert!(reports.is_empty(), "unexpected reclamation: {reports:?}");
+                    ));
+                let reports = Lexical(&calls).try_serve(
+                    plan, source, listener,
+                    |cause| panic!("{cause:?}"),
+                ).expect("H2 resources");
+                assert!(reports.events().expect("H2 retirement").is_empty(), "{reports:?}");
                 assert_eq!(calls.get(), 0);
                 Ok::<_, Infallible>(())
             },

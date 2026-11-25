@@ -1,16 +1,13 @@
 use std::{convert::Infallible, mem, num::NonZero, ops};
 
-use dope::{
-    core::Errno,
-    manifold::{
-        app::receive,
-        client::{close, conn, deadline},
-    },
-    net::link::{egress::reserve::exact, event},
-};
+use dope::core::Errno;
+use dope::manifold::app::receive;
+use dope::manifold::client::{close, conn, deadline};
+use dope::manifold::network::connection::egress::reserve::exact;
+use dope::manifold::network::connection::event;
 use o3::{
-    depot::{arena::pool::Shared, queue::indexed::lanes::entry},
-    mem::rc,
+    depot::{arena::pool::{Counted, Shared}, queue::indexed::lanes::entry},
+    mem::{raw::Owner, rc},
 };
 
 /// A connection cause whose owner can be retained without copying its payload.
@@ -21,6 +18,12 @@ pub trait Detail: Sized {
 impl Detail for Infallible {
     fn try_clone(&self) -> Result<Self, rc::Error> {
         match *self {}
+    }
+}
+
+impl<E> Detail for Owner<Counted<E>> {
+    fn try_clone(&self) -> Result<Self, rc::Error> {
+        Owner::try_clone(self)
     }
 }
 

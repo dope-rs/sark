@@ -298,11 +298,7 @@ where
                     } else {
                         Boundary::More
                     };
-                    let chain = if header.flags.contains(Flags::END_HEADERS) {
-                        frame::Block::End
-                    } else {
-                        frame::Block::More
-                    };
+                    let chain = frame::Block::from_flags(header.flags);
                     self.handle(sid, (boundary, chain), start, len, total, None)?;
                     continue;
                 }
@@ -353,11 +349,7 @@ where
                             }))?;
                     let base = start + 4;
                     let size = len - 4;
-                    let chain = if header.flags.contains(Flags::END_HEADERS) {
-                        frame::Block::End
-                    } else {
-                        frame::Block::More
-                    };
+                    let chain = frame::Block::from_flags(header.flags);
                     promise::Promise::new(id, push).handle(self, chain, base, size, total)?;
                     continue;
                 }

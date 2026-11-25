@@ -1,4 +1,4 @@
-use o3::buffer::{hold, pool, storage};
+use o3::buffer::{pool, storage};
 use sark_core::{
     life::session,
     manifold::{client::io, schedule},
@@ -110,34 +110,19 @@ where
         written
     }
 
-    pub fn discard(&mut self, mut release: impl FnMut(event::Retirement)) {
+    pub fn discard<I: Copy, M: sark_core::life::Mode<I, crate::stream::Key>>(
+        &mut self,
+        connection: I,
+        mode: &mut M,
+    ) {
         if let Some(key) = self.conn.egress.headers.pending() {
             self.conn.egress.headers.discard(key);
         }
-        let state = &mut self.conn.state;
-        self.conn
-            .egress
-            .outbound
-            .payloads
-            .clear(|payload| match payload {
-                payloads::Shared::Wire(_) => {}
-                payloads::Shared::Data(data) => {
-                    let body_len = data.body.as_ref().map_or(0, |body| body.as_ref().len());
-                    let resident = data.body.as_ref().map_or(0, |body| body.resident());
-                    drop(data.body);
-                    let stream_id = data.credit.stream();
-                    state.cancel_flow(data.credit);
-                    release(event::Retirement {
-                        stream_id,
-                        charge: hold::Charge::from_owner(body_len, resident),
-                    });
-                }
-            });
+        self.conn.egress.outbound.payloads.clear(&mut self.conn.state, connection, mode);
     }
 
     pub(crate) fn has_write(&mut self) -> bool {
-        self.flush_resets();
-        !self.conn.output().is_empty()
+        self.flush_resets() || self.conn.egress.outbound.len() != 0
     }
 
     pub(crate) fn bind_link<const PREFIX: usize>(
@@ -165,7 +150,7 @@ where
             .transfer()
             .take_write(buf)
             .map_err(conn::Error::Output)?;
-        Ok(self.finish_with(write, event::Retirement::from_body))
+        Ok(self.finish_write::<event::Retirement>(write))
     }
 
     /// Takes a write with zero-sized retained-owner evidence.
@@ -174,27 +159,24 @@ where
     pub fn take_plain(&mut self, buf: &mut [u8]) -> Result<event::Write<(), C>, io::Error> {
         self.flush_resets();
         let write = self.conn.egress.outbound.transfer().take_write(buf)?;
-        Ok(self.finish_with(write, |_, _| ()))
+        Ok(self.finish_write::<()>(write))
     }
 
-    fn finish_with<T>(
+    fn finish_write<P: event::Receipt<C>>(
         &mut self,
         write: payloads::Write<C>,
-        evidence: impl FnOnce(crate::stream::Key, &C) -> T,
-    ) -> event::Write<T, C> {
-        let write = self
-            .conn
-            .state
-            .finish_write(write, |stream, _, body| evidence(stream, body));
+    ) -> event::Write<P, C> {
+        let write = self.conn.state.finish_write::<C, P>(write);
         self.flush_resets();
         write
     }
 
-    fn flush_resets(&mut self) {
+    fn flush_resets(&mut self) -> bool {
         if self.conn.state.active_streams.reset_len() == 0 {
-            return;
+            return false;
         }
         self.conn.state.flush_resets(&mut self.conn.egress.outbound);
+        true
     }
 }
 

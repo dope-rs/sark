@@ -11,7 +11,7 @@ use dope_quic::{
     errors, stream,
     wire::stream::{Direction, Id},
 };
-use o3::{buffer::resident, depot::arena::hash::errors::Create};
+use o3::{buffer::{resident, segments::Shape}, depot::arena::hash::errors::Create};
 use requests::{
     entries,
     exchange::{Reset, Stop},
@@ -113,7 +113,7 @@ pub(in crate::manifold::server) struct Item<
 > where
     R: Runtime<'d, Target = server::Handle<'d, ID>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     L: rotation::Policy<'d>,
     E: State<'d>,
     B: stream::Recv,
@@ -133,7 +133,7 @@ where
     R: Runtime<'d, Target = server::Handle<'d, ID>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     L: rotation::Policy<'d>,
     E: State<'d>,
     B: stream::Recv,
@@ -199,7 +199,9 @@ where
             manifold::close_connection_scoped(self.conn, error.code());
             return;
         }
-        if let Err(error) = self.state.discard_response(self.life, self.handle, stream) {
+        if let Err(error) =
+            session::discard_response(&mut self.state.h3, self.life, self.handle, stream)
+        {
             manifold::close_connection_scoped(self.conn, error.error_code());
             return;
         }
@@ -287,7 +289,7 @@ where
                 event::Event::PushData { .. }
                 | event::Event::PushPromise { .. }
                 | event::Event::PushHeaders { .. } => frame::ErrorCode::FrameUnexpected,
-                event::Event::QpackCancelled { .. } => unreachable!("cancel"),
+                event::Event::QpackCancelled { stream_id } => match stream_id {},
                 event::Event::Settings(_) | event::Event::GoAway { .. } => return,
             }
         };
@@ -315,7 +317,7 @@ where
         dispatch::accept(self, id, message, head, section)
     }
 
-    fn data(mut self, resident: Presence<'scope>, message: event::Message, data: crate::Payload<'d>)
+    fn data(mut self, resident: Presence<'scope>, message: event::Message, data: Shape<resident::Shared<'d>>)
     where
         B: stream::Retain<'d>,
     {
@@ -357,11 +359,9 @@ where
         let span = exchange::Id::new(self.handle, stream);
         match task {
             Some(task) => {
-                if let Some(response) =
-                    server::task::cancel(task, self.app.as_mut(), self.life, span)
-                {
-                    response.discard(self.state.h3.h3_mut(), id);
-                }
+                task.cancel::<true, _, _>(
+                    &mut self.state.h3, self.app.as_mut(), self.life, span,
+                );
             }
             None => {
                 let proof = self.life.body(span);
@@ -370,7 +370,8 @@ where
                     Ok(Reset::Missing) => {
                         if let Err(error) = finish::removed(
                             &mut self.state.h3,
-                            self.now.at(&mut self.state.deadline),
+                            &mut self.state.deadline,
+                            self.now,
                             self.conn,
                             id,
                             false,
@@ -391,7 +392,8 @@ where
         }
         let retired = finish::removed(
             &mut self.state.h3,
-            self.now.at(&mut self.state.deadline),
+            &mut self.state.deadline,
+            self.now,
             self.conn,
             id,
             false,
@@ -434,14 +436,12 @@ where
                         return;
                     }
                 };
-                self.stop_stream(handle, stream);
+                Self::stop_stream(self.conn, handle, stream);
                 match stop {
                     Stop::Task(task) => {
-                        if let Some(response) =
-                            server::task::cancel(task, self.app.as_mut(), self.life, span)
-                        {
-                            response.discard(self.state.h3.h3_mut(), id);
-                        }
+                        task.cancel::<false, _, _>(
+                            &mut self.state.h3, self.app.as_mut(), self.life, span,
+                        );
                     }
                     Stop::Exchange(bytes) => {
                         if let Err(error) =
@@ -470,7 +470,7 @@ where
                     manifold::close_connection_scoped(self.conn, error.code());
                 }
             }
-            Target::Other(handle) => self.stop_stream(handle, stream),
+            Target::Other(handle) => Self::stop_stream(self.conn, handle, stream),
             Target::Retired => {}
             Target::None => {
                 if matches!(stream.direction(), Direction::Bidi) {
@@ -537,15 +537,19 @@ where
         }
     }
 
-    fn stop_stream(&mut self, resident: Handle<'scope>, stream: Id) {
+    fn stop_stream(
+        conn: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+        resident: Handle<'scope>,
+        stream: Id,
+    ) {
         if !matches!(stream.direction(), Direction::Bidi) {
             return;
         }
         let code = frame::ErrorCode::RequestCancelled;
         let app = errors::Code::from_u16(code.wire_code());
-        if let Err(error) = self.conn.streams().try_stop(resident, app) {
+        if let Err(error) = conn.streams().try_stop(resident, app) {
             let error: manifold::Error = error.into();
-            manifold::close_connection_scoped(self.conn, error.code());
+            manifold::close_connection_scoped(conn, error.code());
         }
     }
 

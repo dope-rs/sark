@@ -1,5 +1,5 @@
 use o3::buffer::write;
-use sark_json::writing::{TryEncode, TrySize, Writer};
+use sark_json::writing::{TryEncode, TrySize, Write as _};
 
 #[test]
 fn decimal_boundaries() {
@@ -18,7 +18,7 @@ fn decimal_boundaries() {
 #[test]
 fn signed_minimum() {
     let mut output = Vec::new();
-    assert!(Writer::new(&mut output).put_i64(i64::MIN).is_continue());
+    assert!(output.put_i64(i64::MIN).is_ok());
     assert_eq!(output, i64::MIN.to_string().as_bytes());
     assert_eq!(i64::MIN.try_size().expect("size"), output.len());
 }
@@ -34,9 +34,8 @@ fn decimal_failure() {
     let mut output = [0; 9];
     let mut sink = write::Slice::new(&mut output);
     let failure = 9_876_543_210u64
-        .try_write(Writer::new(&mut sink))
-        .break_value()
-        .expect("reject the complete decimal write");
-    let (required, room) = failure.into_error().into_parts();
+        .try_write(&mut sink)
+        .expect_err("reject the complete decimal write");
+    let (required, room) = failure.into_parts();
     assert_eq!((required.get(), room), (10, 9));
 }

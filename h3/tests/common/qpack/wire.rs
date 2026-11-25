@@ -11,17 +11,17 @@ pub trait Wire {
 impl Wire for Encoding {
     fn bad_literal(self) -> Result<Vec<u8>, encoder::Error> {
         let mut block = request()?;
-        PrefixedInt::<3>::new(NAME.len() as u64).encode(0x20, &mut block);
+        PrefixedInt::<3>::new(NAME.len() as u64).try_encode(0x20, &mut block)?;
         block.extend_from_slice(NAME);
         match self {
             Encoding::Plain => {
-                PrefixedInt::<7>::new(VALUE.len() as u64).encode(0, &mut block);
+                PrefixedInt::<7>::new(VALUE.len() as u64).try_encode(0, &mut block)?;
                 block.extend_from_slice(VALUE);
             }
             Encoding::Huffman => {
                 let value = Source::new(VALUE).try_measure()?;
-                PrefixedInt::<7>::new(value.encoded_len() as u64).encode(0x80, &mut block);
-                value.encode(&mut block);
+                PrefixedInt::<7>::new(value.encoded_len() as u64).try_encode(0x80, &mut block)?;
+                value.try_encode(&mut block).expect("huffman output");
             }
         }
         Ok(block)

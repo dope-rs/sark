@@ -90,10 +90,9 @@ impl<C: buffer::raw::Segment> Deframer<C> {
                 if input.is_empty() {
                     return Ok(None);
                 }
-                bytes
-                    .fit(input.len())
-                    .try_write(|output| input.try_copy(output))
-                    .map_err(Error::Input)?;
+                let mut output = bytes.fit(input.len());
+                input.try_copy(output.as_mut()).map_err(Error::Input)?;
+                output.commit();
                 let Some(bytes) = bytes.as_ref().first_chunk::<HEADER_LEN>() else {
                     return Ok(None);
                 };

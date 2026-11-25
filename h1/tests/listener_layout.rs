@@ -28,7 +28,7 @@ fn plan_resolves_domain() {
     .plan::<KeyTag<1>>();
     let baseline = server.config();
     let needs = Needs::from_tree(&server).expect("listener claims");
-    let layout = server.prepare(()).expect("H1 receive plan").layout();
+    let (_, _, layout) = server.prepare().expect("H1 receive plan");
 
     assert!(layout.receive() == baseline.receive());
     assert!((layout.domains()) == (settings::Domain::ZERO));

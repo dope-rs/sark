@@ -1,7 +1,6 @@
 use core::array;
 use std::time::Duration;
 
-use dope::core::driver::schedule::clock::timer::Timer;
 use dope_test::harness::observe::VecCellExt as _;
 use sark::http::payload::response::dispatch::{Stream, chunk::Chunk};
 use sark_fiber::fiber::{IntoStream, IterStream};
@@ -17,16 +16,16 @@ pub struct Output<'d> {
     pub body: fixed::Body<'d>,
 }
 
-#[sark_fiber::handler(pub)]
-fn sync_handler() -> Output<'d> {
+#[sark_fiber::handler]
+pub fn sync_handler() -> Output<'d> {
     Output {
         status: status::Code::OK,
         body: fixed::Body::new(b"sync"),
     }
 }
 
-#[sark_fiber::handler(pub)]
-async fn narrow_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
+#[sark_fiber::handler]
+pub async fn narrow_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
     state.delay(timer, Duration::ZERO).await;
     Output {
         status: status::Code::OK,
@@ -34,8 +33,8 @@ async fn narrow_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Outp
     }
 }
 
-#[sark_fiber::handler(pub)]
-async fn wide_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
+#[sark_fiber::handler]
+pub async fn wide_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
     let padding = [7u8; 256];
     state.delay(timer, Duration::ZERO).await;
     if padding != [7; 256] {
@@ -47,8 +46,8 @@ async fn wide_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output
     }
 }
 
-#[sark_fiber::handler(pub)]
-async fn held_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
+#[sark_fiber::handler]
+pub async fn held_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
     state.delay(timer, Duration::from_secs(30)).await;
     Output {
         status: status::Code::OK,
@@ -56,8 +55,8 @@ async fn held_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output
     }
 }
 
-#[sark_fiber::handler(pub)]
-fn stream_handler() -> Stream<'req, IterStream<array::IntoIter<Chunk<'d>, 1>>> {
+#[sark_fiber::handler]
+pub fn stream_handler() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 1>>> {
     [Chunk::from(b"stream")].into_stream()
 }
 

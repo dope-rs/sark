@@ -11,9 +11,9 @@ pub struct UpReq {
     pub payload: BodyLen,
 }
 
-#[sark_fiber::handler(pub)]
+#[sark_fiber::handler]
 #[max_body(16 * 1024 * 1024)]
-fn up(req: UpReq) -> OwnedReply {
+pub fn up(req: UpReq) -> OwnedReply {
     let mut body = Vec::new();
     body.extend_from_slice(req.payload.len().to_string().as_bytes());
     OwnedReply {

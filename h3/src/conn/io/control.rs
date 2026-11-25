@@ -1,13 +1,9 @@
 use dope_quic::wire::stream::Direction;
-use sark_core::manifold::stream::Boundary;
 use sark_http::{self, field::metadata::section::rules};
 
 use crate::{
     conn,
-    conn::{
-        io::write::{Entry, Single, budget, feedback::FeedbackMut},
-        output,
-    },
+    conn::{io::write::feedback::FeedbackMut, output},
     frame, stream,
 };
 
@@ -43,8 +39,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Control<'a, 'd, P, A> {
                 .map_err(conn::Error::Parse)?;
             output::WritePrefix::try_encode(&stream)?
         };
-        let entry = Entry::single(budget::WriteClass::Critical, prefix, Boundary::More);
-        conn.queues.enqueue(target, entry)?;
+        conn.queues.enqueue(target, prefix)?;
         conn.session.control = Some(target);
         Ok(())
     }
@@ -101,12 +96,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Control<'a, 'd, P, A> {
             .plan_limit(capacity)
             .map_err(conn::Error::Encode)?;
         let prefix = output::WritePrefix::from(&limit);
-        let entry = Entry::single(budget::WriteClass::Critical, prefix, Boundary::More);
-        let permit = match Single::new(&mut conn.queues, target, entry) {
-            Ok(permit) => permit,
-            Err(rejected) => return Err(rejected.discard()),
-        };
-        permit.commit::<o3::buffer::hold::evidence::Off>();
+        conn.queues.enqueue(target, prefix)?;
         limit.commit();
         Ok(())
     }

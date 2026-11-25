@@ -3,14 +3,17 @@ use std::num::NonZero;
 use o3::alloc::{self, BoxSliceExt as _};
 
 use crate::{
-    h1::{framing, head::response},
+    h1::{
+        framing,
+        head::{line::Version, response},
+    },
     payload::response::{Response, headers::List, status},
 };
 
 use super::Collected;
 
 pub struct Head<F> {
-    pub version: u8,
+    pub version: Version,
     pub status: status::Code,
     pub fields: F,
     pub header_len: NonZero<u32>,

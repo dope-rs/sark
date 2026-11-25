@@ -4,8 +4,9 @@ use common::members::{
     Envelope, Generic, ITEM_VIEW, Item, ItemView, OWNED_ITEM, Offer, OwnedItem, Price, Rating,
 };
 use dope_test::alloc::Tracker;
+use o3::buffer::write::Sink as _;
 use sark_json::parsing::Decode as _;
-use sark_json::writing::{Members as _, TryEncode as _, TrySize as _, Writer};
+use sark_json::writing::{Members as _, TryEncode as _, TrySize as _};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -24,11 +25,7 @@ fn generic_members() {
         br#"{"price":3,"quantity":4,"token":""}"#
     );
     let mut output = b"{\"id\":7".to_vec();
-    assert!(
-        value
-            .try_members::<_, false>(Writer::new(&mut output))
-            .is_continue()
-    );
+    assert!(value.try_members::<_, false>(&mut output).is_ok());
     assert_eq!(output, br#"{"id":7,"price":3,"quantity":4,"token":"""#);
 }
 
@@ -97,11 +94,10 @@ fn composes_first_and_last() {
 
     let mut joined = b"{\"id\":7".to_vec();
     let start = joined.len();
-    let writer = envelope
-        .try_members::<_, false>(Writer::new(&mut joined))
-        .continue_value()
+    envelope
+        .try_members::<_, false>(&mut joined)
         .expect("members");
-    assert!(writer.put(b"}").is_continue());
+    assert!(joined.write_slice(b"}").is_ok());
     assert_eq!(
         joined.len() - start,
         envelope.try_fields().expect("size") + 2

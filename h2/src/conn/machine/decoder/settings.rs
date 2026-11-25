@@ -65,7 +65,7 @@ where
         }
         offset += 6;
     }
-    if adjust {
+    if adjust && conn.state.active_streams.store.active_len() != 0 {
         let mut previous = before;
         cursor = conn.ingress.input.bytes.cursor();
         offset = 0;

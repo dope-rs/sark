@@ -259,15 +259,6 @@ pub struct Reply<'payload> {
     payload: &'payload [u8],
 }
 
-pub(crate) struct Request<'reply, 'payload> {
-    reply: &'reply Reply<'payload>,
-}
-
-/// Proof tied to the exact mandatory reply request supplied by ingress.
-pub(crate) struct Receipt<'reply, 'payload> {
-    reply: marker::PhantomData<&'reply Reply<'payload>>,
-}
-
 impl<'payload> Reply<'payload> {
     /// Rebuilds the exact reply an admitted mandatory control frame owes.
     pub(crate) const fn owed(opcode: u8, payload: &'payload [u8]) -> Self {
@@ -280,22 +271,6 @@ impl<'payload> Reply<'payload> {
 
     pub const fn payload(self) -> &'payload [u8] {
         self.payload
-    }
-}
-
-impl<'reply, 'payload> Request<'reply, 'payload> {
-    pub(crate) const fn opcode(&self) -> u8 {
-        self.reply.opcode
-    }
-
-    pub(crate) const fn payload(&self) -> &'payload [u8] {
-        self.reply.payload
-    }
-
-    pub(crate) const fn admit(self) -> Receipt<'reply, 'payload> {
-        Receipt {
-            reply: marker::PhantomData,
-        }
     }
 }
 
@@ -346,28 +321,23 @@ pub struct Required<'state, 'payload, P> {
     kind: Event<'payload>,
 }
 
-pub struct Deferred<'payload> {
-    pub reply: Reply<'payload>,
-    pub event: Event<'payload>,
-}
-
 /// A mandatory control payload; [`Required`] retains its pending commit authority.
 pub enum Event<'payload> {
     Close(Close<'payload>),
     Ping(&'payload [u8]),
 }
 
-impl<'payload, P: Peer> Required<'_, 'payload, P> {
-    pub(crate) fn commit_with<E>(
+impl<'payload> Required<'_, 'payload, ClientPeer> {
+    pub(crate) fn try_reply(
         self,
-        send: impl for<'reply> FnOnce(Request<'reply, 'payload>) -> Result<Receipt<'reply, 'payload>, E>,
-    ) -> Result<Event<'payload>, E> {
-        let reply = self.reply();
-        send(Request { reply: &reply })?;
-        self.inbound.settle();
-        Ok(self.kind)
+        response: &mut crate::server::Response<'_>,
+    ) -> Result<Event<'payload>, o3::buffer::write::consume::Error> {
+        response.reply(self.reply())?;
+        Ok(self.commit())
     }
+}
 
+impl<'payload, P: Peer> Required<'_, 'payload, P> {
     pub(crate) fn reply(&self) -> Reply<'payload> {
         match &self.kind {
             Event::Close(close) => Reply {
@@ -381,13 +351,9 @@ impl<'payload, P: Peer> Required<'_, 'payload, P> {
         }
     }
 
-    /// Releases a complete mandatory frame for causal delivery.
-    pub fn defer(self) -> Deferred<'payload> {
-        let reply = self.reply();
+    /// Commits a complete mandatory frame after its reply is admitted.
+    pub fn commit(self) -> Event<'payload> {
         self.inbound.settle();
-        Deferred {
-            reply,
-            event: self.kind,
-        }
+        self.kind
     }
 }

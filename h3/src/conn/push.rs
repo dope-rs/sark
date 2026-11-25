@@ -75,7 +75,7 @@ impl History {
     ) -> Result<Option<Method>, Error> {
         let id = id.get();
         let entries = entries(&mut self.entries, self.plan)?;
-        match entries.entry(id, |stored| stored.id == id) {
+        match entries.try_entry(id, |stored| stored.id == id) {
             Some(flat::Entry::Occupied(entry)) => {
                 let entry = entry.into_mut();
                 if entry.stream.is_some() {
@@ -137,7 +137,7 @@ impl History {
         let entries = entries(&mut self.entries, self.plan)?;
         let id = id.get();
         let slot = entries
-            .entry(id, |stored| stored.id == id)
+            .try_entry(id, |stored| stored.id == id)
             .ok_or(Error::Capacity {
                 push_id: id,
                 capacity: self.plan.capacity().get(),

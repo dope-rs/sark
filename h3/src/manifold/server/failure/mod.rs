@@ -63,7 +63,7 @@ pub trait Sink<C> {
     fn failure(&mut self, event: Event<'_, C>);
 }
 
-pub(super) fn response<C>(
+pub(in crate::manifold) fn response<C>(
     life: &mut impl Sink<C>,
     handle: C,
     id: requests::Id,
@@ -74,7 +74,7 @@ pub(super) fn response<C>(
         stream: id.stream_id(),
         error: &cause,
     });
-    cause.response_code()
+    cause.code::<true>()
 }
 
 impl<O: Packet> Packet for mode::Observed<O> {

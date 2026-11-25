@@ -6,7 +6,7 @@ use common::conn::{
 };
 use dope::{
     core::driver::{
-        life::{creation::Attempt, recovery},
+        life::{creation::Attempt},
         settings::{self, claim::Needs},
         storage,
     },
@@ -35,7 +35,7 @@ use sark_h3::{
 };
 
 const CODE: Code = Code::from_u16(42);
-use std::{cell::Cell, convert::Infallible};
+use std::{cell::Cell};
 
 #[test]
 fn first_terminal_survives_native_callback() {
@@ -329,12 +329,7 @@ fn first_terminal_survives_native_callback() {
                             Err(error) => panic!("embedded teardown: {:?}", error.cause()),
                         }
                     },
-                    recovery::Policy::new(
-                        |event| assert!(matches!(event, dope::core::io::Reclaimed::Shutdown)),
-                        |error: recovery::Recovery<'_, '_>| -> Infallible {
-                            panic!("native recovery: {:?}", error.cause())
-                        },
-                    ),
+                    |event| assert!(matches!(event, dope::core::io::Reclaimed::Shutdown)),
                 )
                 .as_ref()
                 .map_err(|error| error.cause())

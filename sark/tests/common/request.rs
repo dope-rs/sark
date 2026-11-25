@@ -31,3 +31,11 @@ pub struct PlainBody {
 #[sark::request(ordered)]
 #[json_body(PlainBody)]
 pub struct Plain {}
+
+pub fn body(bytes: &[u8]) -> sark::core::body::Body<&[u8]> {
+    use sark::core::body::admit::{Length, Plan, Retention};
+    let len = bytes.len();
+    Plan::new(Retention::Retained, len, Length::Known(len))
+        .try_finish(len, len, bytes)
+        .expect("complete body")
+}

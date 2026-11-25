@@ -1,83 +1,23 @@
-use std::{convert::Infallible, mem, num::NonZero};
+use std::{borrow::Borrow, num::NonZero};
 
-use header::Policy as _;
-use o3::buffer::storage;
-use sark_core::route::{self, field::header};
+use o3::buffer::{bytes::window::Snapshot, storage, write::Sink as _};
+use sark_core::{
+    request::{self, raw::{Read, Values, Wire}},
+    route,
+};
 use sark_http::{
-    field::head::{Flags, MAX_HEADER_LINE_BYTES},
+    field::head::MAX_HEADER_LINE_BYTES,
     h1::{
-        field::{expect, scan, syntax},
-        framing::RequestBody,
-        head::{
-            Semantic,
-            line::{Request, Version},
-            request::{self, Fields},
-        },
-        target,
+        field::{self, syntax},
+        head::{self, line},
     },
     request::{Layout, span::Span},
 };
 
-use crate::wire::{Failure, parsing, recv, response};
+use crate::{Input, wire::{Failure, InputError, parsing, recv, response}};
 
-pub mod line;
-mod pending;
-pub(crate) use pending::{Partial, Pending, Progress};
+pub use sark_ws::{server as websocket, upgrade::request::Admission as Upgrade};
 
-/// Route-local admission over the canonical HTTP/1 field scan.
-pub trait Admission: Default {
-    type Admitted: Copy;
-    const MAX_BYTES: usize = recv::HEAD_CAPACITY;
-    const FIELDS: bool = true;
-
-    fn field(&mut self, _: &[u8], _: &[u8], _: Span) -> Result<(), Failure> {
-        Ok(())
-    }
-
-    fn finish(
-        self,
-        request: &Request<'_>,
-        fields: &Fields,
-        body: RequestBody,
-    ) -> Result<Self::Admitted, Failure>;
-}
-
-impl Admission for () {
-    type Admitted = ();
-    const FIELDS: bool = false;
-
-    fn finish(self, _: &Request<'_>, _: &Fields, _: RequestBody) -> Result<(), Failure> {
-        Ok(())
-    }
-}
-
-pub enum Error<R: route::Schema> {
-    Storage(storage::AllocError),
-    Syntax(syntax::Error),
-    Line(line::Error<R>),
-    Fields { actual: usize, limit: usize },
-    Length { len: usize },
-    Target(Semantic),
-    Method(Semantic),
-    Layout(target::Error),
-    UnsupportedTransferEncoding,
-}
-
-/// One scanned HTTP/1 field block before request-target admission.
-#[doc(hidden)]
-pub struct Block<H, A = ()> {
-    headers: H,
-    admission: A,
-    fields: Fields,
-    len: NonZero<u32>,
-}
-
-pub(crate) enum Scanned<'input, H, A = ()> {
-    Complete(Block<H, A>),
-    Pending(Partial<'input, H, A>),
-}
-
-/// Persistence selected by one admitted HTTP/1 request head.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Connection {
@@ -86,7 +26,7 @@ pub enum Connection {
 }
 
 impl Connection {
-    pub(crate) const fn join(self, other: Self) -> Self {
+    pub const fn join(self, other: Self) -> Self {
         match (self, other) {
             (Self::KeepAlive, Self::KeepAlive) => Self::KeepAlive,
             (Self::KeepAlive | Self::Close, Self::Close) | (Self::Close, Self::KeepAlive) => {
@@ -96,250 +36,644 @@ impl Connection {
     }
 }
 
-/// An admitted HTTP/1 request head with route-specific raw fields.
-#[doc(hidden)]
-pub struct Parsed<H, A: Admission = ()> {
-    headers: H,
-    admission: A::Admitted,
-    len: NonZero<u32>,
-    body: RequestBody,
-    expectation: expect::Decision,
-    layout: Layout,
-    connection: Connection,
-    response: response::Context,
-}
-
-impl<H, A: Admission> Parsed<H, A> {
-    pub const fn response(&self) -> response::Context {
-        self.response
-    }
-
-    pub(crate) fn into_fields(self) -> (H, A::Admitted) {
-        (self.headers, self.admission)
-    }
-
-    pub const fn len(&self) -> NonZero<u32> {
-        self.len
-    }
-
-    pub const fn body(&self) -> RequestBody {
-        self.body
-    }
-
-    pub const fn expectation(&self) -> expect::Decision {
-        self.expectation
-    }
-
-    pub const fn layout(&self) -> Layout {
-        self.layout
-    }
-
-    pub(crate) const fn connection(&self) -> Connection {
-        self.connection
-    }
-}
-
-#[cold]
-fn at_limit(
-    input: &[u8],
-    start: usize,
-    limit: usize,
-) -> Result<Option<NonZero<u32>>, syntax::Error> {
-    let suffix = scan::State::try_new(input, start, limit, limit, MAX_HEADER_LINE_BYTES)
-        .map_err(|(_, error)| error)?;
-    match suffix.advance::<Infallible>(|_| unreachable!("fields")) {
-        Ok(scan::Progress::Complete(head)) => Ok(Some(head.into_parts().2)),
-        Ok(scan::Progress::More(_)) => Ok(None),
-        Err((_, scan::Error::Syntax(error))) => Err(error),
-        Err((_, scan::Error::Sink(never))) => match never {},
-    }
-}
-
-impl<H, A: Admission> Block<H, A> {
-    pub fn into_headers(self) -> H {
-        self.headers
-    }
-
-    pub const fn coding(&self) -> request::Coding {
-        self.fields.message.coding()
-    }
-
-    /// Scans one route-specific HTTP/1 field block.
-    #[doc(hidden)]
-    pub fn parse<R, const NEGOTIATE: bool>(
-        input: &[u8],
-        start: usize,
-        limit: usize,
-        version: Version,
-    ) -> Result<Option<Self>, Error<R>>
-    where
-        H: Default,
-        R: route::Schema<RawHeaders = H>,
-    {
-        Ok(
-            match Self::scan::<R, NEGOTIATE>(input, start, limit, version)? {
-                Scanned::Complete(block) => Some(block),
-                Scanned::Pending(_) => None,
-            },
-        )
-    }
-
-    pub(crate) fn scan<'input, R, const NEGOTIATE: bool>(
-        input: &'input [u8],
-        start: usize,
-        limit: usize,
-        version: Version,
-    ) -> Result<Scanned<'input, H, A>, Error<R>>
-    where
-        H: Default,
-        R: route::Schema<RawHeaders = H>,
-    {
-        const {
-            assert!(mem::size_of::<Result<(), Error<R>>>() == mem::size_of::<Error<R>>());
-            assert!(mem::size_of::<line::Step<R>>() == mem::size_of::<line::Error<R>>());
+impl From<Connection> for dope::manifold::network::listener::conn::write::End {
+    fn from(value: Connection) -> Self {
+        match value {
+            Connection::KeepAlive => Self::Open,
+            Connection::Close => Self::Close,
         }
-        let available = input.len();
-        let maximum = A::MAX_BYTES.min(recv::HEAD_CAPACITY);
-        let input = &input[..input.len().min(maximum)];
-        let mut headers = H::default();
-        let mut admission = A::default();
-        let mut fields = Fields::default();
-        let mut flags = Flags::default();
-        let mut count = 0usize;
-        let mut pos = start;
-        let len = loop {
-            let Some(rest) = input.get(pos..) else {
-                break None;
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Connection>() == core::mem::size_of::<bool>());
+
+pub type Source = line::Owned<{ recv::BODY_CAPACITY }>;
+
+pub struct Header<S, T, H, A, P, F> {
+    pub source: S,
+    pub token: T,
+    pub raw: H,
+    pub admission: A,
+    pub canonical: head::request::Fields,
+    pub flags: F,
+    pub cursor: field::Cursor,
+    pub params: P,
+    pub method: sark_http::payload::response::Method,
+}
+
+impl<T> Header<line::Parts, T, (), (), (), ()>
+where
+    Values<()>: Storage<(), line::Parts, Source = line::Parts, Token = T>,
+{
+    pub fn read(
+        &mut self,
+        input: &[u8],
+        base: usize,
+    ) -> Result<Option<field::End>, head::Error<core::convert::Infallible, core::convert::Infallible>> {
+        type View = Values<()>;
+        let maximum = <() as head::Admission>::MAX_BYTES.min(head::MAX_BYTES);
+        let prefix = &input[..input.len().min(maximum.saturating_sub(base))];
+        let prefix = <View as Storage<(), line::Parts>>::append(&mut self.source, prefix)
+            .map_err(head::Error::Storage)?;
+        loop {
+            let offset = self.cursor.next() - base;
+            let unread = match prefix.get(offset..) {
+                Some(bytes) => bytes,
+                None => &[],
             };
-            if count >= limit {
-                break match at_limit(input, pos, limit) {
-                    Ok(len) => len.map(|len| len.get() as usize),
-                    Err(syntax::Error::TooMany) => {
-                        return Err(Error::Fields {
-                            actual: count.saturating_add(1),
-                            limit,
+            match self.cursor.read(unread).map_err(head::Error::Syntax)? {
+                field::Progress::Field(line) => {
+                    let wire = <View as Storage<(), line::Parts>>::field::<core::convert::Infallible>(
+                        &self.source, &mut self.token, prefix, base, &line,
+                    )?;
+                    let entry = line.bind(wire).map_err(head::Error::Syntax)?;
+                    self.canonical = self.canonical.apply(&entry, self.source.version())
+                        .map_err(head::Error::Target)?;
+                    <View as Storage<(), line::Parts>>::consumed(&mut self.token);
+                }
+                field::Progress::More => {
+                    if input.len() > prefix.len() {
+                        return Err(head::Error::Length {
+                            len: base.saturating_add(input.len()),
                         });
                     }
-                    Err(error) => return Err(Error::Syntax(error)),
-                };
-            }
-            let prefix = line::Scan::<R, A, NEGOTIATE> {
-                headers: &mut headers,
-                admission: &mut admission,
-                input,
-                rest,
-                start: pos,
-                fields: &mut fields,
-                flags: &mut flags,
-                version,
-            };
-            match R::Header::prefix(prefix) {
-                line::Step::End(end) => break Some(end),
-                line::Step::Field(next) => {
-                    count += 1;
-                    pos = next;
+                    <View as Storage<(), line::Parts>>::pending::<core::convert::Infallible>(
+                        &mut self.token, prefix, base, self.cursor.field_start(),
+                    )?;
+                    return Ok(None);
                 }
-                line::Step::NeedMore => break None,
-                line::Step::Bad(cause) => return Err(Error::Line(cause)),
+                field::Progress::End(end) => return Ok(Some(end)),
             }
-        };
-        let Some(len) = len else {
-            if available > maximum {
-                return Err(Error::Length { len: available });
-            }
-            return Ok(Scanned::Pending(Partial {
-                input,
-                headers,
-                admission,
-                fields,
-                flags,
-                count,
-                pos,
-            }));
-        };
-        const { assert!(recv::HEAD_CAPACITY <= u32::MAX as usize) };
-        let len = NonZero::new(len as u32).ok_or(Error::Length { len })?;
-        Ok(Scanned::Complete(Self {
-            headers,
-            admission,
-            fields,
-            len,
-        }))
+        }
     }
 }
 
-impl<H, A: Admission> Parsed<H, A> {
-    /// Parses and admits one route-specific HTTP/1 request head.
-    #[doc(hidden)]
-    pub fn parse<R, const NEGOTIATE: bool>(
-        source: &parsing::Head<'_>,
-        limit: usize,
-    ) -> Result<Option<Self>, Error<R>>
-    where
-        H: Default,
-        R: route::Schema<RawHeaders = H>,
-    {
-        let input = source.input().as_slice();
-        let request = source.request();
-        let Some(block) =
-            Block::<H, A>::parse::<R, NEGOTIATE>(input, request.end(), limit, request.version())?
-        else {
-            return Ok(None);
-        };
-        Self::from_block::<R>(block, request).map(Some)
+pub fn admit<E, A>(
+    parts: &line::Parts,
+    fields: &head::request::Fields,
+    method: sark_http::payload::response::Method,
+) -> Result<(sark_http::h1::framing::Admission, Layout), head::Error<E, A>> {
+    let framing = fields.admit_target(
+        parts.plan(), parts.version(), sark_http::h1::target::Policy::Require,
+    ).map_err(head::Error::Target)?;
+    fields.transition(method, parts.version()).map_err(head::Error::Method)?;
+    let layout = framing.layout(parts.target_span(), fields.routing.host_span())
+        .map_err(head::Error::Layout)?;
+    if fields.message.has_other_transfer_coding() {
+        return Err(head::Error::UnsupportedTransferEncoding);
     }
+    Ok((framing, layout))
+}
 
-    pub(crate) fn from_block<R>(block: Block<H, A>, request: &Request<'_>) -> Result<Self, Error<R>>
-    where
-        R: route::Schema<RawHeaders = H>,
-    {
-        let Block {
-            headers,
-            admission,
-            fields,
-            len,
-        } = block;
-        let admit = fields
-            .admit_target(
-                request.plan(),
-                request.version().as_bytes(),
-                target::Policy::Require,
-            )
-            .map_err(Error::Target)?;
-        let response = response::Context::from_request(request);
-        fields
-            .transition(response.method(), request.version())
-            .map_err(Error::Method)?;
-        let layout = admit
-            .layout(request.target_span(), fields.routing.host_span())
-            .map_err(Error::Layout)?;
-        if fields.message.has_other_transfer_coding() {
-            return Err(Error::UnsupportedTransferEncoding);
+pub fn method(request: &line::Request<'_>) -> sark_http::payload::response::Method {
+    use sark_http::{method::Known, payload::response::Method};
+    match request.matched() {
+        Some(Known::Head) => Method::Head,
+        Some(Known::Connect) => Method::Connect,
+        Some(_) => Method::Other,
+        None => Method::from_bytes(request.method()),
+    }
+}
+
+pub fn fragment<'a>(
+    prior: &[u8],
+    input: &'a [u8],
+) -> Result<&'a [u8], crate::wire::parsing::Rejection<'static>> {
+    use crate::wire::parsing::Rejection;
+    let end = if prior.last() == Some(&b'\r') {
+        1
+    } else {
+        let bounded = &input[..input.len().min(head::MAX_BYTES.saturating_sub(prior.len()))];
+        match sark_http::field::scan::Match::find(b'\r', bounded) {
+            Some(found) => found.start() + 2,
+            None => input.len(),
         }
-        let options = fields.routing.connection();
-        let conn =
-            if options.is_close() || (!options.is_keep() && request.version() == Version::Ten) {
-                Connection::Close
-            } else {
-                Connection::KeepAlive
-            };
-        let admission = admission
-            .finish(request, &fields, admit.body())
-            .map_err(|error| Error::Line(line::Error::Admission(error)))?;
+    };
+    if prior.len().saturating_add(end) > head::MAX_BYTES {
+        return Err(Rejection::Close(sark_http::h1::codec::canned::PAYLOAD_TOO_LARGE));
+    }
+    Ok(&input[..end.min(input.len())])
+}
+
+pub fn extend(
+    source: &mut Snapshot<{ recv::BODY_CAPACITY }>,
+    fragment: &[u8],
+) -> Result<bool, crate::wire::parsing::Rejection<'static>> {
+    use crate::wire::parsing::Rejection;
+    source.write_slice(fragment)
+        .map_err(|cause| Rejection::Failed(Failure::Input(InputError::Storage(cause))))?;
+    match source.as_ref() {
+        [.., b'\r', b'\n'] => Ok(true),
+        [.., b'\r', _] => Err(Rejection::Close(sark_http::h1::codec::canned::BAD_REQUEST)),
+        _ => Ok(false),
+    }
+}
+
+pub fn start(input: &[u8]) -> Result<
+    Snapshot<{ recv::BODY_CAPACITY }>, crate::wire::parsing::Rejection<'static>,
+> {
+    use crate::wire::parsing::Rejection;
+    if input.len() > head::MAX_BYTES {
+        return Err(Rejection::Close(sark_http::h1::codec::canned::PAYLOAD_TOO_LARGE));
+    }
+    line::Request::try_partial(input)
+        .map_err(|_| Rejection::Close(sark_http::h1::codec::canned::BAD_REQUEST))?;
+    let capacity = match NonZero::new(input.len()) {
+        Some(capacity) => capacity,
+        None => NonZero::<usize>::MIN,
+    };
+    Snapshot::try_copy(input, capacity)
+        .map_err(|cause| Rejection::Failed(Failure::Input(InputError::Storage(cause))))
+}
+
+pub fn parse(
+    source: Snapshot<{ recv::BODY_CAPACITY }>,
+    methods: u8,
+) -> Result<Source, crate::wire::parsing::Rejection<'static>> {
+    use core::ops::ControlFlow;
+    use crate::wire::parsing::Rejection;
+    match Source::try_parse(source, methods) {
+        Ok(ControlFlow::Continue(source)) => Ok(source),
+        Ok(ControlFlow::Break(source)) => {
+            drop(source);
+            Err(Rejection::Close(sark_http::h1::codec::canned::BAD_REQUEST))
+        }
+        Err(rejected) => {
+            drop(rejected);
+            Err(Rejection::Close(sark_http::h1::codec::canned::BAD_REQUEST))
+        }
+    }
+}
+
+impl Header<line::Parts, Snapshot<{ MAX_HEADER_LINE_BYTES + 2 }>, (), (), (), ()> {
+    pub fn try_cold(request: &line::Request<'_>) -> Result<
+        Self, head::Error<core::convert::Infallible, core::convert::Infallible>,
+    > {
+        if request.end() > head::MAX_BYTES {
+            return Err(head::Error::Length { len: request.end() });
+        }
+        let parts = request.metadata();
+        let method = sark_http::payload::response::Method::from_bytes(request.method());
+        let cursor = field::Cursor::after(request, 128).map_err(head::Error::Syntax)?;
         Ok(Self {
-            headers,
-            admission,
-            len,
-            body: admit.body(),
-            expectation: admit.expectation(),
-            layout,
-            connection: conn,
-            response: response
-                .with_connection(conn)
-                .with_coding(fields.message.coding()),
+            source: parts, token: Default::default(), raw: (), admission: (),
+            canonical: Default::default(), flags: (), cursor, params: (), method,
         })
     }
 }
 
-const _: () = assert!(core::mem::size_of::<Parsed<()>>() <= 7 * core::mem::size_of::<usize>());
-const _: () = assert!(core::mem::size_of::<Connection>() == core::mem::size_of::<bool>());
+pub fn finish_cold(
+    parts: &line::Parts,
+    fields: &head::request::Fields,
+    method: sark_http::payload::response::Method,
+) -> Result<(), head::Error<core::convert::Infallible, core::convert::Infallible>> {
+    fields.transition(method, parts.version()).map_err(head::Error::Method)?;
+    fields.admit_parts(parts.plan(), parts.target_span(), parts.version())
+        .map_err(head::Error::Target)?;
+    Ok(())
+}
+
+mod sealed {
+    pub trait Line {
+        fn retained(&self) -> (usize, usize);
+    }
+
+    impl Line for super::Source {
+        fn retained(&self) -> (usize, usize) {
+            (self.as_ref().len(), 1)
+        }
+    }
+
+    impl Line for super::line::Parts {
+        fn retained(&self) -> (usize, usize) {
+            (0, 0)
+        }
+    }
+
+    pub trait Storage<L> {}
+    impl<L: Line> Storage<L> for super::Wire {}
+    impl<L: Line, T> Storage<L> for super::Values<T> {}
+}
+
+pub trait Storage<R: route::Schema, L>: sealed::Storage<L> + Read<R> {
+    type Source: Borrow<line::Parts> + Borrow<L> + From<Source>;
+    type Token: Default;
+    type CaptureError;
+    type Loan<'a>: Copy;
+    type Owner;
+
+    fn capture(line: line::Request<'_>, capacity: NonZero<usize>)
+        -> Result<<Self as Storage<R, L>>::Source, Self::CaptureError>;
+
+    fn append<'a>(source: &mut <Self as Storage<R, L>>::Source, input: &'a [u8])
+        -> Result<&'a [u8], storage::AllocError>;
+
+    fn field<'a, E>(
+        source: &'a <Self as Storage<R, L>>::Source,
+        token: &'a mut Self::Token,
+        input: &'a [u8],
+        base: usize,
+        line: &field::Line,
+    ) -> Result<&'a [u8], head::Error<R::Error, E>>;
+
+    fn pending<E>(
+        token: &mut Self::Token,
+        input: &[u8],
+        base: usize,
+        start: usize,
+    ) -> Result<(), head::Error<R::Error, E>>;
+
+    fn try_header<A: head::Admission>(
+        source: Source,
+        params: R::RawParams,
+    ) -> Result<
+        Header<<Self as Storage<R, L>>::Source, Self::Token, R::RawHeaders, A, R::RawParams, sark_http::field::head::Flags>,
+        head::Error<R::Error, A::Error>,
+    > {
+        let len = source.as_ref().len();
+        if len > A::MAX_BYTES.min(head::MAX_BYTES) {
+            drop(source);
+            return Err(head::Error::Length { len });
+        }
+        let method = method(&source.request());
+        let cursor = field::Cursor::after(&source.request(), 128).map_err(head::Error::Syntax)?;
+        Ok(Header {
+            source: <Self as Storage<R, L>>::Source::from(source),
+            token: Self::Token::default(),
+            raw: R::RawHeaders::default(),
+            admission: A::default(),
+            canonical: Default::default(),
+            flags: Default::default(),
+            cursor,
+            params,
+            method,
+        })
+    }
+
+    fn resume<A: head::Admission, const NEGOTIATE: bool>(
+        header: &mut Header<
+            <Self as Storage<R, L>>::Source, Self::Token, R::RawHeaders, A, R::RawParams,
+            sark_http::field::head::Flags,
+        >,
+        input: &[u8],
+        base: usize,
+    ) -> Result<Option<field::End>, head::Error<R::Error, A::Error>> {
+        let maximum = A::MAX_BYTES.min(head::MAX_BYTES);
+        let prefix = &input[..input.len().min(maximum.saturating_sub(base))];
+        let prefix = Self::append(&mut header.source, prefix).map_err(head::Error::Storage)?;
+        loop {
+            let offset = header.cursor.next() - base;
+            let unread = match prefix.get(offset..) {
+                Some(bytes) => bytes,
+                None => &[],
+            };
+            match header.cursor.read(unread).map_err(head::Error::Syntax)? {
+                field::Progress::Field(line) => {
+                    let wire = Self::field::<A::Error>(
+                        &header.source, &mut header.token, prefix, base, &line,
+                    )?;
+                    let entry = line.bind(wire).map_err(head::Error::Syntax)?;
+                    field::apply::<R, A, NEGOTIATE>(
+                        &mut header.raw, &mut header.admission, &mut header.canonical,
+                        &mut header.flags, entry,
+                        Borrow::<line::Parts>::borrow(&header.source).version(),
+                    )?;
+                    Self::consumed(&mut header.token);
+                }
+                field::Progress::More => {
+                    if input.len() > prefix.len() {
+                        return Err(head::Error::Length {
+                            len: base.saturating_add(input.len()),
+                        });
+                    }
+                    Self::pending::<A::Error>(
+                        &mut header.token, prefix, base, header.cursor.field_start(),
+                    )?;
+                    return Ok(None);
+                }
+                field::Progress::End(end) => return Ok(Some(end)),
+            }
+        }
+    }
+
+    fn consumed(token: &mut Self::Token);
+    fn retained(source: &<Self as Storage<R, L>>::Source, token: &Self::Token) -> (usize, usize);
+    fn fresh(input: Input<'_>) -> Self::Loan<'_>;
+    fn loan(source: &<Self as Storage<R, L>>::Source) -> Self::Loan<'_>;
+
+    fn retain(
+        input: Self::Loan<'_>,
+        len: NonZero<u32>,
+    ) -> Result<Self::Owner, Failure>;
+
+    fn retain_inline<'d>(
+        input: Input<'_>,
+        start: usize,
+        consumed: usize,
+    ) -> Result<
+        (Self::Owner, o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>),
+        Failure,
+    >;
+
+    fn shared(source: &storage::Shared, len: NonZero<u32>) -> Result<Self::Owner, Failure>;
+
+    /// # Safety
+    /// Layout and fields must describe this exact admitted wire input.
+    unsafe fn borrowed<'a>(
+        input: Self::Loan<'a>,
+        len: NonZero<u32>,
+        layout: Layout,
+        params: R::RawParams,
+        raw: R::RawHeaders,
+    ) -> Result<Self::Data<&'a [u8]>, Failure>;
+
+    /// # Safety
+    /// Layout and fields must describe the exact retained wire owner.
+    unsafe fn owned(
+        owner: Self::Owner,
+        layout: Layout,
+        params: R::RawParams,
+        raw: R::RawHeaders,
+    ) -> Result<Self::Data<storage::Shared>, Failure>;
+}
+
+impl<R: route::Schema, L: sealed::Line> Storage<R, L> for Wire
+where
+    Source: Borrow<L>,
+{
+    type Source = Source;
+    type Token = ();
+    type CaptureError = storage::AllocError;
+    type Loan<'a> = Input<'a>;
+    type Owner = storage::Shared;
+
+    fn capture(
+        line: line::Request<'_>,
+        capacity: NonZero<usize>,
+    ) -> Result<Source, storage::AllocError> {
+        line.try_snapshot(capacity)
+    }
+
+    fn append<'a>(
+        source: &mut Source,
+        input: &'a [u8],
+    ) -> Result<&'a [u8], storage::AllocError> {
+        let prefix = match head::through_end(source.as_ref(), input) {
+            Some(prefix) => prefix,
+            None => input,
+        };
+        source.write_slice(prefix)?;
+        Ok(prefix)
+    }
+
+    fn field<'a, E>(
+        source: &'a Source,
+        _: &'a mut (),
+        _: &'a [u8],
+        _: usize,
+        line: &field::Line,
+    ) -> Result<&'a [u8], head::Error<R::Error, E>> {
+        source.as_ref().get(line.start()..line.wire_end())
+            .ok_or(head::Error::Syntax(syntax::Error::Invalid))
+    }
+
+    fn pending<E>(
+        _: &mut (),
+        _: &[u8],
+        _: usize,
+        _: usize,
+    ) -> Result<(), head::Error<R::Error, E>> {
+        Ok(())
+    }
+
+    fn consumed(_: &mut ()) {}
+
+    fn retained(source: &Source, _: &()) -> (usize, usize) {
+        (source.as_ref().len(), 1)
+    }
+
+    fn fresh(input: Input<'_>) -> Input<'_> {
+        input
+    }
+
+    fn loan(source: &Source) -> Input<'_> {
+        Input::Buffered(source.view())
+    }
+
+    fn retain(input: Input<'_>, len: NonZero<u32>) -> Result<storage::Shared, Failure> {
+        input.try_head(len).map_err(Failure::Input)
+    }
+
+    fn retain_inline<'d>(
+        input: Input<'_>,
+        start: usize,
+        consumed: usize,
+    ) -> Result<
+        (storage::Shared, o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>),
+        Failure,
+    > {
+        use o3::buffer::{raw::Segment, resident, segments::Shape};
+        let hold = input.try_retain_prefix(consumed).map_err(Failure::Input)?;
+        let (head, tail) = Segment::try_split(hold, start)
+            .map_err(|(error, _)| Failure::Bind(request::BindError::Retain(error)))?;
+        let body = match tail {
+            Some(tail) => Shape::from(resident::Shared::from(tail)),
+            None => Shape::Empty,
+        };
+        Ok((head, body))
+    }
+
+    fn shared(source: &storage::Shared, len: NonZero<u32>) -> Result<storage::Shared, Failure> {
+        let range = 0..len.get() as usize;
+        match source.try_get(range.clone()) {
+            Ok(Some(owner)) => Ok(owner),
+            Ok(None) => Err(Failure::Input(InputError::Range(
+                storage::range::Error::new(range, source.len()),
+            ))),
+            Err(error) => Err(Failure::Input(InputError::Share(error))),
+        }
+    }
+
+    unsafe fn borrowed<'a>(
+        input: Self::Loan<'a>,
+        len: NonZero<u32>,
+        layout: Layout,
+        params: R::RawParams,
+        raw: R::RawHeaders,
+    ) -> Result<Self::Data<&'a [u8]>, Failure> {
+        let wire = input.try_get(0..len.get() as usize)
+            .map_err(|error| Failure::Input(InputError::Range(error)))?;
+        // SAFETY: the caller supplied this exact admitted input and field origin.
+        unsafe { request::raw::Parsed::try_bind(wire.as_slice(), layout, params, raw) }
+            .map_err(Failure::Bind)
+    }
+
+    unsafe fn owned(
+        owner: storage::Shared,
+        layout: Layout,
+        params: R::RawParams,
+        raw: R::RawHeaders,
+    ) -> Result<Self::Data<storage::Shared>, Failure> {
+        // SAFETY: the caller transferred the unchanged admitted head owner.
+        unsafe { request::raw::Parsed::try_bind(owner, layout, params, raw) }
+            .map_err(Failure::Bind)
+    }
+}
+
+impl<R, L, T, E> Storage<R, L> for Values<T>
+where
+    R: route::Schema<Frame = request::frame::proof::Maybe, RawParams = ()>,
+    T: From<R::RawHeaders> + Copy,
+    L: sealed::Line + Borrow<line::Parts> + From<Source>,
+    for<'a> L: TryFrom<(line::Request<'a>, NonZero<usize>), Error = E>,
+{
+    type Source = L;
+    type Token = Snapshot<{ MAX_HEADER_LINE_BYTES + 2 }>;
+    type CaptureError = E;
+    type Loan<'a> = ();
+    type Owner = ();
+
+    fn capture(line: line::Request<'_>, _: NonZero<usize>) -> Result<L, E> {
+        L::try_from((line, NonZero::<usize>::MIN))
+    }
+
+    fn append<'a>(_: &mut L, input: &'a [u8]) -> Result<&'a [u8], storage::AllocError> {
+        Ok(input)
+    }
+
+    fn field<'a, A>(
+        _: &'a L,
+        token: &'a mut Self::Token,
+        input: &'a [u8],
+        base: usize,
+        line: &field::Line,
+    ) -> Result<&'a [u8], head::Error<R::Error, A>> {
+        let end = line.wire_end().checked_sub(base)
+            .ok_or(head::Error::Syntax(syntax::Error::Invalid))?;
+        if line.start() < base {
+            let suffix = input.get(..end)
+                .ok_or(head::Error::Syntax(syntax::Error::Invalid))?;
+            token.write_slice(suffix).map_err(head::Error::Storage)?;
+            Ok(<Self::Token as AsRef<[u8]>>::as_ref(token))
+        } else {
+            let start = line.start() - base;
+            input.get(start..end)
+                .ok_or(head::Error::Syntax(syntax::Error::Invalid))
+        }
+    }
+
+    fn pending<A>(
+        token: &mut Self::Token,
+        input: &[u8],
+        base: usize,
+        start: usize,
+    ) -> Result<(), head::Error<R::Error, A>> {
+        let offset = start.saturating_sub(base);
+        let suffix = input.get(offset..)
+            .ok_or(head::Error::Syntax(syntax::Error::Invalid))?;
+        token.write_slice(suffix).map_err(head::Error::Storage)
+    }
+
+    fn consumed(token: &mut Self::Token) {
+        token.clear();
+    }
+
+    fn retained(source: &L, token: &Self::Token) -> (usize, usize) {
+        let (bytes, chunks) = sealed::Line::retained(source);
+        let pending = token.as_ref().len();
+        (bytes + pending, chunks + usize::from(pending != 0))
+    }
+
+    fn fresh(_: Input<'_>) {}
+
+    fn loan(_: &L) {}
+
+    fn retain(_: (), _: NonZero<u32>) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn retain_inline<'d>(
+        input: Input<'_>,
+        start: usize,
+        consumed: usize,
+    ) -> Result<
+        ((), o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>),
+        Failure,
+    > {
+        use o3::buffer::{resident, segments::Shape};
+        let body = input.try_get(start..consumed)
+            .map_err(|error| Failure::Input(InputError::Range(error)))?
+            .try_retain()
+            .map_err(Failure::Input)?;
+        let body = Shape::from(resident::Shared::from(body));
+        Ok(((), body))
+    }
+
+    fn shared(_: &storage::Shared, _: NonZero<u32>) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    unsafe fn borrowed<'a>(
+        _: Self::Loan<'a>,
+        _: NonZero<u32>,
+        _: Layout,
+        _: (),
+        raw: R::RawHeaders,
+    ) -> Result<Self::Data<&'a [u8]>, Failure> {
+        Ok(<Self as Read<R>>::read::<&'a [u8]>(raw))
+    }
+
+    unsafe fn owned(_: (), _: Layout, _: (), raw: R::RawHeaders) -> Result<T, Failure> {
+        Ok(<Self as Read<R>>::read::<storage::Shared>(raw))
+    }
+}
+
+/// # Safety
+/// The origin and cookie spans come from admission of this unchanged full head.
+pub unsafe fn open_upgrade<U: websocket::Upgrade>(
+    session: &U,
+    out: o3::buffer::write::Slice<'_, &mut usize>,
+    admitted: ([u8; 28], Option<Span>, Option<Span>),
+    wire: &[u8],
+    target: &[u8],
+    authority: Option<&[u8]>,
+) -> Result<(), parsing::Rejection<'static>> {
+    use websocket::app::Sink;
+    let (accept, origin, cookie) = admitted;
+    let handler = session.handler();
+    if let Err(error) = websocket::Response::upgrade_into(out, &accept) {
+        handler.failed(websocket::Error::Capacity(error));
+        return Err(parsing::Rejection::Failed(Failure::Output(
+            response::Error::ValueCapacity(error).into(),
+        )));
+    }
+    let (Some(authority), Ok(target)) = (authority, core::str::from_utf8(target)) else {
+        return Err(parsing::Rejection::Failed(Failure::BadRequest));
+    };
+    let Ok(authority) = core::str::from_utf8(authority) else {
+        return Err(parsing::Rejection::Failed(Failure::BadRequest));
+    };
+    let origin = match origin {
+        None => None,
+        Some(span) => {
+            // SAFETY: admission recorded this span in the unchanged full head.
+            Some(unsafe { core::slice::from_raw_parts(wire.as_ptr().add(span.start()), span.len()) })
+        }
+    };
+    let cookie = match cookie {
+        None => None,
+        Some(span) => {
+            // SAFETY: admission recorded this span in the unchanged full head.
+            Some(unsafe { core::slice::from_raw_parts(wire.as_ptr().add(span.start()), span.len()) })
+        }
+    };
+    if let Err(error) = handler.opening(websocket::Opening {
+        authority, target, origin, cookie,
+    }) {
+        handler.failed(error);
+        return Err(parsing::Rejection::Close(
+            sark_http::payload::fixed::Body::new(websocket::Response::FORBIDDEN),
+        ));
+    }
+    Ok(())
+}

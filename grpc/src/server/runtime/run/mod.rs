@@ -67,20 +67,18 @@ impl<'a, X> Service<'a, X> {
     }
 }
 
-impl<'a, X> app::Spec for Service<'a, X> {
+impl<'a, 'd, X> app::Spec<'d> for Service<'a, X> {
     type Failure = Failure;
     type Fields = section::Plan;
-    type Egress<'d> = bound::Unbounded;
+    type Egress = bound::Unbounded;
 
     fn layout(&self) -> app::Layout {
         self.bank.limits.layout()
     }
 }
 
-impl<R: decode::Full, X> Select<R> for Service<'_, X> {
+impl<X> sark_h2::server::task::service::Retention for Service<'_, X> {
     type Retention = o3::buffer::hold::limits::Bound;
-
-    const ENABLED: bool = true;
 
     fn try_retention(&self) -> Result<Self::Retention, o3::buffer::hold::limits::Error> {
         sark_h2::INGRESS_RETENTION.try_limit(self.bank.limits.layout().bytes())
@@ -89,6 +87,10 @@ impl<R: decode::Full, X> Select<R> for Service<'_, X> {
     fn retention(admitted: &Self::Retention) -> o3::buffer::hold::limits::Bound {
         *admitted
     }
+}
+
+impl<'d, R: decode::Full<'d>, X> Select<'d, R> for Service<'_, X> {
+    const ENABLED: bool = true;
 
     fn try_head(
         router: &R,
@@ -104,7 +106,7 @@ where
     X: policy::Dispatch<'d, O, Target = active::Entry<'a>>,
     X::Timer: drive::Mode<'d>,
     X::Storage<state::Store<'a, 'd, Handler<X::Call, X::State>, X::Timer>>:
-        state::storage::Storage<state::Store<'a, 'd, Handler<X::Call, X::State>, X::Timer>>,
+        state::storage::Storage<'a, 'd, Handler<X::Call, X::State>, X::Timer>,
 {
     type State = state::State<'a, X::Storage<Self::Selection>>;
     type Selection = state::Store<'a, 'd, Handler<X::Call, X::State>, X::Timer>;
@@ -113,28 +115,18 @@ where
 
     fn state(&self, cap: app::Capacity) -> Result<Self::State, Self::Build> {
         let active = self.bank.try_take(cap)?;
-        let storage = X::Storage::try_new(cap, |cap| {
-            state::Store::try_new(&self.bank.limits, cap, X::BUFFERED)
-        })?;
+        let storage = X::Storage::try_new(&self.bank.limits, cap, X::BUFFERED)?;
         Ok(state::State { storage, active })
     }
 
-    fn drive<H>(
+    fn drive<H: app::Exchange<'d, Self, E, O>, P: app::Diagnostic<Self::Failure, O>>(
         &mut self,
         state: &mut Self::State,
         conn: &mut Connection<'d, E>,
         turn: &mut app::Turn<'_, '_, '_, 'd, O>,
         egress: schedule::Egress,
-        context: &mut H,
-        protocol: impl FnMut(
-            &mut H,
-            &mut Connection<'d, E>,
-            &mut drain::Events<'_, 'd>,
-            Option<&Self::Selection>,
-        ) -> Result<Option<server::Event<Connection<'d, E>>>, conn::Error>,
-        notify: impl FnMut(&mut H, schedule::Wake<Key>),
-        finish: impl FnOnce(&mut H, &mut Connection<'d, E>),
-        mut report: impl FnMut(&mut H, app::Error<Self::Failure>),
+        http: &mut H,
+        report: &mut P,
     ) -> Result<drain::Progress, app::Error<Self::Failure>> {
         if matches!(egress, schedule::Egress::Released) {
             <Self as app::Application<'d, E, O>>::released(state);
@@ -142,13 +134,10 @@ where
         drive::Driver {
             exec: &mut self.exec,
             owner: turn.owner(),
-            context,
-            sink: move |context: &mut H, stream, error| {
-                report(context, Failure::from_output(stream, error))
-            },
+            report,
             limits: &self.bank.limits,
         }
-        .drain(state, conn, turn, protocol, notify, finish)
+        .drain(state, conn, turn, http)
     }
 
     /// Cancels every task before releasing any retained call payload.
@@ -235,7 +224,7 @@ where
     X: policy::Dispatch<'d, O, Target = active::Entry<'a>>,
     X::Timer: drive::Mode<'d>,
     X::Storage<state::Store<'a, 'd, Handler<X::Call, X::State>, X::Timer>>:
-        state::storage::Storage<state::Store<'a, 'd, Handler<X::Call, X::State>, X::Timer>>,
+        state::storage::Storage<'a, 'd, Handler<X::Call, X::State>, X::Timer>,
 {
     fn deadline(&self, state: &Self::State) -> Option<clock::Deadline<'d>> {
         let state = state.storage.get()?;
@@ -249,7 +238,7 @@ where
 }
 
 impl Failure {
-    fn from_output(stream: Key, error: egress::Error<conn::Error>) -> app::Error<Self> {
+    pub(in crate::server) fn from_output(stream: Key, error: egress::Error<conn::Error>) -> app::Error<Self> {
         match error {
             egress::Error::Write(error) => app::Error::Connection(error),
             egress::Error::Fault(cause) => app::Error::Application(Self::Output { stream, cause }),

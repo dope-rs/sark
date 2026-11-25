@@ -3,7 +3,7 @@ use std::{net::SocketAddr, time::Duration};
 use dope::core::{driver::route::Identity, io::Reclaimed};
 use dope_fiber::BlockOn as _;
 use sark_client::protocol::response::Event;
-use sark_fiber::client::Stream;
+use sark_client::{Stream, config::report};
 use sark_http::method::Method;
 
 use crate::common::client::{
@@ -33,6 +33,7 @@ pub fn try_run<R>(
     addr: SocketAddr,
     check: impl for<'d> FnOnce(Result<(Capture, Capture), Exchange<'d>>) -> R,
     report: impl FnMut(Reclaimed),
+    terminal: fn(&dyn std::fmt::Debug) -> !,
 ) -> Result<R, Error> {
     let config = flavor
         .try_config(addr)
@@ -68,6 +69,7 @@ pub fn try_run<R>(
                     Ok(check(result))
                 },
                 report,
+                terminal,
             )
             .map_err(Error::Fixed)?
             .map_err(Error::Step),
@@ -96,18 +98,20 @@ pub fn try_run<R>(
                     Ok(check(result))
                 },
                 report,
+                terminal,
             )
             .map_err(Error::Dynamic)?
             .map_err(Error::Step),
     }
 }
 
-fn try_capture<'app, 'e, 'b, 'c, 'd: 'app, R, B: ?Sized, ID: Identity>(
+fn try_capture<'app, 'd: 'app, R, B: ?Sized, ID: Identity, E: 'app>(
     runtime: &mut R,
-    stream: &mut Stream<'app, 'e, 'b, 'c, 'd, B, ID>,
+    stream: &mut Stream<'app, 'd, B, ID, E>,
 ) -> Result<Capture, Exchange<'d>>
 where
     R: dope_fiber::BlockOn<'d>,
+    report::Never: report::Policy<E, Detail<'app> = std::convert::Infallible>,
 {
     let mut capture = Capture::default();
     while let Some(event) = runtime

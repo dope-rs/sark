@@ -13,7 +13,9 @@ license.workspace = true
 sark-http.workspace = true
 dope.workspace = true
 dope-fiber.workspace = true
+dope-gen.workspace = true
 o3.workspace = true
+pin-project.workspace = true
 
 [dev-dependencies]
 dope-test.workspace = true

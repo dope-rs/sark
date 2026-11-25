@@ -1,6 +1,6 @@
 use std::{iter::FusedIterator, ops::ControlFlow};
 
-use o3::buffer::{bytes::scope, storage, write::Slice};
+use o3::buffer::{bytes::scope, resident, segments::Shape, storage, write::Slice};
 
 use crate::{
     owner::{handoff, handoff::stage},
@@ -12,6 +12,9 @@ pub(crate) use sealed::Sealed;
 
 /// Statically dispatched response payload.
 pub trait Body<'d>: Sized + Sealed {
+    type Bound: resident::bound::Bound + 'd;
+    type Selected<S, B>: Into<handoff::Selection<'d, S, B>>;
+
     #[doc(hidden)]
     const INLINE: bool = false;
 
@@ -31,7 +34,7 @@ pub trait Body<'d>: Sized + Sealed {
     fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
         self,
         slot: &handoff::Slot<'req, 'd, H, O>,
-    ) -> Result<handoff::Plan<'req, 'd, H::Selection, O>, owned::Error>;
+    ) -> Result<Self::Selected<H::Selection, O>, owned::Error>;
 
     #[doc(hidden)]
     fn try_resolve_into<
@@ -43,12 +46,15 @@ pub trait Body<'d>: Sized + Sealed {
         self,
         slot: &handoff::Slot<'req, 'd, H, O>,
         _: &mut Slice<'_, L>,
-    ) -> Result<ControlFlow<usize, handoff::Plan<'req, 'd, H::Selection, O>>, owned::Error> {
-        self.try_resolve(slot).map(ControlFlow::Continue)
+    ) -> Result<ControlFlow<usize, handoff::Selection<'d, H::Selection, O>>, owned::Error> {
+        Ok(ControlFlow::Continue(self.try_resolve(slot)?.into()))
     }
 }
 
 impl<'d> Body<'d> for [u8; 0] {
+    type Bound = resident::bound::AtMost<0>;
+    type Selected<S, B> = handoff::Selection<'d, S, B>;
+
     const INLINE: bool = true;
 
     fn len(&self) -> usize {
@@ -62,7 +68,7 @@ impl<'d> Body<'d> for [u8; 0] {
     fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
         self,
         slot: &handoff::Slot<'req, 'd, H, O>,
-    ) -> Result<handoff::Plan<'req, 'd, H::Selection, O>, owned::Error> {
+    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
         match self {
             [] => Ok(slot.clear()),
         }
@@ -73,6 +79,9 @@ impl<'d, T: AsRef<[u8]> + ?Sized> Body<'d> for &T
 where
     Self: Sealed,
 {
+    type Bound = resident::bound::Unbounded;
+    type Selected<S, B> = handoff::Selection<'d, S, B>;
+
     const INLINE: bool = true;
 
     fn len(&self) -> usize {
@@ -86,8 +95,8 @@ where
     fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
         self,
         slot: &handoff::Slot<'req, 'd, H, O>,
-    ) -> Result<handoff::Plan<'req, 'd, H::Selection, O>, owned::Error> {
-        handoff::Plan::try_borrow(slot, self.as_ref())
+    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
+        handoff::Selection::try_borrow(slot, self.as_ref())
     }
 
     fn try_resolve_into<
@@ -99,12 +108,15 @@ where
         self,
         slot: &handoff::Slot<'req, 'd, H, O>,
         out: &mut Slice<'_, L>,
-    ) -> Result<ControlFlow<usize, handoff::Plan<'req, 'd, H::Selection, O>>, owned::Error> {
-        handoff::Plan::try_borrow_into(slot, self.as_ref(), out)
+    ) -> Result<ControlFlow<usize, handoff::Selection<'d, H::Selection, O>>, owned::Error> {
+        handoff::Selection::try_borrow_into(slot, self.as_ref(), out)
     }
 }
 
 impl<'d> Body<'d> for Vec<u8> {
+    type Bound = resident::bound::Unbounded;
+    type Selected<S, B> = Vec<u8>;
+
     const INLINE: bool = true;
 
     fn len(&self) -> usize {
@@ -117,13 +129,19 @@ impl<'d> Body<'d> for Vec<u8> {
 
     fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
         self,
-        slot: &handoff::Slot<'req, 'd, H, O>,
-    ) -> Result<handoff::Plan<'req, 'd, H::Selection, O>, owned::Error> {
-        Ok(slot.owned(self))
+        _: &handoff::Slot<'req, 'd, H, O>,
+    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
+        match self.len() {
+            0 => Ok(Self::new()),
+            _ => Ok(self),
+        }
     }
 }
 
 impl<'d> Body<'d> for String {
+    type Bound = resident::bound::Unbounded;
+    type Selected<S, B> = Vec<u8>;
+
     const INLINE: bool = true;
 
     fn len(&self) -> usize {
@@ -137,12 +155,15 @@ impl<'d> Body<'d> for String {
     fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
         self,
         slot: &handoff::Slot<'req, 'd, H, O>,
-    ) -> Result<handoff::Plan<'req, 'd, H::Selection, O>, owned::Error> {
-        Ok(slot.owned(self.into_bytes()))
+    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
+        self.into_bytes().try_resolve(slot)
     }
 }
 
 impl<'d> Body<'d> for storage::Owned {
+    type Bound = resident::bound::Unbounded;
+    type Selected<S, B> = handoff::Selection<'d, S, B>;
+
     fn len(&self) -> usize {
         self.as_ref().len()
     }
@@ -154,12 +175,15 @@ impl<'d> Body<'d> for storage::Owned {
     fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
         self,
         slot: &handoff::Slot<'req, 'd, H, O>,
-    ) -> Result<handoff::Plan<'req, 'd, H::Selection, O>, owned::Error> {
+    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
         Ok(slot.shared(self.freeze()))
     }
 }
 
 impl<'d> Body<'d> for storage::Shared {
+    type Bound = resident::bound::Unbounded;
+    type Selected<S, B> = handoff::Selection<'d, S, B>;
+
     fn len(&self) -> usize {
         self.as_ref().len()
     }
@@ -171,7 +195,51 @@ impl<'d> Body<'d> for storage::Shared {
     fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
         self,
         slot: &handoff::Slot<'req, 'd, H, O>,
-    ) -> Result<handoff::Plan<'req, 'd, H::Selection, O>, owned::Error> {
+    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
         Ok(slot.shared(self))
+    }
+}
+
+impl<'d> Body<'d> for resident::Shared<'d> {
+    type Bound = resident::bound::Unbounded;
+    type Selected<S, B> = handoff::Selection<'d, S, B>;
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn as_slice(&self) -> Option<&[u8]> {
+        Some(self.as_slice())
+    }
+
+    fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
+        self,
+        slot: &handoff::Slot<'req, 'd, H, O>,
+    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
+        Ok(slot.segmented(Shape::from(self)))
+    }
+}
+
+impl<'d> Body<'d> for Shape<resident::Shared<'d>> {
+    type Bound = resident::bound::Unbounded;
+    type Selected<S, B> = handoff::Selection<'d, S, B>;
+
+    fn len(&self) -> usize {
+        Shape::len(self)
+    }
+
+    fn as_slice(&self) -> Option<&[u8]> {
+        self.contiguous()
+    }
+
+    fn segments(&self) -> impl ExactSizeIterator<Item = &[u8]> + FusedIterator {
+        Shape::segments(self)
+    }
+
+    fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
+        self,
+        slot: &handoff::Slot<'req, 'd, H, O>,
+    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
+        Ok(slot.segmented(self))
     }
 }

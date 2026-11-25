@@ -1,233 +1,356 @@
-use core::{fmt, marker, num::NonZero};
+use core::{convert::Infallible, num::NonZero, ops::ControlFlow};
 
-use o3::mem::Rejected;
-use sark_http::{
-    owner::handoff::{
-        self,
-        input::{Borrowed, Bound},
-    },
-    payload::owned,
-    request::body,
-};
+use o3::{buffer::{resident, segments::{self, Shape}}, mem::{slot, Rejected}};
+use sark_http::request::body;
 
 pub mod admit;
+pub mod ascii_u64;
 pub mod buffered;
 pub mod credit;
 pub mod flow;
 pub mod ingress;
-pub mod input;
+pub mod receive;
 pub mod stream;
+
+pub use ascii_u64::AsciiU64;
 
 pub const DEFAULT_MAX_REQUEST_CHUNKS: usize = 4 * 1024;
 pub const DEFAULT_MAX_CONNECTION_CHUNKS: usize = 16 * 1024;
 pub const DEFAULT_BUILD_STEP_BUDGET: NonZero<usize> =
     NonZero::<usize>::MIN.saturating_add(4 * 1024 - 1);
 
-/// Projection keeps the exact final owner or returns the original source on rejection.
-pub type Projection<T, O, Source> = Result<(T, O), Rejected<Source, body::Error>>;
+pub trait Fragments {
+    const READ: bool;
+    fn push(&mut self, bytes: &[u8]);
+}
 
-pub trait Project: Sized {
-    type View<'req, 'd>: Into<body::Ref<'req, 'd>> + Copy
-    where
-        'd: 'req;
+impl Fragments for () {
+    const READ: bool = false;
+    fn push(&mut self, _: &[u8]) {}
+}
+
+impl<T: o3::buffer::raw::Segment> Fragments for o3::buffer::segments::Shape<T> {
+    const READ: bool = false;
+    fn push(&mut self, _: &[u8]) {}
+}
+
+pub trait Policy {
+    type Decoder: Default + Fragments;
+    type State<'d>: Fragments;
+    type Stored<'d>: sark_http::request::body::Source<'d> + 'd;
+    type Owned<'d, S: sark_http::request::body::Source<'d>>;
+    type Borrowed<'d, S: sark_http::request::body::Source<'d>>;
+    type Ready<'body, 'd> where 'd: 'body;
+    type Received<'d>;
+    type Receiving<'d, D: receive::Data<'d>>:
+        receive::raw::Receive<'d, D, Output = Self::Received<'d>>;
 
     const RETENTION: admit::Retention;
 
-    fn empty<'req, 'd: 'req>() -> Scoped<'req, 'd, Self>;
+    fn store<'d>(
+        decoder: Self::Decoder,
+        source: o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>,
+    ) -> Self::State<'d>;
 
-    fn try_project<'a, 'd, S, V, T>(
-        body: &'a mut Body<S>,
-        value: V,
-        project: impl for<'view> FnOnce(Scoped<'view, 'd, Self, V>) -> T,
-    ) -> Result<T, Rejected<V, body::Error>>
-    where
-        S: body::Source<'d>,
-        'd: 'a,
-    {
-        let input = body.input();
-        Self::try_input(input, value, |scope| {
-            let (value, body) = scope.into_parts();
-            project(Scoped::new(body.value, value))
-        })
-        .map(|(output, ())| output)
-        .map_err(|failure| {
-            let ((_, value), error) = failure.into_parts();
-            Rejected::new(value, error)
-        })
-    }
+    fn into_parts<'d>(state: Self::State<'d>) -> (Self::Decoder, Self::Stored<'d>);
+    fn state_body<'a, 'd: 'a>(state: &'a Self::State<'d>) -> sark_http::request::body::Ref<'a, 'd>;
 
-    /// Projects one affine source and returns its exact final owner.
-    fn try_input<'d, I, V, T>(
-        input: Input<I>,
-        value: V,
-        project: impl for<'view> FnOnce(
-            Scoped<'view, 'd, Self, V, handoff::Slot<'view, 'd, (), Bound<'view, 'd, I::Proof>>>,
-        ) -> T,
-    ) -> Projection<T, I::Owner, (Input<I>, V)>
-    where
-        I: handoff::Project<'d>;
+    fn append<'d>(
+        state: &mut Self::State<'d>,
+        source: o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>,
+    ) -> Result<(), o3::mem::Rejected<
+        o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>,
+        o3::buffer::segments::assembly::Error,
+    >>;
+
+    fn complete<'d, S: sark_http::request::body::Source<'d>>(
+        decoder: Self::Decoder,
+        source: Body<S>,
+    ) -> Result<
+        core::ops::ControlFlow<Self::Owned<'d, S>, Self::Borrowed<'d, S>>,
+        o3::mem::Rejected<Body<S>, sark_http::request::body::Error>,
+    >;
+
+    fn borrowed<'a, 'd: 'a, S: sark_http::request::body::Source<'d> + 'a>(
+        value: &'a Self::Borrowed<'d, S>,
+    ) -> Self::Ready<'a, 'd>;
+
+    fn owned<'a, 'd: 'a, S: sark_http::request::body::Source<'d> + 'a>(
+        value: &'a Self::Owned<'d, S>,
+    ) -> Self::Ready<'a, 'd>;
+
+    fn owned_body<'a, 'd: 'a, S: sark_http::request::body::Source<'d> + 'a>(
+        value: &'a Self::Owned<'d, S>,
+    ) -> sark_http::request::body::Ref<'a, 'd>;
+
+    fn into_body<'d, S: sark_http::request::body::Source<'d>>(
+        value: Self::Owned<'d, S>,
+    ) -> crate::manifold::Content<'d>;
+
+    fn received<'d>(
+        input: Self::Received<'d>,
+    ) -> Result<
+        core::ops::ControlFlow<
+            Self::Owned<'d, Self::Stored<'d>>,
+            Self::Borrowed<'d, Self::Stored<'d>>,
+        >,
+        o3::mem::Rejected<Self::Received<'d>, sark_http::request::body::Error>,
+    >;
+
+    fn empty_at<'a, 'd: 'a>(origin: &'a [u8]) -> Self::Ready<'a, 'd>;
+    fn empty<'d>(done: admit::Track<admit::Finished>) -> Result<Self::Received<'d>, Error>;
 }
 
 pub enum Contiguous {}
-
-impl Project for Contiguous {
-    type View<'req, 'd>
-        = body::View<'req, 'd>
-    where
-        'd: 'req;
-
-    const RETENTION: admit::Retention = admit::Retention::Retained;
-
-    fn empty<'req, 'd: 'req>() -> Scoped<'req, 'd, Self> {
-        Scoped::<Self>::new(body::View::Slice(&[]), ())
-    }
-
-    fn try_input<'d, I, V, T>(
-        input: Input<I>,
-        value: V,
-        project: impl for<'view> FnOnce(
-            Scoped<'view, 'd, Self, V, handoff::Slot<'view, 'd, (), Bound<'view, 'd, I::Proof>>>,
-        ) -> T,
-    ) -> Projection<T, I::Owner, (Input<I>, V)>
-    where
-        I: handoff::Project<'d>,
-    {
-        let Input { source, len } = input;
-        source
-            .contiguous(value, |value, view, source| {
-                project(Scoped::from_source(view, value, source))
-            })
-            .map_err(|(source, value, error)| Rejected::new((Input { source, len }, value), error))
-    }
-}
-
 pub enum Discarded {}
-
-impl Project for Discarded {
-    type View<'req, 'd>
-        = Len
-    where
-        'd: 'req;
-
-    const RETENTION: admit::Retention = admit::Retention::Discarded;
-
-    fn empty<'req, 'd: 'req>() -> Scoped<'req, 'd, Self> {
-        Scoped::<Self>::new(Len(0), ())
-    }
-
-    fn try_input<'d, I, V, T>(
-        input: Input<I>,
-        value: V,
-        project: impl for<'view> FnOnce(
-            Scoped<'view, 'd, Self, V, handoff::Slot<'view, 'd, (), Bound<'view, 'd, I::Proof>>>,
-        ) -> T,
-    ) -> Projection<T, I::Owner, (Input<I>, V)>
-    where
-        I: handoff::Project<'d>,
-    {
-        let Input { source, len } = input;
-        Ok(source.discarded(value, |value, source| {
-            project(Scoped::from_source(Len(len), value, source))
-        }))
-    }
-}
-
 pub enum Segmented {}
 
-impl Project for Segmented {
-    type View<'req, 'd>
-        = body::Ref<'req, 'd>
-    where
-        'd: 'req;
+impl Policy for Contiguous {
+    type Decoder = ();
+    type State<'d> = Shape<resident::Shared<'d>>;
+    type Stored<'d> = Shape<resident::Shared<'d>>;
+    type Owned<'d, S: body::Source<'d>> = S::Contiguous;
+    type Borrowed<'d, S: body::Source<'d>> = S::Slice;
+    type Ready<'a, 'd> = body::View<'a, 'd> where 'd: 'a;
+    type Received<'d> = Body<Shape<resident::Shared<'d>>>;
+    type Receiving<'d, D: receive::Data<'d>> = buffered::State<D::Storage>;
 
     const RETENTION: admit::Retention = admit::Retention::Retained;
 
-    fn empty<'req, 'd: 'req>() -> Scoped<'req, 'd, Self> {
-        Scoped::<Self>::new(body::Ref::from_slice(&[]), ())
+    fn store<'d>((): (), source: Shape<resident::Shared<'d>>) -> Self::State<'d> {
+        source
     }
 
-    fn try_input<'d, I, V, T>(
-        input: Input<I>,
-        value: V,
-        project: impl for<'view> FnOnce(
-            Scoped<'view, 'd, Self, V, handoff::Slot<'view, 'd, (), Bound<'view, 'd, I::Proof>>>,
-        ) -> T,
-    ) -> Projection<T, I::Owner, (Input<I>, V)>
-    where
-        I: handoff::Project<'d>,
-    {
-        Ok(input.source.segmented(value, |value, view, source| {
-            project(Scoped::from_source(view, value, source))
-        }))
+    fn into_parts<'d>(state: Self::State<'d>) -> ((), Self::Stored<'d>) {
+        ((), state)
+    }
+
+    fn state_body<'a, 'd: 'a>(state: &'a Self::State<'d>) -> body::Ref<'a, 'd> {
+        body::Ref::from(state)
+    }
+
+    fn append<'d>(
+        state: &mut Self::State<'d>,
+        source: Shape<resident::Shared<'d>>,
+    ) -> Result<(), Rejected<Shape<resident::Shared<'d>>, segments::assembly::Error>> {
+        state.try_append(source)
+    }
+
+    fn complete<'d, S: body::Source<'d>>(
+        (): (), input: Body<S>,
+    ) -> Result<ControlFlow<Self::Owned<'d, S>, Self::Borrowed<'d, S>>, Rejected<Body<S>, body::Error>> {
+        let Body { source, len } = input;
+        source.try_contiguous().map_err(|failure| {
+            let (source, error) = failure.into_parts();
+            Rejected::new(Body { source, len }, error)
+        })
+    }
+
+    fn borrowed<'a, 'd: 'a, S: body::Source<'d> + 'a>(
+        value: &'a Self::Borrowed<'d, S>,
+    ) -> Self::Ready<'a, 'd> {
+        S::slice(value)
+    }
+
+    fn owned<'a, 'd: 'a, S: body::Source<'d> + 'a>(
+        value: &'a Self::Owned<'d, S>,
+    ) -> Self::Ready<'a, 'd> {
+        S::contiguous(value)
+    }
+
+    fn owned_body<'a, 'd: 'a, S: body::Source<'d> + 'a>(
+        value: &'a Self::Owned<'d, S>,
+    ) -> body::Ref<'a, 'd> {
+        S::contiguous(value).into()
+    }
+
+    fn into_body<'d, S: body::Source<'d>>(value: Self::Owned<'d, S>) -> crate::manifold::Content<'d> {
+        crate::manifold::Content::Left(crate::manifold::Bytes::Retained(S::into_contiguous(value)))
+    }
+
+    fn received<'d>(
+        input: Self::Received<'d>,
+    ) -> Result<
+        ControlFlow<Self::Owned<'d, Self::Stored<'d>>, Self::Borrowed<'d, Self::Stored<'d>>>,
+        Rejected<Self::Received<'d>, body::Error>,
+    > {
+        Self::complete((), input)
+    }
+
+    fn empty_at<'a, 'd: 'a>(origin: &'a [u8]) -> Self::Ready<'a, 'd> {
+        body::View::Slice(&origin[..0])
+    }
+
+    fn empty<'d>(done: admit::Track<admit::Finished>) -> Result<Self::Received<'d>, Error> {
+        Body::try_new(done, Shape::Empty).map_err(|failure| failure.discard())
     }
 }
+impl Policy for Segmented {
+    type Decoder = ();
+    type State<'d> = Shape<resident::Shared<'d>>;
+    type Stored<'d> = Shape<resident::Shared<'d>>;
+    type Owned<'d, S: body::Source<'d>> = S::Owned;
+    type Borrowed<'d, S: body::Source<'d>> = S::Borrowed;
+    type Ready<'a, 'd> = body::Ref<'a, 'd> where 'd: 'a;
+    type Received<'d> = Body<Shape<resident::Shared<'d>>>;
+    type Receiving<'d, D: receive::Data<'d>> = buffered::State<D::Storage>;
 
-/// Projection coupled to its storage lifetime and the owned call context.
-///
-#[repr(C)]
-pub struct Scoped<'req, 'd: 'req, P: Project, V: 'req = (), Q = ()> {
-    value: P::View<'req, 'd>,
-    context: V,
-    source: Q,
-    proof: marker::PhantomData<(&'req &'d (), &'req V)>,
-}
+    const RETENTION: admit::Retention = admit::Retention::Retained;
 
-impl<'req, 'd: 'req, P: Project, V: 'req> Scoped<'req, 'd, P, V> {
-    const fn new(value: P::View<'req, 'd>, context: V) -> Self {
-        Self::from_source(value, context, ())
+    fn store<'d>((): (), source: Shape<resident::Shared<'d>>) -> Self::State<'d> {
+        source
     }
-}
 
-impl<'req, 'd: 'req, P: Project, V: 'req, Q> Scoped<'req, 'd, P, V, Q> {
-    const fn from_source(value: P::View<'req, 'd>, context: V, source: Q) -> Self {
-        Self {
-            value,
-            context,
-            source,
-            proof: marker::PhantomData,
+    fn into_parts<'d>(state: Self::State<'d>) -> ((), Self::Stored<'d>) {
+        ((), state)
+    }
+
+    fn state_body<'a, 'd: 'a>(state: &'a Self::State<'d>) -> body::Ref<'a, 'd> {
+        body::Ref::from(state)
+    }
+
+    fn append<'d>(
+        state: &mut Self::State<'d>,
+        source: Shape<resident::Shared<'d>>,
+    ) -> Result<(), Rejected<Shape<resident::Shared<'d>>, segments::assembly::Error>> {
+        state.try_append(source)
+    }
+
+    fn complete<'d, S: body::Source<'d>>(
+        (): (), input: Body<S>,
+    ) -> Result<ControlFlow<Self::Owned<'d, S>, Self::Borrowed<'d, S>>, Rejected<Body<S>, body::Error>> {
+        Ok(input.source.into_segments())
+    }
+
+    fn borrowed<'a, 'd: 'a, S: body::Source<'d> + 'a>(
+        value: &'a Self::Borrowed<'d, S>,
+    ) -> Self::Ready<'a, 'd> {
+        body::Source::body(value)
+    }
+
+    fn owned<'a, 'd: 'a, S: body::Source<'d> + 'a>(
+        value: &'a Self::Owned<'d, S>,
+    ) -> Self::Ready<'a, 'd> {
+        body::Source::body(value)
+    }
+
+    fn owned_body<'a, 'd: 'a, S: body::Source<'d> + 'a>(
+        value: &'a Self::Owned<'d, S>,
+    ) -> body::Ref<'a, 'd> {
+        body::Source::body(value)
+    }
+
+    fn into_body<'d, S: body::Source<'d>>(value: Self::Owned<'d, S>) -> crate::manifold::Content<'d> {
+        match S::into_owned(value) {
+            Shape::Empty => crate::manifold::Content::Left(crate::manifold::Bytes::Fixed(
+                sark_http::payload::fixed::Body::new(&[]),
+            )),
+            Shape::One(owner) => crate::manifold::Content::Left(
+                crate::manifold::Bytes::Retained(owner.into_storage()),
+            ),
+            Shape::Many(owner) => crate::manifold::Content::Right(owner.into()),
         }
     }
 
-    pub fn into_parts(self) -> (V, Scoped<'req, 'd, P>) {
-        (self.context, Scoped::new(self.value, ()))
+    fn received<'d>(
+        input: Self::Received<'d>,
+    ) -> Result<
+        ControlFlow<Self::Owned<'d, Self::Stored<'d>>, Self::Borrowed<'d, Self::Stored<'d>>>,
+        Rejected<Self::Received<'d>, body::Error>,
+    > {
+        Self::complete((), input)
     }
 
-    pub fn into_source(self) -> (V, Scoped<'req, 'd, P>, Q) {
-        (self.context, Scoped::new(self.value, ()), self.source)
+    fn empty_at<'a, 'd: 'a>(origin: &'a [u8]) -> Self::Ready<'a, 'd> {
+        body::Ref::from_slice(&origin[..0])
+    }
+
+    fn empty<'d>(done: admit::Track<admit::Finished>) -> Result<Self::Received<'d>, Error> {
+        Body::try_new(done, Shape::Empty).map_err(|failure| failure.discard())
     }
 }
+impl Policy for Discarded {
+    type Decoder = ();
+    type State<'d> = ();
+    type Stored<'d> = ();
+    type Owned<'d, S: body::Source<'d>> = Infallible;
+    type Borrowed<'d, S: body::Source<'d>> = Len;
+    type Ready<'a, 'd> = Len where 'd: 'a;
+    type Received<'d> = Body<()>;
+    type Receiving<'d, D: receive::Data<'d>> = admit::Track<crate::manifold::stream::Boundary>;
 
-impl<'req, 'd: 'req, P: Project> Scoped<'req, 'd, P> {
-    pub fn into_inner(self) -> P::View<'req, 'd> {
-        self.value
+    const RETENTION: admit::Retention = admit::Retention::Discarded;
+
+    fn store<'d>((): (), source: Shape<resident::Shared<'d>>) -> Self::State<'d> {
+        drop(source);
     }
 
-    pub fn body(&self) -> body::Ref<'req, 'd> {
-        self.value.into()
+    fn into_parts<'d>(state: Self::State<'d>) -> ((), Self::Stored<'d>) {
+        ((), state)
+    }
+
+    fn state_body<'a, 'd: 'a>(state: &'a Self::State<'d>) -> body::Ref<'a, 'd> {
+        let () = state;
+        body::Ref::discarded(0)
+    }
+
+    fn append<'d>(
+        state: &mut Self::State<'d>,
+        source: Shape<resident::Shared<'d>>,
+    ) -> Result<(), Rejected<Shape<resident::Shared<'d>>, segments::assembly::Error>> {
+        let () = state;
+        drop(source);
+        Ok(())
+    }
+
+    fn complete<'d, S: body::Source<'d>>(
+        (): (), input: Body<S>,
+    ) -> Result<ControlFlow<Self::Owned<'d, S>, Self::Borrowed<'d, S>>, Rejected<Body<S>, body::Error>> {
+        let Body { source, len } = input;
+        drop(source);
+        Ok(ControlFlow::Continue(Len(len)))
+    }
+
+    fn borrowed<'a, 'd: 'a, S: body::Source<'d> + 'a>(
+        value: &'a Self::Borrowed<'d, S>,
+    ) -> Self::Ready<'a, 'd> {
+        *value
+    }
+
+    fn owned<'a, 'd: 'a, S: body::Source<'d> + 'a>(
+        value: &'a Self::Owned<'d, S>,
+    ) -> Self::Ready<'a, 'd> {
+        match *value {}
+    }
+
+    fn owned_body<'a, 'd: 'a, S: body::Source<'d> + 'a>(
+        value: &'a Self::Owned<'d, S>,
+    ) -> body::Ref<'a, 'd> {
+        match *value {}
+    }
+
+    fn into_body<'d, S: body::Source<'d>>(value: Self::Owned<'d, S>) -> crate::manifold::Content<'d> {
+        match value {}
+    }
+
+    fn received<'d>(
+        input: Self::Received<'d>,
+    ) -> Result<
+        ControlFlow<Self::Owned<'d, Self::Stored<'d>>, Self::Borrowed<'d, Self::Stored<'d>>>,
+        Rejected<Self::Received<'d>, body::Error>,
+    > {
+        Self::complete((), input)
+    }
+
+    fn empty_at<'a, 'd: 'a>(origin: &'a [u8]) -> Self::Ready<'a, 'd> {
+        let _ = origin;
+        Len(0)
+    }
+
+    fn empty<'d>(done: admit::Track<admit::Finished>) -> Result<Self::Received<'d>, Error> {
+        Body::try_new(done, ()).map_err(|failure| failure.discard())
     }
 }
-
-const _: () = {
-    use core::mem::{align_of, size_of};
-
-    assert!(size_of::<Scoped<'static, 'static, Discarded>>() == size_of::<Len>());
-    assert!(
-        size_of::<Scoped<'static, 'static, Contiguous>>()
-            == size_of::<body::View<'static, 'static>>()
-    );
-    assert!(
-        size_of::<Option<Scoped<'static, 'static, Contiguous>>>()
-            == size_of::<body::View<'static, 'static>>()
-    );
-    assert!(
-        size_of::<Scoped<'static, 'static, Segmented>>()
-            == size_of::<body::Ref<'static, 'static>>()
-    );
-    assert!(
-        align_of::<Scoped<'static, 'static, Segmented>>()
-            == align_of::<body::Ref<'static, 'static>>()
-    );
-};
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -255,13 +378,9 @@ impl<S> Body<S> {
         S: body::Source<'d>,
     {
         let len = proof.len();
-        let seen = source.body().into().len();
-        let valid = match proof.retention() {
-            admit::Retention::Discarded => seen == 0,
-            admit::Retention::Retained => seen == len,
-        };
-        if !valid {
-            return Err(Rejected::new((proof, source), Error::SegmentMismatch));
+        let seen = source.body().len();
+        if let Err(error) = proof.try_storage(seen) {
+            return Err(Rejected::new((proof, source), error));
         }
         Ok(Self { source, len })
     }
@@ -278,97 +397,20 @@ impl<S> Body<S> {
         self.source
     }
 
-    pub fn input(&mut self) -> Input<Borrowed<'_, S>> {
-        Input {
-            source: Borrowed::new(&mut self.source),
-            len: self.len,
-        }
-    }
-}
-
-/// One consumed projection choice retaining the completed logical body length.
-pub struct Input<I> {
-    pub(crate) source: I,
-    pub(crate) len: usize,
-}
-
-impl<'d> Body<owned::Segments<'d>> {
-    pub fn into_body(self) -> owned::Segments<'d> {
-        self.source
-    }
-
-    #[doc(hidden)]
-    pub fn into_parts(self) -> (owned::Segments<'d>, usize) {
+    pub fn into_parts(self) -> (S, usize) {
         (self.source, self.len)
     }
 }
 
 const _: () = assert!(core::mem::size_of::<Len>() == core::mem::size_of::<usize>());
 
-/// Linear successor of one cooperative construction turn.
-pub enum Step<B, O, E> {
-    NeedInput {
-        build: B,
-        released: credit::Amount,
-    },
-    Pending {
-        build: B,
-        released: credit::Amount,
-    },
-    Ready {
-        output: O,
-        released: credit::Amount,
-    },
-    Failed {
-        build: B,
-        error: E,
-        released: credit::Amount,
-    },
+pub enum Step<P, E> {
+    NeedInput { released: credit::Amount },
+    Pending { released: credit::Amount },
+    Ready { output: P, released: credit::Amount },
+    Failed { error: E, released: credit::Amount },
 }
 
-impl<B, O, E> Step<B, O, E> {
-    pub fn map<C, T, F>(
-        self,
-        build: impl FnOnce(B) -> C,
-        output: impl FnOnce(O) -> T,
-        error: impl FnOnce(E) -> F,
-    ) -> Step<C, T, F> {
-        match self {
-            Self::NeedInput {
-                build: next,
-                released,
-            } => Step::NeedInput {
-                build: build(next),
-                released,
-            },
-            Self::Pending {
-                build: next,
-                released,
-            } => Step::Pending {
-                build: build(next),
-                released,
-            },
-            Self::Ready {
-                output: value,
-                released,
-            } => Step::Ready {
-                output: output(value),
-                released,
-            },
-            Self::Failed {
-                build: next,
-                error: cause,
-                released,
-            } => Step::Failed {
-                build: build(next),
-                error: error(cause),
-                released,
-            },
-        }
-    }
-}
-
-/// Result of one scheduled cooperative build turn.
 pub enum BuildOutcome<K, B, E> {
     Idle,
     Pending,
@@ -376,56 +418,61 @@ pub enum BuildOutcome<K, B, E> {
     Failed { key: K, error: E },
 }
 
-/// Builder ownership after one retained segment transfer attempt.
-pub enum Transfer<B, E> {
-    Accepted(B),
-    Rejected { build: B, error: E },
-}
+#[repr(transparent)]
+pub struct Ready<T, const ADMITTED: bool = false>(pub(in crate::body) T);
 
-impl<B, E> Transfer<B, E> {
-    /// Moves the successor builder while preserving the exact failure.
-    pub fn map<C>(self, map: impl FnOnce(B) -> C) -> Transfer<C, E> {
-        match self {
-            Self::Accepted(build) => Transfer::Accepted(map(build)),
-            Self::Rejected { build, error } => Transfer::Rejected {
-                build: map(build),
-                error,
-            },
-        }
-    }
-
-    pub fn map_err<F>(self, map: impl FnOnce(E) -> F) -> Transfer<B, F> {
-        match self {
-            Self::Accepted(build) => Transfer::Accepted(build),
-            Self::Rejected { build, error } => Transfer::Rejected {
-                build,
-                error: map(error),
-            },
-        }
-    }
-}
-
-/// Route-erased cooperative request builder.
 pub trait Build<'d>: Sized {
     type Output;
-    type StepError: fmt::Debug;
+    type StepError: core::fmt::Debug;
 
-    fn finish_input(self, len: usize) -> Self;
+    fn reject(error: Self::StepError) -> crate::route::Reject;
 
-    fn step(self, budget: NonZero<usize>) -> Step<Self, Self::Output, Self::StepError>;
-}
+    fn max_body(&self) -> usize;
+    fn try_discard(&mut self, bytes: usize) -> Result<(), Error>;
+    fn try_end(&mut self) -> Result<(), Error>;
+    fn try_exact(&mut self, len: usize) -> Result<(), Error>;
 
-/// Capability to accept retained logical payload segments.
-pub trait Push<'d>: Build<'d> {
-    type Error;
+    fn try_step<'a, O: credit::Origin, E: credit::Evidence>(
+        loan: credit::Loan<&'a mut Self, O>,
+        ledger: &mut credit::raw::Ledger<'_, O>,
+        event: &mut E,
+        budget: NonZero<usize>,
+    ) -> stream::Drive<credit::Loan<&'a mut Self, O>, Self::StepError>;
 
-    /// Borrows the exact local failure without consuming retained input.
-    fn observe<C: Copy, S: Copy, O: crate::life::Observer<C, S>>(
-        error: &Self::Error,
-        observer: &mut O,
+    fn try_admit<'a, O: credit::Origin, E: credit::Evidence>(
+        ready: Ready<credit::Loan<&'a mut Self, O>>,
+        ledger: &mut credit::raw::Ledger<'_, O>,
+        event: E,
+    ) -> Result<Ready<&'a mut Self, true>, (credit::Loan<&'a mut Self, O>, E, Error)>;
+
+    fn into_output(ready: Ready<slot::Occupied<'_, Self>, true>) -> Self::Output;
+    fn drop_ready(ready: Ready<slot::Occupied<'_, Self>, true>);
+
+    fn cancel<O: credit::Origin, E: credit::Evidence>(
+        loan: credit::Loan<slot::Occupied<'_, Self>, O>,
+        event: E,
     );
 
-    fn push(self, part: owned::Segment<'d>) -> Transfer<Self, Self::Error>;
+    fn abandon<O: credit::Origin, E: credit::Evidence>(
+        loan: credit::Loan<slot::Occupied<'_, Self>, O>,
+        ledger: &mut credit::raw::Ledger<'_, O>,
+        event: E,
+    ) -> Result<(), credit::Error>;
+}
+
+pub trait Push<'d, D>: Build<'d> {
+    type Error;
+
+    fn reject_push(error: Self::Error) -> crate::route::Reject;
+
+    fn try_push<O: credit::Origin, E: credit::Evidence>(
+        loan: &mut credit::Loan<&mut Self, O>,
+        ledger: &mut credit::raw::Ledger<'_, O>,
+        event: &mut E,
+        input: D,
+        rmax: credit::Limits,
+        cmax: credit::Limits,
+    ) -> stream::Push<D, Self::Error>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

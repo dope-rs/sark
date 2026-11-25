@@ -1,6 +1,5 @@
 use o3::depot::queue::ring;
 use sark_core::manifold::stream::Boundary;
-use sark_http::payload::response::Body as _;
 
 use crate::conn::{
     self,
@@ -43,7 +42,8 @@ impl<'a, 'd, S, B> Discard<'a, 'd, S, B> {
             if event.stream_id() != Some(token)
                 || INPUT
                     && (matches!(event, Event::Stopped { .. })
-                        || event.is_detached() != (origin == Origin::Wire))
+                        || matches!(event, Event::Reset { origin: Origin::Wire, .. })
+                            != (origin == Origin::Wire))
             {
                 vacant.push_back(event);
                 continue;

@@ -1,16 +1,16 @@
-use std::{convert::Infallible, fmt, mem, pin};
+use std::{fmt, mem, pin};
 
 use app::step;
 use dope_core::driver;
 use driver::schedule::{app, ready};
 use ready::task::owner;
 use request::admit;
-use sark_http::{payload::owned, request::Id};
+use o3::buffer::{resident, segments::Shape};
 
 use crate::{
     body::Body,
     decode,
-    decode::{dispatch, exec, request},
+    decode::{exec, request},
     duplex,
     manifold::task::{self, Target, response},
     route,
@@ -19,7 +19,7 @@ use crate::{
 /// Binds generated task storage to one driver domain.
 pub trait Bind<'d>: Sized
 where
-    <Self::Runtime as decode::Decode>::Egress<'d>: 'd,
+    <Self::Runtime as decode::Decode<'d>>::Egress: 'd,
 {
     type Target: Target + 'd;
     type Runtime: Runtime<'d, Target = Self::Target>;
@@ -53,20 +53,36 @@ pub trait Handoff<'d, T: Target, F: response::Completion<'d>>: Sized {
 
     /// Transfers the target's sole fixed response after releasing its runtime slot and quota.
     /// This is mutually exclusive with `ready(Event::Head)` for the same target.
-    fn complete(self, target: T, output: F) -> Self::Ready;
+    fn complete(self, target: T, id: sark_http::request::Id<'d>, output: F) -> Self::Ready;
 
-    fn ready<E: fmt::Debug>(self, target: T, event: response::Event<'d, E>) -> Self::Ready;
+    fn head(self, target: T) -> Self::Ready;
+
+    fn chunk<E: fmt::Debug>(
+        self,
+        target: T,
+        item: Result<sark_http::payload::response::dispatch::chunk::Chunk<'d>, E>,
+    ) -> Self::Ready;
+
+    fn end(self, target: T) -> Self::Ready;
 }
 
 /// Allocation-free task execution selected independently of the protocol.
 pub trait Runtime<'d>:
-    decode::Decode<Head: request::Head<Start: admit::Start<Self>>, Egress<'d>: 'd>
+    decode::Decode<'d, 
+        Head: request::Head<'d, Start: admit::Start<'d, Self>>,
+        Prepared: request::Prepared<'d, Family: crate::decode::state::Family<
+            'd, Self::Prepared, Native = Self::Build, PushError = Self::PushError,
+        >>,
+        Egress: 'd,
+    >
     + duplex::Application<'d>
     + Sized
 {
     type Task;
     type Fixed: response::Completion<'d>;
-    type Build: crate::body::Push<'d>;
+    type Build;
+    type PushError;
+    type StepError: fmt::Debug;
     type Target: Target + 'd;
     type Admission;
 
@@ -76,9 +92,9 @@ pub trait Runtime<'d>:
     /// Exact reason one owner lane could not be retired.
     type RetireCause: fmt::Debug;
 
-    fn reject_step(error: <Self::Build as crate::body::Build<'d>>::StepError) -> route::Reject;
+    fn reject_step(error: Self::StepError) -> route::Reject;
 
-    fn reject_push(error: <Self::Build as crate::body::Push<'d>>::Error) -> route::Reject;
+    fn reject_push(error: Self::PushError) -> route::Reject;
 
     fn rejection(error: &task::Error<Self::Admission>) -> route::Reject;
 
@@ -98,20 +114,75 @@ pub trait Runtime<'d>:
 
     fn try_dispatch(
         self: pin::Pin<&mut Self>,
-        req: request::Admitted<exec::Task, Self::Prepared, Body<owned::Segments<'d>>>,
+        req: request::Admitted<exec::Task, Self::Prepared, Body<Shape<resident::Shared<'d>>>>,
         target: Self::Target,
         owner: owner::Owner<Self::Target>,
         parent: ready::Target<'d>,
     ) -> Result<Self::Task, task::Error<Self::Admission>>;
 
-    fn try_start(
-        &self,
-        req: Self::Prepared,
-    ) -> Result<Self::Build, dispatch::Error<Infallible, Infallible, route::Reject>>;
+    fn sequence(&self) -> &<<Self::Prepared as request::Prepared<'d>>::Family
+        as crate::decode::state::Family<'d, Self::Prepared>>::Sequence;
+
+    fn max_body(build: &mut Self::Build) -> usize;
+    fn try_end(build: &mut Self::Build) -> Result<(), crate::body::Error>;
+
+    fn observe_push<C: Copy, S: Copy, O: crate::life::Observer<C, S>>(
+        error: &mut Self::PushError,
+        observer: &mut O,
+    );
+
+    fn try_push<D, O, E>(
+        loan: &mut crate::body::credit::Loan<&mut Self::Build, O>,
+        ledger: &mut crate::body::credit::raw::Ledger<'_, O>,
+        event: &mut E,
+        input: D,
+        request: crate::body::credit::Limits,
+        connection: crate::body::credit::Limits,
+    ) -> crate::body::stream::Push<D, Self::PushError, D>
+    where
+        O: crate::body::credit::Origin,
+        E: crate::body::credit::Evidence,
+        D: crate::body::receive::Data<
+            'd,
+            Storage: crate::body::buffered::Store<
+                'd, Output = o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>,
+            >,
+        >;
+
+    fn try_step<'a, O: crate::body::credit::Origin, E: crate::body::credit::Evidence>(
+        loan: crate::body::credit::Loan<&'a mut Self::Build, O>,
+        ledger: &mut crate::body::credit::raw::Ledger<'_, O>,
+        event: &mut E,
+        budget: core::num::NonZero<usize>,
+    ) -> crate::body::stream::Drive<
+        crate::body::credit::Loan<&'a mut Self::Build, O>,
+        Self::StepError,
+    >
+    where
+        Self: 'a;
+
+    fn try_admit<'a, O: crate::body::credit::Origin, E: crate::body::credit::Evidence>(
+        ready: crate::body::Ready<crate::body::credit::Loan<&'a mut Self::Build, O>>,
+        ledger: &mut crate::body::credit::raw::Ledger<'_, O>,
+        event: E,
+    ) -> Result<
+        crate::body::Ready<&'a mut Self::Build, true>,
+        (crate::body::credit::Loan<&'a mut Self::Build, O>, E, crate::body::Error),
+    >
+    where
+        Self: 'a;
+
+    fn release<O: crate::body::credit::Origin>(
+        loan: crate::body::credit::Loan<o3::mem::slot::Occupied<'_, Self::Build>, O>,
+    ) -> crate::body::credit::Release<O>;
+
+    fn drop_ready(
+        ready: crate::body::Ready<o3::mem::slot::Occupied<'_, Self::Build>, true>,
+    );
 
     fn try_built(
         self: pin::Pin<&mut Self>,
-        output: <Self::Build as crate::body::Build<'d>>::Output,
+        output: crate::body::Ready<o3::mem::slot::Occupied<'_, Self::Build>, true>,
         target: Self::Target,
         owner: owner::Owner<Self::Target>,
         parent: ready::Target<'d>,
@@ -125,11 +196,11 @@ pub trait Runtime<'d>:
         sink: H,
     ) -> Turn<'turn, 'd, H::Ready>;
 
-    fn emit<E: decode::Streaming<'d, 'd>>(
+    fn consume<D: response::Destination<'d>>(
         self: pin::Pin<&mut Self>,
         task: &Self::Task,
-        make: impl FnOnce(Id<'d>) -> E,
-    ) -> response::Access<response::Prepared<'d, E>>;
+        destination: D,
+    ) -> response::Access<D::Done>;
 
     fn resume(self: pin::Pin<&mut Self>, task: &Self::Task) -> response::Access<()>;
 

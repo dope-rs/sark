@@ -2,68 +2,63 @@ use std::ops::ControlFlow;
 
 use sark_h2::server::app::Capacity;
 
-pub(in crate::server) trait Storage<T>: Sized {
-    fn try_new<E>(
-        capacity: Capacity,
-        make: impl FnOnce(Capacity) -> Result<T, E>,
-    ) -> Result<Self, E>;
+use crate::server::config::Limits;
+use super::{Error, Store, Timing};
 
-    fn get(&self) -> Option<&T>;
+pub(in crate::server) mod raw;
 
-    fn entry(&mut self) -> ControlFlow<(&mut Self, Capacity), &mut T>;
+pub(in crate::server) trait Storage<'r, 'd, T, P: Timing<'d>>: Sized {
+    fn try_new(limits: &Limits, capacity: Capacity, buffered: bool) -> Result<Self, Error>;
 
-    fn insert(&mut self, value: T) -> &mut T;
+    fn get(&self) -> Option<&Store<'r, 'd, T, P>>;
+
+    fn entry(&mut self) -> ControlFlow<(&mut Self, Capacity), &mut Store<'r, 'd, T, P>>;
+
+    fn insert(&mut self, value: Store<'r, 'd, T, P>) -> &mut Store<'r, 'd, T, P>;
 }
 
-impl<T> Storage<T> for T {
-    fn try_new<E>(
-        capacity: Capacity,
-        make: impl FnOnce(Capacity) -> Result<T, E>,
-    ) -> Result<Self, E> {
-        make(capacity)
+impl<'r, 'd, T, P: Timing<'d>> Storage<'r, 'd, T, P> for Store<'r, 'd, T, P> {
+    fn try_new(limits: &Limits, capacity: Capacity, buffered: bool) -> Result<Self, Error> {
+        Store::try_new(limits, capacity, buffered)
     }
 
-    fn get(&self) -> Option<&T> {
+    fn get(&self) -> Option<&Self> {
         Some(self)
     }
 
-    fn entry(&mut self) -> ControlFlow<(&mut Self, Capacity), &mut T> {
+    fn entry(&mut self) -> ControlFlow<(&mut Self, Capacity), &mut Self> {
         ControlFlow::Continue(self)
     }
 
-    fn insert(&mut self, value: T) -> &mut T {
+    fn insert(&mut self, value: Self) -> &mut Self {
         *self = value;
         self
     }
 }
 
-impl<T> Storage<T> for ControlFlow<Capacity, T> {
-    fn try_new<E>(capacity: Capacity, _: impl FnOnce(Capacity) -> Result<T, E>) -> Result<Self, E> {
-        Ok(Self::Break(capacity))
+impl<'r, 'd, T, P: Timing<'d>> Storage<'r, 'd, T, P> for raw::Lazy<Store<'r, 'd, T, P>> {
+    fn try_new(_: &Limits, capacity: Capacity, _: bool) -> Result<Self, Error> {
+        Ok(Self::Cold(capacity))
     }
 
-    fn get(&self) -> Option<&T> {
+    fn get(&self) -> Option<&Store<'r, 'd, T, P>> {
         match self {
-            Self::Continue(value) => Some(value),
-            Self::Break(_) => None,
+            Self::Ready(value) => Some(value),
+            Self::Cold(_) => None,
         }
     }
 
-    fn entry(&mut self) -> ControlFlow<(&mut Self, Capacity), &mut T> {
+    fn entry(&mut self) -> ControlFlow<(&mut Self, Capacity), &mut Store<'r, 'd, T, P>> {
         match self {
-            Self::Continue(value) => ControlFlow::Continue(value),
-            Self::Break(capacity) => {
+            Self::Ready(value) => ControlFlow::Continue(value),
+            Self::Cold(capacity) => {
                 let capacity = *capacity;
                 ControlFlow::Break((self, capacity))
             }
         }
     }
 
-    fn insert(&mut self, value: T) -> &mut T {
-        *self = Self::Continue(value);
-        match self {
-            Self::Continue(value) => value,
-            Self::Break(_) => unreachable!("state"),
-        }
+    fn insert(&mut self, value: Store<'r, 'd, T, P>) -> &mut Store<'r, 'd, T, P> {
+        raw::Lazy::insert(self, value)
     }
 }

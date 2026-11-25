@@ -2,7 +2,7 @@ use dope_test::harness::signals::Gate;
 use sark_ws::client::{self, send::Sender};
 
 pub struct Closing<'a> {
-    pub open: &'a dyn Fn(&mut Sender<'_, '_, '_, '_>),
+    pub open: &'a dyn Fn(&mut Sender<'_, '_>),
     pub close: &'a dyn Fn(client::Closed),
     pub opened: &'a Gate,
     pub closed: &'a Gate,
@@ -10,7 +10,7 @@ pub struct Closing<'a> {
 }
 
 impl<'d> client::Egress<'d> for Closing<'_> {
-    fn open(&mut self, send: &mut Sender<'_, '_, '_, 'd>) {
+    fn open(&mut self, send: &mut Sender<'_, 'd>) {
         (self.open)(send);
         self.opened.hit();
     }

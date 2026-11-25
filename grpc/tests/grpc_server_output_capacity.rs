@@ -1,4 +1,11 @@
-use dope::core::driver::life::recovery;
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::settings;
+use dope::core::driver::settings::claim::Needs;
+use dope::manifold;
+use dope::manifold::network::{listener, wire};
+use dope::manifold::network::wire::domain;
+use dope::runtime::random::HashState;
+use dope::runtime::topology::lending;
 pub mod common;
 
 use std::{convert::Infallible, time::Duration};
@@ -18,9 +25,9 @@ use dope::{
         driver::route::{FrameworkTag, Tag, kind},
         io::socket::Listener,
     },
-    runtime::{executor::session, topology::lending::Stage},
+    runtime::executor::session,
 };
-use dope_fiber::abi::race::Either;
+use o3::base::Either;
 use dope_test::{
     fibers,
     harness::{
@@ -52,8 +59,7 @@ fn impossible_capacity() {
                     Capacity::default(),
                     context,
                     listener,
-                    common::recover,
-                    |result| result.expect("gRPC runtime"),
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("server bank");
             assert!(
@@ -91,8 +97,7 @@ fn failed_response_stops() {
                         Failed(output),
                         context,
                         listener,
-                        common::recover,
-                        |result| result.expect("gRPC runtime"),
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("server bank");
                 assert!(
@@ -153,18 +158,28 @@ fn released_waiters() {
             };
             let bank =
                 Bank::try_new(settings.connections.count(), settings.limits).expect("server bank");
-            let prepared = settings
-                .try_prepare(listener, Plan::new(handler, &bank, mode::Direct))
+            let recipe = Plan::new(handler, &bank, mode::Direct);
+            let plan = settings.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
+            let layout = Needs::from_tree(&plan)
+                .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
                 .expect("server resources");
-            let mut reports =
-                Reports::new(prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+            let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
             let mut finish = session::Completion::new();
-            let waiters = prepared.with_local(
-                |worker| {
-                    worker.lend(|plan, stage| {
-                        plan.install(stage, |app, stage| {
-                            let (app, wait) = app.into_parts();
-                            let result = Stage::with_app(stage, &mut finish, app, |mut app| {
+            let waiters = dope_test::scope::Driver::new(layout).run(
+                (),
+                dope_test::scope::Run::new(|_, mut session| {
+                    let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
+                    let app = recipe.build::<wire::Identity, KeyTag<0>>(protocol)
+                        .map_err(manifold::BuildError::Factory).map_err(lending::Error::Build)?;
+                    let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+                    let prepared = install.prepare(hash, &mut session.driver())
+                        .map_err(manifold::BuildError::Create).map_err(lending::Error::Build)?;
+                    let watch = listener::Watch::new();
+                    let completed = {
+                        let native = prepared.build(app, &watch, &mut session.driver())
+                            .map_err(manifold::BuildError::Create).map_err(lending::Error::Build)?;
+                        match session.admit(None) {
+                            Ok(session) => session.with_app(manifold::app::Host::new(native), |mut app| {
                                 let waiters = if cancel {
                                     Either::Left(
                                         Waiters::try_pair(address).expect("zero-window requests"),
@@ -220,26 +235,28 @@ fn released_waiters() {
                                     fibers::Wait::Reached
                                 );
                                 assert_eq!(completed.hits(), want);
-                                waiters
-                            });
-                            assert!(wait.watch().error().is_none(), "listener accept");
-                            result
-                        })
-                    })
-                },
-                recovery::Policy::new(|report| reports.push(report), common::recover),
+                                match waiters {
+                                    Either::Left(mut waiter) => Either::Left(
+                                        waiter.try_read_live(&mut app).expect("resumed response"),
+                                    ),
+                                    Either::Right(mut waiters) => Either::Right(
+                                        waiters.try_read_live(&mut app).expect("waiter responses"),
+                                    ),
+                                }
+                            }),
+                            Err(failed) => failed.complete(),
+                        }
+                    };
+                    let result = completed.finish(&mut finish);
+                    assert!(watch.error().is_none(), "listener accept");
+                    result
+                }),
+                |event| reports.push(event),
                 |result| match result {
-                    Ok(Ok(Ok(waiters))) => waiters,
-                    Ok(Ok(Err(error))) => panic!("gRPC session: {:?}", error.cause()),
-                    Ok(Err(error)) => panic!("gRPC install: {error:?}"),
-                    Err(error) => panic!(
-                        "gRPC runtime: {:?}",
-                        error.kind().map(|output| {
-                            output.as_ref().map(|session| {
-                                session.as_ref().map(|_| ()).map_err(session::Error::cause)
-                            })
-                        })
-                    ),
+                    Ok(Ok(value)) => value,
+                    Ok(Err(lending::Error::Build(cause))) => panic!("gRPC construction: {cause:?}"),
+                    Ok(Err(lending::Error::Run(cause))) => panic!("gRPC session: {:?}", cause.cause()),
+                    Err(cause) => panic!("gRPC native retirement: {:?}", cause.cause()),
                 },
             );
             assert!(
@@ -247,17 +264,14 @@ fn released_waiters() {
                 "unexpected server retirement: {reports:?}"
             );
             match waiters {
-                Either::Left(waiter) => {
-                    let [(body, status)] = waiter.try_read().expect("resumed response");
+                Either::Left([(body, status)]) => {
                     assert_eq!(status.expect("complete response").code(), Code::Ok);
                     assert_eq!(
                         Bytes::try_messages(&body).expect("ready message"),
                         [vec![1; 4]]
                     );
                 }
-                Either::Right(waiters) => {
-                    let [(held, first), (empty, second), (ready, third)] =
-                        waiters.try_read().expect("waiter responses");
+                Either::Right([(held, first), (empty, second), (ready, third)]) => {
                     assert!(
                         [first, second, third]
                             .into_iter()

@@ -12,7 +12,7 @@ use common::client::{
 };
 use dope_fiber::BlockOn as _;
 use dope_test::harness::peer::{AcceptScript, Stream};
-use sark_fiber::client::config::Config;
+use sark_client::config::Config;
 use sark_http::method::Method;
 
 #[test]
@@ -53,6 +53,7 @@ fn redirect_cannot_replay_secrets() {
                         assert!(matches!(failure.cause(), sark_client::Error::Request(sark_client::RequestError::CrossOrigin)));
                     },
                     assert_shutdown,
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("client scope");
             target.set_nonblocking(true).expect("observe redirect target");
@@ -96,6 +97,7 @@ fn absolute_rejects_headers_and_body_before_dial() {
             }
         },
         assert_shutdown,
+        |cause| panic!("{cause:?}"),
     )
     .expect("client scope");
     for listener in [origin, target] {
@@ -142,6 +144,7 @@ fn redirect_alias_reuses_origin() {
                         .expect("same-origin redirect response")
                 },
                 assert_shutdown,
+                |cause| panic!("{cause:?}"),
             )
             .expect("client scope");
             assert_eq!(response.body().as_slice(), b"arrived");
@@ -201,6 +204,7 @@ fn routes_each_origin() {
                                         .collect::<Vec<_>>()
                                 },
                                 assert_shutdown,
+                                |cause| panic!("{cause:?}"),
                             )
                             .expect("client scope");
                     let bodies = replies

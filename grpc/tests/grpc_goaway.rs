@@ -2,7 +2,7 @@ use crate::common::grpc::call::{Open as _, calls::Settings};
 pub mod common;
 use sark_grpc::{
     Code,
-    client::{call::unary::Session as _, io::ingress::Session as _, session},
+    client::{session},
     metadata::Metadata,
     protocol::section,
 };
@@ -15,7 +15,7 @@ fn graceful() {
     let limits = Settings::new(Some(2), Some(2), None, None)
         .try_build()
         .expect("GOAWAY fixture limits");
-    session::Session::<_>::with_limits(
+    session::Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
@@ -65,7 +65,7 @@ fn error() {
     let limits = Settings::new(Some(2), Some(2), None, None)
         .try_build()
         .expect("GOAWAY fixture limits");
-    session::Session::<_>::with_limits(
+    session::Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
@@ -95,7 +95,7 @@ fn replay() {
     let limits = Settings::new(Some(6), Some(1), None, None)
         .try_build()
         .expect("GOAWAY fixture limits");
-    session::Session::<_>::with_limits(
+    session::Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
@@ -111,7 +111,7 @@ fn replay() {
                 .expect("ingest completion-blocked GOAWAY");
             assert!(client.is_blocked());
 
-            client.cancel(calls.remove(2));
+            client.cancel_unary(calls.remove(2));
             let accepted = calls.remove(0);
             for call in calls {
                 assert!(matches!(

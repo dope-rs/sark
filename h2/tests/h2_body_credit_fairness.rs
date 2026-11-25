@@ -1,20 +1,27 @@
-use dope::core::driver::life::recovery;
 pub mod common;
 
 use std::{cell::Cell, convert::Infallible, net::TcpStream, time::Duration};
 
 use common::session::Connect;
-use dope::{
-    core::driver::route::{FrameworkTag, Tag, kind},
-    manifold::network::listener::ExecutionError,
-    runtime::{executor::session::Completion, topology},
-};
+use dope::core::driver::route::{FrameworkTag, Tag, kind};
+use dope::core::driver::life::creation::Attempt;
+use dope::core::driver::life::domain::Teardown;
+use dope::core::driver::settings;
+use dope::core::driver::settings::claim::Needs;
+use dope::manifold;
+use dope::manifold::network::{listener, wire};
+use dope::manifold::network::wire::domain;
+use dope::runtime::executor;
+use dope::runtime::executor::Build as _;
+use dope::runtime::executor::session::Completion;
+use dope::runtime::random::HashState;
+use dope::runtime::topology::lending;
 use dope_test::{harness::server::Pair, reclaim::Reports};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole,
     conn::{event::Event, machine::Connection},
-    server::Server,
+    server::{runtime::app::App, service},
 };
 
 use crate::common::body::{
@@ -55,43 +62,55 @@ fn yields_and_retains_owner() {
                     probe.set(Some((socket, peer, id)));
                 },
             };
-            let prepared = Server::from_handler(handler, LIMITS.try_plan(bind).expect("H2 server plan"))
-                .prepare_on(listener).expect("H2 server resources");
+            let plan = LIMITS.try_plan(bind).expect("H2 server plan").with_bound(listener);
+            let layout = Needs::from_tree(&plan)
+                .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
+                .expect("H2 server resources");
             let mut reports = Reports::<1>::new(
-                prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+                layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE],
             );
             let mut finish = Completion::new();
-            prepared.enter_with(
-                context,
-                |worker| {
-                    worker.lend(|plan, stage| {
-                        plan.install(stage, |host, stage| {
-                            let (host, wait) = host.into_parts();
-                            wait.watch().finish(stage.with_app(&mut finish, host, |app| {
+            let mut attempt = Attempt::new();
+            let mut teardown = Teardown::default();
+            let generation = context.try_build(&mut attempt, layout)
+                .unwrap_or_else(|cause| panic!("driver: {:?}", cause.kind()));
+            let outcome = executor::enter(
+                generation, &mut teardown, (),
+                dope_test::scope::Run::new(|_, mut session| {
+                    let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
+                    let app = App::<_, _, wire::Identity>::try_sync(
+                        service::Route::new(handler), protocol, listener::handler::failures::Close,
+                    ).map_err(manifold::BuildError::Factory).map_err(lending::Error::Build)?;
+                    let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+                    let prepared = install.prepare(hash, &mut session.driver())
+                        .map_err(manifold::BuildError::Create).map_err(lending::Error::Build)?;
+                    let watch = listener::Watch::new();
+                    let completed = {
+                        let native = prepared.build(app, &watch, &mut session.driver())
+                            .map_err(manifold::BuildError::Create).map_err(lending::Error::Build)?;
+                        match session.admit(None) {
+                            Ok(session) => session.with_app(manifold::app::Host::new(native), |app| {
                                 app.run_for(Duration::from_secs(3)).inspect(|_| {
                                     let at = trace.seen.get().expect("probe dispatched");
                                     assert!(at < BURST,
                                         "probe dispatched only after all {BURST} flood owners ({at})");
                                     assert_eq!(trace.flood.get(), BURST);
-                                }).map_err(ExecutionError::Drive)
-                            }))
-                        })
-                        .map_err(topology::Failure::Install)?
-                    })
-                },
-                recovery::Policy::new(
-                    |event| reports.push(event),
-                    common::recover,
-                ),
-                |result| {
-                    let result = match result {
-                        Ok(result) => result.map_err(topology::RunError::Failure),
-                        Err(error) => Err(topology::RunError::from(error)),
+                                }).map(std::ops::ControlFlow::Continue)
+                            }),
+                            Err(failed) => failed.complete(),
+                        }
                     };
-                    result.as_ref().map(|_| ()).map_err(topology::RunError::cause)
-                        .expect("H2 server shutdown")
-                },
+                    watch.finish(completed.finish(&mut finish))
+                }),
+                |event| reports.push(event),
             );
+            match &outcome {
+                Ok(Ok(result)) => { result.as_ref().expect("H2 execution"); }
+                Ok(Err(lending::Error::Build(cause))) => panic!("H2 construction: {cause:?}"),
+                Ok(Err(lending::Error::Run(cause))) => panic!("H2 session: {:?}", cause.cause()),
+                Err(cause) => panic!("H2 native retirement: {:?}", cause.cause()),
+            }
+            drop(outcome);
             let (mut socket, mut peer, id) = probe.take().expect("probe queued");
             assert_eq!(peer.try_read(&mut socket, id).expect("H2 response body"), b"probe");
             assert!(reports.events().expect("H2 retirement").is_empty(), "retirement: {reports:?}");

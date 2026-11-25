@@ -9,9 +9,8 @@ use dope_quic::{
     proto::param,
     runtime::mux::handler::{
         hook::{
-            life::{close, closing},
             set,
-            wire::{endpoint as wire_endpoint, ingress, packet},
+            wire::packet,
         },
         net,
     },
@@ -88,6 +87,21 @@ impl<C: Copy, S: Copy, D> life::Mode<C, S> for StreamObserver<'_, D> {
         C: 'a,
         S: 'a;
 
+    fn response_committed(
+        &mut self,
+        _: exchange::Id<C, S>,
+        _: usize,
+        _: hold::evidence::Off,
+        _: hold::evidence::Off,
+    ) {}
+
+    fn retained(
+        &mut self,
+        _: exchange::Id<C, S>,
+        _: hold::evidence::Off,
+        _: sark_http::owner::Change,
+    ) {}
+
     fn observer(&mut self) -> Option<&mut Self::Observer> {
         None
     }
@@ -141,11 +155,11 @@ impl<'d, D: Fn(&dyn fmt::Debug), const ID: u8> server::Mode<'d, ID> for StreamOb
         set::Off,
         set::Off,
         set::On,
-        ingress::Off,
+        set::Off,
         Q,
-        wire_endpoint::Off,
-        closing::Off,
-        close::On,
+        set::Off,
+        set::Off,
+        set::On,
     >
     where
         R: Runtime<'d, Target = server::Handle<'d, ID>>,
@@ -312,9 +326,11 @@ pub(crate) fn project_event<I: Copy, const ID: u8>(
             written,
             cause,
         },
-        Event::ResponseOwnership(effect) => {
-            Event::ResponseOwnership(effect.map_key(project_exchange))
-        }
+        Event::ResponseOwnership(effect) => Event::ResponseOwnership(sark_http::owner::Effect::new(
+            project_exchange(*effect.key()),
+            effect.charge(),
+            effect.change(),
+        )),
         Event::Terminal { exchange, outcome } => Event::Terminal {
             exchange: project_exchange(exchange),
             outcome,
@@ -481,12 +497,10 @@ pub(crate) fn config_with_streams(
         .uni_count(8)
         .try_build()
         .map_err(ConfigError::Params)?;
-    Options::builder()
-        .transport(|path| path.params(params))
-        .streams(|streams| match send_bytes {
-            Some(limit) => streams.send_bytes(limit.get()),
-            None => streams,
-        })
-        .try_build()
-        .map_err(ConfigError::Options)
+    let options = Options::builder().params(params);
+    let options = match send_bytes {
+        Some(limit) => options.send_bytes(limit.get()),
+        None => options,
+    };
+    options.try_build().map_err(ConfigError::Options)
 }

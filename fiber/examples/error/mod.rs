@@ -1,8 +1,5 @@
 use std::{
-    convert, fmt,
-    fs::File,
-    io::{self, Write as _},
-    os::fd::AsFd as _,
+    convert, fmt, io,
     process::{ExitCode, Termination},
 };
 
@@ -10,6 +7,7 @@ use ::dope::core::platform::affinity;
 use dope::runtime::process::failure::{create, execute};
 
 use crate::input;
+pub(super) use crate::worker::write;
 
 pub(super) enum Error<'signal, C, W> {
     Config(C),
@@ -47,9 +45,4 @@ impl<C: fmt::Debug, W: fmt::Debug> Termination for Error<'_, C, W> {
     fn report(self) -> ExitCode {
         self.try_report().unwrap_or(ExitCode::FAILURE)
     }
-}
-
-pub(super) fn write(message: fmt::Arguments<'_>) -> io::Result<()> {
-    let mut stderr = File::from(io::stderr().as_fd().try_clone_to_owned()?);
-    writeln!(stderr, "{message}")
 }

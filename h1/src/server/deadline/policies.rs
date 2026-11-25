@@ -103,6 +103,11 @@ impl<'d, ID: Identity, M, const BODY: bool> deadline::Mode<'d, ID> for Head<M, B
 where
     M: sequence::Mode<conn::Id<'d, ID>>,
 {
+    const REPEAT: Option<deadline::Repeat<Self>> = match M::UNOBSERVED {
+        Some(_) => Some(deadline::Repeat(core::marker::PhantomData)),
+        None => None,
+    };
+
     fn begin(&mut self, now: clock::Moment<'d>) -> clock::Moment<'d> {
         now
     }
@@ -149,6 +154,25 @@ where
         Self: 'a,
         conn::Id<'d, ID>: 'a;
 
+    fn response_committed(
+        &mut self,
+        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
+        body_bytes: usize,
+        charge: <Self::Retention as o3::buffer::hold::evidence::Mode>::Projection,
+        linked: <Self::Retention as o3::buffer::hold::evidence::Mode>::Projection,
+    ) {
+        self.0.response_committed(exchange, body_bytes, charge, linked);
+    }
+
+    fn retained(
+        &mut self,
+        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
+        proof: <Self::Retention as o3::buffer::hold::evidence::Mode>::Projection,
+        change: sark_http::owner::Change,
+    ) {
+        self.0.retained(exchange, proof, change);
+    }
+
     fn observer(&mut self) -> Option<&mut Self::Observer> {
         self.0.observer()
     }
@@ -170,6 +194,7 @@ where
     M: sequence::Mode<conn::Id<'d, ID>>,
 {
     type Session = M::Session;
+    type Response = M::Response;
     type TransportTag = M::TransportTag;
 }
 

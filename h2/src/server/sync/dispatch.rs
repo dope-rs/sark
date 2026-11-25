@@ -1,146 +1,119 @@
+use std::convert::Infallible;
+
 use dope::core::driver::schedule::app;
 use o3::buffer::resident;
 use sark_core::{
     decode::{self, request},
     manifold::{
         schedule,
-        server::{
-            Connection as _, Event,
-            drain::{self, Events, Progress},
-        },
+        server::{Connection as _, Event, drain::{self, Events, Progress}},
     },
 };
 use sark_http::field::metadata::section::rules;
 
 use crate::{
-    conn::{self, event, machine},
+    conn::{event, machine},
     server::{
-        self,
+        self, app as semantic,
         state::exchange::{Deferred, Routed},
         sync::{Book, book::ingress},
     },
 };
 
 type Connection<'d, R> = machine::Connection<
-    crate::ServerRole,
-    <R as decode::Decode>::Plan,
-    resident::Shared<'d>,
-    rules::RejectPush,
-    event::Ignore,
+    crate::ServerRole, <R as decode::Decode<'d>>::Plan, resident::Shared<'d>,
+    rules::RejectPush, event::Ignore,
 >;
 type Incoming<'d, R> = Event<Connection<'d, R>>;
 
-/// Executes the selected synchronous request family on its connection.
-pub trait Dispatch<'d, S = <<Self as decode::Decode>::Head as request::Head>::Start>:
-    decode::Decode<Prepared: request::Synchronous, Egress<'d>: 'd> + Sized
+pub trait Budget {
+    type Permit;
+    fn permit(&mut self) -> Option<Self::Permit>;
+}
+
+impl Budget for () {
+    type Permit = ();
+    fn permit(&mut self) -> Option<()> { Some(()) }
+}
+
+impl<'work, 'd> Budget for app::Work<'work, 'd> {
+    type Permit = app::Permit<'work, 'd>;
+    fn permit(&mut self) -> Option<Self::Permit> { app::Work::permit(*self) }
+}
+
+pub trait Dispatch<'d, S = <<Self as decode::Decode<'d>>::Head as request::Head<'d>>::Start>:
+    decode::Decode<'d, Prepared: request::Synchronous<'d>, Egress: 'd> + Sized
 {
-    fn ingress(
-        &self,
-        book: &mut Book<'d, Self>,
-        conn: &mut Connection<'d, Self>,
-        limits: server::Config,
-        next: impl FnMut(&mut Connection<'d, Self>) -> Option<Incoming<'d, Self>>,
-        report: impl FnMut(conn::Error),
+    fn event<O: Copy, P: semantic::Diagnostic<Infallible, O>>(
+        &self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>,
+        limits: server::Config, event: Incoming<'d, Self>, owner: O, report: &mut P,
     );
 
     fn events(
-        &self,
-        book: &mut Book<'d, Self>,
-        conn: &mut Connection<'d, Self>,
+        &self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>,
         limits: server::Config,
     ) {
-        self.ingress(
-            book,
-            conn,
-            limits,
-            |conn| conn.ready().map(drain::Ready::take),
-            drop,
-        );
-        self.pump::<false, _>(
-            book,
-            conn,
-            limits,
-            schedule::Egress::Unchanged,
-            || Some(()),
-            drop,
+        let mut report = dope::manifold::network::listener::handler::failures::Close;
+        while let Some(ready) = conn.ready() {
+            let event = drain::Ready::take(ready);
+            self.event(book, conn, limits, event, (), &mut report);
+        }
+        self.pump::<false, _, _, _>(
+            book, conn, limits, schedule::Egress::Unchanged, (), (), &mut report,
         );
     }
 
-    fn drive(
-        &self,
-        book: &mut Book<'d, Self>,
-        conn: &mut Connection<'d, Self>,
-        limits: server::Config,
-        work: app::Work<'_, '_>,
-        mut report: impl FnMut(conn::Error),
+    fn drive<O: Copy, P: semantic::Diagnostic<Infallible, O>>(
+        &self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>,
+        limits: server::Config, work: app::Work<'_, 'd>, owner: O, report: &mut P,
     ) -> Progress {
-        let drain = Events::fair(work, |mut drain| {
-            self.ingress(book, conn, limits, |conn| drain.next(conn), &mut report);
+        let progress = {
+            let _reserve = work.share::<2>();
+            let mut drain = Events::new(work);
+            while let Some(event) = drain.next(conn) {
+                self.event(book, conn, limits, event, owner, report);
+            }
             drain.finish()
-        });
-        self.pump::<true, _>(
-            book,
-            conn,
-            limits,
-            schedule::Egress::Unchanged,
-            || work.permit(),
-            &mut report,
+        };
+        self.pump::<true, _, _, _>(
+            book, conn, limits, schedule::Egress::Unchanged, work, owner, report,
         );
         if conn.ingress().is_blocked() && book.has_ready() {
-            self.pump::<false, _>(
-                book,
-                conn,
-                limits,
-                schedule::Egress::Unchanged,
-                || work.permit(),
-                &mut report,
+            self.pump::<false, _, _, _>(
+                book, conn, limits, schedule::Egress::Unchanged, work, owner, report,
             );
         }
-        drain
+        progress
     }
 
-    fn pump<const ROUND: bool, P>(
-        &self,
-        book: &mut Book<'d, Self>,
-        conn: &mut Connection<'d, Self>,
-        limits: server::Config,
-        egress: schedule::Egress,
-        permit: impl FnMut() -> Option<P>,
-        report: impl FnMut(conn::Error),
+    fn pump<const ROUND: bool, B: Budget, O: Copy, P: semantic::Diagnostic<Infallible, O>>(
+        &self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>,
+        limits: server::Config, egress: schedule::Egress, budget: B, owner: O, report: &mut P,
     ) -> schedule::Report;
+
     fn clear(&self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>);
 }
 
 impl<'d, R, S> Dispatch<'d, S> for R
 where
-    R: decode::Decode<Egress<'d>: 'd>,
-    R::Head: request::Head<Start = S>,
-    R::Prepared: request::Synchronous,
+    R: decode::Decode<'d, Egress: 'd>,
+    R::Head: request::Head<'d, Start = S>,
+    R::Prepared: request::Synchronous<'d>,
     S: ingress::head::Begin<'d, R>,
-    <S as request::Selection<R::Prepared>>::Deferred<Routed<'d, R::Prepared, R::Routes>>:
-        Deferred<'d, R::Prepared, R::Routes>,
+    <S as request::Selection>::Deferred<Routed<'d, R>>: Deferred<'d, R>,
 {
-    fn ingress(
-        &self,
-        book: &mut Book<'d, Self>,
-        conn: &mut Connection<'d, Self>,
-        limits: server::Config,
-        next: impl FnMut(&mut Connection<'d, Self>) -> Option<Incoming<'d, Self>>,
-        report: impl FnMut(conn::Error),
+    fn event<O: Copy, P: semantic::Diagnostic<Infallible, O>>(
+        &self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>,
+        limits: server::Config, event: Incoming<'d, Self>, owner: O, report: &mut P,
     ) {
-        ingress::Ingress::new(book, conn).run(self, limits, next, report);
+        ingress::Ingress::new(book, conn).event(self, limits, event, owner, report);
     }
 
-    fn pump<const ROUND: bool, P>(
-        &self,
-        book: &mut Book<'d, Self>,
-        conn: &mut Connection<'d, Self>,
-        limits: server::Config,
-        egress: schedule::Egress,
-        permit: impl FnMut() -> Option<P>,
-        report: impl FnMut(conn::Error),
+    fn pump<const ROUND: bool, B: Budget, O: Copy, P: semantic::Diagnostic<Infallible, O>>(
+        &self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>,
+        limits: server::Config, egress: schedule::Egress, budget: B, owner: O, report: &mut P,
     ) -> schedule::Report {
-        book.pump::<ROUND, _, _, _>(conn, self, limits, egress, permit, report)
+        book.pump::<ROUND, _, _, _>(conn, self, limits, egress, budget, owner, report)
     }
 
     fn clear(&self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>) {

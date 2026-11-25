@@ -18,7 +18,6 @@ use sark_h3::{
     },
     stream::Target,
 };
-use sark_http::payload::owned;
 
 #[test]
 fn rejects_partial_batch() {
@@ -35,7 +34,7 @@ fn rejects_partial_batch() {
 
     assert!(matches!(
         replies::Data::try_new(WritePayload::Owned(b"body".to_vec()))
-            .map(|body| prepared.complete(body).commit()),
+            .map(|body| prepared.commit(Some(body), Boundary::End)),
         Ok(Err(Error::BudgetWire {
             retained: 0,
             additional: 11,
@@ -71,8 +70,7 @@ fn keeps_rejected_owner() {
         assert_eq!(error, replies::Error::Empty);
         assert_eq!(body.as_ptr(), pointer);
         prepared
-            .finish()
-            .commit()
+            .commit(None, Boundary::End)
             .expect("recovered head must finish");
         assert!(matches!(
             conn.events()
@@ -185,7 +183,7 @@ fn keeps_body_on_pressure() {
                 .data(stream, b"busy", Boundary::More)
                 .expect("regular write fills queue");
         }
-        let body = owned::Segments::from(resident::Shared::from(BODY.as_slice()));
+        let body = o3::buffer::segments::Shape::from(resident::Shared::from(BODY.as_slice()));
         let pointer = body.segment(0).expect("one body segment").as_ptr();
 
         let (error, body) = conn
@@ -248,7 +246,7 @@ fn static_owner_is_free() {
     let mut conn = Setup::new(2, 1024, 2)
         .try_build()
         .expect("egress configuration");
-    let body = owned::Segments::from(resident::Shared::from(BODY.as_slice()));
+    let body = o3::buffer::segments::Shape::from(resident::Shared::from(BODY.as_slice()));
     assert!(
         conn.reply().send(stream, body, Boundary::More).is_ok(),
         "static owner fits write budget",
@@ -283,10 +281,10 @@ fn keeps_target() {
         .prepare(target, [literal!(entry(b":status", b"200"))])
         .expect("fixture response head must encode");
     let done = replies::Data::try_new(WritePayload::Owned(b"resident-target".to_vec()))
-        .map(|body| prepared.complete(body));
+        .map(|body| (prepared, body));
     assert!(done.is_ok(), "fixture body fits one DATA frame");
-    if let Ok(batch) = done {
-        let charge = batch.commit().expect("target response must commit");
+    if let Ok((prepared, body)) = done {
+        let charge = prepared.commit(Some(body), Boundary::End).expect("target response must commit");
         assert!(conn.retained(target.stream_id()).expect("retained charge") == charge);
 
         let headers = conn
@@ -319,19 +317,19 @@ fn stop_releases_target() {
         .prepare(first, [literal!(entry(b":status", b"200"))])
         .expect("first fixture response head must encode");
     let done = replies::Data::try_new(WritePayload::Owned(b"first".to_vec()))
-        .map(|body| first_tx.complete(body));
+        .map(|body| (first_tx, body));
     assert!(done.is_ok(), "fixture body fits one DATA frame");
-    if let Ok(batch) = done {
-        let first_q = batch.commit().expect("first prepared response commits");
+    if let Ok((prepared, body)) = done {
+        let first_q = prepared.commit(Some(body), Boundary::End).expect("first prepared response commits");
         let next_tx = conn
             .reply()
             .prepare(second, [literal!(entry(b":status", b"200"))])
             .expect("second fixture response head must encode");
         let done = replies::Data::try_new(WritePayload::Owned(b"second".to_vec()))
-            .map(|body| next_tx.complete(body));
+            .map(|body| (next_tx, body));
         assert!(done.is_ok(), "fixture body fits one DATA frame");
-        if let Ok(batch) = done {
-            let second_q = batch.commit().expect("second prepared response commits");
+        if let Ok((prepared, body)) = done {
+            let second_q = prepared.commit(Some(body), Boundary::End).expect("second prepared response commits");
 
             assert!(
                 matches!(

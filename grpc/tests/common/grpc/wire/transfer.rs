@@ -1,13 +1,7 @@
 use sark_core::manifold::client::io::Output;
-use sark_grpc::{
-    client::{
-        io::{Session as _, ingress::Session as _},
-        session::Session,
-    },
-    protocol::section,
-};
+use sark_grpc::client::session::Session;
 use sark_h2::{
-    ServerRole, client,
+    ServerRole,
     conn::{event::Event, machine::Connection},
     stream::Id,
 };
@@ -15,7 +9,7 @@ use sark_h2::{
 use crate::common::grpc::wire::Failure;
 
 pub fn try_request(
-    client: &mut Session<'_, client::Plan<section::Plan>>,
+    client: &mut Session<'_>,
     server: &mut Connection<ServerRole>,
 ) -> Result<Vec<Id>, Failure> {
     let mut wrote = false;
@@ -63,7 +57,7 @@ pub fn try_request(
 }
 
 pub fn try_response(
-    client: &mut Session<'_, client::Plan<section::Plan>>,
+    client: &mut Session<'_>,
     server: &mut Connection<ServerRole>,
 ) -> Result<(), Failure> {
     let response = server.output().first();

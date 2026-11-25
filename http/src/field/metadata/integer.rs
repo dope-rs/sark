@@ -137,11 +137,8 @@ where
         NonZero::<usize>::MIN.saturating_add(1 + ((rest | 1).ilog2() / 7) as usize)
     }
 
-    pub fn encode(self, prefix: u8, out: &mut impl Extend<u8>) {
-        match self.emit(prefix, |byte| {
-            out.extend([byte]);
-            Ok::<(), Infallible>(())
-        }) {
+    pub fn encode<W: Sink<Error = Infallible>>(self, prefix: u8, out: &mut W) {
+        match self.try_encode(prefix, out) {
             Ok(()) => {}
             Err(never) => match never {},
         }
@@ -149,31 +146,27 @@ where
 
     /// Stops at the first rejected byte and preserves the destination's exact error.
     pub fn try_encode<W: Sink>(self, prefix: u8, out: &mut W) -> Result<(), W::Error> {
-        self.emit(prefix, |byte| out.write_byte(byte))
-    }
-
-    fn emit<E>(self, prefix: u8, mut emit: impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {
         let low_mask = Self::MAX_PREFIX as u8;
         let high = prefix & !low_mask;
         if self.0 < Self::MAX_PREFIX {
-            return emit(high | self.0 as u8);
+            return out.write_byte(high | self.0 as u8);
         }
-        emit(high | low_mask)?;
+        out.write_byte(high | low_mask)?;
         let mut rest = self.0 - Self::MAX_PREFIX;
         while rest >= 128 {
-            emit(((rest & 0x7f) as u8) | 0x80)?;
+            out.write_byte(((rest & 0x7f) as u8) | 0x80)?;
             rest >>= 7;
         }
-        emit(rest as u8)
+        out.write_byte(rest as u8)
     }
 
     /// Encodes into an inline owner whose capacity admits every value of this width.
     pub fn pack<const CAP: usize>(self, prefix: u8) -> inline::Bytes<CAP> {
         const { assert!(PrefixedInt::<BITS>::new(u64::MAX).encoded_len().get() <= CAP) }
         let mut bytes = inline::Bytes::new();
-        bytes
-            .fit(self.encoded_len().get())
-            .write(|output| self.encode(prefix, &mut Cursor { output, written: 0 }));
+        let mut append = bytes.fit(self.encoded_len().get());
+        self.encode(prefix, &mut Cursor { output: append.as_mut(), written: 0 });
+        append.commit();
         bytes
     }
 
@@ -208,14 +201,23 @@ where
     }
 }
 
-impl Extend<u8> for Cursor<'_> {
-    fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
-        for byte in iter {
-            // SAFETY: pack reserves this trusted codec's exact encoded length;
-            // the cursor is private and only encode can write through it.
-            *unsafe { self.output.get_unchecked_mut(self.written) } = byte;
-            self.written += 1;
+impl Sink for Cursor<'_> {
+    type Error = Infallible;
+
+    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Infallible> {
+        for bytes in slices {
+            // SAFETY: pack admits this codec's exact length; only this codec
+            // accesses the private cursor and its disjoint input bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.output.as_mut_ptr().add(self.written),
+                    bytes.len(),
+                );
+            }
+            self.written += bytes.len();
         }
+        Ok(())
     }
 }
 

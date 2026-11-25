@@ -54,17 +54,24 @@ pub const fn config() -> server::Config {
 
 pub struct Lexical<'a>(pub &'a Cell<usize>);
 
-pub trait Reply: Sized {
-    fn reply(request: Request<'_, '_, '_>) -> Self;
-}
+pub struct Named;
 
-impl Reply for Static<'_, [Entry<'_>; 0]> {
-    fn reply(request: Request<'_, '_, '_>) -> Self {
+impl Handler for Named {
+    type Egress<'d> = bound::AtMost<4096>;
+    type Output<'req, 'd> = Static<'d, [Entry<'req>; 0]>
+    where
+        Self: 'req,
+        'd: 'req;
+
+    fn handle<'req, 'd>(&'req self, request: Request<'req, 'd>) -> Self::Output<'req, 'd>
+    where
+        'd: 'req,
+    {
         let body = match request.path() {
             Some(b"/") => fixed::Body::new(b"named"),
             _ => fixed::Body::new(b"missing"),
         };
-        Self::new(Code::OK, [], body)
+        Static::new(Code::OK, [], body)
     }
 }
 
@@ -92,11 +99,26 @@ impl Handler for Lexical<'_> {
         Self: 'req,
         'd: 'req;
 
-    fn handle<'req, 'd, 'id>(&'req self, _: Request<'req, 'd, 'id>) -> Self::Output<'req, 'd>
+    fn handle<'req, 'd>(&'req self, _: Request<'req, 'd>) -> Self::Output<'req, 'd>
     where
         'd: 'req,
     {
         self.0.set(self.0.get() + 1);
         Static::new(Code::OK, [TEXT], fixed::Body::new(b""))
+    }
+}
+
+pub struct Construction<'a>(pub &'a Cell<bool>);
+
+impl<O> server::app::Response<O> for Construction<'_> {}
+impl<E, O> server::app::Diagnostic<E, O> for Construction<'_> {}
+
+impl<'d> server::runtime::app::Fault<
+    'd, dope::manifold::network::wire::Identity, std::convert::Infallible,
+    KeyTag<0>, server::runtime::Build<o3::alloc::Error>,
+> for Construction<'_> {
+    fn construction(&mut self, cause: server::runtime::Build<o3::alloc::Error>) {
+        assert_eq!(cause, server::runtime::Build::App(o3::alloc::Error::Overflow));
+        self.0.set(true);
     }
 }

@@ -222,7 +222,7 @@ fn default_hpack_foot() {
     assert_eq!(foot.index_bytes(), 1_088);
     assert_eq!(foot.ledger_bytes(), 4_096);
     assert_eq!(foot.tail_bytes(), 17_376);
-    assert_eq!(foot.resident(), 17_552);
+    assert_eq!(foot.resident(), 17_544);
     assert_eq!(foot.allocations(), 2);
 }
 

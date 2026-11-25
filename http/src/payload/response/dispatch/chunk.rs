@@ -1,13 +1,11 @@
 //! Non-empty streaming response ownership.
 
-use std::ops::ControlFlow;
-
-use o3::buffer::{self, resident, segments};
+use o3::buffer::{self, resident, storage::NonEmpty};
 
 /// One independently owned, non-empty response fragment.
 #[must_use = "publish the response fragment or retain its owner"]
 #[repr(transparent)]
-pub struct Chunk<'d>(segments::Item<resident::Shared<'d>>);
+pub struct Chunk<'d>(NonEmpty<resident::Shared<'d>>);
 
 /// The exact owner rejected because it contains no response bytes.
 #[must_use = "recover the rejected empty owner"]
@@ -16,18 +14,18 @@ pub struct Empty<'d>(resident::Shared<'d>);
 
 impl<'d> Chunk<'d> {
     pub fn try_new(owner: resident::Shared<'d>) -> Result<Self, Empty<'d>> {
-        match segments::Item::new(owner) {
-            ControlFlow::Continue(owner) => Ok(Self(owner)),
-            ControlFlow::Break(owner) => Err(Empty(owner)),
+        match NonEmpty::try_new(owner) {
+            Ok(owner) => Ok(Self(owner)),
+            Err(rejected) => Err(Empty(rejected.into_parts().0)),
         }
     }
 
     pub fn owner(&self) -> &resident::Shared<'d> {
-        self.0.as_ref()
+        self.0.get_ref()
     }
 
     pub fn into_owner(self) -> resident::Shared<'d> {
-        self.0.into_inner()
+        self.0.into_storage()
     }
 }
 
@@ -55,7 +53,7 @@ impl<'a: 'd, 'd, const N: usize> From<&'a [u8; N]> for Chunk<'d> {
     /// Retains one borrowed array whose length proves at least one byte.
     fn from(bytes: &'a [u8; N]) -> Self {
         let bytes: &'d [u8; N] = bytes;
-        Self(segments::Item::from(bytes))
+        Self(NonEmpty::from(bytes))
     }
 }
 

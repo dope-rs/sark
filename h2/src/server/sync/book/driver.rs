@@ -1,274 +1,286 @@
-use core::ops::{self, ControlFlow};
+use std::{ops::ControlFlow, ptr};
 
 use dope::core::BranchError;
-use o3::buffer::{hold::evidence::Off, resident};
+use o3::buffer::resident;
 use sark_core::{
-    body::{Body, credit},
-    decode::{self, exec, request},
-    manifold::{
-        schedule::{self, typed},
-        stream::Boundary,
-    },
+    body::credit,
+    decode::{self, request, state},
+    life,
+    manifold::{schedule, stream::Boundary, task::response::State},
 };
-use sark_http::{field::metadata::section::rules, payload::owned, request::body::Ref};
+use sark_http::field::metadata::section::rules;
 
 use crate::{
-    conn::{self, event, machine},
+    conn::{self, event, machine, outputs},
     frame::numbers,
     server::{
-        self, response,
-        state::exchange::{Deferred, Routed, Sync, admit, try_dispatch},
-        sync::{
-            self,
-            book::{self, Control, Receiving, State, ingress::head::Begin, phase::Phase},
-        },
+        self, response::{self, Count, Encoder, Head},
+        state::exchange::{Accepted, Deferred, Routed, receive},
+        sync::{self, book::{self, phase::{self, Entry, Phase, Vacancy}, ingress::head::Begin}},
     },
     stream,
 };
 
-pub(in crate::server::sync) struct Driver<'a, 'd: 'a, R: decode::Decode, B, D> {
+pub(in crate::server::sync) struct Driver<'a, 'd: 'a, R: decode::Decode<'d>, B, O, D> {
     pub(super) connection: &'a mut machine::Connection<
-        crate::ServerRole,
-        R::Plan,
-        resident::Shared<'d>,
-        rules::RejectPush,
-        event::Ignore,
+        crate::ServerRole, R::Plan, resident::Shared<'d>, rules::RejectPush, event::Ignore,
     >,
     pub(super) router: &'a R,
     pub(super) limits: server::Config,
     pub(super) credit: &'a mut credit::raw::Account,
     pub(super) permit: B,
-    pub(super) report: D,
+    pub(super) owner: O,
+    pub(super) report: &'a mut D,
 }
 
-impl<'a, 'd: 'a, R, B, D> Driver<'a, 'd, R, B, D>
+impl<'a, 'd: 'a, R, B, O, D> Driver<'a, 'd, R, B, O, D>
 where
-    D: FnMut(conn::Error),
-    R: decode::Decode,
-    R::Prepared: request::Synchronous,
-    <<R::Head as request::Head>::Start as request::Selection<R::Prepared>>::Deferred<
-        Routed<'d, R::Prepared, R::Routes>,
-    >: Deferred<'d, R::Prepared, R::Routes>,
+    O: Copy,
+    D: crate::server::app::Diagnostic<std::convert::Infallible, O>,
+    R: decode::Decode<'d>,
+    R::Prepared: request::Synchronous<'d>,
+    book::Delayed<'d, R>: Deferred<'d, R>,
 {
-    fn is_available(&mut self) -> bool {
-        self.connection.output().len() < self.limits.max_outbound_bytes
-    }
-
-    fn finish_head(
-        &mut self,
-        stream: stream::Key,
-        result: Result<ops::ControlFlow<response::Head<'d>, response::Receipt<'d>>, conn::Error>,
-    ) -> Control<'d, R> {
-        match result {
-            Ok(ops::ControlFlow::Break(head)) => Self::retain(Phase::Head(head), Self::blocked()),
-            Ok(ops::ControlFlow::Continue(receipt)) => match receipt.into_pending() {
-                Some(pending) => self.start_body(stream, pending),
-                None => typed::Control::Complete,
-            },
-            Err(error) => self.removed(stream, BranchError::First(error)),
-        }
-    }
-
-    fn start_body(
-        &mut self,
-        stream: stream::Key,
-        mut pending: response::Pending<'d>,
-    ) -> Control<'d, R> {
-        match pending.turn(self.connection, stream) {
-            Ok(turn) => typed::Control::Fused {
-                value: pending,
-                turn,
-            },
-            Err(error) => self.removed(stream, BranchError::First(error)),
-        }
-    }
-
-    const fn blocked() -> schedule::Turn<conn::DataBlock> {
-        schedule::Turn::Blocked(conn::DataBlock::Egress)
-    }
-
-    const fn retain(phase: Phase<'d, R>, turn: schedule::Turn<conn::DataBlock>) -> Control<'d, R> {
-        typed::Control::Control { value: phase, turn }
-    }
-
     fn removed(
         &mut self,
         stream: stream::Key,
         error: BranchError<conn::Error, numbers::ErrorCode>,
-    ) -> Control<'d, R> {
-        let error = sync::response(error, &mut self.report);
+    ) -> schedule::ControlTurn<conn::DataBlock> {
+        let error = sync::response(error, self.owner, self.report);
         self.connection.streams().cancel(stream, error);
-        typed::Control::Remove
+        schedule::ControlTurn::idle()
     }
 
-    pub(super) fn routed(
+    fn body(
         &mut self,
-        stream: stream::Key,
-        routed: Routed<'d, R::Prepared, R::Routes>,
-    ) -> Control<'d, R>
-    where
-        R: decode::Guarded,
-    {
-        let encoder = response::Encoder::new(self.connection, stream, Ref::from_slice(&[]));
-        match admit::run::<R, _, Off, event::Ignore, _>(self.router, routed.into_state(), encoder) {
-            Ok(ControlFlow::Continue(prepared)) => match Sync::new(prepared).take() {
-                request::Body::Finished(request) => {
-                    // SAFETY: Book::pump lends this account only to its runtime's
-                    // driver; admission preserves the selected routed body's owner.
-                    let ready = match unsafe { book::raw::try_body::<R>(request, self.credit) } {
-                        Ok(ready) => ready,
-                        Err(error) => return self.removed(stream, BranchError::Second(error)),
-                    };
-                    self.request(stream, ready)
-                }
-                request::Body::Open(request) => typed::Control::Idle(request),
-            },
-            Ok(ControlFlow::Break((reject, input))) => {
-                // SAFETY: this rejection retains the runtime-selected route's body.
-                if let Err(error) = unsafe { book::raw::discard(input, self.credit) } {
-                    if let ControlFlow::Break(head) = reject {
-                        head.discard(self.connection);
-                    }
-                    return self.removed(stream, BranchError::Second(error.code()));
-                }
-                self.finish_head(stream, Ok(reject))
+        entry: Entry<'_, 'd, R>,
+        mut pending: ptr::NonNull<response::Pending<'d>>,
+    ) -> schedule::ControlTurn<conn::DataBlock> {
+        let stream = entry.key();
+        match unsafe { pending.as_mut() }.turn(self.connection, stream) {
+            Ok(schedule::Turn::Complete) => {
+                entry.discard();
+                schedule::ControlTurn::fused(schedule::Turn::Complete, schedule::WorkClass::Data)
             }
-            Err((error, failed, input)) => {
-                let error = sync::response(error, &mut self.report);
-                // SAFETY: failed admission returns the same selected route's body.
-                let error = match unsafe { book::raw::discard(input, self.credit) } {
-                    Ok(()) => error,
-                    Err(error) => error.code(),
-                };
-                self.removed(failed, BranchError::Second(error))
+            Ok(schedule::Turn::Idle) => {
+                entry.discard();
+                schedule::ControlTurn::fused(schedule::Turn::Idle, schedule::WorkClass::Data)
+            }
+            Ok(turn) => schedule::ControlTurn::fused(turn, schedule::WorkClass::Data).apply(entry),
+            Err(error) => {
+                entry.discard();
+                self.removed(stream, BranchError::First(error))
             }
         }
+    }
+
+    fn committed(
+        &mut self,
+        mut entry: Entry<'_, 'd, R>,
+        progress: ControlFlow<outputs::Full>,
+    ) -> schedule::ControlTurn<conn::DataBlock> {
+        if let ControlFlow::Break(_) = progress {
+            return schedule::ControlTurn::blocked(conn::DataBlock::Egress).apply(entry);
+        }
+        let place = ptr::NonNull::from(entry.get_mut());
+        let mut head: ptr::NonNull<Head<'d>> = unsafe { response::raw::head_ptr(place) };
+        let head = unsafe { head.as_mut() };
+        if head.pending.is_empty() {
+            entry.discard();
+            return schedule::ControlTurn::complete();
+        }
+        let pending = ptr::NonNull::from(&mut head.pending);
+        // repr(u8) gives both variants the identical Head/Pending field offset.
+        unsafe { place.as_ptr().cast::<u8>().write(phase::BODY) };
+        self.body(entry, pending)
     }
 
     fn request(
         &mut self,
+        mut vacant: Vacancy<'_, 'd, R>,
         stream: stream::Key,
-        ready: request::Admitted<exec::Sync, R::Prepared, Body<owned::Segments<'d>>>,
-    ) -> Control<'d, R> {
-        let reply =
-            try_dispatch::<R, Off, event::Ignore, _>(ready, self.router, self.connection, stream);
-        match reply {
-            Ok(reply) => self.finish_head(stream, Ok(reply)),
-            Err((error, failed)) => self.removed(failed, error),
+        ready: state::Ready<'d, R::Prepared>,
+    ) -> schedule::ControlTurn<conn::DataBlock> {
+        let target = unsafe { response::raw::destination(&mut vacant) };
+        let writer = Encoder::<_, _, life::mode::Disabled, _, _>::new(
+            self.connection, stream, target,
+            State::Complete(life::Outcome::Completed), Count::Pending, (), (),
+        );
+        let result = match self.router.try_dispatch(ready, writer) {
+            Ok((staged, head)) => match staged.connection.streams().headers().try_commit(stream) {
+                Ok(progress) => {
+                    let entry = vacant.insert(Phase::Head(head.into_inner()));
+                    std::mem::forget(staged);
+                    Ok((entry, progress))
+                }
+                Err(error) => {
+                    drop(head);
+                    drop(staged);
+                    Err((BranchError::First(error), stream))
+                }
+            },
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok((entry, progress)) => self.committed(entry, progress),
+            Err((error, stream)) => self.removed(stream, error),
         }
     }
 
-    fn drive_data(
+    pub(super) fn routed(
         &mut self,
+        mut vacant: Vacancy<'_, 'd, R>,
         stream: stream::Key,
-        pending: &mut response::Pending<'d>,
-    ) -> Result<schedule::Turn<conn::DataBlock>, numbers::ErrorCode> {
-        pending
-            .turn(self.connection, stream)
-            .map_err(|error| sync::response(BranchError::First(error), &mut self.report))
+        routed: Routed<'d, R>,
+    ) -> schedule::ControlTurn<conn::DataBlock>
+    where
+        R: decode::Guarded<'d>,
+    {
+        let next = 'admission: {
+            let target = unsafe { response::raw::destination(&mut vacant) };
+            let writer = Encoder::<_, _, life::mode::Disabled, _, _>::new(
+                self.connection, stream, target,
+                State::Complete(life::Outcome::Rejected), Count::Pending, (), (),
+            );
+            let (reply, input) = match self.router.try_admit::<_, _, Accepted<'d>>(routed, writer) {
+                ControlFlow::Continue(prepared) =>
+                    break 'admission ControlFlow::Continue((vacant, receive::<R::Prepared>(prepared))),
+                ControlFlow::Break((reply, input)) => (reply, input),
+            };
+            let reply = match reply {
+                Ok((staged, head)) => match staged.connection.streams().headers().try_commit(stream) {
+                    Ok(progress) => Ok((staged, head, progress)),
+                    Err(error) => {
+                        drop(head);
+                        drop(staged);
+                        Err((sync::response(BranchError::First(error), self.owner, self.report), stream))
+                    }
+                },
+                Err((error, failed)) => Err((sync::response(error, self.owner, self.report), failed)),
+            };
+            if let Err(error) = unsafe { book::raw::discard(input, self.credit) } {
+                if let Ok((staged, head, progress)) = reply {
+                    match progress {
+                        ControlFlow::Break(_) => drop(staged),
+                        ControlFlow::Continue(()) => std::mem::forget(staged),
+                    }
+                    drop(head);
+                }
+                break 'admission ControlFlow::Break(Err((error.code(), stream)));
+            }
+            ControlFlow::Break(match reply {
+                Ok((staged, head, progress)) => {
+                    let entry = vacant.insert(Phase::Head(head.into_inner()));
+                    std::mem::forget(staged);
+                    Ok((entry, progress))
+                }
+                Err(error) => Err(error),
+            })
+        };
+        match next {
+            ControlFlow::Continue((vacant, input)) => match input {
+                request::Body::Finished(input) => {
+                    match unsafe { book::raw::try_body::<R>(input, self.credit) } {
+                        Ok(ready) => self.request(vacant, stream, ready),
+                        Err(code) => self.removed(stream, BranchError::Second(code)),
+                    }
+                }
+                request::Body::Open(input) => {
+                    vacant.insert(Phase::Receiving(input));
+                    schedule::ControlTurn::idle()
+                }
+            },
+            ControlFlow::Break(Ok((entry, progress))) => self.committed(entry, progress),
+            ControlFlow::Break(Err((error, failed))) => self.removed(failed, BranchError::Second(error)),
+        }
     }
 }
 
-impl<'a, 'd: 'a, R, B, D> typed::Settle<Phase<'d, R>, response::Pending<'d>, Receiving<'d, R>>
-    for Driver<'a, 'd, R, B, D>
+impl<'a, 'd: 'a, R, B, O, D> schedule::Driver<Phase<'d, R>> for Driver<'a, 'd, R, B, O, D>
 where
-    D: FnMut(conn::Error),
-    R: decode::Decode,
-    R::Prepared: request::Synchronous,
-    <<R::Head as request::Head>::Start as request::Selection<R::Prepared>>::Deferred<
-        Routed<'d, R::Prepared, R::Routes>,
-    >: Deferred<'d, R::Prepared, R::Routes>,
+    O: Copy,
+    D: crate::server::app::Diagnostic<std::convert::Infallible, O>,
+    B: crate::server::sync::Budget,
+    R: decode::Decode<'d>,
+    R::Prepared: request::Synchronous<'d>,
+    <R::Head as request::Head<'d>>::Start: Begin<'d, R>,
+    book::Delayed<'d, R>: Deferred<'d, R>,
 {
     type Key = stream::Key;
-    type Error = numbers::ErrorCode;
-
-    fn settle(
-        &mut self,
-        stream: Self::Key,
-        phase: State<'d, R>,
-        terminal: schedule::Terminal<Self::Error>,
-    ) -> schedule::Settlement<State<'d, R>> {
-        if matches!(&terminal, schedule::Terminal::Idle) && matches!(&phase, State::Idle(_)) {
-            return schedule::Settlement::Keep(phase);
-        }
-        // SAFETY: Book::pump creates this driver solely for the runtime that
-        // owns the terminal phase and retains the account beside that runtime.
-        let (head, error) = match unsafe { book::raw::try_close(phase, self.credit) } {
-            Ok(head) => (
-                head,
-                match terminal {
-                    schedule::Terminal::Failed(error) => Some(error),
-                    schedule::Terminal::Complete | schedule::Terminal::Idle => None,
-                },
-            ),
-            Err(error) => (None, Some(error.code())),
-        };
-        if let Some(error) = error {
-            self.connection.streams().cancel(stream, error);
-        }
-        if let Some(head) = head {
-            head.discard(self.connection);
-        }
-        schedule::Settlement::Remove
-    }
-}
-
-impl<'a, 'd: 'a, R, B, P, D> typed::Driver<Phase<'d, R>, response::Pending<'d>, Receiving<'d, R>>
-    for Driver<'a, 'd, R, B, D>
-where
-    D: FnMut(conn::Error),
-    B: FnMut() -> Option<P>,
-    R: decode::Decode,
-    R::Prepared: request::Synchronous,
-    <R::Head as request::Head>::Start: Begin<'d, R>,
-    <<R::Head as request::Head>::Start as request::Selection<R::Prepared>>::Deferred<
-        Routed<'d, R::Prepared, R::Routes>,
-    >: Deferred<'d, R::Prepared, R::Routes>,
-{
     type Block = conn::DataBlock;
-    type Permit = P;
+    type Permit = B::Permit;
 
-    fn permit(&mut self) -> Option<Self::Permit> {
-        self.is_available().then(&mut self.permit).flatten()
+    fn permit(&mut self) -> Option<B::Permit> {
+        if self.connection.output().len() >= self.limits.max_outbound_bytes { return None; }
+        self.permit.permit()
     }
 
-    fn control(
+    fn turn(
         &mut self,
-        _permit: Self::Permit,
-        stream: Self::Key,
-        phase: Phase<'d, R>,
-    ) -> Control<'d, R> {
-        if !matches!(&phase, Phase::Head(_)) && !self.connection.streams().headers().is_ready() {
-            return Self::retain(phase, Self::blocked());
-        }
-        match phase {
+        _: B::Permit,
+        mut entry: Entry<'_, 'd, R>,
+        _: schedule::WorkClass,
+    ) -> schedule::ControlTurn<Self::Block> {
+        let stream = entry.key();
+        let place = ptr::NonNull::from(entry.get_mut());
+        match unsafe { &mut *place.as_ptr() } {
+            Phase::Routed(_) | Phase::Request(_) | Phase::Status(_)
+                if !self.connection.streams().headers().is_ready() =>
+            {
+                schedule::ControlTurn::blocked(conn::DataBlock::Egress).apply(entry)
+            }
             Phase::Routed(routed) => {
-                <<R::Head as request::Head>::Start as Begin<'d, R>>::resume(self, stream, routed)
+                let routed = ptr::NonNull::from(routed);
+                let vacant = entry.into_uninit();
+                let routed = unsafe { routed.as_ptr().read() };
+                <<R::Head as request::Head<'d>>::Start as Begin<'d, R>>::resume(
+                    self, vacant, stream, routed,
+                )
             }
-            Phase::Request(request) => self.request(stream, request),
-            Phase::Status(status) => match status.prepare(self.connection, stream, Boundary::End) {
-                Ok(head) => {
-                    let result = head.drive(self.connection);
-                    self.finish_head(stream, result)
-                }
-                Err(error) if error.is_pressure() => {
-                    Self::retain(Phase::Status(status), Self::blocked())
-                }
-                Err(error) => self.removed(stream, BranchError::First(error)),
-            },
-            Phase::Head(head) => {
-                let result = head.drive(self.connection);
-                self.finish_head(stream, result)
+            Phase::Request(ready) => {
+                let ready = ptr::NonNull::from(ready);
+                let vacant = entry.into_uninit();
+                self.request(vacant, stream, unsafe { ready.as_ptr().read() })
             }
+            Phase::Status(status) => {
+                let status = *status;
+                let mut vacant = entry.into_uninit();
+                let target = unsafe { response::raw::destination(&mut vacant) };
+                let writer = Encoder::<_, _, life::mode::Disabled, _, _>::new(
+                    self.connection, stream, target,
+                    State::Complete(life::Outcome::Rejected), Count::Pending, (), (),
+                );
+                let ready = match writer.status(status, Boundary::End) {
+                    Ok((staged, head)) => match staged.connection.streams().headers().try_commit(stream) {
+                        Ok(progress) => {
+                            let entry = vacant.insert(Phase::Head(head.into_inner()));
+                            std::mem::forget(staged);
+                            Ok((entry, progress))
+                        }
+                        Err(error) => { drop(head); drop(staged); Err(error) }
+                    },
+                    Err(error) if error.is_pressure() => {
+                        return schedule::ControlTurn::blocked(conn::DataBlock::Egress)
+                            .apply(vacant.insert(Phase::Status(status)));
+                    }
+                    Err(error) => Err(error),
+                };
+                match ready {
+                    Ok((entry, progress)) => self.committed(entry, progress),
+                    Err(error) => self.removed(stream, BranchError::First(error)),
+                }
+            }
+            Phase::Head(_) => {
+                match self.connection.streams().headers().try_commit(stream) {
+                    Ok(progress) => self.committed(entry, progress),
+                    Err(error) => {
+                        entry.discard();
+                        self.removed(stream, BranchError::First(error))
+                    }
+                }
+            }
+            Phase::Body(pending) => self.body(entry, ptr::NonNull::from(pending)),
+            Phase::Receiving(_) => schedule::ControlTurn::idle().apply(entry),
         }
-    }
-
-    fn data(
-        &mut self,
-        _permit: Self::Permit,
-        stream: stream::Key,
-        pending: &mut response::Pending<'d>,
-    ) -> Result<schedule::Turn<Self::Block>, Self::Error> {
-        self.drive_data(stream, pending)
     }
 }

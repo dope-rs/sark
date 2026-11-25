@@ -1,167 +1,113 @@
 use sark_core::{
-    body::{Body, buffered, credit, input},
-    decode::{
-        request,
-        state::{self, Slot, open},
-    },
+    body::{Policy, buffered, credit, receive::{raw::Receive, FinishError}},
+    decode::{exec, request, state::{self, Slot, body as state_body, open}},
 };
-use sark_http::payload::{owned, response::Body as _};
+use o3::buffer::{resident, segments::Shape};
 
-use crate::{
-    Payload,
-    manifold::requests::{
-        self,
-        entries::buffered::{Buffered, Finished, Receiving},
-        exchange,
-    },
-};
+use crate::{manifold::requests::{self, entries::buffered::{Buffered, Finished, Receiving}, exchange}};
 
 /// # Safety
-/// `body` is the state held by the exact slot whose account supplied `origin`.
-pub(super) unsafe fn try_finish<
-    'd,
-    P: request::Prepared,
-    E: credit::Evidence,
-    O: credit::Origin,
->(
-    body: Buffered<'d, P>,
-    ledger: &mut credit::raw::Ledger<'_, O>,
-    evidence: E,
-    origin: O,
+/// The selected slot owns this body and its issuing account.
+pub(super) unsafe fn try_finish<'d, P: request::Prepared<'d>, E: credit::Evidence, O: credit::Origin>(
+    body: Buffered<'d, P>, ledger: &mut credit::raw::Ledger<'_, O>, evidence: E, _: O,
 ) -> Result<Finished<'d, P>, exchange::Error> {
-    state::Flow::fold_open(body.request, Finish::new(ledger, evidence, origin))
+    state::Flow::fold_open(body, Finish { ledger, evidence })
 }
 
 /// # Safety
-/// `body` remains under the exact selected slot and its issuing account loan.
-pub(super) unsafe fn try_push<'d, P: request::Prepared, E: credit::Evidence, O: credit::Origin>(
-    body: &mut Buffered<'d, P>,
-    ledger: &mut credit::raw::Ledger<'_, O>,
+/// The selected slot owns this body and its issuing account.
+pub(super) unsafe fn try_push<'d, E: credit::Evidence, O: credit::Origin>(
+    body: &mut impl state_body::Flow<Receiving<'d>>,
+    ledger: &mut credit::raw::Ledger<'_, O>, evidence: E, input: Shape<resident::Shared<'d>>,
+    request: credit::Limits, conn: credit::Limits,
+) -> Result<(), requests::Error>
+{
+    state_body::Flow::inspect(body, Push { ledger, evidence, input, request, conn })
+}
+
+struct Push<'a, 'c, 'd, E, O: credit::Origin> {
+    ledger: &'a mut credit::raw::Ledger<'c, O>,
     evidence: E,
-    input: Payload<'d>,
+    input: Shape<resident::Shared<'d>>,
     request: credit::Limits,
     conn: credit::Limits,
-) -> Result<(), requests::Error> {
-    let bytes = input.len();
-    let chunks = input.count();
-    let body = state::Flow::open_mut(&mut body.request);
-    // SAFETY: the caller holds this selected slot and its issuing account.
-    let mut body = unsafe { ledger.bind_mut(body) };
-    let pushed = body.try_push(
-        ledger,
-        evidence,
-        input::Input::new(input, bytes, chunks),
-        request,
-        conn,
-        |current, input| {
-            let incoming = input.into_body();
-            match current {
-                Some(current) => match current.try_extend(incoming) {
-                    Ok(body) => buffered::Retain::Accepted {
-                        storage: Some(body),
-                    },
-                    Err(rejected) => {
-                        let ((body, incoming), error) = rejected.into_parts();
-                        buffered::Retain::Rejected {
-                            storage: Some(body),
-                            input: Payload::from_body(incoming),
-                            error,
-                        }
-                    }
-                },
-                None => buffered::Retain::Accepted {
-                    storage: Some(incoming),
-                },
-            }
-        },
-    );
-    match pushed {
-        buffered::Push::Accepted | buffered::Push::Discarded(_) => Ok(()),
-        buffered::Push::Rejected { error, .. } => Err(requests::Error::Payload(error)),
+}
+
+impl<'d, E: credit::Evidence, O: credit::Origin> Push<'_, '_, 'd, E, O> {
+    fn receive<R: Receive<'d, Shape<resident::Shared<'d>>>>(self, body: &mut R) -> Result<(), requests::Error> {
+        // SAFETY: try_push lends the selected slot under its issuing account.
+        let pushed = unsafe { R::try_push(body, self.ledger, self.evidence, self.input, self.request, self.conn) };
+        match pushed {
+            buffered::Push::Accepted | buffered::Push::Discarded(_) => Ok(()),
+            buffered::Push::Rejected { error, .. } => Err(requests::Error::Payload(error)),
+        }
+    }
+}
+
+impl<'d, E: credit::Evidence, O: credit::Origin> state_body::Inspect<Receiving<'d>> for Push<'_, '_, 'd, E, O> {
+    type Output = Result<(), requests::Error>;
+    fn apply<P: Policy>(self, value: state_body::Mut<'_, Receiving<'d>, P>) -> Self::Output {
+        match value {
+            state_body::Mut::SyncOpen(body) => self.receive(body),
+            state_body::Mut::TaskOpen(body) => self.receive(body),
+            state_body::Mut::SyncFinished(never)
+            | state_body::Mut::TaskFinished(never)
+            | state_body::Mut::DuplexOpen(never)
+            | state_body::Mut::DuplexFinished(never)
+            | state_body::Mut::UnsupportedOpen(never)
+            | state_body::Mut::UnsupportedFinished(never) => match *never {},
+        }
     }
 }
 
 /// # Safety
-/// `body` is removed from the exact slot whose account supplied `origin`.
-pub(super) unsafe fn try_discard<
-    'd,
-    P: request::Prepared,
-    E: credit::Evidence,
-    O: credit::Origin,
->(
-    body: Buffered<'d, P>,
-    ledger: &mut credit::raw::Ledger<'_, O>,
-    mut evidence: E,
-    origin: O,
+/// The selected slot owns this body and its issuing account.
+pub(super) unsafe fn try_discard<'d, E: credit::Evidence, O: credit::Origin>(
+    body: impl state_body::Flow<Receiving<'d>>,
+    ledger: &mut credit::raw::Ledger<'_, O>, evidence: E, origin: O,
 ) -> Result<(), requests::Error> {
-    state::Flow::consume(body.request, |body| {
-        // SAFETY: the caller retains this body and its exact issuing account.
-        let body = unsafe { credit::raw::Bind::bind(body, origin) };
-        body.discard(ledger, &mut evidence)
-            .abandon(evidence)
-            .map_err(requests::Error::from)
-    })
+    let release = crate::manifold::requests::entries::buffered::release(body);
+    // SAFETY: try_discard consumes this selected slot under its issuing account.
+    let release = unsafe { credit::raw::Bind::bind(release, origin) };
+    release.try_abandon(ledger, evidence).map_err(requests::Error::from)
 }
 
-struct Finish<'a, 'account, E, O: credit::Origin> {
-    ledger: &'a mut credit::raw::Ledger<'account, O>,
+struct Finish<'a, 'c, E, O: credit::Origin> {
+    ledger: &'a mut credit::raw::Ledger<'c, O>,
     evidence: E,
-    origin: O,
 }
 
-impl<'a, 'account, E, O: credit::Origin> Finish<'a, 'account, E, O> {
-    const fn new(ledger: &'a mut credit::raw::Ledger<'account, O>, evidence: E, origin: O) -> Self {
-        Self {
-            ledger,
-            evidence,
-            origin,
-        }
-    }
-
-    fn try_finish<'d, K, P, S>(
-        mut self,
-        slot: S,
-        body: buffered::State<owned::Segments<'d>>,
-    ) -> Result<request::Admitted<K, P, Body<owned::Segments<'d>>>, exchange::Error>
-    where
-        E: credit::Evidence,
-        S: Slot<P>,
-    {
-        // SAFETY: Finish is created only inside the selected slot's exact
-        // account scope, and consumes that slot's buffered body.
-        let body = unsafe { credit::raw::Bind::bind(body, self.origin) };
-        match slot
-            .admit::<K, _>(body)
-            .try_map_body(|body| body.try_finish(self.ledger, &mut self.evidence))
-        {
-            Ok(request) => Ok(request),
-            Err(failure) => {
-                let error = *failure.error().error();
-                match failure
-                    .discard()
-                    .try_release(self.ledger, &mut self.evidence)
-                {
-                    Ok(_) => Err(exchange::Error::Request(error.into())),
-                    Err(rejected) => Err(exchange::Error::Release {
-                        body: error,
-                        release: *rejected.error(),
-                    }),
-                }
-            }
-        }
+fn failure(error: FinishError) -> exchange::Error {
+    match error {
+        FinishError::Body(body) => exchange::Error::Request(body.into()),
+        FinishError::Release { body, release } => exchange::Error::Release { body, release },
     }
 }
 
-impl<'d, P, E: credit::Evidence, O: credit::Origin> open::Fold<P, Receiving<'d>>
-    for Finish<'_, '_, E, O>
-{
+impl<'d, P: request::Prepared<'d>, E: credit::Evidence, O: credit::Origin> open::Fold<'d, P, Receiving<'d>> for Finish<'_, '_, E, O> {
     type Output = Result<Finished<'d, P>, exchange::Error>;
 
-    fn sync<S: Slot<P>>(self, slot: S, body: buffered::State<owned::Segments<'d>>) -> Self::Output {
-        self.try_finish(slot, body).map(Finished::Sync)
+    fn sync<S: Slot<'d, P, Kind = exec::Sync>>(mut self, slot: S, body: <S::Body as Policy>::Receiving<'d, Shape<resident::Shared<'d>>>) -> Self::Output {
+        // SAFETY: try_finish consumes this selected slot under its issuing account.
+        let body = match unsafe { <<S::Body as Policy>::Receiving<'d, Shape<resident::Shared<'d>>> as Receive<'d, Shape<resident::Shared<'d>>>>::try_finish(body, self.ledger, &mut self.evidence) } {
+            Ok(body) => body,
+            Err(rejected) => {
+                drop(slot);
+                return Err(failure(<<S::Body as Policy>::Receiving<'d, Shape<resident::Shared<'d>>> as Receive<'d, Shape<resident::Shared<'d>>>>::reject(rejected, self.ledger, &mut self.evidence)));
+            }
+        };
+        Ok(Finished::Sync(slot.finished::<state::Received<'d>>(body)))
     }
 
-    fn task<S: Slot<P>>(self, slot: S, body: buffered::State<owned::Segments<'d>>) -> Self::Output {
-        self.try_finish(slot, body).map(Finished::Task)
+    fn task<S: state::TaskSlot<'d, P>>(mut self, slot: S, body: buffered::State<Shape<resident::Shared<'d>>>) -> Self::Output {
+        // SAFETY: try_finish consumes this selected slot under its issuing account.
+        let body = match unsafe { <_ as Receive<'d, Shape<resident::Shared<'d>>>>::try_finish(body, self.ledger, &mut self.evidence) } {
+            Ok(body) => body,
+            Err(rejected) => {
+                drop(slot);
+                return Err(failure(<buffered::State<Shape<resident::Shared<'d>>> as Receive<'d, Shape<resident::Shared<'d>>>>::reject(rejected, self.ledger, &mut self.evidence)));
+            }
+        };
+        Ok(Finished::Task(slot.admit(body)))
     }
 }

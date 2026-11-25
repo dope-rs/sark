@@ -31,8 +31,7 @@ fn response_per_turn() {
                     Echo(&rejected),
                     context,
                     listener,
-                    common::recover,
-                    |result| result.expect("gRPC runtime"),
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("server bank");
             assert!(

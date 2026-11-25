@@ -1,32 +1,27 @@
-use crate::manifold::owners;
-use o3::mem::Rejected;
+use o3::{buffer::{resident, segments::Shape}, mem::Rejected};
 use sark_core::manifold::task::app;
 use sark_core::{
-    body::{self, admit, stream::Stream},
-    decode::{exec, request, state},
+    body::{self, admit},
+    decode::{exec, request},
 };
 use sark_http::payload::{
-    owned,
     response::{Method, status::Code},
 };
 
-use crate::manifold::{
-    encoder,
-    requests::{Id, duplex, entries, task},
-};
+use crate::manifold::requests::{Id, duplex, entries};
 
 type Failure<'d, K, P> = request::Failure<
     K,
     P,
-    Rejected<(admit::Track<admit::Finished>, owned::Segments<'d>), body::Error>,
+    Rejected<(admit::Track<admit::Finished>, Shape<resident::Shared<'d>>), body::Error>,
 >;
 
 #[repr(transparent)]
-pub(in crate::manifold) struct Reserved<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> {
+pub(in crate::manifold) struct Reserved<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> {
     pub(super) entry: entries::Detached<'a, 'd, A, M>,
 }
 
-impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Reserved<'_, 'd, A, M> {
+impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Reserved<'_, 'd, A, M> {
     pub(in crate::manifold::requests) fn id(&self) -> Id {
         let entry = &self.entry.owner.entry;
         Id::from_entry(entry.get().identity, entry.key())
@@ -49,13 +44,11 @@ impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Reserved<'_, 'd, A, M> {
         self.entry.push::<false>();
     }
 
-    pub(in crate::manifold) fn close(mut self, response: encoder::Pending<'d, M>) {
-        self.entry.owner.entry.get_mut().entry = entries::Entry::Closing(response);
-        self.entry.push::<false>();
+    pub(in crate::manifold) fn entry_mut(&mut self) -> &mut entries::Entry<'d, A, M> {
+        &mut self.entry.owner.entry.get_mut().entry
     }
 
-    pub(in crate::manifold) fn response(mut self, response: encoder::Pending<'d, M>) {
-        self.entry.owner.entry.get_mut().entry = entries::Entry::Response(response);
+    pub(in crate::manifold) fn ready(self) {
         self.entry.push::<false>();
     }
 
@@ -64,32 +57,13 @@ impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Reserved<'_, 'd, A, M> {
         self.entry.push::<false>();
     }
 
-    pub(in crate::manifold) fn buffer(
-        mut self,
-        request: <<A::Prepared as request::Prepared>::Family as state::Family<A::Prepared>>::State<
-            entries::Receiving<'d>,
-        >,
-    ) {
-        self.entry.owner.entry.get_mut().entry =
-            entries::Entry::Pending(entries::Buffered::new(request));
+    pub(in crate::manifold) fn buffer(mut self, request: entries::Buffered<'d, A::Prepared>) {
+        self.entry.owner.entry.get_mut().entry = entries::Entry::Pending(request);
     }
 
-    pub(in crate::manifold) fn build(mut self, start: admit::Start, build: A::Build) {
-        let body = match start {
-            admit::Start::Open(open) => Stream::new(open, build),
-            admit::Start::Finished(done) => Stream::finished(done, build),
-        };
-        self.entry.owner.entry.get_mut().entry = entries::Entry::Building(body);
+    pub(in crate::manifold) fn build(mut self, build: A::Build) {
+        self.entry.owner.entry.get_mut().entry = entries::Entry::Building(build);
         self.entry.push::<false>();
-    }
-
-    pub(in crate::manifold) fn sync(
-        mut self,
-        request: request::Admitted<exec::Sync, A::Prepared, admit::Track<admit::Finished>>,
-    ) -> Result<(Self, task::Buffered<'d, A::Prepared>), Failure<'d, exec::Sync, A::Prepared>> {
-        let request = self.finish(request)?;
-        let method = self.entry.owner.entry.get().method;
-        Ok((self, task::Buffered { request, method }))
     }
 
     pub(in crate::manifold) fn task(
@@ -98,7 +72,7 @@ impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Reserved<'_, 'd, A, M> {
     ) -> Result<(), Failure<'d, exec::Task, A::Prepared>> {
         let request = self.finish(request)?;
         self.entry.owner.entry.get_mut().entry =
-            entries::Entry::Deferred(task::Input::Buffered(request));
+            entries::Entry::Deferred(request);
         self.entry.push::<false>();
         Ok(())
     }
@@ -107,11 +81,11 @@ impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Reserved<'_, 'd, A, M> {
         &mut self,
         request: request::Admitted<K, A::Prepared, admit::Track<admit::Finished>>,
     ) -> Result<
-        request::Admitted<K, A::Prepared, body::Body<owned::Segments<'d>>>,
+        request::Admitted<K, A::Prepared, body::Body<Shape<resident::Shared<'d>>>>,
         Failure<'d, K, A::Prepared>,
     > {
         let request =
-            request.try_map_body(|done| body::Body::try_new(done, owned::Segments::new()));
+            request.try_map_body(|done| body::Body::try_new(done, Shape::Empty));
         if request.is_err() {
             self.entry.owner.entry.get_mut().entry = entries::Entry::Stopped;
         }

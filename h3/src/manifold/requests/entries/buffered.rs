@@ -1,48 +1,34 @@
-use core::{convert::Infallible, marker::PhantomData};
-
 use sark_core::{
-    body::{Body, buffered, credit},
-    decode::{
-        exec, request,
-        state::{self, Family, Set, open},
-    },
+    body::{Body, Policy, buffered, credit, receive::raw::Receive},
+    decode::{exec, request, state::{self, open}},
 };
-use sark_http::payload::owned;
+use o3::buffer::{resident, segments::Shape};
 
-pub(in crate::manifold) struct Receiving<'d>(PhantomData<&'d ()>);
+pub(in crate::manifold) type Receiving<'d> = open::Receiving<'d, Shape<resident::Shared<'d>>, buffered::State<Shape<resident::Shared<'d>>>>;
+pub(in crate::manifold) type Buffered<'d, P> =
+    open::Buffered<'d, P, Shape<resident::Shared<'d>>, buffered::State<Shape<resident::Shared<'d>>>>;
 
-impl<'d> Set for Receiving<'d> {
-    type SyncOpen = buffered::State<owned::Segments<'d>>;
-    type SyncFinished = Infallible;
-    type TaskOpen = buffered::State<owned::Segments<'d>>;
-    type TaskFinished = Infallible;
-    type DuplexOpen = Infallible;
-    type DuplexFinished = Infallible;
-    type UnsupportedOpen = Infallible;
-    type UnsupportedFinished = Infallible;
+pub(in crate::manifold) enum Finished<'d, P: request::Prepared<'d>> {
+    Sync(state::Ready<'d, P>),
+    Task(request::Admitted<exec::Task, P, Body<Shape<resident::Shared<'d>>>>),
 }
 
-impl<'d> open::Set for Receiving<'d> {
-    type Body = buffered::State<owned::Segments<'d>>;
+pub(in crate::manifold::requests) fn release<'d>(body: impl state::body::Flow<Receiving<'d>>) -> credit::Release<credit::raw::Stored> {
+    state::body::Flow::fold(body, Release)
 }
 
-pub(in crate::manifold) struct Buffered<'d, P: request::Prepared> {
-    pub(super) request: <P::Family as Family<P>>::State<Receiving<'d>>,
-}
+struct Release;
 
-pub(in crate::manifold) enum Finished<'d, P> {
-    Sync(request::Admitted<exec::Sync, P, Body<owned::Segments<'d>>>),
-    Task(request::Admitted<exec::Task, P, Body<owned::Segments<'d>>>),
-}
-
-impl<'d, P: request::Prepared> Buffered<'d, P> {
-    pub(in crate::manifold) const fn new(
-        request: <P::Family as Family<P>>::State<Receiving<'d>>,
-    ) -> Self {
-        Self { request }
-    }
-
-    pub(in crate::manifold::requests) fn into_release(self) -> credit::Release {
-        state::Flow::consume(self.request, buffered::State::into_release)
+impl<'d> state::body::Fold<Receiving<'d>> for Release {
+    type Output = credit::Release<credit::raw::Stored>;
+    fn apply<P: Policy>(self, value: state::body::Value<Receiving<'d>, P>) -> Self::Output {
+        use state::body::Value;
+        match value {
+            Value::SyncOpen(body) => <P::Receiving<'d, Shape<resident::Shared<'d>>> as Receive<'d, Shape<resident::Shared<'d>>>>::into_release(body),
+            Value::TaskOpen(body) => body.into_release(),
+            Value::SyncFinished(never) | Value::TaskFinished(never)
+            | Value::DuplexOpen(never) | Value::DuplexFinished(never)
+            | Value::UnsupportedOpen(never) | Value::UnsupportedFinished(never) => match never {},
+        }
     }
 }

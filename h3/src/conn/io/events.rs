@@ -1,7 +1,6 @@
 use dope_quic::wire::stream::Id;
 use sark_http::{
     field::metadata::section::{self, rules, state::Selected},
-    payload::response::Body as _,
 };
 
 use crate::{

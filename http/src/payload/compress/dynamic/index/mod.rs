@@ -1,33 +1,47 @@
 use o3::depot::map::{compact, compact::Access as _};
 
-use crate::payload::compress::dynamic::hash;
+use crate::payload::compress::dynamic::{Field, hash};
 
 pub(super) mod raw;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error(compact::Error);
 
-pub(super) struct Search<Q: compact::raw::Query>(Q);
+pub(super) struct Search<'field, Q: compact::raw::Query, const N: usize>
+{
+    entries: compact::raw::Iter<Q>,
+    field: [&'field [u8]; N],
+    retained: usize,
+}
 
-impl<Q: compact::raw::Query> Search<Q> {
-    pub(super) const fn new(owner: Q) -> Self {
-        Self(owner)
+impl<'field, Q: compact::raw::Query, const N: usize> Search<'field, Q, N>
+{
+    pub(super) fn new(owner: Q, hash: u64, field: [&'field [u8]; N], retained: usize) -> Self {
+        let entries = if retained == 0 {
+            compact::raw::Iter::empty(owner, hash)
+        } else {
+            owner.scan(hash)
+        };
+        Self { entries, field, retained }
     }
+}
 
-    pub(super) fn find<I: Copy>(
-        self,
-        hash: u64,
-        mut accept: impl FnMut(Q::Item) -> Option<(usize, I)>,
-    ) -> Option<I> {
-        let mut best: Option<(usize, I)> = None;
-        self.0.scan(hash, |item| {
-            if let Some(found) = accept(item)
-                && best.is_none_or(|current| found.0 < current.0)
+impl<'a, Q, const N: usize> Iterator for Search<'_, Q, N>
+where
+    Q: compact::raw::Query<Item = (usize, Field<'a>)>,
+{
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for (relative, entry) in self.entries.by_ref() {
+            if relative < self.retained
+                && [entry.name, entry.value].into_iter().zip(self.field)
+                    .all(|(actual, expected)| actual.is_equal(expected))
             {
-                best = Some(found);
+                return Some(relative);
             }
-        });
-        best.map(|found| found.1)
+        }
+        None
     }
 }
 

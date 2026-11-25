@@ -256,15 +256,15 @@ impl<'a> Machine<'a> {
     /// Statuses outside 301, 302, 303, 307, and 308 are final responses.
     /// Looks up the location only when that status requires a redirect.
     /// Redirects to another origin fail before any request is replayed.
-    pub fn response<'head>(
+    pub fn response(
         self,
         status: status::Code,
-        location: impl FnOnce() -> Option<&'head [u8]>,
+        fields: &[u8],
     ) -> Result<Action<'a>, Failure> {
         let Some(rewrite) = Rewrite::select(status, &self.method) else {
             return Ok(Action::Complete);
         };
-        let location = location()
+        let location = super::response::find(fields, b"location")
             .ok_or(crate::Error::Redirect(Error::Location))
             .map_err(possibly_committed)?;
         let location = str::from_utf8(location)

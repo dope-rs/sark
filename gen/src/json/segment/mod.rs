@@ -176,6 +176,8 @@ fn emit(
     let mut variants = Vec::with_capacity(fields.len());
     let mut steps = Vec::with_capacity(fields.len());
     let mut releases = Vec::with_capacity(fields.len());
+    let mut prefix_releases = Vec::new();
+    let mut field_releases = Vec::new();
     for (index, field) in fields.iter().enumerate() {
         let current = &phases[index];
         let stage = quote::quote!(#phase::#current);
@@ -198,20 +200,6 @@ fn emit(
             #next
         });
         let slot = &field.bind;
-        let release = fields[..index]
-            .iter()
-            .enumerate()
-            .map(|(index, field)| {
-                let index = syn::Index::from(index);
-                release_value(
-                    paths,
-                    field,
-                    quote::quote!(#v_prefix.#index),
-                    request,
-                    &context,
-                )
-            })
-            .collect::<Vec<_>>();
         let job = if field.mode.seq {
             let elem = types::View::new(&field.ty).vector().ok_or_else(|| {
                 syn::Error::new_spanned(&field.ty, "#[field(seq)] requires a Vec<T> field")
@@ -381,9 +369,20 @@ fn emit(
                         #admitted_release
                         #input::Released => {}
                     }
-                    #(#release)*
+                    #(#prefix_releases)*
                 }
             });
+            let index = syn::Index::from(index);
+            let ident = &field.ident;
+            let [prefix, member] = release_values(
+                paths,
+                field,
+                [quote::quote!(#v_prefix.#index), quote::quote!(self.#ident)],
+                request,
+                &context,
+            );
+            prefix_releases.push(prefix);
+            field_releases.push(member);
         } else {
             variants.push(quote::quote!(#current { input: #ns_json::segment::Document<'d>, prefix: (#(#prefix,)*) }));
             let value = scalar_value(paths, field, index, request, quote::quote!(self.__context))?;
@@ -410,32 +409,11 @@ fn emit(
                     if #v_doc.retire(#v_budget).is_pending() {
                         return ::core::task::Poll::Pending;
                     }
-                    #(#release)*
+                    #(#prefix_releases)*
                 }
             });
         }
     }
-    let release_done = fields
-        .iter()
-        .enumerate()
-        .map(|(index, field)| {
-            let index = syn::Index::from(index);
-            release_value(
-                paths,
-                field,
-                quote::quote!(#v_prefix.#index),
-                request,
-                &context,
-            )
-        })
-        .collect::<Vec<_>>();
-    let release_value = fields
-        .iter()
-        .map(|field| {
-            let ident = &field.ident;
-            release_value(paths, field, quote::quote!(self.#ident), request, &context)
-        })
-        .collect::<Vec<_>>();
     Ok(quote::quote! {
         enum #phase #scope {
             #(#variants,)*
@@ -512,7 +490,7 @@ fn emit(
                         if #v_rel.retire(#v_budget).is_pending() {
                             return ::core::task::Poll::Pending;
                         }
-                        #(#release_done)*
+                        #(#prefix_releases)*
                     }
                     #phase::Released => return ::core::task::Poll::Ready(()),
                 }
@@ -550,53 +528,55 @@ fn emit(
                 &mut self,
                 #v_budget: &mut ::core::primitive::usize,
             ) -> ::core::task::Poll<()> {
-                #(#release_value)*
+                #(#field_releases)*
                 ::core::task::Poll::Ready(())
             }
         }
     })
 }
 
-fn release_value(
+fn release_values(
     paths: &Paths,
     field: &plan::JsonField,
-    value: proc_macro2::TokenStream,
+    values: [proc_macro2::TokenStream; 2],
     request: bool,
     context: &proc_macro2::TokenStream,
-) -> proc_macro2::TokenStream {
+) -> [proc_macro2::TokenStream; 2] {
     let ns_json = &paths.json;
     let [v_budget, v_values] = ["__budget", "__values"].map(tokens::local);
     if field.mode.seq && !field.mode.nested {
-        return quote::quote! {
-            {
-                let #v_values = &mut #value;
-                while !#v_values.is_empty() {
-                    if *#v_budget == 0 {
-                        return ::core::task::Poll::Pending;
+        return values.map(|value| {
+            quote::quote! {
+                {
+                    let #v_values = &mut #value;
+                    while !#v_values.is_empty() {
+                        if *#v_budget == 0 {
+                            return ::core::task::Poll::Pending;
+                        }
+                        *#v_budget -= 1;
+                        #v_values.truncate(#v_values.len() - 1);
                     }
-                    *#v_budget -= 1;
-                    #v_values.truncate(#v_values.len() - 1);
                 }
             }
-        };
+        });
     }
     let release = if field.mode.seq {
         quote::quote!(#ns_json::segment::release::<_, #context>)
-    } else if field.mode.nested {
+    } else {
         let ty = &field.ty;
         if request {
             quote::quote!(<<#ty as #ns_json::segment::IntoRequest>::Request<'req> as #ns_json::segment::Decode<#context>>::release)
         } else {
             quote::quote!(<#ty as #ns_json::segment::Decode<#context>>::release)
         }
-    } else {
-        return proc_macro2::TokenStream::new();
     };
-    quote::quote! {
-        if #release(&mut #value, #v_budget).is_pending() {
-            return ::core::task::Poll::Pending;
+    values.map(|value| {
+        quote::quote! {
+            if #release(&mut #value, #v_budget).is_pending() {
+                return ::core::task::Poll::Pending;
+            }
         }
-    }
+    })
 }
 
 fn scalar_value(

@@ -1,9 +1,8 @@
 use std::ops::ControlFlow;
 
-use dope::{
-    manifold::app::receive,
-    net::wire::{self, receive::scoped},
-};
+use dope::manifold::app::receive;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::receive::scoped;
 use o3::buffer::{resident, write::consume::scope};
 use sark_http::field::metadata::section::rules;
 

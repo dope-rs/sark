@@ -1,43 +1,23 @@
 use core::marker::PhantomData;
 use std::{mem, num::NonZero, time};
 
-use claim::Needs;
-use dope::{
-    core::{
-        driver,
-        driver::{
-            route,
-            settings::{claim, errors},
-            storage,
-        },
-    },
-    manifold::{
-        app::env,
-        client::{
-            port,
-            session::{codec::staging, ingress},
-        },
-        network::client::topology,
-        service::{self, health, sync},
-    },
-    net,
-    net::{
-        link::{egress, egress::metadata::arena},
-        wire::Identity,
-    },
-};
-use driver::settings::Resource;
+use dope::core::driver::{route, storage};
+use dope::core::driver::settings::errors;
+use dope::manifold::client::port;
+use dope::manifold::client::session::codec::staging;
+use dope::manifold::client::session::ingress;
+use dope::manifold::service::health;
+use dope::manifold::network::connection::egress::metadata::arena;
 use errors::Claim;
 use hold::limits;
 use o3::{
     alloc,
-    buffer::{hold, pool, resident::Shared},
+    buffer::{hold, pool},
     depot::{capacity, queue::resident},
 };
 use port::error;
-use sark_core::manifold::client::domain;
 use sark_h2::client;
-use topology::plan::{Local, Plan, Spec, Standard};
+use dope::manifold::network::client::topology::plan::{Local, Plan, Spec, Standard};
 
 use crate::{
     client::{
@@ -82,19 +62,6 @@ impl From<Claim> for Error {
     }
 }
 
-type Address<E> = <<E as env::Spec>::Transport as net::Transport>::Addr;
-type Install<ID, E> = topology::Install<
-    ID,
-    MAX_CONNECTIONS,
-    E,
-    channel::Binding,
-    Standard,
-    sync::Preserve,
-    Address<E>,
-    16,
-    Local<staging::Direct>,
->;
-
 pub struct Settings<ID: route::Identity = route::KeyTag<0>> {
     pub(in crate::client::manifold) plan: Layout,
     route: PhantomData<fn() -> ID>,
@@ -118,67 +85,44 @@ impl<ID: route::Identity> Settings<ID> {
         })
     }
 
-    pub fn install<E>(
-        self,
-        peers: service::Snapshot<service::Endpoint<Address<E>, Address<E>>>,
+    pub fn try_connector(
+        &self,
         base: time::Duration,
         max: time::Duration,
-    ) -> Result<(Self, Install<ID, E>), Error>
-    where
-        E: env::Spec<Wire = Identity>,
-        E::Transport: net::Transport,
-    {
-        let plan = Plan::new(
+    ) -> Result<Plan<ID, MAX_CONNECTIONS, Standard, Local<staging::Direct>>, Error> {
+        Ok(Plan::new(
             1,
             Spec::new(base, max)
                 .map_err(Error::Retry)?
                 .with_egress(self.plan.staging.retained()),
-        )?;
-        let install = topology::Install::from_plan(peers, plan, channel::Binding);
-        Ok((self, install))
-    }
-}
-
-impl<ID: route::Identity> Resource for Settings<ID> {
-    fn include_in(&self, needs: Needs) -> Result<Needs, Claim> {
-        Ok(needs)
+        )?)
     }
 }
 
 impl<ID: route::Identity> storage::Plan for Settings<ID> {
     type Output<'p, 'd>
-        = channel::Port<'p, 'd, ID>
+        = channel::Port<'d, ID>
     where
         Self: 'd,
         'd: 'p;
 }
 
-impl<ID: route::Identity> storage::Build for Settings<ID> {
-    type Store<'d>
-        = arena::Store<'d>
-    where
-        Self: 'd;
+impl<ID: route::Identity> storage::Create for Settings<ID> {
     type Error = Error;
-
-    fn try_store<'d>(&self) -> Result<Self::Store<'d>, Self::Error>
-    where
-        Self: 'd,
-    {
-        arena::Store::try_lanes(self.plan.staging.retained(), self.plan.staging.capacity())
-            .map_err(Error::from)
-    }
 
     fn try_build<'p, 'd>(
         self,
-        backing: &'p mut Self::Store<'d>,
         builder: storage::Context<'_, 'd>,
     ) -> Result<Self::Output<'p, 'd>, Self::Error>
     where
         Self: 'd,
         'd: 'p,
     {
+        let backing = arena::Store::try_lanes(
+            self.plan.staging.retained(), self.plan.staging.capacity(),
+        )?;
         let receive = builder.receive().buffer_len().into_nonzero().get() as usize;
-        let policy = <client::Plan<section::Plan> as domain::Plan<Shared<'_>>>::RETENTION;
+        let policy = sark_h2::INGRESS_RETENTION;
         let receive = policy
             .try_limit(receive)
             .map_err(Error::InboundResidentCapacity)?;
@@ -206,7 +150,7 @@ impl<ID: route::Identity> storage::Build for Settings<ID> {
 
 #[derive(Clone, Copy)]
 pub(in crate::client::manifold) struct Layout {
-    pub(in crate::client::manifold) protocol: plan::Plan<client::Plan<section::Plan>>,
+    pub(in crate::client::manifold) protocol: plan::Plan,
     pub(in crate::client::manifold) prefixes: pool::Layout,
     pub(in crate::client::manifold) inbound: limits::Bound,
     pub(in crate::client::manifold) waiters: NonZero<usize>,
@@ -223,7 +167,7 @@ impl Layout {
         waiters: usize,
     ) -> Result<Self, Error> {
         let protocol = plan::Plan::new(limits, carrier);
-        let policy = <client::Plan<section::Plan> as domain::Plan<Shared<'_>>>::RETENTION;
+        let policy = sark_h2::INGRESS_RETENTION;
         let inbound = policy
             .try_limit(limits.input_max())
             .and_then(|payload| {
@@ -234,7 +178,7 @@ impl Layout {
         const {
             assert!(
                 DEFAULT_WRITE_CHUNK
-                    >= <client::Plan<section::Plan> as domain::Plan<Shared<'_>>>::MIN_PREFIX
+                    >= sark_h2::conn::event::MIN_RETAINED_WRITE_PREFIX_CAPACITY
             );
         }
         let prefixes =
@@ -252,9 +196,9 @@ impl Layout {
         if resident > u32::MAX as usize {
             return Err(Error::EgressResidentWidth { resident });
         }
-        let retained = egress::Config::shared(egress::Credit::new(
-            egress::Entries::new(DEFAULT_EGRESS_ENTRIES),
-            egress::Resident::new(resident as u32),
+        let retained = dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::new(
+            dope::net::link::egress::Entries::new(DEFAULT_EGRESS_ENTRIES),
+            dope::net::link::egress::Resident::new(resident as u32),
         ));
         let staging = port::Plan::new(1, retained).map_err(Error::Staging)?;
         Ok(Self {

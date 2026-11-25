@@ -16,15 +16,11 @@ use common::client::{
     tls,
 };
 use dope::core::Errno;
-use dope_fiber::{
-    BlockOn as _,
-    reply::{Progress, order::Depth},
-};
+use dope_fiber::BlockOn as _;
 use dope_test::{
     fibers,
     harness::{
         GUARD,
-        scenario::run::{Entry, Task as _},
     },
 };
 use dope_tls::tls::endpoint;
@@ -33,7 +29,7 @@ use sark_client::{
     conn::{Error, Kind},
     protocol::response,
 };
-use sark_fiber::client::{
+use sark_client::{
     Ready as _, config,
     config::report::{Arm, Disarm, Failure, Never, Policy, Retain},
 };
@@ -47,16 +43,16 @@ fn recycles_failures() {
 
     let listener = (TcpListener::bind("127.0.0.1:0")).expect("bind raw TLS server");
     let addr = (listener.local_addr()).expect("raw TLS server address");
-    let server = Entry(move || {
+    let server = move || {
         Server { listener }.try_truncate(
             tls::Keys::new(&tls::SEED)
                 .server()
                 .expect("TLS server config"),
             &PATHS,
         )
-    });
-    let ((), served) = server
-        .with(|| {
+    };
+    let ((), served) = dope::core::platform::thread::raw::scope(server, dope::runtime::process::STACK, |join| {
+        let result = (|| {
             let plan = (Plan::new(
                 addr,
                 config::Config::try_new("test.local")
@@ -133,9 +129,12 @@ fn recycles_failures() {
                     }
                 },
                 assert_shutdown,
+                |cause| panic!("{cause:?}"),
             );
             result.expect("run retained-failure client");
-        })
+        })();
+        (result, join.finish())
+    })
         .expect("raw TLS server thread");
     served.expect("TLS server execution");
 }
@@ -144,15 +143,15 @@ fn recycles_failures() {
 fn skips_blocked_report() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS server");
     let addr = listener.local_addr().expect("TLS server address");
-    let server = Entry(move || {
+    let server = move || {
         Server { listener }.try_retained(
             tls::Keys::new(&tls::SEED)
                 .server()
                 .expect("TLS server config"),
         )
-    });
-    let ((), served) = server
-        .with(|| {
+    };
+    let ((), served) = dope::core::platform::thread::raw::scope(server, dope::runtime::process::STACK, |join| {
+        let result = (|| {
             let plan = Plan::new(
                 addr,
                 config::Config::try_new("test.local")
@@ -242,9 +241,12 @@ fn skips_blocked_report() {
                         .expect("released report reused");
                 },
                 assert_shutdown,
+                |cause| panic!("{cause:?}"),
             )
             .expect("TLS client execution");
-        })
+        })();
+        (result, join.finish())
+    })
         .expect("TLS server thread");
     served.expect("TLS server execution");
 }
@@ -309,22 +311,7 @@ fn slot_reuses_and_retains() {
         let Arm::Failed(Error::Wire { detail, receive }) = detailed else {
             return;
         };
-        for progress in [
-            Progress::Pending(Depth::ZERO),
-            Progress::Pending(Depth::ZERO),
-            Progress::Complete(Depth::ZERO),
-        ] {
-            let observed =
-                <Retain as Policy<Cause<'_>>>::retire(&second, &mut token, |cause, _| {
-                    assert!(matches!(cause, Some(Error::Wire { .. })));
-                    if let Some(Error::Wire { detail, receive }) = cause {
-                        assert_eq!((**detail).0, text);
-                        assert_eq!(*receive, None);
-                    }
-                    progress
-                });
-            assert!(observed == progress);
-        }
+        <Retain as Policy<Cause<'_>>>::clear(&second, &mut token);
         assert_eq!((*detail).0, text);
         assert_eq!(receive, None);
         assert!(matches!(
@@ -345,11 +332,7 @@ fn slot_reuses_and_retains() {
             <Retain as Policy<Cause<'_>>>::arm(&source, &second, &mut token),
             Arm::Failed(Error::Receive { errno }) if errno == Errno::BAD_DESCRIPTOR
         ));
-        <Retain as Policy<Cause<'_>>>::retire(&second, &mut token, |cause, _| {
-            assert!(matches!(cause, Some(Error::Receive { errno })
-                if *errno == Errno::BAD_DESCRIPTOR));
-            Progress::Complete(Depth::ZERO)
-        });
+        <Retain as Policy<Cause<'_>>>::clear(&second, &mut token);
         assert!(matches!(
             <Retain as Policy<Cause<'_>>>::arm(&source, &second, &mut token),
             Arm::Exhausted
@@ -367,17 +350,11 @@ fn receive_survives_turns() {
         ] {
             <Never as Policy<Infallible>>::failed(&state, &mut token, Failure::Receive(first));
             <Never as Policy<Infallible>>::failed(&state, &mut token, Failure::Receive(next));
-            for progress in [
-                Progress::Pending(Depth::ZERO),
-                Progress::Complete(Depth::ZERO),
-            ] {
-                let observed =
-                    <Never as Policy<Infallible>>::retire(&state, &mut token, |cause, _| {
-                        assert!(matches!(cause, Some(Error::Receive { errno }) if *errno == first));
-                        progress
-                    });
-                assert!(observed == progress);
-            }
+            assert!(matches!(
+                <Never as Policy<Infallible>>::arm(&Never, &state, &mut token),
+                Arm::Failed(Error::Receive { errno }) if errno == first
+            ));
+            <Never as Policy<Infallible>>::clear(&state, &mut token);
             assert!(matches!(
                 <Never as Policy<Infallible>>::arm(&Never, &state, &mut token),
                 Arm::Ready,

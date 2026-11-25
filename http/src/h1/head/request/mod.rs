@@ -32,7 +32,7 @@ pub struct Fields {
 }
 
 impl Fields {
-    fn apply(mut self, field: &field::Entry<'_>, version: line::Version) -> Result<Self, Semantic> {
+    pub fn apply(mut self, field: &field::Entry<'_>, version: line::Version) -> Result<Self, Semantic> {
         let value = field.value();
         match field.kind() {
             Name::ContentLength => {
@@ -88,7 +88,7 @@ impl Fields {
     pub fn admit_target(
         self,
         target: target::Target,
-        version: &[u8],
+        version: line::Version,
         policy: target::Policy,
     ) -> Result<framing::Admission, Semantic> {
         framing::Admission::admit(
@@ -116,16 +116,15 @@ impl Fields {
         .map_err(Semantic::Transition)
     }
 
-    pub(super) fn admit_parts(
+    pub fn admit_parts(
         self,
         target: target::Target,
         range: span::Span,
         version: line::Version,
     ) -> Result<(framing::Admission, request::Layout, span::Span), Semantic> {
-        let admit = self.admit_target(target, version.as_bytes(), target::Policy::Require)?;
+        let admit = self.admit_target(target, version, target::Policy::Require)?;
         let auth = admit
-            .authority()
-            .span(target, self.routing.host)
+            .authority_span(self.routing.host)
             .map_err(Semantic::Authority)?;
         let request = target.layout(range, auth).map_err(Semantic::Authority)?;
         Ok((admit, request, auth))

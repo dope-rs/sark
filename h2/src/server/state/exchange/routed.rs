@@ -1,31 +1,16 @@
-use core::{convert::Infallible, marker::PhantomData, ops::ControlFlow};
-
+use core::{convert::Infallible, marker::PhantomData};
 use o3::buffer::{resident, segments};
 use sark_core::{
-    body::{self, admit},
-    decode::{request, state},
+    body::{self, Policy, admit, receive::raw::Receive},
+    decode::{self, request, state},
 };
-
-use crate::server::{payload, payload::Buffer};
-
-pub(crate) struct Pending<'d>(PhantomData<&'d ()>);
-
-impl<'d> state::Set for Pending<'d> {
-    type SyncOpen = Buffer<'d>;
-    type SyncFinished = Buffer<'d>;
-    type TaskOpen = Buffer<'d>;
-    type TaskFinished = Buffer<'d>;
-    type DuplexOpen = Option<segments::Chain<resident::Shared<'d>>>;
-    type DuplexFinished = Option<segments::Chain<resident::Shared<'d>>>;
-    type UnsupportedOpen = Buffer<'d>;
-    type UnsupportedFinished = Buffer<'d>;
-}
+use crate::server::{payload, payload::Buffer, state::exchange::Data};
 
 pub(crate) struct Accepted<'d>(PhantomData<&'d ()>);
 
 impl<'d> state::Set for Accepted<'d> {
-    type SyncOpen = Buffer<'d>;
-    type SyncFinished = Buffer<'d>;
+    type SyncOpen<P: Policy> = P::Receiving<'d, Data<'d>>;
+    type SyncFinished<P: Policy> = P::Receiving<'d, Data<'d>>;
     type TaskOpen = Buffer<'d>;
     type TaskFinished = Buffer<'d>;
     type DuplexOpen = Option<segments::Chain<resident::Shared<'d>>>;
@@ -34,173 +19,41 @@ impl<'d> state::Set for Accepted<'d> {
     type UnsupportedFinished = Buffer<'d>;
 }
 
-impl state::admit::Payload for Accepted<'_> {}
-impl state::admit::Bodies for Pending<'_> {}
+impl<'d> state::admit::Payload for Accepted<'d> {
+    fn sync_open<P: Policy>(body: admit::Track<admit::Open>) -> Self::SyncOpen<P> { <P::Receiving<'d, Data<'d>> as Receive<'d, Data<'d>>>::new(body) }
+    fn sync_done<P: Policy>(body: admit::Track<admit::Finished>) -> Self::SyncFinished<P> { <P::Receiving<'d, Data<'d>> as Receive<'d, Data<'d>>>::finished(body) }
+}
+impl state::admit::End for Accepted<'_> {
+    fn sync<P: Policy>(body: Self::SyncOpen<P>) -> Self::SyncFinished<P> { body }
+}
 impl state::admit::Bodies for Accepted<'_> {}
 
-impl<'d> state::Finish for Pending<'d> {
-    fn sync(body: Buffer<'d>) -> Buffer<'d> {
-        body
-    }
 
-    fn task(body: Buffer<'d>) -> Buffer<'d> {
-        body
-    }
+pub(crate) type Routed<'d, R> =
+    request::Guarded<<R as decode::Decode<'d>>::Guarded<Accepted<'d>>>;
 
-    fn duplex(
-        body: Option<segments::Chain<resident::Shared<'d>>>,
-    ) -> Option<segments::Chain<resident::Shared<'d>>> {
-        body
-    }
-
-    fn reject(body: Buffer<'d>) -> Buffer<'d> {
-        body
-    }
+pub(crate) trait Deferred<'d, R: decode::Decode<'d>>: Sized {
+    fn try_finish(self) -> (Self, Result<(), payload::Error>);
+    fn route_mut(&mut self) -> &mut Routed<'d, R>;
+    fn into_route(self) -> Routed<'d, R>;
 }
 
-struct Prepare<'d>(PhantomData<&'d ()>);
-
-impl<'d, P> state::Map<P, state::Routed, Pending<'d>> for Prepare<'d> {
-    type Break = Infallible;
-    type Retained = ();
-
-    fn sync_open<S: state::Slot<P>>(
-        self,
-        slot: S,
-        body: admit::Track<admit::Open>,
-    ) -> ControlFlow<Infallible, ((), S, Buffer<'d>)> {
-        ControlFlow::Continue(((), slot, body.into()))
-    }
-
-    fn sync_done<S: state::Slot<P>>(
-        self,
-        slot: S,
-        body: admit::Track<admit::Finished>,
-    ) -> ControlFlow<Infallible, ((), S, Buffer<'d>)> {
-        ControlFlow::Continue(((), slot, body.into()))
-    }
-
-    fn task_open<S: state::Slot<P>>(
-        self,
-        slot: S,
-        body: admit::Track<admit::Open>,
-    ) -> ControlFlow<Infallible, ((), S, Buffer<'d>)> {
-        ControlFlow::Continue(((), slot, body.into()))
-    }
-
-    fn task_done<S: state::Slot<P>>(
-        self,
-        slot: S,
-        body: admit::Track<admit::Finished>,
-    ) -> ControlFlow<Infallible, ((), S, Buffer<'d>)> {
-        ControlFlow::Continue(((), slot, body.into()))
-    }
-
-    fn duplex_open<S: state::Slot<P>>(
-        self,
-        slot: S,
-        (): (),
-    ) -> ControlFlow<Infallible, ((), S, Option<segments::Chain<resident::Shared<'d>>>)> {
-        ControlFlow::Continue(((), slot, None))
-    }
-
-    fn duplex_done<S: state::Slot<P>>(
-        self,
-        slot: S,
-        (): (),
-    ) -> ControlFlow<Infallible, ((), S, Option<segments::Chain<resident::Shared<'d>>>)> {
-        ControlFlow::Continue(((), slot, None))
-    }
-
-    fn reject_open<S: state::Slot<P>>(
-        self,
-        slot: S,
-        body: admit::Track<admit::Open>,
-    ) -> ControlFlow<Infallible, ((), S, Buffer<'d>)> {
-        ControlFlow::Continue(((), slot, body.into()))
-    }
-
-    fn reject_done<S: state::Slot<P>>(
-        self,
-        slot: S,
-        body: admit::Track<admit::Finished>,
-    ) -> ControlFlow<Infallible, ((), S, Buffer<'d>)> {
-        ControlFlow::Continue(((), slot, body.into()))
-    }
+impl<'d, R: decode::Decode<'d>> Deferred<'d, R> for Infallible {
+    fn try_finish(self) -> (Self, Result<(), payload::Error>) { match self {} }
+    fn route_mut(&mut self) -> &mut Routed<'d, R> { match *self {} }
+    fn into_route(self) -> Routed<'d, R> { match self {} }
 }
 
-pub(crate) struct Routed<'d, P, F>
-where
-    P: request::Prepared,
-    F: state::Family<P>,
-{
-    pub(super) request: request::Guarded<F::State<Pending<'d>>>,
-}
-
-impl<'d, P, F> Routed<'d, P, F>
-where
-    P: request::Prepared,
-    F: state::Family<P>,
-{
-    pub(crate) fn new<T>(request: request::Guarded<T>) -> Self
-    where
-        T: state::Flow<P, state::Routed, Family = F>,
-    {
-        let request = request.map(|request| {
-            let ControlFlow::Continue(request) = state::Flow::map(request, Prepare(PhantomData));
-            request
-        });
-        Self { request }
+impl<'d, R: decode::Decode<'d>> Deferred<'d, R> for Routed<'d, R> {
+    fn try_finish(self) -> (Self, Result<(), payload::Error>) {
+        let request = self.into_state();
+        let (request, result) = match R::finish_guarded(request) {
+            Ok(request) => (request, Ok(())),
+            Err(request) => (request, Err(payload::Error::Body(body::Error::InputFinished))),
+        };
+        (request::Guarded::new(request), result)
     }
 
-    pub(crate) fn into_state(self) -> request::Guarded<F::State<Pending<'d>>> {
-        self.request
-    }
-}
-
-pub(crate) trait Deferred<'d, P: request::Prepared, F: state::Family<P>>: Sized {
-    fn try_finish(self) -> Result<Self, (payload::Error, Self)>;
-
-    fn route_mut(&mut self) -> &mut Routed<'d, P, F>;
-
-    fn into_route(self) -> Routed<'d, P, F>;
-}
-
-impl<'d, P: request::Prepared, F: state::Family<P>> Deferred<'d, P, F> for Infallible {
-    fn try_finish(self) -> Result<Self, (payload::Error, Self)> {
-        match self {}
-    }
-
-    fn route_mut(&mut self) -> &mut Routed<'d, P, F> {
-        match *self {}
-    }
-
-    fn into_route(self) -> Routed<'d, P, F> {
-        match self {}
-    }
-}
-
-impl<'d, P: request::Prepared, F: state::Family<P>> Deferred<'d, P, F> for Routed<'d, P, F> {
-    fn try_finish(self) -> Result<Self, (payload::Error, Self)> {
-        let (request, method) = self.request.into_parts();
-        match state::Flow::finish(request) {
-            Ok(request) => Ok(Self {
-                request: request::Guarded::new(request, method),
-            }),
-            Err(request) => Err((
-                payload::Error::Body(body::Error::InputFinished),
-                Self {
-                    request: request::Guarded::new(request, method),
-                },
-            )),
-        }
-    }
-
-    fn route_mut(&mut self) -> &mut Routed<'d, P, F> {
-        self
-    }
-
-    fn into_route(self) -> Routed<'d, P, F> {
-        self
-    }
+    fn route_mut(&mut self) -> &mut Routed<'d, R> { self }
+    fn into_route(self) -> Routed<'d, R> { self }
 }

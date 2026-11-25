@@ -1,5 +1,6 @@
 use std::{convert::Infallible, mem};
 
+use dope_core::driver::schedule::clock;
 use miniz_oxide::inflate::TINFLStatus;
 use o3::buffer::resident;
 
@@ -97,7 +98,7 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Plan<'a, I> {
     /// Validates the header while retaining the segmented source.
     /// `hint` is the untrusted final member size, not the combined decoded size.
     pub fn try_segments(segments: I, hint: usize) -> Result<Self, Failure> {
-        Self::try_header::<false, Infallible>(segments, hint, None, &mut || Ok(()))
+        Self::try_header::<0, Infallible>(segments, hint, None, &[])
             .map_err(Checked::into_work)
     }
 
@@ -111,16 +112,16 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Plan<'a, I> {
         Ok(self)
     }
 
-    fn try_header<const CHECK: bool, E>(
+    fn try_header<const N: usize, E: Copy>(
         mut segments: I,
         hint: usize,
         checksum: Option<&Hasher>,
-        check: &mut impl FnMut() -> Result<(), E>,
+        checks: &[clock::Check<'_, E>; N],
     ) -> Result<Self, Checked<Failure, E>> {
         let mut input = Cursor::new(segments.next().unwrap_or(&[]));
         input
-            .header::<CHECK, E>(&mut segments, checksum, check)
-            .map_err(|error| error.map_work(|cause| Failure::new(cause, 0)))?;
+            .header::<N, E>(&mut segments, checksum, checks)
+            .map_err(|error| error.failed::<Failure>(0))?;
         Ok(Self {
             segments,
             input,

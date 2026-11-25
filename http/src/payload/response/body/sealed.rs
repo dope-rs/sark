@@ -1,7 +1,7 @@
-use o3::buffer::storage;
+use o3::buffer::{resident, segments::Shape, storage};
 
 use crate::{
-    payload::{fixed, owned},
+    payload::fixed,
     request,
     request::body,
 };
@@ -16,8 +16,8 @@ impl Sealed for String {}
 impl Sealed for storage::Owned {}
 impl Sealed for storage::Shared {}
 impl Sealed for fixed::Body<'_> {}
-impl Sealed for owned::Segment<'_> {}
-impl Sealed for owned::Segments<'_> {}
+impl Sealed for resident::Shared<'_> {}
+impl Sealed for Shape<resident::Shared<'_>> {}
 impl Sealed for request::Bytes<'_> {}
 impl Sealed for request::Segments<'_> {}
 impl Sealed for body::Ref<'_, '_> {}

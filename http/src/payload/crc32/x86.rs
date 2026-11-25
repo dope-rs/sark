@@ -1,7 +1,5 @@
 use std::arch::x86_64;
 
-use dope_core::dope_sys::thread;
-
 use crate::payload::crc32::{Backend, POLYNOMIAL, shift, table};
 
 /// Reciprocal polynomial for reflected little-endian input without bit reversal.
@@ -30,7 +28,7 @@ pub(super) struct X86(());
 
 impl Backend for X86 {
     fn admit() -> Option<Self> {
-        match <dope_core::Backend as thread::Thread>::try_crc32() {
+        match dope_core::try_crc32() {
             Ok(true) => Some(Self(())),
             Ok(false) | Err(_) => None,
         }

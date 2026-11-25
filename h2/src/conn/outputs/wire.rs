@@ -1,6 +1,8 @@
-use o3::buffer::{pool, storage, write::consume};
+use o3::buffer::{
+    pool, storage,
+    write::{self, SpareExt as _, consume},
+};
 use sark_core::manifold::stream::Boundary;
-use sark_http::field;
 
 use crate::{
     frame,
@@ -14,7 +16,6 @@ pub(super) struct Wire {
     max_frame: numbers::Limit,
     continuation: [u8; frame::HEADER_LEN],
     frame_len: usize,
-    error: Option<consume::Error>,
 }
 
 /// One complete framed header block.
@@ -43,90 +44,46 @@ impl Wire {
             max_frame: max,
             continuation: header,
             frame_len: 0,
-            error: None,
         })
     }
 
-    fn advance(&mut self) -> bool {
-        if self.frame_len == self.max_frame.into_usize() {
-            if let Err(error) = self
-                .bytes
-                .try_append(&self.continuation)
-                .map(|append| append.commit())
-            {
-                self.error = Some(error);
-                return false;
-            }
-            self.frame_len = 0;
-        }
-        true
-    }
-
-    pub(super) fn finish(mut self) -> Result<Block, consume::Error> {
-        match self.error {
-            Some(error) => Err(error),
-            None => {
-                let end = self.bytes.len() - self.frame_len;
-                // SAFETY: each frame starts with its header; payload writes
-                // advance the span length and frame_len together.
-                let last = unsafe {
-                    self.bytes
-                        .as_mut_slice()
-                        .get_unchecked_mut(end - frame::HEADER_LEN..end)
-                };
-                last[..3].copy_from_slice(&self.max_frame.take(self.frame_len).wire_bytes());
-                last[4] |= numbers::Flags::END_HEADERS;
-                Ok(Block(self.bytes))
-            }
-        }
+    pub(super) fn finish(mut self) -> Block {
+        let end = self.bytes.len() - self.frame_len;
+        // SAFETY: each frame starts with its header; completed writes publish
+        // the span length and frame_len together.
+        let last = unsafe {
+            self.bytes
+                .as_mut_slice()
+                .get_unchecked_mut(end - frame::HEADER_LEN..end)
+        };
+        last[..3].copy_from_slice(&self.max_frame.take(self.frame_len).wire_bytes());
+        last[4] |= numbers::Flags::END_HEADERS;
+        Block(self.bytes)
     }
 }
 
-impl Extend<u8> for Wire {
-    fn extend<I: IntoIterator<Item = u8>>(&mut self, iter: I) {
-        for byte in iter {
-            field::Writer::write_byte(self, byte);
-            if self.error.is_some() {
-                break;
-            }
-        }
-    }
-}
+impl write::Sink for Wire {
+    type Error = consume::Error;
 
-impl field::Writer for Wire {
-    fn write_byte(&mut self, byte: u8) {
-        if self.error.is_some() || !self.advance() {
-            return;
-        }
-        if let Err(error) = self.bytes.try_append(&[byte]).map(|append| append.commit()) {
-            self.error = Some(error);
-            return;
-        }
-        self.frame_len += 1;
-    }
-
-    fn write_slice(&mut self, bytes: &[u8]) {
-        if self.error.is_some() {
-            return;
-        }
+    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
         let max = self.max_frame.into_usize();
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            if !self.advance() {
-                return;
+        let mut frame_len = self.frame_len;
+        let mut output = self.bytes.spare();
+        for mut rest in slices {
+            while !rest.is_empty() {
+                if frame_len == max {
+                    output.write_slice(&self.continuation)?;
+                    frame_len = 0;
+                }
+                let take = rest.len().min(max - frame_len);
+                output.write_slice(&rest[..take])?;
+                frame_len += take;
+                rest = &rest[take..];
             }
-            let take = rest.len().min(max - self.frame_len);
-            if let Err(error) = self
-                .bytes
-                .try_append(&rest[..take])
-                .map(|append| append.commit())
-            {
-                self.error = Some(error);
-                return;
-            }
-            self.frame_len += take;
-            rest = &rest[take..];
         }
+        output.commit();
+        self.frame_len = frame_len;
+        Ok(())
     }
 }
 

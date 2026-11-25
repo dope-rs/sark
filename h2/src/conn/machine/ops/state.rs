@@ -61,11 +61,10 @@ impl<R: crate::Role> State<R> {
         self.flush_resets(&mut tail);
     }
 
-    pub(in crate::conn::machine) fn finish_write<C: session::Storage, T>(
+    pub(in crate::conn::machine) fn finish_write<C: session::Storage, E: event::Receipt<C>>(
         &mut self,
         write: payloads::Write<C>,
-        evidence: impl FnOnce(stream::Key, usize, &C) -> T,
-    ) -> event::Write<T, C> {
+    ) -> event::Write<E, C> {
         use payloads::Write;
 
         match write {
@@ -80,7 +79,7 @@ impl<R: crate::Role> State<R> {
                 credit,
                 body,
             } => {
-                let proof = evidence(credit.stream(), credit.amount(), &body);
+                let proof = E::new(credit.stream(), credit.amount(), &body);
                 self.accept_write(credit);
                 event::Write::Split {
                     write: proof,
@@ -114,7 +113,7 @@ impl<R: crate::Role> State<R> {
         credit.accept(&mut flow.send_window, stream);
     }
 
-    pub(in crate::conn::machine) fn cancel_flow(&mut self, credit: flow::Reserved) {
+    pub(in crate::conn) fn cancel_flow(&mut self, credit: flow::Reserved) {
         let key = credit.stream();
         let Self {
             flow,

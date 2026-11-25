@@ -8,7 +8,7 @@ use dope::{
 use dope_fiber::{BlockOn as _, task::time::sleep};
 use dope_test::alloc::Tracker;
 use sark_client::{Failure, protocol::response};
-use sark_fiber::client::config::Config;
+use sark_client::config::Config;
 use sark_http::method::Method;
 
 use crate::common::client::runtime::{
@@ -71,6 +71,7 @@ impl<'a> Stream<'a> {
         self,
         check: C,
         report: impl FnMut(Reclaimed),
+        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<R, Error>
     where
         C: for<'d> FnOnce(Result<u16, Exchange<'d>>) -> R,
@@ -115,7 +116,9 @@ impl<'a> Stream<'a> {
                         }
                     })();
                     Ok::<R, Step>(check(outcome))
-                }, report).map_err(Error::Fixed)?.map_err(Error::Step)?,
+                }, report,
+                    terminal,
+                ).map_err(Error::Fixed)?.map_err(Error::Step)?,
             Flavor::OnDemand => origins::Plan::new(config, capacity.get(), 2, 1).map_err(Error::DynamicPlan)?
                 .enter((), move |mut app| -> Result<_, Step> {
                     let client = app.handle;
@@ -147,7 +150,9 @@ impl<'a> Stream<'a> {
                         }
                     })();
                     Ok::<R, Step>(check(outcome))
-                }, report).map_err(Error::Dynamic)?.map_err(Error::Step)?,
+                }, report,
+                    terminal,
+                ).map_err(Error::Dynamic)?.map_err(Error::Step)?,
         };
         Ok(output)
     }

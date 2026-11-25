@@ -1,45 +1,30 @@
-use std::{marker, time};
+use std::marker;
 
-use dope::{
-    core::{
-        self,
-        driver::{
-            route::Identity,
-            settings,
-            settings::{claim, errors},
-            storage,
-        },
-        io::socket::Listener,
-    },
-    manifold::{
-        self,
-        app::{creation, env, receive},
-        network::listener::{self, handler},
-        timing::{self, interval},
-    },
-    net::{
-        self,
-        link::{
-            egress::data,
-            pool::{change, recv::input},
-        },
-        tcp,
-        wire::{self, domain},
-    },
-    runtime::{
-        executor,
-        topology::{self, lending},
-    },
-};
+use dope::{core, net};
+use dope::core::driver;
+use dope::core::driver::route::Identity;
+use dope::core::driver::settings;
+use dope::core::driver::settings::{claim, errors};
+use dope::core::io::socket::Listener;
+use dope::manifold::app::{creation, env, receive};
+use dope::manifold::network::connection::egress::exec;
+use dope::manifold::network::connection::pool::change;
+use dope::manifold::network::{listener, wire};
+use dope::manifold::timing;
+use dope::manifold::timing::interval;
+use dope::net::link::egress::data;
+use dope::manifold::network::connection::pool::recv::input;
+use dope::net::tcp;
+use dope::manifold::network::wire::domain;
+use dope::runtime::random::HashState;
 use sark_core::life::session;
 
 use crate::server::{
     date,
     deadline::policies,
-    listener::{Config, bind},
-    run::{Prepared, Root, Wait, prepare, root::Bound},
+    listener::Config,
+    run::{Prepared, prepare},
 };
-
 /// Complete HTTP/1 server topology for one listener and Date clock.
 pub struct Plan<
     ListenerId: Identity,
@@ -103,24 +88,14 @@ where
         domain::Owner::try_new(capacity)
     }
 
-    /// Resolves listener resources while carrying the caller's storage.
-    pub fn prepare<S>(
+    pub fn prepare(
         self,
-        value: S,
-    ) -> Result<
-        topology::Prepared<storage::With<S, date::Clock>, Self>,
-        core::BranchError<prepare::Error, errors::Claim>,
-    >
-    where
-        S: storage::Claimless,
-    {
+    ) -> Result<(Self, date::Clock, settings::Config), core::BranchError<prepare::Error, errors::Claim>> {
         let clock = date::Clock::new()
-            .map_err(|error| core::BranchError::First(prepare::Error::Date(error)))?;
-        let storage = storage::With::new(value, clock);
-        let config = self.config();
-        topology::Plan::new(storage, self)
-            .with_install(config)
-            .map_err(core::BranchError::Second)
+            .map_err(|cause| core::BranchError::First(prepare::Error::Date(cause)))?;
+        let needs = claim::Needs::from_tree(&self).map_err(core::BranchError::Second)?;
+        let config = needs.apply_to(self.config()).map_err(core::BranchError::Second)?;
+        Ok((self, clock, config))
     }
 
     /// Materializes this server's resource profile before topology composition.
@@ -128,137 +103,43 @@ where
         settings::Config::for_profile::<P>()
     }
 
-    /// Prepares borrowed storage before the executor issues a dependent client.
-    /// The callback owns this listener's sole terminal-failure waiter.
-    pub fn prepare_in<'stage, 'scope, 'life, 'e, 'd, W, R, B, S, Q, O>(
+    pub fn into_install<'w, 'd, W, R>(
         self,
-        stage: &mut lending::Stage<'stage, 'scope, 'life, 'e, 'd, storage::With<S, date::Clock>, Q>,
         wire: R,
-        next: impl for<'n, 'p, 's> FnOnce(
-            Prepared<
-                'n,
-                'p,
-                's,
-                'life,
-                'd,
-                ListenerId,
-                DateId,
-                env::Bundle<tcp::Tcp, W, P>,
-                R,
-                B,
-                I,
-                D,
-            >,
-            Wait<'p, 'd>,
-            &mut lending::Stage<'stage, 'scope, 'life, 'e, 'd, storage::With<S, date::Clock>, Q>,
-        ) -> O,
-    ) -> Result<O, creation::Error>
+    ) -> (listener::Install<'w, ListenerId, env::Bundle<tcp::Tcp, W, P>, R>, D)
     where
-        'd: 'life,
-        'life: 'scope,
+        W: input::Execution,
+        D: policies::Policy<'d, ListenerId>,
+    {
+        let deadline = self.deadline;
+        (self.listener.into_install(self.bound, wire, deadline), deadline)
+    }
+
+    pub fn prepare_in<'w, 'd: 'w, W, R, B, K: Copy + 'd, M: exec::Mode>(
+        self,
+        wire: R,
+        clock: &'w date::Clock,
+        hash: HashState<'d>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<
+        (
+            Prepared<'w, 'd, ListenerId, DateId, env::Bundle<tcp::Tcp, W, P>, R, B, K, M, I>,
+            D,
+        ),
+        creation::Error,
+    >
+    where
         ListenerId: 'd,
         W: input::Execution + 'd,
-        R: change::Prepare<'life, 'd, ListenerId, W>,
+        R: change::Prepare<'w, 'd, ListenerId, W>,
         B: data::raw::Payload<'d> + 'd,
         D: policies::Policy<'d, ListenerId>,
         I: input::Mode<W>,
-        S: storage::Plan,
-        Q: executor::Startup,
     {
-        let clock = &stage.storage().1;
-        let deadline = self.deadline;
-        let (config, head, session) = self.listener.into_parts();
-        let (lifetime, timing) = Self::timing(head, session, deadline);
-        let install =
-            listener::Install::<ListenerId, env::Bundle<tcp::Tcp, W, P>, _>::new(config, wire)
-                .with_bound(self.bound)
-                .with_life(lifetime)
-                .with_timing(timing);
-        let hash = stage.hash_state(listener::Domain::for_listener(ListenerId::ID.raw()));
-        install.prepare(hash, stage, lending::Stage::driver, |listener, wait, stage| {
-            let date = interval::Interval::<DateId>::every_second(&mut stage.driver())?;
-            Ok(next(
-                Prepared {
-                    listener,
-                    clock,
-                    date,
-                    deadline,
-                    input: marker::PhantomData,
-                },
-                wait,
-                stage,
-            ))
-        })?
-    }
-
-    /// Installs the listener and Date tick against their exact driver storage.
-    /// The callback owns this listener's sole terminal-failure waiter.
-    pub fn install<'stage, 'scope, 'life, 'e, 'd, W, B, F, S, Q, R>(
-        self,
-        stage: &mut lending::Stage<'stage, 'scope, 'life, 'e, 'd, storage::With<S, date::Clock>, Q>,
-        wire: B,
-        app: F,
-        next: impl for<'n, 'p, 's> FnOnce(
-            Bound<'n, 'p, 's, 'life, 'd, ListenerId, DateId, F, D, env::Bundle<tcp::Tcp, W, P>>,
-            Wait<'p, 'd>,
-            &mut lending::Stage<'stage, 'scope, 'life, 'e, 'd, storage::With<S, date::Clock>, Q>,
-        ) -> R,
-    ) -> super::Result<R, F::Error>
-    where
-        'd: 'life,
-        'life: 'scope,
-        ListenerId: 'd,
-        W: input::Execution + 'd,
-        B: change::Prepare<'life, 'd, ListenerId, W>,
-        F: bind::Bind<'life, 'd, ListenerId, Wire = W, Input = I>,
-        D: policies::Policy<'d, ListenerId>,
-        I: input::Mode<W>,
-        S: storage::Plan,
-        Q: executor::Startup,
-    {
-        let clock = &stage.storage().1;
-        let listener = self.listener;
-        let bound = self.bound;
-        let deadline = self.deadline;
-        let (config, head, session) = listener.into_parts();
-        let (lifetime, timing) = Self::timing(head, session, deadline);
-        listener::Install::<ListenerId, env::Bundle<tcp::Tcp, W, P>, _>::new(config, wire)
-            .with_bound(bound)
-            .with_life(lifetime)
-            .with_timing(timing)
-            .build_in(
-                stage,
-                |binding| bind::Bind::try_bind(app, binding, deadline, clock),
-                |listener, wait, stage| {
-                    let interval = interval::Interval::<DateId>::every_second(&mut stage.driver())?;
-                    let date = date::Root::new(clock, interval);
-                    Ok(next(Root { listener, date }, wait, stage))
-                },
-            )?
-            .map_err(manifold::BuildError::Create)
-    }
-
-    fn timing<'d>(
-        head: time::Duration,
-        session: Option<session::Config>,
-        deadline: D,
-    ) -> (handler::Lifetime, handler::Timing)
-    where
-        D: policies::Policy<'d, ListenerId>,
-    {
-        let lifetime = match session {
-            Some(config) => {
-                let max_age = config.age();
-                let drain = config.drain();
-                handler::Lifetime::graceful(max_age, drain)
-            }
-            None => handler::Lifetime::persistent(),
-        };
-        let timing = match policies::Policy::timeout(deadline, head) {
-            Some(timeout) => handler::Timing::timeout(timeout),
-            None => handler::Timing::managed(),
-        };
-        (lifetime, timing)
+        let (install, deadline) = self.into_install(wire);
+        let listener = install.prepare(hash, driver)?;
+        let date = interval::Interval::<DateId>::every_second(driver)?;
+        Ok((Prepared { listener, clock, date, input: marker::PhantomData }, deadline))
     }
 }
 

@@ -6,23 +6,40 @@ use o3::{
     buffer::{resident, storage, write::Sink as _},
     mem::Rejected,
 };
-use sark_core::duplex::{self, admit, input};
-use sark_http::payload::owned;
+use sark_core::duplex::{self, input, machine};
+use o3::buffer::segments::Shape;
 
 pub struct Buf(pub VecDeque<storage::Shared>);
 
-pub trait Admit<'d>: duplex::Session<'d> + Sized {
-    fn admit<'turn>(
-        emission: admit::Emission<'turn, 'd, Self>,
-    ) -> admit::Admission<'turn, 'd, Self, (), ()> {
-        match emission.into_parts().0 {
-            admit::Payload::Vacant(permit) => permit.commit(()),
-            admit::Payload::Present { output, permit } => permit.returned((), output),
-        }
+pub fn commit<'turn, 'out, 'd, D, L>(
+    prepared: Result<Option<machine::Emission<'turn, 'out, 'd, D, L>>, machine::Violation>,
+) -> machine::Transaction<(), ()>
+where
+    D: duplex::Session<'d>,
+    L: std::borrow::BorrowMut<usize>,
+{
+    match prepared {
+        Ok(None) => machine::Transaction::Idle,
+        Err(error) => machine::Transaction::Violation(error),
+        Ok(Some(emission)) => match emission.into_parts().0 {
+            machine::Payload::Vacant(permit) => machine::Transaction::Committed {
+                receipt: (),
+                after: permit.commit(),
+            },
+            machine::Payload::Present { output, permit } =>
+                machine::Transaction::Rejected(permit.returned((), output)),
+        },
     }
 }
 
-impl<'d, D: duplex::Session<'d>> Admit<'d> for D {}
+pub fn feed<'d, D: duplex::Session<'d>>(
+    input: &mut input::State<'d, D, Buf>,
+) -> (machine::Transaction<(), ()>, input::Feed<usize>) {
+    let mut bytes = [];
+    let mut output = Slice::new(&mut bytes);
+    let (prepared, feed) = input.prepare(output.stage(), &mut Vec::new());
+    (commit(prepared), feed)
+}
 
 impl<'d> input::Buf<'d> for Buf {
     type Input = &'d [u8];
@@ -52,7 +69,7 @@ impl<'d> input::Buf<'d> for Buf {
         };
         let receipt = input.len();
         input::Take::Item {
-            input: input.into(),
+            input: resident::Shared::from(input).into(),
             receipt,
         }
     }
@@ -76,7 +93,7 @@ pub struct Ending<'a>(pub &'a Cell<Vec<Event>>);
 impl<'d> duplex::Session<'d> for Ending<'_> {
     fn receive(
         &mut self,
-        _: owned::Segments<'d>,
+        _: Shape<resident::Shared<'d>>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {
@@ -96,7 +113,7 @@ impl<'d> duplex::Session<'d> for Ending<'_> {
 impl<'d> duplex::Session<'d> for Session<'_> {
     fn receive(
         &mut self,
-        input: owned::Segments<'d>,
+        input: Shape<resident::Shared<'d>>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {
@@ -121,7 +138,7 @@ impl<'d> duplex::Session<'d> for Session<'_> {
 impl<'d> duplex::Session<'d> for Terminal {
     fn receive(
         &mut self,
-        _: owned::Segments<'d>,
+        _: Shape<resident::Shared<'d>>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {
@@ -138,7 +155,7 @@ impl<'d> duplex::Session<'d> for Terminal {
 impl<'d> duplex::Session<'d> for Idle<'_> {
     fn receive(
         &mut self,
-        _: owned::Segments<'d>,
+        _: Shape<resident::Shared<'d>>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {
@@ -166,7 +183,7 @@ pub struct Prefix<'a> {
 impl<'d> duplex::Session<'d> for Prefix<'_> {
     fn receive(
         &mut self,
-        _: owned::Segments<'d>,
+        _: Shape<resident::Shared<'d>>,
         output: Slice<'_, &mut usize>,
         scratch: &mut Vec<u8>,
     ) -> duplex::Action<'d> {

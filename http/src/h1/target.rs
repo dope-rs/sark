@@ -2,6 +2,7 @@
 
 use crate::{
     field::{self, scan::Match},
+    h1::head::line::Version,
     request::{self, span},
     uri::{self, path},
 };
@@ -78,26 +79,22 @@ pub enum Form {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum Route {
-    Borrowed,
-    Root,
-    None,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Part {
-    Missing,
-    Present(span::Span),
+enum Kind {
+    Origin,
+    AbsolutePath,
+    AbsoluteRoot,
+    AbsoluteOpaque,
+    Authority,
+    Asterisk,
 }
 
 /// Validated target ranges, relative until [`Target::shifted`] binds an owner.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     path: span::Span,
-    query: Part,
-    authority: Part,
-    form: Form,
-    route: Route,
+    query: Option<span::Span>,
+    authority: Option<span::Span>,
+    kind: Kind,
 }
 
 impl Target {
@@ -112,10 +109,9 @@ impl Target {
             return if method == b"OPTIONS" {
                 Ok(Self {
                     path: span::Span::default(),
-                    query: Part::Missing,
-                    authority: Part::Missing,
-                    form: Form::Asterisk,
-                    route: Route::None,
+                    query: None,
+                    authority: None,
+                    kind: Kind::Asterisk,
                 })
             } else {
                 Err(Error::InvalidTarget)
@@ -125,10 +121,9 @@ impl Target {
             return if uri::Authority::has_nonempty_port(target) == Ok(true) {
                 Ok(Self {
                     path: span::Span::default(),
-                    query: Part::Missing,
-                    authority: Part::Present(Operation::Authority.check(0, target.len())?),
-                    form: Form::Authority,
-                    route: Route::None,
+                    query: None,
+                    authority: Some(Operation::Authority.check(0, target.len())?),
+                    kind: Kind::Authority,
                 })
             } else {
                 Err(Error::InvalidTarget)
@@ -148,36 +143,35 @@ impl Target {
                 None => (rest, &[][..]),
             };
             let auth = if value.is_empty() {
-                Part::Missing
+                None
             } else {
                 uri::Authority::validate(value).map_err(Error::Authority)?;
-                Part::Present(Operation::Authority.check(span_at, value.len())?)
+                Some(Operation::Authority.check(span_at, value.len())?)
             };
             (auth, span_at + value.len(), suffix)
         } else {
-            (Part::Missing, rest_at, rest)
+            (None, rest_at, rest)
         };
 
         let scan = path::Scan::new(suffix).complete().map_err(Error::Path)?;
         let path_len = scan.path_end();
-        let route = if path_len == 0 {
-            Route::Root
+        let kind = if path_len == 0 {
+            Kind::AbsoluteRoot
         } else if suffix.starts_with(b"/") {
-            Route::Borrowed
+            Kind::AbsolutePath
         } else {
-            Route::None
+            Kind::AbsoluteOpaque
         };
         Ok(Self {
             path: Operation::Path.check(path_at, path_len)?,
             query: match scan.query() {
-                Some(start) => Part::Present(
-                    Operation::Query.check(path_at + start.get(), scan.end() - start.get())?,
-                ),
-                None => Part::Missing,
+                Some(start) => {
+                    Some(Operation::Query.check(path_at + start.get(), scan.end() - start.get())?)
+                }
+                None => None,
             },
             authority: auth,
-            form: Form::Absolute,
-            route,
+            kind,
         })
     }
 
@@ -209,20 +203,25 @@ impl Target {
     pub fn shifted(self, base: usize) -> Result<Self, Error> {
         Ok(Self {
             path: Operation::PathShift.shift(self.path, base)?,
-            query: match self.query {
-                Part::Missing => Part::Missing,
-                Part::Present(query) => Part::Present(Operation::QueryShift.shift(query, base)?),
-            },
-            authority: match self.authority {
-                Part::Missing => Part::Missing,
-                Part::Present(auth) => Part::Present(Operation::AuthorityShift.shift(auth, base)?),
-            },
+            query: self
+                .query
+                .map(|query| Operation::QueryShift.shift(query, base))
+                .transpose()?,
+            authority: self
+                .authority
+                .map(|auth| Operation::AuthorityShift.shift(auth, base))
+                .transpose()?,
             ..self
         })
     }
 
     pub const fn form(self) -> Form {
-        self.form
+        match self.kind {
+            Kind::Origin => Form::Origin,
+            Kind::AbsolutePath | Kind::AbsoluteRoot | Kind::AbsoluteOpaque => Form::Absolute,
+            Kind::Authority => Form::Authority,
+            Kind::Asterisk => Form::Asterisk,
+        }
     }
 
     /// The source range backing the normalized route path. An empty range is
@@ -232,17 +231,11 @@ impl Target {
     }
 
     pub const fn query_span(self) -> Option<span::Span> {
-        match self.query {
-            Part::Missing => None,
-            Part::Present(query) => Some(query),
-        }
+        self.query
     }
 
     pub const fn authority(self) -> Option<span::Span> {
-        match self.authority {
-            Part::Missing => None,
-            Part::Present(auth) => Some(auth),
-        }
+        self.authority
     }
 
     pub(crate) fn layout(
@@ -250,15 +243,12 @@ impl Target {
         target: span::Span,
         span: span::Span,
     ) -> Result<request::Layout, Error> {
-        let form = match self.form {
-            Form::Authority => request::Form::Authority,
-            Form::Asterisk => request::Form::Asterisk,
-            Form::Absolute if matches!(self.route, Route::Root) => request::Form::Root,
-            Form::Origin | Form::Absolute => request::Form::Path,
-        };
-        let route = match self.route {
-            Route::Borrowed | Route::Root => Some(self.path),
-            Route::None => None,
+        let (form, route) = match self.kind {
+            Kind::Origin | Kind::AbsolutePath => (request::Form::Path, Some(self.path)),
+            Kind::AbsoluteRoot => (request::Form::Root, Some(self.path)),
+            Kind::AbsoluteOpaque => (request::Form::Path, None),
+            Kind::Authority => (request::Form::Authority, None),
+            Kind::Asterisk => (request::Form::Asterisk, None),
         };
         let selected = (!matches!(form, request::Form::Authority)).then_some(span);
         request::Layout::try_new(form, target, selected, route).map_err(Error::Layout)
@@ -266,24 +256,12 @@ impl Target {
 
     /// Projects the path used by an origin router without allocating or
     /// rewriting the original request-target.
-    pub fn route_path(self, request: &[u8]) -> Option<&[u8]> {
-        match self.route {
-            Route::Borrowed => self.path.get(request),
-            Route::Root => Some(b"/"),
-            Route::None => match self.form {
-                Form::Authority | Form::Asterisk => Some(b"*"),
-                Form::Origin | Form::Absolute => None,
-            },
-        }
-    }
-
-    const fn source(self) -> Option<Source> {
-        match self.form {
-            Form::Absolute | Form::Authority => Some(match self.authority {
-                Part::Present(auth) if !auth.is_empty() => Source::Target,
-                Part::Missing | Part::Present(_) => Source::Empty,
-            }),
-            Form::Origin | Form::Asterisk => None,
+    pub fn route_path<'a>(&self, request: &'a [u8]) -> Option<&'a [u8]> {
+        match self.kind {
+            Kind::Origin | Kind::AbsolutePath => self.path.get(request),
+            Kind::AbsoluteRoot => Some(b"/"),
+            Kind::Authority | Kind::Asterisk => Some(b"*"),
+            Kind::AbsoluteOpaque => None,
         }
     }
 }
@@ -303,12 +281,6 @@ pub enum Policy {
     Require,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Plan {
-    target: Form,
-    source: Source,
-}
-
 impl Request {
     pub fn try_host(self, value: &[u8]) -> Result<Self, HostError> {
         let host = Host::parse(value).map_err(HostError::Authority)?;
@@ -326,64 +298,21 @@ impl Request {
         self.host.is_some()
     }
 
-    pub fn finish(self, method: &[u8], target: &[u8], version: &[u8]) -> Result<Plan, Error> {
-        let target = Target::parse(method, target)?;
-        self.finish_plan(target, version)
-    }
-
     /// Finalizes authority semantics from a request-target that was already
     /// validated by the request-line parser.
-    pub fn finish_plan(self, target: Target, version: &[u8]) -> Result<Plan, Error> {
-        if version == b"HTTP/1.1" && self.host.is_none() {
+    pub fn finish(self, target: Target, version: Version, policy: Policy) -> Result<Source, Error> {
+        if version == Version::Eleven && self.host.is_none() {
             return Err(Error::MissingHost);
         }
 
-        let source = match target.source() {
-            Some(source) => source,
-            None => match self.host {
-                Some(Host::Authority) => Source::Host,
-                None | Some(Host::Empty) => Source::Empty,
+        match target.form() {
+            Form::Authority => Ok(Source::Target),
+            Form::Absolute if target.authority.is_some() => Ok(Source::Target),
+            Form::Origin | Form::Asterisk if self.host == Some(Host::Authority) => Ok(Source::Host),
+            _ => match policy {
+                Policy::Require => Err(Error::EmptyAuthority),
+                Policy::AllowEmpty => Ok(Source::Empty),
             },
-        };
-        Ok(Plan {
-            target: target.form(),
-            source,
-        })
-    }
-}
-
-impl Plan {
-    pub const fn target_form(self) -> Form {
-        self.target
-    }
-
-    pub const fn source(self) -> Source {
-        self.source
-    }
-
-    /// Applies the endpoint policy used by HTTP(S) origins, whose target URI
-    /// cannot be reconstructed without a non-empty effective authority.
-    pub const fn require(self) -> Result<Self, Error> {
-        if matches!(self.source, Source::Empty) {
-            Err(Error::EmptyAuthority)
-        } else {
-            Ok(self)
-        }
-    }
-
-    /// Resolves the selected authority to a range in the retained request.
-    /// Both inputs must use the same request-relative coordinate space.
-    pub const fn span(self, target: Target, host: Option<span::Span>) -> Result<span::Span, Error> {
-        match self.source {
-            Source::Host => match host {
-                Some(span) => Ok(span),
-                None => Err(Error::InvalidHost),
-            },
-            Source::Target => match target.authority() {
-                Some(span) => Ok(span),
-                None => Err(Error::InvalidTarget),
-            },
-            Source::Empty => Err(Error::EmptyAuthority),
         }
     }
 }
@@ -408,13 +337,12 @@ fn origin(scan: path::Plan, base: usize) -> Result<Target, Error> {
         path: Operation::Path.check(base, path_end)?,
         query: match scan.query() {
             Some(start) => {
-                Part::Present(Operation::Query.check(base + start.get(), scan.end() - start.get())?)
+                Some(Operation::Query.check(base + start.get(), scan.end() - start.get())?)
             }
-            None => Part::Missing,
+            None => None,
         },
-        authority: Part::Missing,
-        form: Form::Origin,
-        route: Route::Borrowed,
+        authority: None,
+        kind: Kind::Origin,
     })
 }
 
@@ -435,9 +363,9 @@ fn scheme(value: &[u8]) -> Option<&[u8]> {
 }
 
 const _: () = assert!(core::mem::size_of::<Target>() <= 4 * core::mem::size_of::<usize>());
-const _: () = assert!(core::mem::size_of::<Part>() == core::mem::size_of::<span::Span>());
+const _: () =
+    assert!(core::mem::size_of::<Option<span::Span>>() == core::mem::size_of::<span::Span>());
 const _: () = assert!(core::mem::size_of::<Request>() == 1);
-const _: () = assert!(core::mem::size_of::<Plan>() <= 2);
 const _: () = assert!(core::mem::size_of::<Operation>() == 1);
 const _: () = assert!(core::mem::size_of::<Error>() == 5 * core::mem::size_of::<usize>());
 const _: () = assert!(core::mem::size_of::<Option<Error>>() == core::mem::size_of::<Error>());

@@ -1,8 +1,7 @@
 use std::{io::Read, net::TcpListener, str};
 
 use common::{app, client::Probe, upgrade::OWNED_HEADERS};
-use dope::core::{driver::life::recovery, io::Reclaimed};
-use dope_test::harness::scenario::run::{Entry, Task as _};
+use dope::core::{ io::Reclaimed};
 use sark_http::field;
 use sark_ws::{client, client::headers};
 
@@ -82,7 +81,7 @@ fn owned_headers_are_unique() {
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind handshake probe");
         let addr = sock.local_addr().expect("handshake probe address");
-        let ((), req) = Entry(move || {
+        let ((), req) = dope::core::platform::thread::raw::scope(move || {
             let (mut stream, _) = sock.accept().expect("accept handshake probe");
             let req = app::Upgrade::new(&stream).try_head().expect("request head");
             app::Upgrade::new(&stream)
@@ -90,8 +89,8 @@ fn owned_headers_are_unique() {
                 .expect("opening response");
             while stream.read(&mut [0; 64]).expect("client close") != 0 {}
             req
-        })
-        .with(|| {
+        }, dope::runtime::process::STACK, |join| {
+            let result = (|| {
             let config = {
                 let agent = String::from("sark\tcafé");
                 let name = String::from("X-Configured");
@@ -110,8 +109,10 @@ fn owned_headers_are_unique() {
             let probe = probe.expect("headers");
             drop(probe.omit(vec!["x-removed".into()]).run(
                 common::client::Goal::Open,
-                recovery::Policy::new(|event| retired.push(event), common::recover),
+                |event| retired.push(event),
             ));
+        })();
+            (result, join.finish())
         })
         .expect("handshake probe");
         let req = str::from_utf8(&req).expect("ASCII handshake request");

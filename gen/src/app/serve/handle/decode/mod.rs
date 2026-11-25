@@ -12,29 +12,30 @@ use crate::{
     runtime::paths::Paths,
 };
 
-mod arms;
 mod state;
 
 pub(in crate::app::serve) fn egress<M>(
     paths: &Paths,
     spec: &spec::Spec,
     entries: &[serve::RouteSpec<'_, M>],
+    request: &syn::Lifetime,
     lifetime: &syn::Lifetime,
 ) -> TokenStream {
     let ns_core = &paths.core;
     let ns_http = &paths.http;
+    let ns_fiber = &paths.fiber;
     let state = spec.state.ty();
 
     let bounds = entries.iter().map(|item| {
         let route = &item.entry.route;
         match item.kind {
             spec::Kind::Fiber => quote! {
-                <<#route as #ns_core::route::Task<'d, #state>>::Output
-                    as #ns_http::payload::response::dispatch::Emit<'d, 'd>>::Bound
+                <<#route as #ns_fiber::manifold::runtime::TaskRoute<'d, #state>>::Output
+                    as #ns_http::payload::response::dispatch::Response<'d, 'd, #route>>::Bound
             },
             spec::Kind::Sync | spec::Kind::Stream => quote! {
-                <<#route as #ns_core::manifold::Route<#state>>::Response<#lifetime, #lifetime>
-                    as #ns_http::payload::response::dispatch::Emit<#lifetime, #lifetime>>::Bound
+                <<#route as #ns_core::manifold::Route<#state>>::Response<#request, #lifetime>
+                    as #ns_http::payload::response::dispatch::Response<#request, #lifetime, #route>>::Bound
             },
             spec::Kind::Duplex => quote! {
                 #ns_http::o3::buffer::resident::bound::AtMost<0>
@@ -60,7 +61,7 @@ pub(super) struct Decode {
     guard: Option<TokenStream>,
     method: TokenStream,
     full: TokenStream,
-    pub(super) prepared: syn::Ident,
+    pub(super) prepared_ident: syn::Ident,
     definitions: TokenStream,
 }
 
@@ -77,13 +78,13 @@ impl Decode {
         let full = &self.full;
         let guarded = self.guard.as_ref().map(|guard| {
             quote! {
-                impl #params #core::decode::Guarded for #target { #guard }
+                impl #params #core::decode::Guarded<'d> for #target { #guard }
             }
         });
         quote! {
             #definitions
-            impl #params #core::decode::Decode for #target { #decode }
-            impl #params #core::decode::Full for #target { #full }
+            impl #params #core::decode::Decode<'d> for #target { #decode }
+            impl #params #core::decode::Full<'d> for #target { #full }
             #guarded
         }
     }
@@ -95,10 +96,12 @@ impl Decode {
         head: &head::Head,
         entries: &[serve::RouteSpec<'_, M>],
         receiver: TokenStream,
+        family_items: &TokenStream,
+        state_loan: &syn::Lifetime,
     ) -> Self {
         let f_state = local("state");
         let symbols = &spec.state_generics;
-        let [n_body, n_proj] = symbols.locals(["__body", "__project"]);
+        let n_body = symbols.local("__body");
         let [n_authrg, n_cause] = symbols.locals(["__authority_range", "__cause"]);
         let [n_plan, n_encode] = symbols.locals(["__control_plan", "__encoder"]);
         let [n_field, n_iter] = symbols.locals(["__field", "__field_iter"]);
@@ -108,29 +111,22 @@ impl Decode {
         let [n_method] = symbols.locals(["__method"]);
         let [n_mbytes, n_mkey] = symbols.locals(["__method_bytes", "__method_key"]);
         let [n_next] = symbols.locals(["__next"]);
-        let [n_pmeth] = symbols.locals(["__planned_method"]);
         let [n_pproto] = symbols.locals(["__planned_protocol"]);
-        let [n_proute] = symbols.locals(["__planned_route"]);
         let [n_ptarg] = symbols.locals(["__planned_target"]);
         let [n_prep] = symbols.locals(["__prepared"]);
         let [n_range, n_req] = symbols.locals(["__range", "__request"]);
-        let [n_reqtgt, n_route] = symbols.locals(["__request_target", "__route"]);
+        let n_reqtgt = symbols.local("__request_target");
         let [n_rproto] = symbols.locals(["__route_protocol"]);
-        let [n_rtarg] = symbols.locals(["__route_target"]);
         let [n_select, n_target] = symbols.locals(["__selection", "__target"]);
         let n_trange = symbols.local("__target_range");
         let [v_error] = symbols.locals(["error"]);
-        let [n_call, n_error, n_fail] = symbols.locals(["__call", "__error", "__failure"]);
-        let [n_ghead, n_input, n_result] = symbols.locals(["__guard_head", "__input", "__outcome"]);
-        let [n_resp, n_scope, n_slot] = symbols.locals(["__response", "__scope", "__slot"]);
-        let [n_source, v_len, v_head] = symbols.locals(["__source", "content_length", "head"]);
-        let [n_hdrs, n_params, n_view] = symbols.locals(["__headers", "__params", "__view"]);
-        let [l_driver, l_req, l_out, l_input] =
-            spec.state_generics
-                .lives(["__sark_driver", "__sark_request", "o", "req"]);
-        let [g_e, g_f, g_g, g_i, g_t] = spec
-            .state_generics
-            .idents(["__E", "__F", "__G", "__I", "__T"]);
+        let [n_error] = symbols.locals(["__error"]);
+        let n_result = symbols.local("__outcome");
+        let n_slot = symbols.local("__slot");
+        let [v_len, v_head] = symbols.locals(["content_length", "head"]);
+        let l_input = spec.state_generics.lifetime("req");
+        let [g_e, g_f, g_g, g_t] =
+            spec.state_generics.idents(["__E", "__F", "__G", "__T"]);
 
         let ns_core = &paths.core;
         let ns_http = &paths.http;
@@ -141,9 +137,8 @@ impl Decode {
         let proto = spec.state_generics.ident("__SARK_PROTOCOL");
         let prefix = spec.state_generics.ident("__SARK_PREFIX");
         let head_ty = &head.names.prepared_ident;
-        let plan = &head.names.head_plan_ident;
+        let plan = &head.names.head_plan;
         let cause = &head.names.cause;
-        let route = &head.names.head_route_ident;
         let matcher = &head.full_head_matcher;
         let arms = &head.planned_route_arms;
         let key = &methods.head_method_key;
@@ -152,300 +147,224 @@ impl Decode {
             spec::State::Empty(_) => quote!(#ns_core::manifold::EmptyState::REF),
         };
 
-        let state = state::State::build(paths, spec, head, entries);
+        let state = state::State::build(paths, spec, head, entries, family_items);
         let exec = &state.prepared;
+        let exec_ident = &state.prepared_ident;
+        let scope = &state.scope;
+        let parameters = scope.declaration();
+        let driver_parameters = spec.driver_scope(entries.iter().map(|item| item.entry)).declaration();
+        let arguments = scope.application();
+        let lives = &scope.lifetimes;
+        let args = &scope.arguments;
+        let context_bounds = spec.request_bounds(paths, entries.iter().map(|item| item.entry));
+        let environment = symbols.lifetime("env");
+        let phase = symbols.ident("__Phase");
+        let typed_head = quote!(#head_ty #arguments);
         let request = &state.request;
         let guarded = &state.guarded;
-        let routes_f = &state.routes;
+        let guarded_routed = &state.guarded_routed;
+        let guarded_methods = &state.guarded_methods;
         let state_ty = spec.state.ty();
         let error_id = format_ident!("{}ProjectError", spec.name);
-        let body_id = format_ident!("{}Projected", spec.name);
-        let error_ty = quote!(#error_id<#l_input>);
-        let body_ty = quote!(#body_id<#l_input, #l_driver>);
         let vis = &spec.vis;
         let mut slots = TokenStream::new();
         let mut variants = TokenStream::new();
-        let mut bodies = TokenStream::new();
+        let mut prepared_variants = TokenStream::new();
         let mut errors = TokenStream::new();
+        let mut error_parameters = Vec::new();
+        let mut error_arguments = Vec::new();
         let mut rejects = TokenStream::new();
-        let mut bounds = TokenStream::new();
         let mut never = TokenStream::new();
         let mut admits = TokenStream::new();
-        let mut dispatch = TokenStream::new();
         let mut project = TokenStream::new();
-        for item in entries {
+        for (index, item) in entries.iter().enumerate() {
             let entry = item.entry;
             let route = &entry.route;
-            let schema = quote!(<#route as #ns_core::route::Spec>::Request);
+            let schema = entry.schema(paths, state_ty, &environment);
+            let slot_scope = spec.request_scope(::core::iter::once(entry));
+            let slot_parameters = slot_scope.declaration();
+            let slot_arguments = slot_scope.application();
+            let slot_bounds = spec.request_bounds(paths, ::core::iter::once(entry));
             let variant = &item.prepared;
             let slot = &item.request;
-            let parsed = quote! {
-                #ns_core::request::raw::Parsed<
-                    #ns_core::request::Head<
+            let projected = quote! {
+                <<#schema as #ns_core::route::Schema>::Head
+                    as #ns_core::request::raw::Projection<#schema>>::Data<
                         #ns_http::field::metadata::section::storage::Bytes,
-                        <#schema as #ns_core::route::Schema>::Frame,
-                    >,
-                    #schema,
-                >
+                    >
+            };
+            let parsed = if entry.guards.is_empty() {
+                projected.clone()
+            } else {
+                quote! {
+                    #ns_core::request::raw::Parsed<
+                        #ns_core::request::Head<
+                            #ns_http::field::metadata::section::storage::Bytes,
+                            <#schema as #ns_core::route::Schema>::Frame,
+                        >,
+                        #schema,
+                    >
+                }
             };
             let length = quote!(::core::option::Option<::core::primitive::usize>);
             let duplex_length =
                 (item.kind == spec::Kind::Duplex).then(|| quote!(content_length: #length,));
+            let (kind, first, last) = match item.kind {
+                spec::Kind::Sync => (quote!(Sync), quote!(SyncOpen), quote!(SyncFinished)),
+                spec::Kind::Fiber => (quote!(Task), quote!(TaskOpen), quote!(TaskFinished)),
+                spec::Kind::Stream => (quote!(Unsupported), quote!(UnsupportedOpen), quote!(UnsupportedFinished)),
+                spec::Kind::Duplex => (quote!(Duplex), quote!(DuplexOpen), quote!(DuplexFinished)),
+            };
+            let open_variant = format_ident!("{variant}Open");
+            let finished_variant = format_ident!("{variant}Finished");
+            let body_index = (item.kind == spec::Kind::Sync).then(|| quote!(<Self::Body>));
+            let (prepared_type, prepared) = match item.kind {
+                spec::Kind::Sync | spec::Kind::Stream =>
+                    (quote!(()), quote!(::core::mem::drop(self.head))),
+                spec::Kind::Fiber | spec::Kind::Duplex => {
+                    prepared_variants.extend(quote!(#variant(#slot #slot_arguments),));
+                    (quote!(#exec), quote!(#exec_ident::#variant(self)))
+                }
+            };
             slots.extend(quote! {
                 #[doc(hidden)]
-                #vis struct #slot { head: #parsed, #duplex_length }
-                impl #ns_core::decode::state::Slot<#exec> for #slot {
-                    fn prepare(self) -> #exec { #exec::#variant(self) }
+                #vis struct #slot #slot_parameters
+                where #slot_bounds
+                { head: #projected, #duplex_length }
+                impl #driver_parameters #ns_core::decode::state::Slot<'d, #exec> for #slot #slot_arguments
+                where #context_bounds
+                {
+                    type Body = <#schema as #ns_core::route::Schema>::Body;
+                    type Kind = #ns_core::decode::exec::#kind;
+                    type Prepared = #prepared_type;
+                    fn prepare(self) -> Self::Prepared { #prepared }
+                    fn open<#phase: #ns_core::decode::state::Set>(
+                        self, body: #phase::#first #body_index,
+                    ) -> #request<#( #lives, )* #( #args, )* #phase> {
+                        #request::#open_variant(self, body)
+                    }
+                    fn finished<#phase: #ns_core::decode::state::Set>(
+                        self, body: #phase::#last #body_index,
+                    ) -> #request<#( #lives, )* #( #args, )* #phase> {
+                        #request::#finished_variant(self, body)
+                    }
                 }
             });
             variants.extend(quote!(#variant(#parsed, #length),));
-            bodies.extend(quote! {
-                #variant(#ns_core::decode::Call<
-                    #parsed,
-                    #ns_core::body::Scoped<#l_input, 'd, <#schema as #ns_core::route::Schema>::Body>,
-                >),
-            });
-            errors.extend(quote! {
-                #variant(<#schema as #ns_core::route::Project>::Error<#l_input>),
-            });
-            rejects.extend(quote! {
-                Self::#variant(#n_error) =>
-                    <#schema as #ns_core::route::Project>::reject(#n_error),
-            });
-            bounds.extend(quote! {
-                <#schema as #ns_core::route::Project>::Error<#l_input>:
-                    #ns_core::route::Never,
-            });
-            never.extend(quote! {
-                Self::#variant(#n_error) => #ns_core::route::Never::never(#n_error),
-            });
-            if !entry.guards.is_empty() {
+            if item.kind == spec::Kind::Duplex {
+                let error = symbols.ident(&format!("__Error{index}"));
+                errors.extend(quote!(#variant(#error),));
+                error_arguments.push(quote!(<#schema as #ns_core::route::Project>::Error<#l_input>));
+                error_parameters.push(error);
+                rejects.extend(quote! {
+                    #error_id::#variant(#n_error) =>
+                        <#schema as #ns_core::route::Project>::reject(#n_error),
+                });
+                never.extend(quote! {
+                    Self::#variant(#n_error) => #ns_core::route::Never::never(#n_error),
+                });
+            }
+            if let Some(guard) = handle::guard_type(&entry.guards) {
+                let method = entry.method.http_token(paths);
                 let open = format_ident!("{variant}Open");
                 let finished = format_ident!("{variant}Finished");
                 let (enter, leave) = match item.kind {
                     spec::Kind::Duplex => (quote!(duplex), quote!(duplex)),
-                    spec::Kind::Sync | spec::Kind::Fiber | spec::Kind::Stream => {
-                        (quote!(open), quote!(finished))
-                    }
-                };
-                let (take, put) = match item.kind {
-                    spec::Kind::Duplex => (
-                        quote! {
-                            let #slot { head: #v_head, content_length: #v_len } = #n_slot;
-                        },
-                        quote! { #slot { head: #v_head, content_length: #v_len } },
+                    spec::Kind::Sync => (
+                        quote!(sync_open::<<#schema as #ns_core::route::Schema>::Body, _, _>),
+                        quote!(sync_done::<<#schema as #ns_core::route::Schema>::Body, _, _>),
                     ),
-                    spec::Kind::Sync | spec::Kind::Fiber | spec::Kind::Stream => (
-                        quote! { let #slot { head: #v_head } = #n_slot; },
-                        quote! { #slot { head: #v_head } },
-                    ),
+                    spec::Kind::Fiber | spec::Kind::Stream => (quote!(open), quote!(finished)),
                 };
-                let rejection = handle::guard_rejection(
-                    paths,
-                    symbols,
-                    &entry.guards,
-                    state_ty,
-                    &app,
-                    quote!(#n_encode),
-                    quote! {
-                        ::core::mem::drop(#n_encode);
-                        let #v_head = #v_head.into_inner();
-                        return ::core::ops::ControlFlow::Continue(#put);
-                    },
-                );
-                let guard = quote! {
-                    {
-                        #take
-                        #v_head.scope(|#v_head| {
-                            let #n_encode = #ns_core::decode::Encode::begin_head(
-                                #n_encode,
-                                #v_head.owner().owner().view(),
-                            );
-                            let #n_head = #v_head.owner().borrow();
-                            let #n_ghead =
-                                #ns_core::route::guard::Head::from_parts(
-                                    &#n_method,
-                                    #n_head.form(),
-                                    ::core::option::Option::Some(#n_head.path()),
-                                    #n_head.authority(),
-                                );
-                            ::core::ops::ControlFlow::Break(match #rejection {
-                                ::core::result::Result::Ok(#n_prep) => {
-                                    ::core::result::Result::Ok(#ns_core::decode::Lineage::resolve_head(
-                                        #n_prep, #v_head.into_owner(),
-                                    ))
-                                }
-                                ::core::result::Result::Err((#n_error, #n_encode)) => {
-                                    ::core::result::Result::Err((
-                                        #ns_core::decode::dispatch::Error::Encode(#n_error),
-                                        #n_encode,
-                                    ))
-                                }
-                            })
-                        })
-                    }
-                };
+                let extra = (item.kind == spec::Kind::Duplex).then(|| quote!(#v_len,));
+                let length_field = (item.kind == spec::Kind::Duplex)
+                    .then(|| quote!(content_length: #v_len,));
                 for (phase, resolve) in [(&open, enter), (&finished, leave)] {
                     admits.extend(quote! {
-                        #guarded::#phase(#n_slot, #n_body) => {
-                            let #n_result = #guard;
-                            let (#n_slot, #n_body) =
+                        #guarded::#phase(#v_head, #extra #n_body) => {
+                            let #n_result = #ns_core::decode::dispatch::Destination
+                                ::admit::<#schema, #guard, #state_ty>(
+                                    #n_encode, #v_head, &#method, #app,
+                                );
+                            let (#v_head, #n_body) =
                                 <#g_g as #ns_core::decode::state::admit::Resolve<#g_f>>::#resolve(
                                     #n_result, #n_body,
                                 )?;
-                            ::core::ops::ControlFlow::Continue(#request::#phase(#n_slot, #n_body))
+                            let #v_head = <<#schema as #ns_core::route::Schema>::Head
+                                as #ns_core::request::raw::Read<#schema>>::project(#v_head);
+                            ::core::ops::ControlFlow::Continue(#request::#phase(
+                                #slot { head: #v_head, #length_field },
+                                #n_body,
+                            ))
                         },
                     });
                 }
             }
-            dispatch.extend(match item.kind {
-                spec::Kind::Sync => quote! {
-                    #body_id::#variant(#n_call) => {
-                        let (#v_head, #n_body) =
-                            #n_call.into_parts();
-                        #v_head.scope(|#v_head| {
-                            let #n_encode = #ns_core::decode::Encode::begin_head(
-                                #n_encode,
-                                #v_head.owner().owner().view(),
-                            );
-                            let #n_head = #v_head.borrow();
-                            let #n_resp = (|| {
-                                let #n_body = #n_body.into_inner();
-                                let #n_view = #n_body.into();
-                                let #n_params = <<#route as #ns_core::route::Spec>::Request
-                                    as #ns_core::route::Project>::from_params(&#n_head)?;
-                                let #n_hdrs = <<#route as #ns_core::route::Spec>::Request
-                                    as #ns_core::route::Project>::from_headers(&#n_head)?;
-                                let #n_body = <<#route as #ns_core::route::Spec>::Request
-                                    as #ns_core::route::Project>::parse_body(#n_body)?;
-                                let #n_req = #ns_core::request::View::from_head(
-                                    #n_head.into_owner(), #n_view,
-                                );
-                                ::core::result::Result::Ok(
-                                    <#route as #ns_core::manifold::Route<#state_ty>>::invoke(
-                                        (#n_params, &#n_req, #n_hdrs, #n_body, #app),
-                                    ),
-                                )
-                        })();
-                        let #n_prep = match #n_resp {
-                            ::core::result::Result::Ok(#n_resp) =>
-                                #ns_http::payload::response::dispatch::Complete::complete(
-                                    #n_resp,
-                                    #n_encode,
-                                ).map_err(|(#n_error, #n_encode)| (
-                                    #ns_core::decode::dispatch::Error::Encode(#n_error),
-                                    #n_encode,
-                                )),
-                            ::core::result::Result::Err(#n_error) =>
-                                ::core::result::Result::Err((
-                                    #ns_core::decode::dispatch::Error::Invalid(
-                                        #error_id::#variant(#n_error),
-                                    ),
-                                    #ns_core::decode::Cancel::cancel(#n_encode),
-                                )),
-                        }?;
-                        let #n_prep =
-                            #ns_core::decode::Lineage::resolve_head(
-                                #n_prep,
-                                #v_head.into_owner(),
-                            );
-                        ::core::result::Result::Ok(#n_prep)
-                        })
+            match item.kind {
+                spec::Kind::Sync => project.extend(quote! {
+                    #request::#finished_variant(#n_slot, #n_body) => {
+                        #ns_core::decode::dispatch::Destination::dispatch::<#route, #state_ty>(
+                            #n_encode, #n_slot.head, #n_body, #app,
+                        )
                     },
-                },
-                spec::Kind::Fiber | spec::Kind::Stream | spec::Kind::Duplex => quote! {
-                    #body_id::#variant(_) =>
-                        ::core::result::Result::Err(
-                            (
-                                #ns_core::decode::dispatch::Error::Unsupported,
-                                #ns_core::decode::Cancel::cancel(#n_encode),
-                            ),
-                        ),
-                },
-            });
-            project.extend(quote! {
-                #exec::#variant(#n_slot) => {
-                    <<#schema as #ns_core::route::Schema>::Body
-                        as #ns_core::body::Project>::try_input(
-                        #n_body,
-                        #n_slot,
-                        |#n_scope| {
-                            let (#n_slot, #n_body, #n_source) = #n_scope.into_source();
-                            #n_proj(
-                                #ns_core::decode::Scoped::<Self, _>::new(
-                                    #body_id::#variant(
-                                        #ns_core::decode::Call::new(#n_slot.head, #n_body),
-                                    ),
-                                    #n_source,
-                                ),
-                            )
-                        },
-                    ).map_err(|#n_fail| {
-                        #n_fail.map(|(#n_input, #n_slot)| (#exec::#variant(#n_slot), #n_input))
-                    })
-                },
-            });
+                    #request::#open_variant(.., #n_body) => match #n_body {},
+                }),
+                spec::Kind::Fiber | spec::Kind::Stream | spec::Kind::Duplex => project.extend(quote! {
+                    #request::#open_variant(.., #n_body) | #request::#finished_variant(.., #n_body) => match #n_body {},
+                }),
+            }
         }
         let flow = &state.definition;
         let plan_definition = &head.plan;
+        let (error_ty, error_def, reject) = if errors.is_empty() {
+            (
+                quote!(::core::convert::Infallible),
+                TokenStream::new(),
+                quote!(match #v_error {}),
+            )
+        } else {
+            (
+                quote!(#error_id<#( #error_arguments, )*>),
+                quote! {
+                    #[doc(hidden)]
+                    #vis enum #error_id<#( #error_parameters, )*> {
+                        #errors
+                    }
+                    impl<#( #error_parameters: #ns_core::route::Never, )*>
+                        #ns_core::route::Never for #error_id<#( #error_parameters, )*>
+                    {
+                        fn never<#g_t>(self) -> #g_t {
+                            match self { #never }
+                        }
+                    }
+                },
+                quote!(match #v_error { #rejects }),
+            )
+        };
+        let prepared_definition = (!prepared_variants.is_empty()).then(|| quote! {
+            #[doc(hidden)]
+            #vis enum #exec_ident #parameters
+            where #context_bounds
+            { #prepared_variants }
+        });
         let definitions = quote! {
             #plan_definition
             #slots
             #[doc(hidden)]
-            #vis enum #head_ty { #variants }
+            #vis enum #head_ty #parameters
+            where #context_bounds
+            { #variants }
+            #prepared_definition
             #flow
-
-            #[doc(hidden)]
-            #vis enum #body_id<#l_input, 'd>
-            where
-                'd: #l_input,
-            {
-                #bodies
-            }
-
-            #[doc(hidden)]
-            #vis enum #error_id<#l_input> {
-                #errors
-            }
-
-            impl<#l_input> #error_id<#l_input> {
-                fn reject(self) -> #ns_core::route::Reject {
-                    match self {
-                        #rejects
-                    }
-                }
-            }
-
-            impl<#l_input> #ns_core::route::Never for #error_id<#l_input>
-            where
-                #bounds
-            {
-                fn never<#g_t>(self) -> #g_t {
-                    match self {
-                        #never
-                    }
-                }
-            }
+            #error_def
         };
         let target = quote! {
-            let #n_hbytes = #n_fields.as_bytes();
             let #n_trange = match #n_plan.form() {
                 #ns_http::field::metadata::block::Form::Connect => #n_authrg.clone(),
                 _ => #n_ptarg.clone(),
             }.ok_or(#ns_core::decode::HeadError::BadRequest)?;
-            let #n_reqtgt = #n_hbytes.get(#n_trange.clone())
+            let #n_reqtgt = #n_fields.target(#n_trange.clone())
                 .ok_or(#ns_core::decode::HeadError::BadRequest)?;
-            let #n_rtarg: &[::core::primitive::u8] = if #n_plan.form()
-                == #ns_http::field::metadata::block::Form::Connect
-            {
-                b"*"
-            } else {
-                #n_reqtgt
-            };
-            let #n_rproto = #n_pproto.as_ref().map(|#n_range| {
-                #n_hbytes.get(#n_range.clone())
-                    .ok_or(#ns_core::decode::HeadError::BadRequest)
-            }).transpose()?;
         };
         let full = quote! {
             const #method: &[::core::primitive::u8] = #ns_http::field::head::Name::Method.wire();
@@ -480,22 +399,25 @@ impl Decode {
                 #n_mbytes.ok_or(#ns_core::decode::HeadError::BadRequest)?,
             );
             #target
+            let #n_target: &[::core::primitive::u8] = if #n_plan.form()
+                == #ns_http::field::metadata::block::Form::Connect
+            {
+                b"*"
+            } else {
+                #n_reqtgt.as_bytes()
+            };
+            let #n_hbytes = #n_fields.as_bytes();
+            let #n_rproto = #n_pproto.as_ref().map(|#n_range| {
+                #n_hbytes.get(#n_range.clone())
+                    .ok_or(#ns_core::decode::HeadError::BadRequest)
+            }).transpose()?;
             #key
             let #n_method = #n_mkey.ok_or(#ns_core::decode::HeadError::NotFound)?;
-            let #n_target = #n_rtarg;
             #matcher
             ::core::result::Result::Err(#ns_core::decode::HeadError::NotFound)
         };
         let selected = quote! {
             #target
-            if ::core::matches!(#n_proute, #route::Pending) {
-                #n_proute = match #n_pmeth.and_then(|#n_method| {
-                    #plan::select(#n_method, #n_rtarg, #n_rproto)
-                }) {
-                    ::core::option::Option::Some(#n_route) => #n_route,
-                    ::core::option::Option::None => #route::Missing,
-                };
-            }
             let #n_fstart = if #n_plan.form()
                 == #ns_http::field::metadata::block::Form::Connect
             {
@@ -511,58 +433,51 @@ impl Decode {
                     );
                 }
             };
-            match #n_proute {
+            match #n_select.route.as_ref() {
                 #( #arms, )*
-                #route::Pending => {
-                    ::core::result::Result::Err(#ns_core::decode::HeadError::BadRequest)
-                }
-                #route::Missing => {
+                ::core::option::Option::None => {
                     ::core::result::Result::Err(#ns_core::decode::HeadError::NotFound)
                 }
             }
         };
-        let bound = egress(paths, spec, entries, &l_out);
+        let bound = egress(paths, spec, entries, state_loan,
+            &syn::Lifetime::new("'d", proc_macro2::Span::call_site()));
         let (guard, guards) = if !admits.is_empty() {
             (
                 Some(quote! {
                     #[inline(always)]
                     fn try_admit<
-                        #l_req,
-                        #l_driver: #l_req,
-                        #g_e: #ns_core::decode::Encode<
-                            #l_req,
-                            #l_driver,
-                        >,
+                        #g_e: #ns_core::decode::dispatch::Destination<'d>,
                         #g_f: #ns_core::decode::state::admit::Bodies,
                         #g_g: #ns_core::decode::state::admit::Resolve<#g_f>,
                     >(
                         &self,
-                        #n_req: #ns_core::decode::request::Guarded<#guarded<#g_f>>,
+                        #n_req: #ns_core::decode::request::Guarded<Self::Guarded<#g_f>>,
                         #n_encode: #g_e,
-                    ) -> #ns_core::decode::Admission<#l_req, #l_driver, Self, #g_e, #g_f, #g_g> {
-                        let (#n_req, #n_method) = #n_req.into_parts();
-                        match #n_req {
+                    ) -> #ns_core::decode::Admission<'d, Self, #g_e, #g_f, #g_g> {
+                        match #n_req.into_state() {
                             #admits
                         }
                     }
                 }),
-                quote!(+ #ns_core::decode::Guarded),
+                quote!(+ #ns_core::decode::Guarded<'d>),
             )
         } else {
             (None, TokenStream::new())
         };
         let contract = quote! {
-            for<#l_out, #l_input> #ns_core::decode::Decode<
-                Head = #head_ty,
+            for<#l_input> #ns_core::decode::Decode<
+                'd,
+                Head = #typed_head,
+                Guarded<#ns_core::decode::state::Routed> = #guarded_routed,
                 Prepared = #exec,
-                Routes = #routes_f,
                 Plan = #plan,
                 Cause = #cause,
                 Error<#l_input> = #error_ty,
-                Egress<#l_out> = #bound,
+                Egress = #bound,
             >
             #guards
-            + #ns_core::decode::Full
+            + #ns_core::decode::Full<'d>
         };
         let full = quote! {
             #[inline(always)]
@@ -581,19 +496,16 @@ impl Decode {
             }
         };
         let tokens = quote! {
-            type Head = #head_ty;
+            type Head = #typed_head;
             type Prepared = #exec;
-            type Routes = #routes_f;
+            #guarded_methods
             type Plan = #plan;
             type Cause = #cause;
             type Error<#l_input> = #error_ty;
-            type Projected<#l_input, #l_driver> = #body_ty
-            where
-                #l_driver: #l_input;
-            type Egress<#l_out> = #bound;
+            type Egress = #bound;
 
             fn reject<#l_input>(#v_error: Self::Error<#l_input>) -> #ns_core::route::Reject {
-                #v_error.reject()
+                #reject
             }
 
             #[inline(always)]
@@ -625,83 +537,31 @@ impl Decode {
             > {
                 let #n_fields = #n_head.fields();
                 let #n_plan = *#n_head.control();
-                let #n_select = #n_head.selection();
-                let (
-                    mut #n_proute,
-                    #n_ptarg,
-                    #n_authrg,
-                    #n_hostrg,
-                    #n_pproto,
-                    #n_pmeth,
-                ) = #n_select.as_ref().parts();
+                let #n_select = #n_head.selection().as_ref();
+                let #n_ptarg = #n_select.target.clone();
+                let #n_authrg = #n_select.authority.clone();
+                let #n_hostrg = #n_select.host.clone();
                 #selected
             }
 
             #[inline(always)]
-            fn try_project<
-                #l_driver,
-                #g_i: #ns_http::owner::handoff::Project<#l_driver>,
-                #g_t,
-                #g_f: for<#l_req> ::core::ops::FnOnce(
-                    #ns_core::decode::Scoped<
-                        #l_req,
-                        #l_driver,
-                        Self,
-                        #g_i::Proof,
-                    >,
-                ) -> #g_t,
-            >(
+            fn try_dispatch<#g_e: #ns_core::decode::dispatch::Destination<'d>>(
                 &self,
-                #n_prep: Self::Prepared,
-                #n_body: #ns_core::body::Input<#g_i>,
-                #n_proj: #g_f,
-            ) -> #ns_core::body::Projection<
-                #g_t,
-                #g_i::Owner,
-                (Self::Prepared, #ns_core::body::Input<#g_i>),
-            >
-            {
+                #n_prep: #ns_core::decode::state::Ready<'d, Self::Prepared>,
+                #n_encode: #g_e,
+            ) -> ::core::result::Result<#g_e::Output, #g_e::Failure> {
                 match #n_prep {
                     #project
                 }
             }
 
-            #[inline(always)]
-            fn try_dispatch<
-                #l_req,
-                #l_driver,
-                #g_e: #ns_core::decode::Encode<
-                    #l_req,
-                    #l_driver,
-                >,
-            >(
-                &self,
-                #n_req: Self::Projected<#l_req, #l_driver>,
-                #n_encode: #g_e,
-            ) -> ::core::result::Result<
-                #g_e::Prepared,
-                (
-                    #ns_core::decode::dispatch::Error<
-                        <#g_e as #ns_core::decode::Encode<
-                            #l_req, #l_driver,
-                        >>::Error,
-                        ::core::convert::Infallible,
-                        Self::Error<#l_req>,
-                    >,
-                    #g_e::Target,
-                ),
-            > {
-                match #n_req {
-                    #dispatch
-                }
-            }
         };
         Self {
             contract,
             guard,
             method: tokens,
             full,
-            prepared: state.prepared,
+            prepared_ident: state.prepared_ident,
             definitions,
         }
     }

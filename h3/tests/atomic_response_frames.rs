@@ -31,8 +31,7 @@ fn empty_finishes_headers() {
         .expect("empty fixture response head must encode");
 
     let charge = prepared
-        .finish()
-        .commit()
+        .commit(None, Boundary::End)
         .expect("empty response must commit in one write slot");
     assert!(charge.is_empty());
     assert!(conn.retained(stream).expect("retained charge") == charge);
@@ -56,10 +55,10 @@ fn keeps_body_owner() {
         .expect("fixture response head must encode");
 
     let done =
-        replies::Data::try_new(WritePayload::Owned(body)).map(|body| prepared.complete(body));
+        replies::Data::try_new(WritePayload::Owned(body)).map(|body| (prepared, body));
     assert!(done.is_ok(), "fixture body fits one DATA frame");
-    if let Ok(batch) = done {
-        let charge = batch.commit().expect("prepared response commits");
+    if let Ok((prepared, body)) = done {
+        let charge = prepared.commit(Some(body), Boundary::End).expect("prepared response commits");
         assert_eq!(charge.logical_bytes, b"owner-preserved".len());
         assert_eq!(charge.resident_bytes, conn.resident_len());
         assert_eq!(charge.owners, 1);

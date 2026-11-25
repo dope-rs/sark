@@ -128,7 +128,7 @@ impl<'a, P: rules::Plan> Lower<'a, P> {
         name: record::Span<'_>,
         value: record::Span<'_>,
     ) {
-        self.consumer.discard::<A>(
+        self.consumer.retain::<A>(
             known,
             record::View::new(name, value),
             self.lease.as_mut_slice(),
@@ -290,7 +290,7 @@ impl<P: rules::Plan> Push<'_, '_, P> {
                 field,
                 known,
             } => {
-                consumer.discard::<A>(known, field, lease.as_mut_slice(), scratch.authority());
+                consumer.retain::<A>(known, field, lease.as_mut_slice(), scratch.authority());
             }
             Plan::Inspect {
                 lease,

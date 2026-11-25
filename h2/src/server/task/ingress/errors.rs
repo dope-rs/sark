@@ -43,8 +43,7 @@ pub(in crate::server::task) enum Build<E> {
 impl<E> Push<E> {
     pub(in crate::server::task) fn code<'d, R>(self) -> numbers::ErrorCode
     where
-        R: Runtime<'d>,
-        R::Build: body::Push<'d, Error = E>,
+        R: Runtime<'d, PushError = E>,
     {
         match self {
             Self::Payload(error) => error.code(),
@@ -69,8 +68,7 @@ impl<E> Build<E> {
 
     pub(in crate::server::task) fn code<'d, R>(self) -> numbers::ErrorCode
     where
-        R: Runtime<'d>,
-        R::Build: body::Build<'d, StepError = E>,
+        R: Runtime<'d, StepError = E>,
     {
         match self {
             Self::Step(flow::Error::LengthMismatch) => numbers::ErrorCode::ProtocolError,
@@ -91,5 +89,6 @@ pub(in crate::server::task) fn reject_code(error: route::Reject) -> numbers::Err
         route::Reject::BadRequest => numbers::ErrorCode::ProtocolError,
         route::Reject::Internal => numbers::ErrorCode::InternalError,
         route::Reject::Unavailable => numbers::ErrorCode::RefusedStream,
+        route::Reject::PayloadTooLarge => numbers::ErrorCode::EnhanceYourCalm,
     }
 }

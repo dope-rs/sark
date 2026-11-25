@@ -1,7 +1,5 @@
 use dope::core::io::Reclaimed;
 
-pub use super::server::recover;
-
 pub fn assert_shutdown(event: Reclaimed) {
     std::assert_matches!(event, Reclaimed::Shutdown);
 }

@@ -1,25 +1,20 @@
-use std::collections::BTreeMap;
-
 use dope_quic::wire::stream::Id;
-use sark_core::{
-    body::admit::{Finished, Open, Track},
-    decode::{Decode, exec, request, state},
-    manifold::stream::Boundary,
-};
+use sark_core::{decode::Decode, manifold::stream::Boundary};
 use sark_h3::{
     conn::{
         self, Connection,
         event::{Event, Role},
         io::{Receive, Step},
         options::{self, plan},
-        output::{self, WritePayload},
     },
     frame::{self, Payload, TYPE_HEADERS},
-    link::{Outcome, Transport},
     qpack::encoder::{self, Encoder},
 };
 use sark_http::{
-    field::{self, Entry, Pseudo, Value, metadata::section::storage::Block},
+    field::{
+        self, Entry, Pseudo, Value,
+        metadata::section::storage::Block,
+    },
     payload::{fixed, response::status::Code},
 };
 
@@ -140,56 +135,5 @@ impl Framing for Encoder {
         let mut wire = Vec::new();
         Payload::encode(TYPE_HEADERS, &block, &mut wire).map_err(Build::Frame)?;
         Ok(wire)
-    }
-}
-
-#[derive(Default)]
-pub struct Wire {
-    pub sent: BTreeMap<u64, Capture>,
-}
-
-pub struct Capture(pub Vec<u8>, pub Boundary);
-
-impl<'d> Transport<'d> for Wire {
-    fn send_write(&mut self, write: &output::Write<'d>) -> Outcome {
-        let boundary = write.boundary();
-        let capture = self
-            .sent
-            .entry(write.stream_id().get())
-            .or_insert(Capture(Vec::new(), boundary));
-        capture.1 = boundary;
-        let bytes = &mut capture.0;
-        bytes.extend_from_slice(&write.prefix);
-        if let Some(payload) = write.payload.as_ref() {
-            match payload {
-                WritePayload::Owned(payload) => bytes.extend_from_slice(payload),
-                WritePayload::Shared(payload) => {
-                    bytes.extend_from_slice(payload.as_slice());
-                }
-                WritePayload::Retained(payload) => {
-                    bytes.extend_from_slice(payload.as_slice());
-                }
-                WritePayload::Segmented(payload) => {
-                    for segment in payload.as_chain().segments() {
-                        bytes.extend_from_slice(segment);
-                    }
-                }
-            }
-        }
-        Outcome::Accepted
-    }
-}
-
-pub struct Selected;
-
-impl<P> exec::Fold<P, state::Admitted, exec::Sync> for Selected {
-    type Output = state::Uniform<P, state::Admitted>;
-
-    fn open<S: state::Slot<P>>(self, slot: S, body: Track<Open>) -> Self::Output {
-        state::Uniform::new(slot.prepare(), request::Body::Open(body))
-    }
-
-    fn finished<S: state::Slot<P>>(self, slot: S, body: Track<Finished>) -> Self::Output {
-        state::Uniform::new(slot.prepare(), request::Body::Finished(body))
     }
 }

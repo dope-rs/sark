@@ -1,4 +1,4 @@
-use std::{io, net, num::NonZero};
+use std::{io, net};
 
 use dope_test::harness::{
     GUARD,
@@ -16,9 +16,59 @@ pub use error::Error;
 pub use request::Request;
 pub use response::Response;
 
-pub fn serve(
+pub fn with_body(headers: &str, body: &[u8], run: impl FnOnce(net::SocketAddr)) {
+    let mut wire = format!(
+        "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len(),
+    )
+    .into_bytes();
+    wire.extend_from_slice(body);
+    with_wire(&[], &wire, run);
+}
+
+pub fn with_wire(paths: &[&str], wire: &[u8], run: impl FnOnce(net::SocketAddr)) {
+    peer::AcceptScript::with(
+        |acceptor| {
+            serve_each(acceptor, |stream, request| {
+                if !paths.is_empty() {
+                    let target = request.target();
+                    assert!(paths.contains(&target), "{target}");
+                }
+                stream.write_all(wire)
+            })
+        },
+        |server| {
+            run(server.addr());
+            server.stop().expect("peer thread").expect("response peer");
+        },
+    )
+    .expect("spawn response peer");
+}
+
+pub fn with_get(routes: &[(&str, &[u8])], fallback: &[u8], run: impl FnOnce(net::SocketAddr)) {
+    peer::AcceptScript::with(
+        |acceptor| {
+            serve(acceptor, |request| {
+                assert_eq!(request.method(), "GET");
+                assert!(request.body().is_empty());
+                let target = request.target();
+                routes
+                    .iter()
+                    .find_map(|&(path, wire)| (target == path).then_some(wire))
+                    .unwrap_or(fallback)
+            })
+        },
+        |server| {
+            run(server.addr());
+            server.stop().expect("peer thread").expect("response peer");
+        },
+    )
+    .expect("spawn response peer");
+}
+
+pub fn serve<B: AsRef<[u8]>>(
     acceptor: &mut TcpAcceptor<'_>,
-    mut reply: impl for<'a> FnMut(Request<'a>) -> Vec<u8>,
+    mut reply: impl for<'a> FnMut(Request<'a>) -> B,
 ) -> Result<(), Error> {
     while let Some(accepted) = accept(acceptor)? {
         let stream = &accepted;
@@ -26,7 +76,7 @@ pub fn serve(
         while let Some(frame) = next(&mut input, stream)? {
             let output = reply(input.request(frame)?);
             input.consume(frame);
-            stream.write_all(&output).map_err(Error::Io)?;
+            stream.write_all(output.as_ref()).map_err(Error::Io)?;
         }
     }
     Ok(())
@@ -47,24 +97,30 @@ pub fn serve_each(
     Ok(())
 }
 
-/// Counts connections while serving an exact nonzero request budget.
-pub fn counted(
-    acceptor: &mut TcpAcceptor<'_>,
-    requests: NonZero<usize>,
-    mut reply: impl FnMut(&mut Conn<&Stream<'_>>, usize) -> Result<(), Error>,
-) -> Result<usize, Error> {
-    let mut count = 0;
-    let mut done = 0;
-    while done < requests.get() {
-        let accepted = acceptor.accept().map_err(Error::Io)?;
-        let mut conn = Conn::new(&accepted);
-        count += 1;
-        while done < requests.get() && conn.try_request()?.is_some() {
-            done += 1;
-            reply(&mut conn, done)?;
-        }
-    }
-    Ok(count)
+pub fn counted(mut replies: &[&[u8]], run: impl FnOnce(net::SocketAddr)) -> usize {
+    peer::AcceptScript::with(
+        move |acceptor| {
+            let mut count = 0;
+            while !replies.is_empty() {
+                let accepted = acceptor.accept().map_err(Error::Io)?;
+                let mut conn = Conn::new(&accepted);
+                count += 1;
+                while let Some((reply, rest)) = replies.split_first() {
+                    if conn.try_request()?.is_none() {
+                        break;
+                    }
+                    conn.write_all(reply).map_err(Error::Io)?;
+                    replies = rest;
+                }
+            }
+            Ok::<_, Error>(count)
+        },
+        |server| {
+            run(server.addr());
+            server.finish().expect("peer thread").expect("pool peer")
+        },
+    )
+    .expect("spawn pool peer")
 }
 
 /// After client teardown, checks every queued connection for submitted bytes.

@@ -11,7 +11,7 @@ use sark_core::{
 };
 use sark_h2::{
     conn::{self, event},
-    server::app::Capacity,
+    server::app::{self, Capacity},
     stream::Key,
 };
 
@@ -21,7 +21,7 @@ use crate::server::{
     egress,
     runtime::{
         Connection,
-        run::Fault,
+        run::{Failure, Fault},
         state::{self, active, lanes},
     },
     service::timers,
@@ -255,12 +255,13 @@ where
         self.remove(conn, stream);
     }
 
-    pub(in crate::server::runtime) fn send_error<E: event::Evidence>(
+    pub(in crate::server::runtime) fn send_error<E: event::Evidence, O: Copy, R: app::Diagnostic<Failure, O>>(
         &mut self,
         conn: &mut Connection<'d, E>,
         status: crate::Status,
         entry: active::Entry<'r>,
-        sink: &mut impl FnMut(Key, egress::Error<conn::Error>),
+        owner: O,
+        report: &mut R,
     ) {
         let stream = entry.key();
         match self.calls.key_at(manifold::raw::Key::slot(stream)) {
@@ -272,7 +273,9 @@ where
                 Ok(vacant) => vacant.store(call::State::reserved(entry), None),
                 Err(error) => {
                     conn.reset(stream, Reset::Internal);
-                    return sink(stream, egress::Error::Fault(Fault::Response(error.into())));
+                    return report.diagnostic(owner, Failure::from_output(
+                        stream, egress::Error::Fault(Fault::Response(error.into())),
+                    ));
                 }
             },
         }
@@ -283,7 +286,7 @@ where
             Err(fault) => {
                 self.discard(entry, conn);
                 conn.reset(stream, Reset::Internal);
-                return sink(stream, egress::Error::Fault(fault));
+                return report.diagnostic(owner, Failure::from_output(stream, egress::Error::Fault(fault)));
             }
         };
         self.release(released);
@@ -294,10 +297,9 @@ where
         if let Err(error) = self.calls.reject(stream) {
             self.discard(entry, conn);
             conn.reset(stream, Reset::Internal);
-            sink(
-                stream,
-                egress::Error::Fault(Fault::Response(error.status())),
-            );
+            report.diagnostic(owner, Failure::from_output(
+                stream, egress::Error::Fault(Fault::Response(error.status())),
+            ));
         }
     }
 }

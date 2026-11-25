@@ -25,7 +25,7 @@ impl Drop for Permit<'_> {
 
 pub struct Reject<'a> {
     pub calls: usize,
-    pub settled: Option<(usize, usize, schedule::Terminal<usize>, bool)>,
+    pub settled: Option<(usize, usize, Result<(), usize>, bool)>,
     pub repeat: bool,
     pub data: bool,
     pub retain: bool,
@@ -33,29 +33,27 @@ pub struct Reject<'a> {
     pub dropped: &'a Cell<bool>,
 }
 
-impl schedule::Settle<Box<usize>> for Reject<'_> {
-    type Key = key::Handle;
-    type Error = usize;
-
+impl Reject<'_> {
     fn settle(
         &mut self,
-        _: Self::Key,
-        value: &mut Box<usize>,
-        terminal: schedule::Terminal<usize>,
-    ) -> schedule::Settlement<()> {
+        slot: schedule::Entry<'_, key::Handle, Box<usize>>,
+        terminal: Result<(), usize>,
+    ) -> schedule::ControlTurn<Blocked> {
         self.repeat |= self
             .settled
-            .replace((**value, self.calls, terminal, self.dropped.get()))
+            .replace((**slot.get(), self.calls, terminal, self.dropped.get()))
             .is_some();
         if self.retain {
-            schedule::Settlement::Keep(())
+            slot.unlink();
         } else {
-            schedule::Settlement::Remove
+            slot.discard();
         }
+        schedule::ControlTurn::idle()
     }
 }
 
 impl<'a> schedule::Driver<Box<usize>> for Reject<'a> {
+    type Key = key::Handle;
     type Block = Blocked;
     type Permit = Permit<'a>;
 
@@ -63,24 +61,28 @@ impl<'a> schedule::Driver<Box<usize>> for Reject<'a> {
         (self.calls == 0).then(|| Permit(self.dropped))
     }
 
-    fn control(
+    fn turn(
         &mut self,
         permit: Self::Permit,
-        _: Self::Key,
-        _: &mut Box<usize>,
-    ) -> Result<schedule::ControlTurn<Blocked>, usize> {
+        slot: schedule::Entry<'_, Self::Key, Box<usize>>,
+        class: schedule::WorkClass,
+    ) -> schedule::ControlTurn<Blocked> {
+        match class {
+            schedule::WorkClass::Control => {
         self.calls += 1;
         self.live = !permit.0.get();
-        Err(13)
+        drop(permit);
+        self.settle(slot, Err(13))
+    
+            }
+            schedule::WorkClass::Data => {
+        self.data = true;
+        drop(permit);
+        self.settle(slot, Ok(()))
+    
+            }
+        }
     }
 
-    fn data(
-        &mut self,
-        _: Self::Permit,
-        _: Self::Key,
-        _: &mut Box<usize>,
-    ) -> Result<schedule::DataTurn<Blocked>, usize> {
-        self.data = true;
-        Ok(schedule::DataTurn::Idle)
-    }
+
 }

@@ -7,7 +7,7 @@ use o3::{
     buffer::{hold, resident, segments},
 };
 use sark_core::{life::session, manifold::stream::Boundary};
-use sark_http::{field::metadata::section::rules, payload::owned};
+use sark_http::field::metadata::section::rules;
 
 use crate::{
     conn,
@@ -262,7 +262,7 @@ impl<'a, C: session::Storage> Prepared<'a, C, modes::Retained, C> {
 impl<'a, 'd: 'a> Prepared<'a, resident::Shared<'d>, modes::Retained, retained::Front<'d>> {
     pub(super) fn send(
         self,
-    ) -> Result<(Sent, owned::Segments<'d>), (conn::Error, segments::Nonempty<resident::Shared<'d>>)>
+    ) -> Result<(Sent, segments::Shape<resident::Shared<'d>>), (conn::Error, segments::Nonempty<resident::Shared<'d>>)>
     {
         let Bound {
             slot,
@@ -280,12 +280,11 @@ impl<'a, 'd: 'a> Prepared<'a, resident::Shared<'d>, modes::Retained, retained::F
         let payload =
             payloads::Shared::data(mark, header, payloads::Inline::EMPTY, Some(body), credit);
         slot.insert(payload);
-        Ok((sent, owned::Segments::from(rest)))
+        Ok((sent, rest))
     }
 }
 
-impl<C: session::Storage, B: retained::Body>
-    Prepared<'_, C, modes::Retained, retained::Parts<'_, B>>
+impl<C: session::Storage> Prepared<'_, C, modes::Retained, retained::Parts<'_>>
 {
     pub(super) fn send(self) -> Result<Sent, conn::Error> {
         let Bound {

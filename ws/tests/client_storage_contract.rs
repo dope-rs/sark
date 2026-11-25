@@ -1,19 +1,13 @@
-use std::{convert::Infallible, mem, time};
+use std::{mem, time};
 
-use dope::{
-    core::{
-        driver::{
-            life::{creation::Attempt, recovery},
-            route::KeyTag,
-            settings,
-        },
-        io::Reclaimed,
-    },
-    manifold::{service::health, timing::Balanced},
-    net::link::egress,
-    runtime::executor::{Executor, session},
-};
-use dope_test::scope::Scoped;
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::settings;
+use dope::core::io::Reclaimed;
+use dope::manifold::service::health;
+use dope::manifold::timing::Balanced;
+use dope::manifold::network::connection::egress;
+use dope::runtime::executor::session;
+use dope_test::scope::{Driver, Run};
 use sark_ws::client::{
     self, Config, Error, Layout,
     channel::{Factory, PlanError, Port},
@@ -22,7 +16,7 @@ use sark_ws::client::{
 #[test]
 fn handles_are_one_pointer() {
     assert_eq!(
-        mem::size_of::<client::Handle<'static, 'static, 'static, 'static, ()>>(),
+        mem::size_of::<client::Handle<'static, 'static, 'static, ()>>(),
         mem::size_of::<&'static ()>()
     );
     assert_eq!(
@@ -40,32 +34,24 @@ fn ws_storage_layout() {
         let config = config.expect("WebSocket configuration");
         let plan = Port::factory(config.message(1).outbound(1), 1, 1);
         let plan = plan.expect("WebSocket factory");
-        let mut attempt = Attempt::new();
-        let executor = Executor::new(&mut attempt, settings::Config::for_profile::<Balanced>());
-        executor
-            .as_ref()
-            .map_err(|error| error.kind())
-            .expect("WebSocket executor");
-        let executor = executor.ok().expect("checked WebSocket executor");
-        executor.with_plan(plan).run(|executor| {
-            let result = executor.try_enter(
-                Scoped::new(|scope: session::Scope<'_, '_, '_, '_, Factory>| {
+        Driver::new(settings::Config::for_profile::<Balanced>()).try_run(
+            plan,
+            Run::new(|storage: dope::core::driver::storage::Loan<'_, '_, '_, Factory>, _: session::Session<'_, '_, '_, ()>| {
                     assert!(matches!(
-                        scope
-                            .storage()
+                        storage.pinned().get_ref()
                             .plan(time::Duration::ZERO, time::Duration::ZERO),
                         Err(PlanError::Backoff(health::Error::Base))
                     ));
                     let base = time::Duration::from_millis(1);
                     let max = time::Duration::from_millis(2);
-                    let actual = scope.storage().plan(base, max);
+                    let actual = storage.pinned().get_ref().plan(base, max);
                     let expected = plan::Plan::<KeyTag<0>, { u32::MAX as usize }>::new(
                         1,
                         plan::Spec::new(base, max)
                             .expect("valid backoff")
-                            .with_egress(egress::Config::shared(egress::Credit::new(
-                                egress::Entries::new(2),
-                                egress::Resident::new(16_523),
+                            .with_egress(dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::new(
+                                dope::net::link::egress::Entries::new(2),
+                                dope::net::link::egress::Resident::new(16_523),
                             ))),
                     );
                     let actual = actual.expect("installed WebSocket plan");
@@ -74,19 +60,21 @@ fn ws_storage_layout() {
                         actual == expected,
                         "the installed WebSocket port retains its exact egress plan"
                     );
-                }),
-                recovery::Policy::new(
-                    |event| retired.push(event),
-                    |failure: recovery::Recovery<'_, '_>| -> Infallible {
-                        panic!("native WebSocket recovery: {:?}", failure.cause())
-                    },
-                ),
-            );
-            result
-                .as_ref()
-                .map_err(|error| error.cause().map_storage(|rejected| &rejected.cause))
-                .expect("WebSocket installation");
-        });
+            }),
+            |event| retired.push(event),
+            |result| {
+                match &result {
+                    Ok(()) => {}
+                    Err(dope_test::scope::Error::Create(cause)) => {
+                        Err::<(), _>(cause.kind()).expect("WebSocket driver");
+                    }
+                    Err(dope_test::scope::Error::Close(cause)) => {
+                        Err::<(), _>(cause.cause().map_storage(|rejected| &rejected.cause))
+                            .expect("WebSocket storage");
+                    }
+                }
+            },
+        );
     };
     assert!(
         retired

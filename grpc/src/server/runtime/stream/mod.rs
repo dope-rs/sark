@@ -43,21 +43,21 @@ type Fiber<'life, 'd, H> = stream::Fiber<
 >;
 
 /// Fixed-capacity streaming execution over one exact driver-domain scheduler.
-pub struct Policy<'s, 'r, 'life, 'd: 'life, H>
+pub struct Policy<'brand, 's, 'r, 'life, 'd: 'life, H>
 where
     H: stream::Handler + 'life,
 {
-    tasks: executor::Tasks<'s, 'd, Domain, Fiber<'life, 'd, H>, active::Entry<'r>>,
+    tasks: executor::Tasks<'brand, 's, 'd, Domain, Fiber<'life, 'd, H>, active::Entry<'r>>,
     user: &'life H,
 }
 
-impl<'s, 'r, 'life, 'd: 'life, H> Policy<'s, 'r, 'life, 'd, H>
+impl<'brand, 's, 'r, 'life, 'd: 'life, H> Policy<'brand, 's, 'r, 'life, 'd, H>
 where
     H: stream::Handler + 'life,
 {
     pub(in crate::server) const fn new(
         user: &'life H,
-        tasks: executor::Tasks<'s, 'd, Domain, Fiber<'life, 'd, H>, active::Entry<'r>>,
+        tasks: executor::Tasks<'brand, 's, 'd, Domain, Fiber<'life, 'd, H>, active::Entry<'r>>,
     ) -> Self {
         Self { tasks, user }
     }
@@ -75,19 +75,33 @@ where
     }
 }
 
-impl<'s, 'r, 'life, 'd: 'life, H> policy::Dispatch<'d, Id<'d, KeyTag<0>>>
-    for Policy<'s, 'r, 'life, 'd, H>
+impl<'brand, 's, 'r, 'life, 'd: 'life, H> policy::Dispatch<'d, Id<'d, KeyTag<0>>>
+    for Policy<'brand, 's, 'r, 'life, 'd, H>
 where
     H: stream::Handler + 'life,
 {
     type Call = ();
-    type State = Option<set::Id<'s, 'd, Domain>>;
+    type State = Option<set::Id<'brand, 'd, Domain>>;
     type Storage<T> = T;
     type Target = active::Entry<'r>;
     type Timer = timers::Off;
+    type Completion = std::convert::Infallible;
 
     const TASKS: bool = true;
     const BUFFERED: bool = false;
+
+    fn completion() -> Option<Self::Completion> { None }
+
+    fn publish<W: Write>(
+        &mut self,
+        permission: Self::Completion,
+        _: Id<'d, KeyTag<0>>,
+        _: active::Entry<'r>,
+        _: &mut Handler<(), Self::State>,
+        _: &mut service::Response<'_, W>,
+    ) -> service::handler::RequestState {
+        match permission {}
+    }
 
     fn start<W: Write>(
         &mut self,

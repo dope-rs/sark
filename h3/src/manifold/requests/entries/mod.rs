@@ -2,7 +2,6 @@
 //! This pre-carrier domain cannot use the carrier-driven [`sark_core::manifold::schedule`] runtime.
 //! o3 keys, owner proofs and keyed FIFOs preserve one queue membership per record.
 
-use crate::manifold::owners;
 use sark_core::manifold::task::app;
 
 use std::mem;
@@ -19,12 +18,14 @@ use o3::{
         queue::{indexed::keyed, links},
     },
 };
-use sark_core::body;
+use sark_core::{body::{self, credit}, life};
+use dope_quic::wire::stream::Id as StreamId;
+use crate::manifold::server;
 
 use crate::manifold::requests;
 
 mod buffered;
-mod live;
+pub(in crate::manifold) mod live;
 mod output;
 mod reserved;
 mod slots;
@@ -32,9 +33,8 @@ pub(in crate::manifold) mod status;
 
 pub(in crate::manifold) use buffered::{Buffered, Finished, Receiving};
 pub(in crate::manifold) use live::Failure;
-pub(in crate::manifold::requests) use live::Push;
 pub(in crate::manifold) use reserved::Reserved;
-pub(in crate::manifold::requests) use slots::Entry;
+pub(in crate::manifold) use slots::Entry;
 
 use crate::manifold::Phase;
 
@@ -46,13 +46,13 @@ pub(in crate::manifold::requests) type Built<E> = (
 #[derive(Debug)]
 pub enum Tag {}
 
-pub(super) struct Entries<'d, A: app::Runtime<'d>, M: owners::Handoff> {
+pub(super) struct Entries<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> {
     slots: runtime::Map<Slot<'d, A, M>, Tag>,
     ready: keyed::Fifo<key::Handle<runtime::Domain<Tag>>, runtime::Indexed>,
     blocked: keyed::Fifo<key::Handle<runtime::Domain<Tag>>, runtime::Indexed>,
 }
 
-impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Entries<'d, A, M> {
+impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Entries<'d, A, M> {
     pub(super) fn try_new(plan: hash::Plan) -> Result<Self, alloc::Error> {
         Ok(Self {
             slots: runtime::Map::try_new(plan)?,
@@ -183,25 +183,79 @@ impl<'d, A: app::Runtime<'d>, M: owners::Handoff> Entries<'d, A, M> {
 
     /// Removes every resident entry through its canonical queue membership,
     /// reporting the roots that survived the exhaustive sweep.
-    pub(super) fn drain(
+    pub(super) fn drain<C: Copy, O, G: credit::Origin>(
         mut self,
-        mut drain: impl FnMut(requests::Id, Entry<'d, A, M>),
-    ) -> Residual {
-        use runtime::entry;
-
+        ledger: &mut credit::raw::Ledger<'_, G>,
+        mut app: std::pin::Pin<&mut A>,
+        life: &mut O,
+        handle: C,
+    ) -> Residual
+    where
+        O: life::Mode<C, StreamId, Retention = M>,
+    {
         for index in 0..self.slots.capacity() {
-            let Some(slot) = entry::Live::at(&mut self.slots, index) else {
-                continue;
-            };
+            let Some(slot) = entry::Live::at(&mut self.slots, index) else { continue; };
             let key = slot.key();
             let occupied = Occupied {
-                entry: slot,
-                queue: &mut self.ready,
-                other: &mut self.blocked,
+                entry: slot, queue: &mut self.ready, other: &mut self.blocked,
             };
-            let slot = occupied.classify().idle().owner.entry.remove();
-            let id = requests::Id::from_entry(slot.identity, key);
-            drain(id, slot.entry);
+            let mut slot = occupied.classify().idle().owner.entry;
+            let id = requests::Id::from_entry(slot.get().identity, key);
+            let flow = life::exchange::Id::new(handle, id.stream_id());
+            let place = std::ptr::from_mut(&mut slot.get_mut().entry);
+            let release = match unsafe { &mut *place } {
+                Entry::Stopped => {
+                    slot.discard();
+                    continue;
+                }
+                Entry::Reserved | Entry::Responding(_) => None,
+                Entry::Pending(body) => {
+                    let body = unsafe { live::raw::take_slot(place, body) }.into_inner();
+                    Some(unsafe { ledger.bind(buffered::release(body)) })
+                }
+                Entry::Building(build) => {
+                    let loan = unsafe { ledger.bind_mut(build) };
+                    unsafe { live::raw::stop(place) };
+                    Some(A::release(unsafe { loan.into_slot() }))
+                }
+                Entry::Built(ready) => {
+                    let owner = unsafe { live::raw::take_slot(place, ready) };
+                    A::drop_ready(body::Ready::from_slot(owner));
+                    None
+                }
+                Entry::Deferred(request) => {
+                    drop(unsafe { live::raw::take_slot(place, request) });
+                    None
+                }
+                Entry::Duplex(state) => {
+                    drop(unsafe { live::raw::take_slot(place, state) });
+                    None
+                }
+                Entry::Active(active) => {
+                    let mut vacancy = unsafe { live::raw::take_slot(place, active) }.into_uninit();
+                    let active = vacancy.get_mut().as_mut_ptr();
+                    let task = unsafe { std::ptr::addr_of_mut!((*active).task).read() };
+                    let pending = unsafe { std::ptr::addr_of_mut!((*active).pending) };
+                    server::task::cancel_task(
+                        task, unsafe { pending.cast::<u8>().read() }, app.as_mut(), life, flow,
+                    );
+                    unsafe { pending.drop_in_place() };
+                    None
+                }
+                Entry::Response(response) | Entry::Closing(response) => {
+                    drop(unsafe { live::raw::take_slot(place, response) });
+                    None
+                }
+            };
+            if let Some(release) = release
+                && let credit::Discard::Rejected { release, error } =
+                    release.try_discard(ledger, life.body(flow))
+            {
+                life.diagnostic(&error);
+                release.discard(life.body(flow));
+            }
+            slot.discard();
+            flow.retire(life, life::Outcome::Cancelled);
         }
         Residual {
             entries: self.slots.len(),
@@ -216,32 +270,13 @@ pub(super) struct Residual {
     pub(super) ready: usize,
 }
 
-enum Destination<E, R> {
-    Stay(E, R),
-    Ready(E, R),
-    Blocked(E, R),
-    Rotate(E, R),
-    Idle(E, R),
-    Remove(R),
-}
-
-impl<'d, A: app::Runtime<'d>, M: owners::Handoff, R> Destination<Entry<'d, A, M>, R> {
-    fn stop(finished: bool, out: R) -> Self {
-        if finished {
-            Self::Remove(out)
-        } else {
-            Self::Idle(Entry::Stopped, out)
-        }
-    }
-}
-
-pub(super) struct Occupied<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> {
+pub(super) struct Occupied<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> {
     entry: entry::Live<'a, Slot<'d, A, M>, Tag, entry::Occupied>,
     queue: &'a mut keyed::Fifo<key::Handle<runtime::Domain<Tag>>, runtime::Indexed>,
     other: &'a mut keyed::Fifo<key::Handle<runtime::Domain<Tag>>, runtime::Indexed>,
 }
 
-impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> Occupied<'a, 'd, A, M> {
+impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Occupied<'a, 'd, A, M> {
     pub(in crate::manifold::requests) fn reserve(self) -> Result<Reserved<'a, 'd, A, M>, Phase> {
         match &self.entry.get().entry {
             Entry::Reserved => Ok(self.reserved()),
@@ -282,11 +317,11 @@ impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> Occupied<'a, 'd, A, M> {
     }
 }
 
-pub(super) struct Member<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> {
+pub(super) struct Member<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> {
     owner: Occupied<'a, 'd, A, M>,
 }
 
-impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> Member<'a, 'd, A, M> {
+impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Member<'a, 'd, A, M> {
     fn remove(mut self) -> Detached<'a, 'd, A, M> {
         self.owner.entry.get_mut().queue = status::Queue::Idle;
         // SAFETY: a member retains its own membership in the FIFO its owner names.
@@ -303,11 +338,11 @@ impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> Member<'a, 'd, A, M> {
     }
 }
 
-pub(super) struct Detached<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> {
+pub(super) struct Detached<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> {
     owner: Occupied<'a, 'd, A, M>,
 }
 
-impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> Detached<'a, 'd, A, M> {
+impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Detached<'a, 'd, A, M> {
     fn push<const WAIT: bool>(mut self) -> Member<'a, 'd, A, M> {
         self.owner.entry.get_mut().queue = if WAIT {
             status::Queue::Blocked
@@ -326,14 +361,14 @@ impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> Detached<'a, 'd, A, M> {
     }
 }
 
-pub(super) struct Front<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff, const WAIT: bool> {
+pub(super) struct Front<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode, const WAIT: bool> {
     entries: &'a mut Entries<'d, A, M>,
 }
 
 // SAFETY: `Occupied` holds one slot's exclusive map loan plus both resident FIFOs; `parts`
 // yields that slot's exact key and link, `fifo` the queue it is a member of, and every
 // transition re-establishes the pair before the borrowed root authority escapes.
-unsafe impl<'d, A: app::Runtime<'d>, M: owners::Handoff> depot::raw::KeyOwner<runtime::Indexed>
+unsafe impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> depot::raw::KeyOwner<runtime::Indexed>
     for Occupied<'_, 'd, A, M>
 {
     type Key = key::Handle<runtime::Domain<Tag>>;
@@ -358,7 +393,7 @@ unsafe impl<'d, A: app::Runtime<'d>, M: owners::Handoff> depot::raw::KeyOwner<ru
 
 // SAFETY: `Member` is only released for a slot whose queue marker proves membership in the
 // FIFO its owner names, and it consumes that owner and root authority together.
-unsafe impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff>
+unsafe impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode>
     depot::raw::KeyFinish<true, runtime::Indexed> for Occupied<'a, 'd, A, M>
 {
     type Output = Member<'a, 'd, A, M>;
@@ -370,7 +405,7 @@ unsafe impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff>
 
 // SAFETY: `Detached` is only released for a slot that left its FIFO or was proven vacant by
 // `keyed::Slot::try_new`, and it consumes the same owner and root authority.
-unsafe impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff>
+unsafe impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode>
     depot::raw::KeyFinish<false, runtime::Indexed> for Occupied<'a, 'd, A, M>
 {
     type Output = Detached<'a, 'd, A, M>;
@@ -382,7 +417,7 @@ unsafe impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff>
 
 // SAFETY: `Front` borrows both resident FIFOs for `'a` and returns exactly the one named by
 // `WAIT`, so a retained source keeps that FIFO's storage, endpoints and link plane.
-unsafe impl<'d, A: app::Runtime<'d>, M: owners::Handoff, const WAIT: bool>
+unsafe impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode, const WAIT: bool>
     depot::raw::KeySource<runtime::Indexed> for Front<'_, 'd, A, M, WAIT>
 {
     type Key = key::Handle<runtime::Domain<Tag>>;
@@ -398,7 +433,7 @@ unsafe impl<'d, A: app::Runtime<'d>, M: owners::Handoff, const WAIT: bool>
 
 // SAFETY: selection receives an initialized link of the FIFO `KeySource::fifo` returned and
 // rebuilds the owning `Occupied` from that exact slot, so every edge it walks is live in it.
-unsafe impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff, const WAIT: bool>
+unsafe impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode, const WAIT: bool>
     depot::raw::KeyPlane<runtime::Indexed> for Front<'a, 'd, A, M, WAIT>
 {
     type Slot = Occupied<'a, 'd, A, M>;

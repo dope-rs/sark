@@ -21,7 +21,7 @@ fn session_retains_tail_across_owned_output() {
     assert_eq!(
         size_of::<sark_ws::server::ConnState>(),
         size_of::<sark_ws::server::ConnState<()>>()
-            + size_of::<Option<dope::net::link::egress::NonEmpty<storage::Shared>>>()
+            + size_of::<Option<dope::manifold::network::connection::egress::NonEmpty<storage::Shared>>>()
     );
     for eof in [false, true] {
         let calls = Cell::new(0);

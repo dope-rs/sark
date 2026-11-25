@@ -1,5 +1,5 @@
 use crate::{
-    app::serve::{self, app, duplex, handle::h1::plan},
+    app::serve::{self, app},
     runtime::paths::Paths,
 };
 
@@ -11,6 +11,8 @@ pub(in crate::app) mod router;
 mod task;
 mod tasks;
 
+pub(super) use h1::plan::H1Plan;
+
 pub(super) struct Context<'view, 'source, 'spec> {
     pub(super) plan: &'source serve::ProtocolPlan<'spec>,
     pub(super) name: syn::Ident,
@@ -18,36 +20,10 @@ pub(super) struct Context<'view, 'source, 'spec> {
     pub(super) exec: &'view serve::Execution<'source, 'spec>,
 }
 
-/// H1-only route state. Task-only expansion has no value of this type, making
-/// continuation, guard, and duplex planning unreachable there.
-pub(in crate::app::serve) struct H1Plan<'source, 'spec> {
-    pub(super) cleartext: Option<&'source proc_macro2::TokenStream>,
-    pub(super) duplex: &'source duplex::Plan<'spec>,
-    pub(super) continuations: plan::Plan<'source, 'spec>,
-}
-
-fn guard_rejection(
-    paths: &Paths,
-    symbols: &crate::types::Generics,
-    guards: &[syn::TypePath],
-    state: &syn::Type,
-    app: &impl quote::ToTokens,
-    sink: proc_macro2::TokenStream,
-    pass: proc_macro2::TokenStream,
-) -> proc_macro2::TokenStream {
-    let core = &paths.core;
-    let reject = symbols.lifetime("__guard_rejected");
-    let [head, state_ref, response] =
-        symbols.locals(["__guard_head", "__guard_state", "__guard_response"]);
-    quote::quote! { #reject: {
-        let #state_ref = #app;
-        #(if let ::core::ops::ControlFlow::Break(#response) =
-            <#guards as #core::route::guard::Guard<#state>>::check(#head, #state_ref)
-        {
-            break #reject #core::route::guard::Reject::try_reject(#sink, #response);
-        })*
-        #pass
-    } }
+fn guard_type(guards: &[syn::TypePath]) -> Option<proc_macro2::TokenStream> {
+    let mut guards = guards.iter().rev();
+    let last = guards.next()?;
+    Some(guards.fold(quote::quote!(#last), |tail, head| quote::quote!((#head, #tail))))
 }
 
 impl<'view, 'source, 'spec> Context<'view, 'source, 'spec> {
@@ -62,19 +38,6 @@ impl<'view, 'source, 'spec> Context<'view, 'source, 'spec> {
             name,
             core_ident: core,
             exec,
-        }
-    }
-}
-
-impl<'source, 'spec> H1Plan<'source, 'spec> {
-    pub(in crate::app::serve) fn new(
-        plan: &'source serve::ProtocolPlan<'spec>,
-        cleartext: Option<&'source proc_macro2::TokenStream>,
-    ) -> Self {
-        Self {
-            cleartext,
-            duplex: &plan.duplex,
-            continuations: plan::Plan::full(plan),
         }
     }
 }
@@ -95,6 +58,7 @@ pub(super) fn build<'source, 'spec>(
         context.plan.duplex.connect(),
     );
     let core = crate::macros::tokens::local("core");
+    let body = task::body::build(paths, &context);
     let decode = decode::Decode::build(
         paths,
         context.plan.spec,
@@ -102,12 +66,15 @@ pub(super) fn build<'source, 'spec>(
         &head,
         &context.plan.entries,
         quote::quote!(self.#core),
+        &body.family,
+        &context.plan.spec.state_generics.lifetime("env"),
     );
-    let tasks = tasks::Tasks::build(paths, &context);
-    let neutral = task::build(paths, &context, &dispatch, &decode, &tasks);
-    let (app, direct) = app::build(paths, plan, exec, h1, &decode.contract, &dispatch.shape);
+    let (app, direct, queued) =
+        app::build(paths, plan, exec, h1, &decode.contract, &dispatch.shape);
+    let tasks = tasks::Tasks::build(paths, &context, &queued);
+    let neutral = task::build(paths, &context, &dispatch, &decode, &tasks, &body);
     let duplex = plan.duplex.definitions(paths, h1.is_some());
-    let h1 = h1.map(|plan| h1::types::Types::build(paths, &context, plan, &dispatch, &direct));
+    let h1 = h1.map(|plan| h1::build(paths, &context, plan, &dispatch, &head.names, &direct));
     quote::quote! {
         #app
         #duplex

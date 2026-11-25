@@ -6,10 +6,9 @@
 
 pub mod common;
 
-use std::{convert::Infallible, num::NonZero};
+use std::{ num::NonZero};
 
 use common::server::h3::{proof::request::Spec, sessions::Scenario};
-use dope::core::driver::life::recovery::Recovery;
 use sark_core::{life::session::Disabled, manifold::stream::Boundary};
 use sark_h3::{conn::options, manifold::server::deadline};
 
@@ -21,9 +20,6 @@ fn run<'a>(scenario: Scenario<'a>, protocol: options::Config) {
         None,
         Disabled,
         deadline::Disabled,
-        |error: Recovery<'_, '_>| -> Infallible {
-            panic!("connection recovery: {:?}", error.cause())
-        },
         |error| panic!("server diagnostic: {error:?}"),
         sark_core::life::mode::Observed::new,
         |outcome| outcome.unwrap_or_else(|error| panic!("scenario failed: {error:?}")),

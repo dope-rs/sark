@@ -5,7 +5,6 @@ use o3::depot::arena::slab;
 use sark_grpc::{
     Code,
     client::{
-        call::{bidi, request, unary},
         config::{Error, Field, Input, Limits, Output},
         session,
     },
@@ -97,16 +96,16 @@ fn layout() {
     let limits = Settings::new(Some(2), Some(3), Some(Input::default().events()), None)
         .try_build()
         .expect("capacity fixture limits");
-    session::Session::<_>::with_limits(
+    session::Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
-            let unary = request::Session::open(&mut client, b"/svc/Upload", None, &Metadata::new())
+            let unary = client.open_request(b"/svc/Upload", None, &Metadata::new())
                 .expect("open layout-test request stream");
-            let bidi = bidi::Session::open(&mut client, b"/svc/Chat", None, &Metadata::new())
+            let bidi = client.open_bidi(b"/svc/Chat", None, &Metadata::new())
                 .expect("open layout-test bidi stream");
-            request::Session::cancel(&mut client, unary);
-            bidi::Session::cancel(&mut client, bidi);
+            client.cancel_request(unary);
+            client.cancel_bidi(bidi);
         },
     )
     .expect("canonical client capacity session");
@@ -129,12 +128,12 @@ fn reuse() {
     let limits = Settings::new(Some(1), Some(1), Some(1), None)
         .try_build()
         .expect("capacity fixture limits");
-    session::Session::<_>::with_limits(
+    session::Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
             let streams = client.try_open(1).expect("capacity streams");
-            let status = bidi::Session::open(&mut client, b"/svc/Method", None, &Metadata::new())
+            let status = client.open_bidi(b"/svc/Method", None, &Metadata::new())
                 .err()
                 .expect("in-flight call capacity exhausted");
             assert_eq!(status.code(), Code::ResourceExhausted);
@@ -147,11 +146,11 @@ fn reuse() {
                 Peer::try_reset(&mut client).expect("ingest in-flight stream reset"),
                 streams.len()
             );
-            let status = bidi::Session::try_poll(&mut client, &streams[0])
+            let status = client.poll_bidi(&streams[0])
                 .err()
                 .expect("reset bidi call");
             assert_eq!(status.code(), Code::Cancelled);
-            (bidi::Session::open(&mut client, b"/svc/Method", None, &Metadata::new()))
+            (client.open_bidi(b"/svc/Method", None, &Metadata::new()))
                 .as_ref()
                 .expect("test operation must succeed");
         },
@@ -164,7 +163,7 @@ fn replay() {
     let limits = Settings::new(Some(2), Some(1), Some(2), None)
         .try_build()
         .expect("capacity fixture limits");
-    session::Session::<_>::with_limits(
+    session::Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
@@ -174,7 +173,7 @@ fn replay() {
                 streams.len()
             );
             for stream in &streams {
-                let status = unary::Session::poll(&mut client, stream)
+                let status = client.poll(stream)
                     .err()
                     .expect("reset unary call");
                 assert_eq!(status.code(), Code::Cancelled);

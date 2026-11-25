@@ -19,7 +19,6 @@ pub use sark_h1;
 #[doc(hidden)]
 pub use sark_http;
 
-pub mod client;
 mod config;
 pub mod fiber;
 pub mod manifold;
@@ -33,10 +32,9 @@ pub use dope::{
     },
     manifold::timing::{Balanced, Policy, Throughput},
     net::{tcp, tcp::Tcp},
-    runtime::executor::Executor,
 };
 pub use dope_fiber::{abi, abi::Fiber, context};
 pub use sark_gen::{
     define_cleartext_route, define_route, define_router, define_task_route, duplex, fiber, handler,
-    header_name, request, response,
+    header_name, request, response, static_response,
 };

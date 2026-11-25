@@ -1,12 +1,11 @@
-use std::convert::Infallible;
-
+use dope::core::driver::schedule::clock::Check;
 use o3::{base::cell::region, buffer::resident};
 use sark_http::{
     h1::head::response::Coding,
     payload::compress::inflate::{self, Checked},
 };
 
-use crate::reply::{Scoped, body};
+use crate::reply::Scoped;
 
 mod policy;
 
@@ -35,44 +34,35 @@ impl<'d> Decoder<'d> {
         }
     }
 
-    pub fn decode<'a>(
-        &self,
-        token: &mut region::Token<region::Identity<'d>>,
-        response: Scoped<'a, 'd>,
-    ) -> Result<Scoped<'a, 'd>, crate::Error> {
-        self.decode_inner::<false, Infallible>(token, response, &mut || Ok(()))
-            .map_err(Checked::into_work)
-    }
-
-    /// Checks gzip progress and successful identity or lenient-preserved responses.
-    /// Footer lookup traverses admitted segments; allocation/reallocation are indivisible.
-    /// Checkpoint failures stay distinct from decode failures; checking is cooperative.
-    pub fn decode_with<'a, E>(
-        &self,
-        token: &mut region::Token<region::Identity<'d>>,
-        response: Scoped<'a, 'd>,
-        mut check: impl FnMut() -> Result<(), E>,
-    ) -> Result<Scoped<'a, 'd>, Checked<crate::Error, E>> {
-        check().map_err(Checked::Check)?;
-        self.decode_inner::<true, E>(token, response, &mut check)
-    }
-
-    fn decode_inner<'a, const CHECK: bool, E>(
+    pub fn decode<'a, const N: usize, E: Copy>(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         mut response: Scoped<'a, 'd>,
-        check: &mut impl FnMut() -> Result<(), E>,
+        checks: &[Check<'_, E>; N],
     ) -> Result<Scoped<'a, 'd>, Checked<crate::Error, E>> {
+        for check in checks {
+            check.check().map_err(Checked::Check)?;
+        }
         if response.coding != Some(Coding::Gzip) {
             return Ok(response);
         }
-        let decoded = apply::<CHECK, E>(
-            token.borrow_mut(&self.gunzip),
-            response.body(),
-            self.limit,
-            &self.budget,
-            check,
-        );
+        let decoded = 'decode: {
+            let gunzip = token.borrow_mut(&self.gunzip);
+            let body = response.body();
+            let expected = body
+                .suffix::<4>()
+                .map_or(0, |footer| u32::from_le_bytes(footer) as usize);
+            let plan = gunzip.try_plan(body.segments(), expected, checks);
+            let plan = match plan {
+                Ok(plan) => plan,
+                Err(Checked::Work(error)) => {
+                    break 'decode Err(Checked::Work(inflate::DecodeError::Stream(error)));
+                }
+                Err(Checked::Check(error)) => break 'decode Err(Checked::Check(error)),
+            };
+            let output = gunzip.decode_owned(plan, self.limit, &self.budget, checks);
+            output.map(|output| output.freeze())
+        };
         match decoded {
             Ok(body) => {
                 response
@@ -87,37 +77,9 @@ impl<'d> Decoder<'d> {
             Err(Checked::Work(_)) => {}
             Err(Checked::Check(error)) => return Err(Checked::Check(error)),
         }
-        if CHECK {
-            check().map_err(Checked::Check)?;
+        for check in checks {
+            check.check().map_err(Checked::Check)?;
         }
         Ok(response)
     }
-}
-
-fn apply<'d, const CHECK: bool, E>(
-    gunzip: &mut inflate::Gzip,
-    body: &body::Scoped<'_, 'd>,
-    limit: usize,
-    budget: &resident::Budget<'d>,
-    check: &mut impl FnMut() -> Result<(), E>,
-) -> Result<resident::Shared<'d>, Checked<inflate::DecodeError, E>> {
-    let expected = body
-        .suffix::<4>()
-        .map_or(0, |footer| u32::from_le_bytes(footer) as usize);
-    let plan = if CHECK {
-        gunzip.plan_with(body.segments(), expected, &mut *check)
-    } else {
-        gunzip
-            .try_plan(body.segments(), expected)
-            .map_err(Checked::Work)
-    }
-    .map_err(|error| error.map_work(inflate::DecodeError::Stream))?;
-    let output = if CHECK {
-        gunzip.owned_with(plan, limit, budget, check)
-    } else {
-        gunzip
-            .decode_owned(plan, limit, budget)
-            .map_err(Checked::Work)
-    }?;
-    Ok(output.freeze())
 }

@@ -61,10 +61,8 @@ impl super::Session<Tag> for Session {
         true
     }
 
-    fn close(&mut self) -> Option<(u64, hold::Charge)> {
-        let staging = self.staging;
-        *self = Self::default();
-        staging
+    fn staged(&self) -> Option<(u64, hold::Charge)> {
+        self.staging
     }
 }
 

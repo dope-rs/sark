@@ -64,12 +64,10 @@ impl Edit<'_, mode::Direct> {
 impl Edit<'_, mode::Staged> {
     pub fn set_limit(&mut self, limit: usize) {
         self.limit(limit);
-        self.invalidate();
         self.trim();
     }
 
     pub fn reject(&mut self) {
-        self.invalidate();
         self.table.storage.state_mut().clear();
     }
 
@@ -90,7 +88,7 @@ impl Edit<'_, mode::Staged> {
         let slot = entry.record().slot();
         let size = entry.size();
         let state = self.table.storage.state_mut();
-        state.insert.begin(state.entries.tail());
+        state.insert = insert::State::new(state.entries.tail());
         Name::new(self.table).duplicate(slot, size);
         Ok(())
     }
@@ -101,7 +99,6 @@ impl Edit<'_, mode::Staged> {
         size: state::Size,
         tail: Cursor,
     ) {
-        self.invalidate();
         let ready = self.evict(size);
         ready.finish(records::Staged::new(slot), tail).commit();
     }
@@ -123,11 +120,6 @@ impl Edit<'_, mode::Staged> {
         while let Some(oldest) = state::raw::Pop::oldest(parts) {
             parts = oldest.commit();
         }
-    }
-
-    fn invalidate(&mut self) {
-        let state = self.table.storage.state_mut();
-        state.insert.invalidate(state.entries.tail());
     }
 }
 

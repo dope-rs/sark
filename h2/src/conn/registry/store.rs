@@ -327,7 +327,7 @@ impl<R: crate::Role> Store<R> {
             used: streams.len(),
             limit: streams.capacity(),
         };
-        let index = match by_id.entry(u64::from(id.into_u32()), |key| key.id() == id) {
+        let index = match by_id.try_entry(u64::from(id.into_u32()), |key| key.id() == id) {
             Some(Entry::Vacant(entry)) => entry,
             Some(Entry::Occupied(_)) => return Err(conn::Admission::Duplicate(id)),
             None => return Err(full),
@@ -495,7 +495,7 @@ impl<R: crate::Role> Registry<R> {
             local_count,
             ..
         } = &mut self.store;
-        let index = match by_id.entry(u64::from(id.into_u32()), |key| key.id() == id) {
+        let index = match by_id.try_entry(u64::from(id.into_u32()), |key| key.id() == id) {
             Some(Entry::Occupied(entry)) => {
                 let key = *entry.get();
                 let Some(slot) = streams.entry_at(key.slot()) else {

@@ -13,9 +13,7 @@ use o3::{
 use sark_grpc::{
     Code,
     client::{
-        call::unary::Session as _,
         config::Limits,
-        io::{Session as _, ingress::Session as _},
         session::Session,
     },
     message,
@@ -30,7 +28,7 @@ fn copy_requires_budget() {
     region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
         let domain = domain.get_mut();
         let limits = Limits::default();
-        Session::<client::Plan<section::Plan>, resident::Shared<'_>>::with_limits(
+        Session::<resident::Shared<'_>>::with_limits(
             client::Plan::<section::Plan>::new(limits.calls()).expect("H2 client plan"),
             limits,
             |mut client| {
@@ -69,7 +67,7 @@ fn share_preserves_lease() {
     region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
         let domain = domain.get_mut();
         let limits = Limits::default();
-        Session::<client::Plan<section::Plan>, resident::Shared<'_>>::with_limits(
+        Session::<resident::Shared<'_>>::with_limits(
             client::Plan::<section::Plan>::new(limits.calls()).expect("H2 client plan"),
             limits,
             |mut client| {
@@ -129,7 +127,7 @@ fn copy_preserves_authority() {
     region::Token::scope_pinned(Pin::new(&mut domains), |token, domains| {
         let (domain, foreign) = domains.get_mut();
         let limits = Limits::default();
-        Session::<client::Plan<section::Plan>, resident::Shared<'_>>::with_limits(
+        Session::<resident::Shared<'_>>::with_limits(
             client::Plan::<section::Plan>::new(limits.calls()).expect("H2 client plan"),
             limits,
             |mut client| {

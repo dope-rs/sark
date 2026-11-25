@@ -16,6 +16,26 @@ pub(crate) struct Generics {
 }
 
 impl Generics {
+    pub(crate) fn declaration(&self) -> proc_macro2::TokenStream {
+        let lives = &self.lifetimes;
+        let parameters = &self.parameters;
+        if lives.is_empty() && parameters.is_empty() {
+            proc_macro2::TokenStream::new()
+        } else {
+            quote::quote!(<#( #lives, )* #( #parameters, )*>)
+        }
+    }
+
+    pub(crate) fn application(&self) -> proc_macro2::TokenStream {
+        let lives = &self.lifetimes;
+        let arguments = &self.arguments;
+        if lives.is_empty() && arguments.is_empty() {
+            proc_macro2::TokenStream::new()
+        } else {
+            quote::quote!(<#( #lives, )* #( #arguments, )*>)
+        }
+    }
+
     pub(crate) fn new(input: syn::Generics) -> Self {
         let mut output = Self {
             lifetimes: Vec::new(),

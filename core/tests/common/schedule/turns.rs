@@ -1,4 +1,4 @@
-use std::{convert::Infallible, num::NonZero};
+use std::num::NonZero;
 
 use o3::depot::arena::slab::key;
 use sark_core::manifold::schedule;
@@ -39,31 +39,8 @@ pub struct Writer {
     pub invalid: bool,
 }
 
-impl schedule::Settle<Stage> for Writer {
-    type Key = key::Handle;
-    type Error = Infallible;
-
-    fn settle(
-        &mut self,
-        _: key::Handle,
-        _: &mut Stage,
-        terminal: schedule::Terminal<Infallible>,
-    ) -> schedule::Settlement<()> {
-        match terminal {
-            schedule::Terminal::Complete => {
-                self.closed += 1;
-                schedule::Settlement::Remove
-            }
-            schedule::Terminal::Idle => {
-                self.idle += 1;
-                schedule::Settlement::Keep(())
-            }
-            schedule::Terminal::Failed(error) => match error {},
-        }
-    }
-}
-
 impl schedule::Driver<Stage> for Writer {
+    type Key = key::Handle;
     type Block = Blocked;
     type Permit = NonZero<usize>;
 
@@ -73,15 +50,18 @@ impl schedule::Driver<Stage> for Writer {
         Some(permit)
     }
 
-    fn control(
+    fn turn(
         &mut self,
         permit: NonZero<usize>,
-        _: Self::Key,
-        value: &mut Stage,
-    ) -> Result<schedule::ControlTurn<Blocked>, Infallible> {
+        mut slot: schedule::Entry<'_, Self::Key, Stage>,
+        class: schedule::WorkClass,
+    ) -> schedule::ControlTurn<Blocked> {
+        match class {
+            schedule::WorkClass::Control => {
         self.invalid |= permit.get() != self.remaining + 1;
         self.control += 1;
-        Ok(match value {
+        let value = slot.get_mut();
+        let turn = match value {
             Stage::Head if self.control == 1 => {
                 schedule::ControlTurn::blocked(self.block.unwrap_or(Blocked::Egress))
             }
@@ -97,27 +77,35 @@ impl schedule::Driver<Stage> for Writer {
                     schedule::WorkClass::Data,
                 )
             }
-            Stage::Body => schedule::ControlTurn::idle(),
-            Stage::Trailer => schedule::ControlTurn::complete(),
-        })
-    }
-
-    fn data(
-        &mut self,
-        permit: NonZero<usize>,
-        _: key::Handle,
-        value: &mut Stage,
-    ) -> Result<schedule::DataTurn<Blocked>, Infallible> {
-        self.invalid |= permit.get() != self.remaining + 1 || !matches!(value, Stage::Body);
+            Stage::Body => {
+                self.idle += 1;
+                schedule::ControlTurn::idle()
+            }
+            Stage::Trailer => {
+                self.closed += 1;
+                schedule::ControlTurn::complete()
+            }
+        };
+        turn.apply(slot)
+    
+            }
+            schedule::WorkClass::Data => {
+        self.invalid |= permit.get() != self.remaining + 1 || !matches!(slot.get(), Stage::Body);
         self.data += 1;
-        Ok(if self.data == 1 {
-            schedule::DataTurn::Blocked(match self.block {
+        let turn = if self.data == 1 {
+            schedule::ControlTurn::fused(schedule::Turn::Blocked(match self.block {
                 Some(Blocked::Egress) => Blocked::Egress,
                 _ => Blocked::Stream,
-            })
+            }), schedule::WorkClass::Data)
         } else {
-            *value = Stage::Trailer;
-            schedule::DataTurn::Progress(schedule::WorkClass::Control)
-        })
+            *slot.get_mut() = Stage::Trailer;
+            schedule::ControlTurn::fused(schedule::Turn::Progress, schedule::WorkClass::Control)
+        };
+        turn.apply(slot)
+    
+            }
+        }
     }
+
+
 }

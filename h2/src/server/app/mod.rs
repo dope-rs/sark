@@ -107,16 +107,59 @@ impl<'a, 'work, 'borrow, 'd, O> Turn<'a, 'work, 'borrow, 'd, O> {
 }
 
 /// Header plan and resource layout known before a carrier is constructed.
-pub trait Spec {
+pub trait Spec<'d> {
     type Failure;
     type Fields: rules::Policy;
-    type Egress<'d>: bound::Bound;
+    type Egress: bound::Bound;
 
     fn layout(&self) -> Layout;
 }
 
-/// Monomorphized semantic runtime driven by a protocol-specific host.
-pub trait Application<'d, E: event::Evidence, O>: Spec<Egress<'d>: 'd> {
+pub trait Response<O> {
+    fn response(&mut self, _: O, _: crate::stream::Key, _: &dyn std::fmt::Debug) {}
+}
+
+pub trait Diagnostic<E, O>: Response<O> {
+    fn diagnostic(&mut self, _: O, cause: Error<E>) { drop(cause); }
+}
+
+pub trait Exchange<'d, A, E, O>
+where
+    E: event::Evidence,
+    A: Application<'d, E, O>,
+{
+    fn next<P: Response<O>>(
+        &mut self,
+        carrier: &mut Connection<'d, A, E>,
+        events: &mut drain::Events<'_, 'd>,
+        selected: Option<&A::Selection>,
+        report: &mut P,
+    ) -> Result<Option<server::Event<Connection<'d, A, E>>>, conn::Error>;
+
+    fn wake(&mut self, wake: schedule::Wake<crate::stream::Key>);
+
+}
+
+impl<'d, A, E, O> Exchange<'d, A, E, O> for ()
+where
+    E: event::Evidence,
+    A: Application<'d, E, O>,
+{
+    fn next<P: Response<O>>(
+        &mut self,
+        carrier: &mut Connection<'d, A, E>,
+        events: &mut drain::Events<'_, 'd>,
+        _: Option<&A::Selection>,
+        _: &mut P,
+    ) -> Result<Option<server::Event<Connection<'d, A, E>>>, conn::Error> {
+        Ok(events.next(carrier))
+    }
+
+    fn wake(&mut self, _: schedule::Wake<crate::stream::Key>) {}
+
+}
+
+pub trait Application<'d, E: event::Evidence, O>: Spec<'d, Egress: 'd> + Sized {
     type State;
     type Selection;
     type Timing;
@@ -124,26 +167,26 @@ pub trait Application<'d, E: event::Evidence, O>: Spec<Egress<'d>: 'd> {
 
     fn state(&self, capacity: Capacity) -> Result<Self::State, Self::Build>;
 
-    fn drive<H>(
+    fn reserve<'work>(work: app::Work<'work, 'd>) -> impl Sized + 'work {
+        work.share::<2>()
+    }
+
+    fn drive<H: Exchange<'d, Self, E, O>, P: Diagnostic<Self::Failure, O>>(
         &mut self,
         state: &mut Self::State,
         carrier: &mut Connection<'d, Self, E>,
         turn: &mut Turn<'_, '_, '_, 'd, O>,
         egress: schedule::Egress,
-        context: &mut H,
-        protocol: impl FnMut(
-            &mut H,
-            &mut Connection<'d, Self, E>,
-            &mut drain::Events<'_, 'd>,
-            Option<&Self::Selection>,
-        )
-            -> Result<Option<server::Event<Connection<'d, Self, E>>>, conn::Error>,
-        notify: impl FnMut(&mut H, schedule::Wake<crate::stream::Key>),
-        finish: impl FnOnce(&mut H, &mut Connection<'d, Self, E>),
-        report: impl FnMut(&mut H, Error<Self::Failure>),
+        http: &mut H,
+        report: &mut P,
     ) -> Result<drain::Progress, Error<Self::Failure>>;
 
-    fn close(&mut self, state: &mut Self::State, carrier: &mut Connection<'d, Self, E>, owner: O);
+    fn close(
+        &mut self,
+        state: &mut Self::State,
+        carrier: &mut Connection<'d, Self, E>,
+        owner: O,
+    );
 
     fn selected(
         state: Option<&Self::Selection>,
@@ -152,13 +195,11 @@ pub trait Application<'d, E: event::Evidence, O>: Spec<Egress<'d>: 'd> {
 
     fn wake(state: &mut Self::State, wake: schedule::Wake<crate::stream::Key>) -> bool;
 
-    /// Records released egress capacity without executing application work.
     fn released(state: &mut Self::State);
 
     fn activity(state: &Self::State) -> schedule::Quiescence;
 }
 
-/// Deadline query implemented only by applications with timed state.
 pub trait Timed<'d, E: event::Evidence, O>: Application<'d, E, O, Timing = timing::On> {
     fn deadline(&self, state: &Self::State) -> Option<clock::Deadline<'d>>;
 }

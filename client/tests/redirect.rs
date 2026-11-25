@@ -10,7 +10,7 @@ use sark_http::{method::Method, payload::response::status, uri::target};
 pub mod common;
 use common::redirect::{
     ALIAS, BASE, INITIAL_TARGETS, METHOD_CHAIN, PAYLOAD, PRESERVED_METHODS, REWRITE_STATUSES,
-    SAME_TARGETS, START,
+    SAME_TARGETS, START, fields,
 };
 
 #[global_allocator]
@@ -89,7 +89,7 @@ fn absolute_scheme() {
         .expect("absolute target");
     let request = Machine::new(1, &base, "/start", Method::GET, &[]).expect("request");
     let failure = request
-        .response(status::Code::FOUND, || Some(b"ftp://other.test/file"))
+        .response(status::Code::FOUND, &fields(Some(b"ftp://other.test/file")))
         .err()
         .expect("unsupported scheme");
     assert!(matches!(
@@ -120,7 +120,7 @@ fn initial_revisit_is_loop() {
             for (status, method) in PRESERVED_METHODS {
                 let machine = Machine::new(3, &base, initial, method, PAYLOAD).expect("target");
                 let error = machine
-                    .response(status, || Some(location))
+                    .response(status, &fields(Some(location)))
                     .err()
                     .expect("same method and target must be rejected");
                 assert!(matches!(
@@ -141,7 +141,7 @@ fn same_uri_method_rewrite() {
             let machine =
                 Machine::new(2, &base, initial, Method::POST, PAYLOAD).expect("initial request");
             let machine = match machine
-                .response(status, || Some(ALIAS))
+                .response(status, &fields(Some(ALIAS)))
                 .expect("same URI with changed method")
             {
                 Action::Follow(machine) => Some(machine),
@@ -154,7 +154,7 @@ fn same_uri_method_rewrite() {
             assert_eq!(machine.safety(), Safety::PossiblyCommitted);
 
             let failure = machine
-                .response(status, || Some(START.as_bytes()))
+                .response(status, &fields(Some(START.as_bytes())))
                 .err()
                 .expect("GET revisit must remain a loop");
             assert!(matches!(
@@ -173,7 +173,7 @@ fn rewrite_retains_history() {
         Machine::new(5, &base, START, Method::POST, PAYLOAD).expect("initial request");
     for (status, location) in METHOD_CHAIN {
         machine = match machine
-            .response(status, || Some(location))
+            .response(status, &fields(Some(location)))
             .expect("each target is new for its method")
         {
             Action::Follow(next) => Some(next),
@@ -182,7 +182,7 @@ fn rewrite_retains_history() {
         .expect("redirect must be followed");
     }
     let failure = machine
-        .response(status::Code::SEE_OTHER, || Some(ALIAS))
+        .response(status::Code::SEE_OTHER, &fields(Some(ALIAS)))
         .err()
         .expect("previous GET target must remain a loop");
     assert!(matches!(
@@ -199,7 +199,7 @@ fn rewrite_keeps_limit() {
         Machine::new(2, &base, START, Method::POST, PAYLOAD).expect("initial request");
     for (status, location) in METHOD_CHAIN.into_iter().take(2) {
         machine = match machine
-            .response(status, || Some(location))
+            .response(status, &fields(Some(location)))
             .expect("admitted redirect")
         {
             Action::Follow(next) => Some(next),
@@ -208,7 +208,7 @@ fn rewrite_keeps_limit() {
         .expect("redirect must be followed");
     }
     let failure = machine
-        .response(status::Code::FOUND, || Some(START.as_bytes()))
+        .response(status::Code::FOUND, &fields(Some(START.as_bytes())))
         .err()
         .expect("method rewrite must consume its hop");
     assert!(matches!(
@@ -233,7 +233,7 @@ fn rejects_cross_origin() {
             let machine =
                 Machine::new(2, &base, initial, Method::POST, PAYLOAD).expect("redirect machine");
             let failure = machine
-                .response(status, || Some(location.as_bytes()))
+                .response(status, &fields(Some(location.as_bytes())))
                 .err()
                 .expect("cross-origin redirect");
             assert!(matches!(
@@ -255,7 +255,7 @@ fn default_port_is_same() {
         "http://EXAMPLE.test:00080/start?next=2",
     ] {
         let machine = Machine::new(2, &base, "/start", Method::GET, &[]).expect("redirect machine");
-        let machine = match machine.response(status::Code::FOUND, || Some(location.as_bytes())) {
+        let machine = match machine.response(status::Code::FOUND, &fields(Some(location.as_bytes()))) {
             Ok(Action::Follow(machine)) => Some(machine),
             _ => None,
         }
@@ -271,7 +271,7 @@ fn aliases_reuse_initial_origin() {
     let mut machine = Machine::new(3, &base, initial, Method::GET, &[]).expect("request");
     for location in ["http://[0:0:0:0:0:0:0:1]:80/start?next=1", "/final"] {
         machine = match machine
-            .response(status::Code::FOUND, || Some(location.as_bytes()))
+            .response(status::Code::FOUND, &fields(Some(location.as_bytes())))
             .expect("same origin")
         {
             Action::Follow(next) => Some(next),
@@ -283,9 +283,7 @@ fn aliases_reuse_initial_origin() {
     }
     assert_eq!(machine.origin_form(), "/final");
     let failure = machine
-        .response(status::Code::FOUND, || {
-            Some(b"http://[0:0:0:0:0:0:0:1]:00080/start")
-        })
+        .response(status::Code::FOUND, &fields(Some(b"http://[0:0:0:0:0:0:0:1]:00080/start")))
         .err()
         .expect("same IPv6 resource");
     assert!(matches!(
@@ -322,15 +320,9 @@ fn other_status_completes() {
         let machine =
             Machine::new(2, &base, "/start", Method::GET, b"borrowed").expect("redirect machine");
         let status = (status::Code::from_u16(status)).expect("valid status");
-        let mut read = false;
-        let (action, cost) = Tracker::usage(|| {
-            machine.response(status, || {
-                read = true;
-                None
-            })
-        });
+        let (action, cost) =
+            Tracker::usage(|| machine.response(status, b"Location: /next/\xff\r\n"));
         assert!(matches!(action, Ok(Action::Complete)));
-        assert!(!read);
         assert_eq!(cost, (0, 0));
     }
 }
@@ -371,7 +363,7 @@ fn method_rewrite_contract() {
             (status::Code::TEMPORARY_REDIRECT, b"/later".as_slice()),
             (status::Code::PERMANENT_REDIRECT, b"/final".as_slice()),
         ] {
-            machine = match machine.response(status, || Some(location)) {
+            machine = match machine.response(status, &fields(Some(location))) {
                 Ok(Action::Follow(machine)) => machine,
                 _ => panic!("redirect status must produce a follow action"),
             };
@@ -398,14 +390,14 @@ fn history_marks_commitment() {
     assert!(initial.safety() == Safety::BeforeSubmit);
 
     let location = b"/next".as_slice();
-    let followed = match initial.response(status::Code::TEMPORARY_REDIRECT, || Some(location)) {
+    let followed = match initial.response(status::Code::TEMPORARY_REDIRECT, &fields(Some(location))) {
         Ok(Action::Follow(followed)) => Some(followed),
         _ => None,
     }
     .expect("307 must be followed");
     assert!(followed.safety() == Safety::PossiblyCommitted);
 
-    let failure = (followed.response(status::Code::TEMPORARY_REDIRECT, || None))
+    let failure = (followed.response(status::Code::TEMPORARY_REDIRECT, &fields(None)))
         .err()
         .expect("invalid redirect after a response must fail");
     assert!(failure.safety() == Safety::PossiblyCommitted);

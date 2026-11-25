@@ -7,7 +7,7 @@ use o3::{
 use sark_core::{
     deadline,
     manifold::{
-        client::{domain, event},
+        client::event,
         schedule,
     },
 };
@@ -59,8 +59,7 @@ pub(crate) enum Repr {
     Fields(plain::Error),
     Pack(map::Error),
     Connection(conn::Error),
-    Drive(domain::Failure<conn::Error, stream::Key>),
-    RequestProgress(domain::Failure<details::RequestError, stream::Key>),
+    Settle { terminal: conn::Error, stream: stream::Key },
     Clock(clock::Range),
     DeadlineBook(heap::Error),
     Deadline(deadline::Error<stream::Key>),

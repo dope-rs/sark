@@ -1,18 +1,13 @@
 use sark_core::{
     life::session,
     manifold::{
-        client::{
-            self, Connection,
-            domain::Plan,
-            event::{self, Classify as _, Response, Shutdown},
-            io::Read as _,
-        },
+        client::event::{self, Classify as _, Shutdown},
         schedule,
-        stream::{Boundary, Message as _, Section},
+        stream::{Boundary, Section},
     },
 };
-use sark_h2::{conn::Error, stream};
-use state::{calls, output};
+use sark_h2::{conn::{self, Error, event::Event}, frame::numbers::ErrorCode, stream};
+use state::calls;
 
 use crate::{
     Reason,
@@ -24,41 +19,31 @@ use crate::{
     protocol::{response, section},
 };
 
-pub(super) enum Pending<P, C>
+pub(super) enum Pending<C>
 where
     C: session::Storage,
-    P: Plan<C, Connection: Connection<Error = Error>>,
 {
     Head {
-        stream: P::Key,
+        stream: stream::Key,
         fields: section::Owner,
         section: Section,
         boundary: Boundary,
     },
     Data {
-        stream: P::Key,
-        data: message::DataChunk<C, P::Permit>,
+        stream: stream::Key,
+        data: message::DataChunk<C, conn::event::Permit>,
         boundary: Boundary,
         ready: Option<message::Frame<C>>,
     },
     Reset {
-        stream: P::Key,
+        stream: stream::Key,
         status: crate::Status,
     },
     GoAway {
-        boundary: <P::Connection as client::Connection>::GoAway,
+        boundary: stream::Id,
         shutdown: Shutdown,
         next: usize,
     },
-}
-
-pub(super) enum Step<P, C>
-where
-    C: session::Storage,
-    P: Plan<C, Connection: Connection<Error = Error>>,
-{
-    Complete,
-    Blocked(Pending<P, C>),
 }
 
 #[repr(u8)]
@@ -70,49 +55,32 @@ enum Drain {
 
 const _: () = assert!(core::mem::size_of::<Drain>() == core::mem::size_of::<u8>());
 
-pub(super) struct Turn<'a, P, C, R>
+pub(super) struct Turn<'a, C, R>
 where
     C: session::Storage,
-    P: Plan<
-            C,
-            Key = stream::Key,
-            Fields = section::Owner,
-            Selection = (),
-            Connection: Connection<Error = Error>,
-        >,
-    R: policies::Policy<P, C>,
+    R: policies::Policy,
 {
-    pub(super) assembler: &'a mut receive::Assembler<P, C>,
-    pub(super) connection: &'a mut P::Connection,
-    pub(super) calls: &'a mut calls::Store<P, C>,
-    pub(super) egress: &'a mut output::Output,
-    pub(super) policy: &'a mut R,
+    pub(super) assembler: &'a mut receive::Assembler<C>,
+    pub(super) connection: &'a mut crate::client::state::Connection<C>,
+    pub(super) calls: &'a mut calls::Store<C>,
+    pub(super) policy: &'a R,
 }
 
-impl<'a, P, C, R> Turn<'a, P, C, R>
+impl<'a, C, R> Turn<'a, C, R>
 where
     C: session::Storage,
-    P: Plan<
-            C,
-            Key = stream::Key,
-            Fields = section::Owner,
-            Selection = (),
-            Connection: Connection<Error = Error>,
-        >,
-    R: policies::Policy<P, C>,
+    R: policies::Policy,
 {
     pub(super) fn new(
-        assembly: &'a mut receive::Assembler<P, C>,
-        conn: &'a mut P::Connection,
-        calls: &'a mut calls::Store<P, C>,
-        egress: &'a mut output::Output,
-        policy: &'a mut R,
+        assembly: &'a mut receive::Assembler<C>,
+        conn: &'a mut crate::client::state::Connection<C>,
+        calls: &'a mut calls::Store<C>,
+        policy: &'a R,
     ) -> Self {
         Self {
             assembler: assembly,
             connection: conn,
             calls,
-            egress,
             policy,
         }
     }
@@ -121,13 +89,11 @@ where
         loop {
             let drain = self.drain()?;
             let assembly = &mut *self.assembler;
-            let policy = &mut *self.policy;
+            let policy = self.policy;
             self.calls.drive(
                 self.connection,
                 schedule::Egress::Unchanged,
-                &mut |record| {
-                    let _ = policy.cancel(assembly, record.response);
-                },
+                assembly, policy,
             )?;
             match (drain, &result) {
                 (_, Ok(())) => return Ok(()),
@@ -135,7 +101,7 @@ where
                     return Ok(());
                 }
                 (Drain::Progress, Err(error)) if error.kind() == event::Error::Blocked => {
-                    result = self.connection.resume();
+                    result = self.connection.ingress().resume();
                 }
                 (_, Err(_)) => return result.map_err(crate::Status::from),
             }
@@ -145,58 +111,36 @@ where
     fn drain(&mut self) -> Result<Drain, crate::Status> {
         let mut progress = Drain::Idle;
         loop {
-            let pending = match self.assembler.pending.take() {
-                Some(pending) => pending,
+            let blocked = match self.assembler.pending.take() {
+                Some(pending) => self.step(pending)?,
                 None => {
-                    let Some(event) = self.connection.poll() else {
-                        return Ok(progress);
+                    let Some(event) = self.connection.ingress().poll_event() else { return Ok(progress); };
+                    let blocked = match event {
+                        Event::Headers { stream_id, head, section, boundary } => {
+                            let (fields, selection, _) = head.into_parts();
+                            let () = selection.into_inner();
+                            self.head(stream_id, fields, section, boundary)?
+                        }
+                        Event::Data { stream_id, data, boundary } =>
+                            data::Data::new(self, stream_id, message::DataChunk::new(data), boundary, None).run()?,
+                        Event::StreamReset { stream_id, error, .. } =>
+                            self.reset(stream_id, crate::Status::reset(error.reason()))?,
+                        Event::GoAway { last_stream_id, error, .. } =>
+                            self.goaway(last_stream_id, match error {
+                                ErrorCode::NoError => Shutdown::Clean,
+                                _ => Shutdown::Failed,
+                            }, 0)?,
+                        _ => continue,
                     };
                     progress = Drain::Progress;
-                    Self::pending(event)
+                    blocked
                 }
             };
-            match self.step(pending)? {
-                Step::Complete => {}
-                Step::Blocked(pending) => {
-                    self.assembler.pending = Some(pending);
-                    return Ok(Drain::Blocked);
-                }
-            }
+            if blocked { return Ok(Drain::Blocked); }
         }
     }
 
-    fn pending(event: Response<P::Connection>) -> Pending<P, C> {
-        match event {
-            Response::Head {
-                message,
-                fields,
-                selection: (),
-                section,
-            } => Pending::Head {
-                stream: message.key(),
-                fields,
-                section,
-                boundary: message.boundary(),
-            },
-            Response::Data { message, data } => Pending::Data {
-                stream: message.key(),
-                data: message::DataChunk::new(data),
-                boundary: message.boundary(),
-                ready: None,
-            },
-            Response::Reset { stream, reason } => Pending::Reset {
-                stream,
-                status: crate::Status::reset(reason),
-            },
-            Response::GoAway { boundary, shutdown } => Pending::GoAway {
-                boundary,
-                shutdown,
-                next: 0,
-            },
-        }
-    }
-
-    fn step(&mut self, pending: Pending<P, C>) -> Result<Step<P, C>, crate::Status> {
+    fn step(&mut self, pending: Pending<C>) -> Result<bool, crate::Status> {
         match pending {
             Pending::Head {
                 stream,
@@ -221,11 +165,11 @@ where
 
     fn head(
         &mut self,
-        stream: P::Key,
+        stream: stream::Key,
         fields: section::Owner,
         section: Section,
         boundary: Boundary,
-    ) -> Result<Step<P, C>, crate::Status> {
+    ) -> Result<bool, crate::Status> {
         if matches!(section, Section::Trailing) {
             if matches!(boundary, Boundary::More) {
                 return Err(crate::Status::new(
@@ -239,19 +183,20 @@ where
             let mode = response.target.mode();
             let http = response.http_status;
             if !self.assembler.claims.try_ready(mode)? {
-                return Ok(Step::Blocked(Pending::Head {
+                self.assembler.pending = Some(Pending::Head {
                     stream,
                     fields,
                     section,
                     boundary,
-                }));
+                });
+                return Ok(true);
             }
             let status = match crate::Status::from_owner(fields, section, http) {
                 Ok(status) => status,
                 Err(status) => return self.reset(stream, status),
             };
             self.finish(stream, status)?;
-            return Ok(Step::Complete);
+            return Ok(false);
         }
 
         let response = self
@@ -262,12 +207,13 @@ where
         if !self.assembler.claims.try_ready(mode)?
             && (mode == calls::ResponseMode::Streaming || matches!(boundary, Boundary::End))
         {
-            return Ok(Step::Blocked(Pending::Head {
+            self.assembler.pending = Some(Pending::Head {
                 stream,
                 fields,
                 section,
                 boundary,
-            }));
+            });
+                return Ok(true);
         }
         if matches!(boundary, Boundary::End) {
             let status = match crate::Status::from_owner(fields, section, None) {
@@ -275,7 +221,7 @@ where
                 Err(status) => return self.reset(stream, status),
             };
             self.finish(stream, status)?;
-            return Ok(Step::Complete);
+            return Ok(false);
         }
         let head = match response::Head::from_owner(fields) {
             Ok(head) => head,
@@ -283,7 +229,7 @@ where
         };
         let status = head.http_status();
         if status.is_info() {
-            return Ok(Step::Complete);
+            return Ok(false);
         }
         response.http_status = Some(status);
         response.grpc = head.is_grpc();
@@ -293,51 +239,49 @@ where
                 response.metadata = metadata;
             }
             calls::Target::Streaming(target) => {
-                self.policy.push_event(
-                    self.assembler,
-                    target,
-                    Ok(receive::Response::Headers { metadata }),
-                    None,
+                self.assembler.push_event(
+                    target, Ok(receive::Response::Headers { metadata }), None, self.policy,
                 )?;
             }
         }
-        Ok(Step::Complete)
+        Ok(false)
     }
 
     fn reset(
         &mut self,
-        stream: P::Key,
+        stream: stream::Key,
         status: crate::Status,
-    ) -> Result<Step<P, C>, crate::Status> {
+    ) -> Result<bool, crate::Status> {
         let record = self
-            .calls
+            .calls.records
             .get(stream)
             .ok_or_else(|| crate::Status::new(crate::Code::Internal, Reason::ResetUnknown))?;
         let Some(response) = record.response.as_ref() else {
             self.cancel(stream);
-            return Ok(Step::Complete);
+            return Ok(false);
         };
         let mode = response.target.mode();
         if !self.assembler.claims.try_ready(mode)? {
-            return Ok(Step::Blocked(Pending::Reset { stream, status }));
+            self.assembler.pending = Some(Pending::Reset { stream, status });
+                return Ok(true);
         }
         self.finish_reset(stream, status)?;
-        Ok(Step::Complete)
+        Ok(false)
     }
 
     /// Closed admission keeps the visited prefix complete; cancellation only removes slots.
     fn goaway(
         &mut self,
-        boundary: <P::Connection as client::Connection>::GoAway,
+        boundary: stream::Id,
         shutdown: Shutdown,
         next: usize,
-    ) -> Result<Step<P, C>, crate::Status> {
+    ) -> Result<bool, crate::Status> {
         self.assembler.closed = true;
-        for index in next..self.calls.capacity() {
-            let Some(stream) = self.calls.key_at(index) else {
+        for index in next..self.calls.records.capacity() {
+            let Some(stream) = self.calls.records.key_at(index) else {
                 continue;
             };
-            if matches!(shutdown, Shutdown::Clean) && self.connection.is_accepted(&boundary, stream)
+            if matches!(shutdown, Shutdown::Clean) && stream.id() <= boundary
             {
                 continue;
             }
@@ -345,11 +289,12 @@ where
                 continue;
             };
             if !self.assembler.claims.try_ready(response.target.mode())? {
-                return Ok(Step::Blocked(Pending::GoAway {
+                self.assembler.pending = Some(Pending::GoAway {
                     boundary,
                     shutdown,
                     next: index,
-                }));
+                });
+                return Ok(true);
             }
             let reason = match shutdown {
                 Shutdown::Clean => Reason::ShutdownPending,
@@ -357,12 +302,12 @@ where
             };
             self.finish_reset(stream, crate::Status::new(crate::Code::Unavailable, reason))?;
         }
-        Ok(Step::Complete)
+        Ok(false)
     }
 
     pub(super) fn finish(
         &mut self,
-        stream: P::Key,
+        stream: stream::Key,
         status: crate::Status,
     ) -> Result<(), crate::Status> {
         let response = self
@@ -379,12 +324,10 @@ where
 
     pub(super) fn finish_reset(
         &mut self,
-        stream: P::Key,
+        stream: stream::Key,
         status: crate::Status,
     ) -> Result<(), crate::Status> {
-        let mut record = self
-            .egress
-            .cancel(self.calls, self.connection, stream)
+        let mut record = self.calls.cancel(self.connection, stream)
             .ok_or_else(|| crate::Status::new(crate::Code::Internal, Reason::ResetUnknown))?;
         let response = record
             .response
@@ -418,30 +361,30 @@ where
                     }),
                     Err(status) => Err(status),
                 };
-                self.policy
-                    .push_unary(self.assembler, target, value, charge)?;
+                self.assembler
+                    .push_unary(target, value, charge, self.policy)?;
             }
             calls::Target::Streaming(target) => {
                 let value = match result {
                     Ok(status) => Ok(receive::Response::Trailers { status }),
                     Err(status) => Err(status),
                 };
-                self.policy
-                    .push_event(self.assembler, target, value, charge)?;
+                self.assembler
+                    .push_event(target, value, charge, self.policy)?;
             }
         }
         Ok(())
     }
 
-    fn response(&self, stream: P::Key) -> Option<&calls::Response<C>> {
-        self.calls
+    fn response(&self, stream: stream::Key) -> Option<&calls::Response<C>> {
+        self.calls.records
             .get(stream)
             .and_then(|record| record.response.as_ref())
     }
 
-    pub(super) fn cancel(&mut self, stream: P::Key) {
-        if let Some(record) = self.egress.cancel(self.calls, self.connection, stream) {
-            let _ = self.policy.cancel(self.assembler, record.response);
+    pub(super) fn cancel(&mut self, stream: stream::Key) {
+        if let Some(record) = self.calls.cancel(self.connection, stream) {
+            let _ = self.assembler.cancel(record.response, self.policy);
         }
     }
 }

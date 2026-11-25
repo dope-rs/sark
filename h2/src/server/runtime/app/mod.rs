@@ -5,26 +5,23 @@ use sark_http::payload::compress::dynamic::hash;
 
 mod state;
 pub use state::State;
-mod failure;
 mod report;
-use std::{marker, mem, pin};
+use std::{marker, pin};
 
-use dope::{
-    core::driver::{self, schedule::clock},
-    manifold::{
-        app::receive::{self, limits::Budget},
-        network::listener::{conn, handler},
-    },
-    net::{
-        link::{egress::data, pool::recv::input::Execution, slot::types::CloseGate},
-        wire::{self, receive::scoped},
-    },
-};
-pub use failure::Failure;
+use dope::core::driver;
+use dope::core::driver::schedule::clock;
+use dope::manifold::app::receive;
+use dope::manifold::app::receive::limits::Budget;
+use dope::manifold::network::listener::{conn, handler};
+use dope::manifold::network::connection::egress::exec;
+use dope::manifold::network::connection::pool::recv::input::Execution;
+use dope::manifold::network::connection::slot::types::CloseGate;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::receive::scoped;
 use handler::{failures, retire, send};
 use o3::buffer::resident;
-pub use report::Report;
-pub(in crate::server) use report::{Fault, response};
+pub use report::Fault;
+pub(in crate::server) use report::response;
 use sark_core::{
     life::mode,
     manifold::{schedule, server::drain},
@@ -40,27 +37,59 @@ use crate::{
             modes::Deadline,
             output::{
                 self,
-                flush::{self, End, Evidence},
+                flush::{self, End, Payload},
             },
         },
     },
 };
 
-pub struct App<
-    'd,
-    A: Spec,
-    W: wire::Spec = wire::Identity,
-    F = failures::Close,
-    E = resident::Shared<'d>,
-> {
-    pub(super) app: A,
-    pub(super) fault: F,
-    machine: config::Validated<crate::ServerRole>,
-    retention: Budget,
-    wire: marker::PhantomData<fn() -> (W, E, &'d ())>,
+pub trait Http<'d, ID: Identity> {
+    type Router;
+    type Tasks;
+    type Limits;
+    type Execution;
+    type Mode;
+    type Deadlines;
+    type State;
+    type Evidence: crate::conn::event::Evidence;
 }
 
-impl<'d, A: Spec, W: wire::Spec, F, E: data::raw::Payload<'d>> App<'d, A, W, F, E> {
+impl<'d, ID: Identity> Http<'d, ID> for () {
+    type Router = ();
+    type Tasks = ();
+    type Limits = ();
+    type Execution = ();
+    type Mode = mode::Disabled;
+    type Deadlines = ();
+    type State = ();
+    type Evidence = crate::conn::event::Ignore;
+}
+
+#[pin_project::pin_project]
+pub struct App<
+    'd,
+    ID: Identity,
+    A: Spec<'d>,
+    W: wire::Spec = wire::Identity,
+    F = failures::Close,
+    B = resident::Shared<'d>,
+    H: Http<'d, ID> = (),
+> {
+    #[pin]
+    pub(in crate::server) router: H::Router,
+    pub(in crate::server) tasks: <H as Http<'d, ID>>::Tasks,
+    pub(in crate::server) limits: H::Limits,
+    pub(in crate::server) machine: config::Validated<crate::ServerRole>,
+    pub(in crate::server) execution: H::Execution,
+    pub(in crate::server) mode: H::Mode,
+    pub(in crate::server) deadlines: H::Deadlines,
+    pub(in crate::server) app: A,
+    pub(in crate::server) fault: F,
+    pub(in crate::server) retention: Budget,
+    pub(in crate::server) wire: marker::PhantomData<fn() -> (W, B, &'d ())>,
+}
+
+impl<'d, ID: Identity, A: Spec<'d>, W: wire::Spec + 'd, F, B> App<'d, ID, A, W, F, B> {
     pub fn new(app: A, plan: server::Plan, fault: F) -> Result<Self, config::Error> {
         let layout = app.layout();
         let minimum = plan.resident_len();
@@ -81,19 +110,25 @@ impl<'d, A: Spec, W: wire::Spec, F, E: data::raw::Payload<'d>> App<'d, A, W, F, 
             .try_limit(bytes)
             .map_err(config::Error::IngressBudgetOverflow)?;
         Ok(Self {
+            router: (),
+            tasks: (),
+            limits: (),
+            machine,
+            execution: (),
+            mode: mode::Disabled,
+            deadlines: (),
             app,
             fault,
-            machine,
             retention: Budget::new(per, minimum),
             wire: marker::PhantomData,
         })
     }
 
-    pub fn connection_after_preface<ID: Identity>(
+    pub fn connection_after_preface(
         &self,
         seed: &random::Seed,
         _: preface::Complete,
-    ) -> Result<State<'d, A, conn::Id<'d, ID>>, runtime::Build<A::Build>>
+    ) -> Result<State<'d, ID, A>, runtime::Build<A::Build>>
     where
         A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
     {
@@ -106,68 +141,56 @@ impl<'d, A: Spec, W: wire::Spec, F, E: data::raw::Payload<'d>> App<'d, A, W, F, 
     }
 
     #[inline(always)]
-    pub(super) fn resume<'w, ID: Identity>(
+    pub(super) fn resume<'w>(
         &mut self,
-        conn: &mut Context<'_, '_, '_, '_, 'w, 'd, ID, A, W, E>,
+        state: &mut State<'d, ID, A>,
+        conn: &mut Context<'_, 'w, 'd, ID, A, W, B>,
         driver: &mut driver::Context<'_, 'd>,
-        mut egress: schedule::Egress,
+        egress: schedule::Egress,
         source: Option<&mut Turn<'_, 'w, 'd, W>>,
     ) -> Result<drain::Progress, app::Error<A::Failure>>
     where
         'd: 'w,
         A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
+        B: Payload<'d>,
         F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
     {
         let owner = conn.id();
         let work = conn.work();
         let wake = conn.wake_target();
-        let app = &mut self.app;
-        let fault = &mut self.fault;
-        let state = conn.state_mut();
-        let mut read = Read::new(
-            state,
-            output::State::protocol,
-            |state: &mut State<'d, A, conn::Id<'d, ID>>, _| {
-                let mut turn = app::Turn::new(owner, work, wake, driver);
-                app.drive(
-                    &mut state.app,
-                    &mut state.carrier,
-                    &mut turn,
-                    mem::replace(&mut egress, schedule::Egress::Unchanged),
-                    &mut *fault,
-                    |_, conn, drain, _| Ok(drain.next(conn)),
-                    |_, _| {},
-                    |_, _| {},
-                    |fault, cause| {
-                        <F as Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>>::diagnostic(
-                            fault, owner, cause,
-                        );
-                    },
-                )
-            },
-        );
+        let mut http = ();
+        let mut read = Read {
+            app: &mut self.app,
+            state: &mut state.app,
+            connection: &mut state.carrier,
+            http: &mut http,
+            turn: app::Turn::new(owner, work, wake, driver),
+            egress,
+            report: &mut self.fault,
+        };
         match source {
             Some(source) => read.read(source),
-            None => read.resume(),
+            None => read.resume::<W>(),
         }
     }
 
-    pub(super) fn fail<ID: Identity>(
+    pub(super) fn fail(
         &mut self,
-        conn: &mut Context<'_, '_, '_, '_, '_, 'd, ID, A, W, E>,
+        state: &mut State<'d, ID, A>,
+        conn: &mut Context<'_, '_, 'd, ID, A, W, B>,
         driver: &mut driver::Context<'_, 'd>,
         error: app::Error<A::Failure>,
     ) where
         A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
+        B: Payload<'d>,
         F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
-        E: Evidence<'d>,
     {
         let code = <F as Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>>::failed(
             &mut self.fault,
             conn.id(),
             error,
         );
-        if let Err((cause, _)) = flush::finish(conn, driver, Some(code), &mut mode::Disabled) {
+        if let Err((cause, _)) = flush::finish(state, conn, driver, Some(code), &mut mode::Disabled) {
             <F as Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>>::output(
                 &mut self.fault,
                 conn.id(),
@@ -177,54 +200,55 @@ impl<'d, A: Spec, W: wire::Spec, F, E: data::raw::Payload<'d>> App<'d, A, W, F, 
     }
 
     #[inline(always)]
-    pub(super) fn activate<'w, ID: Identity, T>(
+    pub(super) fn activate<'w, T>(
         &mut self,
-        conn: &mut Context<'_, '_, '_, '_, 'w, 'd, ID, A, W, E>,
+        state: &mut State<'d, ID, A>,
+        conn: &mut Context<'_, 'w, 'd, ID, A, W, B>,
         driver: &mut driver::Context<'_, 'd>,
         egress: schedule::Egress,
         mut source: Option<&mut Turn<'_, 'w, 'd, W>>,
     ) where
         'd: 'w,
         A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
+        B: Payload<'d>,
         F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
-        E: Evidence<'d>,
-        T: Deadline<'d, ID, A, W, F, E>,
+        T: Deadline<'d, ID, A, W, F, B>,
     {
         let wake = conn.wake_target();
-        let result = self.resume(conn, driver, egress, source.as_deref_mut());
+        let result = self.resume(state, conn, driver, egress, source.as_deref_mut());
         if source.as_deref().is_some_and(Turn::is_failed) {
             return;
         }
         if let Some(error) = drain::Progress::error(result, wake)
-            && !input::pending(conn, &error)
+            && !input::pending(state, conn, &error)
         {
             if let Some(source) = source {
                 source.discard();
             }
-            self.fail(conn, driver, error);
+            self.fail(state, conn, driver, error);
             return;
         }
-        T::flush(self, conn, driver);
+        T::flush(self, state, conn, driver);
     }
 }
 
-impl<A: Spec, W: wire::Spec, F, E> Unpin for App<'_, A, W, F, E> {}
-
-impl<'d, ID: Identity, A, W, F, E> handler::Application<'d, ID> for App<'d, A, W, F, E>
+impl<'d, ID: Identity, A, W, F, B> handler::Application<'d, ID> for App<'d, ID, A, W, F, B>
 where
     A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
     F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
-    A::Timing: Deadline<'d, ID, A, W, F, E>,
-    E: Evidence<'d> + 'd,
+    A::Timing: Deadline<'d, ID, A, W, F, B>,
+    B: Payload<'d> + 'd,
     W: Execution + 'd,
     receive::Scoped<true>: receive::Mode<W>,
 {
-    type Conn = State<'d, A, conn::Id<'d, ID>>;
+    type Conn = State<'d, ID, A>;
     type Build = runtime::Build<A::Build>;
     type Wire = W;
-    type WireFailure = F;
+    type WireFailure = Self;
     type Retirement = retire::Close;
-    type Egress = data::Bound<E, A::Egress<'d>>;
+    type Egress = B;
+    type EgressTag = ();
+    type EgressMode = exec::Guaranteed<A::Egress>;
     type Input = receive::Scoped<true>;
     type Send = send::Run;
 
@@ -234,37 +258,40 @@ where
 
     fn is_blocked(
         self: pin::Pin<&Self>,
-        conn: conn::Ref<'_, '_, '_, '_, 'd, ID, W, Self::Conn, Self::Egress>,
+        state: &Self::Conn,
+        _: conn::Ref<'_, '_, 'd, ID, W>,
     ) -> bool {
-        !conn.state().carrier.output().is_empty()
+        !state.carrier.output().is_empty()
     }
 
     fn timing(&self) -> handler::Timing {
-        <A::Timing as Deadline<'d, ID, A, W, F, E>>::TIMING
+        <A::Timing as Deadline<'d, ID, A, W, F, B>>::TIMING
     }
 
     fn timeout<'e>(
         self: pin::Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, W, Self::Conn, Self::Egress>,
+        state: &mut Self::Conn,
+        mut conn: conn::Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> handler::Timeout<'d> {
-        <A::Timing as Deadline<'d, ID, A, W, F, E>>::timeout(self.get_mut(), &mut conn, driver)
+        <A::Timing as Deadline<'d, ID, A, W, F, B>>::timeout(self.get_mut(), state, &mut conn, driver)
     }
 
     fn drain<'e>(
         self: pin::Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, W, Self::Conn, Self::Egress>,
+        state: &mut Self::Conn,
+        mut conn: conn::Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> handler::Drain {
-        conn.state_mut().begin_drain();
-        if let Err((cause, _)) = flush::finish(&mut conn, driver, None, &mut mode::Disabled) {
+        state.begin_drain();
+        if let Err((cause, _)) = flush::finish(state, &mut conn, driver, None, &mut mode::Disabled) {
             <F as Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>>::output(
                 &mut self.get_mut().fault,
                 conn.id(),
                 cause,
             );
         }
-        match output::State::settle(conn.state_mut()) {
+        match output::State::settle(state) {
             End::Close => handler::Drain::Complete,
             End::Keep => handler::Drain::Pending,
         }
@@ -293,9 +320,10 @@ where
 
     fn close_gate(
         self: pin::Pin<&Self>,
-        conn: conn::Ref<'_, '_, '_, '_, 'd, ID, W, Self::Conn, Self::Egress>,
+        state: &Self::Conn,
+        conn: conn::Ref<'_, '_, 'd, ID, W>,
     ) -> CloseGate {
-        if conn.state().carrier.output().is_empty() || conn.is_terminal() {
+        if state.carrier.output().is_empty() || conn.is_terminal() {
             CloseGate::Immediate
         } else {
             CloseGate::Deferred
@@ -304,10 +332,12 @@ where
 
     fn activate<'e>(
         self: pin::Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, W, Self::Conn, Self::Egress>,
+        state: &mut Self::Conn,
+        mut conn: conn::Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
-        self.get_mut().activate::<ID, A::Timing>(
+        self.get_mut().activate::<A::Timing>(
+            state,
             &mut conn,
             driver,
             schedule::Egress::Unchanged,
@@ -315,32 +345,33 @@ where
         );
     }
 
-    fn close<'e>(
+    fn close(
         self: pin::Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, W, Self::Conn, Self::Egress>,
+        state: &mut Self::Conn,
+        owner: conn::Id<'d, ID>,
     ) {
-        let owner = conn.id();
         let this = self.get_mut();
-        let state = conn.state_mut();
         this.app.close(&mut state.app, &mut state.carrier, owner);
     }
 }
 
-impl<'d, ID: Identity, A, W, F, E> send::Drive<'d, ID> for App<'d, A, W, F, E>
+impl<'d, ID: Identity, A, W, F, B> send::Drive<'d, ID> for App<'d, ID, A, W, F, B>
 where
     A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
     F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
-    A::Timing: Deadline<'d, ID, A, W, F, E>,
-    E: Evidence<'d> + 'd,
+    A::Timing: Deadline<'d, ID, A, W, F, B>,
+    B: Payload<'d> + 'd,
     W: Execution + 'd,
     receive::Scoped<true>: receive::Mode<W>,
 {
     fn send<'e>(
         self: pin::Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, W, Self::Conn, Self::Egress>,
+        state: &mut Self::Conn,
+        mut conn: conn::Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
-        self.get_mut().activate::<ID, A::Timing>(
+        self.get_mut().activate::<A::Timing>(
+            state,
             &mut conn,
             driver,
             schedule::Egress::Released,
@@ -349,12 +380,12 @@ where
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity, A, W, F, E> handler::Scoped<'w, 'd, ID> for App<'d, A, W, F, E>
+impl<'w, 'd: 'w, ID: Identity, A, W, F, B> handler::Scoped<'w, 'd, ID> for App<'d, ID, A, W, F, B>
 where
     A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
     F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
-    A::Timing: Deadline<'d, ID, A, W, F, E>,
-    E: Evidence<'d> + 'd,
+    A::Timing: Deadline<'d, ID, A, W, F, B>,
+    B: Payload<'d> + 'd,
     W: Execution + 'd,
     receive::Scoped<true>: receive::Mode<W>,
 {
@@ -364,12 +395,14 @@ where
 
     fn scoped_chunk<'s, 'e>(
         self: pin::Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, W, Self::Conn, Self::Egress>,
+        state: &mut Self::Conn,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
         chunk: scoped::Input<'s, 'w, 'd, W>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Result<receive::Outcome, scoped::Pending<'s>> {
         let mut source = Turn::new(chunk);
-        self.get_mut().activate::<ID, A::Timing>(
+        self.get_mut().activate::<A::Timing>(
+            state,
             &mut conn,
             driver,
             schedule::Egress::Unchanged,
@@ -379,6 +412,14 @@ where
     }
 }
 
-const _: () = {
-    assert!(core::mem::size_of::<marker::PhantomData<fn(()) -> ()>>() == 0);
-};
+impl<'d, ID: Identity, T: crate::server::sync::Dispatch<'d>, W: wire::Spec + 'd, F, B>
+    App<'d, ID, crate::server::sync::Route<T>, W, F, B>
+{
+    pub fn try_sync(route: T, plan: server::Plan, fault: F) -> Result<Self, config::Error> {
+        let machine = config::Validated::new(plan.build()?)?;
+        let minimum = plan.resident_len();
+        let route = crate::server::sync::Route::new(route, plan.config());
+        let layout = app::Spec::layout(&route);
+        Self::from_machine(route, layout, machine, minimum, fault)
+    }
+}

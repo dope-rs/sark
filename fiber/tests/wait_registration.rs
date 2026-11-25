@@ -9,12 +9,13 @@ use common::client::runtime::{
 };
 use dope_fiber::{
     BlockOn as _, abi,
-    abi::race::{Either, Race},
+    abi::race::Race,
     task::batch,
 };
 use dope_test::harness::peer::{AcceptScript, TcpAcceptor};
+use o3::base::Either;
 use sark_client::protocol::response;
-use sark_fiber::client::{Ready as _, config::Config};
+use sark_client::{Ready as _, config::Config};
 
 #[test]
 fn rearms_after_failure() {
@@ -40,6 +41,7 @@ fn rearms_after_failure() {
             ));
         },
         assert_shutdown,
+        |cause| panic!("{cause:?}"),
     )
     .expect("client shutdown");
 }
@@ -87,6 +89,7 @@ fn rearms_reserved() {
                         }
                     },
                     assert_shutdown,
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("client shutdown");
             server
@@ -151,6 +154,7 @@ fn ready_survives_cancel() {
             assert!(ready.next().is_none(), "one notified waiter canceled");
         },
         assert_shutdown,
+        |cause| panic!("{cause:?}"),
     )
     .expect("client shutdown");
 }
@@ -251,6 +255,7 @@ fn dispatch_survives_cancel() {
             assert_eq!(wire, WAIT_PATHS[index]);
         },
         assert_shutdown,
+        |cause| panic!("{cause:?}"),
     )
     .expect("client shutdown");
 }
@@ -362,6 +367,7 @@ fn dynamic_dispatch_survives_cancel() {
                             WAIT_PATHS[index]
                         },
                         assert_shutdown,
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("client shutdown");
             assert_eq!(

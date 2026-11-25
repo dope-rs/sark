@@ -68,15 +68,18 @@ fn replace_before_host() {
                 [byte; 16]
             );
             let mut context = None;
-            let parsed = Parts::parse(head.as_ref().bytes(), Limit::DEFAULT, |field| {
+            let mut parser = sark_http::h1::head::request::scan::State::new(
+                head.as_ref().bytes(), Limit::DEFAULT,
+            );
+            while let Some(field) = parser.read_borrowed::<Infallible>().expect("rewritten syntax") {
                 if field.name().eq_ignore_ascii_case(b"traceparent") {
                     context = Context::parse(field.value());
                 }
-                Ok::<(), Infallible>(())
-            })
-            .expect("rewritten syntax")
-            .expect("complete rewrite")
-            .into_route();
+            }
+            let sark_http::h1::head::request::scan::Progress::Complete(parsed) = parser.finish() else {
+                panic!("complete rewrite");
+            };
+            let parsed = parsed.into_route();
             assert_eq!(parsed.head_end(), head.head_end());
             assert_eq!(parsed.authority(), head.as_ref().authority());
             assert!(context == head.context());

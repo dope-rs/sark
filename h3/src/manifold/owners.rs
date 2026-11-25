@@ -1,5 +1,4 @@
 //! Statically selected H3 lifecycle and owner projection.
-use std::convert::Infallible;
 
 use dope_quic::{
     conn::{
@@ -12,25 +11,24 @@ use dope_quic::{
 use o3::buffer::{
     hold::{
         self,
-        evidence::{Mode, Off, On},
+        evidence::Mode,
     },
     resident::Shared,
 };
 use resident::Local;
 use sark_core::{
     life::{self, Observer as _, audit, exchange, mode, owners},
-    manifold::task::response,
 };
 use sark_http::{
     field::metadata::section::rules,
-    owner::{self, cause, evidence, handoff::stage},
+    owner::{self, cause},
 };
 use send::admit;
 use stream::{release, send};
 
 use crate::{
-    conn, frame,
-    manifold::{self, Diagnostic, encoder},
+    frame,
+    manifold::{self, Diagnostic},
 };
 
 /// Owner-bound capability for projecting one H3 lifecycle effect.
@@ -70,26 +68,6 @@ impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
         Closed(())
     }
 
-    pub fn released(&mut self, event: release::Event) {
-        let id = event.source.id();
-        if id.kind() != Kind::ClientBidi {
-            return;
-        }
-        let cause = match event.cause {
-            release::Cause::Acked => cause::Transport::Acked,
-            release::Cause::ResetAcked => return,
-            release::Cause::Stopped => cause::Transport::Stopped,
-            release::Cause::Reset => cause::Transport::Reset,
-            release::Cause::Closed => cause::Transport::Closed,
-            release::Cause::PeerRetired => cause::Transport::PeerRetired,
-        };
-        owners::Projection::new(self.observer).apply(owner::Effect::new(
-            exchange::Id::new(self.handle, id),
-            event.charge,
-            owner::Change::TransportReleased(cause),
-        ));
-    }
-
     pub(in crate::manifold) fn admitted(self, charge: hold::Charge, id: Id) {
         if !O::ENABLED || id.kind() != Kind::ClientBidi {
             return;
@@ -127,7 +105,7 @@ impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
 
 impl<C: Copy, O: life::Mode<C, Id>> release::Sink for Projection<'_, O, C>
 where
-    O::Retention: Handoff,
+    O::Retention: release::Mode,
 {
     type Mode = O::Retention;
 
@@ -137,12 +115,21 @@ where
         source: admit::Source,
         gone: release::Cause,
     ) {
-        let charge = <O::Retention as Handoff>::charge(proof);
-        self.released(release::Event {
-            source,
-            charge,
-            cause: gone,
-        });
+        let id = source.id();
+        if id.kind() != Kind::ClientBidi { return; }
+        let cause = match gone {
+            release::Cause::Acked => cause::Transport::Acked,
+            release::Cause::ResetAcked => return,
+            release::Cause::Stopped => cause::Transport::Stopped,
+            release::Cause::Reset => cause::Transport::Reset,
+            release::Cause::Closed => cause::Transport::Closed,
+            release::Cause::PeerRetired => cause::Transport::PeerRetired,
+        };
+        self.observer.retained(
+            exchange::Id::new(self.handle, id),
+            proof,
+            owner::Change::TransportReleased(cause),
+        );
     }
 }
 
@@ -188,7 +175,7 @@ impl From<resident::Error> for Reset {
 impl<'a, 'd, const ID: u8, O> Projection<'a, O, id::Handle<id::Driver<'d>, ID>>
 where
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
-    O::Retention: Handoff,
+    O::Retention: release::Mode,
 {
     pub(in crate::manifold) fn reset_bound<'conn, B: stream::Recv, const RECONCILE: bool>(
         mut self,
@@ -240,94 +227,3 @@ where
     }
 }
 
-pub trait Handoff: release::Mode + Sized {
-    fn defer<'req, 'd: 'req, F: rules::Policy, I: stage::Body<'req, 'd>>(
-        enc: encoder::Initial<encoder::Prepared<'_, 'req, 'd, F, Infallible, I>>,
-        state: response::State,
-    ) -> Result<encoder::Pending<'d, Self>, conn::Error>;
-
-    fn charge(proof: Self::Projection) -> hold::Charge;
-
-    fn copied(copied: bool, bytes: usize) -> Option<evidence::Copy>;
-
-    fn try_detach<'a, 'req, 'd: 'req, F: rules::Policy, I: stage::Body<'req, 'd>>(
-        enc: encoder::Prepared<'a, 'req, 'd, F, Infallible, I>,
-    ) -> Result<encoder::Detached<'a, 'd, F, Self, I::Deferred>, conn::Error>
-    where
-        I::Deferred: stage::Deferred<'d>;
-
-    fn defer_with<'d, F: rules::Policy, D: stage::Deferred<'d>>(
-        enc: encoder::Initial<encoder::Detached<'_, 'd, F, Self, D>>,
-        body: D::Owner,
-        outcome: life::Outcome,
-    ) -> Result<encoder::Pending<'d, Self>, conn::Error>;
-}
-
-impl Handoff for Off {
-    fn defer<'req, 'd: 'req, F: rules::Policy, I: stage::Body<'req, 'd>>(
-        enc: encoder::Initial<encoder::Prepared<'_, 'req, 'd, F, Infallible, I>>,
-        state: response::State,
-    ) -> Result<encoder::Pending<'d, Self>, conn::Error> {
-        enc.0.defer(state)
-    }
-
-    fn charge(proof: Self::Projection) -> hold::Charge {
-        let Off = proof;
-        hold::Charge::default()
-    }
-
-    fn copied(_: bool, _: usize) -> Option<evidence::Copy> {
-        None
-    }
-
-    fn try_detach<'a, 'req, 'd: 'req, F: rules::Policy, I: stage::Body<'req, 'd>>(
-        enc: encoder::Prepared<'a, 'req, 'd, F, Infallible, I>,
-    ) -> Result<encoder::Detached<'a, 'd, F, Self, I::Deferred>, conn::Error>
-    where
-        I::Deferred: stage::Deferred<'d>,
-    {
-        Ok(enc.detach())
-    }
-
-    fn defer_with<'d, F: rules::Policy, D: stage::Deferred<'d>>(
-        enc: encoder::Initial<encoder::Detached<'_, 'd, F, Self, D>>,
-        body: D::Owner,
-        outcome: life::Outcome,
-    ) -> Result<encoder::Pending<'d, Self>, conn::Error> {
-        enc.0.defer_with(body, outcome)
-    }
-}
-
-impl Handoff for On {
-    fn defer<'req, 'd: 'req, F: rules::Policy, I: stage::Body<'req, 'd>>(
-        enc: encoder::Initial<encoder::Prepared<'_, 'req, 'd, F, Infallible, I>>,
-        state: response::State,
-    ) -> Result<encoder::Pending<'d, Self>, conn::Error> {
-        enc.0.try_defer(state)
-    }
-
-    fn charge(proof: Self::Projection) -> hold::Charge {
-        proof
-    }
-
-    fn copied(copied: bool, bytes: usize) -> Option<evidence::Copy> {
-        copied.then(|| evidence::Copy::borrowed(bytes))
-    }
-
-    fn try_detach<'a, 'req, 'd: 'req, F: rules::Policy, I: stage::Body<'req, 'd>>(
-        enc: encoder::Prepared<'a, 'req, 'd, F, Infallible, I>,
-    ) -> Result<encoder::Detached<'a, 'd, F, Self, I::Deferred>, conn::Error>
-    where
-        I::Deferred: stage::Deferred<'d>,
-    {
-        enc.try_detach()
-    }
-
-    fn defer_with<'d, F: rules::Policy, D: stage::Deferred<'d>>(
-        enc: encoder::Initial<encoder::Detached<'_, 'd, F, Self, D>>,
-        body: D::Owner,
-        outcome: life::Outcome,
-    ) -> Result<encoder::Pending<'d, Self>, conn::Error> {
-        enc.0.defer_with(body, outcome)
-    }
-}

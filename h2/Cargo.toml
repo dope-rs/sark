@@ -17,6 +17,5 @@ o3.workspace = true
 pin-project.workspace = true
 
 [dev-dependencies]
-clap.workspace = true
 dope-test.workspace = true
 dope-tls.workspace = true

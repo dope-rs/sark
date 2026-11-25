@@ -5,7 +5,7 @@ use sark_core::{
     request::{field, frame::raw::Path, path},
     route::raw::PathCapture,
 };
-use sark_http::{field::text::IntError, request::span::Span};
+use sark_http::field::text::IntError;
 
 #[test]
 fn capture_offsets() {
@@ -37,18 +37,3 @@ fn capture_bounds() {
     );
 }
 
-#[test]
-fn header_bounds() {
-    let span = Span::checked(9_000, 100).expect("representable out-of-bounds header span");
-    let cause = field::SliceValue::try_at(requests::HEAD, span)
-        .err()
-        .expect("invalid header extent must be rejected before schema projection");
-    assert_eq!(
-        cause,
-        field::Error::Bounds {
-            start: 9_000,
-            end: 9_100,
-            capacity: requests::HEAD.len(),
-        }
-    );
-}

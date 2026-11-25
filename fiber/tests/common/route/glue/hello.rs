@@ -2,9 +2,9 @@ use sark_http::payload::response::status;
 
 use crate::common::route::body::OwnedReply;
 
-#[sark_fiber::handler(pub)]
+#[sark_fiber::handler]
 #[gzip(required)]
-fn gzip() -> OwnedReply {
+pub fn gzip() -> OwnedReply {
     let mut body = Vec::new();
     body.extend_from_slice(b"hello");
     OwnedReply {

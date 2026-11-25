@@ -4,7 +4,7 @@ use std::iter;
 
 use common::{grpc::call::ingress::SCHEMES, headers};
 use sark_grpc::{
-    client::{call::unary::Session as _, config::Limits, io::Session as _, session::Session},
+    client::{config::Limits, session::Session},
     details::{Diagnostic, Fault},
     metadata::Metadata,
     protocol::{request, section},
@@ -56,7 +56,7 @@ fn emits_scheme() {
                 Some(expected)
             );
             request::Head::from_fields(&headers).expect("admit emitted gRPC scheme");
-            client.cancel(call);
+            client.cancel_unary(call);
         })
         .expect("session");
     }

@@ -6,7 +6,6 @@ use common::server::h3::{
     proof::{Dispatch, request::Spec},
     sessions::Scenario,
 };
-use dope::core::driver::life::recovery::Recovery;
 use sark_core::{life::session::Disabled, manifold::stream::Boundary};
 use sark_h3::{
     conn::options,
@@ -66,7 +65,6 @@ fn reports_rejected_ingress() {
             None,
             Disabled,
             deadline::Disabled,
-            |error: Recovery<'_, '_>| -> Infallible { panic!("{:?}", error.cause()) },
             |error| assert!(cause.replace(Some(format!("{error:?}"))).is_none()),
             sark_core::life::mode::Observed::new,
             |outcome| outcome.expect("invalid ingress closes without waiting for input"),
@@ -123,7 +121,6 @@ fn rejected_head_reconciles_pending_parser_credit() {
             None,
             Disabled,
             deadline::Disabled,
-            |error: Recovery<'_, '_>| -> Infallible { panic!("{:?}", error.cause()) },
             |error| panic!("{unknown} unknown frames: {error:?}"),
             sark_core::life::mode::Observed::new,
             |outcome| outcome.unwrap_or_else(|error| panic!("{unknown} unknown frames: {error:?}")),
@@ -147,23 +144,15 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
         observer::{Probe, StoragePlan, config_with_streams},
         proof::{DIALER, LISTENER, Proof, Shared},
     };
-    use dope::{
-        core::driver::{
-            life::{creation::Attempt, recovery},
-            route::KeyTag,
-            settings::{
-                self,
-                claim::{Claim, Needs},
-                demands,
-            },
-            storage,
-        },
-        net::wire,
-        runtime::{
-            control,
-            executor::{Executor, session},
-        },
-    };
+    use dope::core::driver::life::creation::Attempt;
+    use dope::core::driver::life::domain::Teardown;
+    use dope::core::driver::route::KeyTag;
+    use dope::core::driver::{settings, storage};
+    use dope::core::driver::settings::claim::{Claim, Needs};
+    use dope::core::driver::settings::demands;
+    use dope::manifold::network::wire;
+    use dope::runtime::{control, executor};
+    use dope::runtime::executor::{Build as _, session};
     use dope_fiber::task::storage::scope::Brand;
     use dope_quic::{
         config,
@@ -255,25 +244,36 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
         };
         let delivered = Cell::new(false);
         let mut create = Attempt::new();
-        Executor::new(&mut create, config)
-        .unwrap_or_else(|error| panic!("driver: {:?}", error.kind()))
-        .with_plan(storage::Scope::new((
+        let generation = ().try_build(&mut create, config)
+            .unwrap_or_else(|error| panic!("driver: {:?}", error.kind()));
+        let arenas = storage::Scope::new((
             forward.try_arena().expect("forward arena"), reverse.try_arena().expect("reverse arena"),
-        )))
-        .run(|executor| {
-            executor.scope(|mut scope| {
+        ));
+        let mut teardown = Teardown::default();
+        executor::scope(
+            generation, &mut teardown, arenas,
+            dope_test::scope::Run::new(|store, mut session| {
                 let state = storage::Direct::build(storage);
                 Brand::with(|brand| {
-                    let router = SrvApp::multiplexed::<wire::Identity, KeyTag<LISTENER>, _>(
-                        brand, &state, sark_fiber::Config::new(1),
-                    );
-                    let (forward, reverse) = *scope.storage();
+                    let (forward, reverse) = *store.pinned().get_ref();
                     let runtime = {
-                        let mut driver = scope.driver();
+                        let mut driver = session.driver();
                         let seed = hash::Seed::new(driver.driver_ref().random_seed());
-                        let server = server.try_bind(router, Observed::new(Probe(
+                        let observer = Observed::new(Probe(
                             Rc::clone(&proof), |cause: &dyn std::fmt::Debug| panic!("H3: {cause:?}"),
-                        )), &mut driver).expect("server bind");
+                        ));
+                        let binding = server.quic.binding(driver.driver_ref());
+                        let router = SrvApp::try_multiplexed::<wire::Identity, KeyTag<LISTENER>, _>(
+                            brand, &state, sark_fiber::Config::new(1), binding,
+                        ).expect("server application");
+                        let handler = sark_h3::manifold::server::Handler::<
+                            _, _, _, _, dope_quic::runtime::mux::handler::hook::wire::packet::Off,
+                        >::new(
+                            router, server.config, observer, Disabled, deadline::Disabled, seed.clone(),
+                        );
+                        let server = server.quic.bind_app(
+                            handler, sark_h3::manifold::server::Tasks::new(), &mut driver,
+                        ).expect("server bind");
                         let client = client.bind(Client::new(seed, Rc::clone(&proof)), &mut driver)
                             .expect("client bind");
                         let forward = Link::try_new(forward, &mut driver).expect("forward bind");
@@ -312,9 +312,9 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
                                         let (_, link, quic) = selected.split();
                                         let send = quic.streams().view().resolve_send(stream).expect("send identity");
                                         assert!(quic.streams().view().stopped(send).is_none());
-                                        let (id, bytes, boundary) = proof.write().expect("proof").tail(0)
+                                        let (id, data) = proof.write().expect("proof").tail(0)
                                             .expect("tail").expect("unsent tail");
-                                        link.h3.send().data(id, bytes, boundary).expect("late DATA");
+                                        link.h3.send().data(id, data.bytes, data.body_boundary()).expect("late DATA");
                                         link.h3.egress().settle_scope(quic).expect("late DATA queue");
                                     }).expect("client scope");
                                     phase = 2;
@@ -343,19 +343,23 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
                             },
                         }
                     };
-                    match scope.with_app(&mut session::Completion::new(), runtime, |mut app| {
-                        proof.failures.try_wait(&mut app)
-                    }) {
+                    let completed = match session.admit(None) {
+                        Ok(session) => session.with_app(runtime, |mut app| {
+                            proof.failures.try_wait(&mut app)
+                        }),
+                        Err(failed) => failed.complete(),
+                    };
+                    let mut finish = session::Completion::new();
+                    let result: dope::runtime::topology::lending::Result<'_, Infallible, _> =
+                        completed.finish(&mut finish);
+                    match result {
                         Ok(Ok(_)) => assert!(delivered.get(), "late DATA and input termination actually consumed"),
                         Ok(Err(error)) => panic!("execution: {error:?}"),
                         Err(error) => panic!("teardown: {:?}", error.cause()),
                     }
                 });
-            }, recovery::Policy::new(
-                |event| panic!("unexpected retirement: {event:?}"),
-                |error: Recovery<'_, '_>| -> Infallible { panic!("{:?}", error.cause()) },
-            )).as_ref().map_err(|error| error.cause()).expect("driver retirement");
-        });
+            }), |event| panic!("unexpected retirement: {event:?}"),
+        ).as_ref().map_err(|error| error.cause()).expect("driver retirement");
         let proof = Rc::into_inner(proof)
             .expect("released fixture")
             .into_inner();

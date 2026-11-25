@@ -2,7 +2,7 @@ pub mod common;
 
 use common::encode::Quoted;
 use o3::buffer::write;
-use sark_json::writing::{TrySize, Writer};
+use sark_json::writing::{TrySize, Write as _};
 
 #[test]
 fn every_scalar_lane() {
@@ -17,11 +17,7 @@ fn every_scalar_lane() {
         for offset in 0..24 {
             let quoted = Quoted::try_new(value, offset).expect("scalar lane");
             let mut output = Vec::new();
-            assert!(
-                Writer::new(&mut output)
-                    .put_str(&quoted.input)
-                    .is_continue()
-            );
+            assert!(output.put_str(&quoted.input).is_ok());
             assert_eq!(output, quoted.output);
             assert_eq!(quoted.input.try_size().expect("size"), output.len());
         }
@@ -32,11 +28,9 @@ fn every_scalar_lane() {
 fn preserves_prefix() {
     let mut output = [0; 6];
     let mut sink = write::Slice::new(&mut output);
-    let error = Writer::new(&mut sink)
+    let error = sink
         .put_str("abcd\n")
-        .break_value()
-        .expect("the escape exceeds the remaining destination")
-        .into_error();
+        .expect_err("the escape exceeds the remaining destination");
     let (required, room) = error.into_parts();
     assert_eq!((required.get(), room), (2, 1));
     assert_eq!(&output[..5], b"\"abcd");

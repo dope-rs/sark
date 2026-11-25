@@ -12,7 +12,7 @@ use dope_test::alloc::Tracker;
 use o3::{base::cell::region::Token, buffer::resident};
 use sark_json::{
     Error, parsing,
-    segment::{Decoder, Nested, Outcome, Progress, Push, Transfer, frames::Frames},
+    segment::{Decoder, Nested, Outcome, Progress, Push, frames::Frames},
 };
 
 #[global_allocator]
@@ -211,11 +211,8 @@ fn failed_scan_preserves_rejected_owner() {
             .expect("foreign owner")
             .into_shared();
         let pointer = foreign.as_ptr();
-        let (mut decoder, foreign) = match decoder.push(foreign) {
-            Transfer::Rejected {
-                state,
-                error: Push::Complete(owner),
-            } => (state, owner),
+        let foreign = match decoder.try_push(foreign) {
+            Err(Push::Complete(owner)) => owner,
             _ => panic!("failed scan must return the new owner"),
         };
         assert_eq!(foreign.as_ptr(), pointer);

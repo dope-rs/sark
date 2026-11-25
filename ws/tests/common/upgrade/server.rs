@@ -1,5 +1,5 @@
 use o3::alloc;
-use sark_http::h1::{codec::decode::request::Head, head::ParseError};
+use sark_http::h1::head::{Limit, ParseError, request};
 use sark_ws::upgrade::{self, request::Admission};
 
 use crate::common::echo::OPENING;
@@ -44,16 +44,25 @@ pub trait Admit {
 
 impl Admit for [u8] {
     fn try_admit(&self, path: &str) -> Result<[u8; 28], Error> {
-        let head = Head::parse(self, self.len(), Admission::default())
-            .map_err(Error::Decode)?
-            .ok_or(Error::Incomplete { actual: self.len() })?;
-        head.fields
+        let mut fields: Admission = Admission::default();
+        let mut parser = request::scan::State::new(self, Limit::DEFAULT.with_bytes(self.len()));
+        while let Some(field) = parser.read().map_err(Error::Decode)? {
+            fields
+                .push(field.name(), field.value())
+                .map_err(ParseError::Sink)
+                .map_err(Error::Decode)?;
+        }
+        let request::scan::Progress::Complete(head) = parser.finish() else {
+            return Err(Error::Incomplete { actual: self.len() });
+        };
+        let (method, target) = head.line();
+        fields
             .finish(
-                head.method,
-                head.target,
-                head.version,
-                head.admission.body(),
-                head.connection,
+                method,
+                target,
+                head.version(),
+                head.admission().body(),
+                head.connection(),
                 path.as_bytes(),
             )
             .map_err(Error::Handshake)

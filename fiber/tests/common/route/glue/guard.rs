@@ -4,7 +4,7 @@ use dope_test::harness::observe::VecCellExt as _;
 use sark::{Guard, Head};
 use sark_http::{
     o3::buffer::resident::bound,
-    payload::{fixed, response::status},
+    payload::{fixed, response::{dispatch, status}},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -21,22 +21,19 @@ pub struct AccessLog;
 
 impl<'a> Guard<State<'a>> for AccessLog {
     type Egress<'d> = bound::Unbounded;
-    type Break<'req, 'd>
-        = Rejected<'d>
-    where
-        'd: 'req,
-        State<'a>: 'req;
 
-    fn check<'req, 'd>(
+    fn check<'req, 'd, W>(
         head: Head<'req>,
         state: &'req State<'a>,
-    ) -> ControlFlow<Self::Break<'req, 'd>>
+        writer: W,
+    ) -> ControlFlow<W::Done, W>
     where
         'd: 'req,
         State<'a>: 'req,
+        W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>,
     {
         state.0.push(Event::Access(head.path().map(<[u8]>::to_vec)));
-        ControlFlow::Continue(())
+        ControlFlow::Continue(writer)
     }
 }
 
@@ -44,21 +41,24 @@ pub struct Deny;
 
 impl<'a> Guard<State<'a>> for Deny {
     type Egress<'d> = bound::Unbounded;
-    type Break<'req, 'd>
-        = Rejected<'d>
-    where
-        'd: 'req,
-        State<'a>: 'req;
 
-    fn check<'req, 'd>(_: Head<'req>, _: &'req State<'a>) -> ControlFlow<Self::Break<'req, 'd>>
+    fn check<'req, 'd, W>(
+        _: Head<'req>,
+        _: &'req State<'a>,
+        writer: W,
+    ) -> ControlFlow<W::Done, W>
     where
         'd: 'req,
         State<'a>: 'req,
+        W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>,
     {
-        ControlFlow::Break(Rejected {
-            status: status::Code::UNAUTHORIZED,
-            body: fixed::Body::new(b""),
-        })
+        ControlFlow::Break(<_ as dispatch::Response<'req, 'd>>::consume(
+            Rejected {
+                status: status::Code::UNAUTHORIZED,
+                body: fixed::Body::new(b""),
+            },
+            writer,
+        ))
     }
 }
 
@@ -84,23 +84,23 @@ fn ok_body(body: &[u8], state: &State<'_>, event: Event) -> Resp {
     }
 }
 
-#[sark_fiber::handler(pub)]
-fn log_pass<'a>(state: &State<'a>) -> Resp {
+#[sark_fiber::handler]
+pub fn log_pass<'a>(state: &State<'a>) -> Resp {
     ok_body(b"log-pass", state, Event::LogPass)
 }
 
-#[sark_fiber::handler(pub)]
-fn secret<'a>(state: &State<'a>) -> Resp {
+#[sark_fiber::handler]
+pub fn secret<'a>(state: &State<'a>) -> Resp {
     ok_body(b"secret", state, Event::Secret)
 }
 
-#[sark_fiber::handler(pub)]
-fn nested_x<'a>(state: &State<'a>) -> Resp {
+#[sark_fiber::handler]
+pub fn nested_x<'a>(state: &State<'a>) -> Resp {
     ok_body(b"nested-x", state, Event::Nested)
 }
 
-#[sark_fiber::handler(pub)]
-fn open<'a>(state: &State<'a>) -> Resp {
+#[sark_fiber::handler]
+pub fn open<'a>(state: &State<'a>) -> Resp {
     ok_body(b"open", state, Event::Open)
 }
 

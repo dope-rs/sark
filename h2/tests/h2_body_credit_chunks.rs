@@ -39,7 +39,9 @@ fn rejects_second_owner() {
                 .expect("H2 peer reset"),
             ErrorCode::EnhanceYourCalm,
         );
-    });
+    },
+        |cause| panic!("{cause:?}"),
+    );
 }
 
 #[test]
@@ -96,7 +98,9 @@ fn reset_returns_credit() {
                 .expect("H2 response body"),
             b"b"
         );
-    });
+    },
+        |cause| panic!("{cause:?}"),
+    );
 }
 
 #[test]
@@ -153,7 +157,9 @@ fn rejects_atomically() {
                 .expect("H2 response body"),
             b"a"
         );
-    });
+    },
+        |cause| panic!("{cause:?}"),
+    );
 }
 
 #[test]
@@ -184,5 +190,7 @@ fn empty_fin_uses_no_credit() {
                 .expect("H2 response body")
                 .is_empty()
         );
-    });
+    },
+        |cause| panic!("{cause:?}"),
+    );
 }

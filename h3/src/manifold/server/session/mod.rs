@@ -1,4 +1,4 @@
-use sark_http::payload::compress::dynamic::hash;
+use sark_http::{field::metadata::section::rules, payload::compress::dynamic::hash};
 
 use crate::manifold::{
     Phase,
@@ -7,15 +7,12 @@ use crate::manifold::{
 };
 pub(super) mod connect;
 pub(super) mod egress;
-pub(super) mod finish;
+pub(in crate::manifold) mod finish;
 pub(super) mod input;
 mod retire;
 use std::pin;
 
-use dope::core::driver::schedule::{
-    clock,
-    ready::{self, task::owner},
-};
+use dope::core::driver::schedule::clock;
 use dope_quic::{
     conn::{id, scope, stream::resident::Handle},
     errors, stream,
@@ -27,12 +24,11 @@ use o3::buffer::resident;
 use owners::Projection;
 use requests::{
     book,
-    exchange::{Drained, Reset, Stop, Termination},
+    exchange::{Reset, Stop, Termination},
     task,
 };
 use retire::Retire;
 use sark_core::{
-    body::credit,
     deadline::{Poll, timeline},
     life::{self, audit, exchange, session},
     manifold::task::app,
@@ -61,12 +57,26 @@ pub(super) enum Drive {
     Progress,
 }
 
+pub(in crate::manifold) fn discard_response<C: Copy>(
+    h3: &mut manifold::Session<'_, impl rules::Policy>,
+    life: &mut impl life::Mode<C, Id>,
+    handle: C,
+    stream: Id,
+) -> Result<(), crate::conn::Error> {
+    let (retired, result) = match h3.h3_mut().queues.discard(stream) {
+        Ok(retired) => (retired, Ok(())),
+        Err((error, retired)) => (retired, Err(error)),
+    };
+    Projection::new(life, handle).discarded(retired, stream, stream::send::admit::Cause::Reset);
+    result
+}
+
 pub struct Session<
     'd,
     A: app::Runtime<'d>,
     L: rotation::Policy<'d> = session::Disabled,
     E = deadline::Disabled,
-    M: owners::Handoff = o3::buffer::hold::evidence::Off,
+    M: dope_quic::stream::release::Mode = o3::buffer::hold::evidence::Off,
 > {
     pub(super) h3: manifold::Session<'d, A::Plan>,
     pub(super) requests: book::Book<'d, A, M>,
@@ -74,7 +84,7 @@ pub struct Session<
     pub(super) deadline: E,
 }
 
-impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: owners::Handoff>
+impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: dope_quic::stream::release::Mode>
     Session<'d, A, L, E, M>
 {
     pub(super) fn try_new<P: deadline::Policy<'d, State = E>>(
@@ -109,37 +119,23 @@ impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: owners::
         }
     }
 
-    pub(super) fn dispatch<
+    pub(super) fn dispatched<
         const ID: u8,
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
         B: stream::Recv,
         const RECONCILE: bool,
     >(
         &mut self,
-        mut router: pin::Pin<&mut A>,
+        dispatch: task::Dispatch<sark_core::manifold::task::Error<A::Admission>>,
         life: &mut O,
         quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
         handle: id::Handle<id::Driver<'d>, ID>,
-        parent: ready::Target<'d>,
         now: clock::Moment<'d>,
-    ) -> Drive
-    where
+    ) where
         A: app::Runtime<'d, Target = server::Handle<'d, ID>>,
     {
-        let owner = owner::Owner::from(handle);
-        match self.requests.dispatch_one(|id, input| {
-            let target = server::Handle::from_request(handle, id);
-            match input {
-                task::Input::Built { output } => {
-                    app::Runtime::try_built(router.as_mut(), output, target, owner, parent)
-                }
-                task::Input::Buffered(req) => {
-                    app::Runtime::try_dispatch(router.as_mut(), req, target, owner, parent)
-                }
-            }
-        }) {
-            Ok(task::Dispatch::Idle) => return Drive::Idle,
-            Ok(task::Dispatch::Active { key: id }) => {
+        match dispatch {
+            task::Dispatch::Active { key: id } => {
                 life.observe(life::Event::TaskAdmitted(exchange::Id::new(
                     handle,
                     id.stream_id(),
@@ -153,9 +149,11 @@ impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: owners::
                     manifold::close_connection_scoped(quic, deadline::code(error));
                 }
             }
-            Ok(task::Dispatch::Rejected { key: id, error }) => {
+            task::Dispatch::Rejected { key: id, error } => {
                 let code = match A::rejection(&error) {
-                    route::Reject::Unavailable => frame::ErrorCode::ExcessiveLoad,
+                    route::Reject::Unavailable | route::Reject::PayloadTooLarge => {
+                        frame::ErrorCode::ExcessiveLoad
+                    }
                     route::Reject::BadRequest => frame::ErrorCode::Message,
                     route::Reject::Internal => frame::ErrorCode::Internal,
                 };
@@ -172,11 +170,7 @@ impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: owners::
                     manifold::close_connection_scoped(quic, error.code());
                 }
             }
-            Err(error) => {
-                manifold::close_connection_scoped(quic, server::request_error_code(error));
-            }
         }
-        Drive::Progress
     }
 
     /// Reads the request phase under its connection's resident identity proof.
@@ -235,7 +229,7 @@ impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: owners::
             .h3
             .bind(conn, id.local())
             .map_err(deadline::Expire::Target)?;
-        self.discard_response(life, handle, id.stream_id())
+        discard_response(&mut self.h3, life, handle, id.stream_id())
             .map_err(|error| deadline::Expire::Credit(error.into()))?;
         let held = self.requests.head(id);
         self.h3
@@ -258,10 +252,7 @@ impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: owners::
                     .map_err(deadline::Expire::Request)?;
                 match stop {
                     Stop::Task(task) => {
-                        if let Some(response) = server::task::cancel(task, app.as_mut(), life, flow)
-                        {
-                            response.discard(self.h3.h3_mut(), id);
-                        }
+                        task.cancel::<false, _, _>(&mut self.h3, app.as_mut(), life, flow);
                     }
                     Stop::Exchange(_) | Stop::Ignored => {}
                 }
@@ -294,21 +285,6 @@ impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: owners::
         retired
     }
 
-    pub(in crate::manifold::server) fn discard_response<C: Copy, O: life::Mode<C, Id>>(
-        &mut self,
-        life: &mut O,
-        handle: C,
-        stream: Id,
-    ) -> Result<(), crate::conn::Error> {
-        let h3 = self.h3.h3_mut();
-        let (retired, result) = match h3.queues.discard(stream) {
-            Ok(retired) => (retired, Ok(())),
-            Err((error, retired)) => (retired, Err(error)),
-        };
-        Projection::new(life, handle).discarded(retired, stream, stream::send::admit::Cause::Reset);
-        result
-    }
-
     pub(in crate::manifold::server) fn flush_h3<
         const ID: u8,
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>
@@ -338,7 +314,7 @@ impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: owners::
     /// Retires this session's roots; the runtime-wide task budget is not observable here.
     pub(in crate::manifold::server) fn cancel_owned<const ID: u8, O>(
         self,
-        mut app: pin::Pin<&mut A>,
+        app: pin::Pin<&mut A>,
         life: &mut O,
         handle: id::Handle<id::Driver<'d>, ID>,
     ) -> audit::Snapshot
@@ -353,24 +329,7 @@ impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: owners::
             deadline,
         } = self;
         let closed = owners::Projection::new(life, handle).close(h3);
-        let snapshot = requests.drain_owned(|id, drained, ledger| {
-            let flow = exchange::Id::new(handle, id.stream_id());
-            match drained {
-                Drained::Task(task) => {
-                    drop(server::task::cancel(task, app.as_mut(), life, flow));
-                }
-                Drained::Exchange { pending } => {
-                    if let Some(pending) = pending
-                        && let credit::Discard::Rejected { release, error } =
-                            pending.try_discard(ledger, life.body(flow))
-                    {
-                        life.diagnostic(&error);
-                        release.discard(life.body(flow));
-                    }
-                }
-            }
-            flow.retire(life, life::Outcome::Cancelled);
-        });
+        let snapshot = requests.drain_owned(app, life, handle);
         let owners = usize::from(!snapshot.is_zero(REQUEST_ROOTS));
         let snapshot = closed.apply(
             snapshot
@@ -425,36 +384,18 @@ impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: owners::
     ) {
         let stream = id.stream_id();
         let finished = self.requests.try_finish(
-            id,
-            |phase| {
-                if phase != Phase::Stopped {
-                    life.observe(life::Event::InputFinished(exchange::Id::new(
-                        handle, stream,
-                    )));
-                }
-                life.body(exchange::Id::new(handle, stream))
-            },
-            |done| {
-                if let Err(error) = E::transition(
-                    &mut self.deadline,
-                    id,
-                    timeline::Transition::ResponseReady,
-                    now,
-                ) {
-                    let code = deadline::code(error);
-                    manifold::close_connection_scoped(quic, code);
-                    return Err(Ok(code));
-                }
-                finish::accept::<A, O::Retention>(&mut self.h3, app, id, done)
-            },
+            id, &mut self.h3, app, life, handle, &mut self.deadline, quic, now,
         );
         match finished {
             Ok(Termination::Completed(Ok(()))) => {}
             Ok(Termination::Completed(Err(error))) => {
-                let code = error.unwrap_or_else(|cause| failure::response(life, handle, id, cause));
+                let code = match error {
+                    Ok(code) => code,
+                    Err(cause) => failure::response(life, handle, id, cause),
+                };
                 owners::Projection::new(life, handle).reset(quic, id.target(), code);
                 let retired =
-                    finish::removed(&mut self.h3, now.at(&mut self.deadline), quic, id, false);
+                    finish::removed(&mut self.h3, &mut self.deadline, now, quic, id, false);
                 exchange::Id::new(handle, stream).retire(life, life::Outcome::Rejected);
                 if let Err(error) = retired {
                     manifold::close_connection_scoped(quic, error.code());
@@ -463,7 +404,7 @@ impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: owners::
             Ok(Termination::InputFinished | Termination::Deferred | Termination::Retained) => {}
             Ok(Termination::Cancelled) => {
                 let retired =
-                    finish::removed(&mut self.h3, now.at(&mut self.deadline), quic, id, false);
+                    finish::removed(&mut self.h3, &mut self.deadline, now, quic, id, false);
                 exchange::Id::new(handle, stream).retire(life, life::Outcome::Cancelled);
                 if let Err(error) = retired {
                     manifold::close_connection_scoped(quic, error.code());
@@ -471,7 +412,7 @@ impl<'d, A: app::Runtime<'d>, L: rotation::Policy<'d>, E: State<'d>, M: owners::
             }
             Ok(Termination::Removed) => {
                 if let Err(error) =
-                    finish::removed(&mut self.h3, now.at(&mut self.deadline), quic, id, false)
+                    finish::removed(&mut self.h3, &mut self.deadline, now, quic, id, false)
                 {
                     manifold::close_connection_scoped(quic, error.code());
                 }

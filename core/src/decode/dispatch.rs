@@ -1,8 +1,37 @@
 use core::convert::Infallible;
 
 use dope_core::driver::schedule::sequence;
+use sark_http::{
+    field::metadata::section::storage::Bytes,
+    method::Method,
+    payload::response::dispatch,
+};
 
-use crate::{body, route};
+use crate::{body, manifold, request::{self, raw::{self, Projection}}, route};
+
+pub trait Destination<'d>: Sized {
+    type Output;
+    type Failure;
+
+    fn admit<Q: route::Schema, G: route::guard::Guard<A>, A>(
+        self,
+        raw: raw::Parsed<request::Head<Bytes, Q::Frame>, Q>,
+        method: &Method,
+        app: &A,
+    ) -> core::ops::ControlFlow<
+        Result<Self::Output, Self::Failure>,
+        raw::Parsed<request::Head<Bytes, Q::Frame>, Q>,
+    >;
+
+    fn dispatch<R, A>(
+        self,
+        head: <<R::Request as route::Schema>::Head as Projection<R::Request>>::Data<Bytes>,
+        body: <<R::Request as route::Schema>::Body as body::Policy>::Received<'d>,
+        app: &A,
+    ) -> Result<Self::Output, Self::Failure>
+    where
+        R: manifold::Route<A, Kind = dispatch::Sync, Stream<'d> = dispatch::Never>;
+}
 
 #[derive(Debug)]
 pub enum Error<E, B, I> {

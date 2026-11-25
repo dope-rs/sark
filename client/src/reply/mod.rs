@@ -1,8 +1,6 @@
-use std::ops::ControlFlow;
-
 use o3::buffer::{
     resident,
-    segments::{Count, Item},
+    segments::Count,
     storage,
 };
 use sark_http::{h1::head::response::Coding, payload::response::status};
@@ -15,7 +13,7 @@ pub mod decode;
 pub mod detach;
 mod plan;
 
-use detach::{Error, Part, copies::Copies};
+use detach::{Error, Part};
 use plan::{Mode, Plan};
 
 /// A filtered borrowed view over retained incoming response fields.
@@ -44,7 +42,7 @@ impl<'a, S: AsRef<[u8]>> Headers<'a, S> {
 pub struct Scoped<'a, 'd> {
     status: status::Code,
     coding: Option<Coding>,
-    headers: response::Fields<resident::Shared<'d>>,
+    pub(crate) headers: response::Fields<resident::Shared<'d>>,
     trailers: Option<response::Fields<resident::Shared<'d>>>,
     body: body::Scoped<'a, 'd>,
 }
@@ -82,40 +80,53 @@ impl<'a, 'd> Scoped<'a, 'd> {
         let segments = plan.segments();
         let target =
             body::Vacant::try_new(segments).map_err(|cause| Error::Metadata { segments, cause })?;
-        let copies = plan.allocate()?;
-        self.detach(copies, |mut source, copies| {
-            Ok(match target {
-                body::Vacant::Empty => body::Retained::Empty,
-                body::Vacant::One => {
-                    let Some(owner) = source.pop() else {
-                        return Err(Error::BodyCount {
-                            expected: Count::ONE,
-                            actual: Count::EMPTY,
-                        });
-                    };
+        let mut copies = plan.allocate()?;
+        let target = target;
+        let headers = self.headers.try_retain(&mut copies, Part::Headers)?;
+        let mut source = self.body;
+        let body = match target {
+            body::Vacant::Empty => body::Retained::Empty,
+            body::Vacant::One => {
+                let Some(owner) = source.pop() else {
+                    return Err(Error::BodyCount {
+                        expected: Count::ONE,
+                        actual: Count::EMPTY,
+                    });
+                };
+                let owner = copies.try_retain(owner, Part::Body)?;
+                let Ok(owner) = storage::NonEmpty::try_new(owner) else {
+                    return Err(Error::BodyCount {
+                        expected: Count::ONE,
+                        actual: Count::EMPTY,
+                    });
+                };
+                body::Retained::One(owner)
+            }
+            body::Vacant::Many(mut chain) => {
+                while let Some(owner) = source.pop() {
                     let owner = copies.try_retain(owner, Part::Body)?;
-                    let ControlFlow::Continue(owner) = Item::new(owner) else {
-                        return Err(Error::BodyCount {
-                            expected: Count::ONE,
-                            actual: Count::EMPTY,
+                    let segment = chain.count();
+                    if let Err(rejected) = chain.try_push(owner) {
+                        return Err(Error::MetadataCommit {
+                            segment,
+                            cause: rejected.discard(),
                         });
-                    };
-                    body::Retained::One(owner)
-                }
-                body::Vacant::Many(mut chain) => {
-                    while let Some(owner) = source.pop() {
-                        let owner = copies.try_retain(owner, Part::Body)?;
-                        let segment = chain.count();
-                        if let Err(rejected) = chain.try_push(owner) {
-                            return Err(Error::MetadataCommit {
-                                segment,
-                                cause: rejected.discard(),
-                            });
-                        }
                     }
-                    chain.into_shape()
                 }
-            })
+                chain.into_shape()
+            }
+        };
+        drop(source);
+        let trailers = match self.trailers {
+            Some(fields) => Some(fields.try_retain(&mut copies, Part::Trailers)?),
+            None => None,
+        };
+        Ok(Response {
+            status: self.status,
+            headers,
+            trailers,
+            body,
+            omitted: self.coding.is_none(),
         })
     }
 
@@ -128,26 +139,19 @@ impl<'a, 'd> Scoped<'a, 'd> {
         } else {
             Mode::Copy
         };
-        let copies = Plan::try_new(&mut self, mode)?.allocate()?;
-        self.detach(copies, |mut source, copies| {
-            if mode == Mode::Copy {
-                copies.flatten(source)
-            } else {
-                match source.pop() {
-                    Some(owner) => copies.try_retain(owner, Part::Body),
-                    None => Ok(storage::Shared::new()),
-                }
-            }
-        })
-    }
-
-    fn detach<B>(
-        self,
-        mut copies: Copies,
-        build: impl FnOnce(body::Scoped<'a, 'd>, &mut Copies) -> Result<B, Error>,
-    ) -> Result<Response<B>, Error> {
+        let mut copies = Plan::try_new(&mut self, mode)?.allocate()?;
         let headers = self.headers.try_retain(&mut copies, Part::Headers)?;
-        let body = build(self.body, &mut copies)?;
+        let mut source = self.body;
+        let body = if mode == Mode::Copy {
+            copies.flatten(source)?
+        } else {
+            let body = match source.pop() {
+                Some(owner) => copies.try_retain(owner, Part::Body)?,
+                None => storage::Shared::new(),
+            };
+            drop(source);
+            body
+        };
         let trailers = match self.trailers {
             Some(fields) => Some(fields.try_retain(&mut copies, Part::Trailers)?),
             None => None,

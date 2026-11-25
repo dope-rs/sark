@@ -10,8 +10,3 @@ pub mod app;
 pub mod client;
 pub mod server;
 
-pub fn recover(
-    failure: dope::core::driver::life::recovery::Recovery<'_, '_>,
-) -> std::convert::Infallible {
-    failure.abort()
-}

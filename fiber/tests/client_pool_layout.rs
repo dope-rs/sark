@@ -1,6 +1,6 @@
 use dope::core::driver::route::KeyTag;
 use dope_fiber::reply::layout;
-use sark_fiber::client::{
+use sark_client::{
     channel::{Plan, Topology},
     config::{Config, Error},
 };

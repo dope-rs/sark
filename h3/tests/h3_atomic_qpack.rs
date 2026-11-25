@@ -203,10 +203,10 @@ fn dynamic_batch_decodes() {
         )
         .expect("fixed atomic QPACK scenario must succeed");
     let done =
-        replies::Data::try_new(WritePayload::Owned(body)).map(|body| prepared.complete(body));
+        replies::Data::try_new(WritePayload::Owned(body)).map(|body| (prepared, body));
     assert!(done.is_ok(), "fixture body fits one DATA frame");
-    if let Ok(batch) = done {
-        let charge = batch.commit().expect("dynamic batch must commit");
+    if let Ok((prepared, body)) = done {
+        let charge = prepared.commit(Some(body), Boundary::End).expect("dynamic batch must commit");
         assert_eq!(charge, sender.retained(Id::ZERO).expect("response owners"));
 
         let qpack = sender

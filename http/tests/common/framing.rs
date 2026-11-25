@@ -65,7 +65,7 @@ fn try_admit(scan: Fields, method: &[u8], target: &[u8]) -> Result<Admission, Fa
     let target = target::Target::parse(method, target)
         .map_err(|error| Failure::Semantic(Semantic::Authority(error)))?;
     let plan = scan
-        .admit_target(target, b"HTTP/1.1", target::Policy::Require)
+        .admit_target(target, Version::Eleven, target::Policy::Require)
         .map_err(Failure::Semantic)?;
     scan.transition(Method::from_bytes(method), Version::Eleven)
         .map_err(Failure::Semantic)?;
@@ -125,6 +125,6 @@ pub fn try_scan(headers: &[Entry<'_>]) -> Result<Fields, head::Error> {
 pub fn try_body(fields: Fields, policy: target::Policy) -> Result<RequestBody, Semantic> {
     let target = target::Target::parse(b"GET", b"/").map_err(Semantic::Authority)?;
     fields
-        .admit_target(target, b"HTTP/1.1", policy)
+        .admit_target(target, Version::Eleven, policy)
         .map(|admit| admit.body())
 }

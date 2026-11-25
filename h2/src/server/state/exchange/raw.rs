@@ -1,9 +1,9 @@
-use o3::buffer::{resident, segments};
+use o3::buffer::resident;
 use sark_core::{
-    body::{Error, credit},
+    body::{Error, Policy, credit, receive::raw::Receive},
     decode::{
         request,
-        state::{self, body},
+        state::body,
     },
 };
 
@@ -12,52 +12,109 @@ use crate::{
     server::{
         self, payload,
         payload::Buffer,
-        state::exchange::{self, Input, Pending, Rejected},
+        state::exchange::{Data, Input, Accepted, Receiving, Rejected},
     },
 };
 
 /// An exact carrier's routed request and the exclusive account it charges.
-pub(crate) struct Route<'a, 'c, 'd, P, F, O>
+pub(crate) struct Route<'a, 'c, F, O>
 where
-    P: request::Prepared,
-    F: state::Family<P>,
     O: credit::Origin,
 {
-    route: &'a mut exchange::Routed<'d, P, F>,
+    route: &'a mut request::Guarded<F>,
     ledger: &'a mut credit::raw::Ledger<'c, O>,
 }
 
-impl<'a, 'c, 'd, P, F, O> Route<'a, 'c, 'd, P, F, O>
+impl<'a, 'c, F, O> Route<'a, 'c, F, O>
 where
-    P: request::Prepared,
-    F: state::Family<P>,
     O: credit::Origin,
 {
     /// # Safety
     /// The selected Book must exclusively own this request and this ledger's
     /// account throughout every contained buffer's charged lifetime.
     pub(crate) unsafe fn new(
-        route: &'a mut exchange::Routed<'d, P, F>,
+        route: &'a mut request::Guarded<F>,
         ledger: &'a mut credit::raw::Ledger<'c, O>,
     ) -> Self {
         Self { route, ledger }
     }
 
-    pub(crate) fn try_push<E: credit::Evidence>(
+    pub(crate) fn try_push<'d, E: credit::Evidence>(
         self,
         evidence: E,
         data: event::DataPayload<resident::Shared<'d>>,
         limits: server::Config,
-    ) -> payload::Push<event::DataPayload<resident::Shared<'d>>> {
-        state::Flow::each(
-            self.route.request.state_mut(),
-            Push {
-                ledger: self.ledger,
-                evidence,
-                data,
-                limits,
-            },
-        )
+    ) -> payload::Push<event::DataPayload<resident::Shared<'d>>>
+    where F: body::Flow<Accepted<'d>>,
+    {
+        body::Flow::inspect(self.route.state_mut(), Push { ledger: self.ledger, evidence, data, limits })
+    }
+}
+
+/// # Safety
+/// The selected carrier owns this state and its issuing account.
+pub(in crate::server) unsafe fn push_buffered<'d, T, E: credit::Evidence, O: credit::Origin>(
+    request: &mut T, ledger: &mut credit::raw::Ledger<'_, O>, evidence: E,
+    data: Data<'d>, limits: server::Config,
+) -> payload::Push<Data<'d>>
+where T: body::Flow<Receiving<'d>>,
+{
+    body::Flow::inspect(request, Push { ledger, evidence, data, limits })
+}
+
+struct Push<'a, 'c, 'd, E, O: credit::Origin> {
+    ledger: &'a mut credit::raw::Ledger<'c, O>,
+    evidence: E,
+    data: Data<'d>,
+    limits: server::Config,
+}
+
+impl<'d, E: credit::Evidence, O: credit::Origin> Push<'_, '_, 'd, E, O> {
+    fn sync<P: Policy>(self, body: &mut P::Receiving<'d, Data<'d>>) -> payload::Push<Data<'d>> {
+        let request = self.limits.request(<P::Receiving<'d, Data<'d>> as Receive<'d, Data<'d>>>::max_body(body));
+        // SAFETY: the entry and ledger are borrowed from their original carrier.
+        payload::classify(unsafe { Receive::try_push(body, self.ledger, self.evidence, self.data, request, self.limits.connection()) })
+    }
+
+    fn buffered(self, body: &mut Buffer<'d>) -> payload::Push<Data<'d>> {
+        // SAFETY: the entry and ledger are borrowed from their original carrier.
+        let mut body = unsafe { payload::raw::Loan::new(body, self.ledger) };
+        let request = self.limits.request(body.max_body());
+        body.try_push(self.ledger, self.evidence, self.data, request, self.limits.connection())
+    }
+}
+
+impl<'d, E: credit::Evidence, O: credit::Origin> body::Inspect<Accepted<'d>> for Push<'_, '_, 'd, E, O> {
+    type Output = payload::Push<Data<'d>>;
+    fn apply<P: Policy>(self, value: body::Mut<'_, Accepted<'d>, P>) -> Self::Output {
+        match value {
+            body::Mut::SyncOpen(buffer) => self.sync::<P>(buffer),
+            body::Mut::TaskOpen(buffer) | body::Mut::UnsupportedOpen(buffer) => self.buffered(buffer),
+            body::Mut::DuplexOpen(chain) => {
+                drop(self.evidence);
+                match self.data.try_append(chain) {
+                    Ok(()) => payload::Push::Accepted,
+                    Err(failure) => { let (input, error) = failure.into_parts(); payload::Push::Rejected { input, error: payload::Error::Segments(error) } }
+                }
+            }
+            body::Mut::SyncFinished(_) | body::Mut::TaskFinished(_) | body::Mut::UnsupportedFinished(_) | body::Mut::DuplexFinished(_) => {
+                drop(self.evidence);
+                payload::Push::Rejected { input: self.data, error: payload::Error::Body(Error::InputFinished) }
+            }
+        }
+    }
+}
+
+impl<'d, E: credit::Evidence, O: credit::Origin> body::Inspect<Receiving<'d>> for Push<'_, '_, 'd, E, O> {
+    type Output = payload::Push<Data<'d>>;
+    fn apply<P: Policy>(self, value: body::Mut<'_, Receiving<'d>, P>) -> Self::Output {
+        match value {
+            body::Mut::SyncOpen(buffer) => self.sync::<P>(buffer),
+            body::Mut::TaskOpen(buffer) => self.buffered(buffer),
+            body::Mut::SyncFinished(never) | body::Mut::TaskFinished(never)
+            | body::Mut::DuplexOpen(never) | body::Mut::DuplexFinished(never)
+            | body::Mut::UnsupportedOpen(never) | body::Mut::UnsupportedFinished(never) => match *never {},
+        }
     }
 }
 
@@ -92,40 +149,33 @@ impl<'a, 'c, T, O: credit::Origin> Closing<'a, 'c, T, O> {
 }
 
 /// A routed request consumed under its selected Book's original account.
-pub(crate) struct Routed<'a, 'c, 'd, P, F, O>
+pub(crate) struct Routed<'a, 'c, F, O>
 where
-    P: request::Prepared,
-    F: state::Family<P>,
     O: credit::Origin,
 {
-    route: exchange::Routed<'d, P, F>,
+    route: request::Guarded<F>,
     ledger: &'a mut credit::raw::Ledger<'c, O>,
 }
 
-impl<'a, 'c, 'd, P, F, O> Routed<'a, 'c, 'd, P, F, O>
+impl<'a, 'c, F, O> Routed<'a, 'c, F, O>
 where
-    P: request::Prepared,
-    F: state::Family<P>,
     O: credit::Origin,
 {
     /// # Safety
     /// The selected Book must have exclusively retained this request and this
     /// ledger's account throughout every contained buffer's charged lifetime.
     pub(crate) unsafe fn new(
-        route: exchange::Routed<'d, P, F>,
+        route: request::Guarded<F>,
         ledger: &'a mut credit::raw::Ledger<'c, O>,
     ) -> Self {
         Self { route, ledger }
     }
 
-    pub(crate) fn discard<E: credit::Evidence>(self, evidence: E) -> Result<(), payload::Error> {
-        self.route.into_state().fold(|request| {
-            Closing {
-                request,
-                ledger: self.ledger,
-            }
-            .discard::<Pending<'d>, _>(evidence)
-        })
+    pub(crate) fn discard<'d, E: credit::Evidence>(self, evidence: E) -> Result<(), payload::Error>
+    where F: body::Flow<Accepted<'d>>,
+    {
+        let request = self.route.into_state();
+        Closing { request, ledger: self.ledger }.discard::<Accepted<'d>, _>(evidence)
     }
 }
 
@@ -142,132 +192,29 @@ where
 {
     type Output = Result<(), payload::Error>;
 
-    fn apply(self, value: body::Value<F>) -> Self::Output {
+    fn apply<P: Policy>(self, value: body::Value<F, P>) -> Self::Output {
         let Self { ledger, evidence } = self;
-        let body: Buffer<'d> = match value {
-            body::Value::SyncOpen(body) | body::Value::TaskOpen(body) => body.into(),
-            body::Value::UnsupportedOpen(body) => body.into(),
-            body::Value::SyncFinished(body)
-            | body::Value::TaskFinished(body)
-            | body::Value::UnsupportedFinished(body) => body.into(),
-            body::Value::DuplexOpen(body) | body::Value::DuplexFinished(body) => {
-                drop(body);
-                return Ok(());
-            }
+        let release = match value {
+            body::Value::SyncOpen(body) => <P::Receiving<'d, Data<'d>> as Receive<'d, Data<'d>>>::into_release(F::sync_open::<P>(body)),
+            body::Value::SyncFinished(body) => <P::Receiving<'d, Data<'d>> as Receive<'d, Data<'d>>>::into_release(F::sync_done::<P>(body)),
+            body::Value::TaskOpen(body) => { let body: Buffer<'d> = body.into(); body.inner.into_release() },
+            body::Value::TaskFinished(body) => { let body: Buffer<'d> = body.into(); body.inner.into_release() },
+            body::Value::UnsupportedOpen(body) => { let body: Buffer<'d> = body.into(); body.inner.into_release() },
+            body::Value::UnsupportedFinished(body) => { let body: Buffer<'d> = body.into(); body.inner.into_release() },
+            body::Value::DuplexOpen(body) | body::Value::DuplexFinished(body) => { drop(body); return Ok(()); }
         };
-        // SAFETY: Closing's selected-carrier invariant covers this sole body.
-        unsafe { ledger.bind(body) }.discard(ledger, evidence)
-    }
-}
-
-struct Push<'a, 'c, 'd, E, O: credit::Origin> {
-    ledger: &'a mut credit::raw::Ledger<'c, O>,
-    evidence: E,
-    data: event::DataPayload<resident::Shared<'d>>,
-    limits: server::Config,
-}
-
-impl<'d, E: credit::Evidence, O: credit::Origin> Push<'_, '_, 'd, E, O> {
-    fn body(
-        self,
-        body: &mut Buffer<'d>,
-    ) -> payload::Push<event::DataPayload<resident::Shared<'d>>> {
-        let Self {
-            ledger,
-            evidence,
-            data,
-            limits,
-        } = self;
-        // SAFETY: Route retains this exact request and its selected Book account;
-        // Each lends the existing body without moving or rebuilding the Family.
-        let mut body = unsafe { payload::raw::Loan::new(body, ledger) };
-        let request = limits.request(body.max_body());
-        body.try_push(ledger, evidence, data, request, limits.connection())
+        // SAFETY: Closing's selected-carrier invariant covers this release.
+        let release = unsafe { ledger.bind(release) };
+        payload::discard(release, ledger, evidence)
     }
 
-    fn duplex(
-        self,
-        body: &mut Option<segments::Chain<resident::Shared<'d>>>,
-    ) -> payload::Push<event::DataPayload<resident::Shared<'d>>> {
-        drop(self.evidence);
-        match self.data.try_append(body) {
-            Ok(()) => payload::Push::Accepted,
-            Err(rejected) => {
-                let (input, error) = rejected.into_parts();
-                payload::Push::Rejected {
-                    input,
-                    error: payload::Error::Segments(error),
-                }
-            }
-        }
-    }
-
-    fn reject(self) -> payload::Push<event::DataPayload<resident::Shared<'d>>> {
-        drop(self.evidence);
-        payload::Push::Rejected {
-            input: self.data,
-            error: payload::Error::Body(Error::InputFinished),
-        }
-    }
-}
-
-impl<'d, P, E, O> state::Each<P, Pending<'d>> for Push<'_, '_, 'd, E, O>
-where
-    E: credit::Evidence,
-    O: credit::Origin,
-{
-    type Output<'a> = payload::Push<event::DataPayload<resident::Shared<'d>>>;
-
-    fn sync_open<'a, S: state::Slot<P>>(self, _: &S, body: &'a mut Buffer<'d>) -> Self::Output<'a> {
-        self.body(body)
-    }
-
-    fn sync_done<'a, S: state::Slot<P>>(self, _: &S, _: &'a mut Buffer<'d>) -> Self::Output<'a> {
-        self.reject()
-    }
-
-    fn task_open<'a, S: state::Slot<P>>(self, _: &S, body: &'a mut Buffer<'d>) -> Self::Output<'a> {
-        self.body(body)
-    }
-
-    fn task_done<'a, S: state::Slot<P>>(self, _: &S, _: &'a mut Buffer<'d>) -> Self::Output<'a> {
-        self.reject()
-    }
-
-    fn duplex_open<'a, S: state::Slot<P>>(
-        self,
-        _: &S,
-        body: &'a mut Option<segments::Chain<resident::Shared<'d>>>,
-    ) -> Self::Output<'a> {
-        self.duplex(body)
-    }
-
-    fn duplex_done<'a, S: state::Slot<P>>(
-        self,
-        _: &S,
-        _: &'a mut Option<segments::Chain<resident::Shared<'d>>>,
-    ) -> Self::Output<'a> {
-        self.reject()
-    }
-
-    fn reject_open<'a, S: state::Slot<P>>(
-        self,
-        _: &S,
-        body: &'a mut Buffer<'d>,
-    ) -> Self::Output<'a> {
-        self.body(body)
-    }
-
-    fn reject_done<'a, S: state::Slot<P>>(self, _: &S, _: &'a mut Buffer<'d>) -> Self::Output<'a> {
-        self.reject()
-    }
 }
 
 // SAFETY: the rejection keeps exactly one unchanged Buffer or an uncharged duplex
 // marker. Delegating the body binding preserves storage and every obligation.
-unsafe impl<'d, O: credit::Origin> credit::raw::Bind for Rejected<'d, O> {
+unsafe impl<O: credit::Origin> credit::raw::Bind for Rejected<O> {
     type Origin = O;
-    type Bound<Q: credit::Origin> = Rejected<'d, Q>;
+    type Bound<Q: credit::Origin> = Rejected<Q>;
 
     unsafe fn bind<Q: credit::Origin>(self, origin: Q) -> Self::Bound<Q> {
         match self {

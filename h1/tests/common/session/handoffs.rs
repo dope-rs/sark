@@ -1,41 +1,23 @@
-use std::{cell::Cell, convert, pin::Pin};
+use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, pin::Pin};
 
-use super::Frame;
-use conn::write;
 use dope::{
-    core::{
-        driver::{
-            self,
-            route::{self, KeyTag},
-            schedule::clock,
-            settings,
-            settings::{claim, errors},
-        },
-        random,
-    },
+    core::{driver::{self, route}, random},
     manifold::{
-        app::{env::Bundle, receive},
-        network::listener::{
-            conn, handler,
-            handler::{Application, PostDrain, failures, retire, send},
-            topology::factory,
+        app::receive,
+        network::{
+            connection::egress::exec,
+            listener::{
+                conn, handler,
+                handler::{Application, PostDrain, failures, retire, send},
+            },
+            wire::Identity,
         },
-        timing::Throughput,
-    },
-    net::{
-        link::egress::data,
-        tcp,
-        wire::{Identity, domain, domain::Local},
     },
 };
 use dope_test::harness::signals::Gate;
 use o3::buffer::{bytes::TryRetain, resident::bound, storage};
-use sark_h1::{
-    pump,
-    server::payload,
-    session, switch,
-    wire::{head, output},
-};
+use sark_core::manifold::{Bytes, Content};
+use sark_h1::switch::{self, Engine as _};
 use sark_http::{h1::switch::Kind, payload::fixed};
 
 const SWITCH_LEN: usize = 1024 * 1024;
@@ -46,13 +28,15 @@ pub struct Staged {
     tail: Option<storage::Shared>,
 }
 
+type Native<'a, 'w, 'd: 'w, ID: route::Identity> =
+    conn::Ctx<'a, 'w, 'd, ID, Identity, Content<'d>, (), exec::Guaranteed<bound::Unbounded>>;
+
 pub struct App<'a> {
     pub sent: Gate,
     pub moved: Gate,
     pub closed: Gate,
     pub raw: &'a Cell<Vec<u8>>,
     pub owner: &'a Cell<Option<u8>>,
-    pub rejected: &'a Cell<Option<pump::Reject>>,
 }
 
 impl App<'_> {
@@ -66,38 +50,34 @@ impl App<'_> {
 }
 
 impl<'observe: 'd, 'd, ID: route::Identity> Application<'d, ID> for App<'observe> {
-    type Conn = session::Conn<'d, (), convert::Infallible, switch::Enabled<Staged>>;
-    type Build = convert::Infallible;
+    type Conn = switch::Enabled<Staged>;
+    type Build = Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
     type Retirement = retire::Close;
-    type Egress = data::Bound<payload::Owner<'d>, bound::Unbounded>;
+    type Egress = Content<'d>;
+    type EgressTag = ();
+    type EgressMode = exec::Guaranteed<bound::Unbounded>;
     type Input = receive::Gated;
     type Send = send::Silent;
 
     fn connection(self: Pin<&Self>, _: &random::Seed) -> Result<Self::Conn, Self::Build> {
-        Ok(session::Conn::default())
+        Ok(switch::Enabled::default())
     }
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn is_blocked(
         self: Pin<&Self>,
-        conn: conn::Ref<'_, '_, '_, '_, 'd, ID, Identity, Self::Conn, Self::Egress>,
+        state: &Self::Conn,
+        _: conn::Ref<'_, '_, 'd, ID, Identity>,
     ) -> bool {
-        matches!(conn.state().mode(), switch::Mode::Switching(_))
+        matches!(state.mode(), switch::Mode::Switching(_))
     }
 
-    fn close<'e>(
-        self: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn, Self::Egress>,
-    ) {
+    fn close(self: Pin<&mut Self>, _: &mut Self::Conn, _: conn::Id<'d, ID>) {
         self.get_mut().closed.hit();
     }
 }
@@ -105,16 +85,16 @@ impl<'observe: 'd, 'd, ID: route::Identity> Application<'d, ID> for App<'observe
 impl<'observe: 'd, 'd, ID: route::Identity> handler::Gated<'d, ID> for App<'observe> {
     fn send_drained(
         self: Pin<&mut Self>,
-        mut conn: conn::Drained<'_, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn, Self::Egress>,
-    ) -> handler::PostDrain {
+        state: &mut Self::Conn,
+        _: conn::Drained<'_, '_, 'd, ID, Identity>,
+    ) -> PostDrain {
         let this = self.get_mut();
-        if let Some((staged, input)) = session::Conn::finish_switch(&mut conn) {
-            assert!(input.is_none(), "affine tail stayed out of HTTP input");
+        if let Some(staged) = state.commit() {
             if let Some(tail) = staged.tail.take() {
                 this.absorb_raw(tail.as_slice());
             }
             this.owner.set(Some(staged.owner));
-            assert_eq!(conn.state().mode(), switch::Mode::Raw(Kind::Connect));
+            assert_eq!(state.mode(), switch::Mode::Raw(Kind::Connect));
             this.moved.hit();
         }
         PostDrain::Idle
@@ -122,119 +102,39 @@ impl<'observe: 'd, 'd, ID: route::Identity> handler::Gated<'d, ID> for App<'obse
 }
 
 impl<'observe: 'd, 'd, ID: route::Identity> handler::Borrowed<'d, ID> for App<'observe> {
-    fn chunk<'e, R: TryRetain>(
+    fn chunk<R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn, Self::Egress>,
+        state: &mut Self::Conn,
+        mut native: Native<'_, '_, 'd, ID>,
         chunk: R,
         driver: &mut driver::Context<'_, 'd>,
     ) -> receive::Outcome {
         let this = self.get_mut();
-        if let Ok(raw) = conn.state().raw() {
+        if let Ok(raw) = state.raw() {
             assert_eq!(raw.owner, 7);
             this.absorb_raw(chunk.as_ref());
-            conn.close_after();
+            native.close_after();
             return receive::Outcome::Continue;
         }
-        let http = conn.state_mut();
-        let bytes = match http.preflight(chunk.as_ref()) {
-            pump::Preflight::Drive => chunk.as_ref(),
-            pump::Preflight::Resume => &[][..],
-            pump::Preflight::Settled | pump::Preflight::Finished => {
-                return receive::Outcome::Continue;
-            }
-            pump::Preflight::Rejected(error) => {
-                this.rejected.set(Some(error));
-                return receive::Outcome::CloseAfter;
-            }
-        };
-
-        let mut native_slot = std::mem::MaybeUninit::uninit();
-        let mut native = conn
-            .try_output(driver, &mut native_slot)
-            .expect("switch output admission");
-        let receipt = {
-            let (http, writer) = native.get_mut().parts();
-            let mut disp = Frame {
-                next: Some(session::Outcome::Switch {
-                    next: switch::Transition::new(
-                        Kind::Connect,
-                        Staged {
-                            owner: 7,
-                            tail: None,
-                        },
-                    ),
-                    buffered: session::Buffered::new(1),
-                    response: output::Switch::Static(fixed::Body::new(&SWITCH_BYTES)),
-                }),
-                ..Frame::default()
-            };
-            http.drive(Pin::new(&mut disp), bytes, writer)
-        };
-        assert!(matches!(receipt.connection, head::Connection::KeepAlive));
-        assert!(
-            matches!(&receipt.state, Ok(pump::Egress::Static { .. })),
-            "switch must publish its exact static response owner"
+        assert_eq!(chunk.as_ref().first(), Some(&b'R'));
+        let length = chunk.as_ref().len();
+        let mut output = MaybeUninit::uninit();
+        let output = native.try_output(driver, &mut output).expect("native output");
+        state.try_stage(switch::Transition::new(
+            Kind::Connect,
+            Staged { owner: 7, tail: None },
+        )).ok().expect("HTTP transition");
+        let output = conn::write::Output::stage(
+            output,
+            Content::Left(Bytes::Fixed(fixed::Body::new(&SWITCH_BYTES))),
         );
-        let egress = receipt.state.expect("switch protocol state");
-        let result = payload::write::try_publish(native, egress.into_body(()), receipt.connection);
-        result
-            .map_err(|cause| match cause {
-                write::body::Failure::Payload(cause) => format!("payload: {cause:?}"),
-                write::body::Failure::Capacity(cause) => format!("capacity: {cause:?}"),
-                write::body::Failure::Mismatch(cause) => format!("mismatch: {cause:?}"),
-                write::body::Failure::Reserve(cause) => format!("reserve: {cause:?}"),
-                write::body::Failure::Bound { charge, maximum } => {
-                    format!("bound: {charge:?}, {maximum}")
-                }
-            })
-            .expect("switch output");
-        let pump::Tail::Handoff { range, .. } = receipt.tail else {
-            return receive::Outcome::Failed(receive::Failure::Contract);
-        };
-        let tail = chunk
-            .try_retain()
-            .expect("retain tail")
-            .project(range)
-            .map_err(o3::mem::Rejected::discard)
-            .expect("restrict tail");
-        let staged = conn
-            .state_mut()
-            .staged_mut()
-            .expect("switching before drain");
-        assert!(
-            staged.tail.replace(tail).is_none(),
-            "one affine switch tail"
-        );
+        conn::write::Output::try_publish(output, (), conn::write::End::Open)
+            .expect("native publication");
+        let tail = chunk.try_retain().expect("retain tail")
+            .project(1..length).map_err(o3::mem::Rejected::discard).expect("restrict tail");
+        let staged = state.staged_mut().expect("switching before drain");
+        assert!(staged.tail.replace(tail).is_none(), "one affine switch tail");
         this.sent.hit();
         receive::Outcome::Continue
-    }
-}
-
-impl settings::Resource for App<'_> {
-    fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        Ok(needs)
-    }
-}
-
-impl factory::ReceiveSpec for App<'_> {
-    type Input = receive::Gated;
-}
-
-impl factory::Direct<KeyTag<0>, Bundle<tcp::Tcp, Identity, Throughput>> for App<'_> {
-    type Application<'d>
-        = Self
-    where
-        Self: 'd;
-    type Error = convert::Infallible;
-    type Wire<'d>
-        = domain::Local<Identity>
-    where
-        Self: 'd;
-
-    fn build<'d>(self) -> Result<(Self, Self::Wire<'d>), Self::Error>
-    where
-        Self: 'd,
-    {
-        Ok((self, Local::new(Identity)))
     }
 }

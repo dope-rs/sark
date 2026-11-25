@@ -1,18 +1,11 @@
 use std::pin;
 
 use app::step;
-use dope::{
-    core::driver::{
-        self,
-        route::Identity,
-        schedule::{
-            app,
-            ready::{self, task},
-        },
-    },
-    manifold::network::listener::conn,
-    net::wire,
-};
+use dope::core::driver;
+use dope::core::driver::route::Identity;
+use dope::core::driver::schedule::{app, ready};
+use dope::core::driver::schedule::ready::task;
+use dope::manifold::network::listener::conn;
 use o3::buffer::resident::Shared;
 use sark_core::{
     body,
@@ -20,7 +13,7 @@ use sark_core::{
     life,
     life::Observer as _,
     manifold::{
-        schedule::{self, typed},
+        schedule,
         server::{Event, drain},
         stream::{Boundary, Message as _, Section},
         task::app::{Runtime, Turn},
@@ -42,12 +35,10 @@ use crate::{
     frame::numbers,
     server::{
         self, payload,
-        response::Handoff,
-        runtime::app::Fault,
         state,
         task::{
             app::{header::admit, *},
-            ingress::{Progress, Route, errors},
+            ingress::Progress,
             response, *,
         },
     },
@@ -56,92 +47,61 @@ use crate::{
 
 pub(in crate::server::task) struct Drive<
     'a,
-    'state,
     'd,
     ID: Identity + 'd,
     R,
     Q,
-    F = <R as sark_core::decode::Decode>::Plan,
 > where
     R: Runtime<'d, Target = Target<'d, ID>>,
-    F: section::rules::Policy,
 {
     pub(in crate::server::task) router: pin::Pin<&'a mut R>,
     pub(in crate::server::task) tasks: &'a mut registry::Table<'d, ID, R::Task>,
     pub(in crate::server::task) conn: conn::Id<'d, ID>,
     pub(in crate::server::task) parent: ready::Target<'d>,
     pub(in crate::server::task) index: &'a mut registry::Index,
-    pub(in crate::server::task) state: &'a mut Borrowed<'state, 'd, R, F>,
+    pub(in crate::server::task) state: &'a mut Book<'d, R>,
     pub(in crate::server::task) limits: server::Config,
     pub(in crate::server::task) mode: &'a mut Q,
 }
 
-impl<'a, 'state, 'd, ID: Identity + 'd, R, Q, F> Drive<'a, 'state, 'd, ID, R, Q, F>
+impl<'a, 'd, ID: Identity + 'd, R, Q> Drive<'a, 'd, ID, R, Q>
 where
     R: Runtime<'d, Target = Target<'d, ID>>,
-    F: section::rules::Policy,
     Q: state::Transitions<conn::Id<'d, ID>>,
 {
-    pub(super) fn head<A: service::Select<R, Fields = F>>(
+    pub(super) fn head<A: service::Select<'d, R, Fields = F>, F: section::rules::Policy>(
         mut self,
+        connection: &mut Connection<crate::ServerRole, F, Shared<'d>>,
         stream: stream::Key,
         head: RetainedHead<F::Block, Selected<F>, Option<block::Plan>>,
         boundary: Boundary,
         section: Section,
-        report: impl FnMut(conn::Id<'d, ID>, stream::Key, &dyn std::fmt::Debug),
+        report: &mut impl crate::server::app::Response<conn::Id<'d, ID>>,
     ) -> Result<(), Error>
     where
-        <R::Head as request::Head>::Start: admit::Begin<'d, R>,
-        Q::Retention: Handoff,
+        <R::Head as request::Head<'d>>::Start: admit::Begin<'d, R>,
     {
         let call = identify(self.conn, stream);
         if matches!(section, Section::Trailing) {
             if matches!(boundary, Boundary::End) {
-                match self.state.data().finish_route(stream, || {
-                    self.mode.observe(life::Event::InputFinished(call));
-                }) {
-                    Ok(Route::Finished) => return Ok(()),
-                    Ok(Route::Missing) => {}
-                    Err(error) => {
-                        self.reset(stream, error.code());
-                        return Ok(());
-                    }
-                }
-                if let Some(result) = self.state.try_finish(stream, || {
-                    self.mode.observe(life::Event::InputFinished(call));
-                }) {
-                    if let Err(error) = result {
-                        self.reset(stream, error.code());
-                    }
-                    return Ok(());
-                }
-                let mode = &mut *self.mode;
-                match self.state.data().finish(stream, move || {
-                    mode.observe(life::Event::InputFinished(call));
-                    mode.body(call)
-                }) {
+                match self.state.finish_input::<R, _>(call, self.mode) {
                     Ok(Progress::Request(input)) => {
                         // SAFETY: finish removed the buffered request from
                         // this Drive's exact incoming Book for immediate use.
-                        unsafe { response::raw::buffered(self, stream, input) }
+                        unsafe { response::raw::buffered(self, connection, stream, input) }
                     }
                     Ok(Progress::Streaming) => {
-                        let turn = self.state.data().build().drive_for(
-                            stream,
-                            body::DEFAULT_BUILD_STEP_BUDGET,
-                            self.mode.body(call),
-                        );
-                        self.build(turn);
+                        self.build_for(connection, stream);
                     }
                     Ok(Progress::Idle) => {}
-                    Err(error) => self.reset(stream, error.code()),
+                    Err(error) => self.reset(connection, stream, error.code()),
                 }
             }
             return Ok(());
         }
         self.mode.observe(life::Event::ExchangeOpened(call));
         let Ok(head) = head.try_request() else {
-            self.reset(stream, numbers::ErrorCode::ProtocolError);
+            self.reset(connection, stream, numbers::ErrorCode::ProtocolError);
             return Ok(());
         };
         let head = match A::try_head(self.router.as_ref().get_ref(), head) {
@@ -150,7 +110,7 @@ where
                 if matches!(boundary, Boundary::End) {
                     self.mode.observe(life::Event::InputFinished(call));
                 }
-                self.queue(stream, response::Response::Status(error.status()));
+                self.queue(connection, stream, response::Response::Status(error.status()));
                 return Ok(());
             }
         };
@@ -162,7 +122,7 @@ where
                     if matches!(boundary, Boundary::End) {
                         self.mode.observe(life::Event::InputFinished(call));
                     }
-                    self.reset(stream, payload::Error::Body(error).code());
+                    self.reset(connection, stream, payload::Error::Body(error).code());
                     return Ok(());
                 }
             };
@@ -170,22 +130,21 @@ where
         if matches!(boundary, Boundary::End) {
             self.mode.observe(life::Event::InputFinished(call));
         }
-        admit::Begin::begin(start, self, stream, report)
+        admit::Begin::begin(start, self, connection, stream, report)
     }
 
-    pub(super) fn connection(&mut self) -> &mut Connection<crate::ServerRole, F, Shared<'d>> {
-        self.state.connection
-    }
-
-    pub(super) fn can_resume(&mut self) -> bool
+    pub(super) fn can_resume<F: section::rules::Policy>(
+        &mut self,
+        connection: &mut Connection<crate::ServerRole, F, Shared<'d>>,
+    ) -> bool
     where
-        <R::Head as request::Head>::Start: turn::schedule::Schedule<'d, R>,
+        <R::Head as request::Head<'d>>::Start: turn::schedule::Schedule<'d, R>,
     {
-        !self.state.connection.output().is_empty()
-            || <R::Head as request::Head>::Start::is_ready(self.state)
+        !connection.output().is_empty()
+            || <R::Head as request::Head<'d>>::Start::is_ready(self.state, connection)
     }
 
-    pub(super) fn reborrow(&mut self) -> Drive<'_, 'state, 'd, ID, R, Q, F> {
+    pub(super) fn reborrow(&mut self) -> Drive<'_, 'd, ID, R, Q> {
         Drive {
             router: self.router.as_mut(),
             tasks: &mut *self.tasks,
@@ -200,28 +159,29 @@ where
 
     /// Drains one connection's ready tasks inside the current application turn,
     /// avoiding a second manifold round-trip for newly CPU-ready work.
-    pub(super) fn batch<A: service::Select<R, Fields = F>>(
+    pub(super) fn batch<A: service::Select<'d, R, Fields = F>, F: section::rules::Policy>(
         mut self,
+        connection: &mut Connection<crate::ServerRole, F, Shared<'d>>,
         work: app::Work<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
-        mut report: impl FnMut(conn::Id<'d, ID>, stream::Key, &dyn std::fmt::Debug),
+        report: &mut impl crate::server::app::Response<conn::Id<'d, ID>>,
     ) -> drain::Progress
     where
-        Q::Retention: Handoff,
     {
         use task::owner;
         let scope = owner::Scope::Exact(owner::Owner::from(self.conn));
         let mut done = false;
         let mut progress = drain::Progress::default();
         loop {
-            let handoff: handoffs::Completion<'_, '_, 'd, ID, R, Q, _, F> = handoffs::Completion {
+            let handoff: handoffs::Completion<'_, 'd, ID, R, Q, _, F> = handoffs::Completion {
                 tasks: &mut *self.tasks,
                 connection: self.conn,
                 task_index: &mut *self.index,
                 state: &mut *self.state,
+                carrier: &mut *connection,
                 limits: self.limits,
                 mode: &mut *self.mode,
-                report: &mut report,
+                report: &mut *report,
             };
             let turn = Runtime::drive(self.router.as_mut(), scope, work, driver, handoff);
             done |= matches!(&turn, Turn::Ready(..));
@@ -234,7 +194,7 @@ where
                     receipt.settle(flow)
                 }
                 Turn::Ready(Err(failure), receipt) => {
-                    self.reset(failure.0, failure.1);
+                    self.reset(connection, failure.0, failure.1);
                     receipt.settle(step::Flow::Yield)
                 }
                 Turn::PendingReady(receipt) => receipt.settle(step::Flow::Batch),
@@ -252,6 +212,7 @@ where
         }
         if done {
             self.state.pump::<true, _, _, _, A>(
+                connection,
                 self.router,
                 self.tasks,
                 self.index,
@@ -260,96 +221,126 @@ where
                 schedule::Egress::Unchanged,
                 work,
                 self.mode,
-                &mut report,
+                report,
             );
         }
         progress
     }
 
-    pub(in crate::server::task) fn queue(&mut self, stream: stream::Key, value: Reply<'d, R>) {
-        let next = self.state.activation(self.limits);
+    pub(in crate::server::task) fn queue<F: section::rules::Policy>(
+        &mut self,
+        connection: &mut Connection<crate::ServerRole, F, Shared<'d>>,
+        stream: stream::Key,
+        value: Resident<'d, R>,
+    ) {
+        let next = self.state.activation(connection, self.limits);
         match self
             .state
             .responses
-            .try_insert(stream, typed::Next::Control(value, next))
+            .try_insert(stream, value, schedule::Activation::control(next))
         {
             Ok(()) => state::Transitions::ready(self.mode, identify(self.conn, stream)),
-            Err(failure) => self.reject(failure),
+            Err(failure) => self.reject(connection, failure),
         }
     }
 
-    pub(in crate::server::task) fn reject(
+    pub(in crate::server::task) fn reject<F: section::rules::Policy>(
         &mut self,
-        failure: schedule::Insert<stream::Key, Next<'d, R>>,
+        connection: &mut Connection<crate::ServerRole, F, Shared<'d>>,
+        failure: schedule::Insert<stream::Key, Resident<'d, R>>,
     ) {
         let (stream, error) = rejected::<R>(failure);
-        self.reset(stream, error)
+        self.reset(connection, stream, error)
     }
 
-    pub(in crate::server::task) fn reset(
+    pub(in crate::server::task) fn reset<F: section::rules::Policy>(
         &mut self,
+        connection: &mut Connection<crate::ServerRole, F, Shared<'d>>,
         stream: stream::Key,
         error: numbers::ErrorCode,
     ) {
         let exchange = identify(self.conn, stream);
-        let (response, retired) = self.state.reset(exchange, error, self.mode.body(exchange));
-        if let Some(write) = retired {
-            release_retired(self.mode, self.conn, write, cause::Staging::Reset);
-        }
-        if let Some(response) = response {
-            response::discard(
-                response,
-                self.state.connection,
-                exchange,
-                self.mode,
-                cause::Staging::Reset,
-            );
-        }
-        if let Some((_, task, unreported)) = self.tasks.take_stream(self.index, stream) {
-            Runtime::cancel(self.router.as_mut(), task);
-            if unreported {
-                self.mode.observe(life::Event::TaskCancelled(exchange));
-            }
-        }
-        exchange.retire(self.mode, life::Outcome::Rejected);
+        let book = &mut *self.state;
+        let error = match book.incoming.entry(stream) {
+            Some(occupied) => match ingress::discard::<_, _, _, R, _>(
+                occupied, &mut book.build_ready, &mut book.admission_ready,
+                &mut book.body_credit, self.mode.body(exchange),
+            ) {
+                Ok(()) => error,
+                Err(error) => error.code(),
+            },
+            None => error,
+        };
+        reset_output(
+            self.router.as_mut(), self.tasks, self.index, self.conn,
+            connection, &mut book.responses,
+            self.mode, stream, error,
+        );
     }
 
-    pub(super) fn build(&mut self, turn: Built<'d, R::Build>) {
-        match turn {
-            body::BuildOutcome::Ready { key: stream, build } => {
-                response::raw::built(self.reborrow(), stream, build)
-            }
-            body::BuildOutcome::Failed { key: stream, error } => {
-                if let Some(observer) = self.mode.observer() {
-                    match &error {
-                        errors::Build::Step(cause) => observer.diagnostic(cause),
-                        errors::Build::Admit(cause) => observer.diagnostic(cause),
-                        errors::Build::AdmitRelease { error, release } => {
-                            observer.diagnostic(&(error, release));
-                        }
-                    }
-                }
-                self.reset(stream, error.code::<R>())
-            }
-            body::BuildOutcome::Idle | body::BuildOutcome::Pending => {}
-        }
-    }
-
-    pub(super) fn event<A: service::Select<R, Fields = F>>(
+    pub(super) fn build<F: section::rules::Policy>(
         &mut self,
+        connection: &mut Connection<crate::ServerRole, F, Shared<'d>>,
+    ) {
+        let book = &mut *self.state;
+        let Some((selected, credit)) = ingress::Data {
+            entries: &mut book.incoming,
+            ready: &mut book.build_ready,
+            admission: &mut book.admission_ready,
+            credit: &mut book.body_credit,
+        }.build().first() else {
+            return;
+        };
+        let result = selected.drive(
+            credit, body::DEFAULT_BUILD_STEP_BUDGET, self.router.as_mut(),
+            self.tasks, self.index, self.conn, self.parent, self.mode,
+            connection, &mut book.responses,
+        );
+        if let Some((stream, error)) = result {
+            self.reset(connection, stream, error);
+        }
+    }
+
+    pub(in crate::server::task) fn build_for<F: section::rules::Policy>(
+        &mut self,
+        connection: &mut Connection<crate::ServerRole, F, Shared<'d>>,
+        stream: stream::Key,
+    ) {
+        let book = &mut *self.state;
+        let Some((selected, credit)) = ingress::Data {
+            entries: &mut book.incoming,
+            ready: &mut book.build_ready,
+            admission: &mut book.admission_ready,
+            credit: &mut book.body_credit,
+        }.build().select(stream) else {
+            return;
+        };
+        let result = selected.drive(
+            credit, body::DEFAULT_BUILD_STEP_BUDGET, self.router.as_mut(),
+            self.tasks, self.index, self.conn, self.parent, self.mode,
+            connection, &mut book.responses,
+        );
+        if let Some((stream, error)) = result {
+            self.reset(connection, stream, error);
+        }
+    }
+
+    pub(super) fn event<A: service::Select<'d, R, Fields = F>, F: section::rules::Policy>(
+        &mut self,
+        connection: &mut Connection<crate::ServerRole, F, Shared<'d>>,
         event: Event<Connection<crate::ServerRole, F, Shared<'d>>>,
-        report: impl FnMut(conn::Id<'d, ID>, stream::Key, &dyn std::fmt::Debug),
+        report: &mut impl crate::server::app::Response<conn::Id<'d, ID>>,
     ) -> Result<(), Error>
     where
-        Q::Retention: Handoff,
-        <R::Head as request::Head>::Start: admit::Begin<'d, R>,
+        <R::Head as request::Head<'d>>::Start: admit::Begin<'d, R>,
     {
         match event {
             Event::Head {
                 message,
                 head,
                 section,
-            } => self.reborrow().head::<A>(
+            } => self.reborrow().head::<A, _>(
+                connection,
                 message.key(),
                 head,
                 message.boundary(),
@@ -357,7 +348,7 @@ where
                 report,
             )?,
             Event::Data { message, data } => {
-                inputs::apply(self.reborrow(), message.key(), data, message.boundary())
+                inputs::apply(self.reborrow(), connection, message.key(), data, message.boundary())
             }
             Event::Retired(write) => {
                 release_retired(self.mode, self.conn, write, cause::Staging::PeerRetired)
@@ -370,27 +361,25 @@ where
                     release_retired(self.mode, self.conn, write, cause::Staging::PeerRetired);
                 }
                 let exchange = identify(self.conn, stream);
-                let (exchange, mut retire) = match self
-                    .state
-                    .data()
-                    .discard(exchange, || self.mode.body(exchange))
-                {
-                    ingress::Discard::Missing(exchange) => (exchange, false),
-                    ingress::Discard::Removed(exchange) => (exchange, true),
-                    ingress::Discard::Failed { exchange, error } => {
-                        self.state
-                            .connection
-                            .streams()
-                            .cancel(exchange.stream(), error.code());
-                        (exchange, true)
+                let book = &mut *self.state;
+                let mut retire = match book.incoming.entry(stream) {
+                    None => false,
+                    Some(occupied) => {
+                        if let Err(error) = ingress::discard::<_, _, _, R, _>(
+                            occupied, &mut book.build_ready, &mut book.admission_ready,
+                            &mut book.body_credit, self.mode.body(exchange),
+                        ) {
+                            connection.streams().cancel(stream, error.code());
+                        }
+                        true
                     }
                 };
                 let stream = exchange.stream();
-                if let Some(response) = self.state.responses.remove(stream) {
+                if let Some(response) = self.state.responses.entry(stream) {
                     retire = true;
                     response::discard(
-                        response,
-                        self.state.connection,
+                        response.into_inner().into_owner(),
+                        connection,
                         exchange,
                         self.mode,
                         cause::Staging::Reset,
@@ -416,157 +405,158 @@ where
         Ok(())
     }
 
-    pub(super) fn drain<A, W, P>(
+
+}
+
+impl<'d, ID, R, Q, A>
+    crate::server::app::Exchange<
+        'd, A, crate::conn::event::Retirement, conn::Id<'d, ID>,
+    > for Drive<'_, 'd, ID, R, Q>
+where
+    ID: Identity + 'd,
+    R: Runtime<'d, Target = Target<'d, ID>>,
+    Q: state::Transitions<conn::Id<'d, ID>>,
+    A: service::Select<'d, R>
+        + crate::server::app::Application<
+            'd, crate::conn::event::Retirement, conn::Id<'d, ID>,
+        >,
+    <R::Head as request::Head<'d>>::Start: admit::Begin<'d, R>,
+{
+    fn next<P: crate::server::app::Response<conn::Id<'d, ID>>>(
         &mut self,
-        service: &mut A,
-        state: &mut service::State<'d, ID, A>,
-        turn: &mut crate::server::app::Turn<'_, '_, '_, 'd, conn::Id<'d, ID>>,
-        egress: schedule::Egress,
-        retry: bool,
-        fault: &mut P,
-    ) -> Result<drain::Progress, crate::server::app::Error<A::Failure>>
-    where
-        A: service::Select<R, Fields = F>
-            + crate::server::app::Application<'d, crate::conn::event::Retirement, conn::Id<'d, ID>>,
-        Q::Retention: Handoff,
-        W: wire::Spec,
-        P: Fault<'d, W, A::Failure, ID, Build<A::Build>>,
-        <R::Head as request::Head>::Start: admit::Begin<'d, R>,
-    {
-        let work = turn.work();
-        let book = &mut *self.state.book;
-        let connection = &mut *self.state.connection;
-        let router = &mut self.router;
-        let tasks = &mut *self.tasks;
-        let index = &mut *self.index;
-        let mode = &mut *self.mode;
-        let conn = self.conn;
-        let parent = self.parent;
-        let limits = self.limits;
-        let mut progress = drain::Progress::default();
-        let drained = service.drive(
-            state,
-            connection,
-            turn,
-            egress,
-            &mut (book, router, tasks, index, mode, &mut *fault),
-            #[inline(always)]
-            |(book, router, tasks, index, mode, fault), connection, drain, state| {
-                let mut book = book::Turn::new(connection, book);
-                let Some(ready) = book.ready() else {
-                    return Ok(None);
-                };
-                if drain.permit().is_none() {
-                    return Ok(None);
-                }
-                if let Some(observer) = mode.observer()
-                    && let Some(cause) = ready.rejection()
-                {
-                    observer.diagnostic(cause);
-                }
-                let event = drain::Ready::take(ready);
-                if A::selected(state, &event) {
-                    if let Event::Head {
-                        message,
-                        section: Section::Initial,
-                        ..
-                    } = &event
-                    {
-                        mode.cancel(message.key());
-                    }
-                    return Ok(Some(match event {
-                        Event::Reset {
-                            stream,
-                            reason,
-                            retired,
-                        } => {
-                            if let Some(write) = retired {
-                                release_retired(
-                                    &mut **mode,
-                                    conn,
-                                    write,
-                                    cause::Staging::PeerRetired,
-                                );
-                            }
-                            Event::Reset {
-                                stream,
-                                reason,
-                                retired: None,
-                            }
-                        }
-                        event => event,
-                    }));
-                }
-                Drive {
-                    router: router.as_mut(),
-                    tasks,
-                    conn,
-                    parent,
-                    index,
-                    state: &mut book,
-                    limits,
-                    mode: &mut **mode,
-                }
-                .event::<A>(event, fault.response())?;
-                Ok(Some(Event::Control))
-            },
-            |(book, ..), wake| {
-                if book.responses.wake(wake) != 0 {
-                    parent.wake();
-                }
-            },
-            |(book, router, tasks, index, mode, fault), connection| {
-                let mut state = book::Turn::new(connection, book);
-                let mut report = fault.response();
-                if state
-                    .pump::<true, _, _, _, A>(
-                        router.as_mut(),
-                        tasks,
-                        index,
-                        conn,
-                        limits,
-                        schedule::Egress::Unchanged,
-                        work,
-                        &mut **mode,
-                        &mut report,
-                    )
-                    .turns
-                    != 0
-                {
-                    progress.record();
-                }
-                if state.connection.ingress().is_blocked() && state.responses.has_runnable() {
-                    if state
-                        .pump::<false, _, _, _, A>(
-                            router.as_mut(),
-                            tasks,
-                            index,
-                            conn,
-                            limits,
-                            schedule::Egress::Unchanged,
-                            work,
-                            &mut **mode,
-                            &mut report,
-                        )
-                        .turns
-                        != 0
-                    {
-                        progress.record();
-                    }
-                }
-            },
-            |(.., fault), cause| {
-                fault.diagnostic(conn, cause);
-            },
-        )?;
-        progress.merge(drained);
-        if retry && !progress.has_drained() && !progress.is_exhausted() {
-            progress.merge(
-                self.reborrow()
-                    .batch::<A>(work, turn.driver(), fault.response()),
-            );
+        connection: &mut service::Connection<'d, A>,
+        drain: &mut drain::Events<'_, 'd>,
+        selected: Option<&A::Selection>,
+        report: &mut P,
+    ) -> Result<Option<Event<service::Connection<'d, A>>>, Error> {
+        let Some(ready) = self.state.ready(connection) else {
+            return Ok(None);
+        };
+        if drain.permit().is_none() {
+            return Ok(None);
         }
-        book::wakes::<ID, R, A>(self.state, self.parent, state);
+        if let Some(observer) = self.mode.observer()
+            && let Some(cause) = ready.rejection()
+        {
+            observer.diagnostic(cause);
+        }
+        let event = drain::Ready::take(ready);
+        if A::selected(selected, &event) {
+            if let Event::Head { message, section: Section::Initial, .. } = &event {
+                self.mode.cancel(message.key());
+            }
+            return Ok(Some(match event {
+                Event::Reset { stream, reason, retired } => {
+                    if let Some(write) = retired {
+                        release_retired(
+                            self.mode, self.conn, write, cause::Staging::PeerRetired,
+                        );
+                    }
+                    Event::Reset { stream, reason, retired: None }
+                }
+                event => event,
+            }));
+        }
+        self.event::<A, _>(connection, event, report)?;
+        Ok(Some(Event::Control))
+    }
+
+    fn wake(&mut self, wake: schedule::Wake<stream::Key>) {
+        if self.state.responses.wake(wake) != 0 {
+            self.parent.wake();
+        }
+    }
+
+}
+
+
+impl<'a, 'work, 'borrow, 'd, ID, R, Q, A, P>
+    crate::server::runtime::input::Drain<A::Failure>
+    for crate::server::runtime::input::Read<
+        'a, 'work, 'borrow, 'd, A, crate::conn::event::Retirement,
+        conn::Id<'d, ID>, Drive<'_, 'd, ID, R, Q>, P,
+    >
+where
+    ID: Identity + 'd,
+    R: Runtime<'d, Target = Target<'d, ID>>,
+    Q: state::Transitions<conn::Id<'d, ID>>,
+    A: service::Select<'d, R>
+        + crate::server::app::Application<
+            'd, crate::conn::event::Retirement, conn::Id<'d, ID>,
+        >,
+    <R::Head as request::Head<'d>>::Start: admit::Begin<'d, R>,
+    P: crate::server::app::Diagnostic<A::Failure, conn::Id<'d, ID>>,
+{
+    fn drain(&mut self, retry: bool) -> Result<drain::Progress, crate::server::app::Error<A::Failure>> {
+        let work = self.turn.work();
+        let reserve = A::reserve(work);
+        let mut progress = self.app.drive(
+            self.state, self.connection, &mut self.turn,
+            std::mem::replace(&mut self.egress, schedule::Egress::Unchanged),
+            self.http, self.report,
+        )?;
+        let http = &mut *self.http;
+        if http.state.pump::<true, _, _, _, A>(
+            self.connection, http.router.as_mut(), http.tasks, http.index, http.conn,
+            http.limits, schedule::Egress::Unchanged, work, http.mode, self.report,
+        ).turns != 0 {
+            progress.record();
+        }
+        if self.connection.ingress().is_blocked() && http.state.responses.has_runnable()
+            && http.state.pump::<false, _, _, _, A>(
+                self.connection, http.router.as_mut(), http.tasks, http.index, http.conn,
+                http.limits, schedule::Egress::Unchanged, work, http.mode, self.report,
+            ).turns != 0
+        {
+            progress.record();
+        }
+        drop(reserve);
+        if retry && !progress.has_drained() && !progress.is_exhausted() {
+            progress.merge(http.reborrow().batch::<A, _>(
+                self.connection, work, self.turn.driver(), self.report,
+            ));
+        }
+        book::wakes::<ID, R, A>(
+            http.state, self.connection, http.parent, self.state,
+        );
         Ok(progress)
     }
+}
+
+// The incoming owner has already been consumed or remains separately loaned.
+pub(in crate::server::task) fn reset_output<'d, ID, R, Q, F>(
+    mut router: pin::Pin<&mut R>,
+    tasks: &mut registry::Table<'d, ID, R::Task>,
+    index: &mut registry::Index,
+    connection_id: conn::Id<'d, ID>,
+    connection: &mut Connection<crate::ServerRole, F, Shared<'d>>,
+    responses: &mut schedule::Runtime<stream::Key, Resident<'d, R>, crate::conn::DataBlock>,
+    mode: &mut Q,
+    stream: stream::Key,
+    error: numbers::ErrorCode,
+)
+where
+    ID: Identity + 'd,
+    R: Runtime<'d, Target = Target<'d, ID>>,
+    Q: state::Transitions<conn::Id<'d, ID>>,
+    F: section::rules::Policy,
+{
+    let exchange = identify(connection_id, stream);
+    let response = responses.entry(stream).map(|entry| entry.into_inner().into_owner());
+    let retired = connection.streams().retire(stream, error);
+    if let Some(write) = retired {
+        release_retired(mode, connection_id, write, cause::Staging::Reset);
+    }
+    if let Some(response) = response {
+        response::discard(
+            response, connection, exchange, mode, cause::Staging::Reset,
+        );
+    }
+    if let Some((_, task, unreported)) = tasks.take_stream(index, stream) {
+        Runtime::cancel(router.as_mut(), task);
+        if unreported {
+            mode.observe(life::Event::TaskCancelled(exchange));
+        }
+    }
+    exchange.retire(mode, life::Outcome::Rejected);
 }

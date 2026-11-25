@@ -3,15 +3,14 @@
 use std::{mem, ops, ops::Deref};
 
 use o3::{
-    buffer::{bytes::scope, pool, pool::owners, storage},
+    buffer::{pool, resident, segments::Shape, storage},
     mem::rc,
 };
 use sark_http::{
     field::metadata::{
         packed,
-        section::storage::{Block, Bytes, Scope},
+        section::storage::{Block, Bytes},
     },
-    payload::owned,
     request,
     request::{Bound, Error, Form, Id, Layout, span},
 };
@@ -20,8 +19,6 @@ use crate::{body, request::frame::proof};
 
 pub mod field;
 pub mod frame;
-#[doc(hidden)]
-pub mod mode;
 pub mod path;
 pub mod raw;
 mod view;
@@ -103,14 +100,14 @@ impl<'d, P: proof::Proof> Parts<'d, P> {
 #[doc(hidden)]
 pub struct Retained<'d, P = proof::Maybe> {
     parts: Parts<'d, P>,
-    body: body::Body<owned::Segments<'d>>,
+    body: body::Body<Shape<resident::Shared<'d>>>,
 }
 
 impl<'d, P: proof::Proof> Retained<'d, P> {
     pub fn from_head(
         id: Id<'d>,
         head: Head<storage::Shared, P>,
-        body: body::Body<owned::Segments<'d>>,
+        body: body::Body<Shape<resident::Shared<'d>>>,
     ) -> Self {
         Self {
             parts: Parts::from_head(id, head),
@@ -123,10 +120,10 @@ impl<'d, P: proof::Proof> Retained<'d, P> {
     }
 
     pub fn into_body(self) -> request::Segments<'d> {
-        request::Segments::new(self.parts.id, self.body.into_body())
+        request::Segments::new(self.parts.id, self.body.into_source())
     }
 
-    pub fn into_parts(self) -> (Parts<'d, P>, body::Body<owned::Segments<'d>>) {
+    pub fn into_parts(self) -> (Parts<'d, P>, body::Body<Shape<resident::Shared<'d>>>) {
         (self.parts, self.body)
     }
 }
@@ -223,6 +220,19 @@ impl<P, const PREFIX: usize> From<Head<packed::Decoded<o3::buffer::pool::Span, P
     }
 }
 
+impl<P, const PREFIX: usize> From<Head<packed::Decoded<pool::Span, PREFIX>, P>>
+    for Head<packed::Decoded<Bytes, PREFIX>, P>
+{
+    fn from(head: Head<packed::Decoded<pool::Span, PREFIX>, P>) -> Self {
+        Self {
+            owner: head.owner.freeze(),
+            target: head.target,
+            authority: head.authority,
+            route: head.route,
+        }
+    }
+}
+
 impl<P: proof::Proof> Head<Bytes, P> {
     pub fn from_path(
         owner: Bytes,
@@ -282,41 +292,6 @@ impl Route {
 }
 
 const _: () = assert!(mem::size_of::<Route>() == mem::size_of::<span::Span>());
-
-impl<O: Scope, P> Head<O, P> {
-    pub fn scope<T>(self, use_head: impl for<'id> FnOnce(Head<O::Scoped<'id>, P>) -> T) -> T {
-        let Self {
-            owner,
-            target,
-            authority: peer,
-            route,
-        } = self;
-        owner.scope(|owner| {
-            use_head(Head {
-                owner,
-                target,
-                authority: peer,
-                route,
-            })
-        })
-    }
-}
-
-impl<P>
-    Head<
-        Bytes<scope::Owner<'_, pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>>>,
-        P,
-    >
-{
-    pub fn into_inner(self) -> Head<Bytes, P> {
-        Head {
-            owner: self.owner.into_inner(),
-            target: self.target,
-            authority: self.authority,
-            route: self.route,
-        }
-    }
-}
 
 impl<O: Source, P: proof::Proof> Head<O, P> {
     pub fn try_bound(bound: Bound<O>) -> Result<Self, BindError> {

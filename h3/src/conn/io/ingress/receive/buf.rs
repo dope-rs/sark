@@ -82,25 +82,24 @@ impl<'d> Buf<'d> {
     pub(in crate::conn) fn take_payload(
         &mut self,
         range: ops::Range<usize>,
-        len: usize,
-    ) -> Result<crate::Payload<'d>, conn::Error> {
+    ) -> Result<segments::Shape<resident::Shared<'d>>, conn::Error> {
         let stored = self.chunks.len();
-        if range.start > range.end || range.end != len || len > stored {
+        if range.start > range.end || range.end > stored {
             return Err(conn::Error::ReceiveRange {
                 start: range.start,
                 end: range.end,
-                len,
+                len: range.end,
                 available: stored,
             });
         }
         let mut payload = self
             .chunks
-            .try_take(len)
+            .try_take(range.end)
             .map_err(conn::Error::SegmentTake)?;
         payload
             .try_consume(range.start)
             .map_err(conn::Error::Consume)?;
-        Ok(crate::Payload::from_chain(payload))
+        Ok(segments::Shape::from(payload))
     }
 
     pub(in crate::conn) fn clear(&mut self) {

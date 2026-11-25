@@ -10,3 +10,12 @@ impl<A> From<crate::conn::Error> for Error<A> {
         Self::Connection(error)
     }
 }
+
+impl<A> From<&Error<A>> for crate::frame::numbers::ErrorCode {
+    fn from(error: &Error<A>) -> Self {
+        match error {
+            Error::Connection(cause) => Self::from(cause),
+            Error::Application(_) => Self::InternalError,
+        }
+    }
+}

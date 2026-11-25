@@ -3,7 +3,7 @@ pub mod common;
 use sark_core::{
     body::{
         Error,
-        admit::{Length, Plan, Retention, Start, Stream},
+        admit::{Length, Plan, Retention, Start},
         buffered, credit,
         credit::raw::Account,
     },
@@ -32,17 +32,8 @@ fn rejects_body_overruns() {
     ] {
         Account::new().scope(|mut ledger| {
             let open = common::discarded(max, declared).expect("open discarded input");
-            let mut body = buffered::State::start(open, &ledger);
-            let (
-                false,
-                buffered::Push::Rejected {
-                    input: (),
-                    error: buffered::Error::Body(error),
-                },
-            ) = common::push_discarded(&mut body, &mut ledger, 5)
-            else {
-                panic!("overrun must return the rejected input and body error");
-            };
+            let mut body = buffered::State::<(), _>::start(open, &ledger);
+            let error = body.try_discard(5).expect_err("overrun retains original body");
             assert_eq!(error, expected);
         });
     }
@@ -53,10 +44,7 @@ fn declared_underrun_first() {
     Account::new().scope(|mut ledger| {
         let open = common::discarded(16, Some(4)).expect("declared input must remain open");
         let mut body = buffered::State::<(), _>::start(open, &ledger);
-        assert!(matches!(
-            common::push_discarded(&mut body, &mut ledger, 3),
-            (false, buffered::Push::Discarded(()))
-        ));
+        body.try_discard(3).expect("admitted discarded prefix");
 
         let failure = body
             .try_finish(&mut ledger, &mut credit::Disabled::new())
@@ -84,8 +72,7 @@ fn declared_underrun_first() {
 
 #[test]
 fn declared_over_limit() {
-    let start =
-        Plan::new(Retention::Discarded, 4, Length::Known(8), Stream::Buffered).try_open(usize::MAX);
+    let start = Plan::new(Retention::Discarded, 4, Length::Known(8)).try_open(usize::MAX);
     assert!(matches!(
         start,
         Err(Error::TooLarge {
@@ -97,8 +84,8 @@ fn declared_over_limit() {
 
 #[test]
 fn finished_rejects_length() {
-    let start = Plan::new(Retention::Discarded, 4, Length::Known(1), Stream::Buffered)
-        .try_start(usize::MAX, Boundary::End);
+    let start =
+        Plan::new(Retention::Discarded, 4, Length::Known(1)).try_start(usize::MAX, Boundary::End);
     assert!(matches!(
         start,
         Err(Error::LengthMismatch {
@@ -110,8 +97,7 @@ fn finished_rejects_length() {
 
 #[test]
 fn limit_precedes_finished() {
-    let start = Plan::new(Retention::Discarded, 4, Length::Known(8), Stream::Buffered)
-        .try_start(4, Boundary::End);
+    let start = Plan::new(Retention::Discarded, 4, Length::Known(8)).try_start(4, Boundary::End);
     assert!(matches!(
         start,
         Err(Error::TooLarge {
@@ -123,18 +109,15 @@ fn limit_precedes_finished() {
 
 #[test]
 fn finished_accepts_empty() {
-    let absent = Plan::new(Retention::Discarded, 4, Length::Unknown, Stream::Buffered)
-        .try_start(4, Boundary::End);
-    let zero = Plan::new(Retention::Discarded, 4, Length::Known(0), Stream::Buffered)
-        .try_start(4, Boundary::End);
+    let absent = Plan::new(Retention::Discarded, 4, Length::Unknown).try_start(4, Boundary::End);
+    let zero = Plan::new(Retention::Discarded, 4, Length::Known(0)).try_start(4, Boundary::End);
     assert!(matches!(absent, Ok(Start::Finished(_))));
     assert!(matches!(zero, Ok(Start::Finished(_))));
 }
 
 #[test]
 fn admit_declared_length() {
-    let short =
-        Plan::new(Retention::Discarded, 8, Length::Known(4), Stream::Buffered).try_admit(8, 3);
+    let short = Plan::new(Retention::Discarded, 8, Length::Known(4)).try_admit(8, 3);
     assert!(matches!(
         short,
         Err(Error::LengthMismatch {
@@ -142,7 +125,7 @@ fn admit_declared_length() {
             declared: 4
         })
     ));
-    let exact = Plan::new(Retention::Discarded, 8, Length::Known(4), Stream::Buffered)
+    let exact = Plan::new(Retention::Discarded, 8, Length::Known(4))
         .try_admit(8, 4)
         .expect("complete declared body");
     assert_eq!(exact.len(), 4);
@@ -152,23 +135,14 @@ fn admit_declared_length() {
 #[test]
 fn finished_retains_limit() {
     Account::new().scope(|mut ledger| {
-        let Start::Finished(done) =
-            Plan::new(Retention::Discarded, 8, Length::Unknown, Stream::Buffered)
-                .try_start(4, Boundary::End)
-                .expect("empty finished body")
+        let Start::Finished(done) = Plan::new(Retention::Discarded, 8, Length::Unknown)
+            .try_start(4, Boundary::End)
+            .expect("empty finished body")
         else {
             panic!("finished phase");
         };
         let mut body = buffered::State::<(), _>::ended(done, &ledger);
-        let (retained, result) = common::push_discarded(&mut body, &mut ledger, 1);
-        assert!(!retained);
-        assert!(matches!(
-            result,
-            buffered::Push::Rejected {
-                input: (),
-                error: buffered::Error::Body(Error::InputFinished),
-            }
-        ));
+        assert_eq!(body.try_discard(1), Err(Error::InputFinished));
         assert_eq!(body.len(), 0);
         assert_eq!(body.max_body(), 4);
     });
@@ -180,21 +154,11 @@ fn overflow_keeps_operands() {
         let open = common::discarded(usize::MAX, None).expect("unbounded input");
         let mut body = buffered::State::<(), _>::start(open, &ledger);
         for added in [usize::MAX, 1] {
-            let (retained, result) = common::push_discarded(&mut body, &mut ledger, added);
-            assert!(!retained);
+            let result = body.try_discard(added);
             if added == usize::MAX {
-                assert!(matches!(result, buffered::Push::Discarded(())));
+                assert_eq!(result, Ok(()));
             } else {
-                assert!(matches!(
-                    result,
-                    buffered::Push::Rejected {
-                        input: (),
-                        error: buffered::Error::Body(Error::Overflow {
-                            current: usize::MAX,
-                            added: 1
-                        }),
-                    }
-                ));
+                assert_eq!(result, Err(Error::Overflow { current: usize::MAX, added: 1 }));
             }
             assert_eq!(body.len(), usize::MAX);
         }
@@ -204,21 +168,18 @@ fn overflow_keeps_operands() {
 #[test]
 fn admit_keeps_policy() {
     for mode in [Retention::Retained, Retention::Discarded] {
-        for stream in [Stream::Buffered, Stream::Streaming] {
-            for length in [Length::Known(3), Length::Unknown] {
-                let open = Plan::new(mode, 8, length, stream)
-                    .try_open(4)
-                    .expect("admitted policies");
-                assert!(open.retention() == mode);
-                assert!(open.stream() == stream);
-                assert_eq!(
-                    open.bound(),
-                    match length {
-                        Length::Known(value) => value,
-                        Length::Unknown => 4,
-                    }
-                );
-            }
+        for length in [Length::Known(3), Length::Unknown] {
+            let open = Plan::new(mode, 8, length)
+                .try_open(4)
+                .expect("admitted policies");
+            assert!(open.retention() == mode);
+            assert_eq!(
+                open.bound(),
+                match length {
+                    Length::Known(value) => value,
+                    Length::Unknown => 4,
+                }
+            );
         }
     }
 }

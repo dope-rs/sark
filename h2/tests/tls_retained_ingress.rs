@@ -1,9 +1,7 @@
-use sark_h2::server::app::Error;
 pub mod common;
 
 use std::{
     cell::Cell,
-    convert::Infallible,
     io::{Read, Write},
     net::Ipv4Addr,
     sync::Arc,
@@ -13,22 +11,24 @@ use common::{
     body::headers,
     tls::{self, Output as _},
 };
-use dope::{
-    core::{
-        driver::{
-            life::recovery,
-            route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
-            settings,
-        },
-        io::socket::{self, option::Switch},
-    },
-    manifold::{network::listener::config, timing},
-    net::{tcp, wire::domain},
-    runtime::{
-        executor::session,
-        topology::{self, ops},
-    },
-};
+use dope::core::driver::life::creation::Attempt;
+use dope::core::driver::life::domain::Teardown;
+use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
+use dope::core::driver::route::table::conn::Capacity;
+use dope::core::driver::settings;
+use dope::core::driver::settings::claim::Needs;
+use dope::core::io::socket;
+use dope::core::io::socket::option::Switch;
+use dope::manifold;
+use dope::manifold::network::listener;
+use dope::manifold::network::listener::config;
+use dope::manifold::timing;
+use dope::net::tcp;
+use dope::manifold::network::wire::domain;
+use dope::runtime::executor;
+use dope::runtime::executor::{Build as _, session};
+use dope::runtime::random::HashState;
+use dope::runtime::topology::lending;
 use dope_test::{harness::server::Pair, reclaim::Reports};
 use dope_tls::{
     config::raw::Identity,
@@ -38,23 +38,18 @@ use dope_tls::{
         roles,
     },
 };
-use o3::alloc;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole,
     conn::{self, DataOutcome, event::Event, machine::Connection},
     frame::{Ack, layout::Data, numbers::ErrorCode, payload::Ping},
-    hpack::encode::fields,
     server::{
         self,
-        runtime::{Build, Plan, app, modes},
+        runtime::{Plan, app},
         service,
     },
 };
-use sark_http::payload::{
-    fixed::Body,
-    response::{Static, status::Code},
-};
+
 
 #[test]
 fn retains_across_records() {
@@ -64,7 +59,7 @@ fn retains_across_records() {
             .check(
                 |context, listener| {
                     let done = Cell::new(0);
-                    let reported = Cell::new(0);
+                    let reported = Cell::new(Ok(0));
                     let plan = Plan::<KeyTag<0>>::new(
                         config::Prepared {
                             bind: listener.local_addr(),
@@ -99,81 +94,54 @@ fn retains_across_records() {
                             .expect("TLS server config"),
                     ))
                     .with_staged(Staged::fixed::<64>());
-                    let handler = service::FromFn::new(|request: service::Request<'_, '_, '_>| {
-                        assert_eq!(request.body_len(), tls::BODY_LEN);
-                        assert!(
-                            request
-                                .body()
-                                .segments()
-                                .flatten()
-                                .all(|byte| *byte == b'x')
-                        );
-                        done.set(done.get() + 1);
-                        Static::new(Code::OK, [], Body::new(tls::RESPONSE))
-                    });
-                    let prepared = plan
-                        .with_direct::<Tls<roles::Server>, _, _, modes::Sync>(
-                            &owner,
-                            (
-                                service::Route::new(handler),
-                                app::Report::new(
-                                    |failure: app::Failure<
-                                        '_,
-                                        '_,
-                                        '_,
-                                        Tls<roles::Server>,
-                                        KeyTag<0>,
-                                        Infallible,
-                                        Build<alloc::Error>,
-                                    >| {
-                                        assert!(matches!(
-                                            failure,
-                                            app::Failure::Diagnostic {
-                                                cause: Error::Connection(
-                                                    conn::Error::HeaderEncode(
-                                                        fields::Error::List {
-                                                            used: 0,
-                                                            name: 7,
-                                                            value: 3,
-                                                            limit: 1,
-                                                        }
-                                                    )
-                                                ),
-                                                ..
-                                            }
-                                        ));
-                                        reported.set(reported.get() + 1);
-                                    },
-                                ),
-                            ),
-                            wire,
-                        )
-                        .for_install::<timing::Throughput>()
+                    let handler = tls::Retained(&done);
+                    let fault = tls::Diagnostic(&reported);
+                    let layout = Needs::from_tree(&plan)
+                        .and_then(|needs| needs.apply_to(settings::Config::for_profile::<timing::Throughput>()))
                         .expect("H2 TLS setup");
                     let mut reports =
-                        Reports::new(prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                        Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                     let mut finish = session::Completion::new();
-                    let _done = prepared.enter(
-                        context,
-                        ops::Run(&mut finish),
-                        recovery::Policy::new(
-                            |event| reports.push(event),
-                            |failure: recovery::Recovery<'_, '_>| -> Infallible {
-                                panic!("native H2 TLS failure: {:?}", failure.cause())
-                            },
-                        ),
-                        |result| {
-                            let result = match result {
-                                Ok(result) => result.map_err(topology::RunError::Failure),
-                                Err(error) => Err(topology::RunError::from(error)),
+                    let mut attempt = Attempt::new();
+                    let mut teardown = Teardown::default();
+                    let generation = context.try_build(&mut attempt, layout)
+                        .unwrap_or_else(|cause| panic!("driver: {:?}", cause.kind()));
+                    let outcome = executor::enter(
+                        generation, &mut teardown, (),
+                        dope_test::scope::Run::new(|_, mut session| {
+                            let wire = owner.bind(wire)
+                                .map_err(dope::core::BranchError::First).map_err(lending::Error::Build)?;
+                            let (install, protocol) = plan.into_install(wire);
+                            let app = app::App::<KeyTag<0>, _, Tls<roles::Server>, _>::try_sync(
+                                service::Route::new(handler), protocol, fault,
+                            ).map_err(manifold::BuildError::Factory)
+                                .map_err(dope::core::BranchError::Second).map_err(lending::Error::Build)?;
+                            let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+                            let prepared = install.prepare(hash, &mut session.driver())
+                                .map_err(manifold::BuildError::Create)
+                                .map_err(dope::core::BranchError::Second).map_err(lending::Error::Build)?;
+                            let mut watch = listener::Watch::new();
+                            let completed = {
+                                let (watch, wait) = watch.split();
+                                let native = prepared.build(app, watch, &mut session.driver())
+                                    .map_err(manifold::BuildError::Create)
+                                    .map_err(dope::core::BranchError::Second).map_err(lending::Error::Build)?;
+                                match session.admit(None) {
+                                    Ok(session) => session.drive_until(manifold::app::Host::new(native), wait),
+                                    Err(failed) => failed.complete(),
+                                }
                             };
-                            result
-                                .as_ref()
-                                .map_err(topology::RunError::cause)
-                                .expect("H2 TLS shutdown");
-                            result.ok().expect("checked H2 TLS shutdown")
-                        },
+                            watch.finish(completed.finish(&mut finish))
+                        }),
+                        |event| reports.push(event),
                     );
+                    match &outcome {
+                        Ok(Ok(result)) => { result.as_ref().expect("H2 TLS execution"); }
+                        Ok(Err(lending::Error::Build(cause))) => panic!("H2 TLS construction: {cause:?}"),
+                        Ok(Err(lending::Error::Run(cause))) => panic!("H2 TLS session: {:?}", cause.cause()),
+                        Err(cause) => panic!("H2 TLS retirement: {:?}", cause.cause()),
+                    }
+                    drop(outcome);
                     assert!(
                         reports
                             .events()
@@ -181,8 +149,8 @@ fn retains_across_records() {
                             .is_empty(),
                         "unexpected H2 TLS retirement: {reports:?}"
                     );
-                    assert_eq!(reported.get(), usize::from(reject), "H2 TLS diagnostic");
-                    Ok::<_, Infallible>(done.get())
+                    assert_eq!(reported.get()?, usize::from(reject), "H2 TLS diagnostic");
+                    Ok::<_, tls::Unexpected>(done.get())
                 },
                 |address| {
                     let key = Identity::from_seed(&tls::SEED)

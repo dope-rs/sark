@@ -6,27 +6,19 @@ use common::{
     segment::{Number, Wide},
 };
 use o3::buffer::{resident, storage};
-use sark_json::segment::{Decoder, Progress, Transfer};
+use sark_json::segment::{Decoder, Progress};
 
 #[test]
 fn lookup_yields() {
-    let decoder = Decoder::<Wide>::try_stream().expect("decoder");
+    let mut decoder = Decoder::<Wide>::try_stream().expect("decoder");
     let owner = storage::Shared::try_copy(br#"{"value""#).expect("owner");
-    let mut decoder = match decoder.push(resident::Shared::from(owner)) {
-        Transfer::Accepted(decoder) => Some(decoder),
-        Transfer::Rejected { .. } => None,
-    }
-    .expect("push");
+    assert!(decoder.try_push(resident::Shared::from(owner)).is_ok(), "push");
     assert!(matches!(
         decoder.poll(NonZero::<usize>::MAX),
         Progress::NeedInput
     ));
     let owner = storage::Shared::try_copy(b":").expect("owner");
-    let mut decoder = match decoder.push(resident::Shared::from(owner)) {
-        Transfer::Accepted(decoder) => Some(decoder),
-        Transfer::Rejected { .. } => None,
-    }
-    .expect("push");
+    assert!(decoder.try_push(resident::Shared::from(owner)).is_ok(), "push");
     for _ in 0..64 {
         assert!(matches!(
             decoder.poll(NonZero::<usize>::MIN),
@@ -38,13 +30,10 @@ fn lookup_yields() {
         Progress::NeedInput
     ));
     let owner = storage::Shared::try_copy(b"123}").expect("owner");
-    let decoder = match decoder.push(resident::Shared::from(owner)) {
-        Transfer::Accepted(decoder) => Some(decoder),
-        Transfer::Rejected { .. } => None,
-    }
-    .expect("push");
+    assert!(decoder.try_push(resident::Shared::from(owner)).is_ok(), "push");
+    decoder.close();
     assert!(matches!(
-        decoder.close().poll(NonZero::<usize>::MAX),
+        decoder.poll(NonZero::<usize>::MAX),
         Progress::Ready(Wide { value: 123 })
     ));
 }

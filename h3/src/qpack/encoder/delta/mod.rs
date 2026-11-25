@@ -1,8 +1,6 @@
 mod journal;
 mod query;
 
-use std::num::NonZero;
-
 use delta::buffer::Storage;
 pub(crate) use journal::Journal;
 use query::Query;
@@ -70,12 +68,11 @@ impl<'a> Delta<'a> {
         name: &[u8],
         permit: &mut ledger::Admission<'_>,
     ) -> Option<qpack::Reference> {
-        permit.select(|permit| {
-            self.inner.needle(name, |position| {
-                let index = Self::reference(self.base, position)?;
-                permit.accept(index)
-            })
-        })
+        let needle = self.inner.needle(name);
+        match permit.select(self.next, self.inner.staged(needle)) {
+            Some(index) => Some(index),
+            None => permit.select(self.base, self.inner.base(needle)),
+        }
     }
 
     pub(super) fn protect(&mut self, index: qpack::Reference) {
@@ -95,17 +92,6 @@ impl<'a> Delta<'a> {
             return 0;
         }
         required % self.count_range + 1
-    }
-
-    fn reference(base: u64, position: delta::Position) -> Option<qpack::Reference> {
-        match position {
-            delta::Position::Base(relative) => {
-                NonZero::new(base.checked_sub(relative as u64)?).map(qpack::Reference::from_count)
-            }
-            delta::Position::Staged(ordinal) => {
-                qpack::Reference::new(base.checked_add(ordinal as u64)?)
-            }
-        }
     }
 }
 

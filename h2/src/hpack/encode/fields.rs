@@ -1,4 +1,5 @@
 use dynamic::table::delta;
+use o3::buffer::write::{self, consume};
 use sark_http::{
     self, field,
     field::{
@@ -11,7 +12,8 @@ use sark_http::{
 use crate::hpack::encode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
+pub enum Error<E = consume::Error> {
+    Write(E),
     Dynamic(delta::Fault),
     ConnectDisabled,
     List {
@@ -28,21 +30,18 @@ pub enum Error {
 }
 
 /// Bounded transaction over an encoder and its reusable output block.
-pub(super) struct Sink<'a, W> {
+pub(super) struct Sink<'a, W: write::Sink> {
     draft: delta::Draft<encode::Encoder>,
     out: &'a mut W,
     used: usize,
     limit: usize,
-    error: Option<Error>,
+    error: Option<Error<W::Error>>,
     mode: encode::Mode,
     connect: Connect,
     method: Option<&'a mut response::Method>,
 }
 
-impl<W> Sink<'_, W>
-where
-    W: Extend<u8> + field::Writer,
-{
+impl<W: write::Sink> Sink<'_, W> {
     pub(crate) fn new<'a>(
         encoder: encode::Encoder,
         out: &'a mut W,
@@ -51,50 +50,48 @@ where
         method: Option<&'a mut response::Method>,
     ) -> Sink<'a, W> {
         let mode = encoder.mode;
-        encoder.prefix(out);
+        let error = encoder.prefix(out).err().map(Error::Write);
         let draft = delta::Draft::new(encoder);
         Sink {
             draft,
             out,
             used: 0,
             limit,
-            error: None,
+            error,
             mode,
             connect,
             method,
         }
     }
 
-    fn admit(&mut self, nlen: usize, vlen: usize) {
-        if self.error.is_some() {
-            return;
-        }
+    fn admit(&mut self, name: usize, value: usize) -> bool {
         let Some(next) = self
             .used
-            .checked_add(nlen)
-            .and_then(|used| used.checked_add(vlen))
+            .checked_add(name)
+            .and_then(|used| used.checked_add(value))
             .and_then(|used| used.checked_add(dynamic::ENTRY_OVERHEAD))
         else {
             self.error = Some(Error::ListOverflow {
                 used: self.used,
-                name: nlen,
-                value: vlen,
+                name,
+                value,
             });
-            return;
+            return false;
         };
         if next > self.limit {
             self.error = Some(Error::List {
                 used: self.used,
-                name: nlen,
-                value: vlen,
+                name,
+                value,
                 limit: self.limit,
             });
-            return;
+            return false;
         }
         self.used = next;
+        true
     }
 
-    pub(super) fn finish(self) -> (Result<(), Error>, encode::Commit) {
+    pub(super) fn finish(self) -> (Result<(), Error<W::Error>>, encode::Commit) {
         let result = match self.error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -103,13 +100,12 @@ where
     }
 }
 
-impl<'field, 'f, W> field::Sink<'field> for Sink<'f, W>
-where
-    W: Extend<u8> + field::Writer,
-{
+impl<'field, W: write::Sink> field::Sink<'field> for Sink<'_, W> {
     fn entry(&mut self, header: Entry<'field>) {
-        self.admit(header.name().len(), header.value().as_bytes().len());
         if self.error.is_some() {
+            return;
+        }
+        if !self.admit(header.name().len(), header.value().as_bytes().len()) {
             return;
         }
         if header.name() == b":protocol" && self.connect == Connect::Disabled {
@@ -119,7 +115,10 @@ where
         if let Err(cause) =
             encode::Encoder::encode_field(&mut self.draft, header.as_record(), self.out, self.mode)
         {
-            self.error = Some(Error::Dynamic(cause));
+            self.error = Some(match cause {
+                encode::Error::Dynamic(cause) => Error::Dynamic(cause),
+                encode::Error::Write(cause) => Error::Write(cause),
+            });
             return;
         }
         // Pseudo-names enter through Entry; generated names prove lowercase tokens.
@@ -136,14 +135,28 @@ where
         encoded: E,
         indexing: field::Indexing,
     ) {
-        let name = name.as_ref();
-        let vlen = encoded.encoded_len();
-        self.admit(name.len(), vlen);
         if self.error.is_some() {
             return;
         }
-        encode::Encoder::encode_name(&self.draft, name, indexing, self.out, self.mode);
-        integer::PrefixedInt::<7>::new(vlen as u64).encode(0, self.out);
-        encoded.encode(self.out);
+        let name = name.as_ref();
+        let vlen = encoded.encoded_len();
+        if !self.admit(name.len(), vlen) {
+            return;
+        }
+        let result = 'write: {
+            if let Err(cause) =
+                encode::Encoder::encode_name(&self.draft, name, indexing, self.out, self.mode)
+            {
+                break 'write Err(cause);
+            }
+            if let Err(cause) = integer::PrefixedInt::<7>::new(vlen as u64).try_encode(0, self.out)
+            {
+                break 'write Err(cause);
+            }
+            encoded.try_write(self.out)
+        };
+        if let Err(cause) = result {
+            self.error = Some(Error::Write(cause));
+        }
     }
 }

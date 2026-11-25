@@ -114,6 +114,26 @@ where
         Self: 'a,
         'd: 'a;
 
+    fn response_committed(
+        &mut self,
+        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
+        body_bytes: usize,
+        charge: <Self::Retention as o3::buffer::hold::evidence::Mode>::Projection,
+        linked: <Self::Retention as o3::buffer::hold::evidence::Mode>::Projection,
+    ) {
+        self.state.stamped(exchange, sark_core::deadline::timeline::Transition::ResponseCommitted);
+        self.mode.response_committed(exchange, body_bytes, charge, linked);
+    }
+
+    fn retained(
+        &mut self,
+        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
+        proof: <Self::Retention as o3::buffer::hold::evidence::Mode>::Projection,
+        change: sark_http::owner::Change,
+    ) {
+        self.mode.retained(exchange, proof, change);
+    }
+
     fn observer(&mut self) -> Option<&mut Self::Observer> {
         Some(self)
     }
@@ -135,6 +155,7 @@ where
     M: sequence::Mode<conn::Id<'d, ID>>,
 {
     type Session = M::Session;
+    type Response = life::response::Record;
     type TransportTag = M::TransportTag;
 
     fn ownership(&mut self, effect: owner::Effect<exchange::Id<conn::Id<'d, ID>, u64>>) {

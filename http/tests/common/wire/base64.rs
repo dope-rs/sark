@@ -18,7 +18,7 @@ pub fn encode(bytes: &[u8], padded: bool) -> Vec<u8> {
         Encoder::new(bytes)
     };
     let mut out = Vec::with_capacity(encoder.encoded_len());
-    encoder.write(|block| out.extend_from_slice(block));
+    encoder.try_write(&mut out).expect("field emission");
     out
 }
 

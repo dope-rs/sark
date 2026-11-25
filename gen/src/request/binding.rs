@@ -1,4 +1,6 @@
 use crate::{macros::tokens::local, request::fields, runtime::paths::Paths, types};
+use proc_macro2::TokenStream;
+use quote::quote;
 
 fn defaults(
     paths: &Paths,
@@ -6,7 +8,6 @@ fn defaults(
     default: &syn::LitStr,
     req: &syn::Ident,
 ) -> syn::Result<[proc_macro2::TokenStream; 2]> {
-    use syn::LitInt;
     let raw = default.value();
     let value = match kind {
         types::ValueKind::Bytes => {
@@ -22,22 +23,10 @@ fn defaults(
                 },
             ]);
         }
-        types::ValueKind::U64 => {
-            let n: u64 = match raw.parse() {
-                Ok(n) => n,
-                Err(error) => return Err(syn::Error::new_spanned(default, error)),
-            };
-            let lit = LitInt::new(&format!("{n}u64"), default.span());
-            quote::quote! { #lit }
-        }
-        types::ValueKind::Usize => {
-            let n: usize = match raw.parse() {
-                Ok(n) => n,
-                Err(error) => return Err(syn::Error::new_spanned(default, error)),
-            };
-            let lit = LitInt::new(&format!("{n}usize"), default.span());
-            quote::quote! { #lit }
-        }
+        types::ValueKind::U8 => integer::<u8>(default, "u8")?,
+        types::ValueKind::U16 => integer::<u16>(default, "u16")?,
+        types::ValueKind::Usize => integer::<usize>(default, "usize")?,
+        types::ValueKind::U64 => integer::<u64>(default, "u64")?,
         types::ValueKind::Encoding => {
             return Err(syn::Error::new_spanned(
                 default,
@@ -61,6 +50,17 @@ fn defaults(
         }
     };
     Ok([value.clone(), value])
+}
+
+fn integer<T>(default: &syn::LitStr, suffix: &str) -> syn::Result<TokenStream>
+where
+    T: std::str::FromStr + std::fmt::Display,
+    T::Err: std::fmt::Display,
+{
+    let value = default.value().parse::<T>()
+        .map_err(|error| syn::Error::new_spanned(default, error))?;
+    let literal = syn::LitInt::new(&format!("{value}{suffix}"), default.span());
+    Ok(quote!(#literal))
 }
 
 fn field(
@@ -127,42 +127,56 @@ fn field(
     }))
 }
 
+pub(super) struct Binding {
+    pub(super) declaration: TokenStream,
+    pub(super) code: TokenStream,
+    pub(super) view: TokenStream,
+    pub(super) kinds: Vec<types::ValueKind>,
+    pub(super) projection: TokenStream,
+    pub(super) wire: bool,
+    pub(super) capture: TokenStream,
+}
+
 pub(super) fn build<'a>(
     paths: &Paths,
     vis: &'a syn::Visibility,
     schema: &'a syn::Ident,
     inner: &'a syn::Ident,
+    raw: &'a syn::Ident,
     fields: &'a fields::Fields,
     ordered: bool,
     symbols: &types::Generics,
-) -> syn::Result<(
-    proc_macro2::TokenStream,
-    proc_macro2::TokenStream,
-    Vec<types::ValueKind>,
-    syn::Ident,
-)> {
+    view_fields: &mut Vec<proc_macro2::TokenStream>,
+) -> syn::Result<Binding> {
     let ordered = ordered && !fields.queries.is_empty();
     let entries = fields.headers.iter().chain(&fields.queries);
-    let raw = quote::format_ident!("{}HeadersRaw", schema);
     let ns_core = &paths.core;
     let ns_http = &paths.http;
     let req = symbols.local("req");
-    let [marker, query] = symbols.idents(["__sark_m", "__query"]);
+    let query = symbols.ident("__query");
     use syn::Type;
     let names: Vec<&syn::Ident> = entries.clone().map(|field| &field.ident).collect();
+    let needs_head = fields.peer.is_some() || !fields.paths.is_empty();
+    if names.is_empty() {
+        return Ok(Binding {
+            declaration: TokenStream::new(),
+            code: TokenStream::new(),
+            view: TokenStream::new(),
+            kinds: Vec::new(),
+            projection: if needs_head {
+                quote!(Wire)
+            } else {
+                quote!(Values<()>)
+            },
+            capture: quote!(()),
+            wire: needs_head,
+        });
+    }
     let locals: Vec<_> = (0..names.len())
         .map(|index| symbols.local(&format!("__sark_field{index}")))
         .collect();
     let tys: Vec<&Type> = entries.clone().map(|field| &field.ty).collect();
-    let mode = quote::format_ident!("M");
-    let modes: Vec<Type> = tys
-        .iter()
-        .map(|ty| {
-            let mut ty = (*ty).clone();
-            types::Edit::new(&mut ty).retained(paths, types::RetainedAs::Mode(&mode));
-            ty
-        })
-        .collect();
+    let modes: Vec<Type> = tys.iter().map(|ty| types::retained(ty, paths)).collect();
     let mut kinds = Vec::with_capacity(tys.len());
     let raw_ty: Vec<Type> = tys
         .iter()
@@ -185,67 +199,64 @@ pub(super) fn build<'a>(
         views.push(view);
         owned.push(own);
     }
-    let request = if names.is_empty() {
-        quote::quote!(_)
-    } else {
-        quote::quote!(#req)
-    };
-    let state_in = if ordered {
-        quote::quote!(#query: _,)
-    } else {
-        proc_macro2::TokenStream::new()
-    };
-    let read = (!names.is_empty()).then(|| {
-        quote::quote! {
-            let #raw { #( #names: #locals, )* #state_in } = *#req.headers();
-        }
-    });
-    let frame = quote::quote!(<#schema<'static> as #ns_core::route::Schema>::Frame);
-    let declaration = quote::quote! {
-        #vis struct #inner<
-            'd,
-            M: #ns_core::request::mode::Mode<'d> =
-                #ns_core::request::mode::Ref<'d>,
-        > {
-            #( #names: #modes, )*
-            #[doc(hidden)]
-            #marker: ::core::marker::PhantomData<fn(&'d (), M) -> (&'d (), M)>,
-        }
-
+    view_fields.extend(
+        names
+            .iter()
+            .zip(&locals)
+            .map(|(name, value)| quote::quote!(#name: #value)),
+    );
+    let declaration = quote! {
+        #vis type #inner<'d> = (#(#modes,)*);
         #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::default::Default)]
         #vis struct #raw { #( #names: #raw_ty, )* #state }
     };
-    let code = quote::quote! {
-        impl<'req> #inner<
-            'req,
-            #ns_core::request::mode::Ref<'req>,
-        > {
-            fn from_head(
-                #request: &#ns_core::request::raw::Parsed<
-                    #ns_core::request::Head<&'req [::core::primitive::u8], #frame>, #schema<'static>,
-                >,
-            ) -> Self {
-                #read
-                Self {
-                    #( #names: #views, )*
-                    #marker: ::core::marker::PhantomData,
+    let pattern = quote!(#raw { #(#names: #locals,)* .. });
+    let task = local("request");
+    let bytes = kinds.iter().any(|kind| matches!(kind, types::ValueKind::Bytes));
+    let (code, view, capture, projection) = if bytes {
+        let frame = quote!(<#schema<'static> as #ns_core::route::Schema>::Frame);
+        let read = quote!(let #pattern = *#req.headers(););
+        let code = quote! {
+            impl #raw {
+                fn try_from_task<'d>(#req: &#ns_core::request::raw::Parsed<
+                    #ns_core::request::Parts<'d, #frame>, #schema<'static>,
+                >) -> ::core::result::Result<#inner<'d>, #ns_http::o3::mem::rc::Error> {
+                    #read
+                    ::core::result::Result::Ok((#(#owned,)*))
                 }
             }
-        }
-
-        impl<'d> #inner<'d, #ns_core::request::mode::Own> {
-            fn try_from_task(
-                #request: &#ns_core::request::raw::Parsed<
-                    #ns_core::request::Parts<'d, #frame>, #schema<'static>,
-                >,
-            ) -> ::core::result::Result<Self, #ns_http::o3::mem::rc::Error> {
-                #read
-                ::core::result::Result::Ok(Self {
-                    #( #names: #owned, )*
-                    #marker: ::core::marker::PhantomData,
-                })
+        };
+        (
+            code,
+            quote!(#read #(let #locals = #views;)*),
+            quote!(#raw::try_from_task(&#task).map_err(#ns_core::route::Input::Retain)?),
+            quote!(Wire),
+        )
+    } else {
+        let code = quote! {
+            impl ::core::convert::From<#raw> for #inner<'static> {
+                fn from(#pattern: #raw) -> Self { (#(#views,)*) }
             }
-        }
+        };
+        let (input, projection) = if needs_head {
+            (quote!(#inner::from(*#req.headers())), quote!(Wire))
+        } else {
+            (quote!(*#req), quote!(Values<#inner<'static>>))
+        };
+        (
+            code,
+            quote!(let (#(#locals,)*) = #input;),
+            quote!(#inner::from(*#task.headers())),
+            projection,
+        )
     };
-    Ok((declaration, code, kinds, raw))
+    Ok(Binding {
+        declaration,
+        code,
+        view,
+        kinds,
+        projection,
+        capture,
+        wire: needs_head || bytes,
+    })
 }

@@ -1,4 +1,3 @@
-use crate::manifold::owners;
 use core::marker::PhantomData;
 use sark_core::manifold::task::app;
 
@@ -19,13 +18,13 @@ pub(in crate::manifold) enum Head<R> {
 
 /// One reserved slot and its connection-local input pool under an exclusive loan.
 #[must_use = "a reserved request head must be committed or discarded"]
-pub(in crate::manifold) struct Claim<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff, K = ()> {
-    reserved: Reserved<'a, 'd, A, M>,
+pub(in crate::manifold) struct Claim<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode, K = ()> {
+    pub(in crate::manifold) reserved: Reserved<'a, 'd, A, M>,
     segments: &'a mut segments::Pool<resident::Shared<'d>>,
     method: PhantomData<K>,
 }
 
-impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> Claim<'a, 'd, A, M> {
+impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Claim<'a, 'd, A, M> {
     pub(super) fn new(
         reserved: Reserved<'a, 'd, A, M>,
         segments: &'a mut segments::Pool<resident::Shared<'d>>,
@@ -47,7 +46,7 @@ impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> Claim<'a, 'd, A, M> {
     }
 }
 
-impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff, K> Claim<'a, 'd, A, M, K> {
+impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode, K> Claim<'a, 'd, A, M, K> {
     pub(in crate::manifold) fn id(&self) -> Id {
         self.reserved.id()
     }
@@ -57,7 +56,7 @@ impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff, K> Claim<'a, 'd, A, M, K> 
     }
 }
 
-impl<'a, 'd, A: app::Runtime<'d>, M: owners::Handoff> Claim<'a, 'd, A, M, Method> {
+impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Claim<'a, 'd, A, M, Method> {
     pub(in crate::manifold) fn method(&self) -> Method {
         self.reserved.method()
     }

@@ -1,10 +1,10 @@
-use sark_grpc::{Code, client::io::Session as _};
+use sark_grpc::Code;
 
 use crate::common::grpc::wire::transfer;
 pub mod common;
 use sark_grpc::{
     client::{
-        call::{Admission, bidi, request, response, unary},
+        call::{Admission, response},
         config::Limits,
         receive,
         session::Session,
@@ -24,23 +24,21 @@ fn recycles_request_owner() {
     let limits = Settings::new(None, None, None, Some(1))
         .try_build()
         .expect("gRPC fixture limits");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
             let mut server = Connection::<ServerRole>::try_new().expect("server connection");
             let metadata = Metadata::new();
             let mut codec = Bytes;
-            let mut stream = request::Session::open(&mut client, b"/proof/Upload", None, &metadata)
+            let mut stream = client.open_request(b"/proof/Upload", None, &metadata)
                 .expect("affine client stream");
-            request::Session::try_send(&mut client, &mut stream, &mut codec, &b"first".to_vec())
+            client.send(&mut stream, &mut codec, &b"first".to_vec())
                 .into_result()
                 .expect("first request message");
             assert_eq!(client.owner_cap(), 0);
             assert!(matches!(
-                request::Session::try_send(
-                    &mut client,
-                    &mut stream,
+                client.send(&mut stream,
                     &mut codec,
                     &b"second".to_vec(),
                 ),
@@ -52,10 +50,10 @@ fn recycles_request_owner() {
             assert_eq!(streams.len(), 1);
             let id = streams[0];
             assert_eq!(client.owner_cap(), 1);
-            request::Session::try_send(&mut client, &mut stream, &mut codec, &b"second".to_vec())
+            client.send(&mut stream, &mut codec, &b"second".to_vec())
                 .into_result()
                 .expect("second request message after physical owner return");
-            let call = request::Session::finish(&mut client, stream)
+            let call = client.finish(stream)
                 .expect("request-to-response transition");
             assert_eq!(
                 transfer::try_request(&mut client, &mut server)
@@ -68,7 +66,7 @@ fn recycles_request_owner() {
                 .expect("gRPC response fixture");
             transfer::try_response(&mut client, &mut server)
                 .expect("gRPC response transfer");
-            let result = unary::Session::try_poll(&mut client, &call)
+            let result = client.try_poll(&call)
                 .expect("exact completion lookup")
                 .expect("client-streaming response");
             assert_eq!(
@@ -92,20 +90,20 @@ fn reverses_uploads() {
             let mut server = Connection::<ServerRole>::try_new().expect("server connection");
             let metadata = Metadata::new();
             let mut codec = Bytes;
-            let mut first = request::Session::open(&mut client, b"/proof/Upload", None, &metadata)
+            let mut first = client.open_request(b"/proof/Upload", None, &metadata)
                 .expect("first upload");
-            let mut second = request::Session::open(&mut client, b"/proof/Upload", None, &metadata)
+            let mut second = client.open_request(b"/proof/Upload", None, &metadata)
                 .expect("second upload");
-            request::Session::try_send(&mut client, &mut first, &mut codec, &b"slow".to_vec())
+            client.send(&mut first, &mut codec, &b"slow".to_vec())
                 .into_result()
                 .expect("first request message");
-            request::Session::try_send(&mut client, &mut second, &mut codec, &b"fast".to_vec())
+            client.send(&mut second, &mut codec, &b"fast".to_vec())
                 .into_result()
                 .expect("second request message");
             let first =
-                request::Session::finish(&mut client, first).expect("first response transition");
+                client.finish(first).expect("first response transition");
             let second =
-                request::Session::finish(&mut client, second).expect("second response transition");
+                client.finish(second).expect("second response transition");
             let streams = transfer::try_request(&mut client, &mut server)
                 .expect("gRPC request transfer");
             assert_eq!(streams.len(), 2);
@@ -117,11 +115,11 @@ fn reverses_uploads() {
             transfer::try_response(&mut client, &mut server)
                 .expect("gRPC response transfer");
             assert!(
-                unary::Session::try_poll(&mut client, &first)
+                client.try_poll(&first)
                     .expect("first response lookup")
                     .is_none()
             );
-            let second = unary::Session::try_poll(&mut client, &second)
+            let second = client.try_poll(&second)
                 .expect("second response lookup")
                 .expect("second response completes first");
             assert_eq!(
@@ -136,7 +134,7 @@ fn reverses_uploads() {
                 .expect("gRPC response fixture");
             transfer::try_response(&mut client, &mut server)
                 .expect("gRPC response transfer");
-            let first = unary::Session::try_poll(&mut client, &first)
+            let first = client.try_poll(&first)
                 .expect("first response lookup")
                 .expect("first response completes last");
             assert_eq!(
@@ -156,22 +154,22 @@ fn reclaims_cancelled() {
     let limits = Settings::new(Some(1), Some(1), None, None)
         .try_build()
         .expect("gRPC fixture limits");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
             let metadata = Metadata::new();
-            let stale = request::Session::open(&mut client, b"/proof/Upload", None, &metadata)
+            let stale = client.open_request(b"/proof/Upload", None, &metadata)
                 .expect("first capability");
-            let status = request::Session::open(&mut client, b"/proof/Upload", None, &metadata)
+            let status = client.open_request(b"/proof/Upload", None, &metadata)
                 .err()
                 .expect("the retained request consumes the sole call slot");
             assert!(status.code() == Code::ResourceExhausted, "{status:?}");
 
-            request::Session::cancel(&mut client, stale);
-            let next = request::Session::open(&mut client, b"/proof/Upload", None, &metadata)
+            client.cancel_request(stale);
+            let next = client.open_request(b"/proof/Upload", None, &metadata)
                 .expect("capacity after exact cancellation");
-            request::Session::cancel(&mut client, next);
+            client.cancel_request(next);
         },
     )
     .expect("single-call client");
@@ -182,7 +180,7 @@ fn shares_event_slab() {
     let limits = Settings::new(None, None, Some(3), None)
         .try_build()
         .expect("gRPC fixture limits");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
@@ -191,9 +189,7 @@ fn shares_event_slab() {
             let mut codec = Bytes;
             let msg_a = b"first".to_vec();
             let msg_b = b"second".to_vec();
-            let first = response::Session::try_start(
-                &mut client,
-                b"/proof/Watch",
+            let first = client.try_stream(b"/proof/Watch",
                 None,
                 &metadata,
                 &mut codec,
@@ -201,9 +197,7 @@ fn shares_event_slab() {
             )
             .into_result()
             .expect("first response capability");
-            let second = response::Session::try_start(
-                &mut client,
-                b"/proof/Watch",
+            let second = client.try_stream(b"/proof/Watch",
                 None,
                 &metadata,
                 &mut codec,
@@ -227,7 +221,7 @@ fn shares_event_slab() {
             transfer::try_response(&mut client, &mut server)
                 .expect("gRPC response transfer");
             assert!(
-                response::Session::try_poll(&mut client, &first)
+                client.poll_stream(&first)
                     .expect("first response lookup")
                     .is_none(),
                 "the full shared slab cannot leak another stream's event"
@@ -244,26 +238,26 @@ fn shares_bidi_identity() {
     let limits = Settings::new(None, None, None, Some(1))
         .try_build()
         .expect("gRPC fixture limits");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
             let mut server = Connection::<ServerRole>::try_new().expect("server connection");
             let metadata = Metadata::new();
             let mut codec = Bytes;
-            let mut stream = bidi::Session::open(&mut client, b"/proof/Chat", None, &metadata)
+            let mut stream = client.open_bidi(b"/proof/Chat", None, &metadata)
                 .expect("affine bidi stream");
-            bidi::Session::try_send(&mut client, &mut stream, &mut codec, &b"one".to_vec())
+            client.send(&mut stream, &mut codec, &b"one".to_vec())
                 .into_result()
                 .expect("first bidi message");
             let streams = transfer::try_request(&mut client, &mut server)
                 .expect("gRPC request transfer");
             assert_eq!(streams.len(), 1);
             let id = streams[0];
-            bidi::Session::try_send(&mut client, &mut stream, &mut codec, &b"two".to_vec())
+            client.send(&mut stream, &mut codec, &b"two".to_vec())
                 .into_result()
                 .expect("recycled request owner");
-            let response = bidi::Session::finish(&mut client, stream)
+            let response = client.finish(stream)
                 .expect("request half-close preserves response half");
             assert_eq!(
                 transfer::try_request(&mut client, &mut server)
@@ -289,18 +283,18 @@ fn splits_bidi_progress() {
     let limits = Settings::new(None, None, None, Some(1))
         .try_build()
         .expect("gRPC fixture limits");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
             let mut server = Connection::<ServerRole>::try_new().expect("server connection");
             let metadata = Metadata::new();
             let mut codec = Bytes;
-            let stream = bidi::Session::open(&mut client, b"/proof/Chat", None, &metadata)
+            let stream = client.open_bidi(b"/proof/Chat", None, &metadata)
                 .expect("affine bidi stream");
             let (mut send, response) = stream.split();
 
-            bidi::Session::try_half(&mut client, &mut send, &mut codec, &b"split".to_vec())
+            client.send_half(&mut send, &mut codec, &b"split".to_vec())
                 .into_result()
                 .expect("split request authority sends independently");
             let streams = transfer::try_request(&mut client, &mut server)
@@ -313,15 +307,13 @@ fn splits_bidi_progress() {
             transfer::try_response(&mut client, &mut server)
                 .expect("gRPC response transfer");
 
-            bidi::Session::try_half(
-                &mut client,
-                &mut send,
+            client.send_half(&mut send,
                 &mut codec,
                 &b"after-response".to_vec(),
             )
             .into_result()
             .expect("remote response completion does not close request authority");
-            bidi::Session::finish_half(&mut client, send)
+            client.finish_half(send)
                 .expect("finishing the send half does not consume receive ownership");
             assert_eq!(
                 transfer::try_request(&mut client, &mut server)
@@ -339,13 +331,13 @@ fn reclaims_early_response() {
     let limits = Settings::new(Some(1), None, Some(3), None)
         .try_build()
         .expect("gRPC fixture limits");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut client| {
             let mut server = Connection::<ServerRole>::try_new().expect("server connection");
             let metadata = Metadata::new();
-            let stream = bidi::Session::open(&mut client, b"/proof/Chat", None, &metadata)
+            let stream = client.open_bidi(b"/proof/Chat", None, &metadata)
                 .expect("first bidi identity");
             let (mut stale, response) = stream.split();
             let streams = transfer::try_request(&mut client, &mut server)
@@ -357,39 +349,37 @@ fn reclaims_early_response() {
                 .expect("gRPC response fixture");
             transfer::try_response(&mut client, &mut server)
                 .expect("gRPC response transfer");
-            response::Session::cancel(&mut client, response);
+            client.cancel_stream(response);
 
-            let mut fresh = bidi::Session::open(&mut client, b"/proof/Chat", None, &metadata)
+            let mut fresh = client.open_bidi(b"/proof/Chat", None, &metadata)
                 .expect("detached response claim and request record were both reclaimed");
             assert!(matches!(
-                bidi::Session::try_half(
-                    &mut client,
-                    &mut stale,
+                client.send_half(&mut stale,
                     &mut Bytes,
                     &b"stale".to_vec()
                 ).into_result(),
                 Err(status) if status.code() == Code::Internal
             ));
-            bidi::Session::cancel_half(&mut client, stale);
-            bidi::Session::try_send(&mut client, &mut fresh, &mut Bytes, &b"fresh".to_vec())
+            client.cancel_half(stale);
+            client.send(&mut fresh, &mut Bytes, &b"fresh".to_vec())
                 .into_result()
                 .expect("stale cleanup cannot affect the replacement call");
-            bidi::Session::cancel(&mut client, fresh);
+            client.cancel_bidi(fresh);
         },
     )
     .expect("one-call split-bidi client");
 }
 
 fn drain_response<'scope>(
-    client: &mut Session<'scope, client::Plan<section::Plan>>,
-    stream: &response::Stream<'scope, stream::Key>,
+    client: &mut Session<'scope>,
+    stream: &response::Stream<'scope>,
 ) -> Vec<u8> {
     assert!(matches!(
-        response::Session::try_poll(client, stream),
+        client.poll_stream(stream),
         Ok(Some(receive::Response::Headers { .. }))
     ));
     let mut payload = Vec::new();
-    let event = response::Session::try_poll(client, stream)
+    let event = client.poll_stream(stream)
         .expect("poll response message")
         .expect("response headers must be followed by a message");
     assert!(
@@ -400,7 +390,7 @@ fn drain_response<'scope>(
         payload.extend_from_slice(message.payload.contiguous().expect("contiguous response"));
     }
     assert!(matches!(
-        response::Session::try_poll(client, stream),
+        client.poll_stream(stream),
         Ok(Some(receive::Response::Trailers { status })) if status.code() == Code::Ok
     ));
     payload

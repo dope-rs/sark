@@ -1,12 +1,6 @@
 use core::iter;
 
-use sark_grpc::{
-    Codec as _,
-    client::{
-        call::unary::Session as _,
-        io::{Session as _, ingress::Session as _},
-    },
-};
+use sark_grpc::Codec as _;
 
 pub mod common;
 
@@ -18,7 +12,7 @@ use sark_core::manifold::client::io::Output;
 use sark_grpc::{
     Code,
     client::{
-        call::{Admission, bidi},
+        call::{Admission},
         config,
         config::Limits,
         session::Session,
@@ -100,7 +94,7 @@ fn encode_reuses_owner() {
         .expect("flow fixture")
         .try_run(|mut session, mut server| {
             let mut stream =
-                bidi::Session::open(&mut session, b"/svc/Method", None, &Metadata::new())
+                session.open_bidi(b"/svc/Method", None, &Metadata::new())
                     .expect("the first stream fits the call limit");
             let packet = Packet {
                 data: vec![b'x'; 4096],
@@ -108,7 +102,7 @@ fn encode_reuses_owner() {
             let mut codec = Prost::<Packet>::new();
 
             let (result, (count, _)) = Tracker::usage(|| {
-                bidi::Session::try_send(&mut session, &mut stream, &mut codec, &packet)
+                session.send(&mut stream, &mut codec, &packet)
                     .into_result()
             });
 
@@ -129,13 +123,11 @@ fn source_recycles_owner() {
         .expect("eight bytes fit the message limit")
         .try_output(config::Output::try_new(1).expect("one output slot is nonzero"))
         .expect("one output slot fits the limit");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
         limits,
         |mut session| {
-            let mut stream = bidi::Session::open(
-                &mut session,
-                b"/svc/Method",
+            let mut stream = session.open_bidi(b"/svc/Method",
                 None,
                 &Metadata::new(),
             )
@@ -144,14 +136,14 @@ fn source_recycles_owner() {
             let mut payload = Probe { plans: Cell::new(0), bytes: vec![0; 9] };
 
             let rejected =
-                bidi::Session::try_send(&mut session, &mut stream, &mut codec, &payload);
+                session.send(&mut stream, &mut codec, &payload);
             assert!(matches!(rejected, Admission::Rejected(ref status) if status.code() == Code::ResourceExhausted));
             assert_eq!(payload.plans.get(), 1);
             assert_eq!(session.owner_cap(), 1);
 
             payload.bytes.truncate(8);
             assert!(matches!(
-                bidi::Session::try_send(&mut session, &mut stream, &mut codec, &payload),
+                session.send(&mut stream, &mut codec, &payload),
                 Admission::Ready(())
             ));
             assert_eq!(payload.plans.get(), 2);
@@ -166,7 +158,7 @@ fn cancel_recycles_slot() {
         .expect("flow fixture")
         .try_run(|mut session, mut server| {
             let mut stream =
-                bidi::Session::open(&mut session, b"/svc/Method", None, &Metadata::new())
+                session.open_bidi(b"/svc/Method", None, &Metadata::new())
                     .expect("the first stream fits the call limit");
             let payload = Probe {
                 plans: Cell::new(0),
@@ -174,13 +166,13 @@ fn cancel_recycles_slot() {
             };
             let mut codec = Prost::<Probe, Packet>::new();
 
-            bidi::Session::try_send(&mut session, &mut stream, &mut codec, &payload)
+            session.send(&mut stream, &mut codec, &payload)
                 .into_result()
                 .expect("the admitted request fits its owner");
             assert_eq!(payload.plans.get(), 1);
             assert_eq!(session.owner_cap(), 0);
             assert!(matches!(
-                bidi::Session::try_send(&mut session, &mut stream, &mut codec, &payload),
+                session.send(&mut stream, &mut codec, &payload),
                 Admission::Pending
             ));
             assert_eq!(
@@ -188,7 +180,7 @@ fn cancel_recycles_slot() {
                 1,
                 "transient admission must not invoke the codec"
             );
-            let outcome = bidi::Session::try_send(&mut session, &mut stream, &mut codec, &payload)
+            let outcome = session.send(&mut stream, &mut codec, &payload)
                 .into_result();
             let status = outcome.expect_err("a full owner pool must reject another request");
             assert_eq!(status.code(), Code::ResourceExhausted);
@@ -218,7 +210,7 @@ fn cancel_recycles_slot() {
             );
             let reset = server.output().first().to_vec();
             session.ingest(&reset).expect("the peer reset is valid H2");
-            let outcome = bidi::Session::try_poll(&mut session, &stream);
+            let outcome = session.poll_bidi(&stream);
             let status = outcome
                 .err()
                 .expect("a reset stream must no longer be active");
@@ -226,9 +218,9 @@ fn cancel_recycles_slot() {
             assert_eq!(session.owner_cap(), 1);
 
             let mut next =
-                bidi::Session::open(&mut session, b"/svc/Method", None, &Metadata::new())
+                session.open_bidi(b"/svc/Method", None, &Metadata::new())
                     .expect("the cancelled stream returned its call slot");
-            bidi::Session::try_send(&mut session, &mut next, &mut codec, &payload)
+            session.send(&mut next, &mut codec, &payload)
                 .into_result()
                 .expect("the cancelled request returned its owner");
             assert_eq!(
@@ -277,7 +269,7 @@ fn prost_uses_h2_owner() {
                 assert!(len > 5, "request headers and gRPC prefix stay buffered");
                 assert_eq!(body.as_slice(), expected);
             }
-            session.cancel(call);
+            session.cancel_unary(call);
         },
     )
     .expect("the scoped client session closes cleanly");
@@ -305,7 +297,7 @@ fn empty_body_is_free() {
             driven.expect("released egress resumes queued calls");
             assert!(matches!(write, Output::Buffered(_)));
             assert_eq!(usage, (0, 0));
-            session.cancel(call);
+            session.cancel_unary(call);
         },
     )
     .expect("the scoped client session closes cleanly");

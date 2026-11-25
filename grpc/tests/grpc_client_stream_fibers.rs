@@ -1,4 +1,3 @@
-use dope::core::driver::life::recovery;
 pub mod common;
 
 use std::convert::Infallible;
@@ -19,7 +18,6 @@ use sark_grpc::{
     client::{
         manifold::{
             Error,
-            api::{Duplex as _, Recv as _, Request as _, Session as _, Write as _},
         },
         receive::Decoded,
     },
@@ -39,7 +37,9 @@ fn admission_and_retirement() {
                 Duplex::new(streams::Echo, Bytes),
                 None,
             );
-            let retired = server.try_serve_on(handler, context, listener, common::recover, |result| result.expect("gRPC runtime")).expect("gRPC server runtime");
+            let retired = server.try_serve_on(handler, context, listener,
+                |cause| panic!("{cause:?}"),
+            ).expect("gRPC server runtime");
             assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
             Ok::<_, Infallible>(())
         },
@@ -77,11 +77,11 @@ fn admission_and_retirement() {
 
                         let abandoned = client.open_bidi(&path, None, &metadata)
                             .await.expect("bidi admission");
-                        drop(abandoned.finish());
+                        drop(abandoned);
                         let abandoned = client.open_bidi(&path, None, &metadata)
                             .await.expect("unpolled bidi finish cancels its request");
                         let (send, response) = abandoned.split().expect("split authority");
-                        drop(send.finish());
+                        drop(send);
                         drop(response);
 
                         for split in [false, true] {
@@ -92,13 +92,13 @@ fn admission_and_retirement() {
                             let mut response = if split {
                                 let (mut send, response) = bidi.split().expect("split authority");
                                 send.send(Bytes, &first).await.expect("split message");
-                                send.finish().await.expect("split half-close");
+                                send.await.expect("split half-close");
                                 response
                             } else {
                                 bidi.send(Bytes, &first).await.expect("first message");
                                 assert!(fibers::TEST.poll_once(bidi.send(Bytes, &second)).await.is_none());
                                 bidi.send(Bytes, &second).await.expect("send resumes after owner retirement");
-                                bidi.finish().await.expect("half-close preserves receive authority")
+                                bidi.await.expect("half-close preserves receive authority")
                             };
                             let mut messages = Vec::new();
                             loop {
@@ -116,10 +116,9 @@ fn admission_and_retirement() {
                             assert_eq!(messages, expected);
                         }
                     })).expect("stream fibers complete");
-                }, recovery::Policy::new(
-                    |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
-                    common::recover,
-                ))
+                }, |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+                    |cause| panic!("{cause:?}"),
+                )
                 .expect("gRPC client runtime");
         },
     ).expect("manifold stream roundtrip");
@@ -134,9 +133,9 @@ fn tiny_input_preserves_control_progress() {
             move |context, listener| {
                 let handler = State::new(Duplex::new(streams::Echo, Bytes), None);
                 let retired = server
-                    .try_serve_on(handler, context, listener, common::recover, |result| {
-                        result.expect("gRPC runtime")
-                    })
+                    .try_serve_on(handler, context, listener,
+                        |cause| panic!("{cause:?}"),
+                    )
                     .expect("gRPC server runtime");
                 assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
                 Ok::<_, Infallible>(())
@@ -180,10 +179,8 @@ fn tiny_input_preserves_control_progress() {
                                     .await.expect("payload release preserves empty protobuf progress"));
                             })).expect("tiny input fibers complete");
                         },
-                        recovery::Policy::new(
-                            |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
-                            common::recover,
-                        ),
+                        |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("gRPC client runtime");
             },
@@ -290,10 +287,9 @@ fn rejected_calls_reset() {
                 assert_eq!(reset.0.into_u32(), if unary { 1 } else { 3 });
                 assert_eq!(reset.1, if unary { ErrorCode::Cancel } else { ErrorCode::RefusedStream });
                 drop(retained);
-            }, recovery::Policy::new(
-                |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
-                common::recover,
-            ))
+            }, |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+                |cause| panic!("{cause:?}"),
+            )
             .expect("gRPC client runtime");
     }
 }
@@ -411,11 +407,10 @@ fn sender_notification_survives_cancel() {
                         abi::Pending::<()>::new().await
                     });
                 let result = app.drive_for(GUARD, Once::new(abi::race::Race::new(calls, release)));
-                assert!(matches!(result.expect("canceled notification must wake the surviving sender"), abi::race::Either::Left(())));
-            }, recovery::Policy::new(
-                |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
-                common::recover,
-            ))
+                assert!(matches!(result.expect("canceled notification must wake the surviving sender"), o3::base::Either::Left(())));
+            }, |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+                |cause| panic!("{cause:?}"),
+            )
             .expect("gRPC client runtime");
     }
 }
@@ -466,17 +461,16 @@ fn queued_cancellations_release_before_refill() {
                         break;
                     }
                 }
-                assert!(fibers::TEST.poll_once(waiting.recv()).await.is_none(), "queued input can be released");
+                assert!(fibers::TEST.poll_once(waiting.recv_raw()).await.is_none(), "queued input can be released");
                 drop(queued);
                 drop(held);
-                let response = waiting.recv().await.expect("queued cancellations release both bytes before refill")
+                let response = waiting.recv_raw().await.expect("queued cancellations release both bytes before refill")
                     .into_payload().expect("successful response");
                 assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
             }))).expect("cancellation batch completes");
-        }, recovery::Policy::new(
-            |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
-            common::recover,
-        ))
+        }, |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+            |cause| panic!("{cause:?}"),
+        )
         .expect("gRPC client runtime");
 }
 
@@ -507,7 +501,7 @@ fn split_cancellation_preserves_reused_claim() {
                     let mut peer = Peer::accept(listener, ZERO_WINDOW).await;
                     let metadata = Metadata::new();
                     let retained = client.open_bidi(b"/proof/Retained", None, &metadata)
-                        .await.expect("first response claim").finish().await.expect("closed request half");
+                        .await.expect("first response claim").await.expect("closed request half");
                     let old = client.open_bidi(b"/proof/Old", None, &metadata)
                         .await.expect("second response claim");
                     let (mut send, mut response) = old.split().expect("split authority");
@@ -555,10 +549,9 @@ fn split_cancellation_preserves_reused_claim() {
                     }
                     drop(retained);
                 }))).expect("both split drop orders preserve the reused call");
-            }, recovery::Policy::new(
-                |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
-                common::recover,
-            ))
+            }, |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+                |cause| panic!("{cause:?}"),
+            )
             .expect("gRPC client runtime");
     }
 }

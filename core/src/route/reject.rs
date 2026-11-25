@@ -6,6 +6,7 @@ pub enum Reject {
     BadRequest,
     Internal,
     Unavailable,
+    PayloadTooLarge,
 }
 
 impl Reject {
@@ -14,6 +15,13 @@ impl Reject {
             Self::BadRequest => Code::BAD_REQUEST,
             Self::Internal => Code::INTERNAL_SERVER_ERROR,
             Self::Unavailable => Code::SERVICE_UNAVAILABLE,
+            Self::PayloadTooLarge => Code::PAYLOAD_TOO_LARGE,
         }
+    }
+}
+
+impl From<core::convert::Infallible> for Reject {
+    fn from(never: core::convert::Infallible) -> Self {
+        match never {}
     }
 }

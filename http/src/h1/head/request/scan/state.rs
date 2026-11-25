@@ -30,6 +30,10 @@ impl<S> State<S> {
 }
 
 impl<'a> State<&'a [u8]> {
+    pub fn read_borrowed<E>(&mut self) -> Result<Option<field::Entry<'a>>, ParseError<E>> {
+        self.inner.read(self.source)
+    }
+
     /// Continues with fields in the exact input that admitted this request line.
     pub fn try_request(request: Request<'a>, limit: Limit) -> Result<Self, ParseError<Infallible>> {
         let start = Start::try_new(request, limit)?;
@@ -82,18 +86,14 @@ impl<S: buffer::raw::Source> State<S> {
         })
     }
 
-    pub fn advance<E>(
-        self,
-        sink: impl FnMut(field::Entry<'_>) -> Result<(), E>,
-    ) -> Result<Progress<S>, (S, ParseError<E>)> {
-        let output = self.inner.parse(self.source.as_ref(), sink);
-        match output {
-            Ok((_, Some(head))) => Ok(Progress::Complete(Parts::new(self.source, head))),
-            Ok((inner, None)) => Ok(Progress::More(Self {
-                source: self.source,
-                inner,
-            })),
-            Err(cause) => Err((self.source, cause)),
+    pub fn read<E>(&mut self) -> Result<Option<field::Entry<'_>>, ParseError<E>> {
+        self.inner.read(self.source.as_ref())
+    }
+
+    pub fn finish(self) -> Progress<S> {
+        match self.inner.parts() {
+            Some(head) => Progress::Complete(Parts::new(self.source, head)),
+            None => Progress::More(self),
         }
     }
 }

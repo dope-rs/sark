@@ -4,6 +4,7 @@ use crate::{
     field::text::Ascii,
     h1::{
         field::{self, expect},
+        head::line::Version,
         switch, target,
     },
     payload::response::Method,
@@ -152,7 +153,7 @@ pub enum RequestBody {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Admission {
     target: target::Target,
-    authority: target::Plan,
+    authority: target::Source,
     body: RequestBody,
     expectation: expect::Decision,
 }
@@ -162,7 +163,7 @@ impl Admission {
         self.target
     }
 
-    pub const fn authority(self) -> target::Plan {
+    pub const fn authority(self) -> target::Source {
         self.authority
     }
 
@@ -174,12 +175,24 @@ impl Admission {
         self.expectation
     }
 
+    pub(in crate::h1) fn authority_span(
+        self,
+        host: Option<span::Span>,
+    ) -> Result<span::Span, target::Error> {
+        match self.authority {
+            target::Source::Host => host.ok_or(target::Error::InvalidHost),
+            target::Source::Target => self.target.authority().ok_or(target::Error::InvalidTarget),
+            target::Source::Empty => Err(target::Error::EmptyAuthority),
+        }
+    }
+
+    #[inline(always)]
     pub fn layout(
         self,
         target: span::Span,
         host: Option<span::Span>,
     ) -> Result<request::Layout, target::Error> {
-        let span = self.authority.span(self.target, host)?;
+        let span = self.authority_span(host)?;
         self.target.layout(target, span)
     }
 
@@ -188,29 +201,25 @@ impl Admission {
         auth: target::Request,
         expect: expect::State,
         target: target::Target,
-        version: &[u8],
+        version: Version,
         policy: target::Policy,
     ) -> Result<Self, RequestError> {
-        let plan = auth
-            .finish_plan(target, version)
-            .and_then(|plan| match policy {
-                target::Policy::AllowEmpty => Ok(plan),
-                target::Policy::Require => plan.require(),
-            })
+        let authority = auth
+            .finish(target, version, policy)
             .map_err(RequestError::Authority)?;
         let body = fields
             .finish()
             .try_version(version)
             .and_then(Message::request)
             .map_err(RequestError::Framing)?;
-        let decision = if version == b"HTTP/1.0" {
+        let decision = if version == Version::Ten {
             expect::Decision::None
         } else {
             expect.finish(body).map_err(RequestError::Expectation)?
         };
         Ok(Self {
             target,
-            authority: plan,
+            authority,
             body,
             expectation: decision,
         })
@@ -246,16 +255,14 @@ enum Reuse {
 
 impl Control {
     pub const fn new(
-        version: u8,
+        version: Version,
         status: u16,
         body: ResponseBody,
         conn: field::Connection,
         peer: field::KeepAlive,
     ) -> Self {
-        let persist = version == 1 || version == 0 && conn.is_keep();
         let (secs, reuse) = if status == 101
-            || !persist
-            || conn.is_close()
+            || !conn.is_persistent(version)
             || conn.is_upgrade()
             || matches!(
                 body,
@@ -311,8 +318,8 @@ pub enum Empty {
 }
 
 impl Message {
-    pub(in crate::h1) fn try_version(self, version: &[u8]) -> Result<Self, Error> {
-        if version == b"HTTP/1.0" && !matches!(self.transfer, Transfer::None) {
+    pub(in crate::h1) fn try_version(self, version: Version) -> Result<Self, Error> {
+        if version == Version::Ten && !matches!(self.transfer, Transfer::None) {
             return Err(Error::Http10TransferEncoding);
         }
         Ok(self)

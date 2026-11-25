@@ -1,9 +1,8 @@
 use o3::buffer::resident;
 use sark_core::{
-    body::credit,
-    decode::{self, exec, request},
+    decode::{self, request},
     manifold::{
-        schedule::{self, typed},
+        schedule,
         server::Event,
         stream::{Boundary, Message as _, Section},
     },
@@ -15,9 +14,8 @@ use crate::{
     frame::numbers,
     server::{
         self, payload,
-        payload::Buffer,
         state::exchange::{Deferred, Routed},
-        sync::book::{self, Book, Next, State, phase::Phase},
+        sync::book::{self, Book, phase::Phase},
     },
     stream,
 };
@@ -32,18 +30,18 @@ type Connection<'d, P> = machine::Connection<
 type Incoming<'d, P> = Event<Connection<'d, P>>;
 pub(in crate::server::sync) mod head;
 
-pub(in crate::server::sync) struct Ingress<'a, 'd: 'a, R: decode::Decode> {
+pub(in crate::server::sync) struct Ingress<'a, 'd: 'a, R: decode::Decode<'d>> {
     book: &'a mut Book<'d, R>,
     connection: &'a mut Connection<'d, R::Plan>,
 }
 
 impl<'a, 'd: 'a, R> Ingress<'a, 'd, R>
 where
-    R: decode::Decode,
-    R::Prepared: request::Synchronous,
-    <<R::Head as request::Head>::Start as request::Selection<R::Prepared>>::Deferred<
-        Routed<'d, R::Prepared, R::Routes>,
-    >: Deferred<'d, R::Prepared, R::Routes>,
+    R: decode::Decode<'d>,
+    R::Prepared: request::Synchronous<'d>,
+    <<R::Head as request::Head<'d>>::Start as request::Selection>::Deferred<
+        Routed<'d, R>,
+    >: Deferred<'d, R>,
 {
     pub(in crate::server::sync) fn new(
         book: &'a mut Book<'d, R>,
@@ -58,19 +56,19 @@ where
     fn try_receive(
         &mut self,
         stream: stream::Key,
-        input: request::Admitted<exec::Sync, R::Prepared, Buffer<'d>>,
-    ) -> Result<(), request::Admitted<exec::Sync, R::Prepared, Buffer<'d>>> {
+        input: crate::server::state::exchange::Buffered<'d, R::Prepared>,
+    ) -> Result<(), crate::server::state::exchange::Buffered<'d, R::Prepared>> {
         let Some(slot) = self.book.runtime.vacant(stream) else {
             return Err(input);
         };
-        slot.store(State::Idle(input));
+        slot.store(Phase::Receiving(input), None);
         Ok(())
     }
 
     fn discard(&mut self, stream: stream::Key) -> Result<(), payload::Error> {
-        if let Some(phase) = self.book.runtime.remove(stream) {
+        if let Some(entry) = self.book.runtime.entry(stream) {
             // SAFETY: the phase is removed from the runtime beside this account.
-            unsafe { book::raw::close(phase, &mut self.book.credit, self.connection) }?;
+            unsafe { book::raw::close(entry.into_inner(), &mut self.book.credit, self.connection) }?;
         }
         Ok(())
     }
@@ -83,7 +81,7 @@ where
         self.connection.streams().cancel(stream, error);
     }
 
-    fn reject(&mut self, failure: schedule::Insert<stream::Key, Next<'d, R>>) {
+    fn reject(&mut self, failure: schedule::Insert<stream::Key, Phase<'d, R>>) {
         let (stream, error) = match &failure {
             schedule::Insert::Full { stream, .. } => (*stream, numbers::ErrorCode::EnhanceYourCalm),
             schedule::Insert::Occupied { stream, .. }
@@ -105,7 +103,7 @@ where
         if let Err(failure) = self
             .book
             .runtime
-            .try_insert(stream, typed::Next::Control(phase, block))
+            .try_insert(stream, phase, schedule::Activation::control(block))
         {
             self.reject(failure);
         }
@@ -118,44 +116,25 @@ where
         boundary: Boundary,
         limits: server::Config,
     ) {
-        let Some(mut entry) = self.book.runtime.entry(stream) else {
+        let Some(entry) = self.book.runtime.entry(stream) else {
             data.discard();
             return;
         };
-        let pushed = match &mut entry {
-            // SAFETY: this entry and account are selected from the same table.
-            typed::Entry::Control(entry) => unsafe {
-                book::raw::try_push(entry.get_mut(), &mut self.book.credit, data, limits)
-            },
-            typed::Entry::Idle(entry) => {
-                let input = entry.get_mut();
-                let limit = input.body().max_body();
-                Ok(self.book.credit.scope(|mut ledger| {
-                    // SAFETY: this body is selected from the runtime paired with
-                    // this account; the exclusive loan cannot leave this scope.
-                    let mut body = unsafe { payload::raw::Loan::new(input.body_mut(), &ledger) };
-                    body.try_push(
-                        &mut ledger,
-                        credit::Disabled::new(),
-                        data,
-                        limits.request(limit),
-                        limits.connection(),
-                    )
-                }))
-            }
-            typed::Entry::Data(_) => Err(data),
+        let mut entry = entry.into_inner();
+        let pushed = unsafe {
+            book::raw::try_push(entry.get_mut(), &mut self.book.credit, data, limits)
         };
         match pushed {
             Ok(payload::Push::Accepted) => {}
             Ok(payload::Push::Rejected { input, error }) => {
                 input.discard();
                 // SAFETY: removal consumes the same entry selected beside this account.
-                let error = unsafe {
-                    book::raw::close(entry.remove(), &mut self.book.credit, self.connection)
-                }
-                .err()
-                .unwrap_or(error)
-                .code();
+                let error = match unsafe {
+                    book::raw::close(entry, &mut self.book.credit, self.connection)
+                } {
+                    Ok(()) => error.code(),
+                    Err(error) => error.code(),
+                };
                 self.connection.streams().cancel(stream, error);
                 return;
             }
@@ -183,7 +162,7 @@ where
             // SAFETY: this entry and account are selected from the same table.
             unsafe {
                 book::raw::finish(
-                    entry,
+                    entry.into_inner(),
                     &mut self.book.credit,
                     self.connection,
                     stream,
@@ -193,54 +172,55 @@ where
         }
     }
 
-    pub(in crate::server::sync) fn run(
+    pub(in crate::server::sync) fn event<O: Copy, P>(
         &mut self,
         router: &R,
         limits: server::Config,
-        mut next: impl FnMut(&mut Connection<'d, R::Plan>) -> Option<Incoming<'d, R::Plan>>,
-        mut report: impl FnMut(conn::Error),
+        event: Incoming<'d, R::Plan>,
+        owner: O,
+        report: &mut P,
     ) where
-        <R::Head as request::Head>::Start: head::Begin<'d, R>,
+        P: crate::server::app::Diagnostic<std::convert::Infallible, O>,
+        <R::Head as request::Head<'d>>::Start: head::Begin<'d, R>,
     {
-        while let Some(event) = next(self.connection) {
-            match event {
-                Event::Head {
-                    message: frame,
-                    head,
-                    section: part,
-                } => {
-                    let stream = frame.key();
-                    let boundary = frame.boundary();
-                    if matches!(part, Section::Trailing) {
-                        if matches!(boundary, Boundary::End) {
-                            self.finish(stream, limits);
-                        }
-                        continue;
+        match event {
+            Event::Head {
+                message: frame,
+                head,
+                section: part,
+            } => {
+                let stream = frame.key();
+                let boundary = frame.boundary();
+                if matches!(part, Section::Trailing) {
+                    if matches!(boundary, Boundary::End) {
+                        self.finish(stream, limits);
                     }
-                    let head = match head.try_request() {
-                        Ok(head) => head,
-                        Err(_) => {
-                            self.reset(stream, numbers::ErrorCode::ProtocolError);
-                            continue;
-                        }
-                    };
-                    if let Some(start) = self.select(router, stream, head, boundary, limits) {
-                        head::Begin::begin(start, self, router, stream, limits, &mut report);
-                    }
+                    return;
                 }
-                Event::Data {
-                    message: frame,
-                    data,
-                } => self.data(frame.key(), data, frame.boundary(), limits),
-                Event::Reset { stream, .. } => {
-                    let result = self.discard(stream);
-                    if let Err(error) = result {
-                        self.connection.streams().cancel(stream, error.code());
+                let head = match head.try_request() {
+                    Ok(head) => head,
+                    Err(_) => {
+                        self.reset(stream, numbers::ErrorCode::ProtocolError);
+                        return;
                     }
+                };
+                if let Some(start) = self.select(router, stream, head, boundary, limits) {
+                    head::Begin::begin(start, self, router, stream, limits, owner, report);
                 }
-                Event::Retired(retired) => match retired {},
-                Event::Control | Event::Established => {}
             }
+            Event::Data {
+                message: frame,
+                data,
+            } => self.data(frame.key(), data, frame.boundary(), limits),
+            Event::Reset { stream, .. } => {
+                let result = self.discard(stream);
+                if let Err(error) = result {
+                    self.connection.streams().cancel(stream, error.code());
+                }
+            }
+            Event::Retired(retired) => match retired {},
+            Event::Control | Event::Established => {}
         }
+
     }
 }

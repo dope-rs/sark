@@ -1,7 +1,5 @@
 //! Allocation-free scheduling over carrier-owned stream records.
 
-pub mod data;
-pub mod typed;
 
 mod drive;
 mod occupied;
@@ -10,7 +8,7 @@ mod records;
 mod runtime;
 mod vacant;
 
-use o3::depot::{array::Index, map::direct};
+use o3::depot::{array::Index, map::direct, queue::indexed::lanes};
 pub use occupied::Occupied;
 pub use records::Records;
 pub use runtime::Runtime;
@@ -19,6 +17,8 @@ pub use vacant::Vacant;
 use crate::manifold;
 
 const LANES: usize = 7;
+pub type Entry<'a, K, T> = lanes::entry::Occupied<'a, K, T, LANES>;
+pub type Vacancy<'a, K, T> = lanes::entry::Vacancy<'a, K, T, LANES>;
 const CONTROL_READY: Index<LANES> = Index::at::<0>();
 const DATA_READY: Index<LANES> = Index::at::<1>();
 const CONNECTION_WAIT: Index<LANES> = Index::at::<2>();
@@ -99,7 +99,7 @@ pub enum WorkClass {
 }
 
 impl WorkClass {
-    const fn ready_lane(self) -> Index<LANES> {
+    pub const fn ready_lane(self) -> Index<LANES> {
         match self {
             Self::Control => CONTROL_READY,
             Self::Data => DATA_READY,
@@ -127,6 +127,10 @@ pub struct ControlTurn<B> {
 }
 
 impl<B> ControlTurn<B> {
+    pub const fn from_step(step: DataTurn<B>, activity: WorkClass) -> Self {
+        Self { step, activity }
+    }
+
     pub const fn progress(next: WorkClass) -> Self {
         Self {
             step: Step::Progress(next),
@@ -177,6 +181,26 @@ impl<B: Copy> ControlTurn<B> {
     }
 }
 
+impl<B: Block> ControlTurn<B> {
+    /// Applies the selected turn to the same resident slot.
+    pub fn apply<K: manifold::raw::Key, T>(self, slot: Entry<'_, K, T>) -> Self {
+        match self.step {
+            Step::Complete => slot.discard(),
+            Step::Idle => slot.unlink(),
+            Step::Progress(next) => slot.move_to_back(next.ready_lane()),
+            Step::Blocked(block) => {
+                let wait = block.wait();
+                if !matches!((wait, self.activity), (Wait::Egress, WorkClass::Data))
+                    || slot.lane() != Some(DATA_READY)
+                {
+                    slot.move_to_back(self.activity.blocked_lane(Some(wait)));
+                }
+            }
+        }
+        self
+    }
+}
+
 /// One data quantum and its complete scheduling continuation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DataTurn<B> {
@@ -199,19 +223,6 @@ impl<B: Copy> DataTurn<B> {
 
 /// The same scheduling steps as [`DataTurn`], named for the control quantum.
 type Step<B> = DataTurn<B>;
-
-/// Exact storage destination after a terminal event.
-pub enum Settlement<T> {
-    Keep(T),
-    Remove,
-}
-
-/// The terminal event delivered to a record owner.
-pub enum Terminal<E> {
-    Complete,
-    Idle,
-    Failed(E),
-}
 
 /// Whether a successful record transaction also makes it runnable.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -240,46 +251,20 @@ impl<B> Activation<B> {
     }
 }
 
-/// Failure to update one exact resident stream.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Error<E> {
-    Missing,
-    Rejected(E),
-}
-
-/// Terminal policy for one payload-specific resident state.
-pub trait Settle<T> {
+/// Runs one turn while owning its exact resident slot.
+pub trait Driver<T> {
     type Key: manifold::raw::Key;
-    type Error;
-
-    fn settle(
-        &mut self,
-        stream: Self::Key,
-        value: &mut T,
-        terminal: Terminal<Self::Error>,
-    ) -> Settlement<()>;
-}
-
-/// Payload-specific state machine driven inside one resident domain.
-pub trait Driver<T>: Settle<T> {
     type Block: Block;
     type Permit;
 
     fn permit(&mut self) -> Option<Self::Permit>;
 
-    fn control(
+    fn turn(
         &mut self,
         permit: Self::Permit,
-        stream: Self::Key,
-        value: &mut T,
-    ) -> Result<ControlTurn<Self::Block>, Self::Error>;
-
-    fn data(
-        &mut self,
-        permit: Self::Permit,
-        stream: Self::Key,
-        value: &mut T,
-    ) -> Result<DataTurn<Self::Block>, Self::Error>;
+        slot: Entry<'_, Self::Key, T>,
+        class: WorkClass,
+    ) -> ControlTurn<Self::Block>;
 }
 
 /// Exact amount of scheduler work performed by one drive.

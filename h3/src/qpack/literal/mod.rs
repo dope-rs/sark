@@ -89,7 +89,10 @@ impl<'a> Raw<'a> {
                     prefix | <integer::PrefixedInt<BITS> as Prefix>::HUFFMAN_BIT,
                     out,
                 );
-                measured.encode(out);
+                match measured.try_encode(out) {
+                    Ok(()) => {}
+                    Err(never) => match never {},
+                }
             }
             Self::Plain(bytes) => {
                 length.encode(prefix, out);

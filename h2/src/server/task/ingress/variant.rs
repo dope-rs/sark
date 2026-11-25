@@ -2,116 +2,68 @@ use std::{mem, ptr};
 
 use o3::{
     depot,
-    depot::{index::Initialized, queue::indexed::keyed},
+    depot::{index::Initialized, map::direct, queue::{indexed::keyed, links}},
 };
-use sark_core::{
-    body::{self, stream::Stream},
-    decode::{request, state},
-};
-
+use sark_core::decode::{request, state};
 use crate::{
-    server::{
-        state::exchange,
-        task::ingress::{
-            Occupied, Removed, Vacancy,
-            entry::{self, Entry},
-        },
-    },
+    server::{state::exchange, task::ingress::{Removed, entry::{self, Entry}}},
     stream,
 };
 
 #[repr(C)]
-pub(super) struct Variant<T, Q> {
+struct Fields<T, Q> {
     tag: u8,
     value: T,
     link: keyed::Link<stream::Key, Q>,
 }
 
-#[repr(C)]
-struct Prefix<T> {
-    tag: u8,
-    value: T,
-}
+// The plane names this repr(u8) variant and these exact ordered fields.
+pub(super) unsafe trait Variant<E>: Sized {
+    type Value;
 
-impl<T, Q> Variant<T, Q> {
-    /// Checks this `repr(C)` mirror within `E`, a `repr(u8)` enum with these fields.
-    /// Its per-variant tag places the payload at `T`'s alignment.
-    /// The retained plane must select this variant.
-    const fn prove<E>() {
-        Prefix::<T>::prove::<E>();
-        assert!(mem::offset_of!(Self, value) == mem::offset_of!(Prefix<T>, value));
-        assert!(mem::size_of::<Self>() <= mem::size_of::<E>());
-        assert!(mem::align_of::<Self>() <= mem::align_of::<E>());
+    fn link(
+        live: depot::raw::Proof<
+            (&direct::Table<stream::Key, E>, links::Index), Initialized<Self>
+        >,
+    ) -> &keyed::Link<stream::Key, Self> {
+        let (value, _) = direct::Table::project(live);
+        unsafe {
+            &*ptr::addr_of!((*value.as_ptr().cast::<Fields<Self::Value, Self>>()).link)
+        }
+    }
+
+    unsafe fn parts<Q>(
+        occupied: &mut direct::Occupied<'_, stream::Key, E, Q>,
+    ) -> (ptr::NonNull<Self::Value>, ptr::NonNull<keyed::Link<stream::Key, Self>>) {
+        let fields = ptr::from_mut(occupied.get_mut()).cast::<Fields<Self::Value, Self>>();
+        unsafe {
+            (
+                ptr::NonNull::new_unchecked(ptr::addr_of_mut!((*fields).value)),
+                ptr::NonNull::new_unchecked(ptr::addr_of_mut!((*fields).link)),
+            )
+        }
+    }
+
+    fn take(
+        occupied: direct::Occupied<'_, stream::Key, E, Self>,
+    ) -> Removed<direct::Vacant<'_, stream::Key, E, Self>, Self::Value, Self> {
+        let (vacant, value) = occupied.take();
+        let value = mem::ManuallyDrop::new(value);
+        let Fields { value, link, .. } = unsafe {
+            ptr::from_ref(&*value).cast::<Fields<Self::Value, Self>>().read()
+        };
+        (vacant, value, link)
     }
 }
 
-impl<T> Prefix<T> {
-    const fn prove<E>() {
-        assert!(mem::offset_of!(Self, tag) == 0);
-        assert!(mem::offset_of!(Self, value) == mem::align_of::<T>());
-        assert!(mem::size_of::<Self>() <= mem::size_of::<E>());
-        assert!(mem::align_of::<Self>() <= mem::align_of::<E>());
-    }
-}
-
-impl<'d, P: request::Prepared, F: state::Family<P>>
-    Variant<exchange::Routed<'d, P, F>, entry::Admission>
+unsafe impl<'d, P: request::Prepared<'d>, F: state::body::Flow<exchange::Accepted<'d>>, B>
+    Variant<Entry<'d, P, F, B>> for entry::Admission
 {
-    pub(super) fn link<'a, B: body::Build<'d>>(
-        live: depot::raw::Proof<
-            (&'a Entry<'d, P, F, B>, stream::Key),
-            Initialized<entry::Admission>,
-        >,
-    ) -> &'a keyed::Link<stream::Key, entry::Admission> {
-        const { Self::prove::<Entry<'d, P, F, B>>() };
-        // SAFETY: `repr(u8)` gives this `repr(C)` mirror the Routed field offsets.
-        // The evaluated proof bounds the view within Entry, and the retained
-        // admission plane selects exactly that variant for this borrow.
-        unsafe { &(*ptr::from_ref(*live.source()).cast::<Self>()).link }
-    }
-
-    pub(super) fn take<'a, B: body::Build<'d>>(
-        occupied: Occupied<'a, 'd, P, F, B, entry::Admission>,
-    ) -> Removed<
-        Vacancy<'a, 'd, P, F, B, entry::Admission>,
-        exchange::Routed<'d, P, F>,
-        entry::Admission,
-    > {
-        const { Self::prove::<Entry<'d, P, F, B>>() };
-        let (vacant, value) = occupied.take();
-        let value = mem::ManuallyDrop::new(value);
-        // SAFETY: `repr(u8)` gives this mirror the exact Routed field layout.
-        // The evaluated proof bounds its read, and native admission selects
-        // that variant, moving its payload and link out of the enum once.
-        let Self { value, link, .. } = unsafe { ptr::from_ref(&*value).cast::<Self>().read() };
-        (vacant, value, link)
-    }
+    type Value = request::Guarded<F>;
 }
 
-impl<'d, B: body::Build<'d>> Variant<Stream<'d, B>, entry::Build> {
-    pub(super) fn link<'a, P: request::Prepared, F: state::Family<P>>(
-        live: depot::raw::Proof<
-            (&'a Entry<'d, P, F, B>, stream::Key),
-            Initialized<entry::Build>,
-        >,
-    ) -> &'a keyed::Link<stream::Key, entry::Build> {
-        const { Self::prove::<Entry<'d, P, F, B>>() };
-        // SAFETY: `repr(u8)` gives this `repr(C)` mirror the Streaming field offsets.
-        // The evaluated proof bounds the view within Entry, and the retained
-        // build plane selects exactly that variant for this borrow.
-        unsafe { &(*ptr::from_ref(*live.source()).cast::<Self>()).link }
-    }
-
-    pub(super) fn take<'a, P: request::Prepared, F: state::Family<P>>(
-        occupied: Occupied<'a, 'd, P, F, B, entry::Build>,
-    ) -> Removed<Vacancy<'a, 'd, P, F, B, entry::Build>, Stream<'d, B>, entry::Build> {
-        const { Self::prove::<Entry<'d, P, F, B>>() };
-        let (vacant, value) = occupied.take();
-        let value = mem::ManuallyDrop::new(value);
-        // SAFETY: `repr(u8)` gives this mirror the exact Streaming field layout.
-        // The evaluated proof bounds its read, and the native build plane selects
-        // that variant, moving its payload and link out of the enum once.
-        let Self { value, link, .. } = unsafe { ptr::from_ref(&*value).cast::<Self>().read() };
-        (vacant, value, link)
-    }
+unsafe impl<'d, P: request::Prepared<'d>, F: state::body::Flow<exchange::Accepted<'d>>, B>
+    Variant<Entry<'d, P, F, B>> for entry::Build
+{
+    type Value = B;
 }

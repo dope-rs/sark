@@ -1,4 +1,11 @@
-use dope::core::driver::life::recovery;
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::settings;
+use dope::core::driver::settings::claim::Needs;
+use dope::manifold;
+use dope::manifold::network::{listener, wire};
+use dope::manifold::network::wire::domain;
+use dope::runtime::random::HashState;
+use dope::runtime::topology::lending;
 pub mod common;
 
 use std::{convert::Infallible, io::Read, net::TcpStream, time::Duration};
@@ -39,7 +46,7 @@ use crate::common::{
             OutputFairness, OutputTrace, PROBE, Trace, assert_replies,
         },
         settings::Settings,
-        wire::Peer,
+        wire::{Live, Peer},
     },
 };
 
@@ -96,27 +103,35 @@ fn event_budget() {
     let settings = Settings::new(bind, Limits::default());
     let bank =
         Bank::try_new(settings.connections.count(), settings.limits).expect("gRPC readiness bank");
-    let prepared = settings
-        .try_prepare(
-            listener,
-            Plan::new(
-                Fairness {
-                    trace: &trace,
-                    first: true,
-                },
-                &bank,
-                mode::Direct,
-            ),
-        )
+    let recipe = Plan::new(
+                    Fairness {
+                        trace: &trace,
+                        first: true,
+                    },
+                    &bank,
+                    mode::Direct,
+                );
+    let plan = settings.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
+    let layout = Needs::from_tree(&plan)
+        .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
         .expect("server resources");
-    let mut reports = Reports::new(prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     let mut finish = session::Completion::new();
-    prepared.with_local(
-        |worker| {
-            worker.lend(|plan, stage| {
-                plan.install(stage, |host, stage| {
-                    let (host, wait) = host.into_parts();
-                    let result = stage.with_app(&mut finish, host, |mut app| {
+    dope_test::scope::Driver::new(layout).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
+            let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
+            let app = recipe.build::<wire::Identity, KeyTag<0>>(protocol)
+                .map_err(manifold::BuildError::Factory).map_err(lending::Error::Build)?;
+            let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+            let prepared = install.prepare(hash, &mut session.driver())
+                .map_err(manifold::BuildError::Create).map_err(lending::Error::Build)?;
+            let watch = listener::Watch::new();
+            let completed = {
+                let native = prepared.build(app, &watch, &mut session.driver())
+                    .map_err(manifold::BuildError::Create).map_err(lending::Error::Build)?;
+                match session.admit(None) {
+                    Ok(session) => session.with_app(manifold::app::Host::new(native), |mut app| {
                         flood_h2.try_flush(&flood_io).expect("write frames");
                         assert_eq!(
                             fibers::TEST
@@ -143,55 +158,51 @@ fn event_budget() {
                         assert!(matches!(events.as_slice(), [Event::First, Event::Probe(seen), Event::Done(total)] if *seen < BURST && *total == BURST), "unfair or repeated events: {events:?}");
                         trace.events.set(events);
                         assert_eq!(trace.flood.get(), BURST, "flood callback count");
-                    });
-                    assert!(wait.watch().error().is_none(), "listener accept");
-                    result
-                })
-            })
-        },
-        recovery::Policy::new(|event| reports.push(event), common::recover),
+                        for (socket, client, stream, echo) in [
+                            (&flood_io, &mut flood_h2, flood, false),
+                            (&probe_io, &mut probe_h2, probe, true),
+                        ] {
+                            let mut socket = Live::try_new(socket, &mut app).expect("live reply socket");
+                            let mut bodies = [Vec::new()];
+                            let mut done = [false];
+                            let mut input = [0; 4096];
+                            while !done[0] {
+                                let read = socket.read(&mut input).expect("read reply");
+                                assert_ne!(read, 0, "reply closed before terminal status");
+                                client
+                                    .ingress()
+                                    .ingest(&input[..read])
+                                    .expect("reply frames");
+                                assert_replies(client, &[stream], &mut bodies, &mut done);
+                            }
+                            let msgs = Bytes::try_messages(&bodies[0]).expect("reply messages");
+                            if echo {
+                                assert_eq!(msgs.len(), 1);
+                                assert_eq!(msgs[0], PROBE);
+                            } else {
+                                assert!(msgs.is_empty());
+                            }
+                        }
+                    }),
+                    Err(failed) => failed.complete(),
+                }
+            };
+            let result = completed.finish(&mut finish);
+            assert!(watch.error().is_none(), "listener accept");
+            result
+        }),
+        |event| reports.push(event),
         |result| match result {
-            Ok(Ok(Ok(()))) => (),
-            Ok(Ok(Err(error))) => panic!("gRPC session: {:?}", error.cause()),
-            Ok(Err(error)) => panic!("gRPC install: {error:?}"),
-            Err(error) => panic!(
-                "gRPC runtime: {:?}",
-                error.kind().map(|output| {
-                    output.as_ref().map(|session| {
-                        session.as_ref().map(|_| ()).map_err(session::Error::cause)
-                    })
-                })
-            ),
+            Ok(Ok(value)) => value,
+            Ok(Err(lending::Error::Build(cause))) => panic!("gRPC construction: {cause:?}"),
+            Ok(Err(lending::Error::Run(cause))) => panic!("gRPC session: {:?}", cause.cause()),
+            Err(cause) => panic!("gRPC native retirement: {:?}", cause.cause()),
         },
     );
     assert!(
         reports.events().expect("retirement owners").is_empty(),
         "retirement: {reports:?}"
     );
-    for (mut socket, client, stream, echo) in [
-        (&flood_io, &mut flood_h2, flood, false),
-        (&probe_io, &mut probe_h2, probe, true),
-    ] {
-        let mut bodies = [Vec::new()];
-        let mut done = [false];
-        let mut input = [0; 4096];
-        while !done[0] {
-            let read = socket.read(&mut input).expect("read reply");
-            assert_ne!(read, 0, "reply closed before terminal status");
-            client
-                .ingress()
-                .ingest(&input[..read])
-                .expect("reply frames");
-            assert_replies(client, &[stream], &mut bodies, &mut done);
-        }
-        let msgs = Bytes::try_messages(&bodies[0]).expect("reply messages");
-        if echo {
-            assert_eq!(msgs.len(), 1);
-            assert_eq!(msgs[0], PROBE);
-        } else {
-            assert!(msgs.is_empty());
-        }
-    }
     })
     .expect("fairness deadline");
 }
@@ -209,18 +220,28 @@ fn output_retries() {
         let settings = Settings::new(address, limits);
         let trace = OutputTrace::new(competing);
         let bank = Bank::try_new(settings.connections.count(), limits).expect("gRPC bank");
-        let prepared = settings
-            .try_prepare(listener, Plan::new(OutputFairness(&trace), &bank, mode::Direct))
+        let recipe = Plan::new(OutputFairness(&trace), &bank, mode::Direct);
+        let plan = settings.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
+        let layout = Needs::from_tree(&plan)
+            .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
             .expect("server resources");
-        let mut reports =
-            Reports::new(prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
         let mut finish = session::Completion::new();
-        prepared.with_local(
-            |worker| {
-                worker.lend(|plan, stage| {
-                    plan.install(stage, |host, stage| {
-                        let (host, wait) = host.into_parts();
-                        let result = stage.with_app(&mut finish, host, |mut app| {
+        dope_test::scope::Driver::new(layout).run(
+            (),
+            dope_test::scope::Run::new(|_, mut session| {
+                let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
+                let app = recipe.build::<wire::Identity, KeyTag<0>>(protocol)
+                    .map_err(manifold::BuildError::Factory).map_err(lending::Error::Build)?;
+                let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+                let prepared = install.prepare(hash, &mut session.driver())
+                    .map_err(manifold::BuildError::Create).map_err(lending::Error::Build)?;
+                let watch = listener::Watch::new();
+                let completed = {
+                    let native = prepared.build(app, &watch, &mut session.driver())
+                        .map_err(manifold::BuildError::Create).map_err(lending::Error::Build)?;
+                    match session.admit(None) {
+                        Ok(session) => session.with_app(manifold::app::Host::new(native), |mut app| {
                             let mut peer = Peer::try_config(
                                 address,
                                 config::Config {
@@ -323,25 +344,20 @@ fn output_retries() {
                                 "released probe waited for all {seen} of {BURST} ready outputs"
                             );
                             drop(peer);
-                        });
-                        assert!(wait.watch().error().is_none(), "listener accept");
-                        result
-                    })
-                })
-            },
-            recovery::Policy::new(|event| reports.push(event), common::recover),
+                        }),
+                        Err(failed) => failed.complete(),
+                    }
+                };
+                let result = completed.finish(&mut finish);
+                assert!(watch.error().is_none(), "listener accept");
+                result
+            }),
+            |event| reports.push(event),
             |result| match result {
-                Ok(Ok(Ok(()))) => (),
-                Ok(Ok(Err(error))) => panic!("gRPC session: {:?}", error.cause()),
-                Ok(Err(error)) => panic!("gRPC install: {error:?}"),
-                Err(error) => panic!(
-                    "gRPC runtime: {:?}",
-                    error.kind().map(|output| {
-                        output.as_ref().map(|session| {
-                            session.as_ref().map(|_| ()).map_err(session::Error::cause)
-                        })
-                    })
-                ),
+                Ok(Ok(value)) => value,
+                Ok(Err(lending::Error::Build(cause))) => panic!("gRPC construction: {cause:?}"),
+                Ok(Err(lending::Error::Run(cause))) => panic!("gRPC session: {:?}", cause.cause()),
+                Err(cause) => panic!("gRPC native retirement: {:?}", cause.cause()),
             },
         );
         assert!(
@@ -410,8 +426,7 @@ fn stream_turns() {
                         },
                         context,
                         listener,
-                        common::recover,
-                        |result| result.expect("gRPC runtime"),
+                        |cause| panic!("{cause:?}"),
                     )
                     .expect("gRPC readiness bank");
                 let events = trace.events.take();

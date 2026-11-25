@@ -14,6 +14,7 @@ pub(super) struct Core {
     insert_count: u64,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct View<'a, M: mode::Kind = mode::Staged> {
     entries: &'a table::Table<M>,
     core: &'a Core,
@@ -56,14 +57,6 @@ pub enum Reference {
         resident: usize,
     },
 }
-
-impl<M: mode::Kind> Clone for View<'_, M> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<M: mode::Kind> Copy for View<'_, M> {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Error {

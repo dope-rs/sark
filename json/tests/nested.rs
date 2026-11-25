@@ -1,6 +1,6 @@
-use std::{convert::Infallible, num::NonZero};
+use std::{ num::NonZero};
 
-use dope_core::driver::{Binding, life::recovery, schedule::ready::task::owner::Capacity, settings};
+use dope_core::driver::{Binding, schedule::ready::task::owner::Capacity, settings};
 use dope_test::{
     alloc::Tracker,
     scope::{self, Driver},
@@ -238,13 +238,10 @@ fn request_fields_share_id() {
             let ids = Seq::new(binding.sequence());
             let id = ids.try_next().expect("request id");
             let owner = Shared::try_copy(&encoded).expect("input owner");
-            let decoder =
+            let mut decoder =
                 segment::Decoder::<CatalogScoped<'_>, _>::try_feed(id).expect("request decoder");
-            let mut decoder = match decoder.push(owner.into()) {
-                segment::Transfer::Accepted(decoder) => Some(decoder.close()),
-                segment::Transfer::Rejected { .. } => None,
-            }
-            .expect("input owner");
+            assert!(decoder.try_push(owner.into()).is_ok(), "input owner");
+            decoder.close();
             let request = loop {
                 let (progress, activity) =
                     Tracker::activity(|| decoder.poll(NonZero::<usize>::MIN));
@@ -284,12 +281,7 @@ fn request_fields_share_id() {
                     == id
             );
         },
-        recovery::Policy::new(
-            |event| reports.push(event),
-            |failure: recovery::Recovery<'_, '_>| -> Infallible {
-                panic!("native recovery: {:?}", failure.cause())
-            },
-        ),
+        |event| reports.push(event),
         |result| {
             result
                 .as_ref()

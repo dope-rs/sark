@@ -55,7 +55,7 @@ impl<'a> Source<'a> {
         Ok(Measured { source: self, len })
     }
 
-    pub fn encode(self, out: &mut impl Extend<u8>) {
+    pub fn try_encode<W: Sink>(self, out: &mut W) -> Result<(), W::Error> {
         let mut buffer: u64 = 0;
         let mut bits_in: u32 = 0;
         for &byte in self.0 {
@@ -65,14 +65,15 @@ impl<'a> Source<'a> {
             bits_in += len;
             while bits_in >= 8 {
                 bits_in -= 8;
-                out.extend([(buffer >> bits_in) as u8]);
+                out.write_byte((buffer >> bits_in) as u8)?;
             }
         }
         if bits_in > 0 {
             let pad_bits = 8 - bits_in;
             buffer = (buffer << pad_bits) | ((1u64 << pad_bits) - 1);
-            out.extend([buffer as u8]);
+            out.write_byte(buffer as u8)?;
         }
+        Ok(())
     }
 }
 
@@ -81,8 +82,8 @@ impl Measured<'_> {
         self.len
     }
 
-    pub fn encode(self, out: &mut impl Extend<u8>) {
-        self.source.encode(out);
+    pub fn try_encode<W: Sink>(self, out: &mut W) -> Result<(), W::Error> {
+        self.source.try_encode(out)
     }
 }
 
@@ -144,21 +145,6 @@ impl<'a> Encoded<'a> {
         let (decoder, sink, decoded) = Decoder::new().feed_into(self.0, sink)?.into_parts();
         match decoder.finish() {
             Ok(()) => Ok((sink, decoded)),
-            Err(cause) => Err(Failure {
-                sink,
-                cause: DecodeError::InvalidEncoding(cause),
-                progress: Progress::new(self.0.len(), decoded),
-            }),
-        }
-    }
-
-    pub fn decode_with<E, F>(self, sink: F) -> Result<(), Failure<F, E>>
-    where
-        F: FnMut(u8) -> Result<(), E>,
-    {
-        let (decoder, sink, decoded) = Decoder::new().feed(self.0, sink)?.into_parts();
-        match decoder.finish() {
-            Ok(()) => Ok(()),
             Err(cause) => Err(Failure {
                 sink,
                 cause: DecodeError::InvalidEncoding(cause),

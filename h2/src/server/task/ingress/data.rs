@@ -1,30 +1,34 @@
-use dope::{core::driver::route::Identity, manifold::network::listener::conn};
+use std::ptr::NonNull;
+
 use o3::{
     buffer::resident,
     depot,
     depot::{map::direct, queue::indexed::keyed},
 };
 use sark_core::{
-    body::{self, admit::Retention, credit, input, stream},
+    body::{credit, stream},
     decode::{request, state},
     duplex,
-    life::exchange::Id,
-    manifold::stream::{Boundary, Payload as _},
+    life::{self, exchange::Id},
+    manifold::{
+        stream::Boundary,
+        task::app::Runtime,
+    },
 };
-use sark_http::payload::owned;
 
 use crate::{
     conn::{Error, event},
     server::{
         self, payload,
-        state::{exchange, exchange::Deferred as _},
+        state::exchange,
         task::{
             book,
             ingress::{
-                self, Build, Receiving, Routes, Streams, Variant,
+                Buffered, Build, Receiving, Routes, Variant,
                 entry::{self, Entry},
                 errors,
             },
+            response,
         },
     },
     stream::Key,
@@ -34,28 +38,13 @@ type Output<T, E> = Result<Progress<T>, E>;
 
 pub(in crate::server::task) struct Data<'a, 'd, P, F, B>
 where
-    P: request::Prepared,
-    F: state::Family<P>,
-    B: body::Build<'d>,
+    P: request::Prepared<'d>,
+    F: state::body::Flow<exchange::Accepted<'d>>,
 {
-    pub(super) entries: &'a mut direct::Table<Key, Entry<'d, P, F, B>>,
-    pub(super) ready: &'a mut keyed::Fifo<Key, entry::Build>,
-    pub(super) admission: &'a mut keyed::Fifo<Key, entry::Admission>,
-    pub(super) credit: &'a mut credit::raw::Account,
-}
-
-pub(in crate::server::task) enum Discard<'d, ID: Identity> {
-    Missing(Id<conn::Id<'d, ID>, Key>),
-    Removed(Id<conn::Id<'d, ID>, Key>),
-    Failed {
-        exchange: Id<conn::Id<'d, ID>, Key>,
-        error: payload::Error,
-    },
-}
-
-pub(in crate::server::task) enum Route {
-    Missing,
-    Finished,
+    pub(in crate::server::task) entries: &'a mut direct::Table<Key, Entry<'d, P, F, B>>,
+    pub(in crate::server::task) ready: &'a mut keyed::Fifo<Key, entry::Build>,
+    pub(in crate::server::task) admission: &'a mut keyed::Fifo<Key, entry::Admission>,
+    pub(in crate::server::task) credit: &'a mut credit::raw::Account,
 }
 
 #[derive(Clone, Copy)]
@@ -66,9 +55,8 @@ pub(in crate::server::task) enum Schedule {
 
 impl<'a, 'd, P, F, B> Data<'a, 'd, P, F, B>
 where
-    P: request::Prepared,
-    F: state::Family<P>,
-    B: body::Build<'d>,
+    P: request::Prepared<'d>,
+    F: state::body::Flow<exchange::Accepted<'d>>,
 {
     pub(in crate::server::task) fn from_book<D, X>(
         book: &'a mut book::Book<'d, P, F, B, D, X>,
@@ -84,13 +72,15 @@ where
         }
     }
 
-    pub(in crate::server::task) fn try_route<E: credit::Evidence>(
+    pub(in crate::server::task) fn try_route<R, E: credit::Evidence>(
         &mut self,
         stream: Key,
-        request: request::Guarded<F::State<state::Routed>>,
+        request: request::Guarded<R::Guarded<state::Routed>>,
         evidence: E,
-    ) -> Result<(), Error> {
-        let state = exchange::Routed::new(request);
+    ) -> Result<(), Error>
+    where R: sark_core::decode::Decode<'d, Guarded<exchange::Accepted<'d>> = F>,
+    {
+        let state = request::Guarded::new(R::defer_guarded::<exchange::Accepted<'d>>(request.into_state()));
         let vacant = match self.entries.try_vacant(stream) {
             Ok(vacant) => vacant,
             Err(error) => {
@@ -108,7 +98,7 @@ where
 
     pub(in crate::server::task) fn take_route(
         &mut self,
-    ) -> Option<(Key, exchange::Routed<'d, P, F>)> {
+    ) -> Option<(Key, request::Guarded<F>)> {
         let live = keyed::Fifo::first(self)?;
         // SAFETY: both loans come from the original admission root retained by the endpoint.
         let live = unsafe {
@@ -116,35 +106,9 @@ where
         };
         let (occupied, queue) = direct::Occupied::from_live(live);
         let key = occupied.key();
-        let (vacant, state, link) =
-            Variant::<exchange::Routed<'d, P, F>, entry::Admission>::take(occupied);
+        let (vacant, state, link) = entry::Admission::take(occupied);
         Routes::remove(vacant, &link, queue);
         Some((key, state))
-    }
-
-    pub(in crate::server::task) fn finish_route(
-        &mut self,
-        stream: Key,
-        admitted: impl FnOnce(),
-    ) -> Result<Route, payload::Error> {
-        let occupied = match self.entries.entry(stream) {
-            Some(occupied) => occupied,
-            None => return Ok(Route::Missing),
-        };
-        let (vacant, entry) = occupied.take();
-        let (entry, result) = match entry {
-            Entry::Routed { state, link } => {
-                admitted();
-                let (state, result) = match state.try_finish() {
-                    Ok(state) => (state, Ok(Route::Finished)),
-                    Err((error, state)) => (state, Err(error)),
-                };
-                (Entry::Routed { state, link }, result)
-            }
-            entry => (entry, Ok(Route::Missing)),
-        };
-        vacant.insert(entry);
-        result
     }
 
     pub(in crate::server::task) fn build(self) -> Build<'a, 'd, P, F, B> {
@@ -155,36 +119,71 @@ where
         }
     }
 
-    pub(in crate::server::task) fn discard<ID: Identity, E: credit::Evidence>(
-        &mut self,
-        exchange: Id<conn::Id<'d, ID>, Key>,
-        admitted: impl FnOnce() -> E,
-    ) -> Discard<'d, ID> {
-        let stream = exchange.stream();
-        let Some(entry) = self.remove_any(stream) else {
-            return Discard::Missing(exchange);
-        };
-        let evidence = admitted();
-        let result = self.credit.scope(|mut ledger| match entry {
-            Entry::Routed { state, .. } => {
-                // SAFETY: this route was removed from this exact Book.
-                unsafe { exchange::raw::Routed::new(state, &mut ledger) }.discard(evidence)
+
+}
+
+pub(in crate::server::task) fn discard<'a, 'd, P, F, B, R, E>(
+    mut occupied: super::Occupied<'a, 'd, P, F, B>,
+    ready: &mut keyed::Fifo<Key, entry::Build>,
+    admission: &mut keyed::Fifo<Key, entry::Admission>,
+    credit: &mut credit::raw::Account,
+    evidence: E,
+) -> Result<(), payload::Error>
+where
+    P: request::Prepared<'d>,
+    F: state::body::Flow<exchange::Accepted<'d>>,
+    R: Runtime<'d, Prepared = P, Build = B, Guarded<exchange::Accepted<'d>> = F>,
+    E: credit::Evidence,
+{
+    let key = occupied.key();
+    match occupied.get_mut() {
+            Entry::Routed { state, link } => {
+                let state = NonNull::from(state);
+                let link = NonNull::from(link);
+                let owner = super::Queue {
+                    entries: occupied.table(),
+                    selected: (key, unsafe { link.as_ref() }),
+                    queue: admission,
+                };
+                unsafe { keyed::Slot::from_source(depot::raw::Proof::new(owner)) }.remove();
+                let (vacant, state) = unsafe { super::raw::take_field(occupied, state) };
+                let result = credit.scope(|mut ledger| {
+                    unsafe { exchange::raw::Routed::new(state.into_inner(), &mut ledger) }
+                        .discard(evidence)
+                });
+                drop(vacant);
+                result
             }
             Entry::Buffered(buffered) => {
-                // SAFETY: this request was removed from this exact Book.
-                unsafe { exchange::raw::Closing::new(buffered.request, &mut ledger) }
-                    .discard::<Receiving<'d>, _>(evidence)
+                let field = NonNull::from(buffered);
+                let (vacant, buffered) = unsafe { super::raw::take_field(occupied, field) };
+                let result = credit.scope(|mut ledger| {
+                    unsafe { exchange::raw::Closing::new(buffered.into_inner(), &mut ledger) }
+                        .discard::<Receiving<'d>, _>(evidence)
+                });
+                drop(vacant);
+                result
             }
-            Entry::Streaming { body, .. } => {
-                // SAFETY: this builder was removed from this exact Book.
-                let body = unsafe { ledger.bind(body) };
-                payload::discard(body.into_release(), &mut ledger, evidence)
+            Entry::Streaming { body, link } => {
+                let body = NonNull::from(body);
+                let link = NonNull::from(link);
+                let owner = super::Queue {
+                    entries: occupied.table(),
+                    selected: (key, unsafe { link.as_ref() }),
+                    queue: ready,
+                };
+                if let Ok(member) = keyed::Slot::try_new(owner) {
+                    member.remove();
+                }
+                credit.scope(|mut ledger| {
+                    let loan = unsafe { ledger.bind_mut(&mut *body.as_ptr()) };
+                    let vacant = occupied.into_uninit();
+                    let loan = unsafe { loan.into_slot() };
+                    let result = payload::discard(R::release(loan), &mut ledger, evidence);
+                    drop(vacant);
+                    result
+                })
             }
-        });
-        match result {
-            Ok(()) => Discard::Removed(exchange),
-            Err(error) => Discard::Failed { exchange, error },
-        }
     }
 }
 
@@ -195,164 +194,187 @@ const _: () = {
 
 impl<'a, 'd, P, F, B> Data<'a, 'd, P, F, B>
 where
-    P: request::Prepared,
-    F: state::Family<P>,
-    B: body::Build<'d>,
+    P: request::Prepared<'d>,
+    F: state::body::Flow<exchange::Accepted<'d>>,
 {
-    pub(in crate::server::task) fn push<E: credit::Evidence>(
+    pub(in crate::server::task) fn push<R, C: Copy, M: crate::server::state::Transitions<C>>(
         self,
-        stream: Key,
+        exchange: Id<C, Key>,
         data: event::DataPayload<resident::Shared<'d>>,
         boundary: Boundary,
         limits: server::Config,
-        admitted: impl FnOnce() -> E,
-    ) -> Output<<P::Family as state::Family<P>>::State<Receiving<'d>>, errors::Push<B::Error>>
+        mode: &mut M,
+    ) -> Output<Buffered<'d, P>, errors::Push<R::PushError>>
     where
-        B: body::Push<'d>,
+        R: Runtime<'d, Prepared = P, Build = B, Guarded<exchange::Accepted<'d>> = F>,
     {
-        let occupied = match self.entries.entry(stream) {
-            Some(occupied) => occupied,
-            None => {
-                data.discard();
-                return Ok(Progress::Idle);
-            }
+        let stream = exchange.stream();
+        let Some(mut occupied) = self.entries.entry(stream) else {
+            data.discard();
+            return Ok(Progress::Idle);
         };
-        let evidence = admitted();
-        let (vacant, entry) = occupied.take();
-        match entry {
-            Entry::Routed { mut state, link } => {
+        crate::server::state::Transitions::progress(mode, exchange);
+        if matches!(boundary, Boundary::End) {
+            mode.observe(life::Event::InputFinished(exchange));
+        }
+        let evidence = mode.body(exchange);
+        match occupied.get_mut() {
+            Entry::Routed { state, .. } => {
                 let pushed = self.credit.scope(|mut ledger| {
-                    // SAFETY: the route and account were selected from the
-                    // same exclusively borrowed Book by this Data owner.
-                    unsafe { exchange::raw::Route::new(&mut state, &mut ledger) }
+                    unsafe { exchange::raw::Route::new(state, &mut ledger) }
                         .try_push(evidence, data, limits)
                 });
-
-                let (state, result) = match Self::settle(pushed) {
-                    Ok(()) if matches!(boundary, Boundary::End) => match state.try_finish() {
-                        Ok(state) => (state, Ok(Progress::Idle)),
-                        Err((error, state)) => (state, Err(errors::Push::Payload(error))),
-                    },
-                    Ok(()) => (state, Ok(Progress::Idle)),
-                    Err(error) => (state, Err(errors::Push::Payload(error))),
-                };
-                vacant.insert(Entry::Routed { state, link });
-                result
+                Self::settle(pushed).map_err(errors::Push::Payload)?;
+                if matches!(boundary, Boundary::End) {
+                    unsafe { super::raw::finish_route::<R>(state) }
+                        .map_err(errors::Push::Payload)?;
+                }
+                Ok(Progress::Idle)
             }
-            Entry::Buffered(mut buffered) => {
+            Entry::Buffered(buffered) => {
                 let pushed = self.credit.scope(|mut ledger| {
-                    // SAFETY: the buffered request and account were selected
-                    // from the same exclusively borrowed Book.
-                    unsafe { ingress::raw::Buffering::new(&mut buffered, &mut ledger) }
-                        .try_push(evidence, data, limits)
+                    unsafe {
+                        exchange::raw::push_buffered(
+                            buffered, &mut ledger, evidence, data, limits,
+                        )
+                    }
                 });
                 match pushed {
                     payload::Push::Accepted if matches!(boundary, Boundary::End) => {
-                        Ok(Progress::Request(buffered.request))
+                        let field = NonNull::from(buffered);
+                        let (vacant, buffered) = unsafe {
+                            super::raw::take_field(occupied, field)
+                        };
+                        let request = buffered.into_inner();
+                        drop(vacant);
+                        Ok(Progress::Request(request))
                     }
                     pushed => {
-                        vacant.insert(Entry::Buffered(buffered));
-                        Self::settle(pushed)
-                            .map(|()| Progress::Idle)
-                            .map_err(errors::Push::Payload)
+                        Self::settle(pushed).map_err(errors::Push::Payload)?;
+                        Ok(Progress::Idle)
                     }
                 }
             }
             Entry::Streaming { body, link } => {
-                let schedule =
-                    body.retention() == Retention::Retained || matches!(boundary, Boundary::End);
-                let request = limits.request(body.max_body());
-                self.credit.scope(|mut ledger| {
-                    // SAFETY: this builder was selected from the incoming table
-                    // permanently paired with this exact Book account.
-                    let body = unsafe { ledger.bind(body) };
-                    let len = data.len();
-                    let chunks = data.count();
-                    let pushed = body.try_push(
-                        &mut ledger,
-                        evidence,
-                        input::Input::new(data, len, chunks),
-                        boundary,
-                        (request, limits.connection()),
-                        |data| {
-                            let (segments, _) = data.into_parts();
-                            owned::Segments::from(segments)
-                        },
-                    );
-                    let (body, result) = match pushed {
-                        stream::Push::Accepted(body) => (body, Ok(())),
-                        stream::Push::Discarded { build, input } => {
+                let request = limits.request(R::max_body(body));
+                let result = self.credit.scope(|mut ledger| {
+                    let mut evidence = evidence;
+                    let mut loan = unsafe { ledger.bind_mut(&mut *body) };
+                    match R::try_push(
+                        &mut loan, &mut ledger, &mut evidence, data,
+                        request, limits.connection(),
+                    ) {
+                        stream::Push::Accepted => {
+                            if matches!(boundary, Boundary::End) {
+                                R::try_end(body).map_err(errors::Push::Input)?;
+                            }
+                            Ok(true)
+                        }
+                        stream::Push::Discarded(input) => {
+                            let result = match boundary {
+                                Boundary::More => Ok(()),
+                                Boundary::End => R::try_end(body),
+                            };
+                            drop(evidence);
                             input.discard();
-                            (build, Ok(()))
+                            result.map(|()| matches!(boundary, Boundary::End))
+                                .map_err(errors::Push::Input)
                         }
-                        stream::Push::Refused {
-                            build,
-                            input,
-                            error,
-                        } => {
+                        stream::Push::Refused { input, error } => {
+                            drop(evidence);
                             input.discard();
-                            (build, Err(errors::Push::Input(error)))
+                            Err(errors::Push::Input(error))
                         }
-                        stream::Push::Failed { build, error } => {
-                            (build, Err(errors::Push::Input(error)))
-                        }
-                        stream::Push::Rejected { build, error } => {
-                            (build, Err(errors::Push::Build(error)))
-                        }
+                        stream::Push::Failed(error) => Err(errors::Push::Input(error)),
+                        stream::Push::Rejected(error) => Err(errors::Push::Build(error)),
+                    }
+                });
+                let link = NonNull::from(link);
+                if matches!(result, Ok(true)) {
+                    let owner = super::Queue {
+                        entries: occupied.table(),
+                        selected: (stream, unsafe { link.as_ref() }),
+                        queue: self.ready,
                     };
-                    if result.is_ok()
-                        && schedule
-                        && let Err(vacant) = Streams::new(&vacant, &link, self.ready)
-                    {
+                    if let Err(vacant) = keyed::Slot::try_new(owner) {
                         vacant.push::<false>();
                     }
-                    // SAFETY: the successor returns to its original Book slot.
-                    let body = unsafe { ledger.store(body) };
-                    vacant.insert(Entry::Streaming { body, link });
-                    result?;
-                    Ok(Progress::Streaming)
-                })
+                }
+                result?;
+                Ok(Progress::Streaming)
             }
         }
     }
+}
 
-    pub(in crate::server::task) fn finish<E: credit::Evidence>(
-        self,
-        stream: Key,
-        admitted: impl FnOnce() -> E,
-    ) -> Output<<P::Family as state::Family<P>>::State<Receiving<'d>>, payload::Error> {
-        let occupied = match self.entries.entry(stream) {
-            Some(occupied) => occupied,
-            None => return Ok(Progress::Idle),
-        };
-        let evidence = admitted();
-        let (vacant, entry) = occupied.take();
-        match entry {
-            Entry::Buffered(buffered) => Ok(Progress::Request(buffered.request)),
-            Entry::Streaming { body, link } => self.credit.scope(|mut ledger| {
-                // SAFETY: selection retained this Book's exact builder and account.
-                let body = unsafe { ledger.bind(body) };
-                match body.try_finish(&mut ledger, evidence) {
-                    body::Transfer::Accepted(body) => {
-                        if let Err(vacant) = Streams::new(&vacant, &link, self.ready) {
-                            vacant.push::<false>();
-                        }
-                        // SAFETY: the successor returns to the selected Book slot.
-                        let body = unsafe { ledger.store(body) };
-                        vacant.insert(Entry::Streaming { body, link });
-                        Ok(Progress::Streaming)
+impl<'d, P, F, B, D, X> book::Book<'d, P, F, B, D, X>
+where
+    P: request::Prepared<'d>,
+    F: state::body::Flow<exchange::Accepted<'d>>,
+    D: duplex::Session<'d>,
+{
+    pub(in crate::server::task) fn finish_input<R, C: Copy>(
+        &mut self,
+        exchange: Id<C, Key>,
+        mode: &mut impl life::Mode<C, Key>,
+    ) -> Output<Buffered<'d, P>, response::input::Error>
+    where
+        R: Runtime<'d, Prepared = P, Build = B, Guarded<exchange::Accepted<'d>> = F>,
+    {
+        let stream = exchange.stream();
+        let Some(mut occupied) = self.incoming.entry(stream) else {
+            let Some(entry) = self.responses.entry(stream) else {
+                return Ok(Progress::Idle);
+            };
+            mode.observe(life::Event::InputFinished(exchange));
+            let mut entry = entry;
+            let result = match entry.get_mut() {
+                response::Response::Duplex { input } => {
+                    let result = input.finish().map_err(response::input::Error::Machine);
+                    if result.is_ok() {
+                        entry.activate(sark_core::manifold::schedule::Activation::data(None));
                     }
-                    body::Transfer::Rejected { build: body, error } => {
-                        // SAFETY: rejection retains this same Book's original builder.
-                        let body = unsafe { ledger.store(body) };
-                        vacant.insert(Entry::Streaming { body, link });
-                        Err(payload::Error::Body(error))
-                    }
+                    response::Duplex::Applied(result)
                 }
-            }),
-            other => {
-                vacant.insert(other);
+                value => value.finish(),
+            };
+            if let response::Duplex::Applied(result) = result {
+                result?;
+            }
+            return Ok(Progress::Idle);
+        };
+        mode.observe(life::Event::InputFinished(exchange));
+        match occupied.get_mut() {
+            Entry::Routed { state, .. } => {
+                unsafe { super::raw::finish_route::<R>(state) }
+                    .map_err(response::input::Error::Input)?;
                 Ok(Progress::Idle)
+            }
+            Entry::Buffered(buffered) => {
+                drop(mode.body(exchange));
+                let field = NonNull::from(buffered);
+                let (vacant, body) = unsafe { super::raw::take_field(occupied, field) };
+                let body = body.into_inner();
+                drop(vacant);
+                Ok(Progress::Request(body))
+            }
+            Entry::Streaming { body, link } => {
+                let event = mode.body(exchange);
+                let result = R::try_end(body);
+                drop(event);
+                result.map_err(|error| {
+                    response::input::Error::Input(payload::Error::Body(error))
+                })?;
+                let link = NonNull::from(link);
+                let owner = super::Queue {
+                    entries: occupied.table(),
+                    selected: (stream, unsafe { link.as_ref() }),
+                    queue: &mut self.build_ready,
+                };
+                if let Err(vacant) = keyed::Slot::try_new(owner) {
+                    vacant.push::<false>();
+                }
+                Ok(Progress::Streaming)
             }
         }
     }
@@ -360,9 +382,8 @@ where
 
 impl<'a, 'd, P, F, B> Data<'a, 'd, P, F, B>
 where
-    P: request::Prepared,
-    F: state::Family<P>,
-    B: body::Build<'d>,
+    P: request::Prepared<'d>,
+    F: state::body::Flow<exchange::Accepted<'d>>,
 {
     fn settle(
         pushed: payload::Push<event::DataPayload<resident::Shared<'d>>>,
@@ -376,20 +397,7 @@ where
         }
     }
 
-    fn remove_any(&mut self, stream: Key) -> Option<Entry<'d, P, F, B>> {
-        let occupied = self.entries.entry(stream)?;
-        let (vacant, entry) = occupied.take();
-        match &entry {
-            Entry::Routed { link, .. } => Routes::remove(vacant, link, self.admission),
-            Entry::Streaming { link, .. } => {
-                if let Ok(member) = Streams::new(&vacant, link, self.ready) {
-                    member.remove();
-                }
-            }
-            Entry::Buffered(_) => {}
-        }
-        Some(entry)
-    }
+
 }
 
 pub(in crate::server::task) enum Progress<T> {
@@ -399,7 +407,7 @@ pub(in crate::server::task) enum Progress<T> {
 }
 
 // SAFETY: Data permanently pairs the admission FIFO with its direct table.
-unsafe impl<'d, P: request::Prepared, F: state::Family<P>, B: body::Build<'d>>
+unsafe impl<'d, P: request::Prepared<'d>, F: state::body::Flow<exchange::Accepted<'d>>, B>
     depot::raw::KeySource<entry::Admission> for &mut Data<'_, 'd, P, F, B>
 {
     type Key = Key;

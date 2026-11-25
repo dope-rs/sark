@@ -32,7 +32,7 @@ fn refusal_avoids_scratch() {
         for encoding in [Encoding::Plain, Encoding::Huffman] {
             for capacity in [0, 64] {
                 let mut block = Vec::new();
-                PrefixedInt::<5>::new(capacity).encode(0x20, &mut block);
+                assert!(PrefixedInt::<5>::new(capacity).try_encode(0x20, &mut block).is_ok());
                 block.extend(
                     Literal::new(field.name, field.value)
                         .try_with(true, encoding)
@@ -91,7 +91,7 @@ fn refusal_keeps_table() {
         (LATE_RESIZE, decode::Error::LateResize),
     ] {
         let mut block = Vec::new();
-        PrefixedInt::<5>::new(64).encode(0x20, &mut block);
+        assert!(PrefixedInt::<5>::new(64).try_encode(0x20, &mut block).is_ok());
         block.extend(Literal::new(GET[3].name, GET[3].value).encode_plain(true));
         block.extend_from_slice(FIRST_DYNAMIC);
         let field = OVERSIZED_INDEXED[1];
@@ -125,7 +125,7 @@ fn refusal_keeps_table() {
 #[test]
 fn refusal_checks_huffman() {
     let mut block = Vec::new();
-    PrefixedInt::<5>::new(64).encode(0x20, &mut block);
+    assert!(PrefixedInt::<5>::new(64).try_encode(0x20, &mut block).is_ok());
     let field = OVERSIZED_INDEXED[1];
     block.extend(
         Literal::new(field.name, field.value)

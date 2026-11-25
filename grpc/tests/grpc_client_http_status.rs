@@ -14,43 +14,44 @@ use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code,
     client::{
-        call::{bidi, response, unary},
         config::Limits,
         receive,
         session::Session,
     },
     details::{Diagnostic, Fault},
     metadata::Metadata,
-    protocol::{Block, section},
+    protocol::section,
 };
 use sark_h2::{ServerRole, client, conn::machine::Connection};
+use common::headers;
 
 #[test]
 fn ignores_informational() {
     Session::with(
         client::Plan::<section::Plan>::new(Limits::default().calls()).expect("client plan"),
         |mut client| {
-            let call = bidi::Session::open(&mut client, b"/svc/Watch", None, &Metadata::new()).expect("call");
-            let call = bidi::Session::finish(&mut client, call).expect("request end");
+            let call = client.open_bidi(b"/svc/Watch", None, &Metadata::new()).expect("call");
+            let call = client.finish(call).expect("request end");
             let mut server = Connection::<ServerRole>::try_new().expect("server");
             let ids = transfer::try_request(&mut client, &mut server).expect("request");
-            let mut info = Block::new();
-            info.push(b":status", b"103").expect("informational status");
-            info.push(b"x-meta-bin", b"!").expect("HTTP metadata");
-            info.push(b"grpc-status", b"0").expect("interim metadata");
+            let info = [
+                headers::status(b"103"),
+                headers::field(b"x-meta-bin", b"!"),
+                headers::field(b"grpc-status", b"0"),
+            ];
             server.streams().headers().respond(ids[0], &info, Boundary::More).expect("informational headers");
             transfer::try_response(&mut client, &mut server).expect("interim response");
-            assert!(response::Session::try_poll(&mut client, &call).expect("ignore informational fields").is_none());
+            assert!(client.poll_stream(&call).expect("ignore informational fields").is_none());
             Response::new(&mut server, ids[0]).try_respond(FIRST_RESPONSE).expect("final response");
             transfer::try_response(&mut client, &mut server).expect("final transfer");
-            assert!(matches!(response::Session::try_poll(&mut client, &call), Ok(Some(receive::Response::Headers { .. }))));
-            let event = response::Session::try_poll(&mut client, &call).expect("message").expect("queued message");
+            assert!(matches!(client.poll_stream(&call), Ok(Some(receive::Response::Headers { .. }))));
+            let event = client.poll_stream(&call).expect("message").expect("queued message");
             let message = match event {
             receive::Response::Message { message } => Some(message),
             _ => None,
         }.expect("message");
             assert_eq!(message.payload.contiguous(), Some(FIRST_RESPONSE));
-            assert!(matches!(response::Session::try_poll(&mut client, &call), Ok(Some(receive::Response::Trailers { status })) if status.code() == Code::Ok));
+            assert!(matches!(client.poll_stream(&call), Ok(Some(receive::Response::Trailers { status })) if status.code() == Code::Ok));
         },
     ).expect("client session");
 }
@@ -75,7 +76,7 @@ fn terminal_status_priority() {
                 transfer::try_response(&mut client, &mut server)
                     .expect("HTTP error remains local to its call");
 
-                let response = unary::Session::try_poll(&mut client, &calls[0])
+                let response = client.try_poll(&calls[0])
                     .expect("error call lookup")
                     .expect("terminal status");
                 assert_eq!(response.status.code(), expected);
@@ -85,7 +86,7 @@ fn terminal_status_priority() {
                         Diagnostic::HttpStatus(code) if code.as_u16() == 503
                     ));
                 }
-                let response = unary::Session::try_poll(&mut client, &calls[1])
+                let response = client.try_poll(&calls[1])
                     .expect("concurrent call lookup")
                     .expect("concurrent completion");
                 assert_eq!(
@@ -107,7 +108,7 @@ fn rejects_ok_media() {
         let limits = Settings::new(Some(3), Some(1), None, None)
             .try_build()
             .expect("one completed response slot");
-        Session::with_limits(
+        Session::<o3::buffer::storage::Shared>::with_limits(
             client::Plan::<section::Plan>::new(limits.calls()).expect("client plan"),
             limits,
             |mut client| {
@@ -137,11 +138,11 @@ fn rejects_ok_media() {
                     .expect("invalid media stays local while completion is full");
 
                 drop(
-                    unary::Session::try_poll(&mut client, &calls[0])
+                    client.try_poll(&calls[0])
                         .expect("first call lookup")
                         .expect("release completion slot"),
                 );
-                let error = unary::Session::try_poll(&mut client, &calls[1])
+                let error = client.try_poll(&calls[1])
                     .err()
                     .expect("invalid media completes its call with an error");
                 assert_eq!(error.code(), Code::Unknown);
@@ -149,7 +150,7 @@ fn rejects_ok_media() {
                     Diagnostic::from(&error),
                     Diagnostic::SectionStored(Fault::ContentType)
                 ));
-                let response = unary::Session::try_poll(&mut client, &calls[2])
+                let response = client.try_poll(&calls[2])
                     .expect("healthy call lookup")
                     .expect("healthy concurrent completion");
                 assert_eq!(
@@ -191,12 +192,12 @@ fn drains_http_body() {
                 transfer::try_response(&mut client, &mut server)
                     .expect("HTTP error body drains without failing the connection");
 
-                let response = unary::Session::try_poll(&mut client, &calls[0])
+                let response = client.try_poll(&calls[0])
                     .expect("error call lookup")
                     .expect("terminal status");
                 assert_eq!(response.status.code(), expected);
                 assert!(response.message.is_none(), "HTTP body was drained");
-                let response = unary::Session::try_poll(&mut client, &calls[1])
+                let response = client.try_poll(&calls[1])
                     .expect("concurrent call lookup")
                     .expect("concurrent completion");
                 assert_eq!(
@@ -237,7 +238,7 @@ fn retains_grpc_override() {
             transfer::try_response(&mut client, &mut server)
                 .expect("gRPC responses remain independent");
 
-            let response = unary::Session::try_poll(&mut client, &calls[0])
+            let response = client.try_poll(&calls[0])
                 .expect("first call lookup")
                 .expect("gRPC completion");
             assert_eq!(
@@ -247,7 +248,7 @@ fn retains_grpc_override() {
                     .contiguous(),
                 Some(SECOND_RESPONSE)
             );
-            let response = unary::Session::try_poll(&mut client, &calls[1])
+            let response = client.try_poll(&calls[1])
                 .expect("concurrent call lookup")
                 .expect("concurrent completion");
             assert_eq!(
@@ -284,11 +285,11 @@ fn ends_without_trailers() {
             transfer::try_response(&mut client, &mut server)
                 .expect("missing gRPC trailers remain local to their call");
 
-            let response = unary::Session::try_poll(&mut client, &calls[0])
+            let response = client.try_poll(&calls[0])
                 .expect("error call lookup")
                 .expect("HTTP fallback completion");
             assert_eq!(response.status.code(), Code::Unavailable);
-            let response = unary::Session::try_poll(&mut client, &calls[1])
+            let response = client.try_poll(&calls[1])
                 .expect("concurrent call lookup")
                 .expect("concurrent completion");
             assert_eq!(

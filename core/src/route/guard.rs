@@ -49,40 +49,37 @@ impl<'req> Head<'req> {
     }
 }
 
-/// Synchronous policy evaluated after routing and before request-body admission.
 pub trait Guard<S> {
     type Egress<'d>: bound::Bound + 'd;
 
-    type Break<'req, 'd>: dispatch::Complete<'req, 'd>
+    fn check<'req, 'd, W>(
+        head: Head<'req>,
+        state: &'req S,
+        writer: W,
+    ) -> ControlFlow<W::Done, W>
     where
         'd: 'req,
-        S: 'req;
+        S: 'req,
+        W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>;
+}
 
-    fn check<'req, 'd>(head: Head<'req>, state: &'req S) -> ControlFlow<Self::Break<'req, 'd>>
+impl<S, G: Guard<S>, H: Guard<S>> Guard<S> for (G, H) {
+    type Egress<'d> = bound::Max<G::Egress<'d>, H::Egress<'d>>;
+
+    fn check<'req, 'd, W>(
+        head: Head<'req>,
+        state: &'req S,
+        writer: W,
+    ) -> ControlFlow<W::Done, W>
     where
         'd: 'req,
-        S: 'req;
-}
-
-/// Protocol response staging for one guard chain.
-/// A rejection consumes it, keeping reservation and emission linear without
-/// type erasure.
-#[doc(hidden)]
-pub trait Reject<'req, 'd: 'req>: Sized {
-    type Break;
-
-    fn try_reject<R>(self, response: R) -> Self::Break
-    where
-        R: dispatch::Complete<'req, 'd>;
-}
-
-impl<'req, 'd: 'req, E: dispatch::Accept<'d>> Reject<'req, 'd> for E {
-    type Break = Result<E::Output, E::Error>;
-
-    fn try_reject<R>(self, response: R) -> Self::Break
-    where
-        R: dispatch::Complete<'req, 'd>,
+        S: 'req,
+        W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>,
     {
-        dispatch::Complete::complete(response, self)
+        let writer = match G::check(head, state, writer) {
+            ControlFlow::Continue(writer) => writer,
+            ControlFlow::Break(done) => return ControlFlow::Break(done),
+        };
+        H::check(head, state, writer)
     }
 }

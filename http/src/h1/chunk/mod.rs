@@ -25,14 +25,14 @@ pub enum Boundary {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Fragment<'input> {
+pub enum Fragment<'input, T = num::NonZero<usize>> {
     More(usize),
     Data {
         consumed: num::NonZero<usize>,
         bytes: &'input [u8],
         boundary: Boundary,
     },
-    Trailer(num::NonZero<usize>),
+    Trailer(T),
     Complete {
         consumed: num::NonZero<usize>,
         /// The trailer suffix in this input, excluding the terminating empty line.
@@ -96,137 +96,131 @@ impl Framer {
         input: &'input [u8],
         limits: &Limit,
     ) -> Result<Run<'input>, Error> {
-        let (next, run) =
-            self.prepare::<scan::Whole>(input, limits.body_bytes, &limits.framing, usize::MAX)?;
-        *self = next;
-        Ok(run)
+        self.advance(input, limits.body_bytes, &limits.framing, usize::MAX)
     }
 
     pub fn decode<'input>(
-        self,
+        &mut self,
         input: &'input [u8],
         limits: &Limit,
         data: usize,
-    ) -> Result<(Self, Fragment<'input>), Error> {
-        let (next, output) =
-            self.prepare::<scan::Fragments>(input, limits.body_bytes, &limits.framing, data)?;
-        Ok((next, output.fragment()))
+    ) -> Result<Fragment<'input>, Error> {
+        self.advance(input, limits.body_bytes, &limits.framing, data)
     }
 
-    pub(in crate::h1) fn prepare<'input, M: scan::Mode>(
-        mut self,
+    pub(in crate::h1) fn advance<'input, M: scan::Mode<'input>>(
+        &mut self,
         input: &'input [u8],
         max_body: usize,
         limits: &Framing,
         data: usize,
-    ) -> Result<(Self, M::Output<'input>), Error> {
-        let ControlFlow::Continue(mut active) = self.phase else {
-            return Ok((self, M::finished(input)));
+    ) -> Result<M, Error> {
+        let ControlFlow::Continue(resident) = &mut self.phase else {
+            return Ok(M::finished(input));
         };
+        let mut active = *resident;
+        let mut wire = self.wire_bytes;
+        let mut body = self.body_bytes;
         let mut pos = 0usize;
-        while let Some(&byte) = input.get(pos) {
-            match active {
-                Active::Size(size) => {
-                    let offset = self.wire_bytes;
-                    let wire = Self::wire(self.wire_bytes, 1, limits)?;
-                    let (size, progress) = size.scan(byte, offset, limits.line_bytes)?;
-                    self.wire_bytes = wire;
-                    pos += 1;
-                    active = if progress == size::Progress::Complete {
-                        Active::SizeLf(size)
-                    } else {
-                        Active::Size(size)
-                    };
-                }
-                Active::SizeLf(size) => {
-                    let offset = self.wire_bytes;
-                    let wire = Self::wire(self.wire_bytes, 1, limits)?;
-                    let size = size.finish(byte, offset, limits.line_bytes)?;
-                    let (body, next) = Self::check_size(self.body_bytes, size.value(), max_body)?;
-                    self.wire_bytes = wire;
-                    self.body_bytes = body;
-                    pos += 1;
-                    active = next;
-                }
-                Active::Data(left) => {
-                    let tail = &input[pos..];
-                    let Some(amount) = num::NonZero::new(left.get().min(tail.len()).min(data))
-                    else {
-                        break;
-                    };
-                    self.wire_bytes = Self::wire(self.wire_bytes, amount.get(), limits)?;
-                    let bytes = &tail[..amount.get()];
-                    let consumed = amount.saturating_add(pos);
-                    pos = consumed.get();
-                    let boundary = match num::NonZero::new(left.get() - amount.get()) {
-                        Some(left) => {
-                            active = Active::Data(left);
-                            Boundary::More
-                        }
-                        None => {
-                            active = Active::DataCr;
-                            Boundary::End
-                        }
-                    };
-                    if let Some(output) = M::data(consumed, bytes, boundary) {
-                        self.phase = ControlFlow::Continue(active);
-                        return Ok((self, output));
+        let output = 'scan: {
+            while let Some(&byte) = input.get(pos) {
+                match active {
+                    Active::Size(size) => {
+                        let offset = wire;
+                        wire = Self::wire(wire, 1, limits)?;
+                        let (size, progress) = size.scan(byte, offset, limits.line_bytes)?;
+                        pos += 1;
+                        active = if progress == size::Progress::Complete {
+                            Active::SizeLf(size)
+                        } else {
+                            Active::Size(size)
+                        };
                     }
-                }
-                Active::DataCr => {
-                    self.wire_bytes =
-                        Self::exact(self.wire_bytes, byte, b'\r', Syntax::DataCr, limits)?;
-                    pos += 1;
-                    active = Active::DataLf;
-                }
-                Active::DataLf => {
-                    self.wire_bytes =
-                        Self::exact(self.wire_bytes, byte, b'\n', Syntax::DataLf, limits)?;
-                    pos += 1;
-                    active = Active::Size(size::Size::default());
-                }
-                Active::Trailer(state) => {
-                    let cursor = trailer::Cursor {
-                        state,
-                        wire: self.wire_bytes,
-                    };
-                    let (progress, bytes) = cursor.scan(&input[pos..], limits)?;
-                    match progress {
-                        trailer::Progress::More { next, consumed } => {
-                            self.wire_bytes = next.wire;
-                            self.phase = ControlFlow::Continue(Active::Trailer(next.state));
-                            let output = match consumed {
-                                Some(consumed) => M::trailer(
-                                    input,
-                                    trailer::Pending {
-                                        bytes,
-                                        consumed: consumed.saturating_add(pos),
-                                        cursor: next,
-                                    },
-                                ),
-                                None => M::pending(input, pos),
-                            };
-                            return Ok((self, output));
+                    Active::SizeLf(size) => {
+                        let offset = wire;
+                        wire = Self::wire(wire, 1, limits)?;
+                        let size = size.finish(byte, offset, limits.line_bytes)?;
+                        (body, active) = Self::check_size(body, size.value(), max_body)?;
+                        pos += 1;
+                    }
+                    Active::Data(left) => {
+                        let tail = &input[pos..];
+                        let Some(amount) = num::NonZero::new(left.get().min(tail.len()).min(data))
+                        else {
+                            break;
+                        };
+                        wire = Self::wire(wire, amount.get(), limits)?;
+                        let bytes = &tail[..amount.get()];
+                        let consumed = amount.saturating_add(pos);
+                        pos = consumed.get();
+                        let remaining = num::NonZero::new(left.get() - amount.get());
+                        let boundary = if remaining.is_some() {
+                            Boundary::More
+                        } else {
+                            Boundary::End
+                        };
+                        let output = M::data(consumed, bytes, boundary);
+                        let phase = if output.is_some() {
+                            &mut *resident
+                        } else {
+                            &mut active
+                        };
+                        match remaining {
+                            Some(left) => *phase = Active::Data(left),
+                            None => *phase = Active::DataCr,
                         }
-                        trailer::Progress::Complete {
-                            wire,
-                            consumed,
-                            trailers,
-                        } => {
-                            self.wire_bytes = wire;
-                            self.phase = ControlFlow::Break(trailers);
-                            return Ok((
-                                self,
-                                M::complete(input, consumed.saturating_add(pos), bytes),
-                            ));
+                        if let Some(output) = output {
+                            break 'scan output;
+                        }
+                    }
+                    Active::DataCr => {
+                        wire = Self::exact(wire, byte, b'\r', Syntax::DataCr, limits)?;
+                        pos += 1;
+                        active = Active::DataLf;
+                    }
+                    Active::DataLf => {
+                        wire = Self::exact(wire, byte, b'\n', Syntax::DataLf, limits)?;
+                        pos += 1;
+                        active = Active::Size(size::Size::default());
+                    }
+                    Active::Trailer(state) => {
+                        let cursor = trailer::Cursor { state, wire };
+                        let (progress, bytes) = cursor.scan(&input[pos..], limits)?;
+                        match progress {
+                            trailer::Progress::More { next, consumed } => {
+                                wire = next.wire;
+                                *resident = Active::Trailer(next.state);
+                                break 'scan match consumed {
+                                    Some(consumed) => M::trailer(
+                                        input,
+                                        trailer::Pending {
+                                            bytes,
+                                            consumed: consumed.saturating_add(pos),
+                                            cursor: next,
+                                        },
+                                    ),
+                                    None => M::pending(input, pos),
+                                };
+                            }
+                            trailer::Progress::Complete {
+                                wire: end,
+                                consumed,
+                                trailers,
+                            } => {
+                                wire = end;
+                                self.phase = ControlFlow::Break(trailers);
+                                break 'scan M::complete(input, consumed.saturating_add(pos), bytes);
+                            }
                         }
                     }
                 }
             }
-        }
-
-        self.phase = ControlFlow::Continue(active);
-        Ok((self, M::pending(input, pos)))
+            *resident = active;
+            M::pending(input, pos)
+        };
+        self.wire_bytes = wire;
+        self.body_bytes = body;
+        Ok(output)
     }
 
     fn wire(current: usize, amount: usize, limits: &Framing) -> Result<usize, Error> {

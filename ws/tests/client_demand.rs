@@ -1,7 +1,6 @@
 pub mod common;
 
 use std::{
-    convert::Infallible,
     io::{self, Read as _},
     net::TcpListener,
     task::Poll,
@@ -12,13 +11,11 @@ use common::{
     client::topology,
     peer::Peer as _,
 };
-use dope::core::driver::life::recovery;
 use dope_fiber::abi::poll_fn;
 use dope_test::{
     fibers::Wait,
     harness::{
         observe::Trace,
-        scenario::run::{Entry, Task as _},
         signals::Gate,
     },
 };
@@ -29,7 +26,7 @@ use sark_ws::client::{self, channel, mode};
 fn selected_stops_redial() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
     let address = listener.local_addr().expect("listener address");
-    let peer = Entry(move || {
+    let peer = move || {
         let (first, _) = listener.accept().expect("first connection");
         let head = app::Upgrade::new(&first).try_head().expect("first head");
         let (mut second, _) = listener.accept().expect("second connection");
@@ -52,9 +49,10 @@ fn selected_stops_redial() {
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
-    });
+    };
 
-    peer.with(|| {
+    dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+        let result = (|| {
         let events = Trace::new();
         let closed = Gate::new();
         let config = client::Config::new("localhost", "/")
@@ -63,8 +61,6 @@ fn selected_stops_redial() {
             .outbound(8);
         topology::Plan::new(address, config, 2, 1)
             .enter(
-                |domain| {
-                    domain.run(
                         channel::App::<_, mode::Egress>::new(Borrowed {
                             events: &events,
                             closed: &closed,
@@ -116,17 +112,11 @@ fn selected_stops_redial() {
                                 Wait::Reached
                             );
                         },
-                    )
-                },
-                recovery::Policy::new(
-                    |_| {},
-                    |failure: recovery::Recovery<'_, '_>| -> Infallible {
-                        panic!("{:?}", failure.cause())
-                    },
-                ),
-                |result| result.expect("client execution"),
+                |_| {},
             )
             .expect("client setup");
+    })();
+        (result, join.finish())
     })
     .expect("peer");
 }

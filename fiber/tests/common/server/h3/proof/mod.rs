@@ -23,8 +23,6 @@ use dope_test::{
     harness::{observe::VecCellExt as _, signals::Progress},
 };
 use ledger::Trace;
-use sark_core::manifold::stream::Boundary;
-
 use crate::common::server::h3::proof::request::Spec;
 
 pub(super) type Result<T> = std::result::Result<T, Failure>;
@@ -290,7 +288,7 @@ impl<'a> Proof<'a> {
             .position(|item| *item == Some((conn, stream)))
     }
 
-    pub(crate) fn tail(&mut self, slot: usize) -> Result<Option<(Id, &'a [u8], Boundary)>> {
+    pub(crate) fn tail(&mut self, slot: usize) -> Result<Option<(Id, request::Data<'a>)>> {
         let request = self.requests[slot];
         if !request.data.defer_tail || self.replies.tails_sent[slot] {
             return Ok(None);
@@ -303,7 +301,7 @@ impl<'a> Proof<'a> {
             at: split,
         })?;
         self.replies.tails_sent[slot] = true;
-        Ok(Some((stream, bytes, request.data.boundary)))
+        Ok(Some((stream, request::Data { bytes, ..request.data })))
     }
 
     pub(crate) fn stop_done(&mut self) {
@@ -385,6 +383,7 @@ pub enum Metric {
 
 #[derive(Debug)]
 pub enum Failure {
+    Allocation(o3::alloc::Error),
     Borrow(cell::BorrowError),
     BorrowMut(cell::BorrowMutError),
     Field(field::Error),

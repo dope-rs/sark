@@ -1,15 +1,16 @@
+use sark_core::body::{Policy, receive::raw::Receive};
 use core::{convert::Infallible, ops::ControlFlow};
 
 use conn::scope;
 use dope::core::driver::schedule::clock;
 use dope_quic::{conn, conn::id, stream, wire::stream::Id};
-use o3::buffer::resident;
+use o3::buffer::{resident, segments::Shape};
 use requests::{book::claim, entries};
 use sark_core::{
     body::{admit, buffered},
     deadline::timeline,
     decode::{
-        dispatch, exec, request,
+        exec, request,
         request::admit::{Start as _, Stop as _},
         state,
     },
@@ -20,15 +21,14 @@ use sark_core::{
     },
 };
 use sark_http::payload::{
-    owned,
     response::{Method, status::Code},
 };
 
 use crate::{
     frame,
     manifold::{
-        self, encoder, owners, requests,
-        server::{self, deadline, deadline::state::State, failure, rotation, session::finish},
+        self, encoder, requests,
+        server::{self, deadline, deadline::state::State, failure, rotation},
     },
 };
 
@@ -43,7 +43,7 @@ pub(in crate::manifold::server) struct Head<'a, 'd, R, O, E, const ID: u8>
 where
     R: Runtime<'d, Target = server::Handle<'d, ID>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     E: State<'d>,
 {
     pub(super) h3: &'a mut manifold::Session<'d, R::Plan>,
@@ -67,7 +67,7 @@ pub(super) fn finish<'d, R, O, L, E, B, const ID: u8, const RECONCILE: bool>(
     R: Runtime<'d, Target = server::Handle<'d, ID>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     L: rotation::Policy<'d>,
     E: State<'d>,
     B: stream::Recv,
@@ -89,69 +89,9 @@ where
     R: Runtime<'d, Target = server::Handle<'d, ID>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     E: State<'d>,
 {
-    fn guard(
-        self,
-        result: Result<encoder::Pending<'d, O::Retention>, frame::ErrorCode>,
-    ) -> Outcome {
-        let response = match result {
-            Ok(response) => response,
-            Err(code) => return Outcome::Reject(code),
-        };
-        if let Err(error) = E::transition(
-            self.deadline,
-            self.claim.id(),
-            timeline::Transition::ResponseReady,
-            self.now,
-        ) {
-            response.discard(self.h3.h3_mut(), self.claim.id());
-            return Outcome::Close(deadline::code(error));
-        }
-        self.claim.into_entry().close(response);
-        Outcome::Done
-    }
-
-    pub(super) fn begin(self, request: <R::Head as request::Head>::Start) -> Outcome {
-        let id = self.claim.id();
-        let method = self.claim.method();
-        let outcome = request.admit(
-            self.app,
-            || encoder::Encoder::new(self.h3.h3_mut(), id.target(), method),
-            |stop| match stop {
-                Ok(wire) => <O::Retention as owners::Handoff>::defer(
-                    encoder::Initial(wire),
-                    response::State::Complete(life::Outcome::Rejected),
-                )
-                .map_err(|cause| failure::response(self.life, self.handle, id, cause)),
-                Err((error, _)) => Err(match error {
-                    dispatch::Error::Encode(error) => {
-                        failure::response(self.life, self.handle, id, error)
-                    }
-                    dispatch::Error::Busy | dispatch::Error::Sequence(_) => {
-                        frame::ErrorCode::ExcessiveLoad
-                    }
-                    dispatch::Error::Pending
-                    | dispatch::Error::Moved
-                    | dispatch::Error::Unsupported => frame::ErrorCode::Internal,
-                    dispatch::Error::Invalid(never) | dispatch::Error::Body(never) => {
-                        match never {}
-                    }
-                }),
-            },
-        );
-        match outcome {
-            ControlFlow::Continue(request) => match state::Flow::map_retain(request, self) {
-                ControlFlow::Continue((this, request)) => {
-                    this.claim.into_entry().buffer(request);
-                    Outcome::Done
-                }
-                ControlFlow::Break(outcome) => outcome,
-            },
-            ControlFlow::Break(stop) => self.guard(stop.into_result()),
-        }
-    }
 
     fn reject(self, error: requests::Error) -> Outcome {
         self.life.diagnostic(&error);
@@ -172,49 +112,39 @@ where
         }
     }
 
-    fn build(self, request: R::Prepared, start: admit::Start) -> Outcome {
-        match Runtime::try_start(self.app, request) {
-            Ok(build) => {
-                self.claim.into_entry().build(start, build);
-                Outcome::Done
-            }
-            Err(dispatch::Error::Invalid(reject)) => self.status(reject.status()),
-            Err(dispatch::Error::Busy | dispatch::Error::Sequence(_)) => {
-                Outcome::Reject(frame::ErrorCode::ExcessiveLoad)
-            }
-            Err(
-                dispatch::Error::Pending | dispatch::Error::Moved | dispatch::Error::Unsupported,
-            ) => Outcome::Reject(frame::ErrorCode::Internal),
-            Err(dispatch::Error::Body(never) | dispatch::Error::Encode(never)) => match never {},
-        }
-    }
-
-    fn sync(
+    fn build<S: state::TaskSlot<'d, R::Prepared>>(
         self,
-        request: request::Admitted<exec::Sync, R::Prepared, admit::Track<admit::Finished>>,
-    ) -> Outcome {
-        let id = self.claim.id();
-        let (entry, done) = match self.claim.into_entry().sync(request) {
-            Ok(done) => done,
-            Err(error) => return Outcome::Reject(server::body_error_code(error.error().error())),
+        slot: S,
+        mode: <S::Request as sark_core::route::Own>::Mode,
+        start: admit::Start,
+    ) -> Outcome
+    where
+        <R::Prepared as request::Prepared<'d>>::Family:
+            state::Family<'d, R::Prepared, Native = R::Build>,
+    {
+        use sark_core::route::Mode as _;
+        let (id, build) = match S::start(slot, self.app.sequence()) {
+            Ok(build) => build,
+            Err(sark_core::decode::dispatch::Error::Invalid(reject)) =>
+                return self.status(reject.status()),
+            Err(sark_core::decode::dispatch::Error::Busy | sark_core::decode::dispatch::Error::Sequence(_)) =>
+                return Outcome::Reject(frame::ErrorCode::ExcessiveLoad),
+            Err(sark_core::decode::dispatch::Error::Body(never)
+                | sark_core::decode::dispatch::Error::Encode(never)) => match never {},
+            Err(sark_core::decode::dispatch::Error::Pending
+                | sark_core::decode::dispatch::Error::Moved
+                | sark_core::decode::dispatch::Error::Unsupported) =>
+                    return Outcome::Reject(frame::ErrorCode::Internal),
         };
-        if let Err(error) = E::transition(
-            self.deadline,
-            id,
-            timeline::Transition::ResponseReady,
-            self.now,
-        ) {
-            return Outcome::Close(deadline::code(error));
-        }
-        match finish::accept::<R, O::Retention>(self.h3, self.app, id, done) {
-            Ok(response) => {
-                entry.response(response);
-                Outcome::Done
-            }
-            Err(error) => Outcome::Reject(
-                error.unwrap_or_else(|cause| failure::response(self.life, self.handle, id, cause)),
+        let receiver = match start {
+            admit::Start::Open(open) => sark_core::body::stream::Stream::new(
+                open, sark_core::body::flow::Construction::new(build),
             ),
-        }
+            admit::Start::Finished(done) =>
+                sark_core::body::stream::Stream::finished(done, build),
+        };
+        self.claim.into_entry().build(S::native(id, mode.into_native(receiver)));
+        Outcome::Done
     }
 
     fn task(
@@ -229,7 +159,7 @@ where
 
     fn duplex<K>(self, slot: K, done: Boundary) -> Outcome
     where
-        K: state::Slot<R::Prepared>,
+        K: state::Slot<'d, R::Prepared, Prepared = R::Prepared>,
     {
         let request = slot.admit::<exec::Duplex, _>(());
         match duplex::Application::try_open(self.app, request) {
@@ -252,59 +182,59 @@ where
     }
 }
 
-impl<'d, R, O, E, const ID: u8> state::Map<R::Prepared, state::Admitted, entries::Receiving<'d>>
+impl<'d, R, O, E, const ID: u8> state::Map<'d, R::Prepared, state::Admitted, entries::Receiving<'d>>
     for Head<'_, 'd, R, O, E, ID>
 where
     R: Runtime<'d, Target = server::Handle<'d, ID>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     E: State<'d>,
 {
     type Break = Outcome;
     type Retained = Self;
 
-    fn sync_open<S: state::Slot<R::Prepared>>(
+    fn sync_open<S: state::Slot<'d, R::Prepared, Kind = exec::Sync>>(
         self,
         slot: S,
         body: admit::Track<admit::Open>,
-    ) -> ControlFlow<Self::Break, (Self, S, buffered::State<owned::Segments<'d>>)> {
-        ControlFlow::Continue((self, slot, buffered::State::new(body)))
+    ) -> ControlFlow<Self::Break, (Self, S, <S::Body as Policy>::Receiving<'d, Shape<resident::Shared<'d>>>)> {
+        ControlFlow::Continue((self, slot, <<S::Body as Policy>::Receiving<'d, Shape<resident::Shared<'d>>> as Receive<'d, Shape<resident::Shared<'d>>>>::new(body)))
     }
 
-    fn sync_done<S: state::Slot<R::Prepared>>(
+    fn sync_done<S: state::Slot<'d, R::Prepared, Kind = exec::Sync>>(
         self,
         slot: S,
         body: admit::Track<admit::Finished>,
     ) -> ControlFlow<Self::Break, (Self, S, Infallible)> {
-        ControlFlow::Break(self.sync(slot.admit(body)))
+        ControlFlow::Break(self.sync(slot, body))
     }
 
-    fn task_open<S: state::Slot<R::Prepared>>(
+    fn task_open<S: state::TaskSlot<'d, R::Prepared>>(
         self,
         slot: S,
         body: admit::Track<admit::Open>,
-    ) -> ControlFlow<Self::Break, (Self, S, buffered::State<owned::Segments<'d>>)> {
-        if matches!(body.stream(), admit::Stream::Streaming) {
-            let (request, body) = slot.admit::<exec::Task, _>(body).into_parts();
-            return ControlFlow::Break(self.build(request, admit::Start::Open(body)));
+    ) -> ControlFlow<Self::Break, (Self, S, buffered::State<Shape<resident::Shared<'d>>>)> {
+        match <<S::Request as sark_core::route::Own>::Mode as sark_core::route::Mode>::streaming() {
+            Some(mode) =>
+                ControlFlow::Break(self.build(slot, mode, admit::Start::Open(body))),
+            None => ControlFlow::Continue((self, slot, buffered::State::new(body))),
         }
-        ControlFlow::Continue((self, slot, buffered::State::new(body)))
     }
 
-    fn task_done<S: state::Slot<R::Prepared>>(
+    fn task_done<S: state::TaskSlot<'d, R::Prepared>>(
         self,
         slot: S,
         body: admit::Track<admit::Finished>,
     ) -> ControlFlow<Self::Break, (Self, S, Infallible)> {
-        if matches!(body.stream(), admit::Stream::Streaming) {
-            let (request, body) = slot.admit::<exec::Task, _>(body).into_parts();
-            return ControlFlow::Break(self.build(request, admit::Start::Finished(body)));
+        match <<S::Request as sark_core::route::Own>::Mode as sark_core::route::Mode>::streaming() {
+            Some(mode) =>
+                ControlFlow::Break(self.build(slot, mode, admit::Start::Finished(body))),
+            None => ControlFlow::Break(self.task(slot.admit(body))),
         }
-        ControlFlow::Break(self.task(slot.admit(body)))
     }
 
-    fn duplex_open<S: state::Slot<R::Prepared>>(
+    fn duplex_open<S: state::Slot<'d, R::Prepared, Prepared = R::Prepared>>(
         self,
         slot: S,
         _: (),
@@ -312,7 +242,7 @@ where
         ControlFlow::Break(self.duplex(slot, Boundary::More))
     }
 
-    fn duplex_done<S: state::Slot<R::Prepared>>(
+    fn duplex_done<S: state::Slot<'d, R::Prepared, Prepared = R::Prepared>>(
         self,
         slot: S,
         _: (),
@@ -320,7 +250,7 @@ where
         ControlFlow::Break(self.duplex(slot, Boundary::End))
     }
 
-    fn reject_open<S: state::Slot<R::Prepared>>(
+    fn reject_open<S: state::Slot<'d, R::Prepared>>(
         self,
         _: S,
         _: admit::Track<admit::Open>,
@@ -328,11 +258,131 @@ where
         ControlFlow::Break(self.reject(requests::Error::Unsupported))
     }
 
-    fn reject_done<S: state::Slot<R::Prepared>>(
+    fn reject_done<S: state::Slot<'d, R::Prepared>>(
         self,
         _: S,
         _: admit::Track<admit::Finished>,
     ) -> ControlFlow<Self::Break, (Self, S, Infallible)> {
         ControlFlow::Break(self.reject(requests::Error::Unsupported))
+    }
+}
+
+mod raw {
+    use super::*;
+    use std::ptr;
+    use o3::mem::slot as storage;
+    use crate::manifold::requests::entries::live::raw as resident;
+
+    impl<'a, 'd, R, O, E, const ID: u8> Head<'a, 'd, R, O, E, ID>
+    where
+        R: Runtime<'d, Target = server::Handle<'d, ID>>,
+        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
+            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+        O::Retention: dope_quic::stream::release::Mode,
+        E: State<'d>,
+    {
+        pub(in crate::manifold::server::task::ingress) fn begin(
+            mut self,
+            request: <R::Head as request::Head<'d>>::Start,
+        ) -> Outcome {
+            let id = self.claim.id();
+            let method = self.claim.method();
+            let place = ptr::from_mut(self.claim.reserved.entry_mut());
+            // This Head owns the still-empty Reserved slot. No map or queue
+            // operation runs until the selected reply owner has ended.
+            unsafe { resident::stop(place) };
+            let response = match 'response: {
+                let request = {
+                    let output: storage::Vacant<'_, encoder::Pending<'d, O::Retention>> =
+                        unsafe { resident::vacant(place.cast::<u8>()) };
+                    let destination = encoder::Encoder::resident::<O, id::Handle<id::Driver<'d>, ID>>(
+                        self.h3.h3_mut(), id.target(), method, output,
+                        response::State::Complete(life::Outcome::Rejected),
+                    );
+                    match request.admit(self.app, destination) {
+                        ControlFlow::Continue(request) => {
+                            unsafe { place.write(entries::Entry::Reserved) };
+                            request
+                        }
+                        ControlFlow::Break(stop) => break 'response stop.into_result(),
+                    }
+                };
+                return match state::Flow::map_retain(request, self) {
+                    ControlFlow::Continue((this, request)) => {
+                        this.claim.into_entry().buffer(request);
+                        Outcome::Done
+                    }
+                    ControlFlow::Break(outcome) => outcome,
+                };
+            } {
+                Ok(response) => response,
+                Err(error) => {
+                    unsafe { place.write(entries::Entry::Reserved) };
+                    return Outcome::Reject(match error {
+                        Ok(code) => code,
+                        Err(cause) => failure::response(self.life, self.handle, id, cause),
+                    });
+                }
+            };
+            if let Err(error) = E::transition(
+                self.deadline, id, timeline::Transition::ResponseReady, self.now,
+            ) {
+                encoder::Pending::discard(response, self.h3.h3_mut(), id);
+                unsafe { place.write(entries::Entry::Reserved) };
+                return Outcome::Close(deadline::code(error));
+            }
+            unsafe {
+                place.write(entries::Entry::Closing(response.into_inner()));
+            }
+            self.claim.into_entry().ready();
+            Outcome::Done
+        }
+
+        pub(super) fn sync<S: state::Slot<'d, R::Prepared, Kind = exec::Sync>>(
+            mut self,
+            slot: S,
+            body: admit::Track<admit::Finished>,
+        ) -> Outcome {
+            let id = self.claim.id();
+            let method = self.claim.method();
+            let body = match S::Body::empty(body) {
+                Ok(body) => body,
+                Err(error) => {
+                    let place = ptr::from_mut(self.claim.reserved.entry_mut());
+                    unsafe { resident::stop(place) };
+                    return Outcome::Reject(server::body_error_code(&error));
+                }
+            };
+            let request = slot.finished::<state::Received<'d>>(body);
+            if let Err(error) = E::transition(
+                self.deadline, id, timeline::Transition::ResponseReady, self.now,
+            ) {
+                return Outcome::Close(deadline::code(error));
+            }
+            let place = ptr::from_mut(self.claim.reserved.entry_mut());
+            unsafe { resident::stop(place) };
+            let output: storage::Vacant<'_, encoder::Pending<'d, O::Retention>> =
+                unsafe { resident::vacant(place.cast::<u8>()) };
+            let destination = encoder::Encoder::resident::<O, id::Handle<id::Driver<'d>, ID>>(
+                self.h3.h3_mut(), id.target(), method, output,
+                response::State::Complete(life::Outcome::Completed),
+            );
+            match self.app.try_dispatch(request, destination) {
+                Ok(response) => {
+                    unsafe {
+                        place.write(entries::Entry::Response(response.into_inner()));
+                    }
+                    self.claim.into_entry().ready();
+                    Outcome::Done
+                }
+                Err(error) => {
+                    unsafe { place.write(entries::Entry::Reserved) };
+                    Outcome::Reject(match error {
+                        Ok(code) => code,
+                        Err(cause) => failure::response(self.life, self.handle, id, cause),
+                    })
+                }
+            }
+        }
     }
 }

@@ -305,10 +305,9 @@ impl<'a> Commit<'a> {
         let Some(delta) = &self.delta else {
             return Ok(());
         };
-        pending
-            .try_reserve(delta.wire_len())?
-            .try_write(|writer| delta.encode(writer))
-            .map_err(Error::from)
+        let mut writer = pending.try_reserve(delta.wire_len())?;
+        delta.encode(&mut writer);
+        writer.finish().map_err(Error::from)
     }
 
     fn apply(mut self, published: bool) -> buffer::Cache<'a> {
@@ -358,7 +357,7 @@ impl Wire {
     }
 
     /// One room comparison admits the inline owner; otherwise the wire reowns to grow.
-    fn try_reserve(&mut self, extra: usize) -> Result<frame::Output<'_>, Error> {
+    fn try_reserve(&mut self, extra: usize) -> Result<frame::Writer<'_>, Error> {
         if let Storage::Inline(bytes) = &self.storage
             && extra > bytes.available()
         {
@@ -370,8 +369,8 @@ impl Wire {
             self.storage = Storage::Owned(owned);
         }
         match &mut self.storage {
-            Storage::Inline(bytes) => Ok(frame::Output::Inline(bytes.fit(extra))),
-            Storage::Owned(bytes) => Ok(frame::Output::Owned(Reserved::try_grow(bytes, extra)?)),
+            Storage::Inline(bytes) => Ok(frame::Writer::inline(bytes.fit(extra))),
+            Storage::Owned(bytes) => Ok(frame::Writer::owned(Reserved::try_grow(bytes, extra)?.into_staged())),
         }
     }
 }

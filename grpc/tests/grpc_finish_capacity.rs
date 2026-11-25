@@ -11,7 +11,6 @@ use common::{
     },
 };
 use dope::core::{
-    driver::life::recovery,
     io::{Reclaimed, socket::Listener},
 };
 use dope_fiber::{
@@ -19,11 +18,9 @@ use dope_fiber::{
     task::{batch, done::Once},
 };
 use dope_test::harness::GUARD;
-use sark_core::manifold::client::domain;
 use sark_grpc::{
     client::manifold::{
         Error,
-        api::{Request as _, Session as _},
     },
     details::Diagnostic,
     metadata::Metadata,
@@ -141,10 +138,10 @@ fn finish_wakes_sender() {
                                     .expect("native reset retired the stream");
                                 assert!(matches!(error, Error::Protocol(status) if matches!(
                                     Diagnostic::from(&status),
-                                    Diagnostic::Drive(domain::Failure::Settle {
+                                    Diagnostic::Settle {
                                         terminal: conn::Error::InactiveStream(primary),
-                                        error,
-                                    }) if primary == error
+                                        stream,
+                                    } if *primary == stream
                                 )));
                                 seen.set(true);
                             }
@@ -154,15 +151,13 @@ fn finish_wakes_sender() {
             );
                 (result, finished.get(), quiet)
             },
-            recovery::Policy::new(
-                |event| {
+            |event| {
                     assert!(
                         matches!(event, Reclaimed::Shutdown),
                         "client retirement: {event:?}"
                     )
                 },
-                common::recover,
-            ),
+            |cause| panic!("{cause:?}"),
         )
         .expect("client runtime");
     assert!(finished, "finish failed after releasing its queued owner");

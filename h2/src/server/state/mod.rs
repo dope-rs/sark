@@ -149,6 +149,26 @@ where
         Self: 'a,
         C: 'a;
 
+    fn response_committed(
+        &mut self,
+        exchange: Id<C, stream::Key>,
+        body_bytes: usize,
+        charge: <Self::Retention as o3::buffer::hold::evidence::Mode>::Projection,
+        linked: <Self::Retention as o3::buffer::hold::evidence::Mode>::Projection,
+    ) {
+        if D::ENABLED { self.transition(exchange, timeline::Transition::ResponseCommitted); }
+        self.mode.response_committed(exchange, body_bytes, charge, linked);
+    }
+
+    fn retained(
+        &mut self,
+        exchange: Id<C, stream::Key>,
+        proof: <Self::Retention as o3::buffer::hold::evidence::Mode>::Projection,
+        change: sark_http::owner::Change,
+    ) {
+        self.mode.retained(exchange, proof, change);
+    }
+
     fn observer(&mut self) -> Option<&mut Self::Observer> {
         self.mode.observer()
     }

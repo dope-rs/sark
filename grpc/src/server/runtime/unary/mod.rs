@@ -32,22 +32,22 @@ mod domain;
 pub use domain::Domain;
 
 /// Fixed-capacity unary execution over one exact driver-domain scheduler.
-pub struct Policy<'s, 'r, 'life, 'd: 'life, H>
+pub struct Policy<'brand, 's, 'r, 'life, 'd: 'life, H>
 where
     H: Handler + 'life,
 {
     user: &'life H,
     codec: H::Codec,
-    tasks: executor::Tasks<'s, 'd, Domain, H::Task<'life, 'd>, active::Entry<'r>>,
+    tasks: executor::Tasks<'brand, 's, 'd, Domain, H::Task<'life, 'd>, active::Entry<'r>>,
 }
 
-impl<'s, 'r, 'life, 'd: 'life, H> Policy<'s, 'r, 'life, 'd, H>
+impl<'brand, 's, 'r, 'life, 'd: 'life, H> Policy<'brand, 's, 'r, 'life, 'd, H>
 where
     H: Handler + 'life,
 {
     pub(in crate::server) fn new(
         user: &'life H,
-        tasks: executor::Tasks<'s, 'd, Domain, H::Task<'life, 'd>, active::Entry<'r>>,
+        tasks: executor::Tasks<'brand, 's, 'd, Domain, H::Task<'life, 'd>, active::Entry<'r>>,
     ) -> Self {
         Self {
             user,
@@ -63,19 +63,21 @@ where
     }
 }
 
-impl<'s, 'r, 'life, 'd: 'life, H> policy::Dispatch<'d, Id<'d, KeyTag<0>>>
-    for Policy<'s, 'r, 'life, 'd, H>
+impl<'brand, 's, 'r, 'life, 'd: 'life, H> policy::Dispatch<'d, Id<'d, KeyTag<0>>>
+    for Policy<'brand, 's, 'r, 'life, 'd, H>
 where
     H: Handler + 'life,
 {
     type Call = ();
-    type State = Option<set::Id<'s, 'd, Domain>>;
+    type State = Option<set::Id<'brand, 'd, Domain>>;
     type Storage<T> = T;
     type Target = active::Entry<'r>;
     type Timer = timers::Off;
 
     const TASKS: bool = true;
-    const COMPLETES: bool = true;
+    type Completion = ();
+
+    fn completion() -> Option<()> { Some(()) }
 
     fn request<W: Write>(
         &mut self,
@@ -150,6 +152,7 @@ where
 
     fn publish<W: Write>(
         &mut self,
+        (): (),
         _: Id<'d, KeyTag<0>>,
         _: active::Entry<'r>,
         call: &mut call::Handler<(), Self::State>,

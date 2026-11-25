@@ -351,15 +351,11 @@ impl Error {
         self.code::<false>()
     }
 
-    pub(crate) const fn response_code(&self) -> ErrorCode {
-        self.code::<true>()
-    }
-
     const fn input_code<const RESPONSE: bool>(code: ErrorCode) -> ErrorCode {
         if RESPONSE { ErrorCode::Internal } else { code }
     }
 
-    const fn code<const RESPONSE: bool>(&self) -> ErrorCode {
+    pub(crate) const fn code<const RESPONSE: bool>(&self) -> ErrorCode {
         match self {
             Self::Push(
                 push::Error::Unpermitted { .. }

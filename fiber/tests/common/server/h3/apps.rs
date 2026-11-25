@@ -18,6 +18,7 @@ use dope_quic::{
 };
 use dope_test::{fibers::Yield, harness::observe::VecCellExt as _};
 use o3::buffer::{
+    Residency,
     resident::{self, bound},
     segments, storage,
 };
@@ -27,10 +28,10 @@ use sark_h3::frame;
 use sark_http::{
     method::Method,
     payload::{
-        fixed, owned,
+        fixed,
         response::{
             dispatch::{
-                Stream,
+                self, Stream,
                 chunk::{self, Chunk},
             },
             status,
@@ -49,6 +50,35 @@ use crate::common::server::h3::proof::{
 };
 
 pub(crate) const SATURATED_ROUTE_REQUESTS: usize = schedule::LIMIT;
+
+#[sark_fiber::request]
+pub(crate) struct MetadataReq {
+    #[authority]
+    authority: storage::Shared,
+    #[header("x-name", default = "none")]
+    name: storage::Shared,
+    #[header("content-length")]
+    length: Option<usize>,
+}
+
+#[sark_fiber::response(raw)]
+#[header("content-type", "text/plain")]
+pub(crate) struct MetadataReply {
+    status: status::Code,
+    body: &'static [u8],
+}
+
+#[sark_fiber::handler]
+pub(crate) fn metadata(request: MetadataReq) -> MetadataReply {
+    MetadataReply {
+        status: status::Code::OK,
+        body: if request.authority == b"x" && request.name == b"alice" && request.length == Some(0) {
+            b"hello-h3"
+        } else {
+            b"missing-header"
+        },
+    }
+}
 
 pub const FAIR_REQUESTS: usize = SATURATED_ROUTE_REQUESTS + 1;
 
@@ -163,32 +193,34 @@ pub(crate) struct Deny;
 impl<'state> Guard<State<'state>> for Deny {
     type Egress<'d> = bound::AtMost<0>;
 
-    type Break<'req, 'd>
-        = FairReply<'d>
-    where
-        'd: 'req,
-        State<'state>: 'req;
-
-    fn check<'req, 'd>(
+    fn check<'req, 'd, W>(
         head: Head<'req>,
         state: &'req State<'state>,
-    ) -> ControlFlow<Self::Break<'req, 'd>>
+        writer: W,
+    ) -> ControlFlow<W::Done, W>
     where
         'd: 'req,
         State<'state>: 'req,
+        W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>,
     {
         if !matches!(head.method(), &Method::POST | &Method::HEAD)
             || head.path() != Some(&b"/guarded"[..])
         {
-            return ControlFlow::Break(state.fail(Failure::Guard {
-                method: head.method().as_bytes().to_vec(),
-                path: head.path().map(<[u8]>::to_vec),
-            }));
+            return ControlFlow::Break(<_ as dispatch::Response<'req, 'd>>::consume(
+                state.fail(Failure::Guard {
+                    method: head.method().as_bytes().to_vec(),
+                    path: head.path().map(<[u8]>::to_vec),
+                }),
+                writer,
+            ));
         }
-        ControlFlow::Break(FairReply {
-            status: status::Code::UNAUTHORIZED,
-            body: fixed::Body::new(b"denied"),
-        })
+        ControlFlow::Break(<_ as dispatch::Response<'req, 'd>>::consume(
+            FairReply {
+                status: status::Code::UNAUTHORIZED,
+                body: fixed::Body::new(b"denied"),
+            },
+            writer,
+        ))
     }
 }
 
@@ -253,7 +285,7 @@ pub enum StreamError<'d> {
 pub(crate) async fn stream_h<'d>(
     req: StreamReq,
     state: &State<'_>,
-) -> Stream<'static, Chunks<Result<Chunk<'d>, StreamError<'d>>>> {
+) -> Stream<Chunks<Result<Chunk<'d>, StreamError<'d>>>> {
     let before = req.payload.as_slice().as_ptr();
     Yield::new().await;
     let payload = match state
@@ -270,12 +302,12 @@ pub(crate) async fn stream_h<'d>(
         Ok(payload) => payload,
         Err(error) => return Stream::new(None).with_status(error.status),
     };
-    let body = payload.into_body().into_inner();
-    state.stream.resident.set(body.charge().resident_bytes);
+    let chunk = Chunk::try_new(payload.into_inner()).ok();
+    state.stream.resident.set(chunk.as_ref().map_or(0, Residency::resident));
     let two = req.kind.as_slice() == b"two_park";
-    let chunks = body
+    let chunks = chunk
         .into_iter()
-        .map(|part| Chunk::try_new(resident::Shared::from(part)).map_err(StreamError::Empty))
+        .map(Ok)
         .chain((0..if two { 2 } else { 0 }).map(|_| {
             let mut body = Vec::with_capacity(8192);
             body.resize(697, b'x');
@@ -287,11 +319,6 @@ pub(crate) async fn stream_h<'d>(
         Chunks::new(chunks, Some(rc::Rc::clone(&state.stream)))
             .park(req.kind.as_slice() == b"park" || two),
     ))
-}
-
-pub(crate) struct QpackReply<'d> {
-    headers: QpackFields,
-    body: Chunks<Result<Chunk<'d>, StreamError<'d>>>,
 }
 
 pub(crate) struct QpackFields(rc::Rc<Trace>);
@@ -324,34 +351,14 @@ impl sark_http::field::Source<sark_http::payload::response::headers::Application
     }
 }
 
-impl<'req, 'd> sark_http::payload::response::dispatch::Emit<'req, 'd> for QpackReply<'d> {
-    type Kind = sark_http::payload::response::dispatch::Polled;
-    type Stream = Chunks<Result<Chunk<'d>, StreamError<'d>>>;
-    type Bound = bound::Unbounded;
-
-    const BODY: sark_http::payload::Kind = sark_http::payload::Kind::Stream;
-
-    fn emit<S: sark_http::payload::response::dispatch::Sink<'d>>(
-        self,
-        sink: S,
-    ) -> Result<S::Stream<Self::Stream>, S::Error> {
-        sink.stream(status::Code::OK, self.headers, Some(self.body))
-    }
-}
-
 #[sark_fiber::handler]
-pub(crate) async fn qpack_h<'d>(req: BodyReq, state: &State<'_>) -> QpackReply<'d> {
+pub(crate) async fn qpack_h<'d>(
+    req: BodyReq,
+    state: &State<'_>,
+) -> Stream<Chunks<Result<Chunk<'d>, StreamError<'d>>>, QpackFields> {
     let headers = QpackFields::ready(state).await;
-    let parts = req
-        .payload
-        .into_body()
-        .into_inner()
-        .into_iter()
-        .map(|part| Chunk::try_new(resident::Shared::from(part)).map_err(StreamError::Empty));
-    QpackReply {
-        headers,
-        body: Chunks::new(parts, Some(rc::Rc::clone(&state.stream))),
-    }
+    let parts = Chunk::try_new(req.payload.into_inner()).ok().into_iter().map(Ok);
+    Stream::new(Some(Chunks::new(parts, Some(rc::Rc::clone(&state.stream))))).headers(headers)
 }
 
 #[sark_fiber::handler]
@@ -576,7 +583,7 @@ pub(crate) struct DuplexEcho {
 impl<'d> duplex::Session<'d> for DuplexEcho {
     fn receive(
         &mut self,
-        input: owned::Segments<'d>,
+        input: segments::Shape<resident::Shared<'d>>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {
@@ -600,7 +607,7 @@ impl<'d> duplex::Session<'d> for DuplexEcho {
             return Action::close();
         }
         match self.initial.take() {
-            Some(bytes) => Action::send(owned::Segments::from(resident::Shared::from(bytes))),
+            Some(bytes) => Action::send(resident::Shared::from(bytes)),
             None => Action::idle(),
         }
     }
@@ -626,6 +633,9 @@ pub(crate) fn duplex_start_h(_: EmptyReq, state: &State<'_>) -> DuplexEcho {
 
 sark_fiber::define_task_route! {
 pub(crate) SrvApp: State<'_> => {
+        GET "/metadata" => request(header) metadata,
+        POST "/decimal" => request(query) crate::common::route::body::decimal,
+        GET "/pipeline" => crate::common::route::skip::Full,
         POST "/body" => body_h,
         HEAD "/body" => body_h,
         POST "/segmented" => segmented_h,

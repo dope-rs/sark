@@ -24,15 +24,17 @@ pub(crate) type State<'d, ID, A> = <A as app::Application<
     dope::manifold::network::listener::conn::Id<'d, ID>,
 >>::State;
 
-/// Selects the generated decoder; `Egress` covers both applications' retained output.
-pub trait Select<R: decode::Decode>: app::Spec {
+pub trait Retention {
     type Retention;
-
-    const ENABLED: bool;
 
     fn try_retention(&self) -> Result<Self::Retention, limits::Error>;
 
     fn retention(admitted: &Self::Retention) -> limits::Bound;
+}
+
+/// Selects the generated decoder; `Egress` covers both applications' retained output.
+pub trait Select<'d, R: decode::Decode<'d>>: app::Spec<'d> + Retention {
+    const ENABLED: bool;
 
     fn try_head(
         router: &R,
@@ -45,25 +47,23 @@ pub trait Select<R: decode::Decode>: app::Spec {
 pub struct Native<R>(marker::PhantomData<fn() -> R>);
 
 impl<R> Native<R> {
-    pub(in crate::server) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self(marker::PhantomData)
     }
 }
 
-impl<R: decode::Decode> app::Spec for Native<R> {
+impl<'d, R: decode::Decode<'d>> app::Spec<'d> for Native<R> {
     type Failure = Infallible;
     type Fields = R::Plan;
-    type Egress<'d> = R::Egress<'d>;
+    type Egress = R::Egress;
 
     fn layout(&self) -> app::Layout {
         app::Layout::new(0, 0)
     }
 }
 
-impl<R: decode::Decode> Select<R> for Native<R> {
+impl<R> Retention for Native<R> {
     type Retention = ();
-
-    const ENABLED: bool = false;
 
     fn try_retention(&self) -> Result<(), limits::Error> {
         Ok(())
@@ -72,6 +72,10 @@ impl<R: decode::Decode> Select<R> for Native<R> {
     fn retention(_: &()) -> limits::Bound {
         limits::Bound::new(0)
     }
+}
+
+impl<'d, R: decode::Decode<'d>> Select<'d, R> for Native<R> {
+    const ENABLED: bool = false;
 
     fn try_head(
         router: &R,
@@ -83,7 +87,7 @@ impl<R: decode::Decode> Select<R> for Native<R> {
 
 impl<'d, E: crate::conn::event::Evidence, O, R> app::Application<'d, E, O> for Native<R>
 where
-    R: decode::Decode<Egress<'d>: 'd>,
+    R: decode::Decode<'d, Egress: 'd>,
 {
     type State = ();
     type Selection = ();
@@ -94,34 +98,21 @@ where
         Ok(())
     }
 
-    fn drive<H>(
+    fn drive<H: app::Exchange<'d, Self, E, O>, P: app::Diagnostic<Self::Failure, O>>(
         &mut self,
         _: &mut (),
         carrier: &mut Connection<'d, Self, E>,
         turn: &mut app::Turn<'_, '_, '_, 'd, O>,
         _: schedule::Egress,
-        context: &mut H,
-        mut protocol: impl FnMut(
-            &mut H,
-            &mut Connection<'d, Self, E>,
-            &mut drain::Events<'_, 'd>,
-            Option<&Self::Selection>,
-        ) -> Result<
-            Option<server::Event<Connection<'d, Self, E>>>,
-            crate::conn::Error,
-        >,
-        _: impl FnMut(&mut H, schedule::Wake<crate::stream::Key>),
-        finish: impl FnOnce(&mut H, &mut Connection<'d, Self, E>),
-        _: impl FnMut(&mut H, app::Error<Self::Failure>),
+        http: &mut H,
+        report: &mut P,
     ) -> Result<drain::Progress, app::Error<Self::Failure>> {
-        drain::Events::fair(turn.work(), |mut drain| {
-            while protocol(context, carrier, &mut drain, None)
-                .map_err(app::Error::Connection)?
-                .is_some()
-            {}
-            finish(context, carrier);
-            Ok(drain.finish())
-        })
+        let mut drain = drain::Events::new(turn.work());
+        while http.next(carrier, &mut drain, None, report)
+            .map_err(app::Error::Connection)?
+            .is_some()
+        {}
+        Ok(drain.finish())
     }
 
     fn close(&mut self, _: &mut (), _: &mut Connection<'d, Self, E>, _: O) {}
@@ -143,11 +134,9 @@ where
 
 impl<'d, E: crate::conn::event::Evidence, O, R> app::Timed<'d, E, O> for Native<R>
 where
-    R: decode::Decode<Egress<'d>: 'd>,
+    R: decode::Decode<'d, Egress: 'd>,
 {
     fn deadline(&self, _: &()) -> Option<clock::Deadline<'d>> {
         None
     }
 }
-
-const _: () = assert!(size_of::<Native<()>>() == 0);

@@ -8,7 +8,7 @@ use crate::{
     },
 };
 
-pub(in crate::manifold::server) struct Setup {
+pub struct Setup {
     pub(in crate::manifold::server) protocol: plan::Config,
     pub(in crate::manifold::server) requests: settings::Plan,
 }

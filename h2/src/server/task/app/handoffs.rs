@@ -5,10 +5,10 @@ use o3::buffer::hold;
 use sark_core::{
     life::{self, owners},
     manifold::{
-        schedule::typed,
+        schedule,
         task::{
             app::{Handoff, Runtime},
-            response::{Event, State},
+            response::State,
         },
     },
 };
@@ -26,7 +26,7 @@ use crate::{
     stream,
 };
 
-pub(super) struct Completion<'a, 'state, 'd, ID: Identity + 'd, A, M, P, F>
+pub(super) struct Completion<'a, 'd, ID: Identity + 'd, A, M, P, F>
 where
     A: Runtime<'d, Target = Target<'d, ID>>,
     F: rules::Policy,
@@ -34,18 +34,19 @@ where
     pub(super) tasks: &'a mut registry::Table<'d, ID, A::Task>,
     pub(super) connection: conn::Id<'d, ID>,
     pub(super) task_index: &'a mut registry::Index,
-    pub(super) state: &'a mut Borrowed<'state, 'd, A, F>,
+    pub(super) state: &'a mut Book<'d, A>,
+    pub(super) carrier: &'a mut crate::conn::machine::Connection<crate::ServerRole, F, o3::buffer::resident::Shared<'d>>,
     pub(super) limits: server::Config,
     pub(super) mode: &'a mut M,
-    pub(super) report: P,
+    pub(super) report: &'a mut P,
 }
 
 impl<'d, ID: Identity + 'd, A, M, P, F> Handoff<'d, Target<'d, ID>, A::Fixed>
-    for Completion<'_, '_, 'd, ID, A, M, P, F>
+    for Completion<'_, 'd, ID, A, M, P, F>
 where
     A: Runtime<'d, Target = Target<'d, ID>>,
     M: state::Transitions<conn::Id<'d, ID>>,
-    P: FnMut(conn::Id<'d, ID>, stream::Key, &dyn fmt::Debug),
+    P: crate::server::app::Response<conn::Id<'d, ID>>,
     F: rules::Policy,
 {
     type Ready = Result<(), (stream::Key, numbers::ErrorCode)>;
@@ -63,7 +64,12 @@ where
         )));
     }
 
-    fn complete(self, target: Target<'d, ID>, output: A::Fixed) -> Self::Ready {
+    fn complete(
+        self,
+        target: Target<'d, ID>,
+        id: sark_http::request::Id<'d>,
+        output: A::Fixed,
+    ) -> Self::Ready {
         let Some((stream, task, unreported)) = self
             .tasks
             .owner(target, self.connection)
@@ -77,75 +83,64 @@ where
         drop(task);
         let call = identify(self.connection, stream);
         self.mode.observe(life::Event::TaskPollReady(call));
-        let next = self.state.activation(self.limits);
-        self.state
-            .responses
-            .try_insert(
-                stream,
-                typed::Next::Control(response::Response::Fixed(output), next),
-            )
-            .map_err(rejected::<A>)?;
+        let next = self.state.activation(self.carrier, self.limits);
+        self.state.responses.try_insert(
+            stream,
+            response::Response::Fixed { id, output },
+            schedule::Activation::control(next),
+        ).map_err(rejected::<A>)?;
         state::Transitions::ready(self.mode, call);
         Ok(())
     }
 
-    fn ready<E: fmt::Debug>(mut self, target: Target<'d, ID>, event: Event<'d, E>) -> Self::Ready {
+    fn head(self, target: Target<'d, ID>) -> Self::Ready {
         let Some(mut entry) = self.tasks.owner(target, self.connection) else {
             return Ok(());
         };
         let record = entry.as_mut();
         let stream = record.stream;
+        if !record.unreported {
+            return Err((stream, numbers::ErrorCode::InternalError));
+        }
         let call = identify(self.connection, stream);
-        let next = self.state.activation(self.limits);
-        let mut acquired = hold::Charge::default();
-        let head = matches!(&event, Event::Head);
-        let value = match event {
-            Event::Head => {
-                if !record.unreported {
-                    return Err((stream, numbers::ErrorCode::InternalError));
-                }
-                typed::Next::Control(response::Response::Task, next)
-            }
-            Event::Chunk(chunk) => {
-                let Some(pending) = Pending::single(chunk.into_owner()) else {
-                    unreachable!("chunk")
-                };
-                if M::ENABLED {
-                    acquired = pending.retention();
-                }
-                typed::Next::Data(
-                    response::Data::Body {
-                        pending,
-                        state: State::Streaming,
-                    },
-                    next,
-                )
-            }
-            Event::End => {
-                let Some(taken) = registry::Table::take_target(self.task_index, entry) else {
-                    return Ok(());
-                };
-                drop(taken);
-                return self
-                    .state
-                    .responses
-                    .try_insert(stream, typed::Next::Control(response::Response::End, next))
-                    .map_err(rejected::<A>);
-            }
-            Event::Failed(cause) => {
-                crate::server::runtime::app::response(self.mode, call, &cause, &mut self.report);
+        let next = self.state.activation(self.carrier, self.limits);
+        self.state.responses.try_insert(
+            stream,
+            response::Response::Task,
+            schedule::Activation::control(next),
+        ).map_err(rejected::<A>)?;
+        record.unreported = false;
+        self.mode.observe(life::Event::TaskPollReady(call));
+        state::Transitions::ready(self.mode, call);
+        Ok(())
+    }
+
+    fn chunk<E: fmt::Debug>(
+        self,
+        target: Target<'d, ID>,
+        chunk: Result<sark_http::payload::response::dispatch::chunk::Chunk<'d>, E>,
+    ) -> Self::Ready {
+        let Some(entry) = self.tasks.owner(target, self.connection) else {
+            return Ok(());
+        };
+        let stream = entry.as_ref().stream;
+        let call = identify(self.connection, stream);
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(cause) => {
+                crate::server::runtime::app::response(self.mode, call, &cause, self.report);
                 return Err((stream, numbers::ErrorCode::InternalError));
             }
         };
-        self.state
-            .responses
-            .try_insert(stream, value)
-            .map_err(rejected::<A>)?;
-        if head {
-            record.unreported = false;
-            self.mode.observe(life::Event::TaskPollReady(call));
-            state::Transitions::ready(self.mode, call);
-        } else if !acquired.is_empty() {
+        let next = self.state.activation(self.carrier, self.limits);
+        let pending = server::response::Pending::single(chunk.into_owner());
+        let acquired = if M::ENABLED { pending.retention() } else { hold::Charge::default() };
+        self.state.responses.try_insert(
+            stream,
+            response::Response::Body { pending, state: State::Streaming },
+            schedule::Activation::data(next),
+        ).map_err(rejected::<A>)?;
+        if !acquired.is_empty() {
             owners::Projection::new(self.mode).apply(owner::Effect::new(
                 call,
                 acquired,
@@ -153,5 +148,22 @@ where
             ));
         }
         Ok(())
+    }
+
+    fn end(self, target: Target<'d, ID>) -> Self::Ready {
+        let Some(entry) = self.tasks.owner(target, self.connection) else {
+            return Ok(());
+        };
+        let stream = entry.as_ref().stream;
+        let next = self.state.activation(self.carrier, self.limits);
+        let Some(taken) = registry::Table::take_target(self.task_index, entry) else {
+            return Ok(());
+        };
+        drop(taken);
+        self.state.responses.try_insert(
+            stream,
+            response::Response::End,
+            schedule::Activation::control(next),
+        ).map_err(rejected::<A>)
     }
 }

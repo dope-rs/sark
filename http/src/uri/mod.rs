@@ -156,6 +156,10 @@ impl<'a> Parsed<'a> {
 trait Source<'a>: Copy {
     fn span(self) -> record::Span<'a>;
 
+    fn locate(self, start: usize, _: bool) -> path::Progress {
+        path::Progress::Tail(start)
+    }
+
     /// The bytes in `start..end`, or `None` when that range is not inside `self`.
     fn sub(self, start: usize, end: usize) -> Option<Self>;
 
@@ -175,6 +179,10 @@ impl<'a> Source<'a> for &'a [u8] {
 
     fn sub(self, start: usize, end: usize) -> Option<Self> {
         self.get(start..end)
+    }
+
+    fn locate(self, start: usize, query: bool) -> path::Progress {
+        path::Scan::new(self).locate(start, query)
     }
 }
 

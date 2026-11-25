@@ -286,10 +286,10 @@ fn cancel_without_refs() {
             .encode_for(0, [literal!(entry(b":status", b"200"))])
             .expect("static section");
         let mut cancel = Vec::new();
-        Instruction::StreamCancellation { stream_id: 0 }.encode(&mut cancel);
+        assert!(Instruction::StreamCancellation { stream_id: 0 }.try_encode(&mut cancel).is_ok());
         assert_eq!(encoder.ingest(&cancel), Ok(cancel.len()));
         let mut ack = Vec::new();
-        Instruction::SectionAcknowledgment { stream_id: 0 }.encode(&mut ack);
+        assert!(Instruction::SectionAcknowledgment { stream_id: 0 }.try_encode(&mut ack).is_ok());
         assert_eq!(
             encoder.ingest(&ack),
             Err(stream::Error::UnknownSection { stream_id: 0 })

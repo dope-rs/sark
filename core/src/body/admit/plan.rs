@@ -9,33 +9,24 @@ pub enum Plan {
         max: usize,
         length: usize,
         retention: admit::Retention,
-        stream: admit::Stream,
     },
     Unknown {
         max: usize,
         retention: admit::Retention,
-        stream: admit::Stream,
     },
 }
 
 impl Plan {
-    pub const fn new(
-        mode: admit::Retention,
-        max: usize,
-        length: admit::Length,
-        stream: admit::Stream,
-    ) -> Self {
+    pub const fn new(mode: admit::Retention, max: usize, length: admit::Length) -> Self {
         match length {
             admit::Length::Known(length) => Self::Known {
                 max,
                 length,
                 retention: mode,
-                stream,
             },
             admit::Length::Unknown => Self::Unknown {
                 max,
                 retention: mode,
-                stream,
             },
         }
     }
@@ -47,7 +38,6 @@ impl Plan {
                 max,
                 length,
                 retention: mode,
-                stream,
             } => {
                 let limit = limit.min(max);
                 if length > limit {
@@ -60,19 +50,16 @@ impl Plan {
                     kind: admit::Kind::Exact,
                     value: length,
                     retention: mode,
-                    stream,
                     phase: admit::Open,
                 }
             }
             Self::Unknown {
                 max,
                 retention: mode,
-                stream,
             } => admit::Bound {
                 kind: admit::Kind::Limit,
                 value: limit.min(max),
                 retention: mode,
-                stream,
                 phase: admit::Open,
             },
         };

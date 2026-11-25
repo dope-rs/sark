@@ -3,8 +3,8 @@ use std::borrow::Cow;
 use o3::{
     alloc,
     buffer::{
-        storage::{BuildError, Exact, Shared},
-        write::{Sink as _, consume},
+        storage::{BuildError, Owned, Shared},
+        write::{Sink as _, SpareExt as _, consume},
     },
 };
 use sark_http::field::{self, storage};
@@ -63,20 +63,10 @@ pub struct Encoded {
     bytes: Shared,
 }
 
-struct Plan<'a, 'request, N, V, S> {
+struct Plan<'a, 'request, N, V, R> {
     request: Request<'request>,
     added: &'a [Field<N, V>],
-    select: S,
-}
-
-struct All;
-
-trait Selection {
-    fn write<X: storage::Text, Y: storage::Text, E>(
-        &self,
-        field: &Field<X, Y>,
-        append: &mut impl FnMut(&[u8]) -> Result<(), E>,
-    ) -> Result<(), E>;
+    removed: &'a [R],
 }
 
 impl<N: storage::Text, V: storage::Text> Field<N, V> {
@@ -101,6 +91,10 @@ impl<N: storage::Text, V: storage::Text> Field<N, V> {
 
     pub fn value(&self) -> &str {
         self.value.as_str()
+    }
+
+    fn slices(&self) -> [&[u8]; 4] {
+        [self.name().as_bytes(), b": ", self.value().as_bytes(), b"\r\n"]
     }
 }
 
@@ -137,7 +131,7 @@ impl<'request> Request<'request> {
         const KEY: [u8; 24] = [0; 24];
 
         let added = &[] as &[Field<&str, &str>];
-        Self::new(config, &KEY).plan(added, All).measure()?;
+        Self::new(config, &KEY).plan(added, &[] as &[&str]).measure()?;
         Ok(())
     }
 
@@ -151,7 +145,7 @@ impl<'request> Request<'request> {
         N: storage::Text,
         V: storage::Text,
     {
-        self.plan(added, All).encode()
+        self.plan(added, &[] as &[&str]).encode()
     }
 
     pub fn finish_edits<N, V, R>(
@@ -166,11 +160,15 @@ impl<'request> Request<'request> {
         self.plan(edits.added, edits.removed).encode()
     }
 
-    fn plan<'a, N, V, S>(self, added: &'a [Field<N, V>], select: S) -> Plan<'a, 'request, N, V, S> {
+    fn plan<'a, N, V, R>(
+        self,
+        added: &'a [Field<N, V>],
+        removed: &'a [R],
+    ) -> Plan<'a, 'request, N, V, R> {
         Plan {
             request: self,
             added,
-            select,
+            removed,
         }
     }
 }
@@ -189,53 +187,23 @@ impl Encoded {
     }
 }
 
-impl Selection for All {
-    fn write<X: storage::Text, Y: storage::Text, E>(
-        &self,
-        field: &Field<X, Y>,
-        append: &mut impl FnMut(&[u8]) -> Result<(), E>,
-    ) -> Result<(), E> {
-        append(field.name().as_bytes())?;
-        append(b": ")?;
-        append(field.value().as_bytes())?;
-        append(b"\r\n")
-    }
-}
-
-impl<R: storage::Text> Selection for &[R] {
-    fn write<X: storage::Text, Y: storage::Text, E>(
-        &self,
-        field: &Field<X, Y>,
-        append: &mut impl FnMut(&[u8]) -> Result<(), E>,
-    ) -> Result<(), E> {
-        if self
-            .iter()
-            .any(|name| field.name().eq_ignore_ascii_case(name.as_str()))
-        {
-            return Ok(());
-        }
-        All.write(field, append)
-    }
-}
-
-impl<N, V, S> Plan<'_, '_, N, V, S>
-where
-    N: storage::Text,
-    V: storage::Text,
-    S: Selection,
-{
+impl<N: storage::Text, V: storage::Text, R: storage::Text> Plan<'_, '_, N, V, R> {
     fn encode(self) -> Result<Encoded, client::Error> {
-        let cap = self.measure()?;
-        let bytes = Exact::try_build(cap, |writer| self.visit(|bytes| writer.write_slice(bytes)))
-            .map_err(Error::Build)?;
-        Ok(Encoded {
-            bytes: bytes.into_shared(),
-        })
+        let capacity = self.measure()?;
+        let mut bytes = Owned::try_with(capacity).map_err(BuildError::from).map_err(Error::Build)?;
+        let mut spare = bytes.spare();
+        let mut writer = spare.bounded();
+        for chunk in self.chunks() {
+            writer.write_slice(chunk).map_err(BuildError::Build).map_err(Error::Build)?;
+        }
+        writer.commit();
+        spare.commit();
+        Ok(Encoded { bytes: bytes.freeze() })
     }
 
     fn measure(&self) -> Result<usize, Error> {
         let mut total = 0usize;
-        self.visit(|bytes| {
+        for bytes in self.chunks() {
             total = total
                 .checked_add(bytes.len())
                 .filter(|next| *next <= MAX_BYTES)
@@ -244,37 +212,32 @@ where
                     additional: bytes.len(),
                     maximum: MAX_BYTES,
                 })?;
-            Ok(())
-        })?;
+        }
         Ok(total)
     }
 
-    fn visit<E>(&self, mut append: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
-        append(b"GET ")?;
-        append(self.request.config.path().as_bytes())?;
-        append(b" HTTP/1.1\r\nHost: ")?;
-        append(self.request.config.host().as_bytes())?;
-        append(b"\r\nUser-Agent: ")?;
-        let default = field::literal!(field::Value::try_bytes(b"sark-ws/0.1"));
-        append(
-            self.request
-                .config
-                .handshake
-                .user_agent
-                .as_ref()
-                .map_or(default.as_bytes(), field::Value::as_bytes),
-        )?;
-        append(b"\r\nAccept: */*")?;
-        append(b"\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ")?;
-        append(self.request.key)?;
-        append(b"\r\nConnection: Upgrade\r\n")?;
-        for header in &self.request.config.handshake.headers {
-            self.select.write(header, &mut append)?;
-        }
-        for header in self.added {
-            self.select.write(header, &mut append)?;
-        }
-        append(b"\r\n")
+    fn chunks(&self) -> impl Iterator<Item = &[u8]> {
+        let default = field::literal!(field::Value::try_bytes(b"sark-ws/0.1")).get();
+        let prefix: [&[u8]; 10] = [
+            b"GET ",
+            self.request.config.path().as_bytes(),
+            b" HTTP/1.1\r\nHost: ",
+            self.request.config.host().as_bytes(),
+            b"\r\nUser-Agent: ",
+            self.request.config.handshake.user_agent.as_ref()
+                .map_or(default, field::Value::as_bytes),
+            b"\r\nAccept: */*",
+            b"\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ",
+            self.request.key,
+            b"\r\nConnection: Upgrade\r\n",
+        ];
+        let fields = self.request.config.handshake.headers.iter().map(Field::slices)
+            .chain(self.added.iter().map(Field::slices))
+            .filter(|field| !self.removed.iter().any(|name| {
+                field[0].eq_ignore_ascii_case(name.as_str().as_bytes())
+            }))
+            .flatten();
+        prefix.into_iter().chain(fields).chain([b"\r\n".as_slice()])
     }
 }
 
@@ -289,7 +252,7 @@ const _: () = {
     );
     assert!(
         core::mem::size_of::<
-            Plan<'static, 'static, &'static str, &'static str, &'static [&'static str]>,
+            Plan<'static, 'static, &'static str, &'static str, &'static str>,
         >() == 6 * core::mem::size_of::<usize>()
     );
     assert!(core::mem::size_of::<Encoded>() == core::mem::size_of::<Shared>());

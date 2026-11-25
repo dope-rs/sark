@@ -5,6 +5,8 @@ use crate::life::{self, exchange};
 
 pub mod observed;
 
+pub struct Unobserved<M: ?Sized>(pub(super) core::marker::PhantomData<fn(&M) -> &M>);
+
 pub trait Session<K: Copy + Default>: Default {
     fn tag(_: u64, _: hold::Charge) -> K {
         K::default()
@@ -30,7 +32,7 @@ pub trait Session<K: Copy + Default>: Default {
         false
     }
 
-    fn close(&mut self) -> Option<(u64, hold::Charge)> {
+    fn staged(&self) -> Option<(u64, hold::Charge)> {
         None
     }
 }
@@ -38,11 +40,19 @@ pub trait Session<K: Copy + Default>: Default {
 impl Session<()> for () {}
 
 pub trait Mode<C: Copy>: life::Mode<C, u64> {
+    const UNOBSERVED: Option<Unobserved<Self>> = None;
+
     type Session: Session<Self::TransportTag>;
+    type Response: life::response::Capture;
     type TransportTag: Copy + Default;
 
     fn tag(&self, id: exchange::Id<C, u64>, charge: hold::Charge) -> Self::TransportTag {
         Self::Session::tag(id.stream(), charge)
+    }
+
+    fn staged_tag(&self, session: &Self::Session, conn: C) -> Option<Self::TransportTag> {
+        let (order, charge) = session.staged()?;
+        Some(self.tag(exchange::Id::new(conn, order), charge))
     }
 
     fn transport(
@@ -153,7 +163,7 @@ pub trait Mode<C: Copy>: life::Mode<C, u64> {
     }
 
     fn close(&mut self, session: &mut Self::Session, conn: C) {
-        if let Some((order, charge)) = session.close() {
+        if let Some((order, charge)) = core::mem::take(session).staged() {
             self.ownership(owner::Effect::new(
                 exchange::Id::new(conn, order),
                 charge,

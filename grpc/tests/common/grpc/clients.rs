@@ -1,75 +1,43 @@
 use std::{net, num::NonZero, time};
 
-use dope::{
-    core::{
-        driver::{self, life::recovery, route::KeyTag, settings::errors},
-        io::socket,
-    },
-    manifold::{
-        self,
-        app::{Host, creation, env, receive},
-        client::session::codec::staging,
-        network::{client::Pool, client::topology as connector, listener},
-        service::{self, bindings, sync},
-        timing,
-    },
-    net::{tcp, wire},
-    runtime::{
-        executor::session,
-        topology::{self, lending},
-    },
-};
+use dope::core::driver;
+use dope::core::driver::life::{domain as generation};
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::settings::claim::Needs;
+use dope::core::driver::settings::{errors, Resource as _};
+use dope::core::io::socket;
+use dope::manifold::app::{Host, creation, env, receive};
+use dope::manifold::client::session::codec::staging;
+use dope::manifold::network::client::Pool;
+use dope::manifold::network::client::topology::plan;
+use dope::manifold::network::{listener, wire};
+use dope::manifold::{service, timing};
+use dope::manifold::service::{bindings, sync};
+use dope::net::tcp;
+use dope::runtime::executor::session;
+use dope::runtime::random::HashState;
+use dope::runtime::topology::lending;
 use dope_fiber::net::{read, server};
-use dope_test::harness::GUARD;
+use dope_test::{harness::GUARD, scope};
 use sark_grpc::{
-    client::{
-        config::Limits,
-        manifold::{Driver, channel, settings},
-    },
+    client::{config::Limits, manifold::{Driver, channel, settings}},
     protocol::section,
 };
 use sark_h2::{client, conn::config};
 
 const MAX_CONNECTIONS: usize = u32::MAX as usize;
 type Network = env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>;
-type Setup = connector::Install<
-    KeyTag<0>,
-    MAX_CONNECTIONS,
-    Network,
-    channel::Binding,
-    connector::plan::Standard,
-    sync::Preserve,
-    net::SocketAddr,
-    16,
-    connector::plan::Local<staging::Direct>,
+type Setup = plan::Plan<
+    KeyTag<0>, MAX_CONNECTIONS, plan::Standard, plan::Local<staging::Direct>,
 >;
-type Provider<'life, 'e, 'd> =
-    bindings::Bound<'life, 'd, channel::Port<'e, 'd>, Driver, KeyTag<0>, MAX_CONNECTIONS>;
-type Owner<'q, 'h, 'p, 'life, 'e, 'd> = Host<
-    Pool<
-        'q,
-        'h,
-        'p,
-        'd,
-        'd,
-        KeyTag<0>,
-        MAX_CONNECTIONS,
-        Provider<'life, 'e, 'd>,
-        sync::Preserve,
-        net::SocketAddr,
-        Network,
-    >,
->;
-type Peer<'n, 'p, 's, 'port, 'w, 'd> = server::Listener<
-    'n,
-    'p,
-    's,
-    'port,
-    'w,
-    'd,
-    KeyTag<1>,
-    tcp::Tcp,
-    wire::Identity,
+type Provider<'life, 'd> =
+    bindings::Bound<'life, 'd, channel::Port<'d>, Driver, KeyTag<0>, MAX_CONNECTIONS>;
+type Owner<'life, 'd> = Host<Pool<
+    'd, 'd, KeyTag<0>, MAX_CONNECTIONS, Provider<'life, 'd>,
+    sync::Preserve, net::SocketAddr, Network,
+>>;
+type Peer<'watch, 'port, 'w, 'd> = server::Listener<
+    'watch, 'port, 'w, 'd, KeyTag<1>, tcp::Tcp, wire::Identity,
     for<'a> fn(wire::open::Error<'a, wire::Identity>),
 >;
 
@@ -92,29 +60,40 @@ pub enum Failure {
     Receive(read::Capacity),
 }
 
-type Output<'r, R> = Result<session::Result<'r, R>, manifold::BuildError<std::convert::Infallible>>;
-
 fn finish<'r, R, I>(
-    result: Result<Output<'r, R>, topology::EnterError<'_, settings::Error, I, Output<'r, R>>>,
+    result: Result<
+        lending::Result<'r, creation::Error, R>,
+        scope::Error<
+            '_, lending::Result<'r, creation::Error, R>,
+            generation::Rejected<settings::Error, I>,
+        >,
+    >,
+    terminal: fn(&dyn std::fmt::Debug) -> !,
 ) -> R {
-    let session = match result {
-        Ok(output) => Ok(output),
-        Err(ref error) => Err(error.kind().map(|output| {
-            output
-                .as_ref()
-                .map(|session| session.as_ref().map(|_| ()).map_err(session::Error::cause))
-        })),
+    let result = match result {
+        Ok(result) => result,
+        Err(scope::Error::Create(cause)) => terminal(&("gRPC driver", cause.kind())),
+        Err(scope::Error::Close(cause)) => match cause.cause() {
+            generation::Cause::Storage(rejected) => {
+                terminal(&("gRPC storage", &rejected.cause))
+            }
+            generation::Cause::Close { storage, failure } => {
+                terminal(&("gRPC retirement", failure, storage.map(|value| &value.cause)))
+            }
+        },
+    };
+    match result {
+        Ok(output) => output,
+        Err(lending::Error::Build(cause)) => terminal(&("gRPC construction", &cause)),
+        Err(lending::Error::Run(cause)) => terminal(&("gRPC session", cause.cause())),
     }
-    .expect("gRPC topology")
-    .expect("gRPC install");
-    match session {
-        Ok(output) => Ok(output),
-        Err(ref error) => Err(error.cause()),
-    }
-    .expect("gRPC session")
 }
 
-pub struct Plan(topology::Plan<settings::Settings, Setup>);
+pub struct Plan {
+    storage: settings::Settings,
+    setup: Setup,
+    peers: service::Snapshot<service::Endpoint<net::SocketAddr, net::SocketAddr>>,
+}
 
 impl Plan {
     pub fn new(address: net::SocketAddr, limits: Limits, capacity: usize) -> Result<Self, Failure> {
@@ -128,72 +107,65 @@ impl Plan {
         waiters: usize,
     ) -> Result<Self, Failure> {
         let carrier = client::Plan::<section::Plan>::new(capacity).map_err(Failure::Carrier)?;
-        let settings =
-            settings::Settings::try_new(carrier, limits, waiters).map_err(Failure::Settings)?;
+        let storage = settings::Settings::try_new(carrier, limits, waiters)
+            .map_err(Failure::Settings)?;
         let peers = service::Snapshot::from_one(
             service::Revision::new(1),
             service::Endpoint::new(address, address),
         );
-        let (settings, install) = settings
-            .install::<Network>(
-                peers,
-                time::Duration::from_millis(200),
-                time::Duration::from_secs(1),
-            )
-            .map_err(Failure::Settings)?;
-        Ok(Self(topology::Plan::new(settings, install)))
+        let setup = storage.try_connector(
+            time::Duration::from_millis(200), time::Duration::from_secs(1),
+        ).map_err(Failure::Settings)?;
+        Ok(Self { storage, setup, peers })
     }
 
     pub fn enter<R>(
         self,
-        run: impl for<'app, 'life, 'q, 'h, 'p, 'e, 'd> FnOnce(
-            session::App<'app, 'life, 'd, Owner<'q, 'h, 'p, 'life, 'e, 'd>>,
-            channel::Handle<'app, 'life, 'e, 'd, Provider<'life, 'e, 'd>>,
+        run: impl for<'app, 'life, 'd> FnOnce(
+            session::App<'app, 'life, 'd, Owner<'life, 'd>>,
+            channel::Handle<'app, 'life, 'd, Provider<'life, 'd>>,
         ) -> R,
-        policy: impl recovery::Observe,
+        policy: impl FnMut(dope::core::io::Reclaimed),
+        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<R, Failure> {
-        let prepared = self
-            .0
-            .for_profile::<timing::Balanced>()
+        let Self { storage, setup, peers } = self;
+        let layout = Needs::from_tree(&setup)
+            .and_then(|needs| needs.resolve::<timing::Balanced>())
             .map_err(Failure::Claim)?;
         let mut completion = session::Completion::new();
-        Ok(prepared.try_scoped(
-            |worker| {
-                worker.lend(|setup, stage| {
-                    setup.install(stage, |root, stage| {
-                        topology::lending::Stage::with_quiesce(
-                            stage,
-                            &mut completion,
-                            root,
-                            GUARD,
-                            |mut app| {
-                                let handle = app.root_client();
-                                run(app, handle)
-                            },
-                        )
-                    })
-                })
-            },
+        Ok(scope::Driver::new(layout).try_run(
+            storage,
+            scope::Run::new::<settings::Settings, (), _>(|storage, mut session| {
+                let port = storage.pinned().get_ref();
+                let root = port.try_bind::<Network>(setup, peers, &mut session.driver())
+                    .map_err(lending::Error::Build)?;
+                let completed = match session.admit(None) {
+                    Ok(session) => session.with_quiesce(root, GUARD, |mut app| {
+                        let handle = app.root_client();
+                        run(app, handle)
+                    }),
+                    Err(failed) => failed.complete(),
+                };
+                completed.finish(&mut completion)
+            }),
             policy,
-            finish,
+            |result| finish(result, terminal),
         ))
     }
 
     pub fn enter_peer<R>(
         self,
         bound: socket::Listener,
-        run: impl for<'app, 'life, 'q, 'h, 'p, 'e, 'd, 'n, 'g, 's, 'port, 'w, 'handle> FnOnce(
+        run: impl for<'app, 'life, 'd, 'watch, 'port, 'w, 'handle> FnOnce(
             session::App<
-                'app,
-                'life,
-                'd,
-                Root<Owner<'q, 'h, 'p, 'life, 'e, 'd>, Peer<'n, 'g, 's, 'port, 'w, 'd>>,
+                'app, 'life, 'd,
+                Root<Owner<'life, 'd>, Peer<'watch, 'port, 'w, 'd>>,
             >,
-            channel::Handle<'app, 'life, 'e, 'd, Provider<'life, 'e, 'd>>,
+            channel::Handle<'app, 'life, 'd, Provider<'life, 'd>>,
             server::Handle<'handle, 'w, 'd, wire::Identity, KeyTag<1>>,
-        )
-            -> R,
-        policy: impl recovery::Observe,
+        ) -> R,
+        policy: impl FnMut(dope::core::io::Reclaimed),
+        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<R, Failure> {
         let capacity = driver::route::table::conn::Capacity::fixed::<1>();
         let peer = server::Plan::<wire::Identity, KeyTag<1>>::new(capacity, wire::Identity)
@@ -203,68 +175,55 @@ impl Plan {
                 bytes: NonZero::<u32>::MIN.saturating_add((64 << 10) - 1),
             })
             .map_err(Failure::Receive)?;
-        let (storage, setup) = self.0.into_parts();
-        let prepared = topology::Plan::new(
-            storage,
-            (
-                setup,
-                listener::topology::Layout::<KeyTag<1>, receive::Owned>::new(capacity),
-            ),
-        )
-        .with_config(
-            driver::settings::Config::for_profile::<timing::Balanced>()
-                .with_receive(driver::settings::Receive::fixed::<4, { 16 << 10 }>()),
-        )
-        .map_err(Failure::Claim)?;
+        let Self { storage, setup, peers } = self;
+        let needs = Needs::from_tree(&setup).map_err(Failure::Claim)?;
+        let layout = listener::topology::Layout::<KeyTag<1>, receive::Owned>::new(capacity)
+            .include_in(needs)
+            .and_then(|needs| needs.apply_to(
+                driver::settings::Config::for_profile::<timing::Balanced>()
+                    .with_receive(driver::settings::Receive::fixed::<4, { 16 << 10 }>()),
+            ))
+            .map_err(Failure::Claim)?;
         let mut completion = session::Completion::new();
-        Ok(prepared.try_scoped(
-            |worker| {
-                worker.lend(|(setup, _), stage| {
-                    let port = peer
-                        .try_build(stage.driver().storage)
-                        .map_err(creation::Error::Allocation)
-                        .map_err(manifold::BuildError::Create)?;
-                    setup.install(stage, |root, stage| {
-                        let hash = stage.hash_state(listener::Domain::for_listener(1));
-                        server::Listener::<KeyTag<1>, tcp::Tcp, wire::Identity, _>::adopt(
-                            &port,
-                            server::Config {
-                                direct_flights: Default::default(),
-                                bind: bound.local_addr(),
-                                backlog: socket::Backlog::fixed::<1>(),
-                                stream: Default::default(),
-                                transport: Default::default(),
-                                egress: Default::default(),
-                                bound,
-                                wire: wire::domain::Local::new(wire::Identity),
-                            },
-                            (|cause| cause.eliminate())
-                                as fn(wire::open::Error<'_, wire::Identity>),
-                            hash,
-                            stage,
-                            lending::Stage::driver,
-                            |listener, stage| {
-                                let peer = listener.handle();
-                                stage.with_quiesce(
-                                    &mut completion,
-                                    Root {
-                                        grpc: root,
-                                        peer: listener,
-                                    },
-                                    GUARD,
-                                    |mut app| {
-                                        let client = app.client(|root| root.project_ref().grpc);
-                                        run(app, client, peer)
-                                    },
-                                )
-                            },
-                        )
-                        .map_err(manifold::BuildError::Create)
-                    })?
-                })
-            },
+        Ok(scope::Driver::new(layout).try_run(
+            storage,
+            scope::Run::new::<settings::Settings, (), _>(|storage, mut session| {
+                let peer_port = peer.try_build(session.driver().storage)
+                    .map_err(creation::Error::Allocation).map_err(lending::Error::Build)?;
+                let port = storage.pinned().get_ref();
+                let root = port.try_bind::<Network>(setup, peers, &mut session.driver())
+                    .map_err(lending::Error::Build)?;
+                let hash = HashState::new(&session.driver(), listener::Domain::for_listener(1));
+                let watch = listener::Watch::new();
+                let native = server::Listener::<KeyTag<1>, tcp::Tcp, wire::Identity, _>::adopt(
+                    &peer_port,
+                    server::Config {
+                        direct_flights: Default::default(),
+                        bind: bound.local_addr(),
+                        backlog: socket::Backlog::fixed::<1>(),
+                        stream: Default::default(),
+                        transport: Default::default(),
+                        egress: Default::default(),
+                        bound,
+                        wire: wire::domain::Local::new(wire::Identity),
+                    },
+                    (|cause| cause.eliminate()) as fn(wire::open::Error<'_, wire::Identity>),
+                    hash,
+                    &watch,
+                    &mut session.driver(),
+                ).map_err(lending::Error::Build)?;
+                let peer = native.handle();
+                let completed = match session.admit(None) {
+                    Ok(session) => session.with_quiesce(Root { grpc: root, peer: native }, GUARD, |mut app| {
+                        let client = app.client(|root| root.project_ref().grpc);
+                        run(app, client, peer)
+                    }),
+                    Err(failed) => failed.complete(),
+                };
+                completed.finish(&mut completion)
+            }),
             policy,
-            finish,
+            |result| finish(result, terminal),
         ))
     }
 }

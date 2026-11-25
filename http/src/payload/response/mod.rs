@@ -6,6 +6,7 @@ use crate::payload::response::status::Code;
 
 mod body;
 pub mod bounded;
+pub mod declared;
 pub mod dispatch;
 pub mod encoded;
 pub mod exact;
@@ -17,6 +18,8 @@ pub use body::Body;
 
 pub type Fixed<H, B> = output::Output<H, B, output::Fixed>;
 pub type Static<'body, H> = output::Output<H, crate::payload::fixed::Body<'body>, output::Static>;
+/// Fixed array response with an explicit representation length in HTTP/2.
+pub type SizedStatic<'body, H, const N: usize> = output::Output<H, &'body [u8; N], output::Static>;
 pub type Exact<H, B> = output::Output<H, B, output::Encoded<true>>;
 pub type Bounded<H, B> = output::Output<H, B, output::Encoded<false>>;
 
@@ -139,22 +142,27 @@ impl<'field> Response<'field, [u8; 0]> {
     }
 }
 
-impl<'field, 'req, 'd, B> dispatch::Complete<'req, 'd> for Response<'field, B, (), Code>
+impl<'field, 'req, 'd, D, B> dispatch::Response<'req, 'd, D> for Response<'field, B, (), Code>
 where
     B: Body<'d>,
 {
+    type Kind = dispatch::Sync;
+    type Stream = dispatch::Never;
     type Bound = o3::buffer::resident::bound::Unbounded;
 
     const BODY: crate::payload::Kind = crate::payload::Kind::Inline;
 
-    fn complete<S: dispatch::Accept<'d>>(self, sink: S) -> Result<S::Output, S::Error> {
+    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+        self,
+        writer: W,
+    ) -> W::Done {
         let Self {
             status,
             headers,
             trailers: (),
             body,
         } = self;
-        sink.fixed(status, headers, body)
+        writer.fixed(status, headers, body)
     }
 }
 

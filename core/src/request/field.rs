@@ -8,24 +8,10 @@ use o3::{
 };
 use sark_http::{
     field::text::{Ascii, IntError},
-    h1::field::Entry,
     request::span,
 };
 
 use crate::request::path;
-
-/// Receives one generated field-name prefix match.
-pub trait Prefix<S: Copy>: Sized {
-    type Output;
-
-    fn rest(&self) -> &[u8];
-
-    fn user(self, slot: S, colon: usize) -> Self::Output;
-
-    fn miss(self, start: usize) -> Self::Output;
-
-    fn short(self) -> Self::Output;
-}
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,16 +29,6 @@ pub enum Error {
         start: usize,
         end: usize,
     },
-    Order {
-        start: usize,
-        end: usize,
-        capacity: usize,
-    },
-    Bounds {
-        start: usize,
-        end: usize,
-        capacity: usize,
-    },
     AcceptEncoding(sark_http::field::head::Error),
 }
 
@@ -65,82 +41,8 @@ impl From<storage::AllocError> for Error {
     }
 }
 
-pub trait HeaderValue: AsRef<[u8]> {
-    fn try_span(&self) -> Result<span::Span, Error>;
-}
-
-impl HeaderValue for storage::Shared {
-    fn try_span(&self) -> Result<span::Span, Error> {
-        span::Span::checked(0, self.len()).map_err(Error::Span)
-    }
-}
-
-pub struct SliceValue<'a> {
-    value: &'a [u8],
-    span: span::Span,
-}
-
-impl<'a> From<Entry<'a>> for SliceValue<'a> {
-    fn from(entry: Entry<'a>) -> Self {
-        Self {
-            value: entry.value(),
-            span: entry.value_span(),
-        }
-    }
-}
-
-impl<'a> SliceValue<'a> {
-    pub fn try_slice(value: &'a [u8], start: usize) -> Result<Self, Error> {
-        let span = span::Span::checked(start, value.len()).map_err(Error::Span)?;
-        Ok(Self { value, span })
-    }
-
-    pub fn try_new(raw: &'a [u8], range: ops::Range<usize>) -> Result<Self, Error> {
-        let start = range.start;
-        let end = range.end;
-        let capacity = raw.len();
-        if start > end {
-            return Err(Error::Order {
-                start,
-                end,
-                capacity,
-            });
-        }
-        let value = raw.get(start..end).ok_or(Error::Bounds {
-            start,
-            end,
-            capacity,
-        })?;
-        let span = span::Span::from_range(start..end).map_err(Error::Span)?;
-        Ok(Self { value, span })
-    }
-
-    pub fn try_at(raw: &'a [u8], span: span::Span) -> Result<Self, Error> {
-        let start = span.start();
-        let end = span.end();
-        let value = raw.get(start..end).ok_or(Error::Bounds {
-            start,
-            end,
-            capacity: raw.len(),
-        })?;
-        Ok(Self { value, span })
-    }
-}
-
-impl HeaderValue for SliceValue<'_> {
-    fn try_span(&self) -> Result<span::Span, Error> {
-        Ok(self.span)
-    }
-}
-
-impl AsRef<[u8]> for SliceValue<'_> {
-    fn as_ref(&self) -> &[u8] {
-        self.value
-    }
-}
-
 pub trait Value: Sized {
-    fn parse_value<V: HeaderValue>(value: &V) -> Result<Self, Error>;
+    fn parse_value(value: &[u8], span: span::Span) -> Result<Self, Error>;
 }
 
 pub trait Path: Sized {
@@ -152,16 +54,39 @@ pub trait Path: Sized {
 }
 
 impl Value for storage::Shared {
-    fn parse_value<V: HeaderValue>(value: &V) -> Result<Self, Error> {
-        storage::Shared::try_copy(value.as_ref()).map_err(Error::from)
+    fn parse_value(value: &[u8], _: span::Span) -> Result<Self, Error> {
+        storage::Shared::try_copy(value).map_err(Error::from)
+    }
+}
+
+impl Value for u8 {
+    fn parse_value(value: &[u8], span: span::Span) -> Result<Self, Error> {
+        integer(Ascii::new(value).parse_u8(), span.start()..span.end())
+    }
+}
+
+impl Path for u8 {
+    fn parse(capture: path::Capture<'_>) -> Result<Self, Error> {
+        integer(Ascii::new(capture.as_bytes()).parse_u8(), capture.range())
+    }
+}
+
+impl Value for u16 {
+    fn parse_value(value: &[u8], span: span::Span) -> Result<Self, Error> {
+        integer(Ascii::new(value).parse_u16(), span.start()..span.end())
+    }
+}
+
+impl Path for u16 {
+    fn parse(capture: path::Capture<'_>) -> Result<Self, Error> {
+        integer(Ascii::new(capture.as_bytes()).parse_u16(), capture.range())
     }
 }
 
 impl Value for usize {
-    fn parse_value<V: HeaderValue>(value: &V) -> Result<Self, Error> {
-        let span = value.try_span()?;
+    fn parse_value(value: &[u8], span: span::Span) -> Result<Self, Error> {
         integer(
-            Ascii::new(value.as_ref()).parse_usize(),
+            Ascii::new(value).parse_usize(),
             span.start()..span.end(),
         )
     }
@@ -177,10 +102,9 @@ impl Path for usize {
 }
 
 impl Value for u64 {
-    fn parse_value<V: HeaderValue>(value: &V) -> Result<Self, Error> {
-        let span = value.try_span()?;
+    fn parse_value(value: &[u8], span: span::Span) -> Result<Self, Error> {
         integer(
-            Ascii::new(value.as_ref()).parse_u64(),
+            Ascii::new(value).parse_u64(),
             span.start()..span.end(),
         )
     }
@@ -193,9 +117,8 @@ impl Path for u64 {
 }
 
 impl Value for bool {
-    fn parse_value<V: HeaderValue>(value: &V) -> Result<Self, Error> {
-        let span = value.try_span()?;
-        boolean(value.as_ref(), span.start()..span.end())
+    fn parse_value(value: &[u8], span: span::Span) -> Result<Self, Error> {
+        boolean(value, span.start()..span.end())
     }
 }
 
@@ -227,11 +150,8 @@ fn boolean(value: &[u8], range: ops::Range<usize>) -> Result<bool, Error> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<SliceValue<'_>>() == mem::size_of::<usize>() * 3);
-    assert!(mem::size_of::<Option<SliceValue<'_>>>() == mem::size_of::<SliceValue<'_>>());
     assert!(mem::size_of::<Error>() == mem::size_of::<usize>() * 5);
     assert!(mem::size_of::<Option<Error>>() == mem::size_of::<Error>());
     assert!(mem::size_of::<Result<(), Error>>() == mem::size_of::<Error>());
-    assert!(!mem::needs_drop::<SliceValue<'_>>());
     assert!(!mem::needs_drop::<Error>());
 };

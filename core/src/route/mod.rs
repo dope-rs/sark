@@ -1,14 +1,13 @@
-use sark_http::{payload::response::dispatch, request::Id};
+use o3::buffer::{resident, segments::Shape, storage};
+use sark_http::request::Id;
 
 use crate::{
-    body::{
-        self,
-        admit::{Retention, Stream},
-    },
+    body::{self, admit::{Retention, Stream}},
     request,
     request::frame::proof,
 };
 
+mod empty;
 mod error;
 mod input;
 mod never;
@@ -22,53 +21,53 @@ pub mod field;
 pub mod guard;
 pub mod raw;
 
-use field::{header, query};
+use field::query;
 
-/// Fiber-free, cooperatively stepped construction of an owned request.
-pub trait TaskBuild<'d>: body::Build<'d, Output = Built<'d, Self::Task>> {
-    type Task;
+pub trait TaskBuild<'d>: Sized {
+    type Part;
+    type Output;
+    type StepError: core::fmt::Debug;
 
+    fn finish_input(&mut self, _: usize) {}
+
+    fn poll(
+        &mut self,
+        budget: core::num::NonZero<usize>,
+        input: crate::manifold::stream::Boundary,
+    ) -> body::Step<Self::Part, Self::StepError>;
+
+    fn finish(self, part: Self::Part) -> Self::Output;
     fn reject(error: Self::StepError) -> Reject;
 }
 
-/// Capability to transfer retained body ownership into a task builder.
-pub trait Push<'d>: TaskBuild<'d> + body::Push<'d> {
+pub trait Push<'d>: TaskBuild<'d> {
+    type Error;
+
+    fn observe<C: Copy, S: Copy, O: crate::life::Observer<C, S>>(
+        error: &Self::Error,
+        observer: &mut O,
+    );
+
     fn reject_push(error: Self::Error) -> Reject;
-}
 
-/// A completed owned request paired with its ingress identity.
-pub struct Built<'d, T> {
-    id: Id<'d>,
-    request: T,
-}
-
-impl<'d, T> Built<'d, T> {
-    #[must_use]
-    pub const fn new(id: Id<'d>, request: T) -> Self {
-        Self { id, request }
-    }
-
-    #[must_use]
-    pub fn into_parts(self) -> (Id<'d>, T) {
-        (self.id, self.request)
-    }
+    fn push(
+        &mut self,
+        input: o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>,
+    ) -> Result<(), Self::Error>;
 }
 
 /// Wire-level request schema shared by every transport and execution mode.
-pub trait Schema: Sized {
-    type Header: header::Policy<Self> + header::Fields<Self>;
+pub trait Schema: sark_http::request::Fields + Sized {
     type Query: query::Fields<Self>;
-    type RawHeaders: Copy + Default;
-    type Error;
     type RawParams: RawParams;
-    type Body: body::Project;
+    type Body: body::Policy;
+    type Head: request::raw::Projection<Self>;
     type Frame: proof::Proof;
 
-    const FULL: bool = false;
     /// Whether the generated handler projects the effective request
     /// authority and therefore requires compressed protocols to retain it.
     const AUTHORITY: bool = false;
-    const BODY_RETENTION: Retention = <Self::Body as body::Project>::RETENTION;
+    const BODY_RETENTION: Retention = <Self::Body as body::Policy>::RETENTION;
 }
 
 pub trait Fields: Schema<Error = Error<Self::Identity>> {
@@ -77,94 +76,115 @@ pub trait Fields: Schema<Error = Error<Self::Identity>> {
 
 /// Borrowed request projection used by synchronous and duplex routes.
 pub trait Project: Schema {
-    type Params<'req>;
-    type Headers<'req>;
     type Error<'req>;
     type View<'req, 'd>
     where
         'd: 'req;
-    type ParsedBody<'req, 'd>
-    where
-        'd: 'req;
-
     fn reject<'req>(error: <Self as Project>::Error<'req>) -> Reject;
 
-    fn from_params<'req, 'body>(
-        request: &request::raw::Parsed<request::Head<&'req [u8], Self::Frame>, Self>,
-    ) -> Result<Self::Params<'req>, <Self as Project>::Error<'body>>;
-
-    fn parse_body<'req, 'd>(
-        body: <Self::Body as body::Project>::View<'req, 'd>,
-    ) -> Result<Self::ParsedBody<'req, 'd>, <Self as Project>::Error<'req>>
-    where
-        'd: 'req;
-
-    fn from_parts<'req, 'd>(
-        params: Self::Params<'req>,
-        headers: Self::Headers<'req>,
-        body: Self::ParsedBody<'req, 'd>,
-        request: &request::View<'req, 'd, Self::Frame>,
-    ) -> Self::View<'req, 'd>
-    where
-        'd: 'req;
-
-    fn from_headers<'req, 'body>(
-        request: &request::raw::Parsed<request::Head<&'req [u8], Self::Frame>, Self>,
-    ) -> Result<Self::Headers<'req>, <Self as Project>::Error<'body>>;
+    fn try_view<'req, 'head: 'req, 'body: 'req, 'd: 'body>(
+        request: &'req <Self::Head as request::raw::Projection<Self>>::Data<&'head [u8]>,
+        body: <Self::Body as body::Policy>::Ready<'body, 'd>,
+    ) -> Result<Self::View<'req, 'd>, <Self as Project>::Error<'body>>;
 }
 
-/// Body-input strategy selected by an owned request schema.
-pub trait Mode: sealed::Mode {
+pub trait Mode: sealed::Mode + Sized {
+    type Native<T>;
     const STREAM: Stream;
+
+    fn streaming() -> Option<Self>;
+    fn into_native<T>(self, value: T) -> Self::Native<T>;
+    fn from_native<T>(value: Self::Native<T>) -> T;
+    fn native_mut<T>(value: &mut Self::Native<T>) -> (Self, &mut T);
 }
 
-/// The builder consumes segments before the complete message body arrives.
 #[derive(Debug)]
 pub struct Streaming;
 
-/// The builder requires the complete body before construction.
 #[derive(Debug)]
-pub struct Buffered;
+pub enum Buffered {}
 
 impl Mode for Streaming {
+    type Native<T> = T;
     const STREAM: Stream = Stream::Streaming;
+
+    fn streaming() -> Option<Self> {
+        Some(Self)
+    }
+
+    fn into_native<T>(self, value: T) -> T {
+        value
+    }
+
+    fn from_native<T>(value: T) -> T {
+        value
+    }
+
+    fn native_mut<T>(value: &mut T) -> (Self, &mut T) {
+        (Self, value)
+    }
 }
 
 impl Mode for Buffered {
+    type Native<T> = core::convert::Infallible;
     const STREAM: Stream = Stream::Buffered;
+
+    fn streaming() -> Option<Self> {
+        None
+    }
+
+    fn into_native<T>(self, _: T) -> core::convert::Infallible {
+        match self {}
+    }
+
+    fn from_native<T>(value: core::convert::Infallible) -> T {
+        match value {}
+    }
+
+    fn native_mut<T>(value: &mut core::convert::Infallible) -> (Self, &mut T) {
+        match *value {}
+    }
 }
 
 mod sealed {
     pub trait Mode {}
-
     impl Mode for super::Streaming {}
     impl Mode for super::Buffered {}
 }
 
-/// Retained request construction used by cooperatively scheduled routes.
-pub trait Own: Schema {
+pub trait Own: Schema<Body: body::Policy<Decoder = ()>> {
     type Mode: Mode;
-
-    /// User-visible request value backed by retained ingress ownership.
-    type Task<'d>;
+    type Ready<'d>;
+    type Input<'d>: From<Self::Ready<'d>>;
     type Error<'d>;
-    type TaskBuilder<'d>: TaskBuild<'d, Task = Self::Task<'d>>;
+    type TaskBuilder<'d>: TaskBuild<'d, Output = Self::Ready<'d>>;
+    type Receiver<'d>: body::Build<'d, Output: Into<Self::Input<'d>>>;
 
-    /// Optionally constructs an input-independent request before task admission.
-    /// Return `None` when construction or destruction has observable effects.
-    fn empty_task<'d>(_: Id<'d>) -> Option<Built<'d, Self::Task<'d>>> {
-        None
-    }
-
+    fn empty_task<'d>() -> Option<Self::Ready<'d>> { None }
     fn reject<'d>(error: <Self as Own>::Error<'d>) -> Reject;
 
+    fn buffered<'d>(
+        head: <Self::Head as request::raw::Projection<Self>>::Data<storage::Shared>,
+        id: Id<'d>,
+        body: body::Body<Shape<resident::Shared<'d>>>,
+    ) -> Self::Input<'d>;
+
     fn start_task<'d>(
-        request: request::raw::Parsed<request::Retained<'d, Self::Frame>, Self>,
+        head: <Self::Head as request::raw::Projection<Self>>::Data<storage::Shared>,
+        id: Id<'d>,
+        body: body::Body<Shape<resident::Shared<'d>>>,
     ) -> Result<Self::TaskBuilder<'d>, <Self as Own>::Error<'d>>;
 
     fn start_stream<'d>(
-        request: request::raw::Parsed<request::Parts<'d, Self::Frame>, Self>,
+        head: <Self::Head as request::raw::Projection<Self>>::Data<storage::Shared>,
+        id: Id<'d>,
     ) -> Result<Self::TaskBuilder<'d>, <Self as Own>::Error<'d>>;
+
+    fn start_receive<'d>(
+        head: <Self::Head as request::raw::Projection<Self>>::Data<storage::Shared>,
+        id: Id<'d>,
+        open: body::admit::Track<body::admit::Open>,
+    ) -> Result<Self::Receiver<'d>, <Self as Own>::Error<'d>>;
 }
 
 pub trait RawParams: Copy {
@@ -184,15 +204,3 @@ impl RawParams for () {
     const PATH_NAMES: &'static [&'static [u8]] = &[];
 }
 
-pub trait Spec {
-    type Kind;
-
-    type Request: Project;
-    type Stream<'d>;
-    const MAX_BODY: usize = 1024 * 1024;
-}
-
-/// A route whose task retains its response until driver-local completion.
-pub trait Task<'d, S>: Spec {
-    type Output: dispatch::Emit<'d, 'd>;
-}

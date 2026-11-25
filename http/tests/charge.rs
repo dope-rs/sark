@@ -1,9 +1,9 @@
 use dope_test::alloc::Tracker;
-use handoff::{Project as _, input::Input};
-use o3::buffer::{Residency as _, hold, resident, storage};
+use o3::buffer::{Residency as _, hold, resident, segments::Shape, storage};
 use sark_http::{
     owner::handoff,
-    payload::{owned, response::Body as _},
+    payload::response::Body as _,
+    request::body,
 };
 
 #[global_allocator]
@@ -20,44 +20,28 @@ fn charges_retained() {
     let second = result.expect("the second edge must retain the same backing");
     let borrowed = resident::Shared::from(b"tail".as_slice());
     let tail = borrowed.as_slice().as_ptr();
-    let mut buffer = owned::Segments::from(first);
-    for owner in [second, borrowed] {
-        let result = buffer.try_extend(owned::Segments::from(owner));
-        let next = result.expect("the mixed body must preserve every segment");
-        buffer = next;
+    let mut owner = Shape::from(first);
+    for part in [second, borrowed] {
+        let result = owner.try_append(Shape::from(part));
+        result.expect("the mixed body must preserve every segment");
     }
-    let owner = buffer;
     let expected = hold::Charge {
         logical_bytes: 6,
         resident_bytes: 2 * resident,
         owners: 2,
     };
-    assert!(owner.charge() == expected);
-    let (ready, charge) = Input::with(owner, |input| {
-        let (pending, owner) = input.segmented((), |(), request, slot| {
-            let plan = request
-                .try_resolve(&slot)
-                .expect("the complete body must resolve to its original owner");
-            let (result, activity) = Tracker::measure(|| plan.try_detach());
-            assert_eq!(activity, [0; 4]);
-            result.expect("the committed body charge must remain representable")
-        });
-        let (result, activity) = Tracker::measure(|| pending.finish(owner));
-        assert_eq!(activity, [0; 4]);
-        result
+    let (charge, activity) = Tracker::measure(|| {
+        let request = body::Ref::from(&owner);
+        let slot = handoff::Slot::new(request);
+        let selected = request.try_resolve(&slot)
+            .expect("the complete body must select its original owner");
+        assert!(matches!(selected, handoff::Selection::Body(_)));
+        body::Retained::Segments(&owner).charge()
     });
+    assert_eq!(activity, [0; 4]);
     assert!(charge == expected);
-    assert!(matches!(ready, handoff::Ready::Linked(_)));
-    let handoff::Ready::Linked(owner) = ready else {
-        return;
-    };
     assert_eq!(owner.len(), 10);
     assert_eq!(owner.count().into_raw(), 3);
-    assert!(
-        owner
-            .segments()
-            .map(|part| part.as_ptr())
-            .eq([pointer, pointer, tail,])
-    );
+    assert!(owner.segments().map(|part| part.as_ptr()).eq([pointer, pointer, tail]));
     assert!(owner.segments().eq([b"abc".as_slice(), b"abc", b"tail"]));
 }

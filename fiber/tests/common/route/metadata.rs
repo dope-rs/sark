@@ -44,13 +44,13 @@ impl EntriesExt for [Entry<'_>] {
     }
 }
 
-pub trait DecodeExt: Decode {
+pub trait DecodeExt<'d>: Decode<'d> {
     fn try_select(&self, fields: Decoded) -> Result<Head<Self::Plan, Option<block::Plan>>, Error> {
         select::<Self::Plan>(fields, block::Connect::Disabled)
     }
 }
 
-impl<R: Decode> DecodeExt for R {}
+impl<'d, R: Decode<'d>> DecodeExt<'d> for R {}
 
 fn select<P: rules::Policy>(
     fields: Decoded,

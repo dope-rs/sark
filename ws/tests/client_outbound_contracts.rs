@@ -12,13 +12,11 @@ use common::{
     client::topology,
     peer::Peer as _,
 };
-use dope::core::driver::life::recovery;
 use dope_fiber::{
     abi::{Task, poll_fn},
     context,
 };
 use dope_test::harness::{
-    scenario::run::{Entry, Task as _},
     signals::{Gate, Progress as _},
 };
 use o3::base::cell::local::Access;
@@ -32,7 +30,7 @@ fn close_seals_generation() {
     for direct in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind peer");
         let address = listener.local_addr().expect("peer address");
-        let peer = Entry(move || {
+        let peer = move || {
             let (mut stream, _) = listener.accept().expect("accept client");
             let request = app::Upgrade::new(&stream)
                 .try_head()
@@ -79,8 +77,9 @@ fn close_seals_generation() {
                     .read_to_end(&mut frames)
                     .expect("retire next generation");
             }
-        });
-        peer.with(|| {
+        };
+        dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+            let result = (|| {
             let opened = Gate::new();
             let closed = Gate::new();
             let messages = Gate::new();
@@ -88,8 +87,6 @@ fn close_seals_generation() {
             let config = config.expect("WebSocket configuration");
             topology::Plan::new(address, config, 1, 1)
                 .enter(
-                    |domain| {
-                        domain.run(
                             channel::App::<_, mode::Egress>::new(Closing {
                                 open: &|send| {
                                     if direct {
@@ -169,13 +166,12 @@ fn close_seals_generation() {
                                     );
                                 }
                             },
-                        )
-                    },
-                    recovery::Policy::new(|_| {}, common::recover),
-                    |result| result.expect("WebSocket execution"),
+                    |_| {},
                 )
                 .expect("WebSocket operation");
             assert_eq!(messages.hits(), 1);
+        })();
+            (result, join.finish())
         })
         .expect("peer");
     }
@@ -185,7 +181,7 @@ fn close_seals_generation() {
 fn close_rejection_open() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind peer");
     let address = listener.local_addr().expect("peer address");
-    let peer = Entry(move || {
+    let peer = move || {
         let (mut stream, _) = listener.accept().expect("accept client");
         let request = app::Upgrade::new(&stream)
             .try_head()
@@ -197,8 +193,9 @@ fn close_rejection_open() {
             .try_respond(&accept)
             .expect("WebSocket operation");
         stream.read_to_end(&mut Vec::new()).expect("retire peer");
-    });
-    peer.with(|| {
+    };
+    dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+        let result = (|| {
         let config = client::Config::new("localhost", "/");
         let config = config.expect("WebSocket configuration");
         let config = config.message(1).outbound(1);
@@ -207,8 +204,6 @@ fn close_rejection_open() {
         let messages = Gate::new();
         topology::Plan::new(address, config, 1, 1)
             .enter(
-                |domain| {
-                    domain.run(
                         channel::App::<_, mode::Egress>::new(Closing {
                             open: &|send| {
                                 loop {
@@ -236,15 +231,14 @@ fn close_rejection_open() {
                                 .map_err(|cause| cause.cause())
                                 .expect("WebSocket wait");
                         },
-                    )
-                },
-                recovery::Policy::new(|_| {}, common::recover),
-                |result| result.expect("WebSocket execution"),
+                |_| {},
             )
             .expect("WebSocket operation");
         assert_eq!(closed.hits(), 1);
         assert_eq!(opened.hits(), 1);
         assert_eq!(messages.hits(), 0);
+    })();
+        (result, join.finish())
     })
     .expect("peer");
 }

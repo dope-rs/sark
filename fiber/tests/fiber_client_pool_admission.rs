@@ -23,7 +23,7 @@ use common::client::{
     runtime::{
         calls,
         cases::{
-            Batch, Flavor,
+            Flavor,
             stream::{Scenario, Stream},
         },
         peer::Response as _,
@@ -31,7 +31,7 @@ use common::client::{
     },
 };
 use dope_fiber::{BlockOn as _, abi::Join};
-use sark_fiber::client::config::Config;
+use sark_client::config::Config;
 use sark_http::method::Method;
 
 #[test]
@@ -78,6 +78,7 @@ fn active_skips_idle_lease() {
                 .try_run(
                     |result| result.expect("client scenario"),
                     assert_shutdown,
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("client scenario");
                 assert_eq!(status, 200);
@@ -142,6 +143,7 @@ fn close_head_revokes_pool() {
             .try_run(
                 |result| result.expect("client scenario"),
                 assert_shutdown,
+                |cause| panic!("{cause:?}"),
             )
             .expect("client scenario");
             assert_eq!(status, 200);
@@ -207,6 +209,7 @@ fn drop_seals_same_poll() {
                 .try_run(
                     |result| result.expect("client scenario"),
                     assert_shutdown,
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("client scenario");
                 assert!((status) == (200));
@@ -269,6 +272,7 @@ fn burst_socket_per_request() {
                         [a, b, c, d].map(|result| result.expect("burst response").status().as_u16())
                     },
                     assert_shutdown,
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("burst execution");
             assert_eq!(codes, [200; BURST]);
@@ -315,6 +319,7 @@ fn queued_body_yields() {
                         );
                     },
                     |_| {},
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("fixed shutdown");
             server
@@ -343,18 +348,14 @@ fn recovers_stale_idle() {
                 .timeout(Duration::from_secs(2))
                 .idle_timeout(Duration::from_millis(100));
 
-            let codes = Batch::new(
-                Flavor::Fixed,
+            let codes = Flavor::Fixed.try_gets(
                 addr,
                 config,
                 NonZero::new(2).expect("client capacity"),
                 &["/1", "/2", "/3", "/4"],
                 &["/5", "/6", "/7", "/8"],
                 Some(Duration::from_millis(400)),
-            )
-            .try_run(
-                |result| result.expect("batch response").status().as_u16(),
-                assert_shutdown,
+                |cause| panic!("{cause:?}"),
             )
             .expect("client scenario");
             assert_eq!(codes, vec![200, 200, 200, 200, 200, 200, 200, 200]);

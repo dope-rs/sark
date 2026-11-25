@@ -3,7 +3,7 @@ use std::num::NonZero;
 use conn::{event, outputs::modes, registry};
 use o3::buffer::{resident, segments, storage};
 use sark_core::{life::session, manifold::stream::Boundary};
-use sark_http::{self, field::metadata::section::rules, payload::owned};
+use sark_http::{self, field::metadata::section::rules};
 
 use crate::{
     conn,
@@ -26,7 +26,7 @@ pub(crate) enum Flow<'d> {
     Blocked(conn::DataBlock, segments::Nonempty<resident::Shared<'d>>),
     Sent {
         bytes: numbers::Length,
-        rest: owned::Segments<'d>,
+        rest: segments::Shape<resident::Shared<'d>>,
     },
 }
 
@@ -36,7 +36,7 @@ pub struct Limit(NonZero<usize>);
 
 impl Limit {
     pub const MAX: Self = Self(NonZero::<usize>::MAX);
-    pub(crate) const QUANTUM: Self = Self(NonZero::<usize>::MIN.saturating_add(64 * 1024 - 1));
+    pub const QUANTUM: Self = Self(NonZero::<usize>::MIN.saturating_add(64 * 1024 - 1));
 
     const fn get(self) -> usize {
         self.0.get()

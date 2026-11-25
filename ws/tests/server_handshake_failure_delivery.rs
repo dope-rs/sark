@@ -6,19 +6,11 @@ use std::{
 };
 
 use common::{
-    app::Authorized,
+    app::{Authorized, Reader},
     echo::Echo,
     peer::Peer as _,
     protocol::Payload as _,
     upgrade::server::{BAD_KEY, BAD_PATH, with_headers},
-};
-use dope::{
-    core::driver::life::recovery,
-    manifold::timing::Throughput,
-    runtime::{
-        executor::session::Completion,
-        topology::{self, lending, ops::Run},
-    },
 };
 use dope_test::harness::server::Pair;
 use sark_http::h1::head::ParseError;
@@ -34,27 +26,17 @@ fn rejection_cause_once() {
         move |ctx, bound| -> Result<(), Infallible> {
             let failures = RefCell::new(Vec::new());
             let messages = Cell::new(0);
-            let listener = server::Plan::new(config)
-                .expect("config")
-                .with_bound(Some(bound))
-                .with_reader(
-                    |_| messages.set(messages.get() + 1),
-                    |error| failures.borrow_mut().push(error),
-                );
-            let prepared = topology::Plan::new((), listener)
-                .for_install::<Throughput>()
-                .expect("layout");
-            let mut finish = Completion::new();
-            prepared.enter_with(
-                ctx,
-                |worker| {
-                    worker
-                        .with(lending::Clean(&mut finish))
-                        .map_err(topology::Failure::Install)?
-                        .map_err(|error| error.map_install(|never| match never {}))
+            let (config, app, layout) = common::server::try_new(
+                config,
+                Reader {
+                    messages: &messages,
+                    failures: &failures,
                 },
-                recovery::Policy::new(|_| {}, common::recover),
-                |result| assert!(matches!(result, Ok(Ok(())))),
+            ).expect("listener layout");
+            common::server::run(
+                config, app, bound, layout, ctx,
+                |app, wait| { app.drive_until(wait).expect("server drive"); },
+                |_| {},
             );
             assert_eq!(messages.get(), 0);
             assert!(matches!(
@@ -113,21 +95,16 @@ fn opening_policy_preserves_borrowed_fields_and_rejects_before_frames() {
                 let openings = Cell::new(0);
                 let messages = Cell::new(0);
                 let failures = RefCell::new(Vec::new());
-                common::server::try_new(
+                let (config, app, layout) = common::server::try_new(
                     Echo::config(bound.local_addr()),
                     Authorized {
-                        openings: &openings,
-                        messages: &messages,
-                        failures: &failures,
+                        openings: &openings, messages: &messages, failures: &failures,
                     },
-                    bound,
-                )
-                .expect("listener")
-                .enter(
-                    context,
-                    Run(&mut Completion::new()),
-                    recovery::Policy::new(|_| {}, common::recover),
-                    |result| assert!(matches!(result, Ok(Ok(_)))),
+                ).expect("listener");
+                common::server::run(
+                    config, app, bound, layout, context,
+                    |app, wait| { app.drive_until(wait).expect("server drive"); },
+                    |_| {},
                 );
                 assert_eq!(openings.get(), 3);
                 assert_eq!(messages.get(), 1);

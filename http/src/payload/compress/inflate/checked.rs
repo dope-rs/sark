@@ -11,10 +11,10 @@ pub enum Checked<T, E> {
     Check(E),
 }
 
-impl<T, E> Checked<T, E> {
-    pub fn map_work<U>(self, map: impl FnOnce(T) -> U) -> Checked<U, E> {
+impl<E> Checked<Error, E> {
+    pub(super) fn failed<D: From<Failure>>(self, written: usize) -> Checked<D, E> {
         match self {
-            Self::Work(error) => Checked::Work(map(error)),
+            Self::Work(error) => Checked::Work(Failure::new(error, written).into()),
             Self::Check(error) => Checked::Check(error),
         }
     }

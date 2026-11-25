@@ -1,7 +1,8 @@
 use crate::runtime::paths::Paths;
 
 pub(super) mod code;
-mod headers;
+pub(super) mod declared;
+pub(crate) mod headers;
 mod mode;
 
 pub(super) use mode::Mode;

@@ -1,18 +1,12 @@
 use std::net;
 
-use dope::{
-    core::{
-        driver::route::KeyTag,
-        io::socket::{self, Listener, option},
-    },
-    manifold::{
-        self,
-        app::{env, env::quota},
-        network::listener::{config, topology::Direct},
-        timing,
-    },
-    net::{link::egress, tcp, wire},
-};
+use dope::core::io::socket;
+use dope::core::io::socket::option;
+use dope::manifold;
+use dope::manifold::app::env::quota;
+use dope::manifold::network::listener::config;
+use dope::manifold::network::connection::egress;
+use dope::net::tcp;
 use o3::buffer::{bytes::window::Snapshot, storage};
 
 use crate::inbound;
@@ -26,9 +20,6 @@ mod sources;
 pub use app::session::{Session, Upgrade};
 pub use error::Error;
 pub use response::Response;
-
-pub type Server<H> =
-    Direct<KeyTag<0>, env::Bundle<tcp::Tcp, wire::Identity, timing::Throughput>, app::App<H>>;
 
 const DEFAULT_MAX_MESSAGE: usize = 16 * 1024 * 1024;
 const WS_MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -49,7 +40,7 @@ enum Phase {
     Closed,
 }
 
-pub struct ConnState<P = Option<egress::NonEmpty<storage::Shared>>> {
+pub struct ConnState<P = Option<(egress::NonEmpty<storage::Shared>, ())>> {
     phase: Phase,
     eof: bool,
     pending: P,
@@ -105,23 +96,16 @@ pub struct Config {
     pub max_message_size: usize,
 }
 
-/// Fully configured WebSocket listener without a handler recipe.
-#[must_use = "a WebSocket plan must be completed into a topology component"]
-pub struct Plan {
-    listener: config::Prepared<tcp::Tcp>,
-    path: String,
-    max_frame_payload: usize,
-    max_message_size: usize,
-    bound: Option<Listener>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigError {
     Listener(manifold::ConfigError),
 }
 
-impl Plan {
-    pub fn new(config: Config) -> Result<Self, ConfigError> {
+impl Config {
+    pub fn prepare<H: app::Sink>(
+        self,
+        user: H,
+    ) -> Result<(config::Prepared<tcp::Tcp>, app::App<H>), ConfigError> {
         let Config {
             bind,
             max_connections: max,
@@ -130,7 +114,7 @@ impl Plan {
             path,
             max_frame_payload: frame,
             max_message_size,
-        } = config;
+        } = self;
         let listener = config::Config::<tcp::Tcp> {
             max_connections: max,
             per_ip: limit,
@@ -146,38 +130,6 @@ impl Plan {
         }
         .try_prepare()
         .map_err(ConfigError::Listener)?;
-        Ok(Self {
-            listener,
-            path,
-            max_frame_payload: frame,
-            max_message_size,
-            bound: None,
-        })
-    }
-
-    pub fn with_bound(mut self, bound: Option<Listener>) -> Self {
-        self.bound = bound;
-        self
-    }
-
-    pub fn with_reader<F: Fn(Message<'_>), E: Fn(Error)>(
-        self,
-        receive: F,
-        failure: E,
-    ) -> Server<app::Reader<F, E>> {
-        self.with_handler(app::Reader { receive, failure })
-    }
-
-    pub fn with_handler<H: app::Sink>(self, user: H) -> Server<H> {
-        Direct::new(
-            self.listener,
-            app::App::new(
-                user,
-                self.path,
-                self.max_frame_payload,
-                self.max_message_size,
-            ),
-        )
-        .with_bound(self.bound)
+        Ok((listener, app::App::new(user, path, frame, max_message_size)))
     }
 }

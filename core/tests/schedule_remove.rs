@@ -4,7 +4,7 @@ use std::{cell::Cell, ptr};
 use common::schedule::remove::{Blocked, Reject};
 use dope_test::alloc::Tracker;
 use o3::depot::{arena::slab::key, capacity};
-use sark_core::manifold::schedule::{self, Runtime, Terminal};
+use sark_core::manifold::schedule::{self, Runtime};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -40,7 +40,7 @@ fn settle_control_failure() {
         assert!(driver.live);
         assert!(matches!(
             driver.settled,
-            Some((7, 1, Terminal::Failed(13), true))
+            Some((7, 1, Err(13), true))
         ));
         assert!(!driver.repeat);
         assert!(!driver.data);

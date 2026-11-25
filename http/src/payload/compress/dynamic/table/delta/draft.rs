@@ -1,3 +1,5 @@
+use crate::payload::compress::dynamic::hash;
+
 use crate::{
     field::metadata::map::record::Entry,
     payload::compress::dynamic::table::delta::{self},
@@ -25,21 +27,33 @@ impl<T: delta::raw::Source> Draft<T> {
         delta::Query::new(self, field)
     }
 
-    pub fn needle<I: Copy>(
-        &self,
-        name: &[u8],
-        map: impl FnMut(delta::Position) -> Option<I>,
-    ) -> Option<I> {
-        let (table, pending) = self.owner.parts();
-        self.change.needle(table, pending, table.needle(name), map)
+    pub fn needle<'a>(&self, name: &'a [u8]) -> hash::Needle<'a> {
+        self.owner.parts().0.needle(name)
+    }
+
+    pub fn staged<'a>(&'a self, needle: hash::Needle<'a>) -> impl Iterator<Item = usize> + 'a {
+        let (_, pending) = self.owner.parts();
+        pending.needle(needle, self.change.evicted.staged as usize)
+    }
+
+    pub fn base<'a>(&'a self, needle: hash::Needle<'a>) -> impl Iterator<Item = usize> + 'a {
+        let (table, _) = self.owner.parts();
+        let retained = match self.change.base_len(table) {
+            Some(len) => len,
+            None => 0,
+        };
+        table.view().needle(needle, retained)
     }
 
     pub fn needle_index(&self, name: &[u8]) -> Option<usize> {
-        let (table, pending) = self.owner.parts();
-        self.change
-            .needle(table, pending, table.needle(name), |position| {
-                self.change.relative(pending, position)
-            })
+        let needle = self.needle(name);
+        match self.staged(needle).min() {
+            Some(relative) => Some(relative),
+            None => {
+                let (_, pending) = self.owner.parts();
+                self.change.relative(pending, self.base(needle).min()?)
+            }
+        }
     }
 
     pub fn max_size(&self) -> usize {

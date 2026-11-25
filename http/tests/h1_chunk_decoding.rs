@@ -24,10 +24,9 @@ fn splits_preserve_framing() {
             let ((), allocs) = Tracker::count(|| {
                 for mut input in [&wire[..split], &wire[split..]] {
                     loop {
-                        let (next, event) = framer
+                        let event = framer
                             .decode(input, &limits, usize::MAX)
                             .expect("valid chunk split");
-                        framer = next;
                         let used = match event {
                             chunk::Fragment::Data {
                                 bytes,
@@ -80,11 +79,10 @@ fn splits_preserve_framing() {
 fn size_boundary() {
     let digits = [b'f'; size_of::<usize>() * 2];
     let limits = Limit::with_body(usize::MAX);
-    let (framer, _) = chunk::Framer::new()
+    let mut framer = chunk::Framer::new();
+    framer
         .decode(&digits, &limits, 0)
         .expect("largest hex prefix");
-    let (body, _) = framer.decode(b"\r\n", &limits, 0).expect("largest chunk");
-    assert_eq!(body.body_bytes(), usize::MAX);
     assert!(matches!(
         framer.decode(b"0", &limits, 0),
         Err(chunk::Error::Overflow {
@@ -93,11 +91,13 @@ fn size_boundary() {
             added: 0,
         })
     ));
+    framer.decode(b"\r\n", &limits, 0).expect("largest chunk");
+    assert_eq!(framer.body_bytes(), usize::MAX);
 }
 
 #[test]
 fn limits_differ() {
-    let body = chunk::Framer::new();
+    let mut body = chunk::Framer::new();
     assert!(matches!(
         body.decode(b"2\r\nok\r\n0\r\n\r\n", &Limit::with_body(1), usize::MAX),
         Err(chunk::Error::Limit {
@@ -106,7 +106,7 @@ fn limits_differ() {
             maximum: 1
         })
     ));
-    let line = chunk::Framer::new();
+    let mut line = chunk::Framer::new();
     assert!(matches!(
         line.decode(
             b"1;extension=value\r\n",
@@ -119,7 +119,7 @@ fn limits_differ() {
             maximum: 4
         })
     ));
-    let fields = chunk::Framer::new();
+    let mut fields = chunk::Framer::new();
     assert!(matches!(
         fields.decode(
             b"0\r\nX: y\r\n\r\n",
@@ -132,20 +132,20 @@ fn limits_differ() {
             maximum: 0
         })
     ));
+    assert!(
+        fields == chunk::Framer::new(),
+        "failed trailer must not advance the framer"
+    );
 }
 
 #[test]
 fn rejects_forbidden() {
     let limits = Limit::with_body(1024);
-    let (framer, consumed) = match chunk::Framer::new()
-        .decode(b"0\r\nContent-Len", &limits, usize::MAX)
-        .expect("partial trailer")
-    {
-        (framer, chunk::Fragment::Trailer(consumed)) => Some((framer, consumed)),
-        _ => None,
-    }
-    .expect("partial trailer");
-    assert_eq!(consumed.get(), 14);
+    let mut framer = chunk::Framer::new();
+    assert!(matches!(
+        framer.decode(b"0\r\nContent-Len", &limits, usize::MAX),
+        Ok(chunk::Fragment::Trailer(consumed)) if consumed.get() == 14
+    ));
     assert!(matches!(
         framer.decode(b"gth: 1\r\n\r\n", &limits, usize::MAX),
         Err(chunk::Error::Forbidden {
@@ -163,28 +163,26 @@ fn bounds_data_only() {
     wire.resize(prefix.len() + chunks::DATA_BYTES, b'x');
     wire.extend_from_slice(b"\r\n0\r\n\r\n");
 
+    let mut framer = chunk::Framer::new();
     let (result, allocs) = Tracker::measure(|| {
-        chunk::Framer::new().decode(
+        framer.decode(
             &wire,
             &Limit::with_body(chunks::DATA_BYTES),
             chunks::DATA_BYTES,
         )
     });
     assert_eq!(allocs, [0; 4]);
-    let (next, consumed, bytes, boundary) = match result.expect("bounded chunk data") {
-        (
-            next,
-            chunk::Fragment::Data {
-                consumed,
-                bytes,
-                boundary,
-            },
-        ) => Some((next, consumed, bytes, boundary)),
+    let (consumed, bytes, boundary) = match result.expect("bounded chunk data") {
+        chunk::Fragment::Data {
+            consumed,
+            bytes,
+            boundary,
+        } => Some((consumed, bytes, boundary)),
         _ => None,
     }
     .expect("bounded chunk data");
     assert_eq!(consumed.get(), prefix.len() + chunks::DATA_BYTES);
-    assert_eq!(next.body_bytes(), chunks::DATA_BYTES);
+    assert_eq!(framer.body_bytes(), chunks::DATA_BYTES);
     assert_eq!(
         bytes,
         &wire[prefix.len()..prefix.len() + chunks::DATA_BYTES]
@@ -197,36 +195,27 @@ fn bounds_data_only() {
 fn zero_keeps_payload() {
     let wire = b"1\r\nx\r\n0\r\n\r\n";
     let limits = Limit::with_body(1);
-    let framer = match chunk::Framer::new()
-        .decode(wire, &limits, 0)
-        .expect("zero data budget may consume only framing")
-    {
-        (framer, chunk::Fragment::More(3)) => Some(framer),
-        _ => None,
-    }
-    .expect("zero data budget may consume only framing");
+    let mut framer = chunk::Framer::new();
+    assert!(matches!(
+        framer.decode(wire, &limits, 0),
+        Ok(chunk::Fragment::More(3))
+    ));
     let tail = &wire[3..];
-    let paused = match framer
-        .decode(tail, &limits, 0)
-        .expect("paused data must stay pending")
-    {
-        (paused, chunk::Fragment::More(0)) => Some(paused),
-        _ => None,
-    }
-    .expect("paused data must stay pending");
-    assert!((paused) == (framer));
-    let (consumed, bytes, boundary) = match paused
+    let before = framer;
+    assert!(matches!(
+        framer.decode(tail, &limits, 0),
+        Ok(chunk::Fragment::More(0))
+    ));
+    assert!(framer == before);
+    let (consumed, bytes, boundary) = match framer
         .decode(tail, &limits, 1)
         .expect("restored budget must resume the same payload")
     {
-        (
-            _,
-            chunk::Fragment::Data {
-                consumed,
-                bytes,
-                boundary,
-            },
-        ) => Some((consumed, bytes, boundary)),
+        chunk::Fragment::Data {
+            consumed,
+            bytes,
+            boundary,
+        } => Some((consumed, bytes, boundary)),
         _ => None,
     }
     .expect("restored budget must resume the same payload");
@@ -297,10 +286,11 @@ fn scan_keeps_prefix() {
 #[test]
 fn trailer_suffix() {
     let limits = Limit::with_body(0);
-    let (framer, _) = chunk::Framer::new()
+    let mut framer = chunk::Framer::new();
+    framer
         .decode(chunks::TRAILER_PREFIX, &limits, usize::MAX)
         .expect("trailer prefix");
-    let (_, event) = framer
+    let event = framer
         .decode(chunks::TRAILER_SUFFIX, &limits, usize::MAX)
         .expect("trailer suffix");
     assert!(
@@ -315,7 +305,8 @@ fn trailer_suffix() {
 fn split_last_lf() {
     let limits = Limit::with_body(0);
     let prefix = b"0\r\nx-proof: yes\r\n\r";
-    let (framer, event) = chunk::Framer::new()
+    let mut framer = chunk::Framer::new();
+    let event = framer
         .decode(prefix, &limits, usize::MAX)
         .expect("valid trailer prefix");
     assert!(matches!(event, chunk::Fragment::Trailer(used) if used.get() == prefix.len()));
@@ -324,15 +315,15 @@ fn split_last_lf() {
     let tail = b"\nGET /ping HTTP/1.1\r\nHost: local\r\n\r\n";
     let (result, allocs) = Tracker::measure(|| framer.decode(tail, &limits, usize::MAX));
     assert_eq!(allocs, [0; 4]);
-    let (next, event) = result.expect("final LF completes the validated trailer");
+    let event = result.expect("final LF completes the validated trailer");
     assert!(matches!(
         event,
         chunk::Fragment::Complete { consumed, bytes }
             if consumed.get() == 1 && bytes.is_empty() && bytes.as_ptr() == tail.as_ptr()
     ));
-    assert_eq!(next.wire_bytes(), prefix.len() + 1);
-    assert_eq!(next.body_bytes(), 0);
-    assert_eq!(next.trailer_bytes().map(|count| count.get()), Some(16));
+    assert_eq!(framer.wire_bytes(), prefix.len() + 1);
+    assert_eq!(framer.body_bytes(), 0);
+    assert_eq!(framer.trailer_bytes().map(|count| count.get()), Some(16));
 }
 
 #[test]
@@ -490,7 +481,8 @@ fn extension_error_offsets() {
     let limits = Limit::with_body(1);
     for (wire, syntax) in chunks::SYNTAX_ERRORS {
         let offset = wire.len() - 1;
-        let (framer, progress) = chunk::Framer::new()
+        let mut framer = chunk::Framer::new();
+        let progress = framer
             .decode(&wire[..offset], &limits, usize::MAX)
             .expect("extension prefix");
         assert!(matches!(progress, chunk::Fragment::More(used) if used == offset));

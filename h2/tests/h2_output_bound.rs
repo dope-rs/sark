@@ -28,7 +28,7 @@ fn rejects_oversized_owner() {
                     context,
                     listener,
                     common::recover,
-                    |result| result.expect("H2 server runtime"),
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("H2 server resources");
             assert!(
@@ -81,7 +81,7 @@ fn accepts_bounded_owner() {
                     context,
                     listener,
                     common::recover,
-                    |result| result.expect("H2 server runtime"),
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("H2 server resources");
             assert!(

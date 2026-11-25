@@ -4,101 +4,80 @@ use std::cell::Cell;
 
 use common::fields::{
     Counted, DATE, ENCODED_BODY, ENTRIES, GENERATED_IDENTITY, GROUP, GROUP_ENCODING, IDENTITY,
-    RESPONSE, try_encode,
+    RESPONSE,
 };
 use o3::buffer::write::Slice;
-use sark_h1::wire::{Failure, output};
-use sark_http::field;
-use sark_http::payload::{
-    fixed::Body,
-    response::{Static, headers, status::Code},
+use sark_h1::wire::{
+    output::{Headers, head},
+    response::Writer,
+};
+use sark_http::{
+    field,
+    h1::head::response::{Date, Server},
+    payload::response::{headers, status::Code},
+};
+
+const HEADERS: Headers<'static> = Headers {
+    value: DATE,
+    dated: Date::Include,
+    server: Server::Include,
+    response: RESPONSE,
 };
 
 #[test]
 fn head_emits_once() {
-    let emits = Cell::new(0);
-    let response = Static::new(Code::OK, Counted { emissions: &emits }, Body::new(b"body"));
+    let emissions = Cell::new(0);
+    let fields = Counted { emissions: &emissions };
     let mut bytes = [0; 512];
-    let mut writer = Slice::new(&mut bytes);
-    let outcome = output::Egress::new(writer.reborrow(), DATE, RESPONSE).try_route(
-        response,
-        &mut (),
-        common::fields::PLAIN,
-    );
-    let Ok(output::Complete::Static { .. }) = outcome else {
-        panic!("valid static response must be emitted");
-    };
-
-    assert_eq!(emits.get(), 1);
-    assert!(
-        writer
-            .into_mut()
-            .windows(b"x-actual: present\r\n".len())
-            .any(|window| window == b"x-actual: present\r\n")
-    );
+    let mut out = Slice::new(&mut bytes);
+    head::emit_head::<_, ()>(
+        &mut Writer::exact(out.reborrow()), HEADERS, Code::OK, &fields, 4,
+    ).expect("response head");
+    assert_eq!(emissions.get(), 1);
+    assert!(out.into_mut().windows(b"x-actual: present\r\n".len())
+        .any(|field| field == b"x-actual: present\r\n"));
 }
 
 #[test]
 fn grouped_capacity() {
     let mut expected = [0xa5; 256];
-    let mut writer = Slice::new(&mut expected);
-    let response = Static::new(Code::OK, ENTRIES, Body::new(b"body"));
-    let length = match output::Egress::new(writer.reborrow(), DATE, RESPONSE).try_route(
-        response,
-        &mut (),
-        common::fields::PLAIN,
-    ) {
-        Ok(output::Complete::Static { .. }) => Some(writer.len()),
-        _ => None,
-    }
-    .expect("the complete scalar header must fit");
+    let mut out = Slice::new(&mut expected);
+    let (length, ()) = head::emit_head::<_, ()>(
+        &mut Writer::exact(out.reborrow()), HEADERS, Code::OK, &ENTRIES, 4,
+    ).expect("complete scalar head");
 
     for capacity in 0..=length {
         let mut scalar = [0xa5; 256];
         let mut grouped = scalar;
-        let mut scalar_writer = Slice::new(&mut scalar[..capacity]);
-        let mut grouped_writer = Slice::new(&mut grouped[..capacity]);
-        let response = Static::new(Code::OK, ENTRIES, Body::new(b"body"));
-        let first = output::Egress::new(scalar_writer.reborrow(), DATE, RESPONSE).try_route(
-            response,
-            &mut (),
-            common::fields::PLAIN,
+        let mut scalar_out = Slice::new(&mut scalar[..capacity]);
+        let mut grouped_out = Slice::new(&mut grouped[..capacity]);
+        let first = head::emit_head::<_, ()>(
+            &mut Writer::exact(scalar_out.reborrow()), HEADERS, Code::OK, &ENTRIES, 4,
         );
-        let response = Static::new(Code::OK, GROUP, Body::new(b"body"));
-        let second = output::Egress::new(grouped_writer.reborrow(), DATE, RESPONSE).try_route(
-            response,
-            &mut (),
-            common::fields::PLAIN,
+        let second = head::emit_head::<_, ()>(
+            &mut Writer::exact(grouped_out.reborrow()), HEADERS, Code::OK, &GROUP, 4,
         );
-        let results = match (first, second) {
-            (Err(Failure::Output(scalar)), Err(Failure::Output(grouped))) => {
-                Some((Err(scalar), Err(grouped)))
-            }
-            (Ok(output::Complete::Static { .. }), Ok(output::Complete::Static { .. })) => {
-                Some((Ok(scalar_writer.len()), Ok(grouped_writer.len())))
-            }
-            _ => None,
-        };
-        let (left, right) = results.expect("matching output variants");
-        assert_eq!(right, left, "capacity {capacity}");
-        assert_eq!(right.is_ok(), capacity == length);
+        assert_eq!(second, first, "capacity {capacity}");
+        assert_eq!(second.is_ok(), capacity == length);
         assert_eq!(grouped, scalar, "capacity {capacity}");
     }
 }
 
 #[test]
-fn encoding_preserves_body() {
-    preserve([IDENTITY]);
-    preserve(GROUP_ENCODING);
-    preserve(GENERATED_IDENTITY);
+fn recognizes_existing_encoding() {
+    recognize([IDENTITY]);
+    recognize(GROUP_ENCODING);
+    recognize(GENERATED_IDENTITY);
 }
 
-fn preserve(source: impl field::Source<headers::Application>) {
-    let input = ENCODED_BODY;
-    let outcome = try_encode(source, &input);
-    let Ok(output::Complete::Static { body }) = outcome else {
-        panic!("an existing encoding must preserve the original body");
-    };
-    assert_eq!(body.as_slice(), input);
-    assert_eq!(body.as_slice().as_ptr(), input.as_ptr());
+fn recognize(fields: impl field::Source<headers::Application>) {
+    let mut bytes = [0; 512];
+    let mut out = Slice::new(&mut bytes);
+    let (_, encoded) = head::emit_head::<_, bool>(
+        &mut Writer::exact(out.reborrow()),
+        HEADERS, Code::OK, &fields, ENCODED_BODY.len(),
+    ).expect("encoded head");
+    assert!(encoded);
+    assert!(out.into_mut().windows(b"content-encoding: identity\r\n".len())
+        .any(|field| field == b"content-encoding: identity\r\n"));
 }

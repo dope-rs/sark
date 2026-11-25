@@ -20,10 +20,7 @@ fn encoder_alloc_error() {
     let mut output = Vec::new();
     let headers = [Entry::new(b":method", b"GET")];
     let result = Tracker::fail_after(0, || encoder.try_encode(headers, &mut output));
-    assert_eq!(
-        result,
-        Err(encode::Error::Allocation(alloc::Error::Exhausted))
-    );
+    assert_eq!(result, Err(encode::Error::Write(alloc::Error::Exhausted)));
     assert!(output.is_empty());
     encoder.try_encode(headers, &mut output).expect("retry");
     assert_eq!(output, [0x82]);
@@ -49,10 +46,7 @@ fn encoder_alloc_rollback() {
         let mut visited = 0;
         let headers = fields.into_iter().inspect(|_| visited += 1);
         let result = Tracker::fail_after(0, || encoder.try_encode(headers, &mut output));
-        assert_eq!(
-            result,
-            Err(encode::Error::Allocation(alloc::Error::Exhausted))
-        );
+        assert_eq!(result, Err(encode::Error::Write(alloc::Error::Exhausted)));
         assert_eq!(output, [0xaa]);
         assert_eq!(visited, consumed);
         let mut expected = vec![0xaa];

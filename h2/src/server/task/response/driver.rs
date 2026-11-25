@@ -1,4 +1,4 @@
-use std::{convert::Infallible, ops, pin};
+use std::{ops, pin, ptr};
 
 use dope::{
     core::{
@@ -10,14 +10,12 @@ use dope::{
 use o3::buffer::{self, hold, resident};
 use sark_core::{
     duplex::{
-        admit,
         input::{Feed, Work},
         machine,
     },
     life::{self, exchange, owners},
     manifold::{
         schedule,
-        schedule::typed,
         stream::Boundary,
         task::{
             app::Runtime,
@@ -41,10 +39,10 @@ use crate::{
     frame::numbers,
     server::{
         self,
-        response::{Encoder, Handoff, Pending, Status},
-        state::{self, exchange::try_dispatch},
+        response::{Count, Encoder, Head, Pending},
+        state,
         task::{
-            response::{Count, Response, input},
+            response::{Response, input, raw},
             *,
         },
     },
@@ -69,23 +67,22 @@ pub(in crate::server::task) struct Driver<
     pub(in crate::server::task) limits: server::Config,
     pub(in crate::server::task) work: app::Work<'a, 'd>,
     pub(in crate::server::task) mode: &'a mut M,
-    pub(in crate::server::task) report: P,
+    pub(in crate::server::task) report: &'a mut P,
 }
 
 impl<'d, ID: Identity + 'd, R, M, F, P> Driver<'_, 'd, ID, R, M, F, P>
 where
     R: Runtime<'d, Target = Target<'d, ID>>,
     M: state::Transitions<Id<'d, ID>>,
-    M::Retention: Handoff,
     F: rules::Policy,
-    P: FnMut(Id<'d, ID>, stream::Key, &dyn std::fmt::Debug),
+    P: crate::server::app::Response<Id<'d, ID>>,
 {
     pub(super) fn error(&mut self, stream: stream::Key, cause: conn::Error) -> numbers::ErrorCode {
         server::runtime::app::response(
             self.mode,
             identify(self.connection_id, stream),
             &cause,
-            &mut self.report,
+            self.report,
         );
         cause.code()
     }
@@ -138,10 +135,16 @@ where
         stream: stream::Key,
         input: &mut input::Input<'d, R::Duplex>,
     ) -> Result<schedule::Turn<conn::DataBlock>, numbers::ErrorCode> {
-        let turn = input.transact(|emission| {
-            let (payload, end, _) = emission.into_parts();
+        let mut bytes = [];
+        let mut output = o3::buffer::write::Slice::new(&mut bytes);
+        let (prepared, feed) = input.prepare(output.stage(), &mut Vec::new());
+        let step = match prepared {
+            Ok(None) => machine::Transaction::Idle,
+            Err(error) => machine::Transaction::Violation(error),
+            Ok(Some(emission)) => {
+            let (payload, end) = emission.into_parts();
             match payload {
-                admit::Payload::Present { output, permit } => {
+                machine::Payload::Present { output, permit } => {
                     let boundary = match (end, output.is_single()) {
                         (machine::End::Open, _)
                         | (machine::End::FinishOutput | machine::End::FinishSession, false) => {
@@ -165,16 +168,16 @@ where
                             if bytes != numbers::Length::ZERO {
                                 self.acquire_out(stream, bytes.into_usize(), held);
                             }
-                            match rest.take() {
+                            match rest.into_nonempty() {
                                 Some(rest) => permit.pending(rest, schedule::Turn::Progress),
-                                None => permit.commit(schedule::Turn::Progress),
+                                None => machine::Transaction::Committed { receipt: schedule::Turn::Progress, after: permit.commit() },
                             }
                         }
-                        Err((error, rest)) => permit.returned(self.error(stream, error), rest),
+                        Err((error, rest)) => machine::Transaction::Rejected(permit.returned(self.error(stream, error), rest)),
                     }
                 }
-                admit::Payload::Vacant(permit) => match end {
-                    machine::End::Open => permit.commit(schedule::Turn::Progress),
+                machine::Payload::Vacant(permit) => match end {
+                    machine::End::Open => machine::Transaction::Committed { receipt: schedule::Turn::Progress, after: permit.commit() },
                     machine::End::FinishOutput | machine::End::FinishSession => {
                         match self.connection.streams().try_to(
                             stream,
@@ -184,18 +187,18 @@ where
                             streams::Limit::QUANTUM,
                         ) {
                             Ok(conn::DataOutcome::Sent(_) | conn::DataOutcome::Ended) => {
-                                permit.commit(schedule::Turn::Progress)
+                                machine::Transaction::Committed { receipt: schedule::Turn::Progress, after: permit.commit() }
                             }
                             Ok(conn::DataOutcome::Blocked(block)) => {
                                 permit.blocked(schedule::Turn::Blocked(block))
                             }
-                            Err(error) => permit.reject(self.error(stream, error)),
+                            Err(error) => machine::Transaction::Rejected(permit.reject(self.error(stream, error))),
                         }
                     }
                 },
             }
-        });
-        let (step, feed) = turn.into_parts();
+            }
+        };
         match feed {
             Feed::Idle | Feed::Consumed(()) => {}
         }
@@ -234,18 +237,68 @@ where
         }
     }
 
-    fn removed(
+
+
+    pub(super) fn status<const RETRY: bool>(
+        &mut self,
+        mut vacant: response::Vacancy<'_, 'd, R::Prepared, R::Duplex, R::Fixed>,
+        stream: stream::Key,
+        status: sark_http::payload::response::status::Code,
+    ) -> schedule::ControlTurn<conn::DataBlock> {
+        let ready = {
+            let target = unsafe { crate::server::response::raw::destination(&mut vacant) };
+            let writer = Encoder::<_, _, M, _, _, Id<'d, ID>>::new(
+                self.connection, stream, target,
+                State::Complete(life::Outcome::Rejected), Count::Pending, (), (),
+            );
+            match writer.status(status, Boundary::End) {
+                Ok((staged, head)) => {
+                    let entry = vacant.insert(Response::Head(head.into_inner()));
+                    std::mem::forget(staged);
+                    Ok(entry)
+                }
+                Err(error) if RETRY && error.is_pressure() => {
+                    return schedule::ControlTurn::blocked(conn::DataBlock::Egress)
+                        .apply(vacant.insert(Response::Status(status)));
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match ready {
+            Ok(mut entry) => {
+                let place = ptr::NonNull::from(entry.get_mut());
+                let head = unsafe { crate::server::response::raw::head_ptr(place) };
+                unsafe { self.head::<false, false>(entry, place, head) }
+            }
+            Err(error) => self.removed(stream, BranchError::First(error)),
+        }
+    }
+
+    pub(super) fn removed(
         &mut self,
         stream: stream::Key,
         error: BranchError<conn::Error, numbers::ErrorCode>,
-    ) -> typed::Control<Reply<'d, R>, Data<'d, R>, Infallible, conn::DataBlock, numbers::ErrorCode>
-    {
+    ) -> schedule::ControlTurn<conn::DataBlock> {
         let error = match error {
             BranchError::First(error) => self.error(stream, error),
             BranchError::Second(code) => code,
         };
         self.reject(identify(self.connection_id, stream), error);
-        typed::Control::Remove
+        schedule::ControlTurn::idle()
+    }
+
+    pub(super) fn failed(
+        &mut self,
+        slot: response::Entry<'_, 'd, R::Prepared, R::Duplex, R::Fixed>,
+        error: numbers::ErrorCode,
+    ) -> schedule::ControlTurn<conn::DataBlock> {
+        let stream = slot.key();
+        response::discard(
+            slot.into_owner(), self.connection, identify(self.connection_id, stream),
+            self.mode, cause::Staging::Reset,
+        );
+        self.reject(identify(self.connection_id, stream), error);
+        schedule::ControlTurn::idle()
     }
 
     fn reject(
@@ -266,70 +319,97 @@ where
         }
         exchange.retire(self.mode, life::Outcome::Rejected);
     }
-}
 
-impl<'a, 'd, ID: Identity + 'd, R, M, F, P> typed::Settle<Reply<'d, R>, Data<'d, R>, Infallible>
-    for Driver<'a, 'd, ID, R, M, F, P>
-where
-    R: Runtime<'d, Target = Target<'d, ID>>,
-    M: state::Transitions<Id<'d, ID>>,
-    M::Retention: Handoff,
-    F: rules::Policy,
-    P: FnMut(Id<'d, ID>, stream::Key, &dyn std::fmt::Debug),
-{
-    type Key = stream::Key;
-    type Error = numbers::ErrorCode;
-
-    fn settle(
+    fn body(
         &mut self,
-        stream: Self::Key,
-        response: Resident<'d, R>,
-        terminal: schedule::Terminal<Self::Error>,
-    ) -> schedule::Settlement<Resident<'d, R>> {
-        if matches!(terminal, schedule::Terminal::Idle)
-            && matches!(&response, Value::Data(response::Data::Duplex { .. }))
-        {
-            return schedule::Settlement::Keep(response);
-        }
-        let exchange = identify(self.connection_id, stream);
-        match terminal {
-            schedule::Terminal::Failed(error) => {
-                response::discard(
-                    response,
-                    self.connection,
-                    exchange,
-                    self.mode,
-                    cause::Staging::Reset,
-                );
-                self.reject(exchange, error);
+        slot: response::Entry<'_, 'd, R::Prepared, R::Duplex, R::Fixed>,
+        pending: ptr::NonNull<Pending<'d>>,
+        state: ptr::NonNull<State>,
+    ) -> schedule::ControlTurn<conn::DataBlock> {
+        let stream = slot.key();
+        // The caller selected these disjoint fields of this exact resident Body.
+        let (pending, state) = unsafe { (&mut *pending.as_ptr(), &*state.as_ptr()) };
+        let complete = match state {
+            State::Complete(outcome) => Some(*outcome),
+            State::Streaming => None,
+        };
+        match self.drive_body(stream, pending, state) {
+            Ok(schedule::Turn::Complete) => {
+                slot.discard();
+                if let Some(outcome) = complete { self.finish(stream, outcome); }
+                schedule::ControlTurn::fused(schedule::Turn::Complete, schedule::WorkClass::Data)
             }
-            schedule::Terminal::Complete => match response {
-                Value::Data(response::Data::Body {
-                    state: State::Complete(outcome),
-                    ..
-                }) => self.finish(stream, outcome),
-                Value::Data(response::Data::Duplex { input }) => {
-                    drop(input);
-                    self.connection.release_duplex(stream);
-                    self.finish(stream, life::Outcome::Completed)
-                }
-                _ => {}
-            },
-            schedule::Terminal::Idle => {}
+            Ok(schedule::Turn::Idle) => {
+                slot.discard();
+                schedule::ControlTurn::fused(schedule::Turn::Idle, schedule::WorkClass::Data)
+            }
+            Ok(turn) => schedule::ControlTurn::fused(turn, schedule::WorkClass::Data).apply(slot),
+            Err(error) => self.failed(slot, error),
         }
-        schedule::Settlement::Remove
+    }
+
+    unsafe fn head<const FRESH: bool, const TASK: bool>(
+        &mut self,
+        slot: response::Entry<'_, 'd, R::Prepared, R::Duplex, R::Fixed>,
+        place: ptr::NonNull<Resident<'d, R>>,
+        mut head: ptr::NonNull<Head<'d>>,
+    ) -> schedule::ControlTurn<conn::DataBlock> {
+        let stream = slot.key();
+        let progress = match self.connection.streams().headers().try_commit(stream) {
+            Ok(progress) => progress,
+            Err(error) => {
+                // A failed initial/deferred commit releases the body before staged headers.
+                slot.discard();
+                if FRESH { self.connection.streams().headers().discard(stream); }
+                return self.removed(stream, BranchError::First(error));
+            }
+        };
+        let current = unsafe { head.as_mut() };
+        if TASK && matches!(current.state, State::Complete(_)) {
+            self.release_task(stream);
+        }
+        if let ops::ControlFlow::Break(_) = progress {
+            return schedule::ControlTurn::blocked(conn::DataBlock::Egress).apply(slot);
+        }
+        current.observe(self.mode, identify(self.connection_id, stream));
+        if !current.pending.is_empty() {
+            let pending = ptr::NonNull::from(&mut current.pending);
+            let state = ptr::NonNull::from(&mut current.state);
+            // Head and Body share their exact Pending/State prefix; no owner moves.
+            unsafe { raw::body(place) };
+            return self.body(slot, pending, state);
+        }
+        let settled = matches!(current.count, Count::Settled);
+        match current.state {
+            State::Streaming => match self.resume(stream) {
+                Ok(()) => {
+                    slot.discard();
+                    schedule::ControlTurn::idle()
+                }
+                Err(error) => self.failed(slot, error),
+            },
+            State::Complete(outcome) => {
+                self.finish(stream, outcome);
+                slot.discard();
+                if settled {
+                    schedule::ControlTurn::idle()
+                } else {
+                    schedule::ControlTurn::complete()
+                }
+            }
+        }
     }
 }
 
-impl<'a, 'd, ID: Identity + 'd, R, M, F, P> typed::Driver<Reply<'d, R>, Data<'d, R>, Infallible>
+impl<'a, 'd, ID: Identity + 'd, R, M, F, P> schedule::Driver<Resident<'d, R>>
     for Driver<'a, 'd, ID, R, M, F, P>
 where
     R: Runtime<'d, Target = Target<'d, ID>>,
     M: state::Transitions<Id<'d, ID>>,
-    M::Retention: Handoff,
     F: rules::Policy,
-    P: FnMut(Id<'d, ID>, stream::Key, &dyn std::fmt::Debug),
+    P: crate::server::app::Response<Id<'d, ID>>,
 {
+    type Key = stream::Key;
     type Block = conn::DataBlock;
     type Permit = app::Permit<'a, 'd>;
 
@@ -340,188 +420,167 @@ where
         self.work.permit()
     }
 
-    fn control(
+    fn turn(
         &mut self,
         _: Self::Permit,
-        stream: Self::Key,
-        response: Reply<'d, R>,
-    ) -> typed::Control<Reply<'d, R>, Data<'d, R>, Infallible, Self::Block, Self::Error> {
-        let exchange = identify(self.connection_id, stream);
-        let fresh = Count::Pending;
-        let (driven, state, count) = match response {
-            work @ (Response::Status(_)
-            | Response::Sync(_)
-            | Response::Fixed(_)
-            | Response::Task
-            | Response::DuplexOpen { .. })
+        mut slot: schedule::Entry<'_, stream::Key, Resident<'d, R>>,
+        _: schedule::WorkClass,
+    ) -> schedule::ControlTurn<Self::Block> {
+        use sark_http::owner::handoff;
+
+        let stream = slot.key();
+        let place = ptr::NonNull::from(slot.get_mut());
+        // The admitted Entry keeps the whole table loan while this one variant is selected.
+        match unsafe { &mut *place.as_ptr() } {
+            Response::Status(_) | Response::Sync(_) | Response::Fixed { .. } |
+            Response::Task | Response::DuplexOpen { .. }
                 if !self.connection.streams().headers().is_ready() =>
             {
-                return typed::Control::Control {
-                    value: work,
-                    turn: schedule::Turn::Blocked(conn::DataBlock::Egress),
-                };
+                schedule::ControlTurn::blocked(conn::DataBlock::Egress).apply(slot)
             }
             Response::End => {
-                return match self.connection.streams().try_to(
-                    stream,
-                    &[],
-                    &[],
-                    Boundary::End,
-                    streams::Limit::QUANTUM,
-                ) {
-                    Ok(conn::DataOutcome::Blocked(block)) => typed::Control::Control {
-                        value: Response::End,
-                        turn: schedule::Turn::Blocked(block),
-                    },
+                let result = self.connection.streams().try_to(
+                    stream, &[], &[], Boundary::End, streams::Limit::QUANTUM,
+                );
+                match result {
+                    Ok(conn::DataOutcome::Blocked(block)) =>
+                        schedule::ControlTurn::blocked(block).apply(slot),
                     Ok(conn::DataOutcome::Sent(_) | conn::DataOutcome::Ended) => {
                         self.finish(stream, life::Outcome::Completed);
-                        typed::Control::Complete
+                        slot.discard();
+                        schedule::ControlTurn::complete()
                     }
-                    Err(error) => self.removed(stream, BranchError::First(error)),
-                };
+                    Err(error) => {
+                        slot.discard();
+                        self.removed(stream, BranchError::First(error))
+                    }
+                }
             }
             Response::Status(status) => {
-                let head = match Status::new(status).prepare(self.connection, stream, Boundary::End)
-                {
-                    Ok(head) => head,
-                    Err(error) if error.is_pressure() => {
-                        return typed::Control::Control {
-                            value: Response::Status(status),
-                            turn: schedule::Turn::Blocked(conn::DataBlock::Egress),
-                        };
-                    }
-                    Err(error) => return self.removed(stream, BranchError::First(error)),
-                };
-                match head.drive(self.connection) {
-                    Ok(driven) => (driven, State::Complete(life::Outcome::Rejected), fresh),
-                    Err(error) => return self.removed(stream, BranchError::First(error)),
-                }
+                let status = *status;
+                self.status::<true>(slot.into_uninit(), stream, status)
             }
             Response::Sync(request) => {
-                match try_dispatch::<R, M::Retention, _, F>(
-                    request,
-                    self.router.as_ref().get_ref(),
-                    self.connection,
-                    stream,
-                ) {
-                    Ok(driven) => (driven, State::Complete(life::Outcome::Completed), fresh),
-                    Err((error, failed)) => return self.removed(failed, error),
-                }
-            }
-            Response::Fixed(output) => 'fixed: {
-                let (error, failed) = {
-                    match output.emit(|id| Encoder::task(&mut *self.connection, stream, id)) {
-                        Ok((prepared, outcome)) => {
-                            let failed = prepared.stream();
-                            match prepared.defer::<M::Retention>() {
-                                Ok(driven) => {
-                                    break 'fixed (driven, State::Complete(outcome), fresh);
-                                }
-                                Err(error) => (error, failed),
-                            }
+                let request = ptr::NonNull::from(request);
+                let mut vacant = slot.into_uninit();
+                // Queue/key retirement preceded taking this sole request owner.
+                let request = unsafe { request.as_ptr().read() };
+                let ready = {
+                    let target = unsafe { crate::server::response::raw::destination(&mut vacant) };
+                    let encoder = Encoder::<_, _, M, _, _, Id<'d, ID>>::new(
+                        self.connection, stream, target,
+                        State::Complete(life::Outcome::Completed), Count::Pending, (), (),
+                    );
+                    match self.router.as_ref().get_ref().try_dispatch(request, encoder) {
+                        Ok((staged, head)) => {
+                            let entry = vacant.insert(Response::Head(head.into_inner()));
+                            std::mem::forget(staged);
+                            Ok(entry)
                         }
-                        Err(error) => error,
+                        Err(error) => Err(error),
                     }
                 };
-                return self.removed(failed, BranchError::First(error));
+                match ready {
+                    Ok(mut entry) => {
+                        let place = ptr::NonNull::from(entry.get_mut());
+                        let head = unsafe { crate::server::response::raw::head_ptr(place) };
+                        unsafe { self.head::<true, false>(entry, place, head) }
+                    }
+                    Err((error, failed)) => self.removed(failed, error),
+                }
+            }
+            Response::Fixed { id, output } => {
+                let id = *id;
+                let output = ptr::NonNull::from(output);
+                let mut vacant = slot.into_uninit();
+                let output = unsafe { output.as_ptr().read() };
+                let ready = {
+                    let target = unsafe { crate::server::response::raw::destination(&mut vacant) };
+                    let encoder = Encoder::<_, _, M, _, _, Id<'d, ID>>::new(
+                        self.connection, stream, target,
+                        State::Complete(life::Outcome::Completed), Count::Pending,
+                        handoff::Slot::ready(Some(id)), (),
+                    );
+                    let (done, outcome) = output.consume(encoder);
+                    match done {
+                        Ok(crate::server::response::Done::Ready { staged, mut head, source: () }) => {
+                            head.get_mut().state = State::Complete(outcome);
+                            let entry = vacant.insert(Response::Head(head.into_inner()));
+                            std::mem::forget(staged);
+                            Ok(entry)
+                        }
+                        Ok(crate::server::response::Done::Head { selected, .. }) |
+                        Ok(crate::server::response::Done::Body { selected, .. }) => match selected {},
+                        Err(error) => Err(error),
+                    }
+                };
+                match ready {
+                    Ok(mut entry) => {
+                        let place = ptr::NonNull::from(entry.get_mut());
+                        let head = unsafe { crate::server::response::raw::head_ptr(place) };
+                        unsafe { self.head::<true, false>(entry, place, head) }
+                    }
+                    Err((error, failed)) => self.removed(failed, BranchError::First(error)),
+                }
             }
             Response::Task => {
                 let Some(task) = self.tasks.get(self.index, stream) else {
-                    return self.removed(
-                        stream,
-                        BranchError::Second(numbers::ErrorCode::InternalError),
+                    slot.discard();
+                    return self.removed(stream, BranchError::Second(numbers::ErrorCode::InternalError));
+                };
+                let mut vacant = slot.into_uninit();
+                let ready = {
+                    let target = unsafe { crate::server::response::raw::destination(&mut vacant) };
+                    let encoder = Encoder::<_, _, M, _, _, Id<'d, ID>>::new(
+                        self.connection, stream, target,
+                        State::Complete(life::Outcome::Completed), Count::Pending, (), (),
                     );
-                };
-                let (driven, state) = 'emission: {
-                    let (error, failed) = {
-                        match Runtime::emit(self.router.as_mut(), task, |id| {
-                            Encoder::task(&mut *self.connection, stream, id)
-                        }) {
-                            Access::Ready(Ok((prepared, state))) => {
-                                match prepared.defer::<M::Retention>() {
-                                    Ok(driven) => break 'emission (driven, state),
-                                    Err(error) => (BranchError::First(error), stream),
-                                }
-                            }
-                            Access::Ready(Err((error, failed))) => {
-                                (BranchError::First(error), failed)
-                            }
-                            Access::Absent | Access::Active => (
-                                BranchError::Second(numbers::ErrorCode::InternalError),
-                                stream,
-                            ),
+                    match Runtime::consume(self.router.as_mut(), task, encoder) {
+                        Access::Ready(Ok((staged, head))) => {
+                            let entry = vacant.insert(Response::Head(head.into_inner()));
+                            std::mem::forget(staged);
+                            Ok(entry)
                         }
-                    };
-                    return self.removed(failed, error);
-                };
-                if matches!(state, State::Complete(_)) {
-                    self.release_task(stream);
-                }
-                (driven, state, fresh)
-            }
-            Response::Head { head, state, count } => match head.drive(self.connection) {
-                Ok(driven) => (driven, state, count),
-                Err(error) => return self.removed(stream, BranchError::First(error)),
-            },
-            Response::DuplexOpen { request } => {
-                return match self.open(stream, request) {
-                    Ok(control) => control,
-                    Err(error) => self.removed(stream, BranchError::Second(error)),
-                };
-            }
-            Response::DuplexHead { head, input } => {
-                return match self.resume_open(stream, head, input) {
-                    Ok(control) => control,
-                    Err(error) => self.removed(stream, BranchError::Second(error)),
-                };
-            }
-        };
-        let receipt = match driven {
-            ops::ControlFlow::Continue(receipt) => receipt,
-            ops::ControlFlow::Break(head) => {
-                return typed::Control::Control {
-                    value: Response::Head { head, state, count },
-                    turn: schedule::Turn::Blocked(conn::DataBlock::Egress),
-                };
-            }
-        };
-        match receipt.observe(self.mode, exchange) {
-            Some(mut pending) => {
-                let turn = self.drive_body(stream, &mut pending, &state);
-                let value = response::Data::Body { pending, state };
-                match turn {
-                    Ok(turn) => typed::Control::Fused { value, turn },
-                    Err(error) => typed::Control::Failed {
-                        value: Value::Data(value),
-                        error,
-                    },
-                }
-            }
-            None => match state {
-                State::Streaming => match self.resume(stream) {
-                    Ok(()) => typed::Control::Remove,
-                    Err(error) => self.removed(stream, BranchError::Second(error)),
-                },
-                State::Complete(outcome) => {
-                    self.finish(stream, outcome);
-                    match count {
-                        Count::Pending => typed::Control::Complete,
-                        Count::Settled => typed::Control::Remove,
+                        Access::Ready(Err((error, failed))) => Err((BranchError::First(error), failed)),
+                        Access::Absent | Access::Active =>
+                            Err((BranchError::Second(numbers::ErrorCode::InternalError), stream)),
                     }
+                };
+                match ready {
+                    Ok(mut entry) => {
+                        // The producer restored its Body/End before returning this Done.
+                        let place = ptr::NonNull::from(entry.get_mut());
+                        let head = unsafe { crate::server::response::raw::head_ptr(place) };
+                        unsafe { self.head::<true, true>(entry, place, head) }
+                    }
+                    Err((error, failed)) => self.removed(failed, error),
                 }
-            },
-        }
-    }
-
-    fn data(
-        &mut self,
-        _: Self::Permit,
-        stream: stream::Key,
-        response: &mut Data<'d, R>,
-    ) -> Result<schedule::Turn<Self::Block>, Self::Error> {
-        match response {
-            response::Data::Body { pending, state } => self.drive_body(stream, pending, state),
-            response::Data::Duplex { input } => self.drive_duplex(stream, input),
+            }
+            Response::Head(head) =>
+                unsafe { self.head::<false, false>(slot, place, ptr::NonNull::from(head)) },
+            Response::Body { pending, state } =>
+                self.body(slot, ptr::NonNull::from(pending), ptr::NonNull::from(state)),
+            Response::DuplexOpen { request } => {
+                let request = ptr::NonNull::from(request);
+                let vacant = slot.into_uninit();
+                let request = unsafe { request.as_ptr().read() };
+                self.open(vacant, stream, request)
+            }
+            Response::DuplexHead { .. } => self.resume_open(slot),
+            Response::Duplex { input } => {
+                let turn = self.drive_duplex(stream, input);
+                match turn {
+                    Ok(schedule::Turn::Complete) => {
+                        slot.discard();
+                        self.connection.release_duplex(stream);
+                        self.finish(stream, life::Outcome::Completed);
+                        schedule::ControlTurn::fused(schedule::Turn::Complete, schedule::WorkClass::Data)
+                    }
+                    Ok(turn) =>
+                        schedule::ControlTurn::fused(turn, schedule::WorkClass::Data).apply(slot),
+                    Err(error) => self.failed(slot, error),
+                }
+            }
         }
     }
 }

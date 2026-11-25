@@ -7,38 +7,38 @@ pub struct PingReply<'d> {
     body: fixed::Body<'d>,
 }
 
+static OK_BODY: [u8; 2] = *b"ok";
+
 const OK: PingReply<'static> = PingReply {
     status: status::Code::OK,
-    body: fixed::Body::new(b"ok"),
+    body: fixed::Body::new(&OK_BODY),
 };
 
-#[sark_fiber::handler(pub)]
+#[sark_fiber::static_response(status::Code::OK, &OK_BODY)]
+#[header("content-type", "text/plain")]
 #[skip(date, server)]
-fn lean() -> PingReply<'d> {
-    OK
-}
+pub struct Lean;
 
-#[sark_fiber::handler(pub)]
-fn full() -> PingReply<'d> {
-    OK
-}
+#[sark_fiber::static_response(status::Code::OK, &OK_BODY)]
+#[header("content-type", "text/plain")]
+pub struct Full;
 
-#[sark_fiber::handler(pub)]
+#[sark_fiber::handler]
 #[skip(server)]
-fn no_server() -> PingReply<'d> {
+pub fn no_server() -> PingReply<'d> {
     OK
 }
 
-#[sark_fiber::handler(pub)]
+#[sark_fiber::handler]
 #[skip(date)]
-async fn no_date() -> PingReply<'d> {
+pub async fn no_date() -> PingReply<'d> {
     OK
 }
 
 sark_fiber::define_route! {
     pub SkipDispatch: () => {
-        GET "/lean" => lean,
-        GET "/full" => full,
+        GET "/lean" => Lean,
+        GET "/full" => Full,
         GET "/no-server" => no_server,
         GET "/no-date" => async(capacity = 1, body = discarded) no_date,
     }

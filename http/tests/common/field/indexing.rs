@@ -1,6 +1,6 @@
 use std::num::NonZero;
 
-use o3::buffer::{pool, write::Sink as _};
+use o3::buffer::pool;
 use sark_http::{
     field::{
         self, Indexing,
@@ -106,11 +106,13 @@ impl<'field> field::Sink<'field> for Store<'_> {
         indexing: Indexing,
     ) {
         if self.result.is_ok() {
-            self.result =
-                self.fields
-                    .push_with(name.as_bytes(), value.encoded_len(), indexing, |out| {
-                        value.try_write(|bytes| out.write_slice(bytes))
-                    });
+            self.result = match self.fields.try_entry(name.as_bytes(), value.encoded_len(), indexing) {
+                Ok(mut writer) => match value.try_write(&mut writer) {
+                    Ok(()) => writer.commit(),
+                    Err(error) => Err(map::Error::Write(error)),
+                },
+                Err(error) => Err(error),
+            };
         }
     }
 }

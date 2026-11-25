@@ -3,7 +3,7 @@ use std::{borrow::BorrowMut, convert::Infallible};
 use o3::{
     buffer::{
         storage,
-        write::{Slice, consume},
+        write::{Slice, SpareExt as _, consume},
     },
     mem::Rejected,
 };
@@ -17,14 +17,6 @@ pub struct Plan<B, const EXACT: bool> {
 }
 
 impl<B> Plan<B, true> {
-    pub fn exact(body: B) -> Self
-    where
-        B: exact::Body,
-    {
-        let limit = body.encoded_len();
-        Self { body, limit }
-    }
-
     pub fn try_exact(body: B) -> Result<Self, Rejected<B, exact::Overflow>>
     where
         B: exact::TryBody,
@@ -37,14 +29,6 @@ impl<B> Plan<B, true> {
 }
 
 impl<B> Plan<B, false> {
-    pub fn bounded(body: B) -> Self
-    where
-        B: bounded::Body,
-    {
-        let limit = body.max_len();
-        Self { body, limit }
-    }
-
     pub fn try_bounded(body: B) -> Result<Self, Rejected<B, B::Error>>
     where
         B: bounded::TryBody,
@@ -72,10 +56,10 @@ impl<B: Encode, const EXACT: bool> Plan<B, EXACT> {
         let mut split = out
             .try_split(0, self.limit)
             .map_err(storage::BuildError::Build)?;
+        let mut target = split.body();
         self.body
-            .encode(&mut split.body())
+            .encode(&mut target)
             .map_err(storage::BuildError::Build)?;
-        let target = split.body();
         let written = if EXACT {
             target.try_complete().map_err(storage::BuildError::Length)?;
             self.limit
@@ -87,13 +71,19 @@ impl<B: Encode, const EXACT: bool> Plan<B, EXACT> {
     }
 
     pub fn into_shared(self) -> Result<storage::Shared, storage::BuildError<consume::Error>> {
+        let mut value = storage::Owned::try_with(self.limit)?;
+        let mut out = value.spare();
+        self.body
+            .encode(&mut out)
+            .map_err(storage::BuildError::Build)?;
         if EXACT {
-            storage::Exact::try_build(self.limit, |out| self.body.encode(out))
-                .map(storage::Exact::into_shared)
+            out.try_complete()
+                .map_err(consume::Error::from)
+                .map_err(storage::BuildError::Length)?;
         } else {
-            storage::Owned::try_build(self.limit, |out| self.body.encode(out))
-                .map(storage::Owned::<()>::freeze)
+            out.commit();
         }
+        Ok(value.freeze())
     }
 }
 
@@ -119,7 +109,8 @@ impl<B: bounded::Body> Source<false> for B {
     type Error = Infallible;
 
     fn try_plan(self) -> Result<Plan<B, false>, Self::Error> {
-        Ok(Plan::bounded(self))
+        let limit = self.max_len();
+        Ok(Plan { body: self, limit })
     }
 }
 

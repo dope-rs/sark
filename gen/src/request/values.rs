@@ -1,6 +1,5 @@
 use crate::{
     macros::tokens::local,
-    request::query,
     runtime::paths::Paths,
     types::{self, lengths},
 };
@@ -11,7 +10,7 @@ pub(crate) fn emit_query(
     field: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let ns_core = &paths.core;
-    let [entry, span, value, cause] = ["entry", "span", "value", "cause"].map(local);
+    let [entry, span, cause] = ["entry", "span", "cause"].map(local);
     match kind {
         types::ValueKind::Bytes => quote::quote! {{
             let #span = #entry.try_span()
@@ -23,8 +22,7 @@ pub(crate) fn emit_query(
         }},
         _ => {
             quote::quote! {{
-                ::core::option::Option::Some(#entry.try_value()
-                    .and_then(|#value| #ns_core::request::field::Value::parse_value(&#value))
+                ::core::option::Option::Some(#ns_core::route::field::query::value(&#entry)
                     .map_err(|#cause| #ns_core::route::Error::Query {
                         field: #field,
                         cause: #cause,
@@ -82,7 +80,6 @@ impl FieldPlan {
         vis: &syn::Visibility,
         kind: &proc_macro2::Ident,
         identity: &proc_macro2::Ident,
-        raw_headers: &proc_macro2::Ident,
     ) -> (
         proc_macro2::TokenStream,
         proc_macro2::TokenStream,
@@ -93,8 +90,8 @@ impl FieldPlan {
     ) {
         let ns_core = &paths.core;
         let ns_http = &paths.http;
-        let [v_tag, v_name, v_heads, v_slot, v_value, v_cause] =
-            ["tag", "name", "headers", "slot", "value", "cause"].map(local);
+        let [v_tag, v_name, v_heads, v_slot, v_value, v_span, v_cause] =
+            ["tag", "name", "headers", "slot", "value", "span", "cause"].map(local);
         let variants: Vec<_> = self.entries.iter().map(|field| &field.variant).collect();
         let indices: Vec<_> = self
             .entries
@@ -115,7 +112,7 @@ impl FieldPlan {
             #vis enum #kind { #( #variants, )* }
         };
         let def = quote::quote! {
-            impl #ns_core::route::field::header::Slot for #kind {
+            impl #ns_http::request::Slot for #kind {
                 fn into_tag(self) -> #ns_http::field::metadata::section::storage::Slot {
                     match self {
                         #( Self::#variants =>
@@ -127,11 +124,11 @@ impl FieldPlan {
                     #v_tag: #ns_http::field::metadata::section::storage::Slot,
                 ) -> ::core::result::Result<
                     Self,
-                    #ns_core::route::field::header::Tag,
+                    #ns_http::request::Tag,
                 > {
                     match #v_tag.get() {
                         #( #indices => ::core::result::Result::Ok(Self::#variants), )*
-                        _ => ::core::result::Result::Err(#ns_core::route::field::header::Tag::new(#v_tag.get() as ::core::primitive::u16)),
+                        _ => ::core::result::Result::Err(#ns_http::request::Tag::new(#v_tag.get() as ::core::primitive::u16)),
                     }
                 }
             }
@@ -160,28 +157,28 @@ impl FieldPlan {
                 let ident = &spec.ident;
                 let field = quote::format_ident!("Header{}", spec.slot);
                 let parsed = match spec.kind {
-                    types::ValueKind::Bytes => quote::quote! {
-                        #ns_core::request::field::HeaderValue::try_span(#v_value)
-                    },
+                    types::ValueKind::Bytes => quote::quote!(#v_span),
                     types::ValueKind::Encoding => quote::quote! {
-                        #ns_http::field::head::AcceptEncoding::try_parse(#v_value.as_ref())
-                            .map_err(#ns_core::request::field::Error::AcceptEncoding)
+                        #ns_http::field::head::AcceptEncoding::try_parse(#v_value)
+                            .map_err(|#v_cause| #ns_core::route::Error::Header {
+                                field: #identity::#field,
+                                cause: #ns_core::request::field::Error::AcceptEncoding(#v_cause),
+                            })?
                     },
-                    types::ValueKind::Usize | types::ValueKind::U64 | types::ValueKind::Bool => {
+                    types::ValueKind::U8 | types::ValueKind::U16
+                    | types::ValueKind::Usize | types::ValueKind::U64 | types::ValueKind::Bool => {
                         quote::quote! {
-                            #ns_core::request::field::Value::parse_value(#v_value)
+                            #ns_core::request::field::Value::parse_value(#v_value, #v_span)
+                                .map_err(|#v_cause| #ns_core::route::Error::Header {
+                                    field: #identity::#field,
+                                    cause: #v_cause,
+                                })?
                         }
                     }
                 };
-                let parsed = quote::quote! {
-                    #parsed.map_err(|#v_cause| #ns_core::route::Error::Header {
-                        field: #identity::#field,
-                        cause: #v_cause,
-                    })?
-                };
                 let assign = if matches!(spec.kind, types::ValueKind::Encoding) {
                     quote::quote! {
-                        Self::set_encoding(#v_heads, Self::#slot, #v_value, #parsed)?;
+                        Self::set_encoding(#v_heads, #kind::#slot, #v_value, #v_span, #parsed)?;
                     }
                 } else {
                     quote::quote! {
@@ -215,20 +212,21 @@ impl FieldPlan {
                     .collect();
                 let fallback = (!other.is_empty()).then(|| {
                     quote::quote! {
-                        #(Self::#other)|* => Self::set(#v_heads, #v_slot, #v_value),
+                        #(#kind::#other)|* => Self::set(#v_heads, #v_slot, #v_value, #v_span),
                     }
                 });
                 quote::quote! {
                     const ENCODING: ::core::primitive::bool = true;
 
-                    fn set_encoding<__V: #ns_core::request::field::HeaderValue>(
-                        #v_heads: &mut #raw_headers,
-                        #v_slot: Self,
-                        #v_value: &__V,
+                    fn set_encoding(
+                        #v_heads: &mut Self::RawHeaders,
+                        #v_slot: Self::Header,
+                        #v_value: &[::core::primitive::u8],
+                        #v_span: #ns_http::request::span::Span,
                         #v_encoding: #ns_http::field::head::AcceptEncoding,
-                    ) -> ::core::result::Result<(), #ns_core::route::Error<#identity>> {
+                    ) -> ::core::result::Result<(), Self::Error> {
                         match #v_slot {
-                            Self::#slot => {
+                            #kind::#slot => {
                                 match &mut #v_heads.#ident {
                                     ::core::option::Option::Some(#v_value) => #v_value.append(#v_encoding),
                                     ::core::option::Option::None => #v_heads.#ident = ::core::option::Option::Some(#v_encoding),
@@ -286,12 +284,11 @@ impl FieldPlan {
             )
         }))
         .emit();
-        let scan = quote::quote! {
+        quote::quote! {
             match #name.len() {
                 #( #arms )*
                 _ => {}
             }
-        };
-        query::build(paths, scan)
+        }
     }
 }

@@ -82,57 +82,54 @@ fn direct_borrow() {
 }
 
 #[test]
-fn ping_retry() {
+fn ping_retry() -> Result<(), &'static str> {
     let mut input = inbound::Inbound::<inbound::ServerPeer>::new(usize::MAX);
     let wire = [0x89, 2, b'o', b'k'];
-
-    let need = match input.try_prepare(&wire) {
-        Ok(Some(inbound::Prepared::Required(need))) => Some(need),
-        _ => None,
+    let Some(inbound::Prepared::Required(need)) = input.try_prepare(&wire)
+        .map_err(|_| "ping admission")?
+    else {
+        return Err("ping kind");
+    };
+    drop(need);
+    if input.required() != Some(wire.len()) {
+        return Err("ping pending");
     }
-    .expect("ping requires a pong");
-    let held = need.defer();
-    assert_eq!(held.reply.opcode(), 0xa);
-    assert_eq!(held.reply.payload(), b"ok");
-
-    let need = match input.try_prepare(&wire) {
-        Ok(Some(inbound::Prepared::Required(need))) => Some(need),
-        _ => None,
+    let Some(inbound::Prepared::Required(need)) = input.try_prepare(&wire)
+        .map_err(|_| "ping retry")?
+    else {
+        return Err("ping retry kind");
+    };
+    if !matches!(need.commit(), inbound::Event::Ping(b"ok")) || input.required().is_some() {
+        return Err("ping commit");
     }
-    .expect("ping must remain retryable");
-    let held = need.defer();
-    assert_eq!(held.reply.opcode(), 0xa);
-    assert_eq!(held.reply.payload(), b"ok");
-    assert!(matches!(held.event, inbound::Event::Ping(b"ok")));
+    Ok(())
 }
 
 #[test]
-fn close_retry() {
+fn close_retry() -> Result<(), &'static str> {
     let mut input = inbound::Inbound::<inbound::ServerPeer>::new(usize::MAX);
     let wire = [0x88, 5, 0x03, 0xe8, b'b', b'y', b'e'];
-
-    let need = match input.try_prepare(&wire) {
-        Ok(Some(inbound::Prepared::Required(need))) => Some(need),
-        _ => None,
+    let Some(inbound::Prepared::Required(need)) = input.try_prepare(&wire)
+        .map_err(|_| "close admission")?
+    else {
+        return Err("close kind");
+    };
+    drop(need);
+    if input.required() != Some(wire.len()) {
+        return Err("close pending");
     }
-    .expect("close requires a reply");
-    let held = need.defer();
-    assert_eq!(held.reply.opcode(), 0x8);
-    assert_eq!(held.reply.payload(), &wire[2..]);
-
-    let need = match input.try_prepare(&wire) {
-        Ok(Some(inbound::Prepared::Required(need))) => Some(need),
-        _ => None,
+    let Some(inbound::Prepared::Required(need)) = input.try_prepare(&wire)
+        .map_err(|_| "close retry")?
+    else {
+        return Err("close retry kind");
+    };
+    let inbound::Event::Close(close) = need.commit() else {
+        return Err("close event");
+    };
+    if close.code() != Some(1000) || close.reason() != "bye" || input.required().is_some() {
+        return Err("close commit");
     }
-    .expect("close must remain retryable");
-    let held = need.defer();
-    let close = match held.event {
-        inbound::Event::Close(close) => Some(close),
-        _ => None,
-    }
-    .expect("close event must retain its kind");
-    assert_eq!(close.code(), Some(1000));
-    assert_eq!(close.reason(), "bye");
+    Ok(())
 }
 
 #[test]

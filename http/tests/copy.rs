@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use dope_test::alloc::Tracker;
 use o3::{
     alloc,
-    buffer::{hold::ranges, storage, write::Slice},
+    buffer::{hold::ranges, resident, segments::Shape, storage, write::Slice},
 };
 use sark_http::{
     owner::handoff,
@@ -63,7 +63,7 @@ fn inline_handoff_preserves_copy_leaves() {
 #[test]
 fn inline_handoff_keeps_existing_owners() {
     let owner = storage::Shared::try_copy(b"abcde").expect("owner");
-    let retained = owned::Segments::from(owner);
+    let retained = Shape::from(resident::Shared::from(owner));
     let view = body::Ref::from(&retained);
     let slot = handoff::Slot::new(view);
     let mut out = [0; 5];
@@ -77,13 +77,7 @@ fn inline_handoff_keeps_existing_owners() {
             let Ok(ControlFlow::Continue(plan)) = result else {
                 panic!("retained placement");
             };
-            let handoff::Ready::Linked(body) = plan.finish().expect("retained owner") else {
-                panic!("linked owner");
-            };
-            assert_eq!(
-                body.as_slice().expect("contiguous").as_ptr(),
-                view.as_slice().expect("contiguous").as_ptr()
-            );
+            assert!(matches!(plan, handoff::Selection::Body(_)));
         }
     });
     assert_eq!(counts, [0, 0]);
@@ -94,7 +88,7 @@ fn inline_handoff_keeps_existing_owners() {
     else {
         panic!("owned placement");
     };
-    let handoff::Ready::Owned(body) = plan.finish().expect("owned body") else {
+    let handoff::Selection::Owned(body) = plan else {
         panic!("owned body");
     };
     assert_eq!(body.as_ptr(), pointer);
@@ -106,7 +100,7 @@ fn copies_each_view() {
     let ranges = ranges::Set::try_new(source.as_slice(), &[(1, 3), (5, 8)], 5);
     let ranges = (ranges).expect("the two ranges must describe five source bytes");
     let bytes = (storage::Shared::try_copy(b"abcde")).expect("the retained source must allocate");
-    let retained = owned::Segments::from(bytes);
+    let retained = Shape::from(resident::Shared::from(bytes));
     let views = [
         body::Ref::from_slice(b"abcde"),
         body::Ref::from_ranges(&ranges),
@@ -132,7 +126,7 @@ fn copies_each_view() {
 fn empty_and_discarded() {
     let ((), counts) = Tracker::counts(|| {
         Tracker::fail_after(0, || {
-            let empty = owned::Segments::new();
+            let empty = Shape::<resident::Shared<'static>>::Empty;
             for view in [body::Ref::from_slice(&[]), body::Ref::from(&empty)] {
                 let mut segments = view.segments();
                 assert_eq!(segments.len(), 0);

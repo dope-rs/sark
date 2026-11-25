@@ -55,7 +55,7 @@ impl<'a> Scan<'a> {
     }
 
     pub(crate) fn prefix(self) -> Outcome {
-        match run::<true>(self.0, |at, query| self.locate(at, query)) {
+        match run::<true>(self.0) {
             Ok(Stage::Found(plan)) => Outcome::Complete(plan),
             Ok(Stage::Exhausted(_)) => Outcome::Incomplete,
             Err(error) => Outcome::Invalid(error),
@@ -65,13 +65,13 @@ impl<'a> Scan<'a> {
     /// Parses the whole input; reaching its end is a completed plan.
     pub(crate) fn complete(self) -> Result<Plan, Error> {
         let len = self.0.len();
-        match run::<false>(self.0, |at, query| self.locate(at, query))? {
+        match run::<false>(self.0)? {
             Stage::Found(plan) => Ok(plan),
             Stage::Exhausted(query) => Ok(Plan { end: len, query }),
         }
     }
 
-    fn locate(&self, start: usize, query: bool) -> Progress {
+    pub(super) fn locate(self, start: usize, query: bool) -> Progress {
         let Some(input) = self.0.get(start..) else {
             return Progress::End;
         };
@@ -139,7 +139,7 @@ pub(crate) fn complete_span(value: record::Span<'_>) -> Result<Plan, Error> {
     if first.is_empty() {
         return Scan::new(second).complete();
     }
-    match run::<false>(value, |at, _| Progress::Tail(at))? {
+    match run::<false>(value)? {
         Stage::Found(plan) => Ok(plan),
         Stage::Exhausted(query) => Ok(Plan {
             end: value.len(),
@@ -148,15 +148,12 @@ pub(crate) fn complete_span(value: record::Span<'_>) -> Result<Plan, Error> {
     }
 }
 
-fn run<'a, const PREFIX: bool>(
-    source: impl Source<'a>,
-    locate: impl Fn(usize, bool) -> Progress,
-) -> Result<Stage, Error> {
+fn run<'a, const PREFIX: bool>(source: impl Source<'a>) -> Result<Stage, Error> {
     let mut cursor = 0;
     let mut query = None;
     loop {
         let in_query = query.is_some();
-        let at = match locate(cursor, in_query) {
+        let at = match source.locate(cursor, in_query) {
             Progress::Special(at) => at,
             Progress::Tail(at) => {
                 let Some(tail) = source.sub(at, source.len()) else {
@@ -209,7 +206,7 @@ fn escape<'a>(source: impl Source<'a>, at: usize) -> Result<usize, Error> {
     Err(Error::Escape { at, first, second })
 }
 
-enum Progress {
+pub(super) enum Progress {
     Special(usize),
     Tail(usize),
     End,

@@ -31,7 +31,7 @@ fn preserves_continuations() {
             }
         ));
         assert!(!run.has_runnable());
-        run.resume(|| None, schedule::Egress::Released);
+        run.wake_egress();
         assert!(matches!(
             run.drive(&mut writer),
             schedule::Report {

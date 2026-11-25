@@ -1,14 +1,7 @@
 use dope_quic::{
     conn::id,
     runtime::mux::handler::{
-        hook::{
-            life::{close, closing},
-            set,
-            wire::{
-                endpoint::{Off, On},
-                ingress, packet,
-            },
-        },
+        hook::{set, wire::packet},
         net,
     },
     stream::Retain,
@@ -22,11 +15,11 @@ use sark_core::{
 };
 use server::{Handler, deadline, failure, rotation};
 
-use crate::manifold::{owners, server};
+use crate::manifold::server;
 
 /// Selects the native event hooks together with their retained ownership evidence.
 pub trait Mode<'d, const ID: u8>:
-    life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention: owners::Handoff>
+    life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention: dope_quic::stream::release::Mode>
     + endpoint::Mode<id::Domain<id::Driver<'d>, ID>, net::Owner<id::Driver<'d>, ID>>
     + failure::Sink<id::Handle<id::Driver<'d>, ID>>
     + Sized
@@ -41,7 +34,7 @@ pub trait Mode<'d, const ID: u8>:
             Stream = set::On,
             Socket = set::On,
             Packet = Q,
-            Close = close::On,
+            Close = set::On,
         >
     where
         R: Runtime<'d, Target = server::Handle<'d, ID>>,
@@ -62,11 +55,11 @@ impl<'d, const ID: u8, O: failure::Sink<id::Handle<id::Driver<'d>, ID>>> Mode<'d
         set::Off,
         set::Off,
         set::On,
-        ingress::Off,
+        set::Off,
         Q,
-        Off,
-        closing::Off,
-        close::On,
+        set::Off,
+        set::Off,
+        set::On,
     >
     where
         R: Runtime<'d, Target = server::Handle<'d, ID>>,
@@ -90,11 +83,11 @@ where
         set::Off,
         set::On,
         set::On,
-        ingress::Off,
+        set::Off,
         Q,
-        On,
-        closing::On,
-        close::On,
+        set::On,
+        set::On,
+        set::On,
     >
     where
         R: Runtime<'d, Target = server::Handle<'d, ID>>,

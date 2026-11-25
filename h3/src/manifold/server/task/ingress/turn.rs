@@ -10,8 +10,9 @@ use crate::{
     conn::io::ingress::schedule,
     frame,
     manifold::{
-        self, owners,
-        requests::entries::Failure,
+        self,         requests::{
+            entries::{Failure, live::raw},
+        },
         server::{
             self, deadline,
             deadline::state::State,
@@ -40,7 +41,7 @@ pub(in crate::manifold::server) fn drive<
     R: Runtime<'d, Target = server::Handle<'d, ID>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: owners::Handoff,
+    O::Retention: dope_quic::stream::release::Mode,
     L: rotation::Policy<'d>,
     E: State<'d>,
     B: stream::Retain<'d>,
@@ -113,25 +114,48 @@ pub(in crate::manifold::server) fn drive<
         }
         None => {}
     }
-    if Item::new(state, router.as_mut(), life, conn, handle, now).resume_response() {
-        return;
-    }
-    if matches!(
-        session::connect::drive(state, life, conn, handle, now),
-        session::Drive::Progress
-    ) {
-        return;
-    }
-    if matches!(
-        state.dispatch(router.as_mut(), life, conn, handle, parent, now),
-        session::Drive::Progress
-    ) {
-        return;
-    }
-    let (done, input) = match state.requests.drive(body::DEFAULT_BUILD_STEP_BUDGET, |id| {
-        life.body(exchange::Id::new(handle, id.stream_id()))
-    }) {
-        Ok(done) => done,
+    let (done, input) = match state.requests.next() {
+        Ok(Some(raw::Ready::Reply(request))) => {
+            let flush = request.poll_response(
+                &mut state.h3,
+                &mut state.deadline,
+                router.as_mut(),
+                life,
+                conn,
+                handle,
+                now,
+                server::task::Output::Resume,
+            );
+            if flush {
+                state.flush_h3(life, conn, handle);
+            }
+            return;
+        }
+        Ok(Some(raw::Ready::Duplex(request))) => {
+            let done = request.with_duplex(|work| {
+                session::connect::poll(work, &mut state.h3, life, conn, handle)
+            });
+            session::connect::finish(done, state, life, conn, handle, now);
+            return;
+        }
+        Ok(Some(raw::Ready::Dispatch(request))) => {
+            let dispatched = request.dispatch(router.as_mut(), handle, parent);
+            state.dispatched(dispatched, life, conn, handle, now);
+            return;
+        }
+        Ok(Some(raw::Ready::Built(request))) => {
+            let dispatched = request.dispatch(router.as_mut(), handle, parent);
+            state.dispatched(dispatched, life, conn, handle, now);
+            return;
+        }
+        Ok(Some(raw::Ready::Build(request))) => {
+            let id = request.id();
+            request.drive(
+                body::DEFAULT_BUILD_STEP_BUDGET,
+                life.body(exchange::Id::new(handle, id.stream_id())),
+            )
+        }
+        Ok(None) => (body::BuildOutcome::Idle, None),
         Err(error) => {
             manifold::close_connection_scoped(conn, server::request_error_code(error));
             return;

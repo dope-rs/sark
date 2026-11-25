@@ -1,26 +1,27 @@
 use std::mem;
 
-use o3::buffer::write::{Init as _, Sink, SpareExt as _, Staged};
+use o3::buffer::write::{Init as _, Sink as _, SpareExt as _, Staged};
 
 use crate::{
-    inbound::{self, ClientPeer, Prepared},
-    server::{Acc, Error},
+    inbound::{self, ClientPeer},
+    server::{Acc, Error, Phase, app::{Sink, frames::Frames}, output::Output},
 };
 
-pub(super) enum Mask<T> {
-    Commit(T),
-    Restore(T),
+pub(super) enum Mask {
+    Commit(Phase),
+    Restore(Phase),
 }
 
 pub(super) trait Frame {
     fn bytes(&self) -> &[u8];
 
-    fn read<'state, T>(
+    fn read<'state, H: Sink>(
         &mut self,
         input: &'state mut inbound::Inbound<ClientPeer>,
         limit: usize,
-        apply: impl for<'payload> FnOnce(Prepared<'state, 'payload, ClientPeer>) -> Mask<T>,
-    ) -> Result<Option<Mask<T>>, Error>
+        frames: &Frames<'_, H>,
+        out: &mut Output<'_>,
+    ) -> Result<Option<Mask>, Error>
     where
         Self: Sized,
     {
@@ -33,15 +34,17 @@ pub(super) trait Frame {
                 source: self,
                 frame,
             },
-            apply,
+            frames,
+            out,
         )
         .map(Some)
     }
 
-    fn unmask<'state, T>(
+    fn unmask<'state, H: Sink>(
         selected: Selection<'_, 'state, Self>,
-        apply: impl for<'payload> FnOnce(Prepared<'state, 'payload, ClientPeer>) -> Mask<T>,
-    ) -> Result<Mask<T>, Error>
+        frames: &Frames<'_, H>,
+        out: &mut Output<'_>,
+    ) -> Result<Mask, Error>
     where
         Self: Sized;
 
@@ -64,20 +67,21 @@ impl Frame for &mut &mut [u8] {
         self
     }
 
-    fn unmask<'state, T>(
+    fn unmask<'state, H: Sink>(
         selected: Selection<'_, 'state, Self>,
-        apply: impl for<'payload> FnOnce(Prepared<'state, 'payload, ClientPeer>) -> Mask<T>,
-    ) -> Result<Mask<T>, Error> {
+        frames: &Frames<'_, H>,
+        out: &mut Output<'_>,
+    ) -> Result<Mask, Error> {
         let Selection { source, frame } = selected;
         let end = frame.frame_len().get();
         let mask = crate::mask::Key::new(frame.mask());
         // SAFETY: Selection exclusively retains the same source whose complete
         // frame was admitted; decoding and projection cannot change its extent.
         let payload = unsafe { source.get_unchecked_mut(frame.range()) };
-        let result = frame
-            .prepare(mask.apply(payload))
-            .map(apply)
-            .map_err(Error::Frame);
+        let result = match frame.prepare(mask.apply(payload)) {
+            Ok(prepared) => Ok(frames.consume(prepared, out)),
+            Err(error) => Err(Error::Frame(error)),
+        };
         match &result {
             Err(_) | Ok(Mask::Restore(_)) => {
                 mask.apply(payload);
@@ -104,10 +108,11 @@ impl Frame for Borrowed<'_> {
         self.chunk
     }
 
-    fn unmask<'state, T>(
+    fn unmask<'state, H: Sink>(
         selected: Selection<'_, 'state, Self>,
-        apply: impl for<'payload> FnOnce(Prepared<'state, 'payload, ClientPeer>) -> Mask<T>,
-    ) -> Result<Mask<T>, Error> {
+        frames: &Frames<'_, H>,
+        out: &mut Output<'_>,
+    ) -> Result<Mask, Error> {
         let Selection { source, frame } = selected;
         let end = frame.frame_len().get();
         // SAFETY: Selection binds this exact unchanged chunk to its admitted
@@ -124,7 +129,7 @@ impl Frame for Borrowed<'_> {
             spare.commit();
         }
         stage.commit();
-        let result = apply(frame.prepare(source.scratch).map_err(Error::Frame)?);
+        let result = frames.consume(frame.prepare(source.scratch).map_err(Error::Frame)?, out);
         if matches!(&result, Mask::Commit(_)) {
             // SAFETY: the same source retained above is still unchanged, and
             // the admitted frame proves this suffix starts within its extent.

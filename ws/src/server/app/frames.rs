@@ -1,7 +1,7 @@
 use o3::buffer::write::{Sink as _, consume, consume::Consume};
 
 use crate::{
-    fragment, inbound,
+    inbound,
     server::{
         self,
         app::{Sink, opening},
@@ -10,7 +10,7 @@ use crate::{
     },
 };
 
-pub(super) struct Frames<'a, H> {
+pub(in crate::server) struct Frames<'a, H> {
     user: &'a H,
     limit: usize,
 }
@@ -106,39 +106,7 @@ impl<'a, H: Sink> Frames<'a, H> {
             if out.body.is_some() {
                 break;
             }
-            let result = src.read(input, self.limit, |prepared| match prepared {
-                inbound::Prepared::Message(message) => {
-                    let result = self.user.capacity(message.len()).and_then(|capacity| {
-                        out.try_message(capacity, |response| {
-                            self.dispatch(message.commit(), response)
-                        })
-                    });
-                    match result {
-                        Ok(Some(next)) => sources::Mask::Commit(next),
-                        Ok(None) => sources::Mask::Restore(server::Phase::Active),
-                        Err(error) => {
-                            self.user.failed(error);
-                            sources::Mask::Commit(server::Phase::Closed)
-                        }
-                    }
-                }
-                inbound::Prepared::Fragment(fragment) => {
-                    fragment.commit();
-                    sources::Mask::Commit(server::Phase::Active)
-                }
-                inbound::Prepared::Pong(pong) => {
-                    pong.commit();
-                    sources::Mask::Commit(server::Phase::Active)
-                }
-                inbound::Prepared::Required(need) => {
-                    let next = match need.commit_with(|reply| out.response.reply(reply)) {
-                        Ok(inbound::Event::Close(_)) => server::Phase::Closed,
-                        Ok(inbound::Event::Ping(_)) => server::Phase::Active,
-                        Err(_) => return sources::Mask::Restore(server::Phase::Active),
-                    };
-                    sources::Mask::Commit(next)
-                }
-            });
+            let result = src.read(input, self.limit, self, out);
             let result = match result {
                 Ok(Some(result)) => result,
                 Ok(None) => break,
@@ -178,22 +146,45 @@ impl<'a, H: Sink> Frames<'a, H> {
         }
     }
 
-    fn dispatch(
+    pub(in crate::server) fn consume(
         &self,
-        message: fragment::Message<'_>,
-        out: &mut server::Response<'_>,
-    ) -> Result<server::Phase, server::Error> {
-        let view = match &message {
-            fragment::Message::WholeText(text) => server::Message::Text(text),
-            fragment::Message::WholeBinary(data) => server::Message::Binary(data),
-            fragment::Message::JoinedText(text) => server::Message::Text(text),
-            fragment::Message::JoinedBinary(data) => server::Message::Binary(data),
-        };
-        let control = self.user.message(view, out)?;
-        Ok(if control.is_break() {
-            server::Phase::Closed
-        } else {
-            server::Phase::Active
-        })
+        prepared: inbound::Prepared<'_, '_, inbound::ClientPeer>,
+        out: &mut Output<'_>,
+    ) -> sources::Mask {
+        match prepared {
+            inbound::Prepared::Message(message) => {
+                let result = match self.user.capacity(message.len()) {
+                    Ok(capacity) => out.try_message(capacity, message, self.user),
+                    Err(error) => {
+                        drop(message);
+                        Err(error)
+                    }
+                };
+                match result {
+                    Ok(Some(next)) => sources::Mask::Commit(next),
+                    Ok(None) => sources::Mask::Restore(server::Phase::Active),
+                    Err(error) => {
+                        self.user.failed(error);
+                        sources::Mask::Commit(server::Phase::Closed)
+                    }
+                }
+            }
+            inbound::Prepared::Fragment(fragment) => {
+                fragment.commit();
+                sources::Mask::Commit(server::Phase::Active)
+            }
+            inbound::Prepared::Pong(pong) => {
+                pong.commit();
+                sources::Mask::Commit(server::Phase::Active)
+            }
+            inbound::Prepared::Required(need) => {
+                let next = match need.try_reply(&mut out.response) {
+                    Ok(inbound::Event::Close(_)) => server::Phase::Closed,
+                    Ok(inbound::Event::Ping(_)) => server::Phase::Active,
+                    Err(_) => return sources::Mask::Restore(server::Phase::Active),
+                };
+                sources::Mask::Commit(next)
+            }
+        }
     }
 }

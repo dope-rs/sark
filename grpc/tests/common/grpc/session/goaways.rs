@@ -1,21 +1,18 @@
 use o3::alloc;
 use sark_core::manifold::stream::Boundary;
-use sark_grpc::{
-    Status,
-    client::session,
-    protocol::{Block, section},
-};
+use sark_grpc::client::session;
 use sark_h2::{
-    ServerRole, client,
+    ServerRole,
     conn::{self, machine::Connection},
     frame::{numbers::ErrorCode, payload::GoAway},
     stream,
 };
 
 use crate::common::grpc::wire::{Failure, Peer, transfer};
+use crate::common::headers;
 
 pub fn try_peer(
-    client: &mut session::Session<'_, client::Plan<section::Plan>>,
+    client: &mut session::Session<'_>,
 ) -> Result<(Connection<ServerRole>, Vec<stream::Key>), Failure> {
     let (mut server, streams) = Peer::try_server(client)?;
     transfer::try_response(client, &mut server)?;
@@ -25,7 +22,6 @@ pub fn try_peer(
 #[derive(Debug)]
 pub enum Error {
     Encode(alloc::Error),
-    Status(Status),
     Protocol(conn::Error),
     Goaway { last: stream::Id, code: ErrorCode },
 }
@@ -51,12 +47,11 @@ pub trait Server {
 
 impl Server for Connection<ServerRole> {
     fn try_finish(&mut self, stream: stream::Key) -> Result<(), Error> {
-        let mut fields = Block::new();
-        fields.push(b":status", b"200").map_err(Error::Status)?;
-        fields
-            .push(b"content-type", b"application/grpc+proto")
-            .map_err(Error::Status)?;
-        fields.push(b"grpc-status", b"0").map_err(Error::Status)?;
+        let fields = [
+            headers::status(b"200"),
+            headers::field(b"content-type", b"application/grpc+proto"),
+            headers::field(b"grpc-status", b"0"),
+        ];
         self.streams()
             .headers()
             .respond(stream.id(), &fields, Boundary::End)

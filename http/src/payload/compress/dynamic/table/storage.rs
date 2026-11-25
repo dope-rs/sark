@@ -8,6 +8,7 @@ pub(in crate::payload::compress::dynamic) struct Storage<M: mode::Kind> {
     block: tail::Block<state::State<M>, u8>,
 }
 
+#[derive(Clone, Copy)]
 pub(in crate::payload::compress::dynamic) struct Memory<'a, M: mode::Kind> {
     block: tail::View<'a, state::State<M>, u8>,
 }
@@ -135,14 +136,6 @@ impl<'a, M: mode::Kind> Memory<'a, M> {
         }
     }
 }
-
-impl<M: mode::Kind> Clone for Memory<'_, M> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<M: mode::Kind> Copy for Memory<'_, M> {}
 
 const _: () = {
     assert!(

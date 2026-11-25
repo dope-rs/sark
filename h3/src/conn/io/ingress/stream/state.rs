@@ -263,12 +263,8 @@ pub(in crate::conn::io::ingress) fn ingest<
                 }
                 let vacancy = parts.queues.try_event()?;
                 state.phase = event::Phase::Data;
-                let (data, ready) = recv.take_payload(
-                    data,
-                    n,
-                    parts.ingress.data_credit,
-                    &mut parts.ingress.budget,
-                )?;
+                let (data, ready) =
+                    recv.take_payload(data, parts.ingress.data_credit, &mut parts.ingress.budget)?;
                 recv.decoder = next;
                 *released = conn::try_add_credit(*released, ready)?;
                 state.remaining = remaining;

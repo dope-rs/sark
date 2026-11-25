@@ -1,8 +1,8 @@
 use std::cell::Cell;
 
 use dope::{
-    core::{BranchError, driver::settings::errors},
-    runtime::shutdown::ReadySource,
+    core::{BranchError, driver::{life::{creation, domain as generation}, settings::errors}},
+    runtime::{executor::session::Completion, shutdown::ReadySource},
 };
 use dope_tls::tls::endpoint;
 use sark_fiber::server::Serve as _;
@@ -20,16 +20,16 @@ pub struct Reply {
     body: Vec<u8>,
 }
 
-#[sark_fiber::handler(pub)]
-pub(crate) fn hello() -> Reply {
+#[sark_fiber::handler]
+pub fn hello() -> Reply {
     Reply {
         status: status::Code::OK,
         body: b"hello".to_vec(),
     }
 }
 
-#[sark_fiber::handler(pub)]
-pub(crate) fn big() -> Reply {
+#[sark_fiber::handler]
+pub fn big() -> Reply {
     let mut body = Vec::new();
     body.resize(BIG_LEN, b'x');
     Reply {
@@ -65,15 +65,22 @@ pub fn serve<const TLS: bool>(
     let state = server::State(&failures);
     let config = sark_fiber::Config::new(server::MAX_CONNECTIONS);
     let report = server::reporting(&mut reports);
+    let mut attempt = creation::Attempt::new();
+    let mut teardown = generation::Teardown::default();
+    let mut completion = Completion::new();
     if TLS {
         let wire = endpoint::Config::from(tls().server().expect("TLS server config"));
-        Routes::serve_with(plan, wire, ready, state, config, report, |outcome| {
-            server::completed(&outcome)
-        })?;
+        let result = Routes::serve_with(
+            plan, wire, ready, state, config,
+            &mut attempt, &mut teardown, &mut completion, report,
+        )?;
+        server::completed(&result);
     } else {
-        Routes::serve(plan, ready, state, config, report, |outcome| {
-            server::completed(&outcome)
-        })?;
+        let result = Routes::serve(
+            plan, ready, state, config,
+            &mut attempt, &mut teardown, &mut completion, report,
+        )?;
+        server::completed(&result);
     }
     let failures = failures.into_inner();
     assert!(failures.is_empty(), "TLS failures: {failures:?}");

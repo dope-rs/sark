@@ -1,60 +1,8 @@
-use std::alloc;
-
-use data::{Inline, compose};
-use dispatch::chunk::Chunk;
-use dope::net::link::egress::data;
-use o3::buffer::{Residency, hold, resident, segments};
-use sark_http::payload::response::dispatch;
+use dope::net::link::egress::data::Inline;
+use o3::buffer::{Residency, hold};
+use sark_http::payload::response::dispatch::chunk::Chunk;
 
 mod raw;
-pub mod write;
-
-pub use sark_core::manifold::Body;
-
-#[doc(hidden)]
-pub type Owner<'d, K = ()> = compose::Either<Body<'d, K>, Stream<'d, K>>;
-
-const _: () = {
-    use sark_core::life::sequence::observed::Tag;
-
-    let direct = alloc::Layout::new::<
-        compose::Either<resident::Shared<'_>, segments::Chain<resident::Shared<'_>>>,
-    >();
-    assert!(core::mem::size_of::<Body<'_, ()>>() == 4 * core::mem::size_of::<usize>());
-    assert!(core::mem::align_of::<Body<'_, ()>>() == direct.align());
-    assert!(
-        core::mem::size_of::<Body<'_, Tag>>()
-            == core::mem::size_of::<Body<'_, ()>>() + core::mem::size_of::<Tag>()
-    );
-    assert!(
-        core::mem::size_of::<Stream<'_, Tag>>()
-            == core::mem::size_of::<Frame<'_>>() + core::mem::size_of::<Tag>()
-    );
-    assert!(
-        core::mem::size_of::<Owner<'_>>()
-            == core::mem::size_of::<
-                compose::Either<
-                    compose::Either<resident::Shared<'_>, segments::Chain<resident::Shared<'_>>>,
-                    Frame<'_>,
-                >,
-            >()
-    );
-    assert!(
-        core::mem::size_of::<Owner<'_, Tag>>()
-            == core::mem::size_of::<
-                compose::Tagged<
-                    compose::Either<
-                        compose::Either<
-                            resident::Shared<'_>,
-                            segments::Chain<resident::Shared<'_>>,
-                        >,
-                        Frame<'_>,
-                    >,
-                    Tag,
-                >,
-            >()
-    );
-};
 
 const PREFIX_CAPACITY: usize = size_of::<usize>() * 2 + 2;
 const SUFFIX_CAPACITY: usize = 2;
@@ -78,46 +26,11 @@ pub struct Frame<'d> {
     charge: hold::Charge,
 }
 
-/// Stream frame paired with its final-link retirement tag.
-#[doc(hidden)]
-#[repr(C)]
-pub struct Stream<'d, K: 'd> {
-    frame: Frame<'d>,
-    tag: K,
-}
-
-/// Whether the owned wire frame terminates its response body.
-#[repr(u8)]
-#[doc(hidden)]
-pub enum End {
-    More,
-    Last,
-}
-
-impl<'d, K> Stream<'d, K> {
-    #[doc(hidden)]
-    pub const fn new(frame: Frame<'d>, tag: K) -> Self {
-        Self { frame, tag }
-    }
-
-    pub const fn end(&self) -> End {
-        match &self.frame.inner {
-            Inner::Chunk(_) => End::More,
-            Inner::Terminator(_) => End::Last,
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn release(self) -> K {
-        self.tag
-    }
-}
-
 impl<'d> Frame<'d> {
     #[doc(hidden)]
     pub fn chunk(body: Chunk<'d>) -> Self {
         let body_len = body.owner().len();
-        let prefix = prefix(body_len);
+        let prefix = raw::prefix(body_len);
         let suffix = Inline::<SUFFIX_CAPACITY>::from(*b"\r\n");
         let len = prefix.len() + body_len + suffix.len();
         let resident = body.resident();
@@ -172,22 +85,3 @@ pub struct Cursor<'a, 'd>(State<'a, 'd>);
 
 const _: () = assert!(size_of::<Cursor<'static, 'static>>() == 4 * size_of::<usize>());
 
-fn prefix(len: usize) -> Inline<PREFIX_CAPACITY> {
-    let mut output = Inline::<PREFIX_CAPACITY>::new();
-    let digits = (usize::BITS / 4 - len.leading_zeros() / 4) as usize;
-    let bytes = output.backing_mut();
-    let mut value = len;
-    for slot in bytes[..digits].iter_mut().rev() {
-        let digit = (value & 0xf) as u8;
-        *slot = if digit < 10 {
-            b'0' + digit
-        } else {
-            b'a' + digit - 10
-        };
-        value >>= 4;
-    }
-    bytes[digits] = b'\r';
-    bytes[digits + 1] = b'\n';
-    output.fit(digits + 2).commit();
-    output
-}

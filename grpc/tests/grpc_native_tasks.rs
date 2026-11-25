@@ -1,25 +1,26 @@
 pub mod common;
 
-use std::convert::Infallible;
+use std::{convert::Infallible, pin};
 
 use common::grpc::{
     native::{DueFacts, DueHandler, Facts, Handler},
     settings::Settings,
     wire::{Peer, deadline},
 };
-use dope::{
-    core::driver::{
-        life::recovery,
-        route::{FrameworkTag, KeyTag, Tag, kind},
-        storage,
-    },
-    manifold::timing,
-    runtime::{
-        executor::session::Completion,
-        topology::{lending, recipe},
-    },
-};
-use dope_test::{harness::server::Pair, reclaim::Reports};
+use dope::core::driver::life::{creation, domain as generation};
+use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
+use dope::core::driver::settings::claim::Needs;
+use dope::manifold::timing;
+use dope::runtime::executor;
+use dope::runtime::executor::Build as _;
+use dope::runtime::executor::session::Completion;
+use dope::runtime::random::HashState;
+use dope::runtime::topology::lending;
+use dope::manifold::network::{listener, wire};
+use dope::manifold::network::listener::Watch;
+use dope::manifold::network::wire::domain;
+use dope_test::{harness::server::Pair, reclaim::Reports, scope::Run};
+use dope_fiber::task::storage::scope::Brand;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code,
@@ -46,37 +47,55 @@ fn unary_yields_to_complete() {
                     .h2::<KeyTag<0>>()
                     .expect("H2 plan");
                 let bank = Bank::try_new(plan.connections().count(), limits).expect("gRPC bank");
-                let prepared = plan
-                    .with_bound(listener)
-                    .with_server(
-                        storage::Value::new(Handler(&facts)),
-                        Plan::new(
-                            recipe::Borrow,
-                            &bank,
-                            Demand::<UnaryTag>::try_new(1).expect("one unary task"),
-                        ),
-                    )
-                    .for_install::<timing::Throughput>()
-                    .expect("gRPC topology");
+                let plan = plan.with_bound(listener);
+                let handler = Handler(&facts);
+                let demand = Demand::<UnaryTag>::try_new(1).expect("unary task capacity");
+                let layout = Needs::from_tree(&plan)
+                    .and_then(|needs| needs.resolve::<timing::Throughput>())
+                    .expect("gRPC layout");
                 let mut reports =
-                    Reports::new(prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                    Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                 let mut finish = Completion::new();
-                prepared.enter_with(
-                    source,
-                    |worker| {
-                        worker
-                            .with(lending::Clean(&mut finish))
-                            .expect("unary installation")
-                            .expect("unary execution");
-                    },
-                    recovery::Policy::new(|event| reports.push(event), common::recover),
-                    |result| {
+                let mut attempt = creation::Attempt::new();
+                let mut teardown = generation::Teardown::default();
+                let generation = match source.try_build(&mut attempt, layout) {
+                    Ok(generation) => generation,
+                    Err(cause) => panic!("driver: {:?}", cause.kind()),
+                };
+                let outcome = executor::enter(
+                    generation,
+                    &mut teardown,
+                    (),
+                    Run::new::<(), _, _>(|(), mut session| Brand::with(|brand| {
+                        let app = Plan::new(&handler, &bank, demand);
+                        let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
+                        let tasks = app.try_tasks(brand, install.binding(session.driver().driver_ref()))
+                            .expect("unary task storage");
+                        let mut tasks = pin::pin!(tasks);
+                        let mut watch = Watch::new();
+                        let completed = {
+                            let app = app.build(tasks.as_mut().scope(), protocol).expect("unary H2 application");
+                            let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+                            let prepared = install.prepare(hash, &mut session.driver())
+                                .expect("unary listener storage");
+                            let (watch, wait) = watch.split();
+                            let native = prepared.build(app, watch, &mut session.driver())
+                                .expect("unary listener");
+                            match session.admit(None) {
+                                Ok(session) => session.drive_until(dope::manifold::app::Host::new(native), wait),
+                                Err(failed) => failed.complete(),
+                            }
+                        };
+                        let result: lending::Result<'_, Infallible, _> =
+                            watch.finish(completed.finish(&mut finish));
                         result
-                            .as_ref()
-                            .map_err(|error| error.cause())
-                            .expect("driver");
-                    },
+                    })),
+                    |event| reports.push(event),
                 );
+                let result = outcome.as_ref().map_err(|cause| cause.cause()).expect("driver");
+                result.as_ref().expect("unary installation and session")
+                    .as_ref().expect("unary execution");
+                drop(outcome);
                 assert_eq!(facts.polls.get(), 2);
                 assert_eq!(facts.messages.get(), 1);
                 assert_eq!(facts.drops.get(), 1);
@@ -126,37 +145,55 @@ fn streaming_finishes() {
                         .expect("H2 plan");
                     let bank =
                         Bank::try_new(plan.connections().count(), limits).expect("gRPC bank");
-                    let prepared = plan
-                        .with_bound(listener)
-                        .with_server(
-                            storage::Value::new(Handler(&facts)),
-                            Plan::new(
-                                recipe::Borrow,
-                                &bank,
-                                Demand::<StreamTag>::try_new(1).expect("one stream task"),
-                            ),
-                        )
-                        .for_install::<timing::Throughput>()
-                        .expect("gRPC topology");
+                    let plan = plan.with_bound(listener);
+                    let handler = Handler(&facts);
+                    let demand = Demand::<StreamTag>::try_new(1).expect("stream task capacity");
+                    let layout = Needs::from_tree(&plan)
+                        .and_then(|needs| needs.resolve::<timing::Throughput>())
+                        .expect("gRPC layout");
                     let mut reports =
-                        Reports::new(prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                        Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                     let mut finish = Completion::new();
-                    prepared.enter_with(
-                        source,
-                        |worker| {
-                            worker
-                                .with(lending::Clean(&mut finish))
-                                .expect("stream installation")
-                                .expect("stream execution");
-                        },
-                        recovery::Policy::new(|event| reports.push(event), common::recover),
-                        |result| {
-                            result
-                                .as_ref()
-                                .map_err(|error| error.cause())
-                                .expect("driver");
-                        },
+                    let mut attempt = creation::Attempt::new();
+                    let mut teardown = generation::Teardown::default();
+                    let generation = match source.try_build(&mut attempt, layout) {
+                        Ok(generation) => generation,
+                        Err(cause) => panic!("driver: {:?}", cause.kind()),
+                    };
+                    let outcome = executor::enter(
+                        generation,
+                        &mut teardown,
+                        (),
+                        Run::new::<(), _, _>(|(), mut session| Brand::with(|brand| {
+                            let app = Plan::new(&handler, &bank, demand);
+                            let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
+                            let tasks = app.try_tasks(brand, install.binding(session.driver().driver_ref()))
+                                .expect("stream task storage");
+                            let mut tasks = pin::pin!(tasks);
+                            let mut watch = Watch::new();
+                            let completed = {
+                                let app = app.build(tasks.as_mut().scope(), protocol).expect("stream H2 application");
+                                let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+                                let prepared = install.prepare(hash, &mut session.driver())
+                                    .expect("stream listener storage");
+                                let (watch, wait) = watch.split();
+                                let native = prepared.build(app, watch, &mut session.driver())
+                                    .expect("stream listener");
+                                match session.admit(None) {
+                                    Ok(session) => session.drive_until(dope::manifold::app::Host::new(native), wait),
+                                    Err(failed) => failed.complete(),
+                                }
+                            };
+                            let result: lending::Result<'_, Infallible, _> =
+                            watch.finish(completed.finish(&mut finish));
+                        result
+                        })),
+                        |event| reports.push(event),
                     );
+                    let result = outcome.as_ref().map_err(|cause| cause.cause()).expect("driver");
+                    result.as_ref().expect("stream installation and session")
+                        .as_ref().expect("stream execution");
+                    drop(outcome);
                     assert!(facts.polls.get() >= 2);
                     assert_eq!(facts.messages.get(), 1);
                     assert!(facts.closed.get());
@@ -211,37 +248,55 @@ fn unary_expiry() {
                     .h2::<KeyTag<0>>()
                     .expect("H2 plan");
                 let bank = Bank::try_new(plan.connections().count(), limits).expect("gRPC bank");
-                let prepared = plan
-                    .with_bound(listener)
-                    .with_server(
-                        storage::Value::new(DueHandler(&facts)),
-                        Plan::new(
-                            recipe::Borrow,
-                            &bank,
-                            Demand::<UnaryTag>::try_new(2).expect("two tasks"),
-                        ),
-                    )
-                    .for_install::<timing::Throughput>()
-                    .expect("deadline topology");
+                let plan = plan.with_bound(listener);
+                let handler = DueHandler(&facts);
+                let demand = Demand::<UnaryTag>::try_new(2).expect("deadline task capacity");
+                let layout = Needs::from_tree(&plan)
+                    .and_then(|needs| needs.resolve::<timing::Throughput>())
+                    .expect("gRPC layout");
                 let mut reports =
-                    Reports::new(prepared.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                    Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                 let mut finish = Completion::new();
-                prepared.enter_with(
-                    source,
-                    |worker| {
-                        worker
-                            .with(lending::Clean(&mut finish))
-                            .expect("deadline installation")
-                            .expect("deadline execution");
-                    },
-                    recovery::Policy::new(|event| reports.push(event), common::recover),
-                    |result| {
+                let mut attempt = creation::Attempt::new();
+                let mut teardown = generation::Teardown::default();
+                let generation = match source.try_build(&mut attempt, layout) {
+                    Ok(generation) => generation,
+                    Err(cause) => panic!("driver: {:?}", cause.kind()),
+                };
+                let outcome = executor::enter(
+                    generation,
+                    &mut teardown,
+                    (),
+                    Run::new::<(), _, _>(|(), mut session| Brand::with(|brand| {
+                        let app = Plan::new(&handler, &bank, demand);
+                        let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
+                        let tasks = app.try_tasks(brand, install.binding(session.driver().driver_ref()))
+                            .expect("deadline task storage");
+                        let mut tasks = pin::pin!(tasks);
+                        let mut watch = Watch::new();
+                        let completed = {
+                            let app = app.build(tasks.as_mut().scope(), protocol).expect("deadline H2 application");
+                            let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+                            let prepared = install.prepare(hash, &mut session.driver())
+                                .expect("deadline listener storage");
+                            let (watch, wait) = watch.split();
+                            let native = prepared.build(app, watch, &mut session.driver())
+                                .expect("deadline listener");
+                            match session.admit(None) {
+                                Ok(session) => session.drive_until(dope::manifold::app::Host::new(native), wait),
+                                Err(failed) => failed.complete(),
+                            }
+                        };
+                        let result: lending::Result<'_, Infallible, _> =
+                            watch.finish(completed.finish(&mut finish));
                         result
-                            .as_ref()
-                            .map_err(|error| error.cause())
-                            .expect("driver");
-                    },
+                    })),
+                    |event| reports.push(event),
                 );
+                let result = outcome.as_ref().map_err(|cause| cause.cause()).expect("driver");
+                result.as_ref().expect("deadline installation and session")
+                    .as_ref().expect("deadline execution");
+                drop(outcome);
                 assert!(
                     facts.overlap.get(),
                     "both connections had live pending tasks"

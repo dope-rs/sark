@@ -41,14 +41,13 @@ fn body_allocation_failures() {
 #[test]
 fn header_allocation_failures() {
     use sark_http::{
-        h1::codec::decode::fields::{self, Sink as _},
-        payload::response::headers::List,
+        payload::response::headers::{List, list},
     };
 
     let mut list = List::new();
     assert!(matches!(
-        Tracker::fail_after(1, || list.push(b"content-type", headers::OPAQUE)),
-        Err(fields::Error::Allocation(o3::alloc::Error::Exhausted))
+        Tracker::fail_after(1, || list.try_push(b"content-type", headers::OPAQUE)),
+        Err(list::Error::Allocation(o3::alloc::Error::Exhausted))
     ));
     assert!(list.is_empty());
 }
@@ -139,24 +138,15 @@ fn decoded_headers_own_data() {
 #[test]
 fn coding_fragments() {
     for (wire, expected) in coding::CASES {
-        State::with(
-            Vec::new(),
-            Method::Other,
-            Limit::RESPONSE,
-            |mut source, mut progress| {
-                for end in 0..wire.len() {
-                    let (next, head) = progress.scan(&source).expect("partial head");
-                    progress = next;
-                    assert!(head.is_none());
-                    source.try_extend(&wire[end..=end]).expect("append byte");
-                }
-                let (_, head) = progress.scan(&source).expect("response head");
-                let admitted = head
-                    .expect("complete head")
-                    .admit()
-                    .expect("response framing");
-                assert_eq!(admitted.coding(), expected);
-            },
-        );
+        let mut source = State::new(Vec::new(), Method::Other, Limit::RESPONSE);
+        for end in 0..wire.len() {
+            let head = source.progress().scan().expect("partial head");
+            assert!(head.is_none());
+            source.try_extend(&wire[end..=end]).expect("append byte");
+        }
+        let admitted = source.progress().scan().expect("response head")
+            .expect("complete head").admit().expect("response framing");
+        assert_eq!(admitted.coding(), expected);
     }
 }
+

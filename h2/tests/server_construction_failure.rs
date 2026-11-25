@@ -1,17 +1,16 @@
 pub mod common;
 
-use std::{cell::Cell, convert::Infallible, pin::Pin};
+use std::{cell::Cell, pin::Pin};
 
 use common::recipe::Lexical;
-use dope::{
-    core::driver::{route::KeyTag, settings},
-    manifold::network::listener::handler::Application,
-    net::wire,
-};
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::settings;
+use dope::manifold::network::listener::handler::Application;
+use dope::manifold::network::wire;
 use o3::alloc;
 use sark_h2::server::{
     self,
-    runtime::{self, app, modes},
+    runtime::{self, app},
     service::Route,
 };
 
@@ -19,22 +18,7 @@ use sark_h2::server::{
 fn reports_construction() {
     let calls = Cell::new(0);
     let observed = Cell::new(false);
-    let report = app::Report::new(
-        |failure: app::Failure<
-            '_,
-            '_,
-            '_,
-            wire::Identity,
-            KeyTag<0>,
-            Infallible,
-            runtime::Build<alloc::Error>,
-        >| {
-            if let app::Failure::Construction(cause) = failure {
-                assert_eq!(cause, runtime::Build::App(alloc::Error::Overflow));
-                observed.set(true);
-            }
-        },
-    );
+    let report = common::recipe::Construction(&observed);
     let plan = server::Plan::new(
         server::Config {
             max_request_body_bytes: 0,
@@ -46,9 +30,8 @@ fn reports_construction() {
         settings::Receive::fixed::<2, 4096>(),
     )
     .expect("server plan");
-    let mut app = <_ as modes::Direct<modes::Sync, wire::Identity, KeyTag<0>>>::build(
-        (Route::new(Lexical(&calls)), report),
-        plan,
+    let mut app = app::App::<KeyTag<0>, _, wire::Identity, _>::try_sync(
+        Route::new(Lexical(&calls)), plan, report,
     )
     .expect("application admission");
     Application::<KeyTag<0>>::build_failed(

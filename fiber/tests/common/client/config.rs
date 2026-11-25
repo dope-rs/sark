@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use o3::alloc;
-use sark_fiber::client::config;
+use sark_client::config;
 
 use crate::common::client::runtime::cases::Flavor;
 

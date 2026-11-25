@@ -3,9 +3,9 @@ pub mod common;
 
 use sark_grpc::{
     Code, Status,
-    client::{call::response, receive, session::Session},
+    client::{receive, session::Session},
     metadata::Metadata,
-    protocol::{Block, section},
+    protocol::{section, trailer},
 };
 use sark_h2::{ServerRole, client, conn::machine::Connection, frame::numbers};
 
@@ -20,16 +20,14 @@ fn drains_before_retiring() {
         let limits = calls::Settings::new(Some(1), Some(1), Some(3), Some(1))
             .try_build()
             .expect("gRPC fixture limits");
-        Session::<_>::with_limits(
+        Session::<o3::buffer::storage::Shared>::with_limits(
             client::Plan::<section::Plan>::new(limits.calls()).expect("one H2 call"),
             limits,
             |mut client| {
                 let mut server = Connection::<ServerRole>::try_new().expect("H2 server");
                 let metadata = Metadata::new();
                 let request = b"request".to_vec();
-                let stream = response::Session::try_start(
-                    &mut client,
-                    b"/proof/Watch",
+                let stream = client.try_stream(b"/proof/Watch",
                     None,
                     &metadata,
                     &mut Bytes,
@@ -50,12 +48,13 @@ fn drains_before_retiring() {
                 transfer::try_response(&mut client, &mut server)
                     .expect("gRPC response transfer");
                 if code == Code::Ok {
-                    let trailers =
-                        Block::trailers(&Status::ok(), &metadata).expect("successful trailers");
                     server
                         .streams()
                         .headers()
-                        .trail(id, &trailers)
+                        .trail(
+                            id,
+                            trailer::Fields::new(&Status::ok(), &metadata).expect("trailers"),
+                        )
                         .expect("close the response");
                 } else {
                     let key = server.status().stream_key(id).expect("live response");
@@ -67,10 +66,10 @@ fn drains_before_retiring() {
                 transfer::try_response(&mut client, &mut server)
                     .expect("gRPC response transfer");
                 assert!(matches!(
-                    response::Session::try_poll(&mut client, &stream),
+                    client.poll_stream(&stream),
                     Ok(Some(receive::Response::Headers { .. }))
                 ));
-                let event = response::Session::try_poll(&mut client, &stream)
+                let event = client.poll_stream(&stream)
                     .expect("closed stream preserves preceding message")
                     .expect("message remains queued");
                 let receive::Response::Message { message } = event else {
@@ -80,7 +79,7 @@ fn drains_before_retiring() {
                     message.payload.contiguous().expect("contiguous payload"),
                     b"queued"
                 );
-                let terminal = response::Session::try_poll(&mut client, &stream);
+                let terminal = client.poll_stream(&stream);
                 if code == Code::Ok {
                     assert!(
                         matches!(terminal, Ok(Some(receive::Response::Trailers { status }))
@@ -90,12 +89,10 @@ fn drains_before_retiring() {
                     let status = terminal.err().expect("queued reset is delivered last");
                     assert_eq!(status.code(), code);
                 }
-                response::Session::try_poll(&mut client, &stream)
+                client.poll_stream(&stream)
                     .err()
                     .expect("terminal delivery retires the claim");
-                let next = response::Session::try_start(
-                    &mut client,
-                    b"/proof/Watch",
+                let next = client.try_stream(b"/proof/Watch",
                     None,
                     &metadata,
                     &mut Bytes,
@@ -103,7 +100,7 @@ fn drains_before_retiring() {
                 )
                 .into_result()
                 .expect("terminal delivery returns the only claim");
-                response::Session::cancel(&mut client, next);
+                client.cancel_stream(next);
             },
         )
         .expect("closed response queue");
@@ -115,15 +112,13 @@ fn reuses_open_claim() {
     let limits = calls::Settings::new(Some(1), Some(1), Some(1), Some(1))
         .try_build()
         .expect("gRPC fixture limits");
-    Session::<_>::with_limits(
+    Session::<o3::buffer::storage::Shared>::with_limits(
         client::Plan::<section::Plan>::new(limits.calls()).expect("one H2 call"),
         limits,
         |mut client| {
             let mut server = Connection::<ServerRole>::try_new().expect("H2 server");
             let metadata = Metadata::new();
-            let stream = response::Session::try_start(
-                &mut client,
-                b"/proof/Watch",
+            let stream = client.try_stream(b"/proof/Watch",
                 None,
                 &metadata,
                 &mut Bytes,
@@ -141,12 +136,12 @@ fn reuses_open_claim() {
             transfer::try_response(&mut client, &mut server)
                 .expect("gRPC response transfer");
             assert!(matches!(
-                response::Session::try_poll(&mut client, &stream),
+                client.poll_stream(&stream),
                 Ok(Some(receive::Response::Headers { .. }))
             ));
             for payload in [b"first".as_slice(), b"second".as_slice()] {
                 assert!(
-                    response::Session::try_poll(&mut client, &stream)
+                    client.poll_stream(&stream)
                         .expect("empty queue retains its open claim")
                         .is_none()
                 );
@@ -155,7 +150,7 @@ fn reuses_open_claim() {
                     .expect("gRPC response fixture");
                 transfer::try_response(&mut client, &mut server)
                     .expect("gRPC response transfer");
-                let event = response::Session::try_poll(&mut client, &stream)
+                let event = client.poll_stream(&stream)
                     .expect("later delivery uses the same claim")
                     .expect("later message is queued");
                 let receive::Response::Message { message } = event else {
@@ -166,15 +161,18 @@ fn reuses_open_claim() {
                     payload
                 );
             }
-            let trailers = Block::trailers(&Status::ok(), &metadata).expect("trailers");
+
             server
                 .streams()
                 .headers()
-                .trail(id, &trailers)
+                .trail(
+                    id,
+                    trailer::Fields::new(&Status::ok(), &metadata).expect("trailers"),
+                )
                 .expect("close response");
             transfer::try_response(&mut client, &mut server)
                 .expect("gRPC response transfer");
-            assert!(matches!(response::Session::try_poll(&mut client, &stream),
+            assert!(matches!(client.poll_stream(&stream),
                 Ok(Some(receive::Response::Trailers { status })) if status.code() == Code::Ok));
         },
     )

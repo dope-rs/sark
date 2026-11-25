@@ -2,26 +2,18 @@ use core::marker;
 
 use conn::{Message, config, event, ingress, outputs};
 use dope::core::random;
-use o3::buffer::{pool, storage};
+use o3::buffer::storage;
 use sark_core::{
     life::session,
     manifold::{
-        client::{
-            self,
-            event::{Reset, Response, Shutdown},
-            io::{self, Outcome, Read},
-        },
+        client::event::Reset,
         schedule, server,
-        stream::Boundary,
     },
 };
 use sark_http::{
-    field::{
-        self,
-        metadata::{
+    field::metadata::{
             block,
             section::{rules, state::Selected},
-        },
     },
     payload::compress::dynamic::hash,
 };
@@ -130,185 +122,10 @@ where
     }
 }
 
-impl<F: rules::Policy, C: session::Storage> Read for Connection<ClientRole, F, C> {
-    fn has_event(&mut self) -> bool {
-        self.ingress().has_event()
-    }
-
-    fn is_blocked(&mut self) -> bool {
-        self.ingress().is_blocked()
-    }
-
-    fn ingest(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.ingress().ingest(bytes)
-    }
-
-    fn ingest_owned(&mut self, bytes: C) -> Result<(), Self::Error> {
-        self.ingress().ingest_owned(bytes)
-    }
-
-    fn ingest_from<I>(&mut self, source: &mut I) -> Result<(), Self::Error>
-    where
-        I: Iterator<Item = C>,
-    {
-        self.ingress().ingest_from(source)
-    }
-
-    fn resume(&mut self) -> Result<(), Self::Error> {
-        self.ingress().resume()
-    }
-}
-
-impl<F: rules::Policy, C: session::Storage> io::Write for Connection<ClientRole, F, C> {
-    type Prepared<'a>
-        = crate::client::Prepared<'a, C>
-    where
-        Self: 'a;
-
-    fn outbound(&self) -> &[u8] {
-        self.output().first()
-    }
-
-    fn outbound_len(&self) -> usize {
-        self.output().len()
-    }
-
-    fn drain(&mut self, len: usize) {
-        self.transfer().drain(len);
-    }
-
-    fn take(&mut self, prefix: &mut [u8]) -> Result<io::Output<C>, io::Error> {
-        let write = self.transfer().take_plain(prefix)?;
-        Ok(crate::client::Prepared::<C>::output(write))
-    }
-
-    fn prepare(&mut self, prefix: pool::Cursor) -> Result<Self::Prepared<'_>, io::Reject> {
-        self.transfer().prepare(prefix)
-    }
-}
-impl<F: rules::Policy, C: session::Storage> client::Connection for Connection<ClientRole, F, C> {
-    type Error = conn::Error;
-    type Owner = C;
-    type Key = stream::Key;
-    type Block = conn::DataBlock;
-    type Message = Message;
-    type Fields = F::Block;
-    type Selection = F::Selection;
-    type Data = event::DataPayload<C>;
-    type GoAway = stream::Id;
-
-    fn start<S: field::Source>(
-        &mut self,
-        fields: S,
-        boundary: Boundary,
-    ) -> Result<Self::Key, Self::Error> {
-        self.streams().headers().request_key(fields, boundary)
-    }
-
-    fn send(
-        &mut self,
-        stream: Self::Key,
-        prefix: &[u8],
-        body: &[u8],
-        offset: usize,
-        boundary: Boundary,
-    ) -> Result<Outcome<Self::Block>, Self::Error> {
-        let body = body.get(offset..).ok_or(conn::Error::DataRange {
-            offset,
-            prefix: prefix.len(),
-            body: body.len(),
-        })?;
-        Ok(self
-            .streams()
-            .try_to(stream, prefix, body, boundary, streams::Limit::QUANTUM)?
-            .write())
-    }
-
-    fn send_owned(
-        &mut self,
-        stream: Self::Key,
-        prefix: &[u8],
-        body: &storage::Shared,
-        offset: usize,
-        boundary: Boundary,
-    ) -> Result<Outcome<Self::Block>, Self::Error> {
-        Ok(self
-            .streams()
-            .retained()
-            .try_parts(stream, prefix, body, offset, boundary)?
-            .write())
-    }
-
-    fn reset(&mut self, stream: Self::Key, reason: Reset) -> Result<(), Self::Key> {
-        self.streams()
-            .try_cancel(stream, numbers::ErrorCode::from_reason(reason))
-    }
-
-    fn cancel(&mut self, stream: Self::Key, reason: Reset) {
-        self.streams()
-            .cancel(stream, numbers::ErrorCode::from_reason(reason));
+impl<F: rules::Policy, C: session::Storage> Connection<ClientRole, F, C> {
+    pub fn cancel(&mut self, stream: stream::Key, reason: numbers::ErrorCode) {
+        self.streams().cancel(stream, reason);
         self.ingress.events.cancel(stream);
-    }
-
-    fn poll(&mut self) -> Option<Response<Self>> {
-        loop {
-            let event = self.ingress().poll_event()?;
-            match event {
-                event::Event::Headers {
-                    stream_id: id,
-                    head,
-                    boundary,
-                    section,
-                    ..
-                } => {
-                    let (fields, select, _) = head.into_parts();
-                    return Some(Response::Head {
-                        message: Message::new(id, boundary),
-                        fields,
-                        selection: select.into_inner(),
-                        section,
-                    });
-                }
-                event::Event::Data {
-                    stream_id: id,
-                    data,
-                    boundary,
-                } => {
-                    return Some(Response::Data {
-                        message: Message::new(id, boundary),
-                        data,
-                    });
-                }
-                event::Event::StreamReset {
-                    stream_id: id,
-                    error,
-                    ..
-                } => {
-                    return Some(Response::Reset {
-                        stream: id,
-                        reason: error.reason(),
-                    });
-                }
-                event::Event::GoAway {
-                    last_stream_id: last,
-                    error,
-                    ..
-                } => {
-                    return Some(Response::GoAway {
-                        boundary: last,
-                        shutdown: match error {
-                            numbers::ErrorCode::NoError => Shutdown::Clean,
-                            _ => Shutdown::Failed,
-                        },
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn is_accepted(&self, bound: &Self::GoAway, stream: Self::Key) -> bool {
-        stream.id() <= *bound
     }
 }
 

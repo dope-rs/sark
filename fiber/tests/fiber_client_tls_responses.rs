@@ -1,76 +1,65 @@
-use dope::core::driver::life::recovery;
 pub mod common;
 
-use std::{cell::Cell, convert, net::TcpListener, time::Duration};
+use std::{cell::Cell, convert::Infallible, net::TcpListener, time::Duration};
 
-use common::client::assert_shutdown;
-use common::{
-    client::{
-        response::head::PIPELINED_RESPONSES,
-        runtime::{server::Server, tls::Plan},
-        tls,
-        tls::{
-            TlsDispatch,
-            large::{MARKETS_PATHS, *},
-            *,
-        },
+use common::client::{
+    assert_shutdown,
+    response::head::PIPELINED_RESPONSES,
+    runtime::{server::Server, tls::Plan},
+    tls::{
+        self, Keys, SEED, TlsDispatch, XML,
+        large::{BODY_LEN, MARKETS_PATHS, try_response},
     },
-    server,
 };
-use dope::core::io::Reclaimed;
+use common::server;
+use dope::{
+    core::{
+        driver::life::{creation, domain as generation},
+        io::{Reclaimed, socket::Listener},
+    },
+    runtime::{executor::session::Completion, shutdown::ReadySource},
+};
 use dope_fiber::BlockOn as _;
 use dope_test::harness::{
-    scenario::run::{Entry, Task as _},
     server::Pair,
 };
 use dope_tls::tls::endpoint;
 use sark_client::protocol::response::Event;
-use sark_fiber::server::Serve as _;
-use sark_fiber::{
-    Config,
-    client::{Ready, config},
-};
+use sark_client::{Ready, config};
+use sark_fiber::{Config, server::Serve as _};
 use sark_http::{method::Method, payload::response::status};
 
-fn recover_server(failure: recovery::Recovery<'_, '_>) -> convert::Infallible {
-    panic!("native server failure: {:?}", failure.cause())
+
+fn check_response_server(context: ReadySource<'_>, listener: Listener) -> Result<(), Infallible> {
+    let plan = server::Plan::new(listener.local_addr(), Duration::from_secs(5)).build();
+    let wire = endpoint::Config::from(Keys::new(&SEED).server().expect("TLS server config"));
+    let mut reports = server::Plan::try_reports(&plan).expect("runtime resource claims");
+    let errors = Cell::new(Vec::new());
+    let mut attempt = creation::Attempt::new();
+    let mut teardown = generation::Teardown::default();
+    let mut completion = Completion::new();
+    let result = TlsDispatch::serve_with(
+        plan.with_bound(listener),
+        wire,
+        context,
+        server::State(&errors),
+        Config::new(server::MAX_CONNECTIONS),
+        &mut attempt, &mut teardown, &mut completion,
+        |event| reports.push(event),
+    ).expect("TLS response server preparation");
+    server::completed(&result);
+    drop(result);
+    let errors = errors.into_inner();
+    assert!(errors.is_empty(), "TLS server errors: {errors:?}");
+    server::reclaimed(&reports);
+    Ok(())
 }
 
 #[test]
 fn payload_has_no_prefix() {
-    let harness = (Pair::bind()).expect("bind TLS harness");
-    let bind = harness.addr();
-    let server = server::Plan::new(bind, Duration::from_secs(5)).build();
+    let harness = Pair::bind().expect("bind TLS harness");
     let result = harness.run(
-        move |context, listener| {
-            let wire =
-                endpoint::Config::from(Keys::new(&SEED).server().expect("TLS server config"));
-            let mut reports = server::Plan::try_reports(&server).expect("runtime resource claims");
-            let errors = Cell::new(Vec::new());
-            let result = TlsDispatch::serve_with(
-                server.with_bound(listener),
-                wire,
-                context,
-                server::State(&errors),
-                Config::new(server::MAX_CONNECTIONS),
-                recovery::Policy::new(|event| reports.push(event), recover_server),
-                |outcome| {
-                    assert!(outcome.is_ok(), "server execution");
-                },
-            );
-            assert!(result.is_ok(), "payload_has_no_prefix server shutdown");
-            drop(result);
-            let errors = errors.into_inner();
-            assert!(errors.is_empty(), "TLS server errors: {errors:?}");
-            assert!(
-                reports
-                    .events()
-                    .expect("valid retirement reports")
-                    .is_empty(),
-                "unexpected reports server operations: {reports:?}"
-            );
-            Ok::<(), convert::Infallible>(())
-        },
+        check_response_server,
         |addr| {
             Plan::new(
                 addr,
@@ -122,6 +111,7 @@ fn payload_has_no_prefix() {
                     assert_eq!(response.body().contiguous(), Some(XML));
                 },
                 assert_shutdown,
+                |cause| panic!("{cause:?}"),
             )
             .expect("run TLS stream client topology");
         },
@@ -132,40 +122,9 @@ fn payload_has_no_prefix() {
 #[test]
 fn lanes_reuse_connection() {
     for lanes in 3..=5 {
-        let harness = (Pair::bind()).expect("bind TLS harness");
-        let bind = harness.addr();
-        let server = server::Plan::new(bind, Duration::from_secs(5)).build();
+        let harness = Pair::bind().expect("bind TLS harness");
         let result = harness.run(
-            move |context, listener| {
-                let wire =
-                    endpoint::Config::from(Keys::new(&SEED).server().expect("TLS server config"));
-                let mut reports =
-                    server::Plan::try_reports(&server).expect("runtime resource claims");
-                let errors = Cell::new(Vec::new());
-                let result = TlsDispatch::serve_with(
-                    server.with_bound(listener),
-                    wire,
-                    context,
-                    server::State(&errors),
-                    Config::new(server::MAX_CONNECTIONS),
-                    recovery::Policy::new(|event| reports.push(event), recover_server),
-                    |outcome| {
-                        assert!(outcome.is_ok(), "server execution");
-                    },
-                );
-                assert!(result.is_ok(), "lanes_reuse_connection server shutdown");
-                drop(result);
-                let errors = errors.into_inner();
-                assert!(errors.is_empty(), "TLS server errors: {errors:?}");
-                assert!(
-                    reports
-                        .events()
-                        .expect("valid retirement reports")
-                        .is_empty(),
-                    "unexpected reports server operations: {reports:?}"
-                );
-                Ok::<(), convert::Infallible>(())
-            },
+            check_response_server,
             move |addr| {
                 Plan::new(
                     addr,
@@ -202,6 +161,7 @@ fn lanes_reuse_connection() {
                             "unexpected client retirement: {event:?}"
                         )
                     },
+                    |cause| panic!("{cause:?}"),
                 )
                 .expect("run chunked TLS client topology");
             },
@@ -217,7 +177,7 @@ fn reuses_connection() {
     for lanes in 3..=5 {
         let listener = (TcpListener::bind("127.0.0.1:0")).expect("bind raw TLS server");
         let addr = (listener.local_addr()).expect("raw TLS server address");
-        let server = Entry(move || {
+        let server = move || {
             Server { listener }.try_run(
                 tls::Keys::new(&tls::SEED)
                     .server()
@@ -232,8 +192,9 @@ fn reuses_connection() {
                     peer.try_closed()
                 },
             )
-        });
-        let ((), served) = server.with(|| {
+        };
+        let ((), served) = dope::core::platform::thread::raw::scope(server, dope::runtime::process::STACK, |join| {
+            let result = (|| {
         Plan::new(
             addr,
             config::Config::try_new("test.local").expect("HTTP host allocation").timeout(Duration::from_secs(5)).inflight(1),
@@ -260,8 +221,11 @@ fn reuses_connection() {
                 assert!(result.is_ok(), "multi-lane TLS responses");
             },
 |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
-)
+            |cause| panic!("{cause:?}"),
+        )
         .expect("run multi-lane TLS client topology");
+        })();
+            (result, join.finish())
         }).expect("raw TLS server thread");
         served.expect("TLS server execution");
     }
@@ -271,7 +235,7 @@ fn reuses_connection() {
 fn keeps_pipeline_order() {
     let listener = (TcpListener::bind("127.0.0.1:0")).expect("bind raw TLS server");
     let addr = (listener.local_addr()).expect("raw TLS server address");
-    let server = Entry(move || {
+    let server = move || {
         Server { listener }.try_run(
             tls::Keys::new(&tls::SEED)
                 .server()
@@ -285,8 +249,9 @@ fn keeps_pipeline_order() {
                 peer.try_closed()
             },
         )
-    });
-    let ((), served) = server.with(|| {
+    };
+    let ((), served) = dope::core::platform::thread::raw::scope(server, dope::runtime::process::STACK, |join| {
+        let result = (|| {
     Plan::new(
         addr,
         config::Config::try_new("test.local").expect("HTTP host allocation").timeout(Duration::from_secs(5))
@@ -335,8 +300,11 @@ fn keeps_pipeline_order() {
             assert!(result.is_ok(), "pipelined TLS responses");
         },
 |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
-)
+        |cause| panic!("{cause:?}"),
+    )
     .expect("run pipelined TLS client topology");
+    })();
+        (result, join.finish())
     }).expect("raw TLS server thread");
     served.expect("TLS server execution");
 }

@@ -22,16 +22,18 @@ impl<S: AsRef<[u8]>> Fields<S> {
     }
 
     pub fn get(&self, name: impl AsRef<str>) -> Option<&[u8]> {
-        let name = name.as_ref().as_bytes();
-        let mut bytes = self.as_bytes();
-        while let Some((field, value, rest)) = Entry::split(bytes) {
-            if field.eq_ignore_ascii_case(name) {
-                return Some(field::Error::trim_ows(value));
-            }
-            bytes = rest;
-        }
-        None
+        find(self.as_bytes(), name.as_ref().as_bytes())
     }
+}
+
+pub(crate) fn find<'a>(mut bytes: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    while let Some((field, value, rest)) = Entry::split(bytes) {
+        if field.eq_ignore_ascii_case(name) {
+            return Some(field::Error::trim_ows(value));
+        }
+        bytes = rest;
+    }
+    None
 }
 
 impl<'d> Fields<resident::Shared<'d>> {

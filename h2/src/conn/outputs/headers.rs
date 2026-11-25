@@ -191,17 +191,18 @@ impl Encoder {
             peer.enable_connect_protocol,
             method,
         );
-        let block = match block.finish() {
-            Ok(block) => block,
-            Err(error) => {
+        let block = match result {
+            Ok(()) => block.finish(),
+            Err(encode::fields::Error::Write(error)) => {
+                drop(block);
                 self.state.restore(commit.discard());
                 return Err(conn::Error::HeaderWire(error));
             }
+            Err(error) => {
+                self.state.restore(commit.discard());
+                return Err(conn::Error::HeaderEncode(error));
+            }
         };
-        if let Err(error) = result {
-            self.state.restore(commit.discard());
-            return Err(conn::Error::HeaderEncode(error));
-        }
         Ok(Encoded {
             block,
             commit,

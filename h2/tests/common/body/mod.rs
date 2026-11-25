@@ -233,7 +233,11 @@ impl Peer for Connection<ClientRole> {
     }
 }
 
-pub fn serve(server: Config, peer: impl FnOnce(&mut Connection<ClientRole>, &mut TcpStream)) {
+pub fn serve(
+    server: Config,
+    peer: impl FnOnce(&mut Connection<ClientRole>, &mut TcpStream),
+    terminal: fn(&dyn std::fmt::Debug) -> !,
+) {
     let pair = Pair::bind().expect("H2 body-credit harness");
     let bind = pair.addr();
     pair.run(
@@ -244,7 +248,7 @@ pub fn serve(server: Config, peer: impl FnOnce(&mut Connection<ClientRole>, &mut
                     context,
                     listener,
                     crate::common::recover,
-                    |result| result.expect("H2 server runtime"),
+                    terminal,
                 )
                 .expect("H2 server resources");
             assert!(
@@ -275,7 +279,7 @@ impl Handler for Echo {
         Self: 'req,
         'd: 'req;
 
-    fn handle<'req, 'd, 'id>(&'req self, request: Request<'req, 'd, 'id>) -> Self::Output<'req, 'd>
+    fn handle<'req, 'd>(&'req self, request: Request<'req, 'd>) -> Self::Output<'req, 'd>
     where
         'd: 'req,
     {

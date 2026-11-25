@@ -1,6 +1,17 @@
-use std::convert::Infallible;
+use o3::buffer::write::Sink;
 
 use crate::field::{self, base64, storage::encoded};
+
+/// Encodes one complete three-byte Base64 quantum.
+pub const fn encode(bytes: [u8; 3]) -> [u8; 4] {
+    let value = ((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | bytes[2] as u32;
+    [
+        base64::TABLE[((value >> 18) & 63) as usize],
+        base64::TABLE[((value >> 12) & 63) as usize],
+        base64::TABLE[((value >> 6) & 63) as usize],
+        base64::TABLE[(value & 63) as usize],
+    ]
+}
 
 /// Borrowed bytes ready for standard Base64 encoding.
 #[derive(Clone, Copy)]
@@ -30,16 +41,6 @@ impl<'a> Encoder<'a> {
             padding: Padding::Include,
         }
     }
-
-    pub fn write(self, mut emit: impl FnMut(&[u8])) {
-        match field::Encode::try_write(self, |bytes| {
-            emit(bytes);
-            Ok::<_, Infallible>(())
-        }) {
-            Ok(()) => {}
-            Err(never) => match never {},
-        }
-    }
 }
 
 impl encoded::Encoded for Encoder<'_> {}
@@ -59,48 +60,30 @@ impl field::Encode for Encoder<'_> {
         blocks * 4 + tail
     }
 
-    fn try_write<E>(self, mut emit: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    fn try_write<W: Sink>(self, out: &mut W) -> Result<(), W::Error> {
         let (chunks, rest) = self.bytes.as_chunks::<3>();
-        for chunk in chunks {
-            let value =
-                (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
-            let out = [
-                base64::TABLE[((value >> 18) & 63) as usize],
-                base64::TABLE[((value >> 12) & 63) as usize],
-                base64::TABLE[((value >> 6) & 63) as usize],
-                base64::TABLE[(value & 63) as usize],
-            ];
-            emit(&out)?;
+        for &chunk in chunks {
+            out.write_slice(&encode(chunk))?;
         }
         let Some(&first) = rest.first() else {
             return Ok(());
         };
         let Some(&second) = rest.get(1) else {
-            let value = u32::from(first) << 16;
-            let out = [
-                base64::TABLE[((value >> 18) & 63) as usize],
-                base64::TABLE[((value >> 12) & 63) as usize],
-                b'=',
-                b'=',
-            ];
+            let [a, b, _, _] = encode([first, 0, 0]);
+            let bytes = [a, b, b'=', b'='];
             let len = match self.padding {
                 Padding::Omit => 2,
                 Padding::Include => 4,
             };
-            return emit(&out[..len]);
+            return out.write_slice(&bytes[..len]);
         };
-        let value = (u32::from(first) << 16) | (u32::from(second) << 8);
-        let out = [
-            base64::TABLE[((value >> 18) & 63) as usize],
-            base64::TABLE[((value >> 12) & 63) as usize],
-            base64::TABLE[((value >> 6) & 63) as usize],
-            b'=',
-        ];
+        let [a, b, c, _] = encode([first, second, 0]);
+        let bytes = [a, b, c, b'='];
         let len = match self.padding {
             Padding::Omit => 3,
             Padding::Include => 4,
         };
-        emit(&out[..len])
+        out.write_slice(&bytes[..len])
     }
 }
 

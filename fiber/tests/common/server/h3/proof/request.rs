@@ -3,6 +3,7 @@ use std::num::NonZero;
 use o3::buffer::storage;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::frame;
+use sark_http::field::Entry;
 
 use crate::common::server::h3::proof::Dispatch;
 
@@ -25,6 +26,7 @@ impl<'a> Spec<'a> {
                 protocol: None,
                 path,
                 content_type: None,
+                fields: None,
                 wire: None,
             },
             data: Data {
@@ -34,9 +36,11 @@ impl<'a> Spec<'a> {
                 defer_tail: false,
                 declared_body_len: None,
                 boundary: Boundary::End,
+                trailers: None,
             },
             expect: Expected {
                 status: b"200",
+                content_type: None,
                 error: None,
                 input_finished: true,
                 connection_closed: false,
@@ -74,6 +78,7 @@ pub struct Head<'a> {
     pub(crate) protocol: Option<&'a [u8]>,
     pub(crate) path: &'a [u8],
     pub content_type: Option<&'a [u8]>,
+    pub fields: Option<&'a [Entry<'a>]>,
     pub wire: Option<&'a [u8]>,
 }
 
@@ -85,11 +90,23 @@ pub struct Data<'a> {
     pub defer_tail: bool,
     pub declared_body_len: Option<usize>,
     pub boundary: Boundary,
+    pub trailers: Option<&'a [Entry<'a>]>,
+}
+
+impl Data<'_> {
+    pub(crate) fn body_boundary(&self) -> Boundary {
+        if self.trailers.is_some() {
+            Boundary::More
+        } else {
+            self.boundary
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub struct Expected<'a> {
     pub status: &'a [u8],
+    pub content_type: Option<&'a [u8]>,
     pub error: Option<frame::ErrorCode>,
     pub input_finished: bool,
     pub connection_closed: bool,
