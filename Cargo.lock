@@ -82,7 +82,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cartel-core"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "cartel-gen"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "cartel-pg"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "base64",
  "cartel-core",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "cartel-redis"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "cartel-core",
  "dope",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "dope"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "dope-core",
  "dope-gen",
@@ -224,8 +224,9 @@ dependencies = [
 
 [[package]]
 name = "dope-core"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
+ "dope-gen",
  "dope-kqueue",
  "dope-sys",
  "dope-uring",
@@ -235,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "dope-fiber"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "dope",
  "dope-gen",
@@ -245,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "dope-gen"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -254,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "dope-kqueue"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "dope-sys",
  "libc",
@@ -263,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "dope-manifold"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "dope-core",
  "dope-gen",
@@ -275,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "dope-net"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "dope-core",
  "o3",
@@ -283,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "dope-quic"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "aws-lc-rs",
  "dope",
@@ -298,17 +299,16 @@ dependencies = [
 
 [[package]]
 name = "dope-runtime"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "dope-core",
- "dope-gen",
  "o3",
  "pin-project",
 ]
 
 [[package]]
 name = "dope-sys"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "libc",
  "o3",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "dope-test"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "dope-core",
  "dope-fiber",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "dope-tls"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "dope",
  "o3",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "dope-uring"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "dope-sys",
  "libc",
@@ -364,12 +364,12 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "errno"
-version = "0.3.14"
+version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys",
 ]
 
 [[package]]
@@ -524,7 +524,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "o3"
-version = "0.59.0"
+version = "0.60.0"
 
 [[package]]
 name = "once_cell"
@@ -665,9 +665,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "regex"
-version = "1.13.1"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -677,9 +677,9 @@ dependencies = [
 
 [[package]]
 name = "regex-automata"
-version = "0.4.18"
+version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -688,9 +688,9 @@ dependencies = [
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.11"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "ring"
@@ -703,7 +703,7 @@ dependencies = [
  "getrandom 0.2.17",
  "libc",
  "untrusted",
- "windows-sys 0.52.0",
+ "windows-sys",
 ]
 
 [[package]]
@@ -716,7 +716,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys",
 ]
 
 [[package]]
@@ -762,7 +762,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sark"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "dope",
  "dope-quic",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "sark-client"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -793,19 +793,21 @@ dependencies = [
 
 [[package]]
 name = "sark-core"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "dope-core",
+ "dope-fiber",
  "dope-manifold",
  "dope-net",
  "dope-test",
  "o3",
  "sark-http",
+ "sark-json",
 ]
 
 [[package]]
 name = "sark-fiber"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "cartel-pg",
  "cartel-redis",
@@ -833,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "sark-gen"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -843,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "sark-grpc"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -852,14 +854,13 @@ dependencies = [
  "pin-project",
  "prost",
  "sark-core",
- "sark-gen",
  "sark-h2",
  "sark-http",
 ]
 
 [[package]]
 name = "sark-grpc-build"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -870,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "sark-h1"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "dope",
  "dope-test",
@@ -883,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "sark-h2"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "dope",
  "dope-test",
@@ -896,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "sark-h3"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "dope",
  "dope-quic",
@@ -909,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "sark-http"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "dope-core",
  "dope-runtime",
@@ -921,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "sark-json"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "dope-core",
  "dope-test",
@@ -933,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "sark-ws"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -1029,7 +1030,7 @@ dependencies = [
  "fastrand",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys",
 ]
 
 [[package]]
@@ -1123,27 +1124,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "windows-link"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
-
-[[package]]
 name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
 dependencies = [
  "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.61.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
-dependencies = [
- "windows-link",
 ]
 
 [[package]]
