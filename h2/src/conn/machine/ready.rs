@@ -15,23 +15,23 @@ mod raw;
 /// One resident event, retaining exclusive access to its connection until consumed.
 #[must_use]
 #[repr(transparent)]
-pub struct Incoming<'a, R, F, C, A, E>(&'a mut machine::Connection<R, F, C, A, E>)
+pub struct Incoming<'a, 'd, R, F, C, A, E>(&'a mut machine::Connection<'d, R, F, C, A, E>)
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence;
 
-impl<'a, R, F, C, A, E> Incoming<'a, R, F, C, A, E>
+impl<'d, 'a, R, F, C, A, E> Incoming<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub(super) fn new(conn: &'a mut machine::Connection<R, F, C, A, E>) -> Option<Self> {
+    pub(super) fn new(conn: &'a mut machine::Connection<'d, R, F, C, A, E>) -> Option<Self> {
         (!conn.ingress.events.is_empty()).then_some(Self(conn))
     }
 }
@@ -39,20 +39,20 @@ where
 /// A server event that remains resident in its owning connection queue.
 #[must_use]
 #[repr(transparent)]
-pub struct Ready<'a, F, C, E>(Incoming<'a, crate::ServerRole, F, C, rules::RejectPush, E>)
+pub struct Ready<'a, 'd, F, C, E>(Incoming<'a, 'd, crate::ServerRole, F, C, rules::RejectPush, E>)
 where
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     E: event::Evidence;
 
-impl<'a, F, C, E> Ready<'a, F, C, E>
+impl<'d, 'a, F, C, E> Ready<'a, 'd, F, C, E>
 where
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     E: event::Evidence,
 {
     pub(super) const fn new(
-        ready: Incoming<'a, crate::ServerRole, F, C, rules::RejectPush, E>,
+        ready: Incoming<'a, 'd, crate::ServerRole, F, C, rules::RejectPush, E>,
     ) -> Self {
         Self(ready)
     }
@@ -74,13 +74,13 @@ where
     }
 }
 
-impl<F, C, E> drain::Ready for Ready<'_, F, C, E>
+impl<'d, F, C, E> drain::Ready for Ready<'_, 'd, F, C, E>
 where
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     E: event::Evidence,
 {
-    type Item = server::Event<machine::Connection<crate::ServerRole, F, C, rules::RejectPush, E>>;
+    type Item = server::Event<'d, machine::Connection<'d, crate::ServerRole, F, C, rules::RejectPush, E>>;
 
     fn take(self) -> Self::Item {
         match drain::Ready::take(self.0) {
@@ -120,6 +120,6 @@ where
 }
 
 const _: () = assert!(
-    core::mem::size_of::<Ready<'static, rules::RetainRaw, storage::Shared, event::Retirement>>()
+    core::mem::size_of::<Ready<'static, 'static, rules::RetainRaw, storage::Shared, event::Retirement>>()
         == core::mem::size_of::<usize>()
 );

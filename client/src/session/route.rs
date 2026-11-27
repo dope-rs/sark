@@ -45,7 +45,7 @@ pub(crate) trait Route<'d, ID: Identity>:
         &self,
         attempt: attempt::Completion<'_, 'd, ID>,
         conn: conn::Id<'d, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<(), Connect<'d, ID>>;
 }
 
@@ -71,7 +71,7 @@ where
         &self,
         _: attempt::Completion<'_, 'd, ID>,
         conn: conn::Id<'d, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<(), Connect<'d, ID>> {
         self.protocol
             .transport
@@ -105,7 +105,7 @@ impl<'d, ID: Identity> Route<'d, ID>
         &self,
         attempt: attempt::Completion<'_, 'd, ID>,
         conn: conn::Id<'d, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<(), Connect<'d, ID>> {
         let transport = &self.protocol.transport;
         let reserve = match transport.pool.try_connect(conn) {

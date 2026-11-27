@@ -2,12 +2,9 @@ use core::marker;
 
 use frame::{layout, numbers};
 use modes::Mode;
-use o3::{
-    buffer,
-    buffer::{hold, resident, segments},
-};
-use sark_core::{life::session, manifold::stream::Boundary};
-use sark_http::field::metadata::section::rules;
+use o3::buffer::{resident, segments};
+use sark_core::{life::{self, owners, session}, manifold::stream::Boundary};
+use sark_http::{field::metadata::section::rules, owner::{self, cause, evidence}};
 
 use crate::{
     conn,
@@ -23,10 +20,10 @@ use crate::{
 mod raw;
 
 /// One source, its bounded flow debit, and the output it was admitted against.
-pub(super) struct Prepared<'a, C: session::Storage, M: Mode, S> {
+pub(super) struct Prepared<'a, 'd, M: Mode, S> {
     stream_id: stream::Id,
     boundary: Boundary,
-    output: &'a mut outputs::Outbound<C>,
+    output: &'a mut outputs::Outbound<'d>,
     commit: Commit<'a, M>,
     source: S,
 }
@@ -38,8 +35,8 @@ struct Commit<'a, M: Mode> {
     marker: marker::PhantomData<fn() -> M>,
 }
 
-struct Bound<'a, C: session::Storage, S> {
-    slot: payloads::Entry<'a, C>,
+struct Bound<'a, 'd, S> {
+    slot: payloads::Entry<'a, 'd>,
     mark: payloads::Mark,
     header: [u8; frame::HEADER_LEN],
     commit: Commit<'a, modes::Retained>,
@@ -52,33 +49,50 @@ pub(super) struct Sent {
 }
 
 pub(super) trait Source {
-    fn len(&self) -> usize;
+    type Prefix<const N: usize>;
 
-    /// Bounds the resident DATA owner retained by this admitted prefix.
-    fn resident(&self, _: usize) -> usize {
+    fn len<M: Mode>(&self) -> usize;
+
+    fn prefix<const N: usize>(self, amount: usize) -> Result<Self::Prefix<N>, conn::Error>;
+
+    fn resident<const N: usize>(_: &Self::Prefix<N>, _: usize) -> usize {
         0
     }
 }
 
-pub(super) enum Outcome<'a, C: session::Storage, M: Mode, S> {
-    Ready(Prepared<'a, C, M, S>),
-    Blocked(conn::DataBlock, S),
-    Failed(conn::Error, S),
+pub(super) enum Outcome<'a, 'd, M: Mode, S> {
+    Ready(Prepared<'a, 'd, M, S>),
+    Blocked(conn::DataBlock),
+    Failed(conn::Error),
 }
 
 impl Source for layout::Parts<'_> {
-    fn len(&self) -> usize {
+    type Prefix<const N: usize> = Self;
+
+    fn len<M: Mode>(&self) -> usize {
         self.first.len() + self.second.len()
     }
+
+    fn prefix<const N: usize>(self, _: usize) -> Result<Self, conn::Error> { Ok(self) }
 }
 
-impl<C: session::Storage> Source for C {
-    fn len(&self) -> usize {
-        self.as_ref().len()
+impl<'a, 'd> Source for &'a mut segments::Source<'d> {
+    type Prefix<const N: usize> = segments::source::Prefix<'a, 'd, N>;
+
+    fn len<M: Mode>(&self) -> usize {
+        if M::RETAINED {
+            segments::Source::len(self)
+        } else {
+            self.front().map_or(0, <[u8]>::len)
+        }
     }
 
-    fn resident(&self, amount: usize) -> usize {
-        hold::Charge::from_owner(amount, buffer::Residency::resident(self)).resident_bytes
+    fn prefix<const N: usize>(self, amount: usize) -> Result<Self::Prefix<N>, conn::Error> {
+        segments::Source::prefix::<N>(self, amount).map_err(conn::Error::Consume)
+    }
+
+    fn resident<const N: usize>(prefix: &Self::Prefix<N>, _: usize) -> usize {
+        prefix.resident()
     }
 }
 
@@ -109,22 +123,23 @@ impl Commit<'_, modes::Retained> {
     }
 }
 
-impl<'a, C: session::Storage, M: Mode, S: Source> Prepared<'a, C, M, S> {
+impl<'a, 'd, M: Mode, S: Source> Prepared<'a, 'd, M, S> {
     /// Admits flow and resident charge while retaining the source and output borrow.
-    pub(super) fn prepare<R, F, A, E>(
-        conn: &'a mut machine::Connection<R, F, C, A, E>,
+    pub(super) fn prepare<const N: usize, R, F, C, A, E>(
+        conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
         key: stream::Key,
         source: S,
         boundary: Boundary,
         max: streams::Limit,
-    ) -> Outcome<'a, C, M, S>
+    ) -> Outcome<'a, 'd, M, S::Prefix<N>>
     where
         R: crate::Role,
+        C: session::Storage + o3::buffer::raw::Convert<resident::Shared<'d>>,
         F: rules::Policy,
         A: rules::Push,
         E: event::Evidence,
     {
-        let len = source.len();
+        let len = source.len::<M>();
         let machine::Connection {
             egress,
             state:
@@ -139,7 +154,7 @@ impl<'a, C: session::Storage, M: Mode, S: Source> Prepared<'a, C, M, S> {
         let frame = config.peer.max_frame_size;
         let record = match active.store.active_mut(key) {
             Some(record) => record,
-            None => return Outcome::Failed(conn::Error::InactiveStream(key), source),
+            None => return Outcome::Failed(conn::Error::InactiveStream(key)),
         };
         let send = &mut record.send_window;
         let room = match egress
@@ -148,16 +163,16 @@ impl<'a, C: session::Storage, M: Mode, S: Source> Prepared<'a, C, M, S> {
             .and_then(|room| room.checked_sub(frame::HEADER_LEN))
         {
             Some(room) => room,
-            None => return Outcome::Blocked(conn::DataBlock::Egress, source),
+            None => return Outcome::Blocked(conn::DataBlock::Egress),
         };
         if len != 0 && room == 0 {
-            return Outcome::Blocked(conn::DataBlock::Egress, source);
+            return Outcome::Blocked(conn::DataBlock::Egress);
         }
         if len != 0 && flow.send_window.available() == 0 {
-            return Outcome::Blocked(conn::DataBlock::ConnectionFlow, source);
+            return Outcome::Blocked(conn::DataBlock::ConnectionFlow);
         }
         if len != 0 && send.available() == 0 {
-            return Outcome::Blocked(conn::DataBlock::StreamFlow, source);
+            return Outcome::Blocked(conn::DataBlock::StreamFlow);
         }
         let debit = flow::Pair {
             conn: &mut flow.send_window,
@@ -173,14 +188,18 @@ impl<'a, C: session::Storage, M: Mode, S: Source> Prepared<'a, C, M, S> {
         let state = &mut record.state;
         let next = match state.send(stream::Event::Data { boundary }) {
             Ok(next) => next,
-            Err(error) => return Outcome::Failed(conn::Error::Transition(key.id(), error), source),
+            Err(error) => return Outcome::Failed(conn::Error::Transition(key.id(), error)),
+        };
+        let source = match source.prefix::<N>(sent) {
+            Ok(source) => source,
+            Err(error) => return Outcome::Failed(error),
         };
         if M::RETAINED
-            && let Err(error) = egress.outbound.payloads.check_charge(source.resident(sent))
+            && let Err(error) = egress.outbound.payloads.check_charge(S::resident::<N>(&source, sent))
         {
-            return Outcome::Failed(conn::Error::RetainedCharge(error), source);
+            return Outcome::Failed(conn::Error::RetainedCharge(error));
         }
-        Outcome::Ready(Self {
+        Outcome::Ready(Prepared {
             stream_id: key.id(),
             boundary,
             output: &mut egress.outbound,
@@ -195,7 +214,7 @@ impl<'a, C: session::Storage, M: Mode, S: Source> Prepared<'a, C, M, S> {
     }
 }
 
-impl<C: session::Storage> Prepared<'_, C, modes::Buffered, layout::Parts<'_>> {
+impl Prepared<'_, '_, modes::Buffered, layout::Parts<'_>> {
     pub(super) fn send(self) -> Result<Sent, conn::Error> {
         // SAFETY: prepare admits the minimum of this exact source's byte sum,
         // frame size, output room, requested limit, and both flow windows. The
@@ -216,8 +235,8 @@ impl<C: session::Storage> Prepared<'_, C, modes::Buffered, layout::Parts<'_>> {
     }
 }
 
-impl<'a, C: session::Storage, S> Prepared<'a, C, modes::Retained, S> {
-    fn bind(self) -> Result<Bound<'a, C, S>, (conn::Error, S)> {
+impl<'a, 'd, S> Prepared<'a, 'd, modes::Retained, S> {
+    fn bind(self) -> Result<Bound<'a, 'd, S>, conn::Error> {
         let Self {
             stream_id: id,
             boundary,
@@ -228,7 +247,7 @@ impl<'a, C: session::Storage, S> Prepared<'a, C, modes::Retained, S> {
         let mark = output.head.after(output.bytes.len());
         let slot = match output.payloads.try_reserve(u64::from(id.into_u32())) {
             Ok(slot) => slot,
-            Err(error) => return Err((conn::Error::Egress(error), source)),
+            Err(error) => return Err(conn::Error::Egress(error)),
         };
         Ok(Bound {
             slot,
@@ -240,51 +259,7 @@ impl<'a, C: session::Storage, S> Prepared<'a, C, modes::Retained, S> {
     }
 }
 
-impl<'a, C: session::Storage> Prepared<'a, C, modes::Retained, C> {
-    pub(super) fn send(self) -> Result<(Sent, Option<C>), (conn::Error, C)> {
-        let Bound {
-            slot,
-            mark,
-            header,
-            commit,
-            source,
-        } = self.bind()?;
-        let (body, rest) = buffer::raw::Segment::try_split(source, commit.debit.length().into_usize())
-            .map_err(|(error, source)| (conn::Error::Retain(error), source))?;
-        let (sent, credit) = commit.commit();
-        let payload =
-            payloads::Shared::data(mark, header, payloads::Inline::EMPTY, Some(body), credit);
-        slot.insert(payload);
-        Ok((sent, rest))
-    }
-}
-
-impl<'a, 'd: 'a> Prepared<'a, resident::Shared<'d>, modes::Retained, retained::Front<'d>> {
-    pub(super) fn send(
-        self,
-    ) -> Result<(Sent, segments::Shape<resident::Shared<'d>>), (conn::Error, segments::Nonempty<resident::Shared<'d>>)>
-    {
-        let Bound {
-            slot,
-            mark,
-            header,
-            commit,
-            source: retained::Front(source),
-        } = self
-            .bind()
-            .map_err(|(error, retained::Front(source))| (error, source))?;
-        let (body, rest) = source
-            .try_pop(commit.debit.length().into_usize())
-            .map_err(|(error, source)| (conn::Error::Retain(error), source))?;
-        let (sent, credit) = commit.commit();
-        let payload =
-            payloads::Shared::data(mark, header, payloads::Inline::EMPTY, Some(body), credit);
-        slot.insert(payload);
-        Ok((sent, rest))
-    }
-}
-
-impl<C: session::Storage> Prepared<'_, C, modes::Retained, retained::Parts<'_>>
+impl Prepared<'_, '_, modes::Retained, retained::Parts<'_>>
 {
     pub(super) fn send(self) -> Result<Sent, conn::Error> {
         let Bound {
@@ -293,7 +268,7 @@ impl<C: session::Storage> Prepared<'_, C, modes::Retained, retained::Parts<'_>>
             header,
             commit,
             source,
-        } = self.bind().map_err(|(error, _)| error)?;
+        } = self.bind()?;
         let (inline, body) = source
             .try_take(commit.debit.length().into_usize())
             .map_err(conn::Error::Retain)?;
@@ -301,6 +276,99 @@ impl<C: session::Storage> Prepared<'_, C, modes::Retained, retained::Parts<'_>>
         let payload = payloads::Shared::data(mark, header, inline, body, credit);
         slot.insert(payload);
         Ok(sent)
+    }
+}
+
+impl<'d, R, F, C, A, E> streams::Set<'_, 'd, R, F, C, A, E>
+where
+    R: crate::Role,
+    F: rules::Policy,
+    C: session::Storage + o3::buffer::raw::Convert<resident::Shared<'d>>,
+    A: rules::Push,
+    E: event::Evidence,
+{
+    pub(crate) fn try_source<const STAGED: bool, K: Copy, M: life::Mode<K, stream::Key>>(
+        &mut self,
+        key: stream::Key,
+        data: &mut segments::Source<'d>,
+        boundary: Boundary,
+        max: streams::Limit,
+        owner: &mut owners::Sink<'_, K, M>,
+    ) -> Result<conn::DataOutcome, conn::Error> {
+        if M::ENABLED {
+            self.send_source::<STAGED, 1, _, _>(key, data, boundary, max, owner)
+        } else {
+            self.send_source::<STAGED, 0, _, _>(key, data, boundary, max, owner)
+        }
+    }
+
+    fn send_source<const STAGED: bool, const N: usize, K: Copy, M: life::Mode<K, stream::Key>>(
+        &mut self,
+        key: stream::Key,
+        data: &mut segments::Source<'d>,
+        boundary: Boundary,
+        max: streams::Limit,
+        owner: &mut owners::Sink<'_, K, M>,
+    ) -> Result<conn::DataOutcome, conn::Error> {
+        if STAGED && segments::Source::len(data) <= payloads::Ledger::MAX_MATERIALIZED_TAIL {
+            let boundary = if data.front().is_some_and(|first| first.len() != segments::Source::len(data)) {
+                Boundary::More
+            } else {
+                boundary
+            };
+            let ready = match Prepared::<modes::Buffered, _>::prepare::<N, _, _, _, _, _>(
+                self.conn, key, data, boundary, max,
+            ) {
+                Outcome::Ready(ready) => ready,
+                Outcome::Blocked(block) => return Ok(conn::DataOutcome::Blocked(block)),
+                Outcome::Failed(error) => return Err(error),
+            };
+            let Prepared { stream_id, boundary, output, commit, source } = ready;
+            let written = commit.debit.length().into_usize();
+            let released = source.released_charges();
+            let first = match source.as_ref().front() {
+                Some(first) => first,
+                None => &[],
+            };
+            let parts = layout::Parts::new(first, &[]);
+            // SAFETY: Buffered admission bounds this same live first span by
+            // the frame, output room, requested limit, and both flow windows.
+            let (first, second) = unsafe { raw::parts(parts, written) };
+            let header = layout::Data::wire_header(stream_id, boundary, commit.debit.length());
+            output.try_append([&header, first, second])?.commit();
+            let sent = commit.commit();
+            if matches!(sent.state, stream::State::Closed) {
+                self.conn.state.active_streams.remove_key(key, false);
+            }
+            source.discard::<false>();
+            for released in released {
+                if written != 0 {
+                    owner.apply(owner::Effect::new(key, released, owner::Change::StagingReleased(cause::Staging::Buffered)));
+                    owner.copied(key, evidence::Copy { read: written, written, cause: evidence::Cause::Framed });
+                }
+            }
+            return Ok(conn::DataOutcome::sent(written));
+        }
+        let ready = match Prepared::<modes::Retained, _>::prepare::<N, _, _, _, _, _>(
+            self.conn, key, data, boundary, max,
+        ) {
+            Outcome::Ready(ready) => ready,
+            Outcome::Blocked(block) => return Ok(conn::DataOutcome::Blocked(block)),
+            Outcome::Failed(error) => return Err(error),
+        };
+        let Bound { slot, mark, header, commit, source } = ready.bind()?;
+        let acquired = if STAGED { source.split_charges() } else { source.charges() };
+        let body = source.try_commit::<false>().map_err(conn::Error::Segments)?;
+        let (sent, credit) = commit.commit();
+        slot.insert(payloads::Shared::data(mark, header, payloads::Inline::EMPTY, body, credit));
+        if matches!(sent.state, stream::State::Closed) {
+            self.conn.state.active_streams.remove_key(key, false);
+        }
+        for acquired in acquired {
+            let cause = if STAGED { cause::Acquire::Split } else { cause::Acquire::StreamChunk };
+            owner.apply(owner::Effect::new(key, acquired, owner::Change::StagingAcquired(cause)));
+        }
+        Ok(conn::DataOutcome::sent(sent.length.into_usize()))
     }
 }
 

@@ -11,7 +11,7 @@ use dope::manifold::network::wire;
 use dope::manifold::network::wire::terminal;
 use dope_fiber::{abi, context, task::time::budget};
 use o3::{
-    buffer::{resident, segments},
+    buffer::segments,
     depot::queue::resident::Fixed,
 };
 use reply::decode::Decoder;
@@ -54,7 +54,7 @@ pub(crate) trait Backend<'app, 'd>: Copy + Unpin {
 
     fn requests(self) -> &'app Request;
 
-    fn segments(self) -> &'app segments::Pool<resident::Shared<'d>>;
+    fn segments(self) -> &'app segments::source::ContiguousPool<'d>;
 
     fn timer(self) -> timer::Timer<'d>;
 
@@ -64,11 +64,11 @@ pub(crate) trait Backend<'app, 'd>: Copy + Unpin {
         headers: Headers<'_>,
     ) -> PreparedFor<'app, 'd, Self>;
 
-    fn admit<'turn>(
+    fn admit(
         self,
         prepared: Prepared<Self::Route>,
         check: Check<'d, budget::Elapsed>,
-        driver: driver::Context<'turn, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Admitted<'app, 'd, Self>;
 
     fn try_register(
@@ -115,7 +115,7 @@ where
         &self.port.protocol.requests
     }
 
-    fn segments(self) -> &'app segments::Pool<resident::Shared<'d>> {
+    fn segments(self) -> &'app segments::source::ContiguousPool<'d> {
         &self.port.protocol.response_segments
     }
 
@@ -140,11 +140,11 @@ where
         Ok(Prepared::new((), encoded))
     }
 
-    fn admit<'turn>(
+    fn admit(
         self,
         prepared: Prepared<Self::Route>,
         check: Check<'d, budget::Elapsed>,
-        driver: driver::Context<'turn, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Admitted<'app, 'd, Self> {
         let protocol = &self.port.protocol;
         let Some(claim) = net::Claim::try_acquire(&protocol.transport, driver, (), &protocol.io)?
@@ -212,7 +212,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity + 'd> Backend<'app, 'd>
         &self.port.protocol.requests
     }
 
-    fn segments(self) -> &'app segments::Pool<resident::Shared<'d>> {
+    fn segments(self) -> &'app segments::source::ContiguousPool<'d> {
         &self.port.protocol.response_segments
     }
 
@@ -231,11 +231,11 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity + 'd> Backend<'app, 'd>
         Ok(Prepared::new(origin, encoded))
     }
 
-    fn admit<'turn>(
+    fn admit(
         self,
         prepared: Prepared<Self::Route>,
         check: Check<'d, budget::Elapsed>,
-        driver: driver::Context<'turn, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Admitted<'app, 'd, Self> {
         let protocol = &self.port.protocol;
         let (origin, encoded) = prepared.into_parts();

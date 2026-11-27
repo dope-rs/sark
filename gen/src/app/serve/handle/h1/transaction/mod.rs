@@ -25,9 +25,8 @@ pub(super) fn build(
         streams.push(streaming(paths, context.plan.spec, flat, &target, task, asynchronous));
     }
     let declaration = (!streams.is_empty()).then(|| quote! {
-        struct #target<A, R> {
+        struct #target<A, const SLOT: usize> {
             storage: A,
-            marker: ::core::marker::PhantomData<fn() -> R>,
         }
     });
     quote! {
@@ -48,16 +47,11 @@ fn streaming(
     let h1 = &paths.h1;
     let http = &paths.http;
     let fiber = &paths.fiber;
-    let mut scope = spec.request_scope(core::iter::once(task.route.entry));
-    let slot_arguments = scope.application();
-    let slot = task.request();
-    let slot_bounds = spec.request_bounds(paths, core::iter::once(task.route.entry));
-    scope.include([syn::Lifetime::new("'d", proc_macro2::Span::call_site())]);
-    let [admit, brand] = scope.lives(["__tx_admit", "__tx_brand"]);
-    let [domain] = scope.idents(["__TxDomain"]);
-    let [stream, id, admission] = scope.locals(["stream", "id", "admission"]);
-    let lives = &scope.lifetimes;
-    let parameters = &scope.parameters;
+    let names = &spec.state_generics;
+    let slot = task.slot();
+    let [admit, brand] = names.lives(["__tx_admit", "__tx_brand"]);
+    let [domain] = names.idents(["__TxDomain"]);
+    let [stream, id, admission] = names.locals(["stream", "id", "admission"]);
     let flat_parameters = &flat.parameters;
     let flat_type = &flat.generic;
     let phase = crate::app::serve::flat::name(spec, false);
@@ -103,12 +97,9 @@ fn streaming(
     };
     quote! {
         impl<
-            #( #lives, )* #extra_lives
-            #( #parameters, )* #flat_parameters, #extra_parameters
+            'd, #extra_lives #flat_parameters, #extra_parameters
         > #h1::wire::output::Destination
-            for #target<#storage, #slot #slot_arguments>
-        where
-            #slot_bounds
+            for #target<#storage, #slot>
         {
             type Stream = #stream_type;
             type Key = #ready;

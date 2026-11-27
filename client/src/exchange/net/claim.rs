@@ -48,7 +48,7 @@ pub(crate) struct Claim<
     F: report::Policy<E>,
     E: 's,
 {
-    driver: driver::Context<'turn, 'd>,
+    driver: &'turn mut driver::Local<'d>,
     current: entries::Bound<'s, 'd, ID, Tag, F::State<'d>>,
     owner: &'s net::Transport<'d, ID, Tag, E, F>,
 }
@@ -62,11 +62,11 @@ where
 {
     pub(crate) fn try_acquire(
         owner: &'s net::Transport<'d, ID, Tag, E, F>,
-        mut driver: driver::Context<'turn, 'd>,
+        driver: &'turn mut driver::Local<'d>,
         tag: Tag,
         io: &port::Port<'d, pool::Cursor, ID>,
     ) -> Result<Option<Self>, Error<F::Detail<'s>>> {
-        match owner.pool.acquire(&mut driver, tag, io) {
+        match owner.pool.acquire(driver, tag, io) {
             Acquire::Ready(current) => Ok(Some(Self {
                 driver,
                 current,
@@ -86,7 +86,7 @@ where
 
     pub(crate) fn try_new(
         owner: &'s net::Transport<'d, ID, Tag, E, F>,
-        mut driver: driver::Context<'turn, 'd>,
+        driver: &'turn mut driver::Local<'d>,
         conn: Id<'d, ID>,
     ) -> Result<Self, Error<F::Detail<'s>>> {
         match owner.pool.arm(driver.region_token(), conn) {
@@ -137,7 +137,7 @@ where
 
     pub(crate) fn commit(self) {
         let Self {
-            mut driver,
+            driver,
             current,
             owner,
         } = self;
@@ -151,18 +151,18 @@ where
 
     pub(crate) fn release(self) {
         let Self {
-            mut driver,
+            driver,
             current,
             owner,
         } = self;
-        if let Some(tag) = owner.pool.release(&mut driver, current, owner.idle_policy) {
+        if let Some(tag) = owner.pool.release(driver, current, owner.idle_policy) {
             owner.waiters.wake(tag);
         }
     }
 
     pub(crate) fn retire(self) {
         let Self {
-            mut driver,
+            driver,
             current,
             owner,
         } = self;
@@ -182,7 +182,7 @@ const _: () = {
     assert!(
         mem::size_of::<
             Claim<'static, 'static, 'static, KeyTag<0>>,
-        >() == mem::size_of::<driver::Context<'static, 'static>>()
+        >() == mem::size_of::<&mut driver::Local<'static>>()
             + mem::size_of::<entries::Bound<'static, 'static, KeyTag<0>, (), ()>>()
             + mem::size_of::<&net::Transport<'static, KeyTag<0>>>(
             )

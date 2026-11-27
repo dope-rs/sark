@@ -1,6 +1,10 @@
 use core::array;
 use std::time::Duration;
 
+use dope::core::driver::{
+    route::{Epoch, indices::SlotIndex},
+    schedule::ready::task::owner,
+};
 use dope_test::harness::observe::VecCellExt as _;
 use sark::http::payload::response::dispatch::{Stream, chunk::Chunk};
 use sark_fiber::fiber::{IntoStream, IterStream};
@@ -8,7 +12,18 @@ use sark_http::payload::{fixed, response::status};
 
 use crate::common::retained::{Failure, State};
 
+#[derive(Clone, Copy)]
 pub struct Domain;
+
+impl owner::Source for Domain {
+    type Identity = Self;
+}
+
+impl owner::Identity for Domain {
+    fn parts(self) -> (owner::Lane, owner::Generation) {
+        (SlotIndex::ZERO.into(), owner::Generation::from_route(Epoch::INITIAL))
+    }
+}
 
 #[sark_fiber::response(raw)]
 pub struct Output<'d> {

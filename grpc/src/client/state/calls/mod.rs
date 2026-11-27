@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 
-use o3::{buffer::storage, depot::{arena::linked::fifo, raw::Arena}};
+use o3::depot::{arena::linked::fifo, raw::Arena};
 use sark_core::{
     life::session,
     manifold::{schedule, stream::Boundary},
@@ -35,38 +35,34 @@ impl Target {
     }
 }
 
-pub(in crate::client) struct Buffered<C: session::Storage = storage::Shared> {
-    pub(in crate::client) frame: message::Frame<C>,
+pub(in crate::client) struct Buffered<'d> {
+    pub(in crate::client) frame: message::Frame<'d>,
     pub(in crate::client) charge: budget::Charge,
 }
 
-pub(in crate::client) struct Response<C: session::Storage = storage::Shared> {
+pub(in crate::client) struct Response<'d> {
     pub(in crate::client) target: Target,
     pub(in crate::client) http_status: Option<status::Code>,
     pub(in crate::client) grpc: bool,
     pub(in crate::client) metadata: metadata::Decoded,
-    pub(in crate::client) deframer: message::Deframer<C>,
-    pub(in crate::client) message: Option<Buffered<C>>,
+    pub(in crate::client) deframer: message::Deframer<'d>,
+    pub(in crate::client) message: Option<Buffered<'d>>,
 }
 
-pub(in crate::client) struct Record<C: session::Storage = storage::Shared> {
-    pub(in crate::client) response: Option<Response<C>>,
+pub(in crate::client) struct Record<'d> {
+    pub(in crate::client) response: Option<Response<'d>>,
     pub(in crate::client) requests: fifo::Fifo,
     pub(in crate::client) boundary: Boundary,
 }
 
-pub(in crate::client) struct Store<C = storage::Shared>
-where
-    C: session::Storage,
+pub(in crate::client) struct Store<'d>
 {
-    pub(in crate::client) records: schedule::Runtime<stream::Key, Record<C>, conn::DataBlock>,
+    pub(in crate::client) records: schedule::Runtime<stream::Key, Record<'d>, conn::DataBlock>,
     pub(in crate::client) requests: Arena<output::Pending>,
     pub(super) max_message_len: usize,
 }
 
-impl<C> Store<C>
-where
-    C: session::Storage,
+impl<'d> Store<'d>
 {
     pub(in crate::client) fn insert(
         &mut self,
@@ -74,7 +70,7 @@ where
         target: Target,
     ) -> schedule::InsertResult<stream::Key, ()> {
         let slot = self.records.try_vacant(stream)?;
-        slot.store(Record {
+        let _ = slot.store(Record {
             response: Some(Response {
                 target,
                 http_status: None,
@@ -89,7 +85,7 @@ where
         Ok(())
     }
 
-    pub(in crate::client) fn response_mut(&mut self, stream: stream::Key) -> Option<&mut Response<C>> {
+    pub(in crate::client) fn response_mut(&mut self, stream: stream::Key) -> Option<&mut Response<'d>> {
         self.records.get_mut(stream)?.response.as_mut()
     }
 
@@ -97,14 +93,14 @@ where
         self.responses().filter_map(|response| Some(&response.message.as_ref()?.charge))
     }
 
-    pub(in crate::client) fn responses(&self) -> impl Iterator<Item = &Response<C>> {
+    pub(in crate::client) fn responses(&self) -> impl Iterator<Item = &Response<'d>> {
         (0..self.records.capacity()).filter_map(|index| {
             let stream = self.records.key_at(index)?;
             self.records.get(stream)?.response.as_ref()
         })
     }
 
-    pub(in crate::client) fn finish(&mut self, stream: stream::Key) -> Option<Response<C>> {
+    pub(in crate::client) fn finish(&mut self, stream: stream::Key) -> Option<Response<'d>> {
         let mut entry = self.records.entry(stream)?;
         let record = entry.get_mut();
         let reply = record.response.take()?;
@@ -114,11 +110,11 @@ where
         Some(reply)
     }
 
-    pub(in crate::client) fn cancel(
+    pub(in crate::client) fn cancel<C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>>(
         &mut self,
-        conn: &mut crate::client::state::Connection<C>,
+        conn: &mut crate::client::state::Connection<'d, C>,
         stream: stream::Key,
-    ) -> Option<Record<C>> {
+    ) -> Option<Record<'d>> {
         let entry = self.records.entry(stream)?;
         conn.cancel(stream, sark_h2::frame::numbers::ErrorCode::Cancel);
         let mut record = entry.into_inner().remove();
@@ -126,11 +122,11 @@ where
         Some(record)
     }
 
-    pub(in crate::client) fn drive<R: policies::Policy>(
+    pub(in crate::client) fn drive<C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>, R: policies::Policy>(
         &mut self,
-        conn: &mut crate::client::state::Connection<C>,
+        conn: &mut crate::client::state::Connection<'d, C>,
         egress: schedule::Egress,
-        input: &mut receive::Assembler<C>,
+        input: &mut receive::Assembler<'d>,
         policy: &R,
     ) -> Result<schedule::Report, crate::Status> {
         while let Some(wake) = conn.flow().poll_wake() {
@@ -199,9 +195,9 @@ pub(super) fn clear(requests: &Arena<output::Pending>, queue: &mut fifo::Fifo) {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<Option<Response>>() == core::mem::size_of::<Response>());
+    assert!(core::mem::size_of::<Option<Response<'static>>>() == core::mem::size_of::<Response<'static>>());
     assert!(
-        core::mem::size_of::<Option<Buffered>>()
-            <= core::mem::size_of::<Option<message::Frame>>() + 2 * core::mem::size_of::<usize>()
+        core::mem::size_of::<Option<Buffered<'static>>>()
+            <= core::mem::size_of::<Option<message::Frame<'static>>>() + 2 * core::mem::size_of::<usize>()
     );
 };

@@ -1,4 +1,4 @@
-use common::client::assert_shutdown;
+use common::client::Shutdown;
 pub mod common;
 
 use std::{cell::Cell, net::TcpListener, task::Poll, time::Duration};
@@ -40,7 +40,7 @@ fn rearms_after_failure() {
                 Ok(Either::Right(Ok(Ok(()))))
             ));
         },
-        assert_shutdown,
+        &mut Shutdown,
         |cause| panic!("{cause:?}"),
     )
     .expect("client shutdown");
@@ -88,7 +88,7 @@ fn rearms_reserved() {
                             result.expect("queued client response");
                         }
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("client shutdown");
@@ -153,7 +153,7 @@ fn ready_survives_cancel() {
                 .expect("connection ready");
             assert!(ready.next().is_none(), "one notified waiter canceled");
         },
-        assert_shutdown,
+        &mut Shutdown,
         |cause| panic!("{cause:?}"),
     )
     .expect("client shutdown");
@@ -254,7 +254,7 @@ fn dispatch_survives_cancel() {
             assert!(ready.next().is_none(), "one notified request canceled");
             assert_eq!(wire, WAIT_PATHS[index]);
         },
-        assert_shutdown,
+        &mut Shutdown,
         |cause| panic!("{cause:?}"),
     )
     .expect("client shutdown");
@@ -366,7 +366,7 @@ fn dynamic_dispatch_survives_cancel() {
                             assert!(ready.next().is_none(), "one notified request canceled");
                             WAIT_PATHS[index]
                         },
-                        assert_shutdown,
+                        &mut Shutdown,
                         |cause| panic!("{cause:?}"),
                     )
                     .expect("client shutdown");

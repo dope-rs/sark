@@ -8,7 +8,7 @@ use crate::common::{atomic::Setup, field::entry};
 pub mod common;
 
 use dope_quic::wire::stream::Id;
-use o3::buffer::{resident, storage};
+use o3::buffer::{resident, segments::Source, storage};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
@@ -183,8 +183,8 @@ fn keeps_body_on_pressure() {
                 .data(stream, b"busy", Boundary::More)
                 .expect("regular write fills queue");
         }
-        let body = o3::buffer::segments::Shape::from(resident::Shared::from(BODY.as_slice()));
-        let pointer = body.segment(0).expect("one body segment").as_ptr();
+        let body = Source::from(resident::Shared::from(BODY.as_slice()));
+        let pointer = body.front().expect("one body segment").as_ptr();
 
         let (error, body) = conn
             .reply()
@@ -207,7 +207,7 @@ fn keeps_body_on_pressure() {
             );
         }
         assert_eq!(
-            body.segment(0).expect("returned body segment").as_ptr(),
+            body.front().expect("returned body segment").as_ptr(),
             pointer
         );
         for expected in if critical { &[3, 7][..] } else { &[0][..] } {
@@ -233,7 +233,7 @@ fn keeps_body_on_pressure() {
             "retry preserves the single physical owner"
         );
         if let WritePayload::Retained(body) = payload {
-            assert_eq!(body.as_slice().as_ptr(), pointer);
+            assert_eq!(body.front().map(<[u8]>::as_ptr), Some(pointer));
         }
     }
 }
@@ -246,7 +246,7 @@ fn static_owner_is_free() {
     let mut conn = Setup::new(2, 1024, 2)
         .try_build()
         .expect("egress configuration");
-    let body = o3::buffer::segments::Shape::from(resident::Shared::from(BODY.as_slice()));
+    let body = Source::from(resident::Shared::from(BODY.as_slice()));
     assert!(
         conn.reply().send(stream, body, Boundary::More).is_ok(),
         "static owner fits write budget",
@@ -266,7 +266,7 @@ fn static_owner_is_free() {
         "static DATA preserves its retained owner"
     );
     if let WritePayload::Retained(payload) = payload {
-        assert_eq!(payload.as_slice(), BODY);
+        assert_eq!(payload.contiguous(), Some(BODY.as_slice()));
     }
 }
 

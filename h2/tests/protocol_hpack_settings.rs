@@ -8,7 +8,7 @@ use common::{
 };
 use o3::{
     base::cell::region,
-    buffer::{hold::scope, resident, storage},
+    buffer::{resident, storage},
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
@@ -153,7 +153,7 @@ fn ack_requires_update() {
         let mut consumed = 0;
         server
             .ingress()
-            .borrow_scope(&scope::Input::new(&owner, &budget), &mut consumed)
+            .borrow_scope(&owner, &budget, &mut consumed)
             .expect("acknowledgement");
         assert_eq!(consumed, ack.len());
         let mut encoder = Encoder::try_new(4096).expect("encoder");

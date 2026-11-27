@@ -1,4 +1,4 @@
-use common::client::assert_shutdown;
+use common::client::Shutdown;
 use common::client::runtime::peer;
 use dope_test::harness::{
     peer::{AcceptScript, TcpAcceptor},
@@ -86,7 +86,7 @@ fn observed_reconnect_keeps_commitment() {
                             ))
                         ) if errno.is_refused()));
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("client shutdown");
@@ -183,7 +183,7 @@ fn stream_failure_commits() {
                                 .expect("fixed response stream");
                             retry::assert_invalid_head(&mut app.app, response);
                         },
-                        assert_shutdown,
+                        &mut Shutdown,
                         |cause| panic!("{cause:?}"),
                     )
                     .expect("fixed stream failure shutdown"),
@@ -199,7 +199,7 @@ fn stream_failure_commits() {
                                 .expect("on-demand response stream");
                             retry::assert_invalid_head(&mut app.app, response);
                         },
-                        assert_shutdown,
+                        &mut Shutdown,
                         |cause| panic!("{cause:?}"),
                     )
                     .expect("on-demand stream failure shutdown"),

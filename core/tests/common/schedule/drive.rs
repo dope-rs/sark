@@ -17,11 +17,19 @@ pub struct Driver {
     pub probes: usize,
 }
 
-impl schedule::Driver<usize> for Driver {
-    type Key = key::Handle;
-    type Block = Block;
-    type Permit = NonZero<usize>;
+impl Driver {
 
+    pub fn drive(
+        &mut self, run: &mut schedule::Runtime<key::Handle, usize, Block>,
+    ) -> schedule::Report {
+        let mut round = run.round::<false>();
+        while let Some((entry, advance)) = round.next() {
+            let Some(permit) = self.permit() else { break; };
+            let class = advance.class();
+            advance.record(self.turn(permit, entry, class));
+        }
+        round.finish().1
+    }
     fn permit(&mut self) -> Option<NonZero<usize>> {
         self.probes += 1;
         self.remaining = self.remaining.checked_sub(1)?;
@@ -31,7 +39,7 @@ impl schedule::Driver<usize> for Driver {
     fn turn(
         &mut self,
         permit: NonZero<usize>,
-        mut slot: schedule::Entry<'_, Self::Key, usize>,
+        mut slot: schedule::Entry<'_, key::Handle, usize>,
         class: schedule::WorkClass,
     ) -> schedule::ControlTurn<Block> {
         match class {

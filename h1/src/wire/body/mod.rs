@@ -1,20 +1,16 @@
 pub mod chunked;
 pub mod fixed;
-pub mod ingress;
-mod shape;
 
-use sark_core::body::admit::Length;
+use sark_core::body::{Codec, admit::Length, ingress};
 
-pub use sark_core::body::Fragments;
-
-pub enum Payload<'frame, 'd> {
+pub enum Payload<'ranges, 'pages, 'd, C: Codec<'d>> {
     Inline(usize),
-    Chunked(chunked::Borrowed<'frame>),
-    Streamed(ingress::Finished<'frame, 'd>),
+    Chunked(chunked::Borrowed<'ranges>),
+    Streamed(ingress::Finished<'pages, 'd, C::Buffer>),
     Discarded(usize),
 }
 
-impl Payload<'_, '_> {
+impl<'d, C: Codec<'d>> Payload<'_, '_, 'd, C> {
     pub fn len(&self) -> usize {
         match self {
             Self::Inline(len) | Self::Discarded(len) => *len,
@@ -32,6 +28,6 @@ impl Payload<'_, '_> {
 }
 
 const _: () = {
-    assert!(size_of::<Payload<'static, 'static>>() == 2 * size_of::<usize>());
-    assert!(!core::mem::needs_drop::<Payload<'static, 'static>>());
+    assert!(size_of::<Payload<'static, 'static, 'static, sark_core::body::Segmented>>() == 2 * size_of::<usize>());
+    assert!(!core::mem::needs_drop::<Payload<'static, 'static, 'static, sark_core::body::Segmented>>());
 };

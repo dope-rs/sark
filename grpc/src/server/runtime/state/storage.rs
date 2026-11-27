@@ -5,9 +5,9 @@ use sark_h2::server::app::Capacity;
 use crate::server::config::Limits;
 use super::{Error, Store, Timing};
 
-pub(in crate::server) mod raw;
+pub mod raw;
 
-pub(in crate::server) trait Storage<'r, 'd, T, P: Timing<'d>>: Sized {
+pub trait Storage<'r, 'd, T, P: Timing<'d>>: private::Sealed + Sized {
     fn try_new(limits: &Limits, capacity: Capacity, buffered: bool) -> Result<Self, Error>;
 
     fn get(&self) -> Option<&Store<'r, 'd, T, P>>;
@@ -61,4 +61,11 @@ impl<'r, 'd, T, P: Timing<'d>> Storage<'r, 'd, T, P> for raw::Lazy<Store<'r, 'd,
     fn insert(&mut self, value: Store<'r, 'd, T, P>) -> &mut Store<'r, 'd, T, P> {
         raw::Lazy::insert(self, value)
     }
+}
+
+mod private {
+    pub trait Sealed {}
+    impl<T, P: crate::server::service::timers::Policy> Sealed for super::Store<'_, '_, T, P> {}
+    impl<T, P: crate::server::service::timers::Policy> Sealed
+        for super::raw::Lazy<super::Store<'_, '_, T, P>> {}
 }

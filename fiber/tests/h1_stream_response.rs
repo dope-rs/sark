@@ -15,7 +15,7 @@ use common::{
 };
 use dope::{
     manifold::network::wire::{self, domain},
-    runtime::{executor::{self, Build as _, session}, random::HashState, topology::lending},
+    core::{executor::{self, Build as _, session}, topology::lending}, runtime::{random::HashState},
     core::driver::life::{creation::Attempt, domain::Teardown},
     manifold::{network::listener as native, timing::interval::Interval},
 };
@@ -184,7 +184,7 @@ fn late_failure_closes() {
         pair.check(
             |context, listener| {
                 let cause = String::from("read-failed");
-                let trace = Rc::new(common::route::body::Trace::default());
+                let trace = Rc::new(common::chunks::Trace::default());
                 let state = Failure { cause: &cause, trace: Rc::clone(&trace) };
                 let diagnostics = Cell::new(None);
                 let events = Cell::new(Vec::new());
@@ -231,7 +231,7 @@ fn late_failure_closes() {
                             })
                             .expect("session").as_ref().expect("drive");
                     })),
-                    server::reporting(&mut reports),
+                    &mut reports,
                 );
                 result.as_ref().map_err(|error| error.cause()).expect("retirement");
                 assert!(reports.events().expect("reclaimed resources").is_empty());

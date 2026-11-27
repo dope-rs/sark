@@ -7,7 +7,7 @@ use sark_core::{
     decode,
     manifold::{
         schedule,
-        server::{self, drain, timing},
+        server::{drain, timing},
     },
 };
 use sark_http::field::metadata::section::{
@@ -90,7 +90,6 @@ where
     R: decode::Decode<'d, Egress: 'd>,
 {
     type State = ();
-    type Selection = ();
     type Timing = timing::On;
     type Build = Infallible;
 
@@ -102,24 +101,21 @@ where
         &mut self,
         _: &mut (),
         carrier: &mut Connection<'d, Self, E>,
-        turn: &mut app::Turn<'_, '_, '_, 'd, O>,
+        turn: &mut app::Turn<'_, '_, 'd, O>,
         _: schedule::Egress,
         http: &mut H,
         report: &mut P,
     ) -> Result<drain::Progress, app::Error<Self::Failure>> {
         let mut drain = drain::Events::new(turn.work());
-        while http.next(carrier, &mut drain, None, report)
+        while let Some((event, _)) = http.next::<(), _>(carrier, &mut drain, None, report)
             .map_err(app::Error::Connection)?
-            .is_some()
-        {}
+        {
+            http.event(carrier, event, report).map_err(app::Error::Connection)?;
+        }
         Ok(drain.finish())
     }
 
     fn close(&mut self, _: &mut (), _: &mut Connection<'d, Self, E>, _: O) {}
-
-    fn selected(_: Option<&()>, _: &server::Event<Connection<'d, Self, E>>) -> bool {
-        false
-    }
 
     fn wake(_: &mut (), _: schedule::Wake<crate::stream::Key>) -> bool {
         false

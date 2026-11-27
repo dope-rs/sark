@@ -1,3 +1,4 @@
+use std::{ops::ControlFlow, task::Poll};
 use std::num::NonZero;
 pub mod common;
 
@@ -8,7 +9,7 @@ use common::{
 use dope_test::alloc::Tracker;
 use sark_json::{
     Error, parsing,
-    segment::{Decoder, Progress},
+    segment::{Decoder},
 };
 
 #[global_allocator]
@@ -19,8 +20,8 @@ fn scalar_has_no_raw_owner() {
     let mut decoder = Decoder::<RawField>::new(br#"{"value":123}"#.try_split(9).expect("segments"))
         .expect("decoder");
     assert!(matches!(
-        decoder.poll(NonZero::<usize>::MAX),
-        Progress::Failed(parsing::Error::Parse(Error::Invalid))
+        decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())),
+        Poll::Ready(Err(parsing::Error::Parse(Error::Invalid)))
     ));
 }
 
@@ -31,8 +32,8 @@ fn segments_raw_owner() {
             br#"{"value":[1,2,3]}"#.try_split(11).expect("segments"),
         )
         .expect("decoder");
-        match decoder.poll(NonZero::<usize>::MAX) {
-            Progress::Ready(value) => value,
+        match decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())) {
+            Poll::Ready(Ok(ControlFlow::Break(((), value)))) => value,
             _ => panic!("raw owner"),
         }
     };
@@ -46,9 +47,9 @@ fn split_budget() {
             .expect("decoder");
     let (value, (allocs, _)) = Tracker::usage(|| {
         loop {
-            match decoder.poll(NonZero::<usize>::MIN) {
-                Progress::Pending => {}
-                Progress::Ready(value) => break Some(value),
+            match decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())) {
+                Poll::Pending => {}
+                Poll::Ready(Ok(ControlFlow::Break(((), value)))) => break Some(value),
                 _ => break None,
             }
         }
@@ -61,7 +62,7 @@ fn split_budget() {
 fn projection_capacity() {
     let mut decoder = Decoder::<Projected>::new(br#"{"value":{}}"#.try_split(9).expect("segments"))
         .expect("decoder");
-    let (result, (allocs, _)) = Tracker::usage(|| decoder.poll(NonZero::<usize>::MAX));
-    assert!(matches!(result, Progress::Ready(_)));
+    let (result, (allocs, _)) = Tracker::usage(|| decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())));
+    assert!(matches!(result, Poll::Ready(Ok(ControlFlow::Break(((), _))))));
     assert_eq!(allocs, 1);
 }

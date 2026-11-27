@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use dope::runtime::executor;
+use dope::core::executor;
 use dope_test::fibers;
 use o3::alloc::VecExt;
 use sark_core::manifold::stream::Boundary;
@@ -22,9 +22,9 @@ use crate::common::grpc::{
     wire::{Failure, transfer},
 };
 
-pub struct Peer {
+pub struct Peer<'d> {
     pub socket: TcpStream,
-    pub client: Connection<ClientRole>,
+    pub client: Connection<'d, ClientRole>,
     input: [u8; 4096],
 }
 
@@ -40,9 +40,11 @@ impl<'a, A> Live<'a, A> {
     }
 }
 
-impl<'app, 'life, 'd, D, Q> Read for Live<'_, executor::session::App<'app, 'life, 'd, D, Q>>
+impl<'app, 'life, 'd, D, Report, Q> Read
+    for Live<'_, executor::session::App<'app, 'life, 'd, D, Report, Q>>
 where
     D: executor::raw::App<'d>,
+    Report: dope::core::io::Report,
     Q: executor::Startup,
 {
     fn read(&mut self, input: &mut [u8]) -> io::Result<usize> {
@@ -62,10 +64,10 @@ where
     }
 }
 
-impl Peer {
+impl<'d> Peer<'d> {
     pub fn try_server(
-        client: &mut session::Session<'_>,
-    ) -> Result<(Connection<ServerRole>, Vec<stream::Key>), Failure> {
+        client: &mut session::Session<'_, 'd>,
+    ) -> Result<(Connection<'d, ServerRole>, Vec<stream::Key>), Failure> {
         let mut server = Connection::<ServerRole>::try_new().map_err(Failure::Config)?;
         let request = client.outbound();
         let len = request.len();
@@ -82,7 +84,7 @@ impl Peer {
     }
 
     pub fn try_reset(
-        client: &mut session::Session<'_>,
+        client: &mut session::Session<'_, 'd>,
     ) -> Result<usize, Failure> {
         let (mut server, streams) = Self::try_server(client)?;
         let count = streams.len();

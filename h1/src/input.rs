@@ -64,7 +64,7 @@ impl<'a> Input<'a> {
     }
 
     pub(crate) fn try_head(self, len: NonZero<u32>) -> Result<storage::Shared, InputError> {
-        use crate::wire::body::ingress;
+        use sark_core::body::ingress;
 
         match self
             .try_get(0..len.get() as usize)

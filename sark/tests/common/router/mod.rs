@@ -22,8 +22,8 @@ pub struct ParamReq {
     pub payload: storage::Shared,
 }
 
-#[sark::handler(pub)]
-pub(crate) fn probe(req: EchoRequest) -> EchoResponse<'req> {
+#[sark::handler]
+pub fn probe(req: EchoRequest) -> EchoResponse<'req> {
     EchoResponse {
         status: Code::OK,
         body: req.payload,

@@ -5,10 +5,10 @@ use dope::{
         route::{Identity, KeyTag},
         schedule::ready::wake::{fanout, queue, table},
     },
-    runtime::client,
+    core::client,
 };
 use dope_fiber::{abi, context};
-use o3::{base::cell::region, buffer::resident, depot::queue::resident::Fixed};
+use o3::{base::cell::region, depot::queue::resident::Fixed};
 
 use crate::{
     client::{
@@ -81,7 +81,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 
         >,
     >
     where
-        T: Ticket<resident::Shared<'d>>,
+        T: Ticket<'d>,
         cancels::Key: From<T>,
         unary::Handle<'d, T>: Into<cancels::Call<'d>>,
     {
@@ -133,7 +133,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 
         metadata: &metadata::Metadata,
     ) -> Result<handle::Call<'app, 'life, 'd, P, call::request::Stream<'d, T>, ID>, error::Error>
     where
-        T: Ticket<resident::Shared<'d>>,
+        T: Ticket<'d>,
         cancels::Key: From<T>,
         call::request::Stream<'d, T>: Into<cancels::Call<'d>>,
     {
@@ -186,7 +186,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 
         message: &'a D::Encode,
     ) -> impl abi::Fiber<
         'd,
-        Output = Result<handle::Delivery<'app, 'd, P, D::Owned<resident::Shared<'d>>>, error::Error>,
+        Output = Result<handle::Delivery<'app, 'd, P, D::Owned<'d>>, error::Error>,
     > + 'a
     where
         'd: 'a,
@@ -218,7 +218,7 @@ struct Open<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, T> {
 impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, T> abi::Fiber<'d>
     for Open<'_, 'app, 'life, 'd, P, ID, T>
 where
-    T: Ticket<resident::Shared<'d>>,
+    T: Ticket<'d>,
     cancels::Key: From<T>,
     call::request::Stream<'d, T>: Into<cancels::Call<'d>>,
 {
@@ -261,7 +261,7 @@ impl<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec,
 impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec, C: BorrowMut<D>, T> abi::Fiber<'d>
     for Waiter<'_, 'app, 'life, 'd, P, ID, D, C, T>
 where
-    T: Ticket<resident::Shared<'d>>,
+    T: Ticket<'d>,
     cancels::Key: From<T>,
     unary::Handle<'d, T>: Into<cancels::Call<'d>>,
 {
@@ -272,7 +272,7 @@ where
         let this = this.project();
         let Some(handle) = this.handle.as_ref() else { return task::Poll::Pending; };
         let wake = context.as_ref().completion();
-        let mut driver = context.as_mut().driver();
+        let driver = context.as_mut().driver();
         let result = handle::poll_sender(handle.port, &wake, this.slot,
             handle.try_start::<T, D>(
                 driver.state_token(), this.path, *this.target, this.metadata,
@@ -302,7 +302,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> abi::Fiber<'d>
         let this = this.get_mut();
         let Some(handle) = this.handle else { return task::Poll::Pending; };
         let wake = context.as_ref().completion();
-        let mut driver = context.as_mut().driver();
+        let driver = context.as_mut().driver();
         let state = handle.port.shared.get_mut(driver.state_token());
         let result = if state.open().is_some() {
             Ok(())

@@ -42,6 +42,7 @@ impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Turn<'s, 'w, 'd, W> {
     pub(super) fn borrow<F: rules::Policy, E: event::Evidence>(
         &mut self,
         conn: &mut machine::Connection<
+            'd,
             crate::ServerRole,
             F,
             resident::Shared<'d>,
@@ -57,7 +58,7 @@ impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Turn<'s, 'w, 'd, W> {
         };
         loop {
             let mut consumed = 0;
-            let result = conn.ingress().borrow_scope(&head.input(), &mut consumed);
+            let result = conn.ingress().borrow_scope(head.input(), head.budget(), &mut consumed);
             let rest = match &result {
                 Ok(()) => head.finish(),
                 Err(error) if !error.is_pressure() => return ControlFlow::Continue(result),

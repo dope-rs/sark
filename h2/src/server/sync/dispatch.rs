@@ -1,30 +1,32 @@
 use std::convert::Infallible;
 
 use dope::core::driver::schedule::app;
-use o3::buffer::resident;
+use o3::{buffer::resident, mem::slot};
 use sark_core::{
-    decode::{self, request},
+    body::credit::{self, raw::Ledger, Loan},
+    decode,
     manifold::{
         schedule,
         server::{Connection as _, Event, drain::{self, Events, Progress}},
+        stream::Boundary,
     },
 };
 use sark_http::field::metadata::section::rules;
 
 use crate::{
-    conn::{event, machine},
+    conn::{self, event, machine},
     server::{
         self, app as semantic,
-        state::exchange::{Deferred, Routed},
-        sync::{Book, book::ingress},
+        sync::{Book, Input, InputSlot, InputVacant},
     },
+    stream,
 };
 
 type Connection<'d, R> = machine::Connection<
-    crate::ServerRole, <R as decode::Decode<'d>>::Plan, resident::Shared<'d>,
+    'd, crate::ServerRole, <R as decode::Decode<'d>>::Plan, resident::Shared<'d>,
     rules::RejectPush, event::Ignore,
 >;
-type Incoming<'d, R> = Event<Connection<'d, R>>;
+type Incoming<'d, R> = Event<'d, Connection<'d, R>>;
 
 pub trait Budget {
     type Permit;
@@ -41,13 +43,57 @@ impl<'work, 'd> Budget for app::Work<'work, 'd> {
     fn permit(&mut self) -> Option<Self::Permit> { app::Work::permit(*self) }
 }
 
-pub trait Dispatch<'d, S = <<Self as decode::Decode<'d>>::Head as request::Head<'d>>::Start>:
-    decode::Decode<'d, Prepared: request::Synchronous<'d>, Egress: 'd> + Sized
+pub trait Dispatch<'d>: decode::Decode<'d, Egress: 'd> + Sized
 {
+    type Incoming: decode::incoming::Incoming;
+
+    fn begin<O: credit::Origin, C: Copy, P: semantic::Diagnostic<Infallible, C>>(
+        &self,
+        head: Self::Head,
+        input: Loan<slot::Occupied<'_, Option<InputVacant<'_, 'd, Self>>>, O>,
+        ledger: &mut Ledger<'_, O>,
+        native: &mut Input<'_, 'd, Self, O>,
+        key: stream::Key,
+        boundary: Boundary,
+        owner: C,
+        report: &mut P,
+    );
+
+    fn push<O: credit::Origin, C: Copy, P: semantic::Diagnostic<Infallible, C>>(
+        &self,
+        input: Loan<slot::Occupied<'_, InputSlot<'_, 'd, Self>>, O>,
+        ledger: &mut Ledger<'_, O>,
+        native: &mut Input<'_, 'd, Self, O>,
+        data: event::DataPayload<'d>,
+        boundary: Boundary,
+        owner: C,
+        report: &mut P,
+    );
+
+    fn finish<O: credit::Origin, C: Copy, P: semantic::Diagnostic<Infallible, C>>(
+        &self,
+        input: Loan<slot::Occupied<'_, InputSlot<'_, 'd, Self>>, O>,
+        ledger: &mut Ledger<'_, O>,
+        native: &mut Input<'_, 'd, Self, O>,
+        owner: C,
+        report: &mut P,
+    );
+
+    fn respond<O: credit::Origin, C: Copy, P: semantic::Diagnostic<Infallible, C>>(
+        &self,
+        input: Loan<slot::Occupied<'_, InputSlot<'_, 'd, Self>>, O>,
+        ledger: &mut Ledger<'_, O>,
+        native: &mut Input<'_, 'd, Self, O>,
+        owner: C,
+        report: &mut P,
+    ) -> schedule::ControlTurn<conn::DataBlock>;
+
     fn event<O: Copy, P: semantic::Diagnostic<Infallible, O>>(
         &self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>,
         limits: server::Config, event: Incoming<'d, Self>, owner: O, report: &mut P,
-    );
+    ) {
+        book.event(self, conn, limits, event, owner, report);
+    }
 
     fn events(
         &self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>,
@@ -84,29 +130,6 @@ pub trait Dispatch<'d, S = <<Self as decode::Decode<'d>>::Head as request::Head<
             );
         }
         progress
-    }
-
-    fn pump<const ROUND: bool, B: Budget, O: Copy, P: semantic::Diagnostic<Infallible, O>>(
-        &self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>,
-        limits: server::Config, egress: schedule::Egress, budget: B, owner: O, report: &mut P,
-    ) -> schedule::Report;
-
-    fn clear(&self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>);
-}
-
-impl<'d, R, S> Dispatch<'d, S> for R
-where
-    R: decode::Decode<'d, Egress: 'd>,
-    R::Head: request::Head<'d, Start = S>,
-    R::Prepared: request::Synchronous<'d>,
-    S: ingress::head::Begin<'d, R>,
-    <S as request::Selection>::Deferred<Routed<'d, R>>: Deferred<'d, R>,
-{
-    fn event<O: Copy, P: semantic::Diagnostic<Infallible, O>>(
-        &self, book: &mut Book<'d, Self>, conn: &mut Connection<'d, Self>,
-        limits: server::Config, event: Incoming<'d, Self>, owner: O, report: &mut P,
-    ) {
-        ingress::Ingress::new(book, conn).event(self, limits, event, owner, report);
     }
 
     fn pump<const ROUND: bool, B: Budget, O: Copy, P: semantic::Diagnostic<Infallible, O>>(

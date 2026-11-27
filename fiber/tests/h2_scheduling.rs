@@ -15,10 +15,9 @@ use common::{
 };
 use dope::core::driver::route::KeyTag;
 use dope::core::io::socket::Listener;
-use dope::manifold::app::Host;
 use dope::manifold::timing;
 use dope::manifold::network::wire;
-use dope::runtime::executor::session;
+use dope::core::executor::session;
 use dope::core::driver::settings::claim::Needs;
 use dope_test::scope::{Driver, Run};
 use dope_fiber::{
@@ -144,11 +143,11 @@ fn close_cancels_once() {
                         dope::manifold::network::listener::Domain::for_listener(ROUTE));
                     let prepared = plan.tasks(2)
                     .observe(Log(&facts, diagnose))
-                    .prepare_in(wire, hash, &mut session.driver()).expect("install");
+                    .prepare_in::<wire::Identity, _, _, _, _>(wire, hash, &mut session.driver()).expect("install");
                 
                                    let prepared = prepared.try_configure(timers::Disabled, sark_h2::server::task::service::Native::new())
                                        .expect("H2 protocol and retention");
-                                   let router = H2TaskApp::try_multiplexed::<wire::Identity, KeyTag<ROUTE>, _>(
+                                   let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
                         brand,
                         &server.state,
                         sark_fiber::Config::new(2), prepared.binding(session.driver().driver_ref())).expect("H2 application");
@@ -157,7 +156,7 @@ fn close_cancels_once() {
                         session
                             .with_quiesce(
                                 &mut done,
-                                Host::new(listener),
+                                listener,
                                 Duration::from_secs(3),
                                 |mut app| {
                                     let (mut socket, mut client) = Peer::connect(address);
@@ -285,7 +284,7 @@ fn close_cancels_once() {
                 };
             })
         }),
-            |event| reports.push(event),
+            &mut reports,
             |result| {
                             result
                                 .as_ref()
@@ -327,9 +326,9 @@ fn burst_wakes_siblings() {
                     dope::manifold::network::listener::Domain::for_listener(ROUTE));
                 let prepared = plan.tasks(TASKS)
                 .observe(Log(&facts, diagnose))
-                .prepare_in(wire, hash, &mut session.driver()).expect("H2 storage");
+                .prepare_in::<wire::Identity, _, _, _, _>(wire, hash, &mut session.driver()).expect("H2 storage");
                 let prepared = prepared.try_configure(timers::Disabled, sark_h2::server::task::service::Native::new()).expect("H2 protocol and retention");
-                let router = H2TaskApp::try_multiplexed::<wire::Identity, KeyTag<ROUTE>, _>(
+                let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
                 brand,
                 &server.state,
                 sark_fiber::Config::new(TASKS), prepared.binding(session.driver().driver_ref())).expect("H2 application");
@@ -340,7 +339,7 @@ fn burst_wakes_siblings() {
                     session
                         .with_at_for(
                             &mut done,
-                            Host::new(listener),
+                            listener,
                             start,
                             Duration::from_secs(3),
                             |mut app| {
@@ -426,7 +425,7 @@ fn burst_wakes_siblings() {
             };
         })
     }),
-        |event| reports.push(event),
+        &mut reports,
         |result| {
                     result
                         .as_ref()
@@ -482,9 +481,9 @@ fn renewals_precede_ready_tasks() {
                     dope::manifold::network::listener::Domain::for_listener(ROUTE));
                 let prepared = plan.tasks(1)
                 .observe(Log(&facts, diagnose))
-                .prepare_in(wire, hash, &mut session.driver()).expect("H2 storage");
+                .prepare_in::<wire::Identity, _, _, _, _>(wire, hash, &mut session.driver()).expect("H2 storage");
                 let prepared = prepared.try_configure(timer, sark_h2::server::task::service::Native::new()).expect("H2 protocol and retention");
-                let router = H2TaskApp::try_multiplexed::<wire::Identity, KeyTag<ROUTE>, _>(
+                let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
                 brand,
                 &server.state,
                 sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
@@ -495,7 +494,7 @@ fn renewals_precede_ready_tasks() {
                     session
                         .with_at_for(
                             &mut done,
-                            Host::new(listener),
+                            listener,
                             start,
                             Duration::from_secs(3),
                             |mut app| {
@@ -679,7 +678,7 @@ fn renewals_precede_ready_tasks() {
             };
         })
     }),
-        |event| reports.push(event),
+        &mut reports,
         |result| {
                     result
                         .as_ref()

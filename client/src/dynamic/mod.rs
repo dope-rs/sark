@@ -8,7 +8,7 @@ use dope::manifold::client::session::app::State;
 use dope::manifold::timing;
 use dope::net::tcp;
 use dope::manifold::network::wire;
-use dope::runtime::client;
+use dope::core::client;
 
 use crate::session as conn;
 
@@ -30,11 +30,12 @@ type Machine<'s, 'd, ID, Port> = engine::Machine<
 >;
 
 #[pin_project::pin_project]
-#[derive(dope_gen::Forward)]
+#[derive(dope_gen::Application)]
+#[dispatcher(driver = 'd)]
 #[repr(transparent)]
 pub struct Connector<'s, 'd, ID: Identity = KeyTag<0>> {
     #[pin]
-    #[forward('d)]
+    #[app]
     pub(in crate::dynamic) engine:
         Machine<'s, 'd, ID, channel::Port<'d, ID>>,
 }

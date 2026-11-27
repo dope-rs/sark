@@ -4,11 +4,9 @@ use std::{marker, mem, num::NonZero};
 use dope::core::driver::settings::{self, claim, errors};
 use o3::depot::capacity::Count;
 
-mod direct;
 mod error;
 mod limit;
 
-pub use direct::Direct;
 pub use error::Error;
 pub use limit::Limit;
 

@@ -11,11 +11,11 @@ use dope::core::driver::settings::claim::Needs;
 use dope::manifold;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::network::wire::domain;
-use dope::runtime::executor;
-use dope::runtime::executor::Build as _;
-use dope::runtime::executor::session::Completion;
+use dope::core::executor;
+use dope::core::executor::Build as _;
+use dope::core::executor::session::Completion;
 use dope::runtime::random::HashState;
-use dope::runtime::topology::lending;
+use dope::core::topology::lending;
 use dope_test::{harness::server::Pair, reclaim::Reports};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{

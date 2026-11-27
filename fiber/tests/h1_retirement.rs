@@ -22,8 +22,8 @@ use common::{
 use dope::core::io::socket::Listener;
 use dope::manifold::network::{wire, listener as native};
 use dope::manifold::network::wire::domain;
-use dope::runtime::executor;
-use dope::runtime::executor::{Build as _, session};
+use dope::core::executor;
+use dope::core::executor::{Build as _, session};
 use dope::runtime::random::HashState;
 use dope::core::driver::life::creation::Attempt;
 use dope::core::driver::life::domain::Teardown;
@@ -106,7 +106,7 @@ fn retires_body() {
             }).expect("runtime");
             assert!(watch.error().is_none(), "listener accept");
         }),
-        server::reporting(&mut reports),
+        &mut reports,
     );
     result.as_ref().map_err(|error| error.cause()).expect("server teardown");
     assert!(
@@ -202,7 +202,7 @@ fn completes_in_order() {
                 listener,
                 &state,
                 Probe(&log, &audits, diagnose_h1),
-                server::reporting(&mut reports),
+                &mut reports,
                 |cause| panic!("server: {cause:?}"),
             )
             .map(|()| {
@@ -297,7 +297,7 @@ fn deadline_after_eof() {
             }).expect("runtime");
             assert!(watch.error().is_none(), "listener accept");
         })),
-        server::reporting(&mut reports),
+        &mut reports,
     );
     result.as_ref().map_err(|error| error.cause()).expect("server teardown");
     assert!(
@@ -353,7 +353,7 @@ fn resume_failure() {
                 listener,
                 &state,
                 Log(&log, &audits),
-                server::reporting(&mut reports),
+                &mut reports,
                 |cause| panic!("server: {cause:?}"),
             )
             .map(|()| {

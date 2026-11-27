@@ -1,10 +1,11 @@
-use std::{ num::NonZero};
+use std::{mem::MaybeUninit, num::NonZero, task::Poll};
 
 use dope::core::driver::{self, schedule::ready::task::owner};
 use dope_test::scope;
+use o3::{buffer::{resident, segments::Source}, mem::slot};
 use sark::{
     core::{
-        body::{self, Build, Step},
+        body::{self, Codec, Receiving, admit::Finished},
         request::raw::Parsed,
         route,
         route::raw::PathCapture,
@@ -12,7 +13,6 @@ use sark::{
     http::{
         h1::target::Target,
         o3::buffer::storage::Shared,
-        payload::owned::Segments,
         request,
         request::{Form, Layout},
     },
@@ -49,8 +49,10 @@ fn retained_metadata() {
         request::Target::from_span(Form::Path, path).expect("representable request target");
     let layout = Layout::new(target, Some(auth), Some(path));
     let mut reports = Vec::new();
-    scope::Driver::new(Default::default()).with_driver(
-        |driver| {
+    scope::Driver::new(Default::default()).run(
+        (),
+        scope::Run::new(|_, mut session| {
+            let driver = session.driver();
             let binding = driver::Binding::new(
                 driver.driver_ref().timer(),
                 owner::Capacity::new(NonZero::<u32>::MIN),
@@ -68,7 +70,8 @@ fn retained_metadata() {
                 .expect("body range");
             let head = Head::bind(request.project(0..hlen).expect("head range"), layout)
                 .expect("request layout");
-            let body = body::Body::try_new(track, Segments::from(tail)).expect("body admission");
+            let body = body::Body::try_new(track, Source::from(resident::Shared::from(tail)))
+                .expect("body admission");
             // SAFETY: this head retains the validated wire; ParamReq has no headers,
             // and its only capture is `item-42` at 6..13 within `/echo/item-42`.
             let parsed = unsafe {
@@ -78,20 +81,24 @@ fn retained_metadata() {
                     (),
                 )
             };
-            let req = parsed
-                .with_id(ids.try_next().expect("request id"))
-                .with_body(body);
-            let build =
-                <ParamReq as route::Own>::start_task(req).expect("retained request builder");
-            let step = Build::step(build, NonZero::<usize>::MAX);
-            let ready = if let Step::Ready { output, released } = step {
-                Some((output, released))
-            } else {
-                None
-            }
-            .expect("non-JSON request must be immediately ready");
-            assert!(ready.1.is_empty());
-            let req = ready.0.into_parts().1;
+            let head = <<ParamReq as route::Schema>::Head as
+                sark::core::request::raw::Read<ParamReq>>::project(parsed);
+            let mut storage = MaybeUninit::uninit();
+            let id = ids.try_next().expect("request id");
+            let fields = <ParamReq as route::Own>::fields(head, id)
+                .expect("retained request fields");
+            let mut body = Receiving::<<ParamReq as route::Own>::Codec<'_>, Finished, ()>::buffered(
+                slot::Vacant::new(&mut storage),
+                <<ParamReq as route::Own>::Codec<'_> as Codec<'_>>::context(id),
+                body,
+            ).expect("retained request body");
+            let part = match body.get_mut().poll_finished(NonZero::<usize>::MAX) {
+                Poll::Ready(output) => Some(output),
+                Poll::Pending => None,
+            }.expect("non-JSON request must be immediately ready")
+                .expect("retained body conversion");
+            let output = Receiving::finish_buffered(body, part);
+            let req = <ParamReq as route::Own>::finish(fields, output, blen, id);
 
             assert_eq!(req.id.as_slice(), b"item-42");
             assert_eq!(req.payload.as_slice(), b"borrowed-body");
@@ -100,7 +107,7 @@ fn retained_metadata() {
                 ptr.wrapping_add(path.start() + 6)
             );
             assert_eq!(req.payload.as_slice().as_ptr(), ptr.wrapping_add(hlen));
-        },
+        }),
         |event| reports.push(event),
         |result| {
             result

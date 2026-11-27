@@ -104,7 +104,7 @@ impl<P: rules::Policy, A: rules::Push> Credit<'_, '_, P, A> {
         {
             self.conn
                 .streams
-                .receive(id, &self.conn.ingress.segments, Some(token))?;
+                .receive(&self.conn.ingress.segments, id, Some(token))?;
         }
         let discarded = Credit::new(self.conn).clear(id, true)?;
         if self.conn.streams.rejected(id) {

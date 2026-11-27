@@ -5,10 +5,14 @@ use dope::manifold;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::network::wire::domain;
 use dope::runtime::random::HashState;
-use dope::runtime::topology::lending;
+use dope::core::topology::lending;
 pub mod common;
 
-use std::{convert::Infallible, time::Duration};
+use sark_grpc::server::runtime::run::Application;
+
+use common::grpc::settings::Error as ServeError;
+
+use std::{time::Duration};
 
 use common::{
     codec::Bytes,
@@ -25,7 +29,7 @@ use dope::{
         driver::route::{FrameworkTag, Tag, kind},
         io::socket::Listener,
     },
-    runtime::executor::session,
+    core::executor::session,
 };
 use o3::base::Either;
 use dope_test::{
@@ -40,9 +44,8 @@ use dope_test::{
 use sark_grpc::{
     Code,
     server::{
-        Bank, Plan,
+        Bank,
         config::{Limits, Output},
-        mode,
     },
 };
 
@@ -54,19 +57,20 @@ fn impossible_capacity() {
     let settings = Settings::new(pair.addr(), limits);
     pair.run(
         move |context, listener| {
-            let retired = settings
-                .try_serve_on(
-                    Capacity::default(),
-                    context,
-                    listener,
-                    |cause| panic!("{cause:?}"),
-                )
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_serve_on(
+                Application::new(Capacity::default(), &bank),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("server bank");
             assert!(
                 retired.is_empty(),
                 "unexpected server retirement: {retired:?}"
             );
-            Ok::<_, Infallible>(())
+            Ok::<_, ServeError>(())
         },
         |address| {
             let reply = Reply::try_exchange(address, b"/capacity/ready", &[], false)
@@ -92,20 +96,21 @@ fn failed_response_stops() {
             move |context, listener| {
                 let output = LocalGate::new();
                 let output = output.handle();
-                let retired = settings
-                    .try_serve_on(
-                        Failed(output),
-                        context,
-                        listener,
-                        |cause| panic!("{cause:?}"),
-                    )
+                let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                    .map_err(ServeError::Bank)?;
+                let retired = settings.try_serve_on(
+                    Application::new(Failed(output), &bank),
+                    context,
+                    listener,
+                    |cause| panic!("{cause:?}"),
+                )
                     .expect("server bank");
                 assert!(
                     retired.is_empty(),
                     "unexpected server retirement: {retired:?}"
                 );
                 assert_eq!(output.hits(), u32::from(live));
-                Ok::<_, Infallible>(())
+                Ok::<_, ServeError>(())
             },
             |address| {
                 if live {
@@ -158,7 +163,7 @@ fn released_waiters() {
             };
             let bank =
                 Bank::try_new(settings.connections.count(), settings.limits).expect("server bank");
-            let recipe = Plan::new(handler, &bank, mode::Direct);
+            let recipe = Application::new(handler, &bank);
             let plan = settings.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
             let layout = Needs::from_tree(&plan)
                 .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
@@ -169,7 +174,7 @@ fn released_waiters() {
                 (),
                 dope_test::scope::Run::new(|_, mut session| {
                     let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
-                    let app = recipe.build::<wire::Identity, KeyTag<0>>(protocol)
+                    let app = sark_h2::server::runtime::app::App::<KeyTag<0>, _, wire::Identity>::new(recipe, protocol, listener::handler::failures::Close)
                         .map_err(manifold::BuildError::Factory).map_err(lending::Error::Build)?;
                     let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
                     let prepared = install.prepare(hash, &mut session.driver())

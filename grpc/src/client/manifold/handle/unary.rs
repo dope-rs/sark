@@ -5,7 +5,7 @@ use dope::core::driver::{
     schedule::ready::wake::{self, table},
 };
 use dope_fiber::{abi, context};
-use o3::{base::cell::region, buffer::resident};
+use o3::base::cell::region;
 
 use crate::{
     Reason,
@@ -24,7 +24,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Unary<'app, 'life, '
         &mut self,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) -> Result<
-        Option<handle::Delivery<'app, 'd, P, receive::UnaryResult<resident::Shared<'d>>>>,
+        Option<handle::Delivery<'app, 'd, P, receive::UnaryResult<'d>>>,
         error::Error,
     > {
         let call = self.call.as_ref().ok_or_else(Self::consumed)?;
@@ -36,7 +36,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Unary<'app, 'life, '
     }
 
     pub fn recv_raw(&mut self) -> impl abi::Fiber<'d, Output = Result<
-        handle::Delivery<'app, 'd, P, receive::UnaryResult<resident::Shared<'d>>>,
+        handle::Delivery<'app, 'd, P, receive::UnaryResult<'d>>,
         error::Error,
     >> + '_ {
         Recv { call: Some(self), slot: table::Registration::new() }
@@ -49,7 +49,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Unary<'app, 'life, '
         lease: &mut table::Registration<'target, 'd>,
     ) -> task::Poll<
         Result<
-            handle::Delivery<'app, 'd, P, receive::UnaryResult<resident::Shared<'d>>>,
+            handle::Delivery<'app, 'd, P, receive::UnaryResult<'d>>,
             error::Error,
         >,
     >
@@ -82,14 +82,14 @@ struct Recv<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> {
 impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> abi::Fiber<'d>
     for Recv<'_, 'app, 'life, 'd, P, ID>
 {
-    type Output = Result<handle::Delivery<'app, 'd, P, receive::UnaryResult<resident::Shared<'d>>>, error::Error>;
+    type Output = Result<handle::Delivery<'app, 'd, P, receive::UnaryResult<'d>>, error::Error>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
         let (this, mut context) = call.into_parts();
         let this = this.get_mut();
         let Some(owner) = this.call.as_deref_mut() else { return task::Poll::Pending; };
         let wake = context.as_ref().completion();
-        let mut driver = context.as_mut().driver();
+        let driver = context.as_mut().driver();
         let result = owner.poll_with(driver.state_token(), &wake, &mut this.slot);
         if result.is_ready() {
             this.slot.clear();

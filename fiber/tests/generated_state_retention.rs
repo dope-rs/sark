@@ -8,12 +8,12 @@ use common::{
 };
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::domain;
-use dope::runtime::executor::session;
+use dope::core::executor::session;
 use dope_fiber::task::storage::scope::Brand;
 use dope::{
     core::driver::life::{creation::Attempt, domain::Teardown},
     manifold::{network::listener as native, timing::interval::Interval},
-    runtime::{executor::{self, Build as _}, random::HashState},
+    core::{executor::{self, Build as _}}, runtime::{random::HashState},
 };
 use dope_test::scope::Run;
 use dope_test::harness::server::Pair;
@@ -107,7 +107,7 @@ fn retains_scoped_body() {
                         assert_eq!(encoded.get(), 1);
                         assert_eq!(state.observed.get(), Some("independent"));
                     }),
-                    server::reporting(&mut reports),
+                    &mut reports,
                 );
                 result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
                 server::reclaimed(&reports);

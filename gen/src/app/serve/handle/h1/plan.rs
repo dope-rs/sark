@@ -37,11 +37,13 @@ pub(in crate::app::serve) struct H1Plan<'source, 'spec> {
 
 pub(in crate::app::serve) struct State {
     pub(super) name: syn::Ident,
+    pub(super) root: syn::Ident,
     pub(super) header: TokenStream,
     pub(super) tag: syn::Ident,
     pub(super) active: TokenStream,
     pub(in crate::app::serve) definition: TokenStream,
     pub(in crate::app::serve) ty: TokenStream,
+    pub(super) root_ty: TokenStream,
     pub(in crate::app::serve) bounds: TokenStream,
 }
 
@@ -61,27 +63,28 @@ impl State {
         let state = spec.state.ty();
         let environment = symbols.lifetime("env");
         let id = symbols.ident("__ID");
-        let name = format_ident!("__{}H1Request", spec.name);
+        let name = format_ident!("__{}H1State", spec.name);
+        let root = format_ident!("__{}H1Request", spec.name);
         let header = quote!(#h1::wire::head::Header);
         let tag = format_ident!("__{}H1Tag", spec.name);
         let active = quote!(#h1::session::Active);
-        let selected: Vec<_> = plan.entries.iter().enumerate()
-            .filter(|(index, _)| operations[*index] == *index).collect();
-        let bodies: Vec<_> = selected.iter().copied()
-            .filter(|(_, item)| !item.entry.upgrade && !item.empty_body()).collect();
-        let body_variants: Vec<_> = bodies.iter().map(|(index, _)| Self::body(*index)).collect();
-        let work_variants: Vec<_> = bodies.iter()
-            .filter(|(_, item)| matches!(item.mode, serve::Mode::Fiber { .. }))
-            .map(|(index, _)| Self::body(*index)).collect();
-        let body_test = if body_variants.is_empty() { quote!(false) } else {
-            quote!(matches!(self, #(Self::#body_variants { .. })|*))
-        };
-        let work_test = if work_variants.is_empty() { quote!(false) } else {
-            quote!(matches!(self, #(Self::#work_variants { work: Some(_), .. })|*))
-        };
+        let selected: Vec<_> = plan
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| operations[*index] == *index)
+            .collect();
+        let bodies: Vec<_> = selected
+            .iter()
+            .copied()
+            .filter(|(_, item)| !item.entry.upgrade && !item.empty_body())
+            .collect();
+        let mut input_variants = Vec::new();
+        let mut work_variants = Vec::new();
         let has_bodies = !bodies.is_empty();
-        let has_receivers = bodies.iter().any(|(_, item)|
-            matches!(item.mode, serve::Mode::Fiber { .. }));
+        let has_receivers = bodies
+            .iter()
+            .any(|(_, item)| matches!(item.mode, serve::Mode::Fiber { .. }));
         let mut bounds = Vec::new();
         let mut parameters = Vec::new();
         let mut arguments = Vec::new();
@@ -97,6 +100,7 @@ impl State {
         }
         let line = route::line_owner(paths);
         let cold = route::cold_type(paths, &header);
+        let mut body_tags = Vec::new();
         let mut variants = vec![
             quote!(Empty = 0,),
             quote!(Line { source: #line },),
@@ -109,8 +113,7 @@ impl State {
             let variant = Self::head(index);
             let parameter = format_ident!("__Header{index:04}");
             let request = item.entry.schema(paths, state, &environment);
-            let line_required = item.entry.upgrade || !item.entry.guards.is_empty();
-            let line = route::line_type(paths, &request, line_required);
+            let line = route::line_type(paths, &request, item.entry);
             let projection = route::projection(paths, &request, item.entry.upgrade);
             let storage = route::storage(paths, &request, &line, &projection);
             let admission = if item.entry.upgrade {
@@ -137,59 +140,112 @@ impl State {
             variants.push(quote!(#variant { header: #parameter },));
         }
         for (index, item) in bodies {
-            let variant = Self::body(index);
             let request = item.entry.schema(paths, state, &environment);
-            if let serve::Mode::Fiber { fiber, .. } = &item.mode {
-                if !matches!(fiber.body, crate::app::inputs::Body::Discarded) {
-                    bounds.push(quote! {
-                        <#request as #core::route::Own>::Receiver<'d>:
-                            #core::body::Push<'d, #core::o3::buffer::segments::Shape<
-                                #core::o3::buffer::resident::Shared<'d>
-                            >>,
-                    });
+            let fields = format_ident!("__Fields{index:04}");
+            let open = format_ident!("__Open{index:04}");
+            let fixed_open = format_ident!("__FixedOpen{index:04}");
+            let finished = format_ident!("__Finished{index:04}");
+            let ingress = format_ident!("__Ingress{index:04}");
+            let (fields_type, codec, account, request_id) = match &item.mode {
+                serve::Mode::Fiber { fiber, .. } => {
+                    if matches!(fiber.body, crate::app::inputs::Body::Segmented) {
+                        bounds.push(quote!(
+                            #request: #core::route::Own<Codec<'d> = #core::body::Segmented>,
+                        ));
+                    }
+                    let account = if matches!(fiber.body, crate::app::inputs::Body::Discarded) {
+                        bounds.push(quote!(#request: #core::route::Own<Codec<'d> = ()>,));
+                        quote!(())
+                    } else {
+                        quote!(#core::body::credit::raw::Account)
+                    };
+                    (
+                        quote!(<#request as #core::route::Own>::Fields<'d>),
+                        quote!(<#request as #core::route::Own>::Codec<'d>),
+                        account,
+                        quote!(__RequestId),
+                    )
                 }
-                let receiver = format_ident!("__Receiver{index:04}");
-                let mode = format_ident!("__Mode{index:04}");
-                parameters.push(quote!(#receiver));
-                parameters.push(quote!(#mode));
-                arguments.push(quote!(<#request as #core::route::Own>::Receiver<'d>));
-                arguments.push(quote!(<#request as #core::route::Own>::Mode));
-                variants.push(quote! {
-                    #variant {
-                        receiver: #receiver,
-                        account: #core::body::credit::raw::Account,
-                        response: #h1::wire::response::Context,
-                        exchange: __Exchange,
-                        id: __RequestId,
-                        work: ::core::option::Option<#mode>,
-                    },
-                });
+                _ => (
+                    quote!(<<#request as #core::route::Schema>::Head
+                            as #core::request::raw::Projection<#request>>::Data<
+                                #http::o3::buffer::storage::Shared>),
+                    quote!(<<#request as #core::route::Schema>::Body
+                            as #core::body::Policy>::Codec<'d>),
+                    quote!(()),
+                    quote!(()),
+                ),
+            };
+            parameters.push(quote!(#fields));
+            arguments.push(fields_type);
+            parameters.push(quote!(#open));
+            let amount = if matches!(item.mode, serve::Mode::Fiber { .. }) {
+                quote!(<#codec as #core::body::Codec<'d>>::Credit)
             } else {
-                let head = format_ident!("__BodyHead{index:04}");
-                let body = format_ident!("__Body{index:04}");
-                parameters.push(quote!(#head));
-                parameters.push(quote!(#body));
-                arguments.push(quote!(
-                    <<#request as #core::route::Schema>::Head
-                        as #core::request::raw::Projection<#request>>::Data<
-                            #core::o3::buffer::storage::Shared
-                        >
-                ));
-                arguments.push(quote!(
-                    <<#request as #core::route::Schema>::Body
-                        as #core::body::Policy>::State<'d>
-                ));
+                quote!(<#codec as #core::body::Codec<'d>>::Parts)
+            };
+            arguments.push(quote!(#core::body::Receiving<'d, #codec,
+                #core::body::admit::Open, #amount>));
+            parameters.push(quote!(#fixed_open));
+            arguments.push(quote!(#core::body::Receiving<'d, #codec,
+                #core::body::admit::Open, #amount, ::core::num::NonZero<usize>>));
+            parameters.push(quote!(#ingress));
+            arguments.push(quote!(#core::body::ingress::Ingress<'d,
+                <#codec as #core::body::Codec<'d>>::Buffer>));
+            let waits = Self::waits(item);
+            if waits.iter().any(|(_, finished, _)| *finished) {
+                parameters.push(quote!(#finished));
+                arguments.push(quote!(#core::body::Receiving<'d, #codec,
+                    #core::body::admit::Finished, #amount>));
+            }
+            for &(phase, closed, fixed) in waits {
+                let variant = format_ident!("{phase}{index:04}");
+                let body_tag = format_ident!("{tag}{phase}{index:04}");
+                let discriminant = syn::LitInt::new(&variants.len().to_string(), tag.span());
+                body_tags.push(quote!(const #body_tag: #tag = #discriminant;));
+                let body = if closed {
+                    &finished
+                } else if fixed {
+                    &fixed_open
+                } else {
+                    &open
+                };
+                let frame = if fixed {
+                    quote!(#h1::wire::body::fixed::Fixed)
+                } else {
+                    quote!(())
+                };
+                let ingress = (!closed).then(|| quote!(ingress: #ingress,));
+                if !closed {
+                    input_variants.push(variant.clone());
+                }
+                if phase != "InputFixed" && phase != "InputChunked" {
+                    work_variants.push(variant.clone());
+                }
                 variants.push(quote! {
                     #variant {
-                        head: #head,
+                        fields: #fields,
                         response: #h1::wire::response::Context,
-                        content_length: ::core::option::Option<usize>,
-                        body: #body,
                         exchange: __Exchange,
-                    },
+                        id: #request_id,
+                        account: #account,
+                        body: #body,
+                        #ingress
+                        frame: #frame,
+                    } = #body_tag,
                 });
             }
         }
+        let input_test = if input_variants.is_empty() {
+            quote!(false)
+        } else {
+            quote!(matches!(self.state, #(#name::#input_variants { .. })|*))
+        };
+        let work_test = if work_variants.is_empty() {
+            quote!(false)
+        } else {
+            quote!(matches!(self.state, #(#name::#work_variants { .. })|*))
+        };
         let maximum = variants.len() - 1;
         let repr = if u8::try_from(maximum).is_ok() {
             quote!(u8)
@@ -204,18 +260,34 @@ impl State {
         let arguments = (!arguments.is_empty()).then(|| quote!(<#(#arguments),*>));
         let definition = quote! {
             type #tag = #repr;
+            #(#body_tags)*
             #[repr(#repr)]
             pub enum #name #parameters {
                 #(#variants)*
             }
-            impl #parameters #h1::session::Request for #name #parameters {
-                fn has_body(&self) -> bool { #body_test }
+            pub struct #root #parameters {
+                ranges: #core::body::ingress::Ranges,
+                state: #name #parameters,
+            }
+            impl #parameters #h1::session::Request for #root #parameters {
+                fn has_input(&self) -> bool { #input_test }
                 fn has_work(&self) -> bool { #work_test }
             }
         };
         let ty = quote!(#name #arguments);
+        let root_ty = quote!(#root #arguments);
         let bounds = quote!(#(#bounds)*);
-        Self { name, header, tag, active, definition, ty, bounds }
+        Self {
+            name,
+            root,
+            header,
+            tag,
+            active,
+            definition,
+            ty,
+            root_ty,
+            bounds,
+        }
     }
 
     pub(super) fn value(
@@ -225,8 +297,7 @@ impl State {
         ty: &TokenStream,
         field: &syn::Ident,
     ) -> TokenStream {
-        let [request, request_tag, selected] =
-            names.locals(["request", "request_tag", "selected"]);
+        let [request, request_tag, selected] = names.locals(["request", "request_tag", "selected"]);
         let h1 = &paths.h1;
         let tag = &self.tag;
         quote! {
@@ -237,10 +308,7 @@ impl State {
         }
     }
 
-    pub(super) fn take(
-        names: &crate::types::Generics,
-        field: &syn::Ident,
-    ) -> TokenStream {
+    pub(super) fn take(names: &crate::types::Generics, field: &syn::Ident) -> TokenStream {
         let request_tag = names.local("request_tag");
         quote! {
             *#request_tag = 0;
@@ -248,10 +316,7 @@ impl State {
         }
     }
 
-    pub(super) fn drop(
-        names: &crate::types::Generics,
-        field: &syn::Ident,
-    ) -> TokenStream {
+    pub(super) fn drop(names: &crate::types::Generics, field: &syn::Ident) -> TokenStream {
         let request_tag = names.local("request_tag");
         quote! {
             *#request_tag = 0;
@@ -263,8 +328,25 @@ impl State {
         format_ident!("Head{index:04}")
     }
 
-    pub(super) fn body(index: usize) -> syn::Ident {
-        format_ident!("Body{index:04}")
+    pub(super) fn waits(
+        item: &serve::RouteSpec<'_, serve::Mode<'_>>,
+    ) -> &'static [(&'static str, bool, bool)] {
+        const WAITS: [(&str, bool, bool); 5] = [
+            ("InputFixed", false, true),
+            ("InputChunked", false, false),
+            ("Finish", true, false),
+            ("WorkFixed", false, true),
+            ("WorkChunked", false, false),
+        ];
+        let count = match &item.mode {
+            serve::Mode::Fiber { fiber, .. } => match fiber.body {
+                crate::app::inputs::Body::Json => 5,
+                crate::app::inputs::Body::Contiguous => 3,
+                _ => 2,
+            },
+            _ => 2,
+        };
+        &WAITS[..count]
     }
 }
 
@@ -305,8 +387,11 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
         } else {
             let driver = syn::Lifetime::new("'d", proc_macro2::Span::call_site());
             serve::handle::decode::egress(
-                paths, plan.spec, &plan.entries,
-                &plan.spec.state_generics.lifetime("env"), &driver,
+                paths,
+                plan.spec,
+                &plan.entries,
+                &plan.spec.state_generics.lifetime("env"),
+                &driver,
             )
         };
         let streaming = plan.entries.iter().any(serve::RouteSpec::streams_response);
@@ -324,20 +409,24 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
         }
     }
 
-    pub(in crate::app::serve) fn output(&self, paths: &Paths) -> TokenStream {
-        let core = &paths.core;
+    pub(in crate::app::serve) fn frame(&self, paths: &Paths) -> TokenStream {
         if self.streaming {
             let h1 = &paths.h1;
-            quote!(#core::o3::base::Either<
-                #core::manifold::Content<'d>, #h1::server::payload::Frame<'d>
-            >)
+            quote!(#h1::server::payload::Frame<'d>)
         } else {
-            quote!(#core::manifold::Content<'d>)
+            quote!(::core::convert::Infallible)
         }
+    }
+
+    pub(in crate::app::serve) fn output(&self, paths: &Paths) -> TokenStream {
+        let core = &paths.core;
+        let frame = self.frame(paths);
+        quote!(#core::manifold::Content<'d, #frame>)
     }
 
     pub(super) fn connection(&self, paths: &Paths, request: TokenStream) -> TokenStream {
         let h1 = &paths.h1;
+        let root = &self.state.root;
         let active = if self.streaming {
             let active = &self.state.active;
             quote!(#active::Idle)
@@ -347,9 +436,11 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
         quote! {
             #h1::session::Conn {
                 recv: ::core::default::Default::default(),
-                framing: ::core::default::Default::default(),
-                payload: ::core::default::Default::default(),
-                request: #request,
+                chunked: ::core::default::Default::default(),
+                request: #root {
+                    ranges: ::core::default::Default::default(),
+                    state: #request,
+                },
                 discard_remaining: 0,
                 active: #active,
                 session: ::core::default::Default::default(),
@@ -372,8 +463,9 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
     pub(super) fn heads(
         &self,
     ) -> impl Iterator<Item = (usize, &serve::RouteSpec<'spec, serve::Mode<'spec>>)> {
-        self.entries.iter().enumerate()
+        self.entries
+            .iter()
+            .enumerate()
             .filter(|(index, _)| self.operations[*index] == *index)
     }
-
 }

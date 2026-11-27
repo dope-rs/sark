@@ -19,8 +19,8 @@ pub(super) fn build<'source, 'spec>(
     let v_config = symbols.local("config");
     let v_tasks = symbols.local("tasks");
     let [l_env, g_brand] = symbols.lives(["env", "brand"]);
-    let [g_target, g_id, g_mode, g_store, g_stamp, g_wire] =
-        symbols.idents(["__C", "__ID", "__M", "__P", "__S", "__W"]);
+    let [g_id, g_mode, g_store, g_stamp, g_wire] =
+        symbols.idents(["__ID", "__M", "__P", "__S", "__W"]);
     let g_part = symbols.ident("__CORE");
     let ns_core = &paths.core;
     let ns_http = &paths.http;
@@ -43,7 +43,7 @@ pub(super) fn build<'source, 'spec>(
     let fibers = exec.fibers().len();
     let h1 = surface.is_some();
     let (_, makers) = exec.producers();
-    let slabs = &exec.slab_bounds;
+    let storage_bounds = spec.request_bounds(paths, tasks.iter().map(|task| task.route.entry));
     let makes: Vec<TokenStream> = exec
         .fibers()
         .iter()
@@ -60,7 +60,6 @@ pub(super) fn build<'source, 'spec>(
     let qflat = flat::build(paths, spec, exec, true);
     let dty = &dflat.ty;
     let qty = &qflat.ty;
-    let mode = &qflat.mode;
     let direct_quota = tasks
         .iter()
         .filter(|task| task.capacity().is_some())
@@ -112,7 +111,6 @@ pub(super) fn build<'source, 'spec>(
                     #dty,
                     #qty,
                     #g_id,
-                    #mode,
                 >,
         }
     };
@@ -184,9 +182,31 @@ pub(super) fn build<'source, 'spec>(
                 #ns_fiber::dope_fiber::task::storage::fixed::schedule::Id<#g_brand, 'd, __TASK_ID>;
         }
     };
+    let h2_task = format_ident!("{}H2Task", api);
+    let h2_task_def = (fibers != 0 && paths.h2().is_some()).then(|| quote! {
+        #[repr(transparent)]
+        #vis struct #h2_task<#g_brand, 'd, __TASK_ID: #ns_fiber::Identity> {
+            index: #ns_fiber::dope_fiber::task::storage::fixed::schedule::ready::Global,
+            brand: ::core::marker::PhantomData<
+                #ns_fiber::dope_fiber::task::storage::fixed::schedule::Id<#g_brand, 'd, __TASK_ID>,
+            >,
+        }
+        impl<#g_brand, 'd, __TASK_ID: #ns_fiber::Identity> #h2_task<#g_brand, 'd, __TASK_ID> {
+            fn new(id: #ns_fiber::dope_fiber::task::storage::fixed::schedule::Id<#g_brand, 'd, __TASK_ID>) -> Self {
+                Self { index: id.position(), brand: ::core::marker::PhantomData }
+            }
+        }
+    });
     let extras = match surface {
         Some(plan) => h1::extras(
-            paths, plan, source, exec, &core_id, &name, &ids_prep, &direct_fields,
+            paths,
+            plan,
+            source,
+            exec,
+            &core_id,
+            &name,
+            &ids_prep,
+            &direct_fields,
         ),
         None => h1::Extras::default(),
     };
@@ -212,29 +232,101 @@ pub(super) fn build<'source, 'spec>(
         }
     };
     let [f_time, f_life, f_state] = ["timer", "lifecycle", "state"].map(local);
-    let time_field = (fibers != 0).then(|| quote! {
-        #f_time: #ns_fiber::driver::schedule::clock::timer::Timer<'d>,
+    let time_field = (fibers != 0).then(|| {
+        quote! {
+            #f_time: #ns_fiber::driver::schedule::clock::timer::Timer<'d>,
+        }
     });
     let time_init = (fibers != 0).then(|| quote!(#f_time: #n_bind.timer(),));
     let [f_mark, f_core, f_stamp] = ["marker", "core", "stamp"].map(local);
     let v_state = generics.local("state");
     let ddefinition = &dflat.definition;
     let qdefinition = &qflat.definition;
-    let sources = exec.fibers().iter().map(|(task, fiber)| {
-        crate::app::spec::fiber_bound(paths, task.route(), state_ty, fiber.stream)
-    });
     let brand = (!tasks.is_empty())
         .then(|| quote!(#v_brand: #ns_fiber::dope_fiber::task::storage::scope::Brand<#g_brand>,));
+    let h3_id = symbols.ident("__H3_ID");
+    let mut protocols = Vec::new();
+    if let Some(h2) = paths.h2() {
+        protocols.push((
+            quote!(try_h2),
+            quote!(
+                #g_wire: #ns_fiber::dope::manifold::network::wire::Spec + #l_env,
+                #g_id: #ns_fiber::Identity + 'd,
+            ),
+            quote!(#g_id),
+            quote!(#g_wire),
+            quote!(#h2::server::Target<'d, #g_id>),
+            quote!(#h2::server::task::Application<'d, #g_id>),
+        ));
+    }
+    if let Some(h3) = paths.h3() {
+        protocols.push((
+            quote!(try_h3),
+            quote!(const #h3_id: ::core::primitive::u8,),
+            quote!(#ns_fiber::dope::core::driver::route::KeyTag<#h3_id>),
+            quote!(#ns_fiber::dope::manifold::network::wire::Identity),
+            quote!(#h3::manifold::server::Handle<'d, #h3_id>),
+            quote!(#h3::manifold::server::Application<'d, #h3_id>),
+        ));
+    }
+    let constructors =
+        protocols
+            .into_iter()
+            .map(|(method, native, id, wire, target, application)| {
+                quote! {
+                    #[inline(always)]
+                    #vis fn #method<
+                        #g_brand: #l_env,
+                        #l_env,
+                        #( #lives: #l_env, )*
+                        'd: #l_env,
+                        #( #decls, )*
+                        #native
+                    >(
+                        #brand
+                        #v_state: &#l_env #state_ty,
+                        #v_config: #ns_fiber::Config,
+                        #n_bind: #ns_fiber::dope::core::driver::Binding<'d>,
+                    ) -> ::core::result::Result<
+                        impl #application + #contract + #l_env,
+                        #ns_fiber::dope_fiber::task::storage::fixed::schedule::queue::PrepareError,
+                    >
+                    where
+                        #( #clauses, )* #( #routes )*
+                    {
+                        #schema
+                        #bind
+                        #ids_prep
+                        ::core::result::Result::Ok(#name {
+                            #f_core: #core_id {
+                                #core_i
+                                #queued_fields
+                                #time_init
+                                #f_state: #v_state,
+                                #f_mark: ::core::marker::PhantomData::<(
+                                    #id,
+                                    #wire,
+                                    #ns_fiber::manifold::runtime::Prepared<#target>,
+                                    fn(&#g_brand ()) -> &#g_brand (),
+                                )>,
+                            },
+                            #f_life: #ns_core::life::mode::Disabled,
+                            #f_stamp: (),
+                        })
+                    }
+                }
+            });
     let app = quote! {
         #defs
         #ddefinition
         #qdefinition
         #id_def
         #fdef
+        #h2_task_def
         #[#ns_fiber::pin_project::pin_project(!Unpin)]
         struct #core_id #core_def
         where
-            #( #clauses, )* #( #slabs )* #( #sources )*
+            #storage_bounds
         {
             #core_f
             #fields
@@ -258,51 +350,7 @@ pub(super) fn build<'source, 'spec>(
 
         impl #api {
             #methods
-
-            #[inline(always)]
-            #vis fn try_multiplexed<
-                #g_brand: #l_env,
-                #l_env,
-                #( #lives: #l_env, )*
-                'd: #l_env,
-                #( #decls, )*
-                #g_wire: #ns_fiber::dope::manifold::network::wire::Spec + #l_env,
-                #g_id: #ns_fiber::Identity + #l_env,
-                #g_target: #ns_core::manifold::task::Target + 'd,
-            >(
-                #brand
-                #v_state: &#l_env #state_ty,
-                #v_config: #ns_fiber::Config,
-                #n_bind: #ns_fiber::dope::core::driver::Binding<'d>,
-            ) -> ::core::result::Result<
-                impl #ns_core::manifold::task::app::Runtime<'d, Target = #g_target>
-                    + #contract
-                    + #l_env,
-                #ns_fiber::dope_fiber::task::storage::fixed::schedule::queue::PrepareError,
-            >
-            where
-                #( #clauses, )* #( #routes )*
-            {
-                #schema
-                #bind
-                #ids_prep
-                ::core::result::Result::Ok(#name {
-                    #f_core: #core_id {
-                        #core_i
-                        #queued_fields
-                        #time_init
-                        #f_state: #v_state,
-                        #f_mark: ::core::marker::PhantomData::<(
-                            #g_id,
-                            #g_wire,
-                            #ns_fiber::manifold::runtime::Prepared<#g_target>,
-                            fn(&#g_brand ()) -> &#g_brand (),
-                        )>,
-                    },
-                    #f_life: #ns_core::life::mode::Disabled,
-                    #f_stamp: (),
-                })
-            }
+            #( #constructors )*
         }
     };
     (app, dflat, qflat)

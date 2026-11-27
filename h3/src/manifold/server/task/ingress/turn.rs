@@ -1,18 +1,14 @@
+use core::ops::ControlFlow;
 use dope::core::driver::schedule::ready;
 use dope_quic::{conn::id, stream, wire::stream::Id};
-use sark_core::{
-    body, life,
-    life::{Observer as _, exchange},
-    manifold::task::app::Runtime,
-};
+use sark_core::{body, life};
 
 use crate::{
     conn::io::ingress::schedule,
     frame,
     manifold::{
-        self,         requests::{
-            entries::{Failure, live::raw},
-        },
+        self,
+        requests::entries::live::raw,
         server::{
             self, deadline,
             deadline::state::State,
@@ -38,7 +34,7 @@ pub(in crate::manifold::server) fn drive<
     lifetime: &L,
     parent: ready::Target<'d>,
 ) where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
+    R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     O::Retention: dope_quic::stream::release::Mode,
@@ -114,9 +110,9 @@ pub(in crate::manifold::server) fn drive<
         }
         None => {}
     }
-    let (done, input) = match state.requests.next() {
+    let input = match state.requests.next() {
         Ok(Some(raw::Ready::Reply(request))) => {
-            let flush = request.poll_response(
+            let flush = request.poll_response::<false, false, false, 0, _, _, _, RECONCILE>(
                 &mut state.h3,
                 &mut state.deadline,
                 router.as_mut(),
@@ -124,38 +120,38 @@ pub(in crate::manifold::server) fn drive<
                 conn,
                 handle,
                 now,
-                server::task::Output::Resume,
+                [],
             );
             if flush {
                 state.flush_h3(life, conn, handle);
             }
             return;
         }
-        Ok(Some(raw::Ready::Duplex(request))) => {
-            let done = request.with_duplex(|work| {
-                session::connect::poll(work, &mut state.h3, life, conn, handle)
-            });
+        Ok(Some(raw::Ready::Duplex(mut request))) => {
+            let next = session::connect::poll(request.duplex(), &mut state.h3, life, conn, handle);
+            let done = request.complete_duplex(next);
             session::connect::finish(done, state, life, conn, handle, now);
             return;
         }
-        Ok(Some(raw::Ready::Dispatch(request))) => {
-            let dispatched = request.dispatch(router.as_mut(), handle, parent);
-            state.dispatched(dispatched, life, conn, handle, now);
-            return;
-        }
-        Ok(Some(raw::Ready::Built(request))) => {
-            let dispatched = request.dispatch(router.as_mut(), handle, parent);
-            state.dispatched(dispatched, life, conn, handle, now);
-            return;
-        }
-        Ok(Some(raw::Ready::Build(request))) => {
-            let id = request.id();
-            request.drive(
+        Ok(Some(raw::Ready::Input(request))) => {
+            match request.drive(
+                router.as_mut(),
+                server::Head {
+                    h3: &mut state.h3,
+                    deadline: &mut state.deadline,
+                    life,
+                    conn,
+                    handle,
+                    now,
+                },
                 body::DEFAULT_BUILD_STEP_BUDGET,
-                life.body(exchange::Id::new(handle, id.stream_id())),
-            )
+                parent,
+            ) {
+                ControlFlow::Break(()) => return,
+                ControlFlow::Continue(input) => input,
+            }
         }
-        Ok(None) => (body::BuildOutcome::Idle, None),
+        Ok(None) => None,
         Err(error) => {
             manifold::close_connection_scoped(conn, server::request_error_code(error));
             return;
@@ -167,27 +163,6 @@ pub(in crate::manifold::server) fn drive<
     {
         manifold::close_connection_scoped(conn, error.code());
         return;
-    }
-    match done {
-        body::BuildOutcome::Idle | body::BuildOutcome::Pending => {}
-        body::BuildOutcome::Ready { build, .. } => match build {},
-        body::BuildOutcome::Failed { key: id, error } => {
-            if let Some(observer) = life.observer() {
-                match &error {
-                    Failure::Step(cause) => observer.diagnostic(cause),
-                    Failure::Admit(cause) => observer.diagnostic(cause),
-                    Failure::StepRelease { error, release } => {
-                        observer.diagnostic(&(error, release));
-                    }
-                    Failure::AdmitRelease { error, release } => {
-                        observer.diagnostic(&(error, release));
-                    }
-                }
-            }
-            let code = server::build_error_code::<R>(error);
-            state.reject(life, conn, handle, id, code, now);
-            return;
-        }
     }
     if schedule::Status::new(state.h3.h3()).has_work() {
         Item::new(state, router.as_mut(), life, conn, handle, now).step();

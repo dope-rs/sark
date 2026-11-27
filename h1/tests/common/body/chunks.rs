@@ -16,15 +16,16 @@ pub const FRAMING: &[(&[u8], &[u8])] = &[
     ),
 ];
 
-pub fn try_collect(frame: &Frame<'_>, cap: NonZero<usize>) -> Option<Vec<u8>> {
+pub fn collect(frame: &Frame<'_>, cap: NonZero<usize>) -> Vec<u8> {
     use buffer::raw::Scatter as _;
     use data::raw::Payload as _;
-    let mut chunks = frame.cursor(data::Offset::ZERO)?;
+    // SAFETY: both closed Frame constructors produce a nonempty wire frame.
+    let mut chunks = unsafe { frame.resume(&mut (), data::Offset::ZERO) };
     let mut wire = Vec::with_capacity(frame.len());
     while let Some(chunk) = chunks.take_bytes(cap.get()).next() {
         wire.extend_from_slice(chunk.bytes());
     }
-    Some(wire)
+    wire
 }
 
 pub fn try_position(bytes: usize) -> Result<data::Offset, Overflow> {

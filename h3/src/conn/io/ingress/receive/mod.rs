@@ -27,55 +27,6 @@ fn is_blocked<P: rules::Policy, A: rules::Push>(
     state.qpack.blocked.contains(id) || state.streams.is_blocked(id)
 }
 
-fn append<'d, P, A, F>(
-    state: &mut conn::Connection<'d, P, A>,
-    id: Id,
-    token: Option<event::Token>,
-    boundary: Boundary,
-    bytes: usize,
-    credit: conn::CreditMode,
-    append: F,
-) -> Handoff
-where
-    P: rules::Policy,
-    A: rules::Push,
-    F: FnOnce(&mut Recv<'d>) -> Result<(), conn::Error>,
-{
-    if let Err(error) = state.ingress.budget.try_reserve(bytes) {
-        return Handoff::Rejected(error);
-    }
-    let transfer = if is_blocked(state, id) {
-        Handoff::Rejected(match credit {
-            conn::CreditMode::Open => conn::Error::AppendBlocked {
-                stream_id: id.get(),
-            },
-            conn::CreditMode::Held => conn::Error::HandoffBlocked {
-                stream_id: id.get(),
-            },
-        })
-    } else {
-        let admitted = state
-            .streams
-            .receive(id, &state.ingress.segments, token)
-            .and_then(|recv| {
-                append(recv)?;
-                recv.merge(boundary);
-                Ok(())
-            });
-        match admitted {
-            Err(error) => Handoff::Rejected(error),
-            Ok(()) => Handoff::Accepted(stream::drive(state, id, Resume::Idle)),
-        }
-    };
-    match transfer {
-        Handoff::Rejected(error) => Handoff::Rejected(match state.release_rx(bytes) {
-            Ok(()) => error,
-            Err(error) => error,
-        }),
-        accepted => accepted,
-    }
-}
-
 /// Exclusive capability for applying one H3 input transaction.
 #[repr(transparent)]
 pub struct Receive<'a, 'd, P: rules::Policy = rules::RetainRaw, A: rules::Push = rules::RejectPush>
@@ -94,71 +45,86 @@ where
     P: rules::Policy,
     A: rules::Push,
 {
-    pub fn borrowed(self, id: Id, bytes: &[u8], boundary: Boundary) -> Result<(), conn::Error> {
-        append(
-            self.conn,
-            id,
-            Some(id.into()),
-            boundary,
-            bytes.len(),
-            conn::CreditMode::Open,
-            |state| state.append(bytes),
-        )
-        .into_result()
+    fn prepare(
+        &mut self,
+        id: Id,
+        token: Option<event::Token>,
+        bytes: usize,
+        credit: conn::CreditMode,
+    ) -> Result<&mut Recv<'d>, conn::Error> {
+        let conn = &mut *self.conn;
+        conn.ingress.budget.try_reserve(bytes)?;
+        if is_blocked(conn, id) {
+            let error = match credit {
+                conn::CreditMode::Open => conn::Error::AppendBlocked { stream_id: id.get() },
+                conn::CreditMode::Held => conn::Error::HandoffBlocked { stream_id: id.get() },
+            };
+            conn.ingress.budget.release(bytes)?;
+            return Err(error);
+        }
+        match conn.streams.receive(&conn.ingress.segments, id, token) {
+            Ok(recv) => Ok(recv),
+            Err(error) => {
+                conn.ingress.budget.release(bytes)?;
+                Err(error)
+            }
+        }
     }
 
-    pub fn owned(self, id: Id, bytes: Vec<u8>, boundary: Boundary) -> Result<(), conn::Error> {
-        append(
-            self.conn,
-            id,
-            Some(id.into()),
-            boundary,
-            bytes.len(),
-            conn::CreditMode::Open,
-            |state| state.append_owned(bytes),
-        )
-        .into_result()
+    fn commit(self, id: Id, bytes: usize, appended: Result<(), conn::Error>) -> Handoff {
+        match appended {
+            Ok(()) => Handoff::Accepted(stream::drive(self.conn, id, Resume::Idle)),
+            Err(error) => Handoff::Rejected(match self.conn.release_rx(bytes) {
+                Ok(()) => error,
+                Err(error) => error,
+            }),
+        }
+    }
+
+    pub fn borrowed(mut self, id: Id, bytes: &[u8], boundary: Boundary) -> Result<(), conn::Error> {
+        let len = bytes.len();
+        let recv = self.prepare(id, Some(id.into()), len, conn::CreditMode::Open)?;
+        let appended = recv.append(bytes, boundary);
+        self.commit(id, len, appended).into_result()
+    }
+
+    pub fn owned(mut self, id: Id, bytes: Vec<u8>, boundary: Boundary) -> Result<(), conn::Error> {
+        let len = bytes.len();
+        let recv = self.prepare(id, Some(id.into()), len, conn::CreditMode::Open)?;
+        let appended = recv.append_owned(bytes, boundary);
+        self.commit(id, len, appended).into_result()
     }
 
     pub fn shared(
-        self,
+        mut self,
         id: Id,
         bytes: resident::Shared<'d>,
         boundary: Boundary,
     ) -> Result<(), conn::Error> {
-        append(
-            self.conn,
-            id,
-            Some(id.into()),
-            boundary,
-            bytes.len(),
-            conn::CreditMode::Open,
-            |state| state.append_pool(bytes),
-        )
-        .into_result()
+        let len = bytes.len();
+        let recv = self.prepare(id, Some(id.into()), len, conn::CreditMode::Open)?;
+        let appended = recv.append_pool(bytes, boundary);
+        self.commit(id, len, appended).into_result()
     }
 
-    /// Transfers ownership while withholding its stream credit until consumed.
     pub fn hold(self, id: Id, bytes: resident::Shared<'d>, boundary: Boundary) -> Handoff {
         self.hold_with(id, Some(id.into()), bytes, boundary)
     }
 
     pub(crate) fn hold_with(
-        self,
+        mut self,
         id: Id,
         token: Option<event::Token>,
         bytes: resident::Shared<'d>,
         boundary: Boundary,
     ) -> Handoff {
-        append(
-            self.conn,
-            id,
-            token,
-            boundary,
-            bytes.len(),
-            conn::CreditMode::Held,
-            |state| state.append_held(bytes),
-        )
+        let len = bytes.len();
+        let recv = match self.prepare(id, token, len, conn::CreditMode::Held) {
+            Ok(prepared) => prepared,
+            Err(error) => return Handoff::Rejected(error),
+        };
+        let appended = recv.append_held(bytes, boundary);
+        self.commit(id, len, appended)
     }
 
     pub(crate) fn finish(self, id: Id, token: Option<event::Token>) -> Result<(), conn::Error> {
@@ -168,7 +134,7 @@ where
                 stream_id: id.get(),
             });
         }
-        let recv = conn.streams.receive(id, &conn.ingress.segments, token)?;
+        let recv = conn.streams.receive(&conn.ingress.segments, id, token)?;
         recv.merge(Boundary::End);
         stream::drive(conn, id, Resume::Idle)?;
         Ok(())

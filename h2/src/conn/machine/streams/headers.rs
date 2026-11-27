@@ -10,29 +10,28 @@ use crate::{
 };
 
 #[repr(transparent)]
-pub struct Headers<
-    'a,
+pub struct Headers<'a, 'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage = storage::Shared,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
-    pub(super) conn: &'a mut machine::Connection<R, F, C, A, E>,
+    pub(super) conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
 }
 
 const _: () = {
     use core::mem::{align_of, size_of};
 
-    assert!(size_of::<Headers<'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Headers<'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Headers<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
+    assert!(align_of::<Headers<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
 };
 
-impl<R, F, C, A, E> Headers<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> Headers<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -95,7 +94,7 @@ where
         encoder.prepare(
             source,
             &settings.peer,
-            stream::raw::Marked::new(key, boundary),
+            stream::raw::Marked::new(key, matches!(boundary, Boundary::End)),
             send,
             None,
         )
@@ -151,7 +150,7 @@ where
         Ok(ControlFlow::Continue(()))
     }
 
-    pub(crate) fn try_commit(
+    pub fn try_commit(
         &mut self,
         key: stream::Key,
     ) -> Result<ControlFlow<outputs::Full>, conn::Error> {
@@ -190,10 +189,10 @@ where
     }
 }
 
-impl<F, C, A, E> Headers<'_, crate::ClientRole, F, C, A, E>
+impl<'d, F, C, A, E> Headers<'_, 'd, crate::ClientRole, F, C, A, E>
 where
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -263,10 +262,10 @@ where
     }
 }
 
-impl<'a, F, C, A, E> Headers<'a, crate::ServerRole, F, C, A, E>
+impl<'d, 'a, F, C, A, E> Headers<'a, 'd, crate::ServerRole, F, C, A, E>
 where
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {

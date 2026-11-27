@@ -1,6 +1,6 @@
 use std::{convert::Infallible, marker::PhantomData};
 
-use o3::buffer::{bytes::scope, hold, resident, segments::Shape, storage};
+use o3::buffer::{bytes::scope, hold, segments::Source, storage};
 
 use crate::{
     owner::handoff::{Origin, Selection, stage},
@@ -22,6 +22,13 @@ impl<'req, 'd> Slot<'req, 'd> {
                 Ok(body) => Origin::Retained(body),
                 Err(_) => Origin::Empty(PhantomData),
             },
+            head: (),
+        }
+    }
+
+    pub const fn retained(body: body::Retained<'req, 'd>) -> Self {
+        Self {
+            origin: Origin::Retained(body),
             head: (),
         }
     }
@@ -65,7 +72,7 @@ impl<'req, 'd, H: scope::Source, B: stage::Body<'req, 'd>> Slot<'req, 'd, H, B> 
 
     pub(crate) fn segmented(
         &self,
-        body: Shape<resident::Shared<'d>>,
+        body: Source<'d>,
     ) -> Selection<'d, H::Selection, B> {
         if body.is_empty() {
             self.clear()
@@ -85,7 +92,7 @@ impl<'req, 'd, H: scope::Source, B: stage::Body<'req, 'd>> Slot<'req, 'd, H, B> 
     pub(crate) fn request(
         &self,
         id: Id<'d>,
-        body: Shape<resident::Shared<'d>>,
+        body: Source<'d>,
     ) -> Selection<'d, H::Selection, B> {
         if body.is_empty() {
             return self.clear();
@@ -125,17 +132,17 @@ impl<'req, 'd: 'req, H, B: stage::Body<'req, 'd>> Slot<'req, 'd, H, B> {
 
     pub fn linked_segments(
         &self,
-        body: &Shape<resident::Shared<'d>>,
-    ) -> Result<hold::Charge, hold::Overflow> {
-        let mut total = hold::Charge::default();
-        for segment in body.owners() {
-            let Some(owner) = segment.backing() else { continue; };
-            if let Origin::Retained(request) = self.origin
-                && request.borrow().contains(owner)
-            {
-                total = total.try_add(hold::Charge::from_owner(owner.len(), owner.resident()))?;
+        body: &Source<'d>,
+    ) -> hold::Charge {
+        let Origin::Retained(request) = self.origin else {
+            return hold::Charge::default();
+        };
+        match request.borrow() {
+            body::Retained::Segments(request) => body.linked_source(request),
+            body::Retained::Resident(request) => match request.backing() {
+                Some(request) => body.linked_backing(&request),
+                None => hold::Charge::default(),
             }
         }
-        Ok(total)
     }
 }

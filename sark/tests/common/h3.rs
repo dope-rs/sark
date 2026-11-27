@@ -18,8 +18,8 @@ use sark_http::{
     payload::{fixed, response::status::Code},
 };
 
-pub trait Routing: Decode + Sized {
-    fn try_conn<'d>(&self) -> Result<Connection<'d, Self::Plan>, options::Error> {
+pub trait Routing<'d>: Decode<'d> + Sized {
+    fn try_conn(&self) -> Result<Connection<'d, Self::Plan>, options::Error> {
         plan::Config::new(Default::default())?.build(Role::Server)
     }
 
@@ -54,7 +54,7 @@ pub trait Routing: Decode + Sized {
     }
 }
 
-impl<R: Decode> Routing for R {}
+impl<'d, R: Decode<'d>> Routing<'d> for R {}
 
 #[derive(Debug)]
 pub enum Build {
@@ -87,8 +87,8 @@ pub struct PlainReq {
     pub name: storage::Shared,
 }
 
-#[sark::handler(pub)]
-pub(crate) fn json_h(req: JsonReq) -> Reply<'d> {
+#[sark::handler]
+pub fn json_h(req: JsonReq) -> Reply<'d> {
     Reply {
         status: Code::OK,
         body: if req.name == b"alice" && req.authority == b"x" && req.length == Some(0) {
@@ -99,8 +99,8 @@ pub(crate) fn json_h(req: JsonReq) -> Reply<'d> {
     }
 }
 
-#[sark::handler(pub)]
-pub(crate) fn json_no_authority_h(req: PlainReq) -> Reply<'d> {
+#[sark::handler]
+pub fn json_no_authority_h(req: PlainReq) -> Reply<'d> {
     Reply {
         status: Code::OK,
         body: if req.name == b"alice" {

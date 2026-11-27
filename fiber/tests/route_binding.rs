@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{hint, mem, num::NonZero};
+use std::{hint, num::NonZero};
 
 use dope::core::driver::{Binding, settings};
 use dope::core::driver::route::KeyTag;
@@ -8,122 +8,25 @@ use dope::core::driver::schedule::ready::task::owner;
 use dope::manifold::app::receive::limits::Budget;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::Identity;
-use dope_fiber::task::storage::scope::Brand;
 use dope_test::alloc::Tracker;
 use o3::buffer::hold::limits::Bound;
-use sark_core::{decode::Decode, duplex};
+use sark_core::decode::Decode;
 use sark_fiber::{Config, EmptyState};
 use sark_h1::server::{date, deadline::policies};
-use sark_h2::server;
 use sark_http::field::metadata::block;
 
 use crate::common::{
-    h1::{
-        DUPLEX_STATE, Layout as _, MultiDuplexApplication, Session, SingleDuplexApplication,
-    },
-    h2::{
-        apps::Layout as _,
-        server::{CONNECT, EXTENDED},
-    },
+    h1::{DUPLEX_STATE, SingleDuplexApplication},
+    h2::server::{CONNECT, EXTENDED},
     route::{
-        body::tunnels::{self, ConnectFirst, WebsocketFirst, WebsocketOnly},
         glue::agnostic::{self, AgnApp},
         metadata::{DecodeExt as _, EntriesExt as _},
-        skip::SkipDispatch,
     },
 };
 use common::route::with_scope;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
-
-#[test]
-fn duplex_layout_is_exact() {
-    let layout = Brand::with(|brand| {
-        SkipDispatch::new::<Identity, KeyTag<0>>(brand, &(), Config::new(1))
-            .dimensions(policies::HeadOnly)
-    });
-    let budget = Budget::new(Bound::new(4096), 0);
-    let single = SingleDuplexApplication::new::<_, 1, Identity, KeyTag<0>>(
-        &DUPLEX_STATE,
-        Config::new(1).with_budget(budget),
-    );
-    let multiple = MultiDuplexApplication::new::<_, 1, Identity, KeyTag<0>>(
-        &DUPLEX_STATE,
-        Config::new(1).with_budget(budget),
-    );
-
-    assert!(
-        layout
-            == (
-                mem::size_of::<duplex::Never>(),
-                mem::align_of::<duplex::Never>(),
-                block::Connect::Disabled,
-            ),
-    );
-    assert!(
-        single.dimensions(policies::HeadOnly)
-            == (
-                mem::size_of::<Session<KeyTag<0>>>(),
-                mem::align_of::<Session<KeyTag<0>>>(),
-                block::Connect::Enabled,
-            ),
-    );
-    assert!(multiple.dimensions(policies::HeadOnly) == (1, 1, block::Connect::Enabled,),);
-
-    let counters = tunnels::Duplex::default();
-    let state = tunnels::State {
-        counters: &counters,
-        finish_output_on_input: false,
-        hold_output_on_finish: false,
-    };
-    let ws = (
-        mem::size_of::<sark_ws::server::Session<tunnels::Websocket<'_>>>(),
-        mem::align_of::<sark_ws::server::Session<tunnels::Websocket<'_>>>(),
-    );
-    assert_eq!(
-        WebsocketOnly::multiplexed::<Identity, KeyTag<0>, server::Target<'_, KeyTag<0>>>(
-            &state,
-            Config::new(1),
-        )
-        .layout(),
-        (
-            mem::size_of::<duplex::Never>(),
-            mem::align_of::<duplex::Never>()
-        ),
-    );
-    assert_eq!(
-        WebsocketFirst::multiplexed::<Identity, KeyTag<0>, server::Target<'_, KeyTag<0>>>(
-            &state,
-            Config::new(1),
-        )
-        .layout(),
-        ws,
-    );
-    assert_eq!(
-        ConnectFirst::multiplexed::<Identity, KeyTag<0>, server::Target<'_, KeyTag<0>>>(
-            &state,
-            Config::new(1),
-        )
-        .layout(),
-        ws,
-    );
-    let echo = Brand::with(|brand| {
-        tunnels::ConnectDispatch::multiplexed::<Identity, KeyTag<0>, server::Target<'_, KeyTag<0>>>(
-            brand,
-            &state,
-            Config::new(1),
-        )
-        .layout()
-    });
-    assert_eq!(
-        echo,
-        (
-            mem::size_of::<tunnels::Echo<'_>>(),
-            mem::align_of::<tunnels::Echo<'_>>()
-        )
-    );
-}
 
 #[test]
 fn duplex_bind_no_gzip() {
@@ -137,11 +40,10 @@ fn duplex_bind_no_gzip() {
                 owner::Capacity::new(NonZero::<u32>::MIN),
             );
             let config = Config::new(1).with_budget(Budget::new(Bound::new(4096), 0));
-            let app =
-                SingleDuplexApplication::new::<_, 1, Identity, KeyTag<0>>(&DUPLEX_STATE, config);
             let (bound, allocs) = Tracker::count(|| {
-                sark_h1::server::listener::bind::Bind::try_bind(
-                    app,
+                SingleDuplexApplication::try_new::<_, 1, Identity, KeyTag<0>, _>(
+                    &DUPLEX_STATE,
+                    config,
                     binding,
                     policies::HeadOnly,
                     &clock,
@@ -164,12 +66,8 @@ fn routes_without_alloc() {
                 driver.driver_ref().timer(),
                 owner::Capacity::new(NonZero::<u32>::MIN),
             );
-            let app = sark_core::manifold::task::app::Bind::try_bind(
-                AgnApp::multiplexed::<wire::Identity, KeyTag<0>, server::Target<'_, KeyTag<0>>>(
-                    EmptyState::REF,
-                    Config::new(1),
-                ),
-                binding,
+            let app = AgnApp::try_h2::<wire::Identity, KeyTag<0>>(
+                EmptyState::REF, Config::new(1), binding,
             )
             .expect("generated runtime must bind");
 
@@ -232,36 +130,61 @@ fn routes_without_alloc() {
 
 #[test]
 fn full_connect_forms() {
-    let app = SingleDuplexApplication::new::<_, 1, Identity, KeyTag<0>>(
-        &DUPLEX_STATE,
-        Config::new(1).with_budget(Budget::new(Bound::new(4096), 0)),
-    );
-    let classic = CONNECT.map(|entry| entry.as_record());
-    let extended = EXTENDED.map(|entry| entry.as_record());
-    let full = [classic.as_slice(), extended.as_slice()].map(|fields| {
-        let head = fields
-            .try_raw(block::Connect::Enabled)
-            .expect("CONNECT metadata")
-            .try_request()
-            .ok()
-            .expect("admitted CONNECT request");
-        app.try_full(head).is_ok()
-    });
-    assert_eq!(
-        full,
-        [true, true],
-        "classic and extended CONNECT full routes"
+    with_scope(
+        settings::Config::for_profile::<sark_fiber::Throughput>(),
+        |scope| {
+            let driver = scope.context();
+            let binding = Binding::new(
+                driver.driver_ref().timer(),
+                owner::Capacity::new(NonZero::<u32>::MIN),
+            );
+            let app = SingleDuplexApplication::try_h2::<_, 1, Identity, KeyTag<0>>(
+                &DUPLEX_STATE,
+                Config::new(1),
+                binding,
+            )
+            .expect("generated runtime must bind");
+            let classic = CONNECT.map(|entry| entry.as_record());
+            let extended = EXTENDED.map(|entry| entry.as_record());
+            let full = [classic.as_slice(), extended.as_slice()].map(|fields| {
+                let head = fields
+                    .try_raw(block::Connect::Enabled)
+                    .expect("CONNECT metadata")
+                    .try_request()
+                    .ok()
+                    .expect("admitted CONNECT request");
+                app.try_full(head).is_ok()
+            });
+            assert_eq!(
+                full,
+                [true, true],
+                "classic and extended CONNECT full routes"
+            );
+        },
     );
 }
 
 #[test]
 fn full_asterisk() {
-    let app = AgnApp::new::<Identity, KeyTag<0>>(EmptyState::REF, Config::new(1));
-    let head = agnostic::ASTERISK
-        .try_raw(block::Connect::Disabled)
-        .expect("OPTIONS metadata")
-        .try_request()
-        .ok()
-        .expect("admitted OPTIONS request");
-    assert!(app.try_full(head).is_ok(), "full OPTIONS route");
+    with_scope(
+        settings::Config::for_profile::<sark_fiber::Throughput>(),
+        |scope| {
+            let driver = scope.context();
+            let binding = Binding::new(
+                driver.driver_ref().timer(),
+                owner::Capacity::new(NonZero::<u32>::MIN),
+            );
+            let app = AgnApp::try_h2::<Identity, KeyTag<0>>(
+                EmptyState::REF, Config::new(1), binding,
+            )
+            .expect("generated runtime must bind");
+            let head = agnostic::ASTERISK
+                .try_raw(block::Connect::Disabled)
+                .expect("OPTIONS metadata")
+                .try_request()
+                .ok()
+                .expect("admitted OPTIONS request");
+            assert!(app.try_full(head).is_ok(), "full OPTIONS route");
+        },
+    );
 }

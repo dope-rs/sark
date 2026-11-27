@@ -1,7 +1,7 @@
 pub mod topology;
 use std::{cell, net, task};
 
-use dope::{ runtime::executor::drive};
+use dope::{ core::executor::drive};
 use dope_fiber::abi;
 use dope_test::fibers;
 use sark_ws::{

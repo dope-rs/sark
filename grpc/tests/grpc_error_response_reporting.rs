@@ -1,7 +1,11 @@
 use sark_h2::server::app;
 pub mod common;
 
-use std::{cell::Cell, convert::Infallible};
+use sark_grpc::server::{Bank, runtime::run::Application};
+
+use common::grpc::settings::Error as ServeError;
+
+use std::{cell::Cell};
 
 use common::grpc::{
     call::{
@@ -42,14 +46,15 @@ fn reports_write_failure() {
             let report = common::grpc::settings::Diagnostic {
                 reports: &reports, observed: &observed,
             };
-            let retired = settings
-                .try_report(
-                    Borrowed(&calls),
-                    context,
-                    listener,
-                    report,
-                    |cause| panic!("{cause:?}"),
-                )
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_report(
+                Application::new(Borrowed(&calls), &bank),
+                context,
+                listener,
+                report,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("gRPC server");
             assert!(
                 retired.is_empty(),
@@ -68,7 +73,7 @@ fn reports_write_failure() {
                 )))
             ));
             assert_eq!(calls.get(), 0);
-            Ok::<(), Infallible>(())
+            Ok::<(), ServeError>(())
         },
         |address| {
             assert_eq!(
@@ -93,14 +98,15 @@ fn active_write() {
             let calls = Cell::new(0);
             let reports = Cell::new(0);
             let report = common::grpc::settings::Rejected(&reports);
-            let retired = settings
-                .try_report(
-                    Active(&calls),
-                    context,
-                    listener,
-                    report,
-                    |cause| panic!("{cause:?}"),
-                )
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_report(
+                Application::new(Active(&calls), &bank),
+                context,
+                listener,
+                report,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("gRPC server");
             assert!(
                 retired.is_empty(),
@@ -108,7 +114,7 @@ fn active_write() {
             );
             assert_eq!(calls.get(), 2);
             assert_eq!(reports.get(), 2);
-            Ok::<(), Infallible>(())
+            Ok::<(), ServeError>(())
         },
         |address| {
             assert_eq!(
@@ -130,16 +136,20 @@ fn response_phase() {
         let settings = Settings::new(pair.addr(), limits);
         pair.run(
             move |context, listener| {
-                let retired = settings
-                    .try_serve_on(AfterMessage, context, listener,
-                        |cause| panic!("{cause:?}"),
-                    )
+                let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                    .map_err(ServeError::Bank)?;
+                let retired = settings.try_serve_on(
+                    Application::new(AfterMessage, &bank),
+                    context,
+                    listener,
+                    |cause| panic!("{cause:?}"),
+                )
                     .expect("gRPC server");
                 assert!(
                     retired.is_empty(),
                     "unexpected server retirement: {retired:?}"
                 );
-                Ok::<_, Infallible>(())
+                Ok::<_, ServeError>(())
             },
             |address| {
                 let result = Reply::try_failure(address, window, invalid);

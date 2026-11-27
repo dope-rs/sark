@@ -7,7 +7,7 @@ use dope::core::random::Seed;
 use dope::manifold::ConfigError;
 use dope::manifold::app::receive;
 use dope::manifold::network::listener::{config, conn, handler};
-use dope::manifold::network::listener::handler::{failures, retire, send};
+use dope::manifold::network::listener::handler::failures;
 use dope::manifold::network::connection::egress;
 use dope::manifold::network::connection::slot::types::CloseGate;
 use dope::net::tcp;
@@ -49,17 +49,16 @@ pub struct Observed<'a> {
 }
 
 
-impl<'d> handler::Application<'d, KeyTag<0>> for Observed<'_> {
+impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for Observed<'_> {
     type Conn = ConnState;
     type Build = Infallible;
     type Wire = wire::Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = storage::Shared;
     type EgressTag = ();
     type EgressMode = egress::exec::Fallible;
     type Input = receive::Coupled;
-    type Send = send::Run;
+    const NOTIFY: bool = true;
 
     fn connection(self: Pin<&Self>, seed: &Seed) -> Result<Self::Conn, Self::Build> {
         handler::Application::<KeyTag<0>>::connection(Pin::new(&self.inner), seed)
@@ -79,7 +78,7 @@ impl<'d> handler::Application<'d, KeyTag<0>> for Observed<'_> {
     fn accept(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Ctx<'_, '_, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
     ) -> receive::Outcome {
         handler::Application::accept(Pin::new(&mut self.get_mut().inner), state, conn)
     }
@@ -87,7 +86,7 @@ impl<'d> handler::Application<'d, KeyTag<0>> for Observed<'_> {
     fn timeout(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Ctx<'_, '_, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> handler::Timeout<'d> {
         handler::Application::timeout(Pin::new(&mut self.get_mut().inner), state, conn, driver)
@@ -96,7 +95,7 @@ impl<'d> handler::Application<'d, KeyTag<0>> for Observed<'_> {
     fn close_gate(
         self: Pin<&Self>,
         state: &Self::Conn,
-        conn: conn::Ref<'_, '_, 'd, KeyTag<0>, Self::Wire>,
+        conn: conn::Ref<'_, 'w, 'd, KeyTag<0>, Self::Wire>,
     ) -> CloseGate {
         handler::Application::close_gate(Pin::new(&self.inner), state, conn)
     }
@@ -104,7 +103,7 @@ impl<'d> handler::Application<'d, KeyTag<0>> for Observed<'_> {
     fn activate(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Ctx<'_, '_, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
         handler::Application::activate(Pin::new(&mut self.get_mut().inner), state, conn, driver)
@@ -113,7 +112,7 @@ impl<'d> handler::Application<'d, KeyTag<0>> for Observed<'_> {
     fn eof(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Ctx<'_, '_, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         end: receive::End,
         driver: &mut driver::Context<'_, 'd>,
     ) {
@@ -123,36 +122,35 @@ impl<'d> handler::Application<'d, KeyTag<0>> for Observed<'_> {
             ended();
         }
     }
-}
 
-impl<'d> handler::Borrowed<'d, KeyTag<0>> for Observed<'_> {
-    fn chunk<R: bytes::TryRetain>(
+    fn receive<'call, R: bytes::TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Ctx<'_, '_, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         chunk: R,
         driver: &mut driver::Context<'_, 'd>,
-    ) -> receive::Outcome {
+    ) -> receive::Outcome
+    where
+        'w: 'call,
+    {
         let this = self.get_mut();
         let Some(received) = this.received else {
-            return handler::Borrowed::chunk(Pin::new(&mut this.inner), state, conn, chunk, driver);
+            return handler::Application::receive::<R>(Pin::new(&mut this.inner), state, conn, chunk, driver);
         };
         let length = chunk.as_ref().len();
         let (outcome, allocations) = Tracker::usage(|| {
-            handler::Borrowed::chunk(Pin::new(&mut this.inner), state, conn, chunk, driver)
+            handler::Application::receive::<R>(Pin::new(&mut this.inner), state, conn, chunk, driver)
         });
         received(length, allocations);
         outcome
     }
-}
 
-impl<'d> send::Drive<'d, KeyTag<0>> for Observed<'_> {
     fn send(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Ctx<'_, '_, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
-        send::Drive::send(Pin::new(&mut self.get_mut().inner), state, conn, driver);
+        handler::Application::send(Pin::new(&mut self.get_mut().inner), state, conn, driver);
     }
 }

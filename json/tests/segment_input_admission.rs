@@ -1,3 +1,8 @@
+use std::{ops::ControlFlow, task::Poll};
+use std::mem::MaybeUninit;
+use o3::mem::slot;
+use sark_json::segment::Materialize;
+
 pub mod common;
 
 use std::{iter, num::NonZero};
@@ -6,11 +11,11 @@ use common::segment::{Number, Short};
 use dope_test::alloc::Tracker;
 use o3::{
     alloc,
-    buffer::{resident, storage},
+    buffer::{resident, segments, storage},
 };
 use sark_json::{
     Error,
-    segment::{Decoder, Nested, Outcome, Progress, Push},
+    segment::{Decoder, Nested, Outcome, PushError},
 };
 
 #[global_allocator]
@@ -26,34 +31,34 @@ fn understated_input() {
     ));
 
     let owners = Short(iter::once(b"[]".as_slice()));
-    let nested = Nested::<Number>::new(owners).expect("understated input");
+    let mut nested_storage = MaybeUninit::uninit();
+    let nested = slot::Vacant::new(&mut nested_storage).insert(Nested::<Number>::new(owners).expect("understated input"));
     assert!(matches!(
-        nested.step(NonZero::<usize>::MAX),
+        Materialize::step(nested, NonZero::<usize>::MAX),
         Outcome::Ready(values) if values.is_empty()
     ));
 }
 
 #[test]
 fn push_retries() {
-    let mut decoder = Decoder::<Number>::try_stream().expect("decoder");
+    let mut output = std::mem::MaybeUninit::uninit();
+    let mut decoder = Decoder::<Number>::try_feed((), o3::mem::slot::Vacant::new(&mut output))
+        .expect("decoder");
     let owner = storage::Shared::try_copy(br#"{"value":123}"#).expect("input owner");
     let pointer = owner.as_slice().as_ptr();
-    let owner = resident::Shared::from(owner);
+    let owner = segments::Source::from(resident::Shared::from(owner));
     let owner = match Tracker::fail_after(0, || {
-        let result = decoder.try_push(owner);
-        std::hint::black_box((result, &mut decoder)).0
+        let result = decoder.get_mut().try_push(owner);
+        std::hint::black_box((result, &mut decoder)).0.map_err(o3::mem::Rejected::into_parts)
     }) {
-        Err(Push::Allocation {
-            error: alloc::Error::Exhausted,
-            owner,
-        }) => owner,
+        Err((owner, PushError::Allocation(alloc::Error::Exhausted))) => owner,
         _ => panic!("input reservation exhausted"),
     };
-    assert_eq!(owner.as_slice().as_ptr(), pointer);
-    assert!(decoder.try_push(owner).is_ok(), "retry admitted");
-    decoder.close();
+    assert_eq!(owner.front().map(<[u8]>::as_ptr), Some(pointer));
+    assert!(decoder.get_mut().try_push(owner).is_ok(), "retry admitted");
+    let mut decoder = Decoder::<Number>::close(decoder);
     assert!(matches!(
-        decoder.poll(NonZero::<usize>::MAX),
-        Progress::Ready(Number { value: 123 })
+        decoder.get_mut().poll(NonZero::<usize>::MAX, ControlFlow::Break(())),
+        Poll::Ready(Ok(ControlFlow::Break(((), Number { value: 123 }))))
     ));
 }

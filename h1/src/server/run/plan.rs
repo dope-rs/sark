@@ -120,7 +120,7 @@ where
         wire: R,
         clock: &'w date::Clock,
         hash: HashState<'d>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<
         (
             Prepared<'w, 'd, ListenerId, DateId, env::Bundle<tcp::Tcp, W, P>, R, B, K, M, I>,
@@ -158,7 +158,7 @@ where
         }
     }
 
-    pub fn gated_scoped(self) -> Plan<ListenerId, DateId, P, receive::GatedScoped, D> {
+    pub fn gated_scoped(self) -> Plan<ListenerId, DateId, P, receive::Scoped<true>, D> {
         Plan {
             listener: self.listener,
             bound: self.bound,

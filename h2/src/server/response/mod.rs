@@ -19,17 +19,17 @@ use crate::{conn::{self, event, machine}, stream};
 
 mod head;
 mod pending;
-pub(in crate::server) mod raw;
+pub mod raw;
 
-pub(in crate::server) use head::{Count, Head, Staged};
+pub use head::{Count, Head, Staged};
 pub use pending::Pending;
 use raw::Inline;
 
-pub(in crate::server) struct Encoder<
+pub struct Encoder<
     'a, 'head, 'd, F: rules::Policy, E: event::Evidence, M: life::Mode<C, stream::Key>, I, S: StreamSlot = (), C: Copy = (),
 > {
     connection: &'a mut machine::Connection<
-        crate::ServerRole, F, resident::Shared<'d>, rules::RejectPush, E,
+        'd, crate::ServerRole, F, resident::Shared<'d>, rules::RejectPush, E,
     >,
     stream: stream::Key,
     target: slot::Occupied<'head, Head<'d>>,
@@ -38,7 +38,7 @@ pub(in crate::server) struct Encoder<
     mode: PhantomData<(M, C)>,
 }
 
-pub(in crate::server) enum Done<
+pub enum Done<
     'a, 'head, 'req, 'd: 'req, F: rules::Policy, E: event::Evidence, H,
     B: stage::Body<'req, 'd>, S,
 > {
@@ -65,9 +65,9 @@ pub(in crate::server) enum Done<
 impl<'a, 'head, 'd, F: rules::Policy, E: event::Evidence, M: life::Mode<C, stream::Key>, I, S: StreamSlot, C: Copy>
     Encoder<'a, 'head, 'd, F, E, M, I, S, C>
 {
-    pub(in crate::server) fn new(
+    pub fn new(
         connection: &'a mut machine::Connection<
-            crate::ServerRole, F, resident::Shared<'d>, rules::RejectPush, E,
+            'd, crate::ServerRole, F, resident::Shared<'d>, rules::RejectPush, E,
         >,
         stream: stream::Key,
         target: slot::Vacant<'head, Head<'d>>,
@@ -132,7 +132,8 @@ impl<
             .into();
         match selected {
             Selection::Empty => {}
-            Selection::Owned(mut body) => {
+            Selection::Owned(body) => {
+                let mut body = body.into_storage();
                 let body = storage::Shared::try_from(&mut body)
                     .map_err(storage::AllocError::Exhausted)
                     .map_err(owned::Error::Storage)
@@ -152,10 +153,7 @@ impl<
             }
             Selection::Segmented(body) => {
                 if M::ENABLED {
-                    head.get_mut().linked = input.linked_segments(&body)
-                        .map_err(handoff::Error::Overflow)
-                        .map_err(conn::Error::Handoff)
-                        .map_err(|error| (error, stream))?;
+                    head.get_mut().linked = input.linked_segments(&body);
                 }
                 head.get_mut().pending = Pending::new(body);
             }
@@ -286,20 +284,17 @@ impl<
 }
 
 impl<'a, 'head, 'd, F: rules::Policy, E: event::Evidence, M: life::Mode<C, stream::Key>, C: Copy>
-    sark_core::manifold::task::response::Destination<'d>
-    for Encoder<'a, 'head, 'd, F, E, M, (), (), C>
+    Encoder<'a, 'head, 'd, F, E, M, (), (), C>
 {
-    type Done = Result<
-        (Staged<'a, 'd, F, E>, slot::Occupied<'head, Head<'d>>),
-        (conn::Error, stream::Key),
-    >;
-
-    fn consume<'s, D, V, X>(
+    pub fn consume<'s, D, V, X>(
         self,
         id: sark_http::request::Id<'d>,
         value: Result<V, X>,
         source: slot::Vacant<'s, V::Stream>,
-    ) -> (Self::Done, Option<slot::Occupied<'s, V::Stream>>)
+    ) -> (
+        Result<(Staged<'a, 'd, F, E>, slot::Occupied<'head, Head<'d>>), (conn::Error, stream::Key)>,
+        Option<slot::Occupied<'s, V::Stream>>,
+    )
     where
         V: dispatch::Response<'d, 'd, D>,
         X: Into<sark_core::route::Reject>,
@@ -405,78 +400,59 @@ impl<'a, 'head, 'req, 'd: 'req, F: rules::Policy, E: event::Evidence, M: life::M
 }
 
 impl<'a, 'head, 'd, F: rules::Policy, E: event::Evidence, M: life::Mode<C, stream::Key>, C: Copy>
-    sark_core::decode::dispatch::Destination<'d> for Encoder<'a, 'head, 'd, F, E, M, (), (), C>
+    Encoder<'a, 'head, 'd, F, E, M, (), (), C>
 {
-    type Output = (Staged<'a, 'd, F, E>, slot::Occupied<'head, Head<'d>>);
-    type Failure = (dope::core::BranchError<conn::Error, crate::frame::numbers::ErrorCode>, stream::Key);
-
-    fn dispatch<R, A>(
+    pub fn dispatch<R, A>(
         self,
         head: <<R::Request as sark_core::route::Schema>::Head as
             sark_core::request::raw::Projection<R::Request>>::Data<
                 sark_http::field::metadata::section::storage::Bytes>,
-        body: <<R::Request as sark_core::route::Schema>::Body as
-            sark_core::body::Policy>::Received<'d>,
+        body: <<<R::Request as sark_core::route::Schema>::Body as
+            sark_core::body::Policy>::Codec<'d> as sark_core::body::Codec<'d>>::Output,
         app: &A,
-    ) -> Result<Self::Output, Self::Failure>
+    ) -> Result<
+        (Staged<'a, 'd, F, E>, slot::Occupied<'head, Head<'d>>),
+        (dope::core::BranchError<conn::Error, crate::frame::numbers::ErrorCode>, stream::Key),
+    >
     where
         R: sark_core::manifold::Route<A, Kind = dispatch::Sync, Stream<'d> = dispatch::Never>,
     {
         use dope::core::BranchError;
         use sark_core::{body::Policy, route::Schema};
-        let failed = self.stream;
-        let body = match <R::Request as Schema>::Body::received(body) {
-            Ok(body) => body,
-            Err(rejected) => {
-                drop(head);
-                drop(rejected);
-                return Err((BranchError::Second(crate::frame::numbers::ErrorCode::InternalError), failed));
-            }
-        };
         let Self { connection, stream, target, mode, .. } = self;
-        match body {
-            std::ops::ControlFlow::Continue(body) => {
-                let writer = Encoder {
-                    connection, stream, target, mode, storage: (),
-                    input: handoff::Slot::ready(None),
-                };
-                let ready = <R::Request as Schema>::Body::borrowed::
-                    <<<R::Request as Schema>::Body as Policy>::Stored<'d>>(&body);
-                match writer.request::<R, A>(head, ready, app)? {
-                    Done::Ready { staged, head, source: () } => Ok((staged, head)),
-                    Done::Body { selected, .. } | Done::Head { selected, .. } => match selected {},
+        let staged;
+        let mut response;
+        let selected;
+        {
+            let input = <R::Request as Schema>::Body::input(&body);
+            let ready = <R::Request as Schema>::Body::borrow(&body);
+            let writer = Encoder { connection, stream, target, mode, storage: (), input };
+            match writer.request::<R, A>(head, ready, app)? {
+                Done::Ready { staged, head, source: () } => return Ok((staged, head)),
+                Done::Body { staged: prepared, head, source: (), selected: value } => {
+                    staged = prepared;
+                    response = head;
+                    selected = value;
                 }
-            }
-            std::ops::ControlFlow::Break(body) => {
-                let input = handoff::Slot::new(
-                    <R::Request as Schema>::Body::owned_body::
-                        <<<R::Request as Schema>::Body as Policy>::Stored<'d>>(&body),
-                );
-                let writer = Encoder { connection, stream, target, mode, storage: (), input };
-                let ready = <R::Request as Schema>::Body::owned::
-                    <<<R::Request as Schema>::Body as Policy>::Stored<'d>>(&body);
-                match writer.request::<R, A>(head, ready, app)? {
-                    Done::Ready { staged, head, source: () } => Ok((staged, head)),
-                    Done::Body { staged, mut head, source: (), selected: () } => {
-                        let body = <R::Request as Schema>::Body::into_body::
-                            <<<R::Request as Schema>::Body as Policy>::Stored<'d>>(body);
-                        head.get_mut().pending = Pending::content(body)
-                            .map_err(|error| (BranchError::First(conn::Error::Response(error)), stream))?;
-                        Ok((staged, head))
-                    }
-                    Done::Head { selected, .. } => match selected {},
-                }
+                Done::Head { selected, .. } => match selected {},
             }
         }
+        let body = <R::Request as Schema>::Body::into_body(body, &selected);
+        response.get_mut().pending = Pending::content(body)
+            .map_err(|error| (BranchError::First(conn::Error::Response(error)), stream))?;
+        Ok((staged, response))
     }
-    fn admit<Q, G, A>(
+    pub fn admit<Q, G, A>(
         self,
         raw: sark_core::request::raw::Parsed<
             sark_core::request::Head<sark_http::field::metadata::section::storage::Bytes, Q::Frame>, Q>,
         method: &sark_http::method::Method,
         app: &A,
     ) -> std::ops::ControlFlow<
-        Result<Self::Output, Self::Failure>,
+        Result<
+            (Staged<'a, 'd, F, E>, slot::Occupied<'head, Head<'d>>),
+            (dope::core::BranchError<conn::Error, crate::frame::numbers::ErrorCode>, stream::Key),
+        >,
         sark_core::request::raw::Parsed<
             sark_core::request::Head<sark_http::field::metadata::section::storage::Bytes, Q::Frame>, Q>,
     >

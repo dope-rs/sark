@@ -74,7 +74,7 @@ impl Scratch {
 }
 
 struct Writer<'a> {
-    bytes: write::Staged<'a, usize>,
+    bytes: write::Staged<&'a mut Vec<u8>, usize>,
     scan: &'a mut block::Value,
 }
 

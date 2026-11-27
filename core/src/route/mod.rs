@@ -1,8 +1,8 @@
-use o3::buffer::{resident, segments::Shape, storage};
+use o3::buffer::storage;
 use sark_http::request::Id;
 
 use crate::{
-    body::{self, admit::{Retention, Stream}},
+    body::{self, admit::Retention},
     request,
     request::frame::proof,
 };
@@ -22,39 +22,6 @@ pub mod guard;
 pub mod raw;
 
 use field::query;
-
-pub trait TaskBuild<'d>: Sized {
-    type Part;
-    type Output;
-    type StepError: core::fmt::Debug;
-
-    fn finish_input(&mut self, _: usize) {}
-
-    fn poll(
-        &mut self,
-        budget: core::num::NonZero<usize>,
-        input: crate::manifold::stream::Boundary,
-    ) -> body::Step<Self::Part, Self::StepError>;
-
-    fn finish(self, part: Self::Part) -> Self::Output;
-    fn reject(error: Self::StepError) -> Reject;
-}
-
-pub trait Push<'d>: TaskBuild<'d> {
-    type Error;
-
-    fn observe<C: Copy, S: Copy, O: crate::life::Observer<C, S>>(
-        error: &Self::Error,
-        observer: &mut O,
-    );
-
-    fn reject_push(error: Self::Error) -> Reject;
-
-    fn push(
-        &mut self,
-        input: o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>,
-    ) -> Result<(), Self::Error>;
-}
 
 /// Wire-level request schema shared by every transport and execution mode.
 pub trait Schema: sark_http::request::Fields + Sized {
@@ -88,103 +55,33 @@ pub trait Project: Schema {
     ) -> Result<Self::View<'req, 'd>, <Self as Project>::Error<'body>>;
 }
 
-pub trait Mode: sealed::Mode + Sized {
-    type Native<T>;
-    const STREAM: Stream;
-
-    fn streaming() -> Option<Self>;
-    fn into_native<T>(self, value: T) -> Self::Native<T>;
-    fn from_native<T>(value: Self::Native<T>) -> T;
-    fn native_mut<T>(value: &mut Self::Native<T>) -> (Self, &mut T);
-}
-
-#[derive(Debug)]
-pub struct Streaming;
-
-#[derive(Debug)]
-pub enum Buffered {}
-
-impl Mode for Streaming {
-    type Native<T> = T;
-    const STREAM: Stream = Stream::Streaming;
-
-    fn streaming() -> Option<Self> {
-        Some(Self)
-    }
-
-    fn into_native<T>(self, value: T) -> T {
-        value
-    }
-
-    fn from_native<T>(value: T) -> T {
-        value
-    }
-
-    fn native_mut<T>(value: &mut T) -> (Self, &mut T) {
-        (Self, value)
-    }
-}
-
-impl Mode for Buffered {
-    type Native<T> = core::convert::Infallible;
-    const STREAM: Stream = Stream::Buffered;
-
-    fn streaming() -> Option<Self> {
-        None
-    }
-
-    fn into_native<T>(self, _: T) -> core::convert::Infallible {
-        match self {}
-    }
-
-    fn from_native<T>(value: core::convert::Infallible) -> T {
-        match value {}
-    }
-
-    fn native_mut<T>(value: &mut core::convert::Infallible) -> (Self, &mut T) {
-        match *value {}
-    }
-}
-
-mod sealed {
-    pub trait Mode {}
-    impl Mode for super::Streaming {}
-    impl Mode for super::Buffered {}
-}
-
-pub trait Own: Schema<Body: body::Policy<Decoder = ()>> {
-    type Mode: Mode;
+pub trait Own: Schema {
+    type Fields<'d>;
+    type Codec<'d>: body::Codec<'d>;
     type Ready<'d>;
     type Input<'d>: From<Self::Ready<'d>>;
     type Error<'d>;
-    type TaskBuilder<'d>: TaskBuild<'d, Output = Self::Ready<'d>>;
-    type Receiver<'d>: body::Build<'d, Output: Into<Self::Input<'d>>>;
 
     fn empty_task<'d>() -> Option<Self::Ready<'d>> { None }
     fn reject<'d>(error: <Self as Own>::Error<'d>) -> Reject;
 
+    fn fields<'d>(
+        head: <Self::Head as request::raw::Projection<Self>>::Data<storage::Shared>,
+        id: Id<'d>,
+    ) -> Result<Self::Fields<'d>, <Self as Own>::Error<'d>>;
+
+    fn finish<'d>(
+        fields: Self::Fields<'d>,
+        body: <Self::Codec<'d> as body::Codec<'d>>::Output,
+        len: usize,
+        id: Id<'d>,
+    ) -> Self::Ready<'d>;
+
     fn buffered<'d>(
         head: <Self::Head as request::raw::Projection<Self>>::Data<storage::Shared>,
         id: Id<'d>,
-        body: body::Body<Shape<resident::Shared<'d>>>,
+        body: body::Body<'d, Self::Codec<'d>>,
     ) -> Self::Input<'d>;
-
-    fn start_task<'d>(
-        head: <Self::Head as request::raw::Projection<Self>>::Data<storage::Shared>,
-        id: Id<'d>,
-        body: body::Body<Shape<resident::Shared<'d>>>,
-    ) -> Result<Self::TaskBuilder<'d>, <Self as Own>::Error<'d>>;
-
-    fn start_stream<'d>(
-        head: <Self::Head as request::raw::Projection<Self>>::Data<storage::Shared>,
-        id: Id<'d>,
-    ) -> Result<Self::TaskBuilder<'d>, <Self as Own>::Error<'d>>;
-
-    fn start_receive<'d>(
-        head: <Self::Head as request::raw::Projection<Self>>::Data<storage::Shared>,
-        id: Id<'d>,
-        open: body::admit::Track<body::admit::Open>,
-    ) -> Result<Self::Receiver<'d>, <Self as Own>::Error<'d>>;
 }
 
 pub trait RawParams: Copy {

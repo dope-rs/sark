@@ -1,7 +1,7 @@
 use core::{mem, num::NonZero};
 
 use dope::core::Errno;
-use o3::{alloc, buffer::resident, depot::capacity};
+use o3::{alloc, depot::capacity};
 use sark_core::manifold::{schedule, stream};
 
 use crate::{
@@ -16,7 +16,7 @@ pub mod event;
 pub(crate) mod ingress;
 pub mod machine;
 pub(crate) use sark_http::preface;
-pub(crate) mod outputs;
+pub mod outputs;
 pub(crate) mod registry;
 
 pub use error::Error;
@@ -108,7 +108,7 @@ pub struct Message(crate::stream::raw::Marked);
 
 impl Message {
     pub(crate) fn new(key: Key, boundary: stream::Boundary) -> Self {
-        Self(crate::stream::raw::Marked::new(key, boundary))
+        Self(crate::stream::raw::Marked::new(key, matches!(boundary, stream::Boundary::End)))
     }
 }
 
@@ -120,7 +120,7 @@ impl stream::Message for Message {
     }
 
     fn boundary(self) -> stream::Boundary {
-        self.0.boundary()
+        if self.0.marked() { stream::Boundary::End } else { stream::Boundary::More }
     }
 }
 
@@ -165,7 +165,7 @@ impl DataOutcome {
 /// ring instead of retaining one final-link owner record.
 #[doc(hidden)]
 pub const MAX_MATERIALIZED_RESPONSE_TAIL: usize =
-    payloads::Ledger::<resident::Shared<'_>>::MAX_MATERIALIZED_TAIL;
+    payloads::Ledger::<'_>::MAX_MATERIALIZED_TAIL;
 
 pub use sark_http::preface::CLIENT_PREFACE;
 /// Connection security bound for peer-initiated stream resets.

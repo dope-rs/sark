@@ -1,7 +1,7 @@
 use core::num::NonZero;
 
 use o3::{base::num::bounded, depot, depot::index::Stored};
-use sark_core::{manifold, manifold::stream::Boundary};
+use sark_core::manifold;
 
 use crate::stream::{Id, Key, Nonzero};
 
@@ -19,27 +19,21 @@ const unsafe fn restore(raw: u64) -> Key {
 pub(crate) struct Marked(NonZero<u64>);
 
 impl Marked {
-    const END: u64 = 1 << 63;
+    const MARK: u64 = 1 << 63;
 
-    pub(crate) fn new(key: Key, boundary: Boundary) -> Self {
-        let marker = match boundary {
-            Boundary::More => 0,
-            Boundary::End => Self::END,
-        };
+    pub(crate) fn new(key: Key, marked: bool) -> Self {
+        let marker = if marked { Self::MARK } else { 0 };
         Self(manifold::raw::Key::identity(key) | marker)
     }
 
     pub(crate) const fn key(self) -> Key {
         // SAFETY: Marked retains the original Key below its separate boundary bit.
-        unsafe { restore(self.0.get() & !Self::END) }
+        unsafe { restore(self.0.get() & !Self::MARK) }
     }
 
-    pub(crate) const fn boundary(self) -> Boundary {
-        match self.0.get() & Self::END {
-            0 => Boundary::More,
-            _ => Boundary::End,
-        }
-    }
+    pub(crate) const fn marked(self) -> bool { self.0.get() & Self::MARK != 0 }
+
+    pub(crate) fn clear(&mut self) { self.0 = manifold::raw::Key::identity(self.key()); }
 }
 
 const _: () = assert!(core::mem::size_of::<Marked>() == core::mem::size_of::<Key>());

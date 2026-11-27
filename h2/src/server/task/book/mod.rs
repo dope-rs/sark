@@ -1,5 +1,5 @@
 use crate::server::app as semantic;
-use std::{ops, pin};
+use std::pin;
 
 use dope::{
     core::driver::{
@@ -15,25 +15,22 @@ use o3::{
 };
 use sark_core::{
     body::credit,
-    decode::{request, state},
-    duplex::{self, input},
-    life::{self, audit, exchange},
+    duplex,
+    life::{self, audit},
     manifold::{
         schedule,
         server::{Connection as _, Event, drain},
-        stream::Boundary,
-        task::app::Runtime,
     },
 };
 use sark_http::{field::metadata::section::rules, owner::cause};
 
 use crate::{
-    conn::{self, event, machine},
+    conn::{self, machine},
     server::{
-        self, payload,
+        self,
         state::Transitions,
         task::{
-            ingress::{self, entry},
+            ingress::{self, Admission, Build, Inputs},
             response, *,
         },
     },
@@ -41,12 +38,12 @@ use crate::{
 };
 
 pub(super) fn wakes<'d, ID: Identity + 'd, R, A>(
-    book: &mut crate::server::task::Book<'d, R>,
+    book: &mut crate::server::task::Book<'d, ID, R>,
     connection: &mut service::Connection<'d, A>,
     parent: ready::Target<'d>,
     state: &mut service::State<'d, ID, A>,
 ) where
-    R: Runtime<'d, Target = Target<'d, ID>>,
+    R: crate::server::task::Application<'d, ID>,
     A: service::Select<'d, R> + semantic::Application<'d, crate::conn::event::Retirement, Id<'d, ID>>,
 {
     if !A::ENABLED {
@@ -60,21 +57,20 @@ pub(super) fn wakes<'d, ID: Identity + 'd, R, A>(
     }
 }
 
-pub(super) struct Book<'d, P, G, B, D, X>
+pub struct Book<'d, I, D, X>
 where
-    P: request::Prepared<'d>,
-    G: state::body::Flow<crate::server::state::exchange::Accepted<'d>>,
+    I: Inputs,
     D: duplex::Session<'d>,
 {
-    pub(super) incoming: direct::Table<stream::Key, entry::Entry<'d, P, G, B>>,
-    pub(super) responses: schedule::Runtime<stream::Key, response::Response<'d, P, D, X>, conn::DataBlock>,
-    pub(super) build_ready: keyed::Fifo<stream::Key, entry::Build>,
-    pub(super) admission_ready: keyed::Fifo<stream::Key, entry::Admission>,
+    pub(super) incoming: direct::Table<stream::Key, I>,
+    pub(super) responses: schedule::Runtime<stream::Key, response::Response<'d, D, X>, conn::DataBlock>,
+    pub(super) build_ready: keyed::Fifo<stream::Key, Build>,
+    pub(super) admission_ready: keyed::Fifo<stream::Key, Admission>,
     pub(super) body_credit: credit::raw::Account,
 }
-impl<'d, P: request::Prepared<'d>, G, B, D, X> Book<'d, P, G, B, D, X>
+impl<'d, I, D, X> Book<'d, I, D, X>
 where
-    G: state::body::Flow<crate::server::state::exchange::Accepted<'d>>,
+    I: Inputs,
     D: duplex::Session<'d>,
 {
     pub(super) fn try_new(domain: capacity::Count) -> Result<Self, alloc::Error> {
@@ -88,14 +84,14 @@ where
     }
 }
 
-impl<'d, P: request::Prepared<'d>, G, B, D, X> Book<'d, P, G, B, D, X>
+impl<'d, I, D, X> Book<'d, I, D, X>
 where
-    G: state::body::Flow<crate::server::state::exchange::Accepted<'d>>,
+    I: Inputs,
     D: duplex::Session<'d>,
 {
     pub(super) fn activation<F: rules::Policy>(
         &self,
-        connection: &machine::Connection<crate::ServerRole, F, resident::Shared<'d>>,
+        connection: &machine::Connection<'d, crate::ServerRole, F, resident::Shared<'d>>,
         limits: server::Config,
     ) -> Option<conn::DataBlock> {
         let blocked = connection.output().len() >= limits.max_outbound_bytes;
@@ -104,91 +100,17 @@ where
 
     pub(super) fn can_admit<F: rules::Policy>(
         &self,
-        connection: &mut machine::Connection<crate::ServerRole, F, resident::Shared<'d>>,
+        connection: &mut machine::Connection<'d, crate::ServerRole, F, resident::Shared<'d>>,
     ) -> bool {
         !self.admission_ready.is_empty() && connection.streams().headers().is_ready()
     }
 
-    pub(super) fn ready<'a, F: rules::Policy>(
-        &self,
-        connection: &'a mut machine::Connection<crate::ServerRole, F, resident::Shared<'d>>,
-    ) -> Option<machine::Ready<'a, F, resident::Shared<'d>, event::Retirement>> {
-        let ready = connection.ready()?;
-        if let Some(key) = ready.data_stream()
-            && matches!(
-                self.incoming.get(key),
-                Some(entry::Entry::Streaming { link, .. }) if link.is_linked(key)
-            )
-        {
-            return None;
-        }
-        Some(ready)
-    }
-
-    pub(super) fn vacant<'a, F: rules::Policy>(
-        &'a mut self,
-        connection: &'a mut machine::Connection<crate::ServerRole, F, resident::Shared<'d>>,
-        stream: stream::Key,
-    ) -> Option<slot::Slot<'a, 'd, P, F, D, X>> {
-        let vacant = self.responses.vacant(stream)?;
-        Some(slot::Slot {
-            connection,
-            response: vacant,
-            body_credit: &mut self.body_credit,
-        })
-    }
-
-    /// Admits an exact response owner before transferring or discarding its tail.
-    /// Only an absent response returns the event for the regular ingress path.
-    pub(super) fn try_push<C: Copy, M: Transitions<C>>(
-        &mut self,
-        exchange: exchange::Id<C, stream::Key>,
-        data: event::DataPayload<resident::Shared<'d>>,
-        boundary: Boundary,
-        mode: &mut M,
-    ) -> Result<
-        ops::ControlFlow<(), event::DataPayload<resident::Shared<'d>>>,
-        input::PushError<event::DataPayload<resident::Shared<'d>>, payload::Error>,
-    > {
-        let Some(mut entry) = self.responses.entry(exchange.stream()) else {
-            return Ok(ops::ControlFlow::Continue(data));
-        };
-        Transitions::progress(mode, exchange);
-        if matches!(boundary, Boundary::End) {
-            mode.observe(life::Event::InputFinished(exchange));
-        }
-        let result = match entry.get_mut() {
-            response::Response::Duplex { input } => {
-                let result = input.push(data, boundary);
-                if result.is_ok() {
-                    entry.activate(schedule::Activation::data(None));
-                }
-                response::Duplex::Applied(result)
-            }
-            value => value.push(data, boundary),
-        };
-        match result {
-            response::Duplex::Applied(result) => result.map(|()| ops::ControlFlow::Break(())),
-            response::Duplex::Other(input) => {
-                // Inserting a response consumes this stream's incoming owner.
-                input.discard();
-                Ok(ops::ControlFlow::Break(()))
-            }
-        }
-    }
-
-    pub(super) fn data(&mut self) -> ingress::Data<'_, 'd, P, G, B> {
-        ingress::Data::from_book(self)
-    }
-
-
-
     pub(super) fn pump<const ROUND: bool, ID: Identity + 'd, R, M, A>(
         &mut self,
         connection: &mut service::Connection<'d, A>,
-        router: pin::Pin<&mut R>,
-        tasks: &mut registry::Table<'d, ID, R::Task>,
-        index: &mut registry::Index,
+        mut router: pin::Pin<&mut R>,
+        tasks: &mut registry::Table,
+        index: &mut registry::Index<R::Task>,
         id: Id<'d, ID>,
         limits: server::Config,
         egress: schedule::Egress,
@@ -197,15 +119,8 @@ where
         report: &mut impl semantic::Response<Id<'d, ID>>,
     ) -> schedule::Report
     where
-        R: Runtime<
-                'd,
-                Prepared = P,
-                Guarded<crate::server::state::exchange::Accepted<'d>> = G,
-                Build = B,
-                Duplex = D,
-                Fixed = X,
-                Target = Target<'d, ID>,
-            >,
+        R: Application<'d, ID, Incoming = I, Fixed = X>
+            + duplex::Application<'d, Duplex = D>,
         M: Transitions<Id<'d, ID>>,
         A: service::Select<'d, R>,
     {
@@ -220,7 +135,6 @@ where
             store.wake_egress();
         }
         let mut driver = response::Driver {
-            router,
             tasks,
             index,
             connection_id: id,
@@ -230,20 +144,25 @@ where
             mode,
             report,
         };
-        match ROUND {
-            true => store.drive_round(&mut driver),
-            false => store.drive(&mut driver),
+        let mut round = store.round::<ROUND>();
+        while let Some((entry, advance)) = round.next() {
+            let Some(permit) = driver.permit() else { break; };
+            let class = advance.class();
+            advance.record(driver.turn(
+                router.as_mut(), permit, entry, class, &mut self.incoming, &mut self.body_credit,
+            ));
         }
+        round.finish().1
     }
 
-    pub(super) fn close<ID: Identity, R, M: life::Mode<Id<'d, ID>, stream::Key>, F: rules::Policy>(
+    pub(super) fn close<ID: Identity + 'd, R, M: life::Mode<Id<'d, ID>, stream::Key>, F: rules::Policy>(
         &mut self,
-        connection: &mut machine::Connection<crate::ServerRole, F, resident::Shared<'d>>,
+        connection: &mut machine::Connection<'d, crate::ServerRole, F, resident::Shared<'d>>,
         conn: Id<'d, ID>,
         mode: &mut M,
     ) where
         D: duplex::Session<'d>,
-        R: Runtime<'d, Prepared = P, Build = B, Guarded<crate::server::state::exchange::Accepted<'d>> = G>,
+        R: Application<'d, ID, Incoming = I>,
     {
         while let Some(ready) = connection.ready() {
             if let Some(cause) = ready.rejection() {
@@ -267,7 +186,7 @@ where
                 let exchange = identify(conn, stream);
                 let book = &mut *self;
                 let Some(occupied) = book.incoming.entry(stream) else { continue; };
-                if let Err(error) = ingress::discard::<_, _, _, R, _>(
+                if let Err(error) = ingress::discard(
                     occupied, &mut book.build_ready, &mut book.admission_ready,
                     &mut book.body_credit, mode.body(exchange),
                 ) {
@@ -297,7 +216,7 @@ where
     /// when every canonical root is empty.
     pub(super) fn audit<F: rules::Policy>(
         &self,
-        connection: &machine::Connection<crate::ServerRole, F, resident::Shared<'d>>,
+        connection: &machine::Connection<'d, crate::ServerRole, F, resident::Shared<'d>>,
         tasks: usize,
         empty: bool,
     ) -> audit::Snapshot {
@@ -321,4 +240,3 @@ where
             .stage_bytes(usize::from(!res_ok))
     }
 }
-mod slot;

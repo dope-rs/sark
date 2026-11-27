@@ -11,41 +11,38 @@ use crate::{
 
 /// Shared view of protocol bytes waiting for the final link.
 #[repr(transparent)]
-pub struct Output<
-    'a,
+pub struct Output<'a, 'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage = storage::Shared,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
-    pub(in crate::conn::machine) conn: &'a machine::Connection<R, F, C, A, E>,
+    pub(in crate::conn::machine) conn: &'a machine::Connection<'d, R, F, C, A, E>,
 }
 
 /// Shared view of negotiated connection settings.
 #[repr(transparent)]
-pub struct Settings<
-    'a,
+pub struct Settings<'a, 'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage = storage::Shared,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
-    pub(in crate::conn::machine) conn: &'a machine::Connection<R, F, C, A, E>,
+    pub(in crate::conn::machine) conn: &'a machine::Connection<'d, R, F, C, A, E>,
 }
 
 /// Shared view of connection and stream lifecycle state.
 #[repr(transparent)]
-pub struct Status<
-    'a,
+pub struct Status<'a, 'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage = storage::Shared,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
-    pub(in crate::conn::machine) conn: &'a machine::Connection<R, F, C, A, E>,
+    pub(in crate::conn::machine) conn: &'a machine::Connection<'d, R, F, C, A, E>,
 }
 
 const _: () = {
@@ -56,11 +53,11 @@ const _: () = {
     );
 };
 
-impl<'a, R, F, C, A, E> Output<'a, R, F, C, A, E>
+impl<'d, 'a, R, F, C, A, E> Output<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -89,11 +86,11 @@ where
     }
 }
 
-impl<'a, R, F, C, A, E> Settings<'a, R, F, C, A, E>
+impl<'d, 'a, R, F, C, A, E> Settings<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -114,11 +111,11 @@ where
     }
 }
 
-impl<R, F, C, A, E> Status<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> Status<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -203,10 +200,10 @@ where
 const _: () = {
     use core::mem::{align_of, size_of};
 
-    assert!(size_of::<Output<'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(size_of::<Settings<'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(size_of::<Status<'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Output<'static, crate::ClientRole>>() == align_of::<usize>());
-    assert!(align_of::<Settings<'static, crate::ClientRole>>() == align_of::<usize>());
-    assert!(align_of::<Status<'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Output<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
+    assert!(size_of::<Settings<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
+    assert!(size_of::<Status<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
+    assert!(align_of::<Output<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(align_of::<Settings<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(align_of::<Status<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
 };

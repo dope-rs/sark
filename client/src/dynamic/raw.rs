@@ -1,16 +1,16 @@
 use std::{cell::UnsafeCell, mem::MaybeUninit, num::NonZero};
 
-use dope::{core::driver::route::Identity, manifold::app::dispatch};
+use dope::core::{driver::route::Identity, topology::lending};
 use o3::alloc::array;
 
 use crate::dynamic::{Connector, Machine, channel, origin::Registered};
 
 // SAFETY: this wrapper owns only its pinned Machine and forwards every lifecycle
 // operation to it; the exact child retains its stopped and resumed cleanup proof.
-unsafe impl<'s, 'd, ID: Identity> dispatch::raw::Resume<'d>
+unsafe impl<'s, 'd, ID: Identity> lending::raw::Resume<'d>
     for Connector<'s, 'd, ID>
 where
-    Machine<'s, 'd, ID, channel::Port<'d, ID>>: dispatch::raw::Resume<'d>,
+    Machine<'s, 'd, ID, channel::Port<'d, ID>>: lending::raw::Resume<'d>,
 {
 }
 

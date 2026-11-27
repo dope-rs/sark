@@ -1,13 +1,11 @@
-use std::mem;
-
-use o3::buffer::{self, resident, storage};
+use o3::buffer::{self, resident, segments::source::Copies, storage};
 use sark_http::{
     field,
     h1::{field::Entry, head::response::Coding},
     payload::response::status,
 };
 
-use crate::reply::detach::{self, copies::Copies};
+use crate::reply::detach;
 
 /// One retained, syntactically admitted HTTP/1 field section.
 #[repr(transparent)]
@@ -43,11 +41,7 @@ impl<'d> Fields<resident::Shared<'d>> {
 
     /// Transfers unique backing without changing this admitted field extent.
     pub(crate) fn prepare(&mut self) -> Option<&resident::Shared<'d>> {
-        self.owner = match mem::take(&mut self.owner).try_owned() {
-            Ok(owner) => owner.into(),
-            Err(owner) => owner,
-        };
-        self.owner.scope()
+        self.owner.prepare_owned()
     }
 
     pub(crate) fn try_retain(
@@ -56,7 +50,9 @@ impl<'d> Fields<resident::Shared<'d>> {
         part: detach::Part,
     ) -> Result<Fields<storage::Shared>, detach::Error> {
         Ok(Fields {
-            owner: copies.try_retain(self.owner, part)?,
+            owner: copies
+                .try_retain(self.owner)
+                .map_err(|cause| detach::Error::copy(part, cause))?,
         })
     }
 }

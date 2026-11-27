@@ -12,12 +12,11 @@ use sark_http::field::metadata::section::rules;
 
 use crate::{conn::machine, server::task::timers, stream};
 
-pub(crate) mod exchange;
 mod root;
 
 pub(crate) use root::try_sync;
 
-pub(crate) trait Transitions<C: Copy>: life::Mode<C, stream::Key> {
+pub trait Transitions<C: Copy>: life::Mode<C, stream::Key> {
     const EXCHANGE_DEADLINES: bool;
 
     fn progress(&mut self, exchange: Id<C, stream::Key>);
@@ -83,7 +82,7 @@ where
 
     pub(crate) fn observe_head<F>(
         &mut self,
-        conn: &machine::Connection<crate::ServerRole, F, resident::Shared<'d>>,
+        conn: &machine::Connection<'d, crate::ServerRole, F, resident::Shared<'d>>,
     ) where
         F: rules::Policy,
     {

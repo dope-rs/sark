@@ -24,7 +24,6 @@ use handler::{
     net,
 };
 use mux::app;
-use o3::buffer::resident;
 use sark_core::{
     duplex,
     life::{
@@ -33,7 +32,7 @@ use sark_core::{
         mode::Observed,
         session,
     },
-    manifold::task::app::Runtime,
+    manifold::task::app::Spec,
 };
 use sark_http::{field::metadata::block, payload::compress::dynamic::hash};
 use schedule::ready::task::owner;
@@ -50,7 +49,7 @@ use crate::{
 #[pin_project::pin_project(!Unpin)]
 pub struct Handler<
     'd,
-    R: Runtime<'d>,
+    R: Spec<'d>,
     O,
     L = session::Disabled,
     E = deadline::Disabled,
@@ -68,7 +67,7 @@ pub struct Handler<
 }
 impl<'d, R, M, L, E, Q> Handler<'d, R, M, L, E, Q>
 where
-    R: Runtime<'d>,
+    R: Spec<'d>,
 {
     pub fn new(
         router: R,
@@ -94,23 +93,23 @@ where
         }
     }
     fn accept<const ID: u8, const FLUSH: bool, B>(
-        event: stream::Event<'_, Self, ID, B, resident::Shared<'d>, id::Driver<'d>>,
+        event: stream::Event<'_, 'd, Self, ID, B, id::Driver<'d>>,
     ) -> mux::Disposition
     where
         L: rotation::Policy<'d>,
         E: deadline::Policy<'d>,
         E::State: State<'d>,
-        R: Runtime<'d, Target = server::Handle<'d, ID>>,
+        R: server::Application<'d, ID>,
         M: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
         M::Retention: dope_quic::stream::release::Mode,
         B: Retain<'d>,
         Self: handler::Handler<
+                'd,
                 ID,
                 B,
-                resident::Shared<'d>,
                 id::Driver<'d>,
-                Connection = server::Session<'d, R, L, E::State, M::Retention>,
+                Connection = server::Session<'d, R, ID, L, E::State, M::Retention>,
             >,
     {
         let (this, mut slot, handle, event, now) = event.into();
@@ -133,27 +132,27 @@ where
         result
     }
 }
-impl<'d, R, O, L, E, Q, const ID: u8, B>
-    handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>> for Handler<'d, R, O, L, E, Q>
+impl<'d, R, O, L, E, Q, const ID: u8, B> handler::Handler<'d, ID, B, id::Driver<'d>>
+    for Handler<'d, R, O, L, E, Q>
 where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
-    Q: packet::Mode<Self, ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    R: server::Application<'d, ID>,
+    Q: packet::Mode<'d, Self, ID, B, id::Driver<'d>>,
     O: server::Mode<'d, ID>,
     L: rotation::Policy<'d>,
     E: deadline::Policy<'d>,
     B: Retain<'d>,
 {
-    type Connection = server::Session<'d, R, L, E::State, O::Retention>;
+    type Connection = server::Session<'d, R, ID, L, E::State, O::Retention>;
     type Create = Self;
     type Events = O::Events<R, L, E, Q, B>;
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8, B> socket::Sink<ID, B, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, R, O, L, E, Q, const ID: u8, B> socket::Sink<'d, ID, B, id::Driver<'d>>
     for Handler<'d, R, O, L, E, Q>
 where
-    R: Runtime<'d>,
+    R: Spec<'d>,
     B: Retain<'d>,
-    Self: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    Self: handler::Handler<'d, ID, B, id::Driver<'d>>,
     O: Mode<id::Domain<id::Driver<'d>, ID>, net::Owner<id::Driver<'d>, ID>>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
 {
@@ -213,33 +212,33 @@ where
     }
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8, B> closing::Sink<ID, B, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, R, O, L, E, Q, const ID: u8, B> closing::Sink<'d, ID, B, id::Driver<'d>>
     for Handler<'d, R, O, L, E, Q>
 where
-    R: Runtime<'d>,
+    R: Spec<'d>,
     B: Retain<'d>,
-    Self: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    Self: handler::Handler<'d, ID, B, id::Driver<'d>>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
     O::Retention: dope_quic::stream::release::Mode,
 {
-    fn closing(event: closing::Event<'_, Self, ID, B, resident::Shared<'d>, id::Driver<'d>>) {
+    fn closing(event: closing::Event<'_, 'd, Self, ID, B, id::Driver<'d>>) {
         let (this, _, handle) = event.into();
         life::Mode::observe(this.project().observer, life::Event::SessionClosing(handle));
     }
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8, B> close::Sink<ID, B, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, R, O, L, E, Q, const ID: u8, B> close::Sink<'d, ID, B, id::Driver<'d>>
     for Handler<'d, R, O, L, E, Q>
 where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
+    R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
     O::Retention: dope_quic::stream::release::Mode,
     Self: handler::Handler<
+            'd,
             ID,
             B,
-            resident::Shared<'d>,
             id::Driver<'d>,
-            Connection = server::Session<'d, R, L, E::State, O::Retention>,
+            Connection = server::Session<'d, R, ID, L, E::State, O::Retention>,
             Create = Self,
         >,
     L: rotation::Policy<'d>,
@@ -248,23 +247,25 @@ where
     B: Retain<'d>,
 {
     /// QUIC has ended application access and released stream owners; terminal transport may remain.
-    fn close(event: close::Event<'_, Self, ID, B, resident::Shared<'d>, id::Driver<'d>>) {
+    fn close(event: close::Event<'_, 'd, Self, ID, B, id::Driver<'d>>) {
         let (this, _, state, handle) = event.into_parts();
         let mut this = this.project();
-        let snapshot = state.cancel_owned::<ID, _>(this.router.as_mut(), this.observer, handle);
-        if let Err(cause) = Runtime::try_retire(this.router.as_ref(), owner::Owner::from(handle)) {
+        let snapshot = state.cancel_owned(this.router.as_mut(), this.observer, handle);
+        if let Err(cause) =
+            server::Application::try_retire(this.router.as_ref(), owner::Owner::from(handle))
+        {
             life::Mode::diagnostic(this.observer, &cause);
         }
         life::Mode::close(this.observer, handle, move || snapshot.wire_bytes(0));
     }
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8, B> endpoint::Sink<ID, B, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, R, O, L, E, Q, const ID: u8, B> endpoint::Sink<'d, ID, B, id::Driver<'d>>
     for Handler<'d, R, Observed<O>, L, E, Q>
 where
-    R: Runtime<'d>,
+    R: Spec<'d>,
     B: Retain<'d>,
-    Self: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    Self: handler::Handler<'d, ID, B, id::Driver<'d>>,
     O: Observer<id::Domain<id::Driver<'d>, ID>, net::Owner<id::Driver<'d>, ID>>,
 {
     fn endpoint(event: endpoint::Event<'_, Self, ID, id::Driver<'d>>) {
@@ -292,39 +293,40 @@ where
     }
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8, B, M> release::Sink<ID, B, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, R, O, L, E, Q, const ID: u8, B> release::Sink<'d, ID, B, id::Driver<'d>>
     for Handler<'d, R, O, L, E, Q>
 where
-    R: Runtime<'d>,
+    R: Spec<'d>,
     B: Retain<'d>,
-    Self: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
-    M: dope_quic::stream::release::Mode,
+    Self: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = o3::buffer::hold::evidence::On>,
 {
     fn release(event: release::Event<'_, Self, ID, id::Driver<'d>>) -> app::Readiness {
         let (this, handle, release) = event.into_parts();
         let mut proof = owners::Projection::new(this.project().observer, handle);
-        let retained = M::project(|| release.charge);
         dope_quic::stream::release::Sink::release(
-            &mut proof, retained, release.source, release.cause,
+            &mut proof,
+            release.charge,
+            release.source,
+            release.cause,
         );
         app::Readiness::Preserve
     }
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8, B> ready::Sink<ID, B, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, R, O, L, E, Q, const ID: u8, B> ready::Sink<'d, ID, B, id::Driver<'d>>
     for Handler<'d, R, O, L, E, Q>
 where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
+    R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     O::Retention: dope_quic::stream::release::Mode,
     Self: handler::Handler<
+            'd,
             ID,
             B,
-            resident::Shared<'d>,
             id::Driver<'d>,
-            Connection = server::Session<'d, R, L, E::State, O::Retention>,
+            Connection = server::Session<'d, R, ID, L, E::State, O::Retention>,
             Create = Self,
         >,
     L: rotation::Policy<'d>,
@@ -332,7 +334,7 @@ where
     E::State: State<'d>,
     B: Retain<'d>,
 {
-    fn established(event: ready::Event<'_, Self, ID, B, resident::Shared<'d>, id::Driver<'d>>) {
+    fn established(event: ready::Event<'_, 'd, Self, ID, B, id::Driver<'d>>) {
         let (this, mut slot, handle, now) = event.into();
         let ready = {
             let (state, conn) = slot.split();
@@ -372,19 +374,19 @@ where
     }
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8, B>
-    create::Mode<Self, ID, B, resident::Shared<'d>, id::Driver<'d>> for Handler<'d, R, O, L, E, Q>
+impl<'d, R, O, L, E, Q, const ID: u8, B> create::Mode<'d, Self, ID, B, id::Driver<'d>>
+    for Handler<'d, R, O, L, E, Q>
 where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
+    R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     O::Retention: dope_quic::stream::release::Mode,
     Self: handler::Handler<
+            'd,
             ID,
             B,
-            resident::Shared<'d>,
             id::Driver<'d>,
-            Connection = server::Session<'d, R, L, E::State, O::Retention>,
+            Connection = server::Session<'d, R, ID, L, E::State, O::Retention>,
             Create = Self,
         >,
     L: rotation::Policy<'d>,
@@ -393,8 +395,8 @@ where
     B: Retain<'d>,
 {
     fn create(
-        event: create::Event<'_, Self, ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    ) -> create::Decision<server::Session<'d, R, L, E::State, O::Retention>> {
+        event: create::Event<'_, 'd, Self, ID, B, id::Driver<'d>>,
+    ) -> create::Decision<server::Session<'d, R, ID, L, E::State, O::Retention>> {
         let (this, mut conn, handle) = event.into_parts();
         let view = this.as_ref().project_ref();
         let session = match server::Session::try_new(view.config, view.deadline, view.seed.clone())
@@ -412,7 +414,7 @@ where
                 return create::Decision::Reject;
             }
         };
-        if let Err(cause) = Runtime::register(
+        if let Err(cause) = server::Application::register(
             this.as_ref().project_ref().router,
             owner::Owner::from(handle),
         ) {
@@ -425,19 +427,19 @@ where
     }
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8, B> stream::Sink<ID, B, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, R, O, L, E, Q, const ID: u8, B> stream::Sink<'d, ID, B, id::Driver<'d>>
     for Handler<'d, R, O, L, E, Q>
 where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
+    R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + Mode<id::Domain<id::Driver<'d>, ID>, net::Owner<id::Driver<'d>, ID>>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     Self: handler::Handler<
+            'd,
             ID,
             B,
-            resident::Shared<'d>,
             id::Driver<'d>,
-            Connection = server::Session<'d, R, L, E::State, O::Retention>,
+            Connection = server::Session<'d, R, ID, L, E::State, O::Retention>,
             Create = Self,
         >,
     O::Retention: dope_quic::stream::release::Mode,
@@ -446,23 +448,19 @@ where
     E::State: State<'d>,
     B: Retain<'d>,
 {
-    fn stream(
-        event: stream::Event<'_, Self, ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    ) -> mux::Disposition {
+    fn stream(event: stream::Event<'_, 'd, Self, ID, B, id::Driver<'d>>) -> mux::Disposition {
         Self::accept::<ID, true, B>(event)
     }
 
-    fn early(
-        event: stream::Event<'_, Self, ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    ) -> mux::Disposition {
+    fn early(event: stream::Event<'_, 'd, Self, ID, B, id::Driver<'d>>) -> mux::Disposition {
         Self::accept::<ID, false, B>(event)
     }
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8, B> packet::Sink<ID, B, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, R, O, L, E, Q, const ID: u8, B> packet::Sink<'d, ID, B, id::Driver<'d>>
     for Handler<'d, R, O, L, E, Q>
 where
-    R: Runtime<'d>,
+    R: Spec<'d>,
     B: Retain<'d>,
     O: failure::Packet,
 {
@@ -474,7 +472,7 @@ where
 
 impl<'d, R, O, L, E, Q, const ID: u8> cert::Sink<ID, id::Driver<'d>> for Handler<'d, R, O, L, E, Q>
 where
-    R: Runtime<'d>,
+    R: Spec<'d>,
     O: failure::Sink<id::Handle<id::Driver<'d>, ID>>,
 {
     fn certificate(event: cert::Event<'_, '_, Self, ID, id::Driver<'d>>) {

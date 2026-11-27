@@ -2,20 +2,16 @@
 
 use std::mem;
 
-use book::input;
 use dope::core::driver::schedule::ready::task::owner;
 use dope_quic::{conn::id, wire::stream::Id};
 use o3::{
-    buffer::{segments, segments::assembly},
+    buffer::segments,
     depot::{capacity, map},
 };
-use requests::{book, entries};
 use sark_core::{
     body,
-    body::{buffered, credit, flow},
+    body::credit,
     duplex::machine,
-    manifold,
-    manifold::task::{Target, app::Runtime},
     route,
 };
 pub use startup::setup::Setup;
@@ -33,6 +29,9 @@ pub mod task;
 
 pub use handler::{Handler, mode::Mode, tasks::Tasks};
 pub use session::Session;
+pub use crate::manifold::requests::entries::live::Input;
+pub use requests::Id as RequestId;
+pub use task::ingress::head::{Application, Head, InputWork, Outcome};
 
 fn credit_error_code(error: credit::Error) -> frame::ErrorCode {
     match error {
@@ -46,20 +45,19 @@ fn credit_error_code(error: credit::Error) -> frame::ErrorCode {
     }
 }
 
-fn body_error_code(error: &body::Error) -> frame::ErrorCode {
+pub fn body_error_code(error: &body::Error) -> frame::ErrorCode {
     match error {
         body::Error::TooLarge { .. } | body::Error::Overflow { .. } => {
             frame::ErrorCode::ExcessiveLoad
         }
         body::Error::LengthMismatch { .. }
-        | body::Error::InputIncomplete
         | body::Error::InputFinished => frame::ErrorCode::Message,
         body::Error::SegmentMismatch => frame::ErrorCode::Internal,
         body::Error::Credit(error) => credit_error_code(*error),
     }
 }
 
-fn reject_error_code(error: route::Reject) -> frame::ErrorCode {
+pub fn reject_error_code(error: route::Reject) -> frame::ErrorCode {
     match error {
         route::Reject::BadRequest => frame::ErrorCode::Message,
         route::Reject::Internal => frame::ErrorCode::Internal,
@@ -68,46 +66,7 @@ fn reject_error_code(error: route::Reject) -> frame::ErrorCode {
     }
 }
 
-fn input_error_code<'d, R: Runtime<'d>>(
-    error: input::Error<R::PushError>,
-) -> frame::ErrorCode {
-    match error {
-        input::Error::Request(error) => request_error_code(error),
-        input::Error::Build(error) => reject_error_code(R::reject_push(error)),
-    }
-}
-
-fn payload_error_code(error: buffered::Error<assembly::Error>) -> frame::ErrorCode {
-    match error {
-        buffered::Error::Body(error) => body_error_code(&error),
-        buffered::Error::Retain(_) => frame::ErrorCode::ExcessiveLoad,
-    }
-}
-
-fn flow_error_code<'d, R: Runtime<'d>>(
-    error: flow::Error<R::StepError>,
-) -> frame::ErrorCode {
-    match error {
-        flow::Error::LengthMismatch => frame::ErrorCode::Message,
-        flow::Error::Credit(error) => credit_error_code(error),
-        flow::Error::Build(error) => reject_error_code(R::reject_step(error)),
-        flow::Error::Release { .. } => frame::ErrorCode::Internal,
-    }
-}
-
-fn build_error_code<'d, R: Runtime<'d>>(
-    error: entries::Failure<R::StepError>,
-) -> frame::ErrorCode {
-    match error {
-        entries::Failure::Step(error) => flow_error_code::<R>(error),
-        entries::Failure::Admit(error) => body_error_code(&error),
-        entries::Failure::StepRelease { .. } | entries::Failure::AdmitRelease { .. } => {
-            frame::ErrorCode::Internal
-        }
-    }
-}
-
-fn request_error_code(error: requests::Error) -> frame::ErrorCode {
+pub(in crate::manifold) fn request_error_code(error: requests::Error) -> frame::ErrorCode {
     match error {
         requests::Error::Segments(
             segments::Error::SegmentCapacity(_)
@@ -115,7 +74,6 @@ fn request_error_code(error: requests::Error) -> frame::ErrorCode {
             | segments::Error::Retain(_),
         ) => frame::ErrorCode::ExcessiveLoad,
         requests::Error::Body(error) => body_error_code(&error),
-        requests::Error::Payload(error) => payload_error_code(error),
         requests::Error::Malformed
         | requests::Error::Unsupported
         | requests::Error::Duplex(machine::FinishError::Finished | machine::FinishError::Closed) => {
@@ -175,12 +133,6 @@ pub struct Handle<'d, const ID: u8> {
     connection: id::Handle<id::Driver<'d>, ID>,
     request: requests::Id,
 }
-
-// SAFETY: every `Handle` is minted by `Handle::from_request` from one resident
-// connection handle, so each target names exactly one protocol identity domain.
-unsafe impl<const ID: u8> manifold::raw::Target for Handle<'_, ID> {}
-
-impl<const ID: u8> Target for Handle<'_, ID> {}
 
 impl<'d, const ID: u8> owner::Source for Handle<'d, ID> {
     type Identity = id::Handle<id::Driver<'d>, ID>;

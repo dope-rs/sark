@@ -2,7 +2,7 @@ pub mod common;
 
 use std::{io, net::TcpListener, time::Duration};
 
-use common::client::assert_shutdown;
+use common::client::Shutdown;
 use common::client::{
     routes::*,
     runtime::{
@@ -52,7 +52,7 @@ fn redirect_cannot_replay_secrets() {
                             .expect("cross-origin redirect must fail");
                         assert!(matches!(failure.cause(), sark_client::Error::Request(sark_client::RequestError::CrossOrigin)));
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("client scope");
@@ -96,7 +96,7 @@ fn absolute_rejects_headers_and_body_before_dial() {
                 ));
             }
         },
-        assert_shutdown,
+        &mut Shutdown,
         |cause| panic!("{cause:?}"),
     )
     .expect("client scope");
@@ -143,7 +143,7 @@ fn redirect_alias_reuses_origin() {
                         .expect("drive HTTP request")
                         .expect("same-origin redirect response")
                 },
-                assert_shutdown,
+                &mut Shutdown,
                 |cause| panic!("{cause:?}"),
             )
             .expect("client scope");
@@ -203,7 +203,7 @@ fn routes_each_origin() {
                                         })
                                         .collect::<Vec<_>>()
                                 },
-                                assert_shutdown,
+                                &mut Shutdown,
                                 |cause| panic!("{cause:?}"),
                             )
                             .expect("client scope");

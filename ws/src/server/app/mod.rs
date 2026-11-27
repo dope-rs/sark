@@ -10,7 +10,7 @@ use dope::manifold::{
     },
     timing,
 };
-use handler::{failures, retire, send};
+use handler::failures;
 use o3::buffer::{bytes, storage, write::Sink as _};
 use conn::write::{self, body, error};
 
@@ -42,17 +42,16 @@ pub struct App<H: Sink> {
     temp: Vec<u8>,
 }
 
-impl<'d, ID: Identity, H: Sink> handler::Application<'d, ID> for App<H> {
+impl<'w, 'd: 'w, ID: Identity, H: Sink> handler::Application<'w, 'd, ID> for App<H> {
     type Conn = ConnState;
     type Build = convert::Infallible;
     type Wire = wire::Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = storage::Shared;
     type EgressTag = ();
     type EgressMode = egress::exec::Fallible;
     type Input = receive::Coupled;
-    type Send = send::Run;
+    const NOTIFY: bool = true;
 
     fn connection(self: pin::Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(ConnState::new(self.max_message_size))
@@ -70,7 +69,7 @@ impl<'d, ID: Identity, H: Sink> handler::Application<'d, ID> for App<H> {
     fn accept(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut conn: Ctx<'_, '_, 'd, ID>,
+        mut conn: Ctx<'_, 'w, 'd, ID>,
     ) -> receive::Outcome {
         use conn::deadline::Error;
 
@@ -92,8 +91,8 @@ impl<'d, ID: Identity, H: Sink> handler::Application<'d, ID> for App<H> {
     fn timeout(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
-        _: Ctx<'_, '_, 'd, ID>,
-        _: &mut driver::Context<'_, 'd>,
+        _: Ctx<'_, 'w, 'd, ID>,
+        _: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         if matches!(state.phase, Phase::Handshake | Phase::Opening) {
             self.user.failed(server::Error::OpenTimeout);
@@ -106,7 +105,7 @@ impl<'d, ID: Identity, H: Sink> handler::Application<'d, ID> for App<H> {
     fn close_gate(
         self: pin::Pin<&Self>,
         state: &Self::Conn,
-        _: conn::Ref<'_, '_, 'd, ID, Self::Wire>,
+        _: conn::Ref<'_, 'w, 'd, ID, Self::Wire>,
     ) -> CloseGate {
         if state.pending.is_some()
             || matches!(
@@ -126,9 +125,9 @@ impl<'d, ID: Identity, H: Sink> handler::Application<'d, ID> for App<H> {
     fn eof(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut conn: Ctx<'_, '_, 'd, ID>,
+        mut conn: Ctx<'_, 'w, 'd, ID>,
         _: receive::End,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         state.eof = true;
         self.get_mut().pump(state, &mut conn, driver);
@@ -137,31 +136,30 @@ impl<'d, ID: Identity, H: Sink> handler::Application<'d, ID> for App<H> {
     fn activate(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut conn: Ctx<'_, '_, 'd, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: Ctx<'_, 'w, 'd, ID>,
+        driver: &mut driver::Local<'d>,
     ) {
         self.get_mut().pump(state, &mut conn, driver);
     }
-}
 
-impl<'d, ID: Identity, H: Sink> handler::Borrowed<'d, ID> for App<H> {
-    fn chunk<R: bytes::TryRetain>(
+    fn receive<'call, R: bytes::TryRetain>(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: Ctx<'_, '_, 'd, ID>,
+        conn: Ctx<'_, 'w, 'd, ID>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> receive::Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> receive::Outcome
+    where
+        'w: 'call,
+    {
         self.get_mut().chunk(state, conn, chunk, driver)
     }
-}
 
-impl<'d, ID: Identity, H: Sink> send::Drive<'d, ID> for App<H> {
     fn send(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut conn: Ctx<'_, '_, 'd, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: Ctx<'_, 'w, 'd, ID>,
+        driver: &mut driver::Local<'d>,
     ) {
         self.get_mut().pump(state, &mut conn, driver);
     }
@@ -183,7 +181,7 @@ impl<H: Sink> App<H> {
         state: &mut ConnState,
         mut conn: Ctx<'_, '_, 'd, ID>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> receive::Outcome {
         use receive::Outcome;
         match state.phase {
@@ -271,7 +269,7 @@ impl<H: Sink> App<H> {
         conn: &mut Ctx<'_, '_, 'd, ID>,
         chunk: &[u8],
         accept: Option<(server::Opening<'_>, &[u8; 28])>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Commit {
         let cause = 'admit: {
             let mut native_slot = mem::MaybeUninit::uninit();
@@ -313,7 +311,7 @@ impl<H: Sink> App<H> {
         &self,
         state: &mut ConnState,
         conn: &mut Ctx<'_, '_, 'd, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Commit {
         let cause = 'admit: {
             let mut native_slot = mem::MaybeUninit::uninit();
@@ -338,7 +336,7 @@ impl<H: Sink> App<H> {
         &self,
         state: &mut ConnState,
         conn: &mut Ctx<'_, '_, 'd, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         if Self::send_pending(state, conn, driver) != Commit::Committed {
             return;
@@ -416,7 +414,7 @@ mod raw {
         pub(super) fn send_pending<'d, ID: Identity>(
             state: &mut ConnState,
             conn: &mut Ctx<'_, '_, 'd, ID>,
-            driver: &mut driver::Context<'_, 'd>,
+            driver: &mut driver::Local<'d>,
         ) -> Commit {
             let pending = ptr::from_mut(&mut state.pending);
             // SAFETY: this pointer retains the sole pending field loan through admission.
@@ -427,7 +425,7 @@ mod raw {
                     slot::Vacant::new(&mut *ptr::from_mut(value).cast::<mem::MaybeUninit<_>>())
                         .assume_init()
                 };
-                match conn.admit(value, driver) {
+                match conn.admit::<storage::Shared, 0>(value, driver) {
                     Ok(()) => {
                         // SAFETY: admission consumed the field; retire only its old Option.
                         unsafe { pending.write(None) };

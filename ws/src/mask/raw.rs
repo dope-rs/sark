@@ -17,12 +17,12 @@ impl<'a> Init<'a> {
 
 // SAFETY: the immutable source borrow retains its exact length and disjointness
 // from the exclusively borrowed output. The shared kernel writes every byte once.
-unsafe impl buffer::raw::Initializer for Init<'_> {
+unsafe impl buffer::raw::Initializer for &Init<'_> {
     fn len(&self) -> usize {
         self.source.len()
     }
 
-    unsafe fn initialize(&self, target: *mut MaybeUninit<u8>) {
+    unsafe fn initialize(self, target: *mut MaybeUninit<u8>) {
         // SAFETY: admission supplies the full writable destination; the source
         // remains borrowed and the copy kernel never reads destination bytes.
         unsafe {

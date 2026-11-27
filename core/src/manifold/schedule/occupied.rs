@@ -1,6 +1,6 @@
 use std::{cell, marker};
 
-use o3::depot::queue::indexed::lanes::entry;
+use o3::depot::{array::Index, queue::indexed::lanes::entry};
 
 use crate::manifold::{
     self,
@@ -9,17 +9,14 @@ use crate::manifold::{
 
 /// One admitted resident owner.
 #[must_use = "an occupied entry retains its exclusive schedule borrow"]
-pub struct Occupied<'a, K: manifold::raw::Key, T, B: Block> {
-    slot: entry::Occupied<'a, K, T, LANES>,
+pub struct Occupied<'a, K: manifold::raw::Key, T, B: Block, const N: usize = LANES> {
+    slot: entry::Occupied<'a, K, T, N>,
     policy: &'a mut Policy,
     block: marker::PhantomData<cell::Cell<B>>,
 }
 
-impl<'a, K: manifold::raw::Key, T, B: Block> Occupied<'a, K, T, B> {
-    pub(super) const fn new(
-        slot: entry::Occupied<'a, K, T, LANES>,
-        policy: &'a mut Policy,
-    ) -> Self {
+impl<'a, K: manifold::raw::Key, T, B: Block, const N: usize> Occupied<'a, K, T, B, N> {
+    pub(super) const fn new(slot: entry::Occupied<'a, K, T, N>, policy: &'a mut Policy) -> Self {
         Self {
             slot,
             policy,
@@ -27,7 +24,7 @@ impl<'a, K: manifold::raw::Key, T, B: Block> Occupied<'a, K, T, B> {
         }
     }
 
-    pub fn into_inner(self) -> super::Entry<'a, K, T> {
+    pub fn into_inner(self) -> super::Entry<'a, K, T, N> {
         self.slot
     }
 
@@ -39,7 +36,7 @@ impl<'a, K: manifold::raw::Key, T, B: Block> Occupied<'a, K, T, B> {
         self.slot.get_mut()
     }
 
-    pub fn activate(self, next: Activation<B>) {
+    pub fn activate(&mut self, next: Activation<B>) {
         let Activation::Activate { blocked, class } = next else {
             return;
         };
@@ -55,5 +52,11 @@ impl<'a, K: manifold::raw::Key, T, B: Block> Occupied<'a, K, T, B> {
 
     pub fn discard(self) {
         self.slot.discard();
+    }
+
+    pub fn wake_egress(&mut self) {
+        self.slot
+            .move_all(Index::<N>::at::<4>(), Index::<N>::at::<0>());
+        self.policy.release_data();
     }
 }

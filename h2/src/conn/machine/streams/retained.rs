@@ -18,15 +18,14 @@ use crate::{
 };
 
 #[repr(transparent)]
-pub struct Retained<
-    'a,
+pub struct Retained<'a, 'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage = storage::Shared,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
-    pub(super) conn: &'a mut machine::Connection<R, F, C, A, E>,
+    pub(super) conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
 }
 
 pub(super) struct Parts<'a> {
@@ -36,35 +35,23 @@ pub(super) struct Parts<'a> {
     len: usize,
 }
 
-pub(super) struct Front<'d>(pub(super) segments::Nonempty<resident::Shared<'d>>);
-
-impl streams::Source for Front<'_> {
-    fn len(&self) -> usize {
-        self.0.front().len()
-    }
-
-    fn resident(&self, amount: usize) -> usize {
-        hold::Charge::from_owner(amount, buffer::Residency::resident(self.0.front())).resident_bytes
-    }
-}
-
 const _: () = {
     use core::mem::{align_of, size_of};
 
-    assert!(size_of::<Retained<'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Retained<'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Retained<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
+    assert!(align_of::<Retained<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
 };
 
 impl Parts<'_> {
-    pub(super) fn try_take<C: session::Storage>(
+    pub(super) fn try_take<'d>(
         self,
         amount: usize,
-    ) -> Result<(payloads::Inline, Option<C>), rc::Error> {
+    ) -> Result<(payloads::Inline, segments::Source<'d>), rc::Error> {
         let head = amount.min(self.prefix.len());
         let used = amount - head;
         let inline = payloads::Inline::prefix(self.prefix, head);
         let body = if used == 0 {
-            None
+            segments::Source::EMPTY
         } else {
             let mut body = if amount == self.len {
                 mem::take(self.body)
@@ -73,54 +60,35 @@ impl Parts<'_> {
             };
             body.consume_max(self.off);
             let part = buffer::raw::Segment::prefix(body, used);
-            Some(C::from(part))
+            segments::Source::from(resident::Shared::from(part))
         };
         Ok((inline, body))
     }
 }
 
 impl streams::Source for Parts<'_> {
-    fn len(&self) -> usize {
+    type Prefix<const N: usize> = Self;
+
+    fn len<M: modes::Mode>(&self) -> usize {
         self.len
     }
 
-    fn resident(&self, amount: usize) -> usize {
-        let body = amount.saturating_sub(self.prefix.len());
-        hold::Charge::from_owner(body, buffer::Residency::resident(&*self.body)).resident_bytes
+    fn prefix<const N: usize>(self, _: usize) -> Result<Self, conn::Error> { Ok(self) }
+
+    fn resident<const N: usize>(prefix: &Self, amount: usize) -> usize {
+        let body = amount.saturating_sub(prefix.prefix.len());
+        hold::Charge::from_owner(body, buffer::Residency::resident(&*prefix.body)).resident_bytes
     }
 }
 
-impl<R, F, C, A, E> Retained<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> Retained<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub(crate) fn try_to(
-        &mut self,
-        key: stream::Key,
-        data: C,
-        boundary: Boundary,
-        max: streams::Limit,
-    ) -> Result<(conn::DataOutcome, Option<C>), (conn::Error, C)> {
-        let ready = match streams::Prepared::<_, modes::Retained, _>::prepare(
-            self.conn, key, data, boundary, max,
-        ) {
-            streams::Outcome::Ready(ready) => ready,
-            streams::Outcome::Blocked(block, data) => {
-                return Ok((conn::DataOutcome::Blocked(block), Some(data)));
-            }
-            streams::Outcome::Failed(error, data) => return Err((error, data)),
-        };
-        let (sent, rest) = ready.send()?;
-        if matches!(sent.state, stream::State::Closed) {
-            self.conn.state.active_streams.remove_key(key, false);
-        }
-        Ok((conn::DataOutcome::sent(sent.length.into_usize()), rest))
-    }
-
     /// Queues a copied prefix and retained owner range without copying the body.
     pub fn try_parts(
         &mut self,
@@ -146,14 +114,14 @@ where
         } else {
             streams::Limit::QUANTUM
         };
-        let ready = match streams::Prepared::<_, modes::Retained, _>::prepare(
+        let ready = match streams::Prepared::<modes::Retained, _>::prepare::<0, _, _, _, _, _>(
             self.conn, key, parts, boundary, limit,
         ) {
             streams::Outcome::Ready(ready) => ready,
-            streams::Outcome::Blocked(block, _) => {
+            streams::Outcome::Blocked(block) => {
                 return Ok(conn::DataOutcome::Blocked(block));
             }
-            streams::Outcome::Failed(error, _) => return Err(error),
+            streams::Outcome::Failed(error) => return Err(error),
         };
         let sent = ready.send()?;
         if matches!(sent.state, stream::State::Closed) {
@@ -163,40 +131,3 @@ where
     }
 }
 
-impl<'d, R, F, A, E> Retained<'_, R, F, resident::Shared<'d>, A, E>
-where
-    R: crate::Role,
-    F: rules::Policy,
-    A: rules::Push,
-    E: event::Evidence,
-{
-    pub(crate) fn try_chunk(
-        &mut self,
-        key: stream::Key,
-        data: segments::Nonempty<resident::Shared<'d>>,
-        boundary: Boundary,
-        max: streams::Limit,
-    ) -> Result<streams::Flow<'d>, (conn::Error, segments::Nonempty<resident::Shared<'d>>)> {
-        let ready = match streams::Prepared::<_, modes::Retained, _>::prepare(
-            self.conn,
-            key,
-            Front(data),
-            boundary,
-            max,
-        ) {
-            streams::Outcome::Ready(ready) => ready,
-            streams::Outcome::Blocked(block, Front(data)) => {
-                return Ok(streams::Flow::Blocked(block, data));
-            }
-            streams::Outcome::Failed(error, Front(data)) => return Err((error, data)),
-        };
-        let (sent, rest) = ready.send()?;
-        if matches!(sent.state, stream::State::Closed) {
-            self.conn.state.active_streams.remove_key(key, false);
-        }
-        Ok(streams::Flow::Sent {
-            bytes: sent.length,
-            rest,
-        })
-    }
-}

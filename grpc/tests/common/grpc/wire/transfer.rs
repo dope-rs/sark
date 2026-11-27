@@ -9,8 +9,8 @@ use sark_h2::{
 use crate::common::grpc::wire::Failure;
 
 pub fn try_request(
-    client: &mut Session<'_>,
-    server: &mut Connection<ServerRole>,
+    client: &mut Session<'_, '_>,
+    server: &mut Connection<'_, ServerRole>,
 ) -> Result<Vec<Id>, Failure> {
     let mut wrote = false;
     let mut streams = Vec::new();
@@ -34,10 +34,12 @@ pub fn try_request(
                     .ingress()
                     .ingest(&prefix[..len])
                     .map_err(Failure::Request)?;
-                server
-                    .ingress()
-                    .ingest(body.as_slice())
-                    .map_err(Failure::Request)?;
+                for bytes in body.segments() {
+                    server
+                        .ingress()
+                        .ingest(bytes)
+                        .map_err(Failure::Request)?;
+                }
             }
         }
         wrote = true;
@@ -57,8 +59,8 @@ pub fn try_request(
 }
 
 pub fn try_response(
-    client: &mut Session<'_>,
-    server: &mut Connection<ServerRole>,
+    client: &mut Session<'_, '_>,
+    server: &mut Connection<'_, ServerRole>,
 ) -> Result<(), Failure> {
     let response = server.output().first();
     if response.is_empty() {

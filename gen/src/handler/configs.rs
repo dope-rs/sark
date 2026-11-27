@@ -7,12 +7,20 @@ pub(crate) struct Attrs {
 
 impl Attrs {
     pub(crate) fn take(source: &mut Vec<syn::Attribute>) -> syn::Result<Self> {
-        let mut attrs = Self { required_gzip: false, max_body: None, date: true, server: true };
+        let mut attrs = Self {
+            required_gzip: false,
+            max_body: None,
+            date: true,
+            server: true,
+        };
         for attr in source.iter() {
             if attr.path().is_ident("gzip") {
                 let option = attr.parse_args::<syn::Ident>()?;
                 if option != "required" {
-                    return Err(syn::Error::new_spanned(option, "unknown #[gzip(...)] option; expected `required`"));
+                    return Err(syn::Error::new_spanned(
+                        option,
+                        "unknown #[gzip(...)] option; expected `required`",
+                    ));
                 }
                 if attrs.required_gzip {
                     return Err(syn::Error::new_spanned(attr, "duplicate #[gzip(required)]"));
@@ -65,8 +73,10 @@ pub(crate) fn build(
             let mode = match output {
                 Some(_) if attrs.required_gzip => quote!(#ns_h1::route::Mode::RequiredGzip),
                 Some(output) => {
-                    let static_lifetime = syn::Lifetime::new("'static", proc_macro2::Span::call_site());
-                    let ty = crate::types::Lifetimes::new(output).response(&static_lifetime, None, &[]);
+                    let static_lifetime =
+                        syn::Lifetime::new("'static", proc_macro2::Span::call_site());
+                    let ty =
+                        crate::types::Lifetimes::new(output).response(&static_lifetime, None, &[]);
                     quote! {
                         match <#ty as #ns_http::payload::response::dispatch::Response<
                             'static, 'static, #name,
@@ -79,8 +89,16 @@ pub(crate) fn build(
                 }
                 None => quote!(#ns_h1::route::Mode::Plain),
             };
-            let date = if attrs.date { quote!(Include) } else { quote!(Omit) };
-            let server = if attrs.server { quote!(Include) } else { quote!(Omit) };
+            let date = if attrs.date {
+                quote!(Include)
+            } else {
+                quote!(Omit)
+            };
+            let server = if attrs.server {
+                quote!(Include)
+            } else {
+                quote!(Omit)
+            };
             quote! {
                 impl #ns_h1::route::PolicyOf for #name {
                     const POLICY: #ns_h1::route::Policy = #ns_h1::route::Policy::new(

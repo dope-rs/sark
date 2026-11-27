@@ -2,8 +2,9 @@ use sark_http::field::literal;
 
 use crate::common::{
     conn::{
-        next_event, request,
-        payload::{Capture, Data as _, Owned as _, Write as _},
+        next_event,
+        payload::{Data as _, Write as _},
+        request,
     },
     field::entry,
     stream::Stream as _,
@@ -20,12 +21,10 @@ use sark_h3::{
         Connection, INLINE_PREFIX_CAPACITY,
         event::Role,
         io::{Receive, Send},
-        output::WritePrefix,
+        output::{Content, WritePayload, WritePrefix},
     },
     frame::{Header, Payload, TYPE_DATA, TYPE_HEADERS, TYPE_PUSH_PROMISE},
-    link::{Flush, Transport},
 };
-use sark_http::payload::response::Body as _;
 
 #[test]
 fn owned_data_segments() {
@@ -44,18 +43,21 @@ fn owned_data_segments() {
         .poll_write()
         .expect("fixed owned-payload scenario must succeed")
         .expect("fixed owned-payload scenario must succeed");
-    let frame = Header::parse(&write.prefix).expect("fixed owned-payload scenario must succeed");
-    assert_eq!(frame.length.get(), 19);
     assert_eq!(size_of::<WritePrefix>(), 32);
-    assert!(matches!(&write.prefix, WritePrefix::Inline(_)));
+    assert!(matches!(
+        &write.content,
+        Content::Data { length, payload: WritePayload::Owned(_) } if length.get() == 19
+    ));
     let boundary = write.boundary();
-    let body = write
-        .payload
-        .into_owned()
-        .expect("DATA retains its owned body segment");
-    assert_eq!(body.as_ptr(), body_ptr);
-    assert_eq!(body, b"owned response body");
-    assert!(matches!(boundary, Boundary::End));
+    if let Content::Data {
+        payload: WritePayload::Owned(body),
+        ..
+    } = write.content
+    {
+        assert_eq!(body.as_ptr(), body_ptr);
+        assert_eq!(body, b"owned response body");
+        assert!(matches!(boundary, Boundary::End));
+    }
 }
 
 #[test]
@@ -81,14 +83,14 @@ fn small_fields_inline() {
         .expect("fixed owned-payload scenario must succeed")
         .expect("fixed owned-payload scenario must succeed");
     assert_eq!(write.charge(), Some(charge));
-    let frame = Header::parse(&write.prefix).expect("fixed owned-payload scenario must succeed");
-    assert!(frame.kind == TYPE_HEADERS);
-    assert!(matches!(&write.prefix, WritePrefix::Inline(_)));
-    assert_eq!(
-        frame.length.get() as usize,
-        write.prefix.len() - frame.header_len
-    );
-    assert!(write.payload.is_none());
+    assert!(matches!(&write.content, Content::Wire { .. }));
+    if let Content::Wire { prefix, payload } = write.content {
+        let frame = Header::parse(&prefix).expect("fixed owned-payload scenario must succeed");
+        assert!(frame.kind == TYPE_HEADERS);
+        assert!(matches!(&prefix, WritePrefix::Inline(_)));
+        assert_eq!(frame.length.get() as usize, prefix.len() - frame.header_len);
+        assert!(payload.is_none());
+    }
 }
 
 #[test]
@@ -115,16 +117,16 @@ fn large_fields_segmented() {
         .expect("fixed owned-payload scenario must succeed")
         .expect("fixed owned-payload scenario must succeed");
     assert_eq!(write.charge(), Some(charge));
-    let frame = Header::parse(&write.prefix).expect("fixed owned-payload scenario must succeed");
-    let fields = write
-        .payload
-        .into_owned()
-        .expect("large QPACK field line owns its segment");
-    assert!(matches!(&write.prefix, WritePrefix::Inline(_)));
-    assert_eq!(
-        frame.length.get() as usize,
-        write.prefix.len() - frame.header_len + fields.len()
-    );
+    assert!(matches!(&write.content, Content::Wire { .. }));
+    if let Content::Wire { prefix, payload } = write.content {
+        let frame = Header::parse(&prefix).expect("fixed owned-payload scenario must succeed");
+        let fields = payload.expect("large QPACK field line owns its segment");
+        assert!(matches!(&prefix, WritePrefix::Inline(_)));
+        assert_eq!(
+            frame.length.get() as usize,
+            prefix.len() - frame.header_len + fields.len()
+        );
+    }
 }
 
 #[test]
@@ -151,26 +153,23 @@ fn small_push_inline() {
         .expect("fixed owned-payload scenario must succeed")
         .expect("fixed owned-payload scenario must succeed");
     assert_eq!(write.charge(), Some(charge));
-    let frame = Header::parse(&write.prefix).expect("fixed owned-payload scenario must succeed");
-    assert!(frame.kind == TYPE_PUSH_PROMISE);
-    assert!(matches!(&write.prefix, WritePrefix::Inline(_)));
-    let (push_id, id_len) = VarInt::decode(&write.prefix[frame.header_len..])
-        .expect("fixed owned-payload scenario must succeed");
-    assert_eq!(push_id.get(), 64);
-    assert!(write.prefix.len() > frame.header_len + id_len);
-    assert_eq!(
-        frame.length.get() as usize,
-        write.prefix.len() - frame.header_len
-    );
-    assert!(write.payload.is_none());
+    assert!(matches!(&write.content, Content::Wire { .. }));
+    if let Content::Wire { prefix, payload } = write.content {
+        let frame = Header::parse(&prefix).expect("fixed owned-payload scenario must succeed");
+        assert!(frame.kind == TYPE_PUSH_PROMISE);
+        assert!(matches!(&prefix, WritePrefix::Inline(_)));
+        let (push_id, id_len) = VarInt::decode(&prefix[frame.header_len..])
+            .expect("fixed owned-payload scenario must succeed");
+        assert_eq!(push_id.get(), 64);
+        assert!(prefix.len() > frame.header_len + id_len);
+        assert_eq!(frame.length.get() as usize, prefix.len() - frame.header_len);
+        assert!(payload.is_none());
 
-    assert!(matches!(
-        Payload::parse(&write.prefix, usize::MAX),
-        Ok((
-            Payload::PushPromise { push_id, block: _ },
-            _
-        )) if push_id.get() == 64
-    ));
+        assert!(matches!(
+            Payload::parse(&prefix, usize::MAX),
+            Ok((Payload::PushPromise { push_id, block: _ }, _)) if push_id.get() == 64
+        ));
+    }
 }
 
 #[test]
@@ -307,32 +306,4 @@ fn adjacent_events_share() {
         .expect("fixed owned-payload scenario must succeed");
     assert_eq!(first.as_ptr(), base.wrapping_add(first_h));
     assert_eq!(second.as_ptr(), base.wrapping_add(offset + second_h));
-}
-
-#[test]
-fn wire_prefixes_inline() {
-    let stream = Id::ZERO;
-    let mut sender =
-        Connection::with_role(Role::Server).expect("fixed owned-payload scenario must succeed");
-    let charge = Send::new(&mut sender)
-        .headers(
-            stream,
-            [literal!(entry(b":status", b"200"))],
-            Boundary::More,
-        )
-        .expect("fixed owned-payload scenario must succeed");
-    assert!(charge.is_empty());
-    Send::new(&mut sender)
-        .owned(stream, b"body".to_vec(), Boundary::End)
-        .expect("fixed owned-payload scenario must succeed");
-    let mut capture = Capture::default();
-
-    assert!(
-        capture.pump_writes(&mut sender) == Ok(Flush::Drained),
-        "fixed owned-payload scenario must succeed"
-    );
-
-    assert_eq!(capture.inline_writes, 2);
-    assert_eq!(capture.owned_writes, 1);
-    assert_eq!(capture.finishes, 1);
 }

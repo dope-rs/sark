@@ -98,7 +98,7 @@ pub struct Controller<'d> {
 impl<'d> Controller<'d> {
     pub(in crate::server) fn observe_head<F>(
         &mut self,
-        conn: &machine::Connection<crate::ServerRole, F, resident::Shared<'d>>,
+        conn: &machine::Connection<'d, crate::ServerRole, F, resident::Shared<'d>>,
         now: clock::Moment<'d>,
     ) -> Result<Change, deadline::Error<stream::Key>>
     where

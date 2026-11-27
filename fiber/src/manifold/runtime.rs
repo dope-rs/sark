@@ -5,9 +5,8 @@ use dope_fiber::{
     abi,
     task::storage::{fixed, scope},
 };
-use manifold::task;
 use o3::depot::arena::slab::storage::Heap;
-use sark_core::{manifold, route};
+use sark_core::route;
 use sark_http::payload::response::dispatch;
 
 /// Selects generated route storage without changing its task identity.
@@ -17,7 +16,7 @@ pub trait Storage {
     type Protocol<Bound>;
     type Quota<Direct, Queued>;
 
-    type Tasks<'s, 'd, DF, SF, D, M>;
+    type Tasks<'s, 'd, DF, SF, D>;
     type DirectOnly<'s, 'd, F, D>;
 }
 
@@ -29,23 +28,23 @@ impl Storage for Direct {
     type Protocol<Bound> = Bound;
     type Quota<Direct, Queued> = Direct;
 
-    type Tasks<'s, 'd, DF, SF, D, M> =
+    type Tasks<'s, 'd, DF, SF, D> =
         scope::Owned<'s, fixed::Slab<'d, DF, { u32::MAX as usize }, D, Heap>>;
     type DirectOnly<'s, 'd, F, D> =
         scope::Owned<'s, fixed::Slab<'d, F, { u32::MAX as usize }, D, Heap>>;
 }
 
 #[doc(hidden)]
-pub struct Prepared<T: task::Target>(marker::PhantomData<fn() -> T>);
+pub struct Prepared<T: Copy>(marker::PhantomData<fn() -> T>);
 
-impl<T: task::Target> Storage for Prepared<T> {
+impl<T: Copy> Storage for Prepared<T> {
     type Target = T;
     type Protocol<Bound> = ();
     type Quota<Direct, Queued> = Queued;
 
-    type Tasks<'s, 'd, DF, SF, D, M> = scope::Owned<
+    type Tasks<'s, 'd, DF, SF, D> = scope::Owned<
         's,
-        fixed::schedule::Storage<'d, SF, D, T, M, fixed::schedule::queue::Owned<'d, T>>,
+        fixed::schedule::Storage<'d, SF, D, T, T>,
     >;
     type DirectOnly<'s, 'd, F, D> = ();
 }

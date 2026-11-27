@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use o3::buffer::{resident, segments::Shape};
+use o3::buffer::segments::Source;
 use sark_core::body::{self, admit};
 use sark_fiber::request::BodyLen;
 use sark_http::{
@@ -27,9 +27,6 @@ pub struct Request {}
 
 #[sark_fiber::request]
 pub struct Tracked {}
-
-#[sark_fiber::request]
-pub struct Head {}
 
 #[sark_fiber::request]
 pub struct Inspected {
@@ -125,13 +122,16 @@ async fn built_tuple(
     }
 }
 
-pub fn body<'d>(
+pub fn body<'d, C: body::Codec<'d>>(
     retention: admit::Retention,
     max: usize,
     len: usize,
-    source: Shape<resident::Shared<'d>>,
-) -> body::Body<Shape<resident::Shared<'d>>> {
+    source: Source<'d>,
+) -> body::Body<'d, C> {
     admit::Plan::new(retention, max, admit::Length::Known(len))
-        .try_finish(max, len, source)
+        .try_admit(max, len)
+        .and_then(|proof| {
+            body::Body::<C>::try_new(proof, source).map_err(|error| error.into_parts().1)
+        })
         .expect("admitted body")
 }

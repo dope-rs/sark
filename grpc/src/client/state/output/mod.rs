@@ -21,9 +21,9 @@ use buffer::Buffer;
 pub(super) use driver::Pending;
 
 pub(in crate::client) trait RequestBody: AsRef<[u8]> + Sized {
-    fn try_send<C: session::Storage>(
+    fn try_send<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>>(
         &mut self,
-        conn: &mut crate::client::state::Connection<C>,
+        conn: &mut crate::client::state::Connection<'d, C>,
         key: stream::Key,
         header: &[u8; message::HEADER_LEN],
         boundary: Boundary,
@@ -40,9 +40,9 @@ pub(in crate::client) trait RequestBody: AsRef<[u8]> + Sized {
 }
 
 impl RequestBody for storage::Shared {
-    fn try_send<C: session::Storage>(
+    fn try_send<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>>(
         &mut self,
-        conn: &mut crate::client::state::Connection<C>,
+        conn: &mut crate::client::state::Connection<'d, C>,
         key: stream::Key,
         header: &[u8; message::HEADER_LEN],
         boundary: Boundary,
@@ -63,9 +63,9 @@ impl RequestBody for storage::Shared {
     }
 }
 
-impl<C> State<C>
+impl<'d, C> State<'d, C>
 where
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
 {
     pub(in crate::client) fn reserve<D: crate::Codec>(
         &self,
@@ -144,9 +144,9 @@ where
     }
 
     pub(in crate::client) fn send_body<B: RequestBody, R: policies::Policy>(
-        calls: &mut super::calls::Store<C>,
-        conn: &mut crate::client::state::Connection<C>,
-        input: &mut crate::client::receive::Assembler<C>,
+        calls: &mut super::calls::Store<'d>,
+        conn: &mut crate::client::state::Connection<'d, C>,
+        input: &mut crate::client::receive::Assembler<'d>,
         stream: stream::Key,
         mut body: B,
         boundary: Boundary,

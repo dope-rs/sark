@@ -30,7 +30,8 @@ pub(super) fn commit<'a, 'd, M: release::Mode, P: rules::Policy>(
     let place = vacant.get_mut().as_mut_ptr();
     let reply = unsafe { ptr::addr_of_mut!((*place).reply) };
     mem::forget(vacant);
-    let reply = prepared.defer(body, boundary, unsafe { slot::Vacant::new(&mut *reply) })?;
+    let pending = prepared.defer(body, boundary)?;
+    let reply = unsafe { slot::Vacant::new(&mut *reply) }.insert(pending);
     mem::forget(reply.into_uninit());
     // The original metadata and this exact reply field are now initialized.
     Ok(unsafe {

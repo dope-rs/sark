@@ -25,22 +25,26 @@ pub struct Value<T, V> {
 }
 
 #[repr(C)]
-pub struct Receiver<T, R, A, P, E, I, W> {
+pub struct Receiving<T, H, P, E, I, A, B, F> {
     pub tag: T,
-    pub receiver: R,
-    pub account: A,
+    pub fields: H,
     pub response: P,
     pub exchange: E,
     pub id: I,
-    pub work: W,
+    pub account: A,
+    pub body: B,
+    pub frame: F,
 }
 
 #[repr(C)]
-pub struct Body<T, H, P, L, B, E> {
+pub struct Input<T, H, P, E, I, A, B, G, F> {
     pub tag: T,
-    pub head: H,
+    pub fields: H,
     pub response: P,
-    pub content_length: L,
-    pub body: B,
     pub exchange: E,
+    pub id: I,
+    pub account: A,
+    pub body: B,
+    pub ingress: G,
+    pub frame: F,
 }

@@ -23,7 +23,7 @@ pub enum Error {
 }
 
 pub struct Fields<'out> {
-    pub out: write::Staged<'out, usize>,
+    pub out: write::Staged<&'out mut Vec<u8>, usize>,
     pub result: Result<(), consume::Error>,
 }
 
@@ -213,7 +213,7 @@ pub struct CountedReply<'a> {
     pub body: &'a Counted,
 }
 
-#[sark::handler(pub)]
+#[sark::handler]
 pub fn borrowed<'a>(state: &Cell<&'a Counted>) -> CountedReply<'a> {
     CountedReply {
         status: Code::OK,

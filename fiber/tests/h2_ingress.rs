@@ -14,7 +14,7 @@ use dope::core::io::socket::Listener;
 use dope::manifold::app::Host;
 use dope::manifold::timing;
 use dope::manifold::network::wire;
-use dope::runtime::executor::session;
+use dope::core::executor::session;
 use dope::core::driver::settings::claim::Needs;
 use dope_test::scope::{Driver, Run};
 use dope_fiber::task::storage::scope::Brand;
@@ -62,7 +62,7 @@ fn ingress_yields() {
                 }))
                 .prepare_in(wire, hash, &mut session.driver()).expect("H2 storage");
                 let prepared = prepared.try_configure(timers::Disabled, sark_h2::server::task::service::Native::new()).expect("H2 protocol and retention");
-                let router = H2TaskApp::try_multiplexed::<wire::Identity, KeyTag<ROUTE>, _>(
+                let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
                 brand,
                 &server.state,
                 sark_fiber::Config::new(8), prepared.binding(session.driver().driver_ref())).expect("H2 application");

@@ -6,16 +6,16 @@ use o3::{
 
 use crate::manifold::{
     self,
-    schedule::{ALL, Insert, LANES},
+    schedule::{Insert, LANES},
 };
 
 /// Fixed resident values and their one canonical queue membership.
-pub struct Records<K: manifold::raw::Key, T> {
-    pub(super) slots: lanes::Table<K, T, LANES>,
+pub struct Records<K: manifold::raw::Key, T, const N: usize = LANES> {
+    pub(super) slots: lanes::Table<K, T, N>,
     pub(super) limit: capacity::Count,
 }
 
-impl<K: manifold::raw::Key, T> Records<K, T> {
+impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
     pub(super) fn try_new(
         cap: capacity::Count,
         limit: capacity::Count,
@@ -51,14 +51,24 @@ impl<K: manifold::raw::Key, T> Records<K, T> {
     }
 
     pub fn has_work(&self) -> bool {
-        ALL.iter().any(|&queue| !self.slots.is_vacant(queue))
+        [
+            o3::depot::array::Index::<N>::at::<0>(),
+            o3::depot::array::Index::<N>::at::<1>(),
+            o3::depot::array::Index::<N>::at::<2>(),
+            o3::depot::array::Index::<N>::at::<3>(),
+            o3::depot::array::Index::<N>::at::<4>(),
+            o3::depot::array::Index::<N>::at::<5>(),
+            o3::depot::array::Index::<N>::at::<6>(),
+        ]
+        .iter()
+        .any(|&queue| !self.slots.is_vacant(queue))
     }
 
     pub(super) fn try_vacant<I>(
         &mut self,
         stream: K,
         value: I,
-    ) -> Result<(entry::Vacancy<'_, K, T, LANES>, I), Insert<K, I>> {
+    ) -> Result<(entry::Vacancy<'_, K, T, N>, I), Insert<K, I>> {
         let used = self.slots.len();
         let limit = self.limit.get();
         let vacant = match self.slots.try_vacant(stream) {
@@ -74,6 +84,14 @@ impl<K: manifold::raw::Key, T> Records<K, T> {
             });
         }
         Ok((vacant, value))
+    }
+
+    pub fn front(&mut self, lane: o3::depot::array::Index<N>) -> Option<super::Entry<'_, K, T, N>> {
+        self.slots.front(lane)
+    }
+
+    pub fn is_vacant(&self, lane: o3::depot::array::Index<N>) -> bool {
+        self.slots.is_vacant(lane)
     }
 
     pub fn get(&self, stream: K) -> Option<&T> {

@@ -21,7 +21,7 @@ pub trait Open<'scope> {
     ) -> Result<Vec<unary::Handle<'scope>>, Status>;
 }
 
-impl<'scope> Open<'scope> for session::Session<'scope> {
+impl<'scope> Open<'scope> for session::Session<'scope, '_> {
     fn try_open(&mut self, count: usize) -> Result<Vec<bidi::Stream<'scope>>, Status> {
         iter::repeat_with(|| self.open_bidi(b"/svc/Method", None, &Metadata::new()))
             .take(count)

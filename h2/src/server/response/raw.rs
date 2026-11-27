@@ -102,7 +102,7 @@ const _: () = {
 
 /// # Safety
 /// T has a repr(u8) variant containing only Head at this exact value address.
-pub(in crate::server) unsafe fn head_ptr<'d, T>(
+pub unsafe fn head_ptr<'d, T>(
     value: std::ptr::NonNull<T>,
 ) -> std::ptr::NonNull<super::Head<'d>> {
     unsafe { value.byte_add(std::mem::offset_of!(HeadLayout<'d>, head)).cast() }
@@ -110,7 +110,7 @@ pub(in crate::server) unsafe fn head_ptr<'d, T>(
 
 /// # Safety
 /// T has a repr(u8) variant containing only Head; its old payload is consumed.
-pub(in crate::server) unsafe fn destination<'a, 'd, T>(
+pub unsafe fn destination<'a, 'd, T>(
     vacant: &mut sark_core::manifold::schedule::Vacancy<'a, crate::stream::Key, T>,
 ) -> o3::mem::slot::Vacant<'a, super::Head<'d>> {
     let value = unsafe { head_ptr(vacant.as_mut_ptr()) };

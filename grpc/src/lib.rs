@@ -1,5 +1,4 @@
 pub use o3;
-use o3::buffer;
 use sark_http::field;
 
 pub mod client;
@@ -15,10 +14,10 @@ pub use status::Status;
 
 pub trait Codec {
     type Encode;
-    type Decode<'a, C: buffer::raw::Segment>
+    type Decode<'a, 'd>
     where
-        C: 'a;
-    type Owned<C: buffer::raw::Segment>;
+        'd: 'a;
+    type Owned<'d>;
 
     fn encode<S: encode::Sink>(
         &mut self,
@@ -26,15 +25,15 @@ pub trait Codec {
         sink: S,
     ) -> Result<S::Output, Status>;
 
-    fn decode<'a, C: buffer::raw::Segment + 'a>(
+    fn decode<'a, 'd: 'a>(
         &mut self,
-        input: message::View<'a, C>,
-    ) -> Result<Self::Decode<'a, C>, Status>;
+        input: &'a message::Frame<'d>,
+    ) -> Result<Self::Decode<'a, 'd>, Status>;
 
-    fn decode_frame<C: buffer::raw::Segment>(
+    fn decode_frame<'d>(
         &mut self,
-        frame: message::Frame<C>,
-    ) -> Result<Self::Owned<C>, Status>;
+        frame: message::Frame<'d>,
+    ) -> Result<Self::Owned<'d>, Status>;
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]

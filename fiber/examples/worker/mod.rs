@@ -1,38 +1,45 @@
 use std::{
-    cell::Cell,
     fmt,
     fs::File,
     io::{self, Write as _},
     os::fd::AsFd as _,
 };
 
-use dope::core::{BranchError, io::Reclaimed};
+use dope::core::{BranchError, executor, io::Reclaimed};
 
 /// Native failure with its first output error, or output failure after a successful run.
 pub(super) type Error = BranchError<Option<io::Error>, io::Error>;
 
-pub(super) fn finish_run<I: fmt::Debug, O, T, Q>(
+#[derive(Debug, Default)]
+pub(super) struct Output {
+    error: Option<io::Error>,
+}
+
+pub(super) fn finish_run<I: fmt::Debug, O, T, Q: executor::Startup>(
     result: sark_fiber::server::Outcome<'_, I, O, T, Q>,
-    output: &Cell<Option<io::Error>>,
-) -> Result<T, Error> {
-    use dope::{core::driver::life::domain, runtime::topology::lending};
+    output: &mut Output,
+) -> Result<T, Error>
+where
+    Q::Error: fmt::Debug,
+{
+    use dope::{core::driver::life::domain, core::topology::lending};
     match result {
-        Ok(Ok(Ok(value))) => return match output.take() {
+        Ok(Ok(Ok(value))) => return match output.error.take() {
             Some(error) => Err(BranchError::Second(error)),
             None => Ok(value),
         },
-        Ok(Ok(Err(error))) => report(output, format_args!("worker execution: {error:?}")),
+        Ok(Ok(Err(error))) => output.write(format_args!("worker execution: {error:?}")),
         Ok(Err(lending::Error::Build(cause))) => {
-            report(output, format_args!("worker construction: {cause:?}"));
+            output.write(format_args!("worker construction: {cause:?}"));
         }
         Ok(Err(lending::Error::Run(cause))) => {
-            report(output, format_args!("worker session: {:?}", cause.cause()));
+            output.write(format_args!("worker session: {:?}", cause.cause()));
             if let Some(Err(error)) = cause.output() {
-                report(output, format_args!("worker execution: {error:?}"));
+                output.write(format_args!("worker execution: {error:?}"));
             }
         }
         Err(BranchError::First(error)) => {
-            report(output, format_args!("worker runtime: {:?}", error.cause.kind()));
+            output.write(format_args!("worker runtime: {:?}", error.cause.kind()));
         }
         Err(BranchError::Second(error)) => match &error {
             domain::Error::Storage(never) => match *never {},
@@ -42,24 +49,26 @@ pub(super) fn finish_run<I: fmt::Debug, O, T, Q>(
                     Err(lending::Error::Build(cause)) => Err(BranchError::First(cause)),
                     Err(lending::Error::Run(cause)) => Err(BranchError::Second(cause.cause())),
                 });
-                report(output, format_args!(
+                output.write(format_args!(
                     "worker close: result={result:?}, failure={:?}", state.failure(),
                 ));
             }
         },
     }
-    Err(BranchError::First(output.take()))
+    Err(BranchError::First(output.error.take()))
 }
 
-pub(super) fn observe(
-    output: &Cell<Option<io::Error>>,
-) -> impl FnMut(Reclaimed) + '_ {
-    move |completion| report(output, format_args!("reclaimed completion: {completion:?}"))
+impl dope::core::io::Report for Output {
+    fn report(&mut self, completion: Reclaimed) {
+        self.write(format_args!("reclaimed completion: {completion:?}"));
+    }
 }
 
-fn report(output: &Cell<Option<io::Error>>, message: fmt::Arguments<'_>) {
-    if let Err(error) = write(message) {
-        output.set(output.take().or(Some(error)));
+impl Output {
+    fn write(&mut self, message: fmt::Arguments<'_>) {
+        if let Err(error) = write(message) {
+            self.error.get_or_insert(error);
+        }
     }
 }
 

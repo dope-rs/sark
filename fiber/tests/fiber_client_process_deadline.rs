@@ -1,6 +1,6 @@
 use std::{convert::Infallible, thread, time::Duration};
 
-use common::client::assert_shutdown;
+use common::client::Shutdown;
 use common::client::{
     gzip, retry,
     runtime::{origins, peer, pools},
@@ -110,7 +110,7 @@ fn processing_bound() {
                                 }
                             }
                         },
-                        assert_shutdown,
+                        &mut Shutdown,
                         |cause| panic!("{cause:?}"),
                     )
                     .expect("client shutdown");
@@ -168,7 +168,7 @@ fn recovered_process_attempt() {
                                 assert_eq!(attempt.get(), 3);
                                 assert_eq!(response.body().contiguous(), Some(b"ok".as_slice()));
                             },
-                            assert_shutdown,
+                            &mut Shutdown,
                             |cause| panic!("{cause:?}"),
                         )
                         .expect("fixed client shutdown");
@@ -210,7 +210,7 @@ fn recovered_process_attempt() {
                                     assert_eq!(response.body().contiguous(), Some(b"ok".as_slice()));
                                 }
                             },
-                            assert_shutdown,
+                            &mut Shutdown,
                             |cause| panic!("{cause:?}"),
                         )
                         .expect("client shutdown");
@@ -312,7 +312,7 @@ fn pending_process_cancels() {
                                 .expect("replacement response");
                             assert_eq!(next.body().contiguous(), Some(b"ok".as_slice()));
                         },
-                        assert_shutdown,
+                        &mut Shutdown,
                         |cause| panic!("{cause:?}"),
                     )
                     .expect("client shutdown");
@@ -401,7 +401,7 @@ fn manual_completion_checks() {
                                 .expect("drive reuse").into_output().expect("reused response");
                             assert_eq!(response.body().contiguous(), Some(b"decoded".as_slice()));
                         },
-                        assert_shutdown,
+                        &mut Shutdown,
                         |cause| panic!("{cause:?}"),
                     )
                     .expect("client shutdown");

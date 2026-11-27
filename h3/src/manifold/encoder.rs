@@ -38,6 +38,27 @@ pub struct Initial<M: release::Mode, R> {
 
 pub type Pending<'d, M = Off> = Initial<M, replies::Pending<'d>>;
 
+impl<M: release::Mode> Initial<M, ()> {
+    pub fn new(state: response::State) -> Self {
+        Self {
+            reply: (),
+            body_bytes: 0,
+            linked: M::Projection::default(),
+            copied: false,
+            state,
+        }
+    }
+
+    pub(in crate::manifold) fn install<'s, 'd>(
+        self,
+        reply: replies::Pending<'d>,
+        target: slot::Vacant<'s, Pending<'d, M>>,
+    ) -> slot::Occupied<'s, Pending<'d, M>> {
+        let Self { reply: (), body_bytes, linked, copied, state } = self;
+        target.insert(Initial { reply, body_bytes, linked, copied, state })
+    }
+}
+
 pub trait Target<'d>: Sized {
     type Mode: release::Mode;
     type Output;
@@ -81,7 +102,7 @@ impl<'a, 'd, M: release::Mode> Target<'d>
     type Output = slot::Occupied<'a, Pending<'d, M>>;
 
     fn bytes(&mut self, bytes: usize) { self.get_mut().body_bytes = bytes; }
-    fn linked(&mut self, charge: hold::Charge) { self.get_mut().linked = M::project(|| charge); }
+    fn linked(&mut self, charge: hold::Charge) { self.get_mut().linked = charge.into(); }
     fn copied(&mut self) { self.get_mut().copied = true; }
     fn state(&mut self, state: response::State) { self.get_mut().state = state; }
 
@@ -92,6 +113,25 @@ impl<'a, 'd, M: release::Mode> Target<'d>
         boundary: Boundary,
     ) -> Result<Self::Output, conn::Error> {
         raw::commit(self, prepared, body, boundary)
+    }
+}
+
+impl<'d, M: release::Mode> Target<'d> for &mut Initial<M, ()> {
+    type Mode = M;
+    type Output = replies::Pending<'d>;
+
+    fn bytes(&mut self, bytes: usize) { self.body_bytes = bytes; }
+    fn linked(&mut self, charge: hold::Charge) { self.linked = charge.into(); }
+    fn copied(&mut self) { self.copied = true; }
+    fn state(&mut self, state: response::State) { self.state = state; }
+
+    fn commit<P: rules::Policy>(
+        self,
+        prepared: replies::Prepared<'_, 'd, P>,
+        body: Option<replies::Data<'d>>,
+        boundary: Boundary,
+    ) -> Result<Self::Output, conn::Error> {
+        prepared.defer(body, boundary)
     }
 }
 
@@ -159,6 +199,25 @@ impl<'a, 's, 'd, P: rules::Policy, M: release::Mode>
     }
 }
 
+impl<'a, 's, 'd, P: rules::Policy, M: release::Mode>
+    Encoder<'a, 'd, P, &'s mut Initial<M, ()>>
+{
+    pub(in crate::manifold) fn deferred<O, C: Copy>(
+        conn: &'a mut conn::Connection<'d, P>,
+        target: stream::Target,
+        method: Method,
+        output: &'s mut Initial<M, ()>,
+    ) -> Encoder<'a, 'd, P, &'s mut Initial<M, ()>, (), (), O, C>
+    where
+        O: life::Mode<C, StreamId, Retention = M>,
+    {
+        Encoder {
+            conn, target, method, output,
+            input: (), storage: (), mode: PhantomData,
+        }
+    }
+}
+
 impl<'a, 'd, P: rules::Policy, T, O, C: Copy> Encoder<'a, 'd, P, T, (), (), O, C> {
     pub fn ready(self, id: Option<sark_http::request::Id<'d>>)
         -> Encoder<'a, 'd, P, T, handoff::Slot<'d, 'd, (), Infallible>, (), O, C>
@@ -210,33 +269,24 @@ where
         if source.is_some() { output.state(response::State::Streaming); }
         let body = match selected {
             Selection::Empty => None,
-            Selection::Owned(body) => Some(WritePayload::Owned(body)),
+            Selection::Owned(body) => Some(WritePayload::Owned(body.into_storage())),
             Selection::Copied(body) => {
                 output.copied();
-                Some(WritePayload::Shared(body))
+                Some(WritePayload::from(body))
             }
             Selection::Retained(body) => {
                 if O::ENABLED { output.linked(input.linked_shared(&body)); }
-                Some(WritePayload::Shared(body))
+                Some(WritePayload::from(body))
             }
             Selection::Segmented(body) => {
-                if O::ENABLED {
-                    match input.linked_segments(&body) {
-                        Ok(charge) => output.linked(charge),
-                        Err(error) => {
-                            drop(body);
-                            prepared.discard();
-                            return Err(conn::Error::Handoff(handoff::Error::Overflow(error)));
-                        }
-                    }
-                }
+                if O::ENABLED { output.linked(input.linked_segments(&body)); }
                 Some(WritePayload::from(body))
             }
             Selection::Linked(body) => {
                 if O::ENABLED { output.linked(hold::Charge::from(&body)); }
                 Some(WritePayload::from(body))
             }
-            Selection::Fixed(body) => Some(WritePayload::Retained(resident::Shared::from(body.as_slice()))),
+            Selection::Fixed(body) => Some(WritePayload::from(resident::Shared::from(body.as_slice()))),
             Selection::Body(body) => {
                 if O::ENABLED { output.linked(body.borrow().charge()); }
                 return Ok(Done::Body {
@@ -334,19 +384,17 @@ where
     }
 }
 
-impl<'a, 'd, P: rules::Policy, T: Target<'d>, O, C: Copy> response::Destination<'d>
-    for Encoder<'a, 'd, P, T, (), (), O, C>
+impl<'a, 'd, P: rules::Policy, T: Target<'d>, O, C: Copy>
+    Encoder<'a, 'd, P, T, (), (), O, C>
 where
     O: life::Mode<C, StreamId, Retention = T::Mode>,
 {
-    type Done = Result<T::Output, conn::Error>;
-
-    fn consume<'s, D, V, E>(
+    pub fn consume<'s, D, V, E>(
         self,
         id: sark_http::request::Id<'d>,
         value: Result<V, E>,
         source: slot::Vacant<'s, V::Stream>,
-    ) -> (Self::Done, Option<slot::Occupied<'s, V::Stream>>)
+    ) -> (Result<T::Output, conn::Error>, Option<slot::Occupied<'s, V::Stream>>)
     where
         V: dispatch::Response<'d, 'd, D>,
         E: Into<sark_core::route::Reject>,
@@ -437,7 +485,7 @@ where
                     let body = <<R::Request as Schema>::Head as Projection<R::Request>>::resolve::<Bytes>(head, selected);
                     if O::ENABLED { target.linked(input.linked_shared(&body)); }
                     drop(input);
-                    let output = finish(target, prepared, Some(WritePayload::Shared(body)), Boundary::End)
+                    let output = finish(target, prepared, Some(WritePayload::from(body)), Boundary::End)
                         .map_err(Err)?;
                     Ok(Done::Ready { output, source })
                 }
@@ -446,77 +494,56 @@ where
     }
 }
 
-impl<'a, 'd, P: rules::Policy, T: Target<'d>, O, C: Copy> sark_core::decode::dispatch::Destination<'d>
-    for Encoder<'a, 'd, P, T, (), (), O, C>
+impl<'a, 'd, P: rules::Policy, T: Target<'d>, O, C: Copy>
+    Encoder<'a, 'd, P, T, (), (), O, C>
 where
     O: life::Mode<C, StreamId, Retention = T::Mode>,
 {
-    type Output = T::Output;
-    type Failure = Result<crate::frame::ErrorCode, conn::Error>;
-
-    fn dispatch<R, A>(
+    pub fn dispatch<R, A>(
         self,
         head: <<R::Request as sark_core::route::Schema>::Head as
             sark_core::request::raw::Projection<R::Request>>::Data<
                 sark_http::field::metadata::section::storage::Bytes>,
-        body: <<R::Request as sark_core::route::Schema>::Body as body::Policy>::Received<'d>,
+        body: <<<R::Request as sark_core::route::Schema>::Body as
+            body::Policy>::Codec<'d> as body::Codec<'d>>::Output,
         app: &A,
-    ) -> Result<Self::Output, Self::Failure>
+    ) -> Result<T::Output, Result<crate::frame::ErrorCode, conn::Error>>
     where
         R: sark_core::manifold::Route<A, Kind = dispatch::Sync, Stream<'d> = dispatch::Never>,
     {
         use sark_core::{body::Policy, route::Schema};
-        let body = match <R::Request as Schema>::Body::received(body) {
-            Ok(body) => body,
-            Err(rejected) => {
-                drop(head);
-                drop(rejected);
-                return Err(Ok(crate::frame::ErrorCode::Internal));
-            }
-        };
         let Self { conn, target, method, output, .. } = self;
-        match body {
-            ControlFlow::Continue(body) => {
-                let writer = Encoder {
-                    conn, target, method, output, storage: (),
-                    input: handoff::Slot::ready(None), mode: PhantomData::<(O, C)>,
-                };
-                let ready = <R::Request as Schema>::Body::borrowed::
-                    <<<R::Request as Schema>::Body as Policy>::Stored<'d>>(&body);
-                match writer.request::<R, A>(head, ready, app)? {
-                    Done::Ready { output, source: () } => Ok(output),
-                    Done::Body { selected, .. } | Done::Head { selected, .. } => match selected {},
+        let prepared;
+        let destination;
+        let selected;
+        {
+            let input = <R::Request as Schema>::Body::input(&body);
+            let writer = Encoder {
+                conn, target, method, output, storage: (), input, mode: PhantomData::<(O, C)>,
+            };
+            let ready = <R::Request as Schema>::Body::borrow(&body);
+            match writer.request::<R, A>(head, ready, app)? {
+                Done::Ready { output, source: () } => return Ok(output),
+                Done::Body { prepared: value, target, source: (), selected: body } => {
+                    prepared = value;
+                    destination = target;
+                    selected = body;
                 }
-            }
-            ControlFlow::Break(body) => {
-                let input = handoff::Slot::new(
-                    <R::Request as Schema>::Body::owned_body::
-                        <<<R::Request as Schema>::Body as Policy>::Stored<'d>>(&body),
-                );
-                let writer = Encoder { conn, target, method, output, storage: (), input, mode: PhantomData::<(O, C)> };
-                let ready = <R::Request as Schema>::Body::owned::
-                    <<<R::Request as Schema>::Body as Policy>::Stored<'d>>(&body);
-                match writer.request::<R, A>(head, ready, app)? {
-                    Done::Ready { output, source: () } => Ok(output),
-                    Done::Body { prepared, target, source: (), selected: () } => {
-                        let body = <R::Request as Schema>::Body::into_body::
-                            <<<R::Request as Schema>::Body as Policy>::Stored<'d>>(body);
-                        finish(target, prepared, Some(content(body)), Boundary::End).map_err(Err)
-                    }
-                    Done::Head { selected, .. } => match selected {},
-                }
+                Done::Head { selected, .. } => match selected {},
             }
         }
+        let body = <R::Request as Schema>::Body::into_body(body, &selected);
+        finish(destination, prepared, Some(content(body)), Boundary::End).map_err(Err)
     }
 
-    fn admit<Q, G, A>(
+    pub fn admit<Q, G, A>(
         self,
         raw: sark_core::request::raw::Parsed<
             sark_core::request::Head<sark_http::field::metadata::section::storage::Bytes, Q::Frame>, Q>,
         method: &sark_http::method::Method,
         app: &A,
     ) -> ControlFlow<
-        Result<Self::Output, Self::Failure>,
+        Result<T::Output, Result<crate::frame::ErrorCode, conn::Error>>,
         sark_core::request::raw::Parsed<
             sark_core::request::Head<sark_http::field::metadata::section::storage::Bytes, Q::Frame>, Q>,
     >
@@ -556,7 +583,7 @@ where
                     let body = <Wire as Projection<Q>>::resolve::<Bytes>(raw, selected);
                     if O::ENABLED { target.linked(input.linked_shared(&body)); }
                     drop(input);
-                    finish(target, prepared, Some(WritePayload::Shared(body)), Boundary::End).map_err(Err)
+                    finish(target, prepared, Some(WritePayload::from(body)), Boundary::End).map_err(Err)
                 }
                 Err(error) => {
                     drop(raw);
@@ -568,13 +595,12 @@ where
 }
 
 fn content<'d>(body: sark_core::manifold::Content<'d>) -> WritePayload<'d> {
-    use o3::base::Either;
-    use sark_core::manifold::Bytes;
+    use sark_core::manifold::Content;
     match body {
-        Either::Left(Bytes::Owned(body)) => WritePayload::Owned(body),
-        Either::Left(Bytes::Retained(body)) => WritePayload::Retained(body),
-        Either::Left(Bytes::Frozen(body)) => WritePayload::Shared(body.into_shared()),
-        Either::Left(Bytes::Fixed(body)) => WritePayload::Retained(resident::Shared::from(body.as_slice())),
-        Either::Right(body) => WritePayload::from(o3::buffer::segments::Shape::from(body)),
+        Content::Owned(body) => WritePayload::Owned(body.into_storage()),
+        Content::Retained(body) => WritePayload::from(body),
+        Content::Frozen(body) => WritePayload::from(body.into_shared()),
+        Content::Fixed(body) => WritePayload::from(resident::Shared::from(body.as_slice())),
+        Content::Stream(never) => match never {},
     }
 }

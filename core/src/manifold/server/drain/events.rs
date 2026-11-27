@@ -29,7 +29,7 @@ impl<'turn, 'd> Events<'turn, 'd> {
         }
     }
 
-    pub fn next<C: server::Connection>(&mut self, conn: &mut C) -> Option<Event<C>> {
+    pub fn next<'source, C: server::Connection<'source>>(&mut self, conn: &mut C) -> Option<Event<'source, C>> {
         let ready = conn.ready()?;
         let _permit = self.permit()?;
         Some(drain::Ready::take(ready))

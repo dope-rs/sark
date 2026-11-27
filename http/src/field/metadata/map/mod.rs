@@ -153,7 +153,7 @@ impl Fields {
             .checked_add(name.len())
             .and_then(|added| added.checked_add(vlen))
             .ok_or(Error::Reserve(alloc::Error::Overflow))?;
-        let mut stage = write::Staged::<usize>::try_reserve(&mut self.bytes, added)
+        let mut stage = write::Staged::<_, usize>::try_reserve(&mut self.bytes, added)
             .map_err(Error::Reserve)?;
         stage
             .write_slices([&Prefix::new(nwire, vwire, indexing).to_bytes(), name])
@@ -188,7 +188,7 @@ impl Default for Fields {
 
 /// One unpublished field value in its original packed owner.
 pub struct ValueWriter<'a> {
-    stage: write::Staged<'a, usize>,
+    stage: write::Staged<&'a mut Vec<u8>, usize>,
     expected: usize,
 }
 

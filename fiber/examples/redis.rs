@@ -1,6 +1,6 @@
 use std::process::{ExitCode, Termination};
 
-use cartel_redis::{api::Client, client::nonempty, value::source};
+use cartel_redis::client::{Redis, ReplyError};
 use o3::buffer::write::{Sink, consume};
 use sark_http::payload::response::{Encode, exact, status::Code};
 use sark_json::writing::{Size, Write as _};
@@ -53,18 +53,18 @@ impl<T: AsRef<[u8]>> Encode for Line<T> {
     }
 }
 
-struct Failure<E>(E);
+struct Failure<'app, 'd>(ReplyError<'app, 'd, REDIS_CONNECTOR_ID>);
 
-impl<E: source::Error> AsRef<[u8]> for Failure<E> {
+impl AsRef<[u8]> for Failure<'_, '_> {
     fn as_ref(&self) -> &[u8] {
-        store::reply_message(&self.0)
+        store::reply_message(self.0.kind())
     }
 }
 
-type Error<E> = Response<Line<Failure<E>>>;
+type Error<'app, 'd> = Response<Line<Failure<'app, 'd>>>;
 
-impl<E: source::Error> From<E> for Error<E> {
-    fn from(error: E) -> Self {
+impl<'app, 'd> From<ReplyError<'app, 'd, REDIS_CONNECTOR_ID>> for Error<'app, 'd> {
+    fn from(error: ReplyError<'app, 'd, REDIS_CONNECTOR_ID>) -> Self {
         Self {
             status: Code::BAD_GATEWAY,
             body: Line(Failure(error)),
@@ -73,11 +73,10 @@ impl<E: source::Error> From<E> for Error<E> {
 }
 
 #[sark::handler]
-async fn visit<C>(redis: &C) -> Result<Response<Visits>, Error<C::Error>>
-where
-    C: Client<'_, REDIS_CONNECTOR_ID>,
-{
-    let visits = redis.basic().incr(VISIT_KEY).await?;
+async fn visit<'app, 's: 'app, 'd: 's, B: ?Sized>(
+    redis: &Redis<'app, 's, 'd, B, REDIS_CONNECTOR_ID>,
+) -> Result<Response<Visits>, Error<'app, 'd>> {
+    let visits = redis.command::<i64, _>(&[b"INCR", VISIT_KEY]).await?;
     Ok(Response {
         status: Code::OK,
         body: Visits(visits),
@@ -85,14 +84,10 @@ where
 }
 
 #[sark::handler]
-async fn reset<C>(redis: &C) -> Result<Response<Line<&'static [u8]>>, Error<C::Error>>
-where
-    C: Client<'_, REDIS_CONNECTOR_ID>,
-{
-    redis
-        .basic()
-        .del(nonempty::Slice::from_ref(&VISIT_KEY))
-        .await?;
+async fn reset<'app, 's: 'app, 'd: 's, B: ?Sized>(
+    redis: &Redis<'app, 's, 'd, B, REDIS_CONNECTOR_ID>,
+) -> Result<Response<Line<&'static [u8]>>, Error<'app, 'd>> {
+    redis.command::<u64, _>(&[b"DEL", VISIT_KEY]).await?;
     Ok(Response {
         status: Code::OK,
         body: Line(b"reset".as_slice()),
@@ -100,7 +95,7 @@ where
 }
 
 sark::define_route! {
-    App<C>: C where C: Client<'_, REDIS_CONNECTOR_ID> => {
+    App<'app, 's: 'app, 'd: 's, B: ?Sized>: Redis<'app, 's, 'd, B, REDIS_CONNECTOR_ID> => {
         GET "/" => async(capacity = MAX_CONNECTIONS, body = discarded) visit,
         GET "/reset" => async(capacity = MAX_CONNECTIONS, body = discarded) reset,
     }

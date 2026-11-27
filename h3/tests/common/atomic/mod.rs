@@ -14,7 +14,6 @@ use sark_http::field::metadata::block::Connect;
 use crate::common::conn::{build::Settings as _, next_event};
 
 pub mod content;
-pub mod pressure;
 
 pub struct Setup {
     egress: options::Egress,

@@ -1,4 +1,4 @@
-use std::{cell::Cell, iter, sync::Arc};
+use std::{cell::Cell, convert::Infallible, iter, sync::Arc};
 
 use dope::{
     core::{
@@ -10,14 +10,13 @@ use dope::{
 };
 use dope_test::{alloc::Tracker, fibers::Yield};
 use dope_tls::{config::raw::Identity, rustls};
-use o3::{buffer, depot::{capacity, heap}};
+use o3::depot::{capacity, heap};
 use sark_grpc::{
     Code as GrpcCode, Status, encode,
     protocol::request,
-    server::service::{
-        self,
-        handler::{self, modes, output},
-        reply, timers,
+    server::{
+        runtime::{run::{Business, Start}, state::{Store, active, storage::raw::Lazy}},
+        service::{self, handler::{self, modes, output, unary}, timers},
     },
 };
 use sark_h2::{
@@ -101,30 +100,36 @@ sark_fiber::define_route! {
 
 pub struct Rpc;
 
-impl handler::Handler for Rpc {
-    type Call = <output::Streaming<Self> as handler::Handler>::Call;
+impl<'r, 'd, O> Business<'r, 'd, O> for Rpc {
+    type Call = Option<output::Producer<iter::Take<iter::Repeat<()>>>>;
     type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = true;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn start<W: reply::Write>(
+    fn start(
         &mut self,
-        _: &mut (),
-        _: &mut service::Stream,
-        head: &request::Head,
-        reply: &mut reply::Reply<'_, W>,
-    ) -> handler::Start<Self::Call> {
+        _: &mut sark_h2::server::app::Turn<'_, '_, 'd, O>,
+        head: request::Head,
+        mut start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
         if head.path() != UNARY && head.path() != STREAM {
-            reply.finish_with(Status::from_code(GrpcCode::Unimplemented));
+            start.response().finish_with(Status::from_code(GrpcCode::Unimplemented));
         }
-        handler::Start::buffered(Default::default())
+        start.finish(None, Some(head), handler::Production::Idle);
     }
 
-    fn request<S: buffer::raw::Segment, W: reply::Write>(
+    fn request(
         &mut self,
-        _: &mut (),
+        _: &mut sark_h2::server::app::Turn<'_, '_, 'd, O>,
+        _: active::Entry<'r>,
         call: &mut Self::Call,
-        request: service::Request<'_, S>,
-        response: &mut service::Response<'_, W>,
-    ) -> handler::RequestState {
+        request: service::Request<'_, 'd>,
+        response: &mut service::Response<'_>,
+    ) -> handler::Production {
         assert_eq!(
             request.head.metadata().values(b"x-request").next(),
             Some(b"request-only".as_slice())
@@ -138,68 +143,47 @@ impl handler::Handler for Rpc {
             request.trailers.values(b"x-request-tail").next(),
             Some(b"tail-only".as_slice())
         );
+        let mut codec = encode::Prost::<(), ()>::new();
+        let request = match unary::decode(&mut codec, request) {
+            Ok(request) => request,
+            Err(status) => {
+                response.finish_with(status);
+                return handler::Production::Idle;
+            }
+        };
         if request.head.path() == UNARY {
-            modes::Unary::new(Self, encode::Prost::new()).request(
-                &mut (),
-                &mut (),
-                request,
-                response,
-            )
-        } else {
-            output::Streaming::new(Self, encode::Prost::new()).request(
-                &mut (),
-                call,
-                request,
-                response,
-            )
+            let mut result = modes::Response::new(());
+            drop(request);
+            result.apply(&mut codec, response);
+            return handler::Production::Idle;
+        }
+        let (count, status) = match request.head.metadata().values(b"x-count").next() {
+            Some(b"3") => (3, Status::ok()),
+            Some(b"0") => (0, Status::ok()),
+            _ => (0, Status::from_code(GrpcCode::InvalidArgument)),
+        };
+        let mut result = output::Response::new(iter::repeat(()).take(count));
+        result.status = status;
+        drop(request);
+        *response.metadata_mut() = result.metadata;
+        *call = Some(output::Producer::new(result.messages, result.trailers, result.status));
+        handler::Production::Ready
+    }
+
+    fn produce(
+        &mut self,
+        call: &mut Self::Call,
+        timer: &mut timers::Output<'_, 'r, 'd, Self::Timer>,
+        reply: &mut service::Response<'_>,
+    ) -> handler::OutputState {
+        match call.as_mut() {
+            Some(call) => call.turn(&mut encode::Prost::<(), ()>::new(), timer, reply),
+            None => handler::OutputState::Complete,
         }
     }
 
-    fn output<W: reply::Write>(
-        &mut self,
-        _: &mut (),
-        call: &mut Self::Call,
-        output: &mut timers::Output<'_, '_, '_, Self::Timer>,
-        reply: &mut reply::Reply<'_, W>,
-    ) -> handler::OutputState {
-        output::Streaming::new(Self, encode::Prost::new()).output(&mut (), call, output, reply)
-    }
-}
-
-impl modes::UnaryFn for Rpc {
-    type Response = ();
-    type Codec = encode::Prost<(), ()>;
-
-    fn unary<'a, S: buffer::raw::Segment + 'a>(
-        &mut self,
-        _: &mut (),
-        _: modes::Request<()>,
-    ) -> modes::Response<()> {
-        modes::Response::new(())
-    }
-}
-
-impl output::StreamFn for Rpc {
-    type Response = ();
-    type Stream = iter::Take<iter::Repeat<()>>;
-    type Codec = encode::Prost<(), ()>;
-
-    fn stream<'a, S: buffer::raw::Segment + 'a>(
-        &mut self,
-        _: &mut (),
-        request: modes::Request<()>,
-    ) -> output::Response<Self::Stream> {
-        let count = match request.head.metadata().values(b"x-count").next() {
-            Some(b"3") => 3,
-            Some(b"0") => 0,
-            _ => {
-                return output::Response {
-                    status: Status::from_code(GrpcCode::InvalidArgument),
-                    ..output::Response::new(iter::repeat(()).take(0))
-                };
-            }
-        };
-        output::Response::new(iter::repeat(()).take(count))
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }
 

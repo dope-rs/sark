@@ -24,7 +24,7 @@ fn preserves_continuations() {
     };
     let ((), allocs) = Tracker::count(|| {
         assert!(matches!(
-            run.drive(&mut writer),
+            writer.drive(&mut run),
             schedule::Report {
                 turns: 1,
                 completed: 0
@@ -33,7 +33,7 @@ fn preserves_continuations() {
         assert!(!run.has_runnable());
         run.wake_egress();
         assert!(matches!(
-            run.drive(&mut writer),
+            writer.drive(&mut run),
             schedule::Report {
                 turns: 1,
                 completed: 0
@@ -41,7 +41,7 @@ fn preserves_continuations() {
         ));
         assert!(matches!(run.get(key), Some(Stage::Body)));
         assert!(matches!(
-            run.drive(&mut writer),
+            writer.drive(&mut run),
             schedule::Report {
                 turns: 1,
                 completed: 0
@@ -50,7 +50,7 @@ fn preserves_continuations() {
         assert!(!run.has_runnable());
         assert_eq!(run.wake(schedule::Wake::Stream(key)), 1);
         assert!(matches!(
-            run.drive(&mut writer),
+            writer.drive(&mut run),
             schedule::Report {
                 turns: 1,
                 completed: 0
@@ -58,7 +58,7 @@ fn preserves_continuations() {
         ));
         assert!(matches!(run.get(key), Some(Stage::Trailer)));
         assert!(matches!(
-            run.drive(&mut writer),
+            writer.drive(&mut run),
             schedule::Report {
                 turns: 1,
                 completed: 1
@@ -92,7 +92,7 @@ fn preserves_idle_owner() {
                 .expect("vacant owner")
                 .store(Stage::Body, ready);
             assert!(matches!(
-                run.drive(&mut writer),
+                writer.drive(&mut run),
                 schedule::Report {
                     turns: 0,
                     completed: 0
@@ -100,7 +100,7 @@ fn preserves_idle_owner() {
             ));
             assert_eq!(run.has_runnable(), ready.is_some());
             writer.remaining = 1;
-            assert_eq!(run.drive(&mut writer).turns, control + data);
+            assert_eq!(writer.drive(&mut run).turns, control + data);
         });
         assert_eq!(allocs, 0);
         assert!(!run.has_runnable());

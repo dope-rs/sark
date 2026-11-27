@@ -1,4 +1,4 @@
-use std::{cell::Cell, net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use dope::{
     core::{
@@ -10,7 +10,7 @@ use dope::{
         },
     },
     manifold::app::receive,
-    runtime::{executor::{self, session::Completion}, shutdown},
+    core::{executor::{self, session::Completion}}, runtime::{shutdown},
 };
 use sark_fiber::{Config, Throughput, server::Serve};
 use sark_h1::server::{listener, run};
@@ -39,13 +39,13 @@ where
     A: Serve<(), Config = Config, Input = receive::Coupled>,
     C: executor::Build,
 {
-    let output = Cell::new(None);
+    let mut output = worker::Output::default();
     let mut attempt = creation::Attempt::new();
     let mut teardown = generation::Teardown::default();
     let mut completion = Completion::new();
     let result = A::serve(
         plan, context, (), Config::new(tasks),
-        &mut attempt, &mut teardown, &mut completion, worker::observe(&output),
+        &mut attempt, &mut teardown, &mut completion, &mut output,
     ).map_err(Error::First)?;
-    worker::finish_run(result, &output).map_err(Error::Second)
+    worker::finish_run(result, &mut output).map_err(Error::Second)
 }

@@ -1,6 +1,6 @@
 use std::{iter::FusedIterator, ops};
 
-use o3::buffer::{bytes::scope, resident, segments::Shape};
+use o3::buffer::{bytes::scope, resident, segments::Source};
 
 use crate::{
     owner::{handoff, handoff::stage},
@@ -11,13 +11,13 @@ use crate::{
 /// Segmented bytes derived from one exact request.
 #[derive(Debug)]
 pub struct Segments<'d> {
-    body: Shape<resident::Shared<'d>>,
+    body: Source<'d>,
     id: Id<'d>,
 }
 
 impl<'d> Segments<'d> {
     #[doc(hidden)]
-    pub const fn new(id: Id<'d>, body: Shape<resident::Shared<'d>>) -> Self {
+    pub const fn new(id: Id<'d>, body: Source<'d>) -> Self {
         Self { body, id }
     }
 
@@ -26,7 +26,7 @@ impl<'d> Segments<'d> {
         self.id
     }
 
-    pub fn into_inner(self) -> Shape<resident::Shared<'d>> {
+    pub fn into_inner(self) -> Source<'d> {
         self.body
     }
 
@@ -50,7 +50,7 @@ impl<'d> response::Body<'d> for Segments<'d> {
         self.body.contiguous()
     }
 
-    fn segments(&self) -> impl ExactSizeIterator<Item = &[u8]> + FusedIterator {
+    fn segments(&self) -> impl Iterator<Item = &[u8]> + FusedIterator {
         self.body.segments()
     }
 
@@ -64,7 +64,7 @@ impl<'d> response::Body<'d> for Segments<'d> {
 }
 
 impl<'d> ops::Deref for Segments<'d> {
-    type Target = Shape<resident::Shared<'d>>;
+    type Target = Source<'d>;
 
     fn deref(&self) -> &Self::Target {
         &self.body

@@ -20,23 +20,15 @@ pub(in crate::app::serve) struct RouteSpec<'a, M> {
     pub(in crate::app::serve) kind: spec::Kind,
     pub(in crate::app::serve) mode: M,
     prepared: syn::Ident,
-    request: syn::Ident,
 }
 
 impl<'a, M> RouteSpec<'a, M> {
-    fn new(
-        owner: &syn::Ident,
-        index: usize,
-        entry: &'a spec::Entry,
-        kind: spec::Kind,
-        mode: M,
-    ) -> Self {
+    fn new(index: usize, entry: &'a spec::Entry, kind: spec::Kind, mode: M) -> Self {
         Self {
             entry,
             kind,
             mode,
             prepared: quote::format_ident!("R{index:04}"),
-            request: quote::format_ident!("__{}Request{index:04}", owner),
         }
     }
 }
@@ -70,47 +62,6 @@ impl TaskSpec<'_> {
     }
 }
 
-pub(in crate::app) fn body_bound(
-    paths: &Paths,
-    body: &inputs::Body,
-    schema: &proc_macro2::TokenStream,
-) -> proc_macro2::TokenStream {
-    let ns_core = &paths.core;
-    let ns_http = &paths.http;
-    let ns_json = &paths.json;
-    let (push, step) = match body {
-        inputs::Body::Discarded => (
-            None,
-            quote::quote!(::core::convert::Infallible),
-        ),
-        inputs::Body::Json => (
-            Some(quote::quote!(#ns_json::segment::Push<'d>)),
-            quote::quote!(#ns_json::parsing::Error<'d>),
-        ),
-        inputs::Body::Segmented => (
-            Some(quote::quote!(#ns_http::o3::mem::Rejected<
-                #ns_http::o3::buffer::segments::Shape<#ns_http::o3::buffer::resident::Shared<'d>>,
-                #ns_http::o3::buffer::segments::assembly::Error,
-            >)),
-            quote::quote!(::core::convert::Infallible),
-        ),
-        inputs::Body::Contiguous => (
-            Some(quote::quote!(#ns_http::o3::mem::Rejected<
-                #ns_http::o3::buffer::segments::Shape<#ns_http::o3::buffer::resident::Shared<'d>>,
-                #ns_http::o3::buffer::segments::flatten::Error,
-            >)),
-            quote::quote!(#ns_http::o3::buffer::storage::AllocError),
-        ),
-    };
-    let push = push.map(|error| quote::quote!(+ #ns_core::route::Push<'d, Error = #error>));
-    quote::quote! {
-        <#schema as #ns_core::route::Own>::TaskBuilder<'d>:
-            #ns_core::route::TaskBuild<'d, StepError = #step> #push,
-        <<#schema as #ns_core::route::Own>::Mode as #ns_core::route::Mode>::Native<#step>:
-            ::core::fmt::Debug,
-    }
-}
-
 pub(in crate::app::serve) struct Execution<'a, 'spec> {
     tasks: Vec<Task<'a, 'spec>>,
     fibers: Vec<(Task<'a, 'spec>, &'a Fiber<'spec>)>,
@@ -134,10 +85,10 @@ impl<'a, 'spec> Execution<'a, 'spec> {
         let mut slab_bounds = Vec::new();
         let owner = &spec.name;
         for route in &plan.entries {
-            let (task, bound) = match &route.mode {
+            let task = match &route.mode {
                 Mode::Fiber { task: spec, fiber } => {
                     let task = Task::new(route, spec);
-                    let bound = task.fiber_bound(paths, fiber, state_ty);
+                    slab_bounds.push(task.fiber_bound(paths, fiber, state_ty));
                     let future = &fiber.future;
                     let maker = &fiber.maker;
                     let schema = task.route.entry.schema(paths, state_ty, &l_env);
@@ -152,16 +103,11 @@ impl<'a, 'spec> Execution<'a, 'spec> {
                             )) -> #future,
                     });
                     fibers.push((task, fiber));
-                    (task, bound)
+                    task
                 }
-                Mode::Stream { task: spec } => {
-                    let task = Task::new(route, spec);
-                    let (_, bound) = spec::store_stream(paths, task.route(), state_ty);
-                    (task, bound)
-                }
+                Mode::Stream { task: spec } => Task::new(route, spec),
                 Mode::Sync | Mode::Duplex { .. } => continue,
             };
-            slab_bounds.push(bound);
             tasks.push(task);
         }
         Self {
@@ -180,6 +126,36 @@ impl<'a, 'spec> Execution<'a, 'spec> {
 
     pub(in crate::app::serve) fn fibers(&self) -> &[(Task<'a, 'spec>, &'a Fiber<'spec>)] {
         &self.fibers
+    }
+
+    pub(in crate::app::serve) fn stream_bounds(
+        &self,
+        paths: &Paths,
+        spec: &spec::Spec,
+    ) -> (Vec<syn::Ident>, Vec<proc_macro2::TokenStream>) {
+        let core = &paths.core;
+        let fiber = &paths.fiber;
+        let http = &paths.http;
+        let state = spec.state.ty();
+        self.tasks
+            .iter()
+            .filter(|task| matches!(task.route.mode, Mode::Stream { .. }))
+            .map(|task| {
+                let item = spec
+                    .state_generics
+                    .ident(&format!("__ITEM{:04}", task.slot()));
+                let route = task.route();
+                let bound = quote::quote! {
+                    <#route as #core::manifold::Route<#state>>::Stream<'d>:
+                        #fiber::dope_fiber::abi::Stream<'d, Item = #item>,
+                    #item: ::core::convert::TryInto<
+                        #http::payload::response::dispatch::chunk::Chunk<'d>,
+                        Error: ::core::fmt::Debug,
+                    >,
+                };
+                (item, bound)
+            })
+            .unzip()
     }
 
     pub(in crate::app::serve) fn producers(
@@ -214,7 +190,6 @@ impl<'spec> ProtocolPlan<'spec> {
         let mut queued_quota = 0;
         let mut task = 0;
         let mut producer = 0;
-        let owner = &spec.name;
         spec.route_specs
             .iter()
             .enumerate()
@@ -280,7 +255,7 @@ impl<'spec> ProtocolPlan<'spec> {
                         (spec::Kind::Duplex, Mode::Duplex { family })
                     }
                 };
-                RouteSpec::new(owner, index, entry, kind, mode)
+                RouteSpec::new(index, entry, kind, mode)
             })
             .collect()
     }

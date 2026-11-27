@@ -10,10 +10,8 @@ use dope::manifold::network::wire;
 use dope_fiber::task::storage::scope::Brand;
 use dope_test::alloc::Tracker;
 use o3::alloc;
-use sark_core::manifold::task::app::Bind as _;
 use sark_fiber::Config;
 use sark_h1::server::{date, deadline::policies, listener::bind};
-use sark_h2::server::Target;
 
 use crate::common::{
     retained::State,
@@ -25,11 +23,10 @@ use common::route::with_scope;
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn construction_is_lazy() {
+fn direct_plan_is_lazy() {
     let failures = Cell::new(Vec::new());
     let state = State(&failures);
     let h1_cfg = Config::new(4);
-    let h2_cfg = Config::new(4);
 
     let ((), (h1_alloc, h1_bytes)) = Tracker::usage(|| {
         Brand::with(|brand| {
@@ -43,24 +40,6 @@ fn construction_is_lazy() {
         "the direct application records a static plan and defers its plane to listener bind",
     );
     assert_eq!(h1_bytes, 0, "the direct plan retains no allocated bytes");
-
-    let ((), (h2_alloc, h2_bytes)) = Tracker::usage(|| {
-        Brand::with(|brand| {
-            hint::black_box(MixedStorageApp::multiplexed::<
-                wire::Identity,
-                KeyTag<0>,
-                Target<'static, KeyTag<0>>,
-            >(brand, &state, h2_cfg));
-        });
-    });
-    assert_eq!(
-        h2_alloc, 0,
-        "the multiplexed application records a static plan and defers its plane to driver bind",
-    );
-    assert_eq!(
-        h2_bytes, 0,
-        "the multiplexed plan retains no allocated bytes"
-    );
 }
 
 #[test]
@@ -121,14 +100,13 @@ fn driver_prepares_storage() {
         |scope| {
             let driver = scope.context();
             Brand::with(|brand| {
-                let app = MixedStorageApp::multiplexed::<
-                    wire::Identity,
-                    KeyTag<0>,
-                    Target<'static, KeyTag<0>>,
-                >(brand, &state, Config::new(4));
                 let owners = owner::Capacity::new(num::NonZero::<u32>::MIN.saturating_add(3));
                 let binding = driver::Binding::new(driver.driver_ref().timer(), owners);
-                let (runtime, (allocs, bytes)) = Tracker::usage(|| app.try_bind(binding));
+                let (runtime, (allocs, bytes)) = Tracker::usage(|| {
+                    MixedStorageApp::try_h2::<wire::Identity, KeyTag<0>>(
+                        brand, &state, Config::new(4), binding,
+                    )
+                });
                 let runtime = runtime.expect("route task storage must fit the driver binding");
 
                 assert_ne!(

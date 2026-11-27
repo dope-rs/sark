@@ -6,7 +6,7 @@ use dope::core::driver::{
     schedule::ready::wake::table,
 };
 use dope_fiber::{abi, context};
-use o3::{base::cell::region, buffer::resident};
+use o3::base::cell::region;
 
 use crate::client::{
     call::{self, request},
@@ -40,7 +40,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Stream<'app, 'life, 
 {
     pub fn finish<'a, D: crate::Codec + 'a>(
         self, codec: D,
-    ) -> impl abi::Fiber<'d, Output = Result<handle::Delivery<'app, 'd, P, D::Owned<resident::Shared<'d>>>, error::Error>> + 'a
+    ) -> impl abi::Fiber<'d, Output = Result<handle::Delivery<'app, 'd, P, D::Owned<'d>>, error::Error>> + 'a
     where 'd: 'a, Self: 'a {
         Finish {
             phase: Phase::Request(self),
@@ -66,13 +66,13 @@ struct Finish<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::C
 impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec> abi::Fiber<'d>
     for Finish<'app, 'life, 'd, P, ID, D>
 {
-    type Output = Result<handle::Delivery<'app, 'd, P, D::Owned<resident::Shared<'d>>>, error::Error>;
+    type Output = Result<handle::Delivery<'app, 'd, P, D::Owned<'d>>, error::Error>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
         let (this, mut context) = call.into_parts();
         let this = this.project();
         let wake = context.as_ref().completion();
-        let mut driver = context.as_mut().driver();
+        let driver = context.as_mut().driver();
         let token = driver.state_token();
         loop {
             let output = match this.phase {

@@ -1,6 +1,5 @@
 use o3::buffer::resident;
 use sark_core::{
-    decode::{request, state},
     duplex::{self, input::PushError},
     life::{self, exchange},
     manifold::{schedule, stream::Boundary},
@@ -16,19 +15,19 @@ use crate::{
     stream,
 };
 
-pub(super) type Stored<'d, P, D, X> = Response<'d, P, D, X>;
-pub(super) type Entry<'a, 'd, P, D, X> =
-    schedule::Entry<'a, stream::Key, Response<'d, P, D, X>>;
-pub(super) type Vacancy<'a, 'd, P, D, X> =
-    schedule::Vacancy<'a, stream::Key, Response<'d, P, D, X>>;
+pub(super) type Stored<'d, D, X> = Response<'d, D, X>;
+pub type Entry<'a, 'd, D, X> =
+    schedule::Entry<'a, stream::Key, Response<'d, D, X>>;
+pub type Vacancy<'a, 'd, D, X> =
+    schedule::Vacancy<'a, stream::Key, Response<'d, D, X>>;
 
 pub(super) mod deadline;
 mod driver;
 pub(in crate::server) mod expiry;
-pub(super) mod input;
+pub mod input;
 mod opening;
-pub(super) mod raw;
-pub(super) use driver::Driver;
+pub mod raw;
+pub use driver::Driver;
 
 pub(super) enum Duplex<I, E = PushError<I, payload::Error>> {
     Other(I),
@@ -36,56 +35,94 @@ pub(super) enum Duplex<I, E = PushError<I, payload::Error>> {
 }
 
 #[repr(u8)]
-pub(super) enum Response<'d, P: request::Prepared<'d>, D: duplex::Session<'d>, X> {
+pub enum Response<'d, D: duplex::Session<'d>, X> {
     Status(Code),
-    Sync(state::Ready<'d, P>),
+    Input,
     Fixed { id: sark_http::request::Id<'d>, output: X },
     Task,
     End,
-    Head(Head<'d>),
+    Head(Head<'d>) = raw::HEAD,
     Body { pending: Pending<'d>, state: sark_core::manifold::task::response::State } = raw::BODY,
-    DuplexOpen { request: input::Request<'d, P> },
     DuplexHead { input: input::Input<'d, D> },
     Duplex { input: input::Input<'d, D> },
 }
 
-impl<'d, P: request::Prepared<'d>, D: duplex::Session<'d>, X> Response<'d, P, D, X> {
+/// # Safety
+/// `head` is initialized in this exact response vacancy's Head field.
+pub unsafe fn commit<'a, 'head, 'd, D, X, C, M, F>(
+    mut vacant: Vacancy<'head, 'd, D, X>,
+    staged: crate::server::response::Staged<'a, 'd, F, event::Retirement>,
+    head: o3::mem::slot::Occupied<'head, Head<'d>>,
+    progress: std::ops::ControlFlow<crate::conn::outputs::Full>,
+    mode: &mut M,
+    call: exchange::Id<C, stream::Key>,
+)
+where
+    D: duplex::Session<'d>,
+    C: Copy,
+    M: crate::server::state::Transitions<C>,
+    F: rules::Policy,
+{
+    M::ready(mode, call);
+    match progress {
+        std::ops::ControlFlow::Break(_) => {
+            drop(head.into_uninit());
+            unsafe { vacant.as_mut_ptr().as_ptr().cast::<u8>().write(raw::HEAD) };
+            let entry = unsafe { vacant.assume_init() };
+            std::mem::forget(staged);
+            schedule::ControlTurn::blocked(conn::DataBlock::Egress).apply(entry);
+        }
+        std::ops::ControlFlow::Continue(()) => {
+            head.observe(mode, call);
+            if head.pending.is_empty() {
+                let outcome = match head.state {
+                    sark_core::manifold::task::response::State::Complete(outcome) => Some(outcome),
+                    sark_core::manifold::task::response::State::Streaming => None,
+                };
+                std::mem::forget(staged);
+                drop(head);
+                if let Some(outcome) = outcome { call.retire(mode, outcome); }
+            } else {
+                drop(head.into_uninit());
+                unsafe { vacant.as_mut_ptr().as_ptr().cast::<u8>().write(raw::BODY) };
+                let entry = unsafe { vacant.assume_init() };
+                std::mem::forget(staged);
+                schedule::ControlTurn::<conn::DataBlock>::progress(schedule::WorkClass::Data).apply(entry);
+            }
+        }
+    }
+}
+
+impl<'d, D: duplex::Session<'d>, X> Response<'d, D, X> {
     pub(in crate::server::task) fn push(
         &mut self,
-        data: event::DataPayload<resident::Shared<'d>>,
+        data: event::DataPayload<'d>,
         boundary: Boundary,
-    ) -> Duplex<event::DataPayload<resident::Shared<'d>>> {
+    ) -> Duplex<event::DataPayload<'d>> {
         match self {
-            Self::DuplexOpen { request } => Duplex::Applied(match boundary {
-                Boundary::More => request.append(data).map_err(PushError::Buffer),
-                Boundary::End => request.try_end(data).map_err(PushError::Buffer),
-            }),
             Self::DuplexHead { input, .. } | Self::Duplex { input } =>
                 Duplex::Applied(input.push(data, boundary)),
             _ => Duplex::Other(data),
         }
     }
 
-    pub(in crate::server::task) fn finish(&mut self) -> Duplex<(), input::Error> {
+    pub(in crate::server::task) fn finish(&mut self) -> Duplex<(), duplex::machine::FinishError> {
         match self {
-            Self::DuplexOpen { request } =>
-                Duplex::Applied(request.try_finish().map_err(input::Error::Input)),
             Self::DuplexHead { input, .. } | Self::Duplex { input } =>
-                Duplex::Applied(input.finish().map_err(input::Error::Machine)),
+                Duplex::Applied(input.finish()),
             _ => Duplex::Other(()),
         }
     }
 }
 
-pub(in crate::server::task) fn discard<'d, C, P, D, F, M, X>(
-    mut value: o3::mem::slot::Occupied<'_, Stored<'d, P, D, X>>,
-    connection: &mut conn::machine::Connection<crate::ServerRole, F, resident::Shared<'d>>,
+pub(in crate::server::task) fn discard<'d, C, D, F, M, X>(
+    mut value: o3::mem::slot::Occupied<'_, Stored<'d, D, X>>,
+    connection: &mut conn::machine::Connection<'d, crate::ServerRole, F, resident::Shared<'d>>,
     exchange: exchange::Id<C, stream::Key>,
     mode: &mut M,
     cause: cause::Staging,
 ) where
     C: Copy,
-    P: request::Prepared<'d>,
     D: duplex::Session<'d>,
     F: rules::Policy,
     M: life::Mode<C, stream::Key>,

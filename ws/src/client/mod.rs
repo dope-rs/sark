@@ -7,7 +7,7 @@ use dope::manifold::client::{close, conn, deadline, open};
 use dope::manifold::network::connection::event;
 use dope::manifold::network::connection::egress::metadata::batch;
 use dope::manifold::network::connection::egress::reserve::exact;
-use dope::runtime::client;
+use dope::core::client;
 use dope_fiber::{abi, wait};
 use o3::{
     alloc,

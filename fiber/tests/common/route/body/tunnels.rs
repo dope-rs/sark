@@ -2,7 +2,7 @@ use dope::core::driver::route::Identity;
 use dope::manifold::network::listener::conn;
 use dope::manifold::network::wire::{open, terminal};
 use dope_tls::tls::Tls;
-use o3::buffer::{resident, segments::Shape, write::{Slice, Sink as _}};
+use o3::buffer::{resident, segments::Source, write::{Slice, Sink as _}};
 use sark_core::duplex;
 use sark_h1::server::listener::failure::Policy;
 use sark_http::payload::response::status::Code;
@@ -26,7 +26,7 @@ pub struct Echo<'state> {
 impl<'d> duplex::Session<'d> for Echo<'_> {
     fn receive(
         &mut self,
-        input: Shape<resident::Shared<'d>>,
+        input: Source<'d>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {

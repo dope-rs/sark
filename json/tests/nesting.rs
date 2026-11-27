@@ -1,3 +1,8 @@
+use std::{ops::ControlFlow, task::Poll};
+use std::mem::MaybeUninit;
+use o3::mem::slot;
+use sark_json::segment::Materialize;
+
 use std::{num::NonZero, pin::Pin};
 
 use o3::base::cell::region::Token;
@@ -8,29 +13,13 @@ use o3::buffer::{resident, storage};
 use sark_json::{
     input::Input as _,
     parsing, segment,
-    segment::{Decode, Decoder, Nested, Outcome, Progress, Push},
+    segment::{Decode, Decoder, Nested, Outcome},
 };
 
 use crate::common::{Bytes as _, segment::*};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
-
-#[test]
-fn rejects_late_owner() {
-    let mut decoder = Decoder::<Compound>::try_stream().expect("decoder");
-    decoder.close();
-    let stored = (storage::Shared::try_copy(b"{}")).expect("allocate bounded JSON fixture");
-    let owner = resident::Shared::from(stored);
-    assert!(
-        matches!(
-            decoder.try_push(owner),
-            Err(Push::Complete(owner))
-                if owner.as_slice() == b"{}"
-        ),
-        "closed decoder must reject input and return the original bytes"
-    );
-}
 
 fn drive<'d, T: Decode>(
     decoder: &mut Decoder<'d, T>,
@@ -43,13 +32,11 @@ fn drive<'d, T: Decode>(
             "decoder must complete within its bounded test turns"
         );
         turns += 1;
-        match decoder.poll(budget) {
-            Progress::Ready(value) => return Ok(value),
-            Progress::Pending => {}
-            Progress::NeedInput => {
-                return Err(sark_json::Error::Invalid.into());
-            }
-            Progress::Failed(error) => return Err(error),
+        match decoder.poll(budget, ControlFlow::Break(())) {
+            Poll::Ready(Ok(ControlFlow::Break(((), value)))) => return Ok(value),
+            Poll::Pending => {}
+            Poll::Ready(Ok(ControlFlow::Continue(never))) => match never {},
+            Poll::Ready(Err(error)) => return Err(error),
         }
     }
 }
@@ -102,7 +89,7 @@ fn scoped_admission() {
         let segments = vec![owner];
 
         let (mut decoder, (_, bytes)) =
-            Tracker::usage(|| Decoder::<Number>::from_scoped(segments).expect("decoder input"));
+            Tracker::usage(|| Decoder::<Number>::new(segments).expect("decoder input"));
         assert!(
             bytes < 4096,
             "decoder admission copied a {PAYLOAD}-byte driver owner ({bytes} bytes allocated)",
@@ -154,12 +141,13 @@ fn segmented_depth_limit() {
 fn rejects_delimiters() {
     let bad =
         (storage::Shared::try_copy(br#"[{"value":[}}]"#)).expect("allocate bounded JSON fixture");
-    let bad = Nested::<Number>::one(bad).expect("sequence input");
-    let Outcome::Pending(bad) = bad.step(NonZero::<usize>::MAX) else {
+    let mut bad_storage = MaybeUninit::uninit();
+    let bad = slot::Vacant::new(&mut bad_storage).insert(Nested::<Number>::one(bad).expect("sequence input"));
+    let Outcome::Pending(bad) = Materialize::step(bad, NonZero::<usize>::MAX) else {
         panic!("malformed sequence must release its input");
     };
     assert!(matches!(
-        bad.step(NonZero::<usize>::MAX),
+        Materialize::step(bad, NonZero::<usize>::MAX),
         Outcome::Failed(sark_json::parsing::Error::Parse(sark_json::Error::Invalid))
     ));
 }

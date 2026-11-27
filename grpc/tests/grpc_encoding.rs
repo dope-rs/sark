@@ -158,7 +158,7 @@ fn admits_only_plain_response_frames() {
                             let response = client.try_poll(&calls[0])
                                 .expect("call")
                                 .expect("completion");
-                            let message: Frame<_> = response.message.expect("plain message");
+                            let message: Frame<'_> = response.message.expect("plain message");
                             assert_eq!(message.payload.contiguous(), Some(FIRST_RESPONSE));
                         }
                         Compression::Compressed => {

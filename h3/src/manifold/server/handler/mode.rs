@@ -8,11 +8,7 @@ use dope_quic::{
     wire::stream::Id,
 };
 use endpoint::Observer;
-use o3::buffer::resident;
-use sark_core::{
-    life::{self, endpoint, mode},
-    manifold::task::app::Runtime,
-};
+use sark_core::life::{self, endpoint, mode};
 use server::{Handler, deadline, failure, rotation};
 
 use crate::manifold::server;
@@ -25,10 +21,10 @@ pub trait Mode<'d, const ID: u8>:
     + Sized
 {
     type Events<R, L, E, Q, B>: set::Dispatch<
+            'd,
             Handler<'d, R, Self, L, E, Q>,
             ID,
             B,
-            resident::Shared<'d>,
             id::Driver<'d>,
             Established = set::On,
             Stream = set::On,
@@ -37,11 +33,11 @@ pub trait Mode<'d, const ID: u8>:
             Close = set::On,
         >
     where
-        R: Runtime<'d, Target = server::Handle<'d, ID>>,
+        R: server::Application<'d, ID>,
         L: rotation::Policy<'d>,
         E: deadline::Policy<'d>,
         B: Retain<'d>,
-        Q: packet::Mode<Handler<'d, R, Self, L, E, Q>, ID, B, resident::Shared<'d>, id::Driver<'d>>;
+        Q: packet::Mode<'d, Handler<'d, R, Self, L, E, Q>, ID, B, id::Driver<'d>>;
 }
 
 impl<'d, const ID: u8, O: failure::Sink<id::Handle<id::Driver<'d>, ID>>> Mode<'d, ID>
@@ -62,11 +58,11 @@ impl<'d, const ID: u8, O: failure::Sink<id::Handle<id::Driver<'d>, ID>>> Mode<'d
         set::On,
     >
     where
-        R: Runtime<'d, Target = server::Handle<'d, ID>>,
+        R: server::Application<'d, ID>,
         L: rotation::Policy<'d>,
         E: deadline::Policy<'d>,
         B: Retain<'d>,
-        Q: packet::Mode<Handler<'d, R, Self, L, E, Q>, ID, B, resident::Shared<'d>, id::Driver<'d>>;
+        Q: packet::Mode<'d, Handler<'d, R, Self, L, E, Q>, ID, B, id::Driver<'d>>;
 }
 
 impl<'d, const ID: u8, O> Mode<'d, ID> for mode::Observed<O>
@@ -90,9 +86,9 @@ where
         set::On,
     >
     where
-        R: Runtime<'d, Target = server::Handle<'d, ID>>,
+        R: server::Application<'d, ID>,
         L: rotation::Policy<'d>,
         E: deadline::Policy<'d>,
         B: Retain<'d>,
-        Q: packet::Mode<Handler<'d, R, Self, L, E, Q>, ID, B, resident::Shared<'d>, id::Driver<'d>>;
+        Q: packet::Mode<'d, Handler<'d, R, Self, L, E, Q>, ID, B, id::Driver<'d>>;
 }

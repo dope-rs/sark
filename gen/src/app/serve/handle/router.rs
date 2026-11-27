@@ -22,7 +22,7 @@ pub(in crate::app) fn build(paths: &Paths, spec: &spec::Spec) -> proc_macro2::To
         .route_specs
         .iter()
         .enumerate()
-        .map(|(index, entry)| serve::RouteSpec::new(name, index, entry, spec::Kind::Sync, ()))
+        .map(|(index, entry)| serve::RouteSpec::new(index, entry, spec::Kind::Sync, ()))
         .collect::<Vec<_>>();
     let entries = &entries;
     let methods = dispatch::Methods::build(paths, spec);
@@ -32,13 +32,12 @@ pub(in crate::app) fn build(paths: &Paths, spec: &spec::Spec) -> proc_macro2::To
             connect.register(item.entry)
         });
     let head = head::Head::build(paths, spec, &methods, entries, connect);
-    let family = super::task::body::family(
-        &quote!(()),
-        &quote!(::core::convert::Infallible),
-        &quote!(::core::convert::Infallible),
-    );
     let decode = decode::Decode::build(
-        paths, spec, &methods, &head, entries, quote!(self), &family,
+        paths,
+        spec,
+        &methods,
+        &head,
+        entries,
         &syn::Lifetime::new("'d", proc_macro2::Span::call_site()),
     );
     let vis = &spec.vis;
@@ -100,10 +99,36 @@ pub(in crate::app) fn build(paths: &Paths, spec: &spec::Spec) -> proc_macro2::To
         spec::State::Empty(_) => quote!(<'d>),
         spec::State::Bound(_) => quote!(<'d, #l_state, #( #lives: #l_state, )* #( #decls, )*>),
     };
-    let decoder = decode.implement(paths, &decoder_decl, quote!(#name #args where #bounds));
+    let decode_bounds = spec.decode_bounds(paths);
+    let decoder = decode.implement(
+        paths,
+        &decoder_decl,
+        quote!(#name #args where #decode_bounds),
+    );
+    let native = paths.h2().map(|h2| {
+        let (definition, incoming) = super::task::body::sync(paths, spec, entries);
+        let core = &paths.core;
+        let state = match &spec.state {
+            spec::State::Empty(_) => quote!(#core::manifold::EmptyState::REF),
+            spec::State::Bound(_) => quote!(self.#f_state),
+        };
+        let methods = super::task::h2::sync(paths, spec, entries, &decode.head_ident, h2, &state);
+        quote! {
+            #definition
+            impl #decoder_decl #h2::server::sync::Dispatch<'d> for #name #args
+            where
+                #bounds
+                <Self as #core::decode::Decode<'d>>::Egress: 'd,
+            {
+                type Incoming = #incoming;
+                #methods
+            }
+        }
+    });
 
     quote! {
         #decoder
         #router
+        #native
     }
 }

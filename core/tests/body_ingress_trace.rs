@@ -1,16 +1,10 @@
 pub mod common;
 
 use core::convert::Infallible;
-use std::{cell::Cell, mem::{self, ManuallyDrop}, num::NonZero};
-use o3::buffer::{pool, resident, segments::Shape};
-use sark_core::{
-    body::{
-        Build as _, buffered, credit, credit::raw::Account,
-        flow::Construction, stream::{Drive, Stream},
-    },
-    manifold::stream::Boundary,
-};
-use common::{CREDIT, LIMITS, ready::Ready, trace::{Released, Trace}};
+use std::mem::{self, MaybeUninit};
+use o3::buffer::{pool, resident, segments::Source};
+use sark_core::body::{Receiving, Segmented, credit, credit::raw::Account};
+use common::{CREDIT, LIMITS, trace::Trace};
 
 #[test]
 fn constructs_by_policy() {
@@ -27,44 +21,40 @@ fn constructs_by_policy() {
     assert!(trace.changes == [credit::Mutation::Head, credit::Mutation::BuildReady]);
 }
 
+struct Released<'a> {
+    pool: &'a pool::Pool,
+    available: Option<usize>,
+}
+
+impl credit::Evidence for Released<'_> {
+    type Change = credit::Mutation;
+
+    fn record(&mut self, change: Self::Change) {
+        if matches!(change, credit::Mutation::Released { .. }) {
+            self.available = Some(self.pool.available());
+        }
+    }
+}
+
 #[test]
 fn release_follows_drop() {
-    for phase in 0..3 {
-        Account::new().scope(|mut ledger| {
-            let valid = Cell::new(true);
-            let pool = pool::Pool::try_new(1, 8).expect("one input slot");
-            let source = pool.try_copy(b"abc").expect("input fits").expect("vacant slot");
-            let open = common::retained(3).expect("admitted body");
-            let mut body = buffered::State::start(open, &ledger);
-            assert!(matches!(body.try_push(
-                &mut ledger, credit::Disabled,
-                Shape::from(resident::Shared::from(source.into_shared())), LIMITS, LIMITS,
-            ), buffered::Push::Accepted));
-            let mut slots = None;
-            let mut event = Released(|| slots = Some(pool.available()));
-            let released = if phase == 0 {
-                body.discard(&mut ledger, &mut event)
-            } else {
-                let (state, storage) = unsafe { ledger.store(body) }.into_parts();
-                let mut body = ManuallyDrop::new(Stream::from_parts(
-                    state, Construction::new(Ready::new(Ok(()), &valid)),
-                ));
-                body.try_seed(storage, Boundary::End).expect("buffered input transfers");
-                if phase == 2 {
-                    let loan = unsafe { ledger.bind_mut(&mut *body) };
-                    assert!(matches!(
-                        Stream::try_step(
-                            loan, &mut ledger, &mut credit::Disabled, NonZero::<usize>::MIN,
-                        ),
-                        Drive::Ready(_)
-                    ));
-                }
-                let loan = unsafe { ledger.bind_mut(&mut *body) };
-                Stream::into_release(unsafe { loan.into_slot() }).try_discard(&mut ledger, &mut event)
-            };
-            assert!(matches!(released, credit::Discard::Applied));
-            assert_eq!(slots, Some(1));
-            assert!(ledger.retained().is_empty());
-        });
-    }
+    Account::new().scope(|mut ledger| {
+        let pool = pool::Pool::try_new(1, 8).expect("one input slot");
+        let source = pool.try_copy(b"abc").expect("input fits").expect("vacant slot");
+        let mut storage = MaybeUninit::uninit();
+        let (mut body, _) = common::start::<Segmented, _>(
+            &mut storage, common::retained(3).expect("admitted body"), &ledger,
+        );
+        assert!(Receiving::<Segmented>::append(
+            &mut body.reborrow(), &mut ledger, &mut credit::Disabled,
+            Source::from(resident::Shared::from(source.into_shared())), LIMITS, LIMITS,
+        ).is_ok());
+        let mut event = Released { pool: &pool, available: None };
+        assert!(matches!(
+            Receiving::release(body).try_discard(&mut ledger, &mut event),
+            credit::Discard::Applied,
+        ));
+        assert_eq!(event.available, Some(1));
+        assert!(ledger.retained().is_empty());
+    });
 }

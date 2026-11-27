@@ -16,8 +16,8 @@ use dope::core::driver::life::domain::Teardown;
 use dope::core::driver::storage;
 use dope::manifold::network::{wire, listener as native};
 use dope::manifold::network::wire::domain;
-use dope::runtime::executor;
-use dope::runtime::executor::Build as _;
+use dope::core::executor;
+use dope::core::executor::Build as _;
 use dope::runtime::random::HashState;
 use dope::manifold;
 use dope::manifold::timing::interval::{Component, Interval};
@@ -76,7 +76,7 @@ fn preserves_resource() {
                                 assert!(watch.error().is_none(), "listener accept");
                                 Ok(())
                             }),
-                            server::reporting(&mut reports),
+                            &mut reports,
                         );
                         result.as_ref().map_err(|error| error.cause()).expect("resource driver")
                             .as_ref().expect("interval and HTTP installation");
@@ -139,7 +139,7 @@ fn preserves_resource() {
                                 assert!(watch.error().is_none(), "listener accept");
                                 Ok(())
                             }),
-                            server::reporting(&mut reports),
+                            &mut reports,
                         );
                         result.as_ref().map_err(|error| error.cause()).expect("resource driver")
                             .as_ref().expect("interval and HTTP installation");

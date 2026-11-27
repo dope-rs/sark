@@ -20,7 +20,6 @@ pub(super) enum Framing<'d> {
         received: usize,
         content: Content,
     },
-    Failed,
 }
 
 pub struct State<'d> {

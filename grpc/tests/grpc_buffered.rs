@@ -1,6 +1,10 @@
 pub mod common;
 
-use std::{cell::Cell, convert::Infallible};
+use sark_grpc::server::{Bank, runtime::run::Application};
+
+use common::grpc::settings::Error as ServeError;
+
+use std::{cell::Cell};
 
 use common::grpc::{
     call::egress::reply::Reply,
@@ -26,13 +30,14 @@ fn response_per_turn() {
     pair.run(
         move |context, listener| {
             let rejected = Cell::new(None);
-            let retired = settings
-                .try_serve_on(
-                    Echo(&rejected),
-                    context,
-                    listener,
-                    |cause| panic!("{cause:?}"),
-                )
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_serve_on(
+                Application::new(Echo(&rejected), &bank),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("server bank");
             assert!(
                 retired.is_empty(),
@@ -43,7 +48,7 @@ fn response_per_turn() {
                 Some(0),
                 "rejection must precede owner allocation"
             );
-            Ok::<_, Infallible>(())
+            Ok::<_, ServeError>(())
         },
         |address| {
             let reply =

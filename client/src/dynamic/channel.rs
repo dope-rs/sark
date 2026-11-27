@@ -178,7 +178,7 @@ impl<'d, ID: Identity> Port<'d, ID> {
 
     pub fn try_bind<'s>(
         &'s self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<dynamic::Connector<'s, 'd, ID>, creation::Error>
     where
         ID: 'd,
@@ -202,7 +202,7 @@ impl<'d, ID: Identity> Port<'d, ID> {
 impl<ID: Identity> Plan<ID> {
     pub fn try_build<'d>(
         self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Port<'d, ID>, CreateError> {
         let config::Plan {
             codec,
@@ -222,9 +222,9 @@ impl<ID: Identity> Plan<ID> {
         let origins = origin::Registry::try_new(self.origins).map_err(CreateError::Origins)?;
         let replies = reply::Storage::try_new(net.arena(), driver.regions().0.proof())
             .and_then(reply::Storage::try_arena)?;
-        let builder = &mut driver.storage;
+        let builder = &mut driver.storage();
         let ingress = ingress::Plan::local(ingress::Bytes::new(resident), parts);
-        let parts = segments::Pool::try_new(segments::Plan {
+        let parts = segments::source::ContiguousPool::try_new(segments::Plan {
             segments: parts.get(),
             chains: parts.get() / 2,
         })?;

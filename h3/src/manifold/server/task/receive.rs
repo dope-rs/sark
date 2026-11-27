@@ -12,11 +12,9 @@ use dope_quic::{
     stream,
     wire::stream::Id,
 };
-use o3::buffer::resident;
 use sark_core::{
     deadline::timeline,
     life::{self, exchange},
-    manifold::task::app::Runtime,
 };
 
 use crate::{
@@ -42,10 +40,10 @@ pub(in crate::manifold::server) fn accept<
     B,
     const RECONCILE: bool,
 >(
-    state: &mut server::Session<'d, R, L, E, O::Retention>,
+    state: &mut server::Session<'d, R, ID, L, E, O::Retention>,
     mut app: pin::Pin<&mut R>,
     life: &mut O,
-    conn: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+    conn: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
     handle: id::Handle<id::Driver<'d>, ID>,
     note: manifold::Notification<'scope>,
     now: clock::Moment<'d>,
@@ -53,7 +51,7 @@ pub(in crate::manifold::server) fn accept<
 where
     L: rotation::Policy<'d>,
     E: State<'d>,
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
+    R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     O::Retention: dope_quic::stream::release::Mode,

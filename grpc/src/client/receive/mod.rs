@@ -1,6 +1,6 @@
 //! Client response values and receive-side assembly.
 use o3::{
-    buffer::{self, storage},
+    buffer::segments::Source,
     depot::arena::slab::key,
 };
 
@@ -48,18 +48,18 @@ const _: () = {
     assert!(core::mem::align_of::<Index>() == core::mem::align_of::<usize>());
 };
 
-pub struct UnaryResult<C: buffer::raw::Segment = storage::Shared> {
+pub struct UnaryResult<'d> {
     pub metadata: metadata::Decoded,
-    pub message: Option<message::Frame<C>>,
+    pub message: Option<message::Frame<'d>>,
     pub status: crate::Status,
 }
 
-impl<C: buffer::raw::Segment> UnaryResult<C> {
-    pub fn into_payload(self) -> Result<message::Payload<C>, crate::Status> {
+impl<'d> UnaryResult<'d> {
+    pub fn into_payload(self) -> Result<Source<'d>, crate::Status> {
         Ok(self.into_frame()?.payload)
     }
 
-    fn into_frame(self) -> Result<message::Frame<C>, crate::Status> {
+    fn into_frame(self) -> Result<message::Frame<'d>, crate::Status> {
         if self.status.code() != crate::Code::Ok {
             return Err(self.status);
         }
@@ -70,7 +70,6 @@ impl<C: buffer::raw::Segment> UnaryResult<C> {
 }
 
 pub trait Unary {
-    type Storage: buffer::raw::Segment;
     type Decoded<D: crate::Codec>;
 
     fn into_decoded<D: crate::Codec>(
@@ -79,19 +78,18 @@ pub trait Unary {
     ) -> Result<Self::Decoded<D>, crate::Status>;
 }
 
-impl<C: buffer::raw::Segment> Unary for UnaryResult<C> {
-    type Storage = C;
-    type Decoded<D: crate::Codec> = D::Owned<C>;
+impl<'d> Unary for UnaryResult<'d> {
+    type Decoded<D: crate::Codec> = D::Owned<'d>;
 
-    fn into_decoded<D: crate::Codec>(self, codec: &mut D) -> Result<D::Owned<C>, crate::Status> {
+    fn into_decoded<D: crate::Codec>(self, codec: &mut D) -> Result<D::Owned<'d>, crate::Status> {
         codec.decode_frame(self.into_frame()?)
     }
 }
 
 /// One value delivered by an affine response stream.
-pub enum Response<C: buffer::raw::Segment = storage::Shared> {
+pub enum Response<'d> {
     Headers { metadata: metadata::Decoded },
-    Message { message: message::Frame<C> },
+    Message { message: message::Frame<'d> },
     Trailers { status: crate::Status },
 }
 
@@ -102,7 +100,6 @@ pub enum Decoded<T> {
 }
 
 pub trait Event {
-    type Storage: buffer::raw::Segment;
     type Decoded<D: crate::Codec>;
 
     fn into_decoded<D: crate::Codec>(
@@ -111,14 +108,13 @@ pub trait Event {
     ) -> Result<Self::Decoded<D>, crate::Status>;
 }
 
-impl<C: buffer::raw::Segment> Event for Response<C> {
-    type Storage = C;
-    type Decoded<D: crate::Codec> = Decoded<D::Owned<C>>;
+impl<'d> Event for Response<'d> {
+    type Decoded<D: crate::Codec> = Decoded<D::Owned<'d>>;
 
     fn into_decoded<D: crate::Codec>(
         self,
         codec: &mut D,
-    ) -> Result<Decoded<D::Owned<C>>, crate::Status> {
+    ) -> Result<Decoded<D::Owned<'d>>, crate::Status> {
         Ok(match self {
             Self::Headers { metadata } => Decoded::Headers { metadata },
             Self::Message { message } => Decoded::Message {

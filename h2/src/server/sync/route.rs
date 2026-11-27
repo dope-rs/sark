@@ -3,10 +3,9 @@ use std::convert::Infallible;
 
 use o3::alloc;
 use sark_core::{
-    decode::{self, request},
     manifold::{
         schedule,
-        server::{Event, drain, timing},
+        server::{drain, timing},
     },
 };
 
@@ -41,8 +40,7 @@ impl<R> Route<R> {
 
 impl<'d, R> app::Spec<'d> for Route<R>
 where
-    R: decode::Decode<'d>,
-    R::Prepared: request::Synchronous<'d>,
+    R: Dispatch<'d>,
 {
     type Failure = Infallible;
     type Fields = R::Plan;
@@ -62,7 +60,6 @@ where
     O: Copy,
 {
     type State = Book<'d, R>;
-    type Selection = ();
     type Timing = timing::Off;
     type Build = alloc::Error;
 
@@ -77,7 +74,7 @@ where
         &mut self,
         state: &mut Self::State,
         carrier: &mut Connection<'d, Self>,
-        turn: &mut app::Turn<'_, '_, '_, 'd, O>,
+        turn: &mut app::Turn<'_, '_, 'd, O>,
         egress: schedule::Egress,
         _: &mut H,
         report: &mut P,
@@ -112,10 +109,6 @@ where
 
     fn close(&mut self, state: &mut Self::State, carrier: &mut Connection<'d, Self>, _: O) {
         self.router.clear(state, carrier);
-    }
-
-    fn selected(_: Option<&()>, _: &Event<Connection<'d, Self>>) -> bool {
-        true
     }
 
     fn wake(state: &mut Self::State, wake: schedule::Wake<crate::stream::Key>) -> bool {

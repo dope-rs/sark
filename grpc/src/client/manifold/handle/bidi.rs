@@ -2,7 +2,7 @@ use dope::core::driver::{
     route::{Identity, KeyTag},
     schedule::ready::wake::{self, table},
 };
-use o3::{base::cell::region, buffer::resident};
+use o3::base::cell::region;
 
 use crate::client::{
     call::bidi,
@@ -19,7 +19,7 @@ pub type Bidi<'app, 'life, 'd, P, ID = KeyTag<0>> =
 impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> handle::Completion<'life, 'd>
     for Bidi<'app, 'life, 'd, P, ID>
 {
-    type Output = handle::Delivery<'app, 'd, P, receive::Response<resident::Shared<'d>>>;
+    type Output = handle::Delivery<'app, 'd, P, receive::Response<'d>>;
 
     fn poll(
         &mut self,

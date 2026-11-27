@@ -5,10 +5,7 @@ use dope::{
         driver::{ route::KeyTag},
         io::socket::option::Switch,
     },
-    runtime::{
-        executor::session::Completion,
-        topology::{self, lending},
-    },
+    core::{executor::session::Completion, topology::{self, lending}},
 };
 use dope_test::reclaim;
 

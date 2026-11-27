@@ -10,7 +10,7 @@ pub struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
-    pub(in crate::server) const fn key(self) -> Key {
+    pub const fn key(self) -> Key {
         self.key
     }
 

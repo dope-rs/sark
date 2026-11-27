@@ -13,7 +13,6 @@ use o3::buffer::{
         self,
         evidence::Mode,
     },
-    resident::Shared,
 };
 use resident::Local;
 use sark_core::{
@@ -179,7 +178,7 @@ where
 {
     pub(in crate::manifold) fn reset_bound<'conn, B: stream::Recv, const RECONCILE: bool>(
         mut self,
-        quic: &mut scope::Access<'conn, ID, B, RECONCILE, Shared<'d>>,
+        quic: &mut scope::Access<'conn, 'd, ID, B, RECONCILE>,
         handle: resident::Handle<'conn>,
         code: frame::ErrorCode,
     ) {
@@ -191,7 +190,7 @@ where
 
     pub(in crate::manifold) fn reset<B: stream::Recv, const RECONCILE: bool>(
         mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         target: crate::stream::Target,
         code: frame::ErrorCode,
     ) {
@@ -202,7 +201,7 @@ where
 
     fn try_reset<B: stream::Recv, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         target: crate::stream::Target,
         code: frame::ErrorCode,
     ) -> Result<(), Reset> {

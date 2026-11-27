@@ -1,29 +1,25 @@
 use o3::buffer::resident;
 use sark_core::{
-    decode::{self, request},
     manifold::schedule,
 };
 use sark_http::field::metadata::section::rules;
 
 use crate::{
-    conn::{self, event, machine},
+    conn::{event, machine},
     server,
     server::{
-        state::exchange::Deferred,
-        sync::book::{self, Book, Delayed, driver, phase::Phase},
+        sync::{Dispatch, book::{self, Book, driver}},
     },
-    stream,
 };
 
 impl<'d, R> Book<'d, R>
 where
-    R: decode::Decode<'d>,
-    R::Prepared: request::Synchronous<'d>,
+    R: Dispatch<'d>,
 {
     pub(in crate::server::sync) fn pump<'a, const ROUND: bool, B, O, D>(
         &'a mut self,
         conn: &'a mut machine::Connection<
-            crate::ServerRole,
+            'd, crate::ServerRole,
             R::Plan,
             resident::Shared<'d>,
             rules::RejectPush,
@@ -41,9 +37,6 @@ where
         B: crate::server::sync::Budget,
         O: Copy,
         D: crate::server::app::Diagnostic<std::convert::Infallible, O>,
-        driver::Driver<'a, 'd, R, B, O, D>: schedule::Driver<
-            Phase<'d, R>, Key = stream::Key, Block = conn::DataBlock,
-        >,
     {
         while let Some(wake) = conn.flow().poll_wake() { self.runtime.wake(wake); }
         if matches!(egress, schedule::Egress::Released) { self.runtime.wake_egress(); }
@@ -56,23 +49,25 @@ where
             owner,
             report,
         };
-        match ROUND {
-            true => self.runtime.drive_round(driver),
-            false => self.runtime.drive(driver),
+        let mut round = self.runtime.round::<ROUND>();
+        while let Some((entry, advance)) = round.next() {
+            let Some(permit) = driver.permit() else { break; };
+            let class = advance.class();
+            advance.record(driver.turn(permit, entry, class));
         }
+        round.finish().1
     }
 
     pub(in crate::server::sync) fn clear(
         &mut self,
         conn: &mut machine::Connection<
-            crate::ServerRole,
+            'd, crate::ServerRole,
             R::Plan,
             resident::Shared<'d>,
             rules::RejectPush,
             event::Ignore,
         >,
-    ) where
-        Delayed<'d, R>: Deferred<'d, R>,
+    )
     {
         if !self.runtime.is_empty() {
             for index in 0..self.runtime.capacity() {

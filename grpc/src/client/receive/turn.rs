@@ -19,9 +19,7 @@ use crate::{
     protocol::{response, section},
 };
 
-pub(super) enum Pending<C>
-where
-    C: session::Storage,
+pub(super) enum Pending<'d>
 {
     Head {
         stream: stream::Key,
@@ -31,9 +29,9 @@ where
     },
     Data {
         stream: stream::Key,
-        data: message::DataChunk<C, conn::event::Permit>,
+        data: message::DataChunk<'d, conn::event::Permit>,
         boundary: Boundary,
-        ready: Option<message::Frame<C>>,
+        ready: Option<message::Frame<'d>>,
     },
     Reset {
         stream: stream::Key,
@@ -55,26 +53,26 @@ enum Drain {
 
 const _: () = assert!(core::mem::size_of::<Drain>() == core::mem::size_of::<u8>());
 
-pub(super) struct Turn<'a, C, R>
+pub(super) struct Turn<'a, 'd, C, R>
 where
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     R: policies::Policy,
 {
-    pub(super) assembler: &'a mut receive::Assembler<C>,
-    pub(super) connection: &'a mut crate::client::state::Connection<C>,
-    pub(super) calls: &'a mut calls::Store<C>,
+    pub(super) assembler: &'a mut receive::Assembler<'d>,
+    pub(super) connection: &'a mut crate::client::state::Connection<'d, C>,
+    pub(super) calls: &'a mut calls::Store<'d>,
     pub(super) policy: &'a R,
 }
 
-impl<'a, C, R> Turn<'a, C, R>
+impl<'a, 'd, C, R> Turn<'a, 'd, C, R>
 where
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     R: policies::Policy,
 {
     pub(super) fn new(
-        assembly: &'a mut receive::Assembler<C>,
-        conn: &'a mut crate::client::state::Connection<C>,
-        calls: &'a mut calls::Store<C>,
+        assembly: &'a mut receive::Assembler<'d>,
+        conn: &'a mut crate::client::state::Connection<'d, C>,
+        calls: &'a mut calls::Store<'d>,
         policy: &'a R,
     ) -> Self {
         Self {
@@ -140,7 +138,7 @@ where
         }
     }
 
-    fn step(&mut self, pending: Pending<C>) -> Result<bool, crate::Status> {
+    fn step(&mut self, pending: Pending<'d>) -> Result<bool, crate::Status> {
         match pending {
             Pending::Head {
                 stream,
@@ -338,7 +336,7 @@ where
 
     fn publish(
         &mut self,
-        response: calls::Response<C>,
+        response: calls::Response<'d>,
         result: Result<crate::Status, crate::Status>,
     ) -> Result<(), crate::Status> {
         let calls::Response {
@@ -376,7 +374,7 @@ where
         Ok(())
     }
 
-    fn response(&self, stream: stream::Key) -> Option<&calls::Response<C>> {
+    fn response(&self, stream: stream::Key) -> Option<&calls::Response<'d>> {
         self.calls.records
             .get(stream)
             .and_then(|record| record.response.as_ref())

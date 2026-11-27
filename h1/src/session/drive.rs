@@ -17,10 +17,10 @@ use crate::{
     switch::{self, Engine},
     wire::{head::Connection, parsing, recv, Failure},
 };
-use super::{Conn, Flow, Framing};
+use super::{Conn, Flow};
 
 pub trait Request {
-    fn has_body(&self) -> bool;
+    fn has_input(&self) -> bool;
     fn has_work(&self) -> bool;
 }
 
@@ -105,8 +105,8 @@ pub fn commit_fixed<C: Copy, L: sequence::Mode<C>>(
         hold::Charge::default(), hold::Charge::default());
 }
 
-fn publish<'a, 'w, 'io, 'd: 'a + 'w, ID, W, B, K, M, G, S, L>(
-    native: slot::Occupied<'_, Output<'a, 'w, 'io, 'd, ID, W, B, K, M,
+fn publish<'a, 'w, 'd: 'a + 'w, ID, W, B, K, M, G, S, L>(
+    native: slot::Occupied<'_, Output<'a, 'w, 'd, ID, W, B, K, M,
         reserve::Capacity<HEADER_CAPACITY>, G, S, true>>,
     lifecycle: &mut L,
     session: &mut L::Session,
@@ -140,14 +140,14 @@ where
 impl<'d, R, A, S, T> Conn<'d, R, A, S, T> {
     pub fn send_reason<'w, ID, W, B, K, M>(
         &mut self,
-        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, B, K, M>,
-        driver: &mut dope::core::driver::Context<'_, 'd>,
+        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, sark_core::manifold::Content<'d, B>, K, M>,
+        driver: &mut dope::core::driver::Local<'d>,
     ) -> ControlFlow<()>
     where
         'd: 'w,
         ID: Identity,
         W: wire::Spec + 'w + 'd,
-        B: data::raw::Payload<'d> + From<sark_core::manifold::Content<'d>> + 'd,
+        B: data::raw::Payload<'d> + 'd,
         K: Copy + Default + 'd,
         M: exec::Mode,
     {
@@ -155,14 +155,10 @@ impl<'d, R, A, S, T> Conn<'d, R, A, S, T> {
         self.deferred = Connection::Close;
         let failure = 'write: {
             if reason.is_empty() { break 'write None; }
-            let body = sark_core::manifold::Content::Left(
-                sark_core::manifold::Bytes::Fixed(reason),
-            ).into();
-            let value = match write::body::prepare::<B, M::Bound>(body) {
+            let value = match write::body::prepare::<_, M::Bound>(reason.as_slice()) {
                 Ok(value) => value,
                 Err(error) => {
-                    let (value, cause) = error.into_parts();
-                    drop(value);
+                    let (_, cause) = error.into_parts();
                     break 'write Some(cause);
                 }
             };
@@ -220,8 +216,8 @@ impl<'d, R, A, S, D: sark_core::duplex::Session<'d>>
 
     pub fn receive_handoff<'w, W>(
         &mut self,
-        input: o3::buffer::hold::scope::Input<'_, 'd,
-            wire::receive::Chunk<'w, 'd, W, wire::receive::mode::Disabled>>,
+        source: &wire::receive::Chunk<'w, 'd, W, wire::receive::mode::Disabled>,
+        budget: &o3::buffer::resident::Budget<'d>,
         range: std::ops::Range<usize>,
     ) -> dope::manifold::app::receive::Outcome
     where
@@ -230,7 +226,7 @@ impl<'d, R, A, S, D: sark_core::duplex::Session<'d>>
     {
         use dope::manifold::app::receive::{Failure, Outcome};
         use sark_core::duplex::machine;
-        let input = match input.try_plan(range) {
+        let input = match hold::scope::Deferred::try_plan(source, budget, range) {
             Ok(input) => input,
             Err(error) => return Outcome::Failed(Failure::Hold(hold::Error::Range(error))),
         };
@@ -247,22 +243,22 @@ impl<'d, R, A, S, D: sark_core::duplex::Session<'d>>
                 Ok(shared) => shared,
                 Err(error) => return Outcome::Failed(Failure::Hold(error)),
             };
-        slot.commit(o3::buffer::segments::Shape::from(shared));
+        slot.commit(o3::buffer::segments::Source::from(shared));
         Outcome::Continue
     }
 
     pub fn receive_raw<'w, ID, W, B, K, M>(
         &mut self,
-        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, B, K, M>,
+        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, sark_core::manifold::Content<'d, B>, K, M>,
         head: &wire::receive::scoped::Head<'_, 'w, 'd, W>,
-        driver: &mut dope::core::driver::Context<'_, 'd>,
+        driver: &mut dope::core::driver::Local<'d>,
         scratch: &mut Vec<u8>,
     ) -> dope::manifold::app::receive::Outcome
     where
         'd: 'w,
         ID: Identity,
         W: wire::Spec + 'w + 'd,
-        B: data::raw::Payload<'d> + From<sark_core::manifold::Content<'d>>,
+        B: data::raw::Payload<'d>,
         K: Copy + Default + 'd,
         M: exec::Mode,
         for<'mode> reserve::Capacity<HEADER_CAPACITY>:
@@ -282,32 +278,33 @@ impl<'d, R, A, S, D: sark_core::duplex::Session<'d>>
             machine::Access::Blocked => return Outcome::Failed(Failure::Contract),
         };
         let shared: o3::buffer::resident::Shared<'d> =
-            match head.input().defer_all().bind(hold::Policy::share()).try_into() {
+            match hold::scope::Deferred::all(head.input(), head.budget())
+                .bind(hold::Policy::share()).try_into() {
                 Ok(shared) => shared,
                 Err(error) => return Outcome::Failed(Failure::Hold(error)),
             };
-        slot.commit(o3::buffer::segments::Shape::from(shared));
+        slot.commit(o3::buffer::segments::Source::from(shared));
         self.raw_flush(ctx, driver, scratch)
     }
 
     pub fn raw_flush<'w, ID, W, B, K, M>(
         &mut self,
-        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, B, K, M>,
-        driver: &mut dope::core::driver::Context<'_, 'd>,
+        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, sark_core::manifold::Content<'d, B>, K, M>,
+        driver: &mut dope::core::driver::Local<'d>,
         scratch: &mut Vec<u8>,
     ) -> dope::manifold::app::receive::Outcome
     where
         'd: 'w,
         ID: Identity,
         W: wire::Spec + 'w + 'd,
-        B: data::raw::Payload<'d> + From<sark_core::manifold::Content<'d>>,
+        B: data::raw::Payload<'d>,
         K: Copy + Default + 'd,
         M: exec::Mode,
         for<'mode> reserve::Capacity<HEADER_CAPACITY>:
             TryFrom<&'mode M::Reserve<HEADER_CAPACITY>>,
     {
         use dope::manifold::app::receive::Outcome;
-        use sark_core::{duplex::machine, manifold::{Bytes, Content}};
+        use sark_core::{duplex::machine, manifold::Content};
         let raw = match self.transitions.raw_mut() {
             Ok(raw) => raw,
             Err(switch::Mode::Http | switch::Mode::Switching(_)) => return Outcome::CloseAfter,
@@ -361,16 +358,12 @@ impl<'d, R, A, S, D: sark_core::duplex::Session<'d>>
                         };
                         match payload {
                             machine::Payload::Present { output, permit } => {
-                                let output = match output {
-                                    o3::buffer::segments::Nonempty::One(owner) =>
-                                        Content::Left(Bytes::Retained(owner.into_storage())),
-                                    o3::buffer::segments::Nonempty::Many(owners) =>
-                                        Content::Right(owners.into()),
-                                };
+                                let output: sark_core::manifold::Content<'d, B> =
+                                    Content::Retained(output);
                                 let tag = K::default();
                                 let after = permit.commit();
                                 drop(writer);
-                                let native = Output::stage(native, output.into());
+                                let native = Output::stage(native, output);
                                 (Output::try_publish(native, tag, end), after)
                             }
                             machine::Payload::Vacant(permit) => {
@@ -401,15 +394,15 @@ impl<'d, R, A, S, D: sark_core::duplex::Session<'d>>
 
     pub fn finish_input<'w, ID, W, B, K, M>(
         &mut self,
-        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, B, K, M>,
-        driver: &mut dope::core::driver::Context<'_, 'd>,
+        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, sark_core::manifold::Content<'d, B>, K, M>,
+        driver: &mut dope::core::driver::Local<'d>,
         scratch: &mut Vec<u8>,
     ) -> dope::manifold::network::listener::handler::Drain
     where
         'd: 'w,
         ID: Identity,
         W: wire::Spec + 'w + 'd,
-        B: data::raw::Payload<'d> + From<sark_core::manifold::Content<'d>>,
+        B: data::raw::Payload<'d>,
         K: Copy + Default + 'd,
         M: exec::Mode,
         for<'mode> reserve::Capacity<HEADER_CAPACITY>:
@@ -461,7 +454,7 @@ impl<'d, R, A, S, D: sark_core::duplex::Session<'d>>
             if let Some(tail) = mem::take(&mut self.recv).into_shared() {
                 match raw.input() {
                     machine::Access::Vacant(slot) => slot.commit(
-                        o3::buffer::segments::Shape::from(
+                        o3::buffer::segments::Source::from(
                             o3::buffer::resident::Shared::from(tail),
                         ),
                     ),
@@ -494,18 +487,17 @@ pub enum Finish<N, U, O> {
     Observed(O),
 }
 
-pub type Empty<'out, 'a, 'w, 'io, 'd, ID, W, B, K, M> = slot::Occupied<'out,
-    Output<'a, 'w, 'io, 'd, ID, W, B, K, M,
+pub type Empty<'out, 'a, 'w, 'd, ID, W, B, K, M> = slot::Occupied<'out,
+    Output<'a, 'w, 'd, ID, W, B, K, M,
         reserve::Capacity<HEADER_CAPACITY>, <M as exec::Mode>::Bound, MaybeUninit<Charge>, false>>;
 
-pub type Full<'out, 'a, 'w, 'io, 'd, ID, W, B, K, M, C = MaybeUninit<Charge>> = slot::Occupied<'out,
-    Output<'a, 'w, 'io, 'd, ID, W, B, K, M,
+pub type Full<'out, 'a, 'w, 'd, ID, W, B, K, M, C = MaybeUninit<Charge>> = slot::Occupied<'out,
+    Output<'a, 'w, 'd, ID, W, B, K, M,
         reserve::Capacity<HEADER_CAPACITY>, <M as exec::Mode>::Bound, C, true>>;
 
 pub struct Turn<'a, 'input, 'd, R, A, S, T: Engine, C> {
     pub request: &'a mut R,
-    pub framing: &'a mut Framing,
-    pub payload: &'a mut crate::wire::body::ingress::Ingress<'d>,
+    pub chunked: &'a mut crate::wire::body::chunked::Chunked,
     pub discard_remaining: &'a mut usize,
     pub deferred_action: &'a mut Option<fixed::Body<'d>>,
     pub transitions: &'a mut T,
@@ -531,24 +523,24 @@ where
     type Request: Request;
     type Activity: Activity;
     type Switch: Engine;
-    type Egress: data::raw::Payload<'d> + From<sark_core::manifold::Content<'d>> + 'd;
+    type Frame: data::raw::Payload<'d> + 'd;
     type Mode: exec::Mode;
 
-    fn dispatch<'input, 'out, 'a, 'w, 'io>(
+    fn dispatch<'input, 'out, 'a, 'w>(
         self: std::pin::Pin<&mut Self>,
         turn: &mut Turn<'_, 'input, 'd,
             Self::Request, Self::Activity, L::Session, Self::Switch, L::Response>,
         lifecycle: &mut L,
         clock: &crate::server::date::Clock,
         id: conn::Id<'d, ID>,
-        native: Empty<'out, 'a, 'w, 'io, 'd, ID, W, Self::Egress, L::TransportTag, Self::Mode>,
+        native: Empty<'out, 'a, 'w, 'd, ID, W, sark_core::manifold::Content<'d, Self::Frame>, L::TransportTag, Self::Mode>,
     ) -> ControlFlow<
         Finish<
-            Empty<'out, 'a, 'w, 'io, 'd, ID, W, Self::Egress, L::TransportTag, Self::Mode>,
-            Full<'out, 'a, 'w, 'io, 'd, ID, W, Self::Egress, L::TransportTag, Self::Mode>,
-            Full<'out, 'a, 'w, 'io, 'd, ID, W, Self::Egress, L::TransportTag, Self::Mode, Charge>,
+            Empty<'out, 'a, 'w, 'd, ID, W, sark_core::manifold::Content<'d, Self::Frame>, L::TransportTag, Self::Mode>,
+            Full<'out, 'a, 'w, 'd, ID, W, sark_core::manifold::Content<'d, Self::Frame>, L::TransportTag, Self::Mode>,
+            Full<'out, 'a, 'w, 'd, ID, W, sark_core::manifold::Content<'d, Self::Frame>, L::TransportTag, Self::Mode, Charge>,
         >,
-        Empty<'out, 'a, 'w, 'io, 'd, ID, W, Self::Egress, L::TransportTag, Self::Mode>,
+        Empty<'out, 'a, 'w, 'd, ID, W, sark_core::manifold::Content<'d, Self::Frame>, L::TransportTag, Self::Mode>,
     >
     where
         'd: 'a + 'w;
@@ -560,8 +552,8 @@ where
         lifecycle: &mut L,
         clock: &crate::server::date::Clock,
         ctx: &mut conn::Ctx<'_, '_, 'd, ID, W,
-            Self::Egress, L::TransportTag, Self::Mode>,
-        driver: &mut dope::core::driver::Context<'_, 'd>,
+            sark_core::manifold::Content<'d, Self::Frame>, L::TransportTag, Self::Mode>,
+        driver: &mut dope::core::driver::Local<'d>,
         poll_future: bool,
     ) -> ControlFlow<()>;
 
@@ -590,7 +582,6 @@ impl<'d, R: Request, A: Activity, S, T: Engine> Conn<'d, R, A, S, T> {
         application.cancel(self, lifecycle, id);
         self.recv = Default::default();
         self.discard_remaining = 0;
-        self.framing.finish(&mut self.payload);
         self.deferred_action = None;
         self.deferred = Connection::KeepAlive;
     }
@@ -601,8 +592,8 @@ impl<'d, R: Request, A: Activity, S, T: Engine> Conn<'d, R, A, S, T> {
         lifecycle: &mut L,
         clock: &crate::server::date::Clock,
         ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W,
-            D::Egress, L::TransportTag, D::Mode>,
-        driver: &mut dope::core::driver::Context<'_, 'd>,
+            sark_core::manifold::Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+        driver: &mut dope::core::driver::Local<'d>,
         poll_future: bool,
     )
     where
@@ -629,8 +620,8 @@ impl<'d, R: Request, A: Activity, S, T: Engine> Conn<'d, R, A, S, T> {
         lifecycle: &mut L,
         clock: &crate::server::date::Clock,
         ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W,
-            D::Egress, L::TransportTag, D::Mode>,
-        driver: &mut dope::core::driver::Context<'_, 'd>,
+            sark_core::manifold::Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+        driver: &mut dope::core::driver::Local<'d>,
         poll_future: bool,
     ) -> Progress
     where
@@ -672,9 +663,9 @@ impl<'d, R: Request, A: Activity, S, T: Engine> Conn<'d, R, A, S, T> {
         lifecycle: &mut L,
         clock: &crate::server::date::Clock,
         ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W,
-            D::Egress, L::TransportTag, D::Mode>,
+            sark_core::manifold::Content<'d, D::Frame>, L::TransportTag, D::Mode>,
         fresh: &[u8],
-        driver: &mut dope::core::driver::Context<'_, 'd>,
+        driver: &mut dope::core::driver::Local<'d>,
         tail: &mut pump::Tail<T::Staged>,
     ) -> Flow
     where
@@ -711,9 +702,9 @@ impl<'d, R: Request, A: Activity, S, T: Engine> Conn<'d, R, A, S, T> {
         lifecycle: &mut L,
         clock: &crate::server::date::Clock,
         ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W,
-            D::Egress, L::TransportTag, D::Mode>,
+            sark_core::manifold::Content<'d, D::Frame>, L::TransportTag, D::Mode>,
         mut fresh: &[u8],
-        driver: &mut dope::core::driver::Context<'_, 'd>,
+        driver: &mut dope::core::driver::Local<'d>,
         tail: &mut pump::Tail<T::Staged>,
     ) -> (Flow, Progress)
     where
@@ -792,8 +783,7 @@ impl<'d, R: Request, A: Activity, S, T: Engine> Conn<'d, R, A, S, T> {
             let minimum = native.remaining().min(1024);
             let mut turn = Turn {
                 request: &mut self.request,
-                framing: &mut self.framing,
-                payload: &mut self.payload,
+                chunked: &mut self.chunked,
                 discard_remaining: &mut self.discard_remaining,
                 deferred_action: &mut self.deferred_action,
                 transitions: &mut self.transitions,
@@ -825,12 +815,12 @@ impl<'d, R: Request, A: Activity, S, T: Engine> Conn<'d, R, A, S, T> {
                 }
             };
             let Turn {
-                request, framing, payload: _, discard_remaining, deferred_action,
+                request, chunked: _, discard_remaining, deferred_action,
                 transitions: _, session, active, rest, capture: _capture, mut connection,
                 handoff, remaining: _, checkpoint, minimum: _, mut head_progress, body_progress,
             } = turn;
             if *discard_remaining != 0
-                || (request.has_body() && !matches!(*framing, Framing::Empty(_)))
+                || request.has_input()
             {
                 head_progress = Head::Body;
             }
@@ -914,8 +904,7 @@ impl<'d, R: Request, A: Activity, S, T: Engine> Conn<'d, R, A, S, T> {
                                         Output::finish(native, connection.into());
                                         Ok(Flow::Continue)
                                     } else {
-                                        let native = Output::stage(native, sark_core::manifold::Content::Left(
-                                            sark_core::manifold::Bytes::Fixed(reason)).into());
+                                        let native = Output::stage(native, reason);
                                         publish(native, lifecycle, session, id, connection).map(|()| Flow::Continue)
                                     }
                                 } else {
@@ -954,8 +943,7 @@ impl<'d, R: Request, A: Activity, S, T: Engine> Conn<'d, R, A, S, T> {
                                 Output::finish(native, connection.into());
                                 Ok(Flow::Continue)
                             } else {
-                                let native = Output::stage(native, sark_core::manifold::Content::Left(
-                                    sark_core::manifold::Bytes::Fixed(reason)).into());
+                                let native = Output::stage(native, reason);
                                 publish(native, lifecycle, session, id, connection).map(|()| Flow::Continue)
                             }
                         }
@@ -983,7 +971,7 @@ impl<'d, R: Request, A: Activity, S, T: Engine> Conn<'d, R, A, S, T> {
         };
         match cause {
             write::error::Admission::Deferred(_) => {
-                let body = self.request.has_body() && !matches!(self.framing, Framing::Empty(_));
+                let body = self.request.has_input();
                 let progress = match (fresh.is_empty(), body) {
                     (false, true) => Progress::new(Head::Body, Body::Progress),
                     (false, false) => Progress::new(Head::Pending, Body::None),

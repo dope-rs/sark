@@ -1,5 +1,5 @@
 use o3::buffer::resident;
-use sark_core::{decode, manifold::schedule};
+use sark_core::manifold::schedule;
 use sark_http::field::metadata::section::rules;
 
 use crate::{
@@ -17,9 +17,10 @@ use crate::{
 ///
 /// The retained payload domain cannot be widened after construction.
 ///
-pub struct Conn<'endpoint, 'd: 'endpoint, R: decode::Decode<'d>> {
+pub struct Conn<'endpoint, 'd: 'endpoint, R: Dispatch<'d>> {
     endpoint: &'endpoint Endpoint<R>,
     machine: machine::Connection<
+        'd,
         crate::ServerRole,
         R::Plan,
         resident::Shared<'d>,
@@ -31,12 +32,13 @@ pub struct Conn<'endpoint, 'd: 'endpoint, R: decode::Decode<'d>> {
 
 impl<'endpoint, 'd: 'endpoint, R> Conn<'endpoint, 'd, R>
 where
-    R: decode::Decode<'d>,
+    R: Dispatch<'d>,
 {
     pub fn ingress(
         &mut self,
     ) -> ops::Ingress<
         '_,
+        'd,
         crate::ServerRole,
         R::Plan,
         resident::Shared<'d>,
@@ -50,6 +52,7 @@ where
         &mut self,
     ) -> ops::Transfer<
         '_,
+        'd,
         crate::ServerRole,
         R::Plan,
         resident::Shared<'d>,
@@ -63,6 +66,7 @@ where
         &self,
     ) -> view::Output<
         '_,
+        'd,
         crate::ServerRole,
         R::Plan,
         resident::Shared<'d>,
@@ -76,6 +80,7 @@ where
         &self,
     ) -> view::Status<
         '_,
+        'd,
         crate::ServerRole,
         R::Plan,
         resident::Shared<'d>,

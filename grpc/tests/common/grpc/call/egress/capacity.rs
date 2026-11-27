@@ -1,3 +1,9 @@
+use std::convert::Infallible;
+use sark_grpc::server::runtime::{
+    run::{Business, Start},
+    state::{Store, active, storage::raw::Lazy},
+};
+use sark_h2::server::app;
 use std::{
     array,
     io::{self, Read, Write as _},
@@ -7,15 +13,14 @@ use std::{
 };
 
 use dope_test::harness::signals::LocalGateRef;
-use o3::{alloc, buffer};
+use o3::alloc;
 use sark_core::manifold::stream::{Boundary, Section};
 use sark_grpc::{
     Status,
     protocol::request,
     server::service::{
         self,
-        handler::{self, Handler},
-        reply::{Reply, Write},
+        handler,
         timers,
     },
 };
@@ -37,42 +42,40 @@ use crate::common::{
 
 pub struct Failed<'a>(pub LocalGateRef<'a>);
 
-impl Handler for Failed<'_> {
+impl<'r, 'd, O> Business<'r, 'd, O> for Failed<'_> {
     type Call = bool;
     type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = true;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn start<W: Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut service::Stream,
-        head: &request::Head,
-        _: &mut Reply<'_, W>,
-    ) -> handler::Start<bool> {
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
         if head.path() == b"/capacity/produce" {
-            handler::Start::buffered(true)
+            start.finish(true, Some(head), handler::Production::Idle);
         } else {
-            handler::Start::live(head.path() == b"/capacity/held").producing()
+            start.finish(head.path() == b"/capacity/held", None, handler::Production::Ready);
         }
     }
 
-    fn request<S: buffer::raw::Segment, W: Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut bool,
-        _: service::Request<'_, S>,
-        response: &mut service::Response<'_, W>,
-    ) -> handler::RequestState {
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, _: service::Request<'_, 'd>, response: &mut service::Response<'_>,
+    ) -> handler::Production {
         response.push_message(vec![1]);
         response.finish_with(Status::ok());
-        handler::RequestState::Produce
+        handler::Production::Ready
     }
 
-    fn output<W: Write>(
-        &mut self,
-        _: &mut (),
-        failed: &mut bool,
-        _: &mut timers::Output<'_, '_, '_, timers::Off>,
-        reply: &mut Reply<'_, W>,
+    fn produce(
+        &mut self, failed: &mut Self::Call,
+        _: &mut timers::Output<'_, 'r, 'd, Self::Timer>,
+        reply: &mut service::Response<'_>,
     ) -> handler::OutputState {
         if *failed {
             self.0.hit();
@@ -82,6 +85,10 @@ impl Handler for Failed<'_> {
         }
         reply.finish_with(Status::ok());
         handler::OutputState::Complete
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }
 
@@ -99,44 +106,42 @@ pub struct State {
     blocked: bool,
 }
 
-impl Handler for Capacity<'_> {
+impl<'r, 'd, O> Business<'r, 'd, O> for Capacity<'_> {
     type Call = State;
     type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = false;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn start<W: Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut service::Stream,
-        head: &request::Head,
-        reply: &mut Reply<'_, W>,
-    ) -> handler::Start<State> {
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, mut start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        let reply = start.response();
         let path = head.path();
         if path == b"/capacity/held" {
             reply.push_message(vec![0; 4]);
         }
-        handler::Start::live(State {
+        start.finish(State {
             payload: (path == b"/capacity/ready").then(|| vec![1; 4]),
             blocked: false,
-        })
-        .producing()
+        }, None, handler::Production::Ready);
     }
 
-    fn request<S: buffer::raw::Segment, W: Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut State,
-        _: service::Request<'_, S>,
-        _: &mut service::Response<'_, W>,
-    ) -> handler::RequestState {
-        handler::RequestState::Complete
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, _: service::Request<'_, 'd>, _: &mut service::Response<'_>,
+    ) -> handler::Production {
+        handler::Production::Idle
     }
 
-    fn output<W: Write>(
-        &mut self,
-        _: &mut (),
-        call: &mut State,
-        _: &mut timers::Output<'_, '_, '_, timers::Off>,
-        reply: &mut Reply<'_, W>,
+    fn produce(
+        &mut self, call: &mut Self::Call,
+        _: &mut timers::Output<'_, 'r, 'd, Self::Timer>,
+        reply: &mut service::Response<'_>,
     ) -> handler::OutputState {
         if call.payload.is_some()
             && let Some(attempts) = self.attempts
@@ -181,6 +186,10 @@ impl Handler for Capacity<'_> {
             }
         }
     }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
+    }
 }
 
 #[derive(Debug)]
@@ -209,7 +218,7 @@ pub fn try_window(socket: &mut TcpStream, value: u8) -> Result<()> {
 
 pub struct Waiters<const N: usize> {
     socket: TcpStream,
-    client: Connection<ClientRole>,
+    client: Connection<'static, ClientRole>,
     ids: [Id; N],
 }
 
@@ -303,7 +312,7 @@ impl<const N: usize> Waiters<N> {
     }
 
     fn try_replies(
-        client: &mut Connection<ClientRole>,
+        client: &mut Connection<'_, ClientRole>,
         ids: &[Id; N],
         mut socket: impl Read,
     ) -> Result<[(Vec<u8>, Option<Status>); N]> {
@@ -332,7 +341,9 @@ impl<const N: usize> Waiters<N> {
                             .iter()
                             .position(|stream| *stream == id.id())
                             .ok_or(Error::Stream(id.id()))?;
-                        data.for_each(|bytes| replies[index].0.extend_from_slice(bytes));
+                        for bytes in data.segments() {
+                            replies[index].0.extend_from_slice(bytes);
+                        }
                     }
                     Event::Headers {
                         stream_id: id,

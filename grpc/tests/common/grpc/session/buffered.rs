@@ -1,34 +1,42 @@
-use o3::buffer;
-use sark_grpc::{
-    message,
-    server::service::{
-        Request, Response,
-        handler::{Handler, RequestState},
-        reply::Write,
-        timers,
-    },
+use std::convert::Infallible;
+use sark_grpc::server::runtime::{
+    run::{Business, Start},
+    state::{Store, active, storage::raw::Lazy},
 };
+use sark_h2::server::app;
+
+use sark_grpc::{message, protocol::request, server::service::{self, handler, timers}};
 
 pub struct Join;
 
-impl Handler for Join {
+impl<'r, 'd, O> Business<'r, 'd, O> for Join {
     type Call = ();
     type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = true;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn request<P: buffer::raw::Segment, W: Write>(
-        &mut self,
-        &mut (): &mut (),
-        &mut (): &mut (),
-        request: Request<'_, P>,
-        response: &mut Response<'_, W>,
-    ) -> RequestState {
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish((), Some(head), handler::Production::Idle);
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut (), request: service::Request<'_, 'd>, response: &mut service::Response<'_>,
+    ) -> handler::Production {
         let mut payload = Vec::new();
         if request.head.path() == b"/input/one" {
             match request.messages.try_one() {
                 Ok(message) => append(message, &mut payload),
                 Err(status) => {
                     response.finish_with(status);
-                    return RequestState::Complete;
+                    return handler::Production::Idle;
                 }
             }
         } else {
@@ -42,12 +50,16 @@ impl Handler for Join {
             );
         }
         response.push_message(payload);
-        RequestState::Complete
+        handler::Production::Idle
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }
 
-fn append<P: buffer::raw::Segment>(message: &message::Frame<P>, payload: &mut Vec<u8>) {
+fn append(message: &message::Frame<'_>, payload: &mut Vec<u8>) {
     for segment in message.payload.segments() {
-        payload.extend_from_slice(segment.as_ref());
+        payload.extend_from_slice(segment);
     }
 }

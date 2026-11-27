@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use dope_test::alloc::Tracker;
 use o3::{
     alloc,
-    buffer::{hold::ranges, resident, segments::Shape, storage, write::Slice},
+    buffer::{hold::ranges, resident, segments::Source, storage, write::Slice},
 };
 use sark_http::{
     owner::handoff,
@@ -61,9 +61,9 @@ fn inline_handoff_preserves_copy_leaves() {
 }
 
 #[test]
-fn inline_handoff_keeps_existing_owners() {
+fn inline_handoff_keeps_existing_owners() -> Result<(), owned::Error> {
     let owner = storage::Shared::try_copy(b"abcde").expect("owner");
-    let retained = Shape::from(resident::Shared::from(owner));
+    let retained = Source::from(resident::Shared::from(owner));
     let view = body::Ref::from(&retained);
     let slot = handoff::Slot::new(view);
     let mut out = [0; 5];
@@ -88,10 +88,12 @@ fn inline_handoff_keeps_existing_owners() {
     else {
         panic!("owned placement");
     };
-    let handoff::Selection::Owned(body) = plan else {
+    let Some(body) = plan else {
         panic!("owned body");
     };
+    let body = body.try_resolve(&slot)?;
     assert_eq!(body.as_ptr(), pointer);
+    Ok(())
 }
 
 #[test]
@@ -100,7 +102,7 @@ fn copies_each_view() {
     let ranges = ranges::Set::try_new(source.as_slice(), &[(1, 3), (5, 8)], 5);
     let ranges = (ranges).expect("the two ranges must describe five source bytes");
     let bytes = (storage::Shared::try_copy(b"abcde")).expect("the retained source must allocate");
-    let retained = Shape::from(resident::Shared::from(bytes));
+    let retained = Source::from(resident::Shared::from(bytes));
     let views = [
         body::Ref::from_slice(b"abcde"),
         body::Ref::from_ranges(&ranges),
@@ -109,9 +111,7 @@ fn copies_each_view() {
     for view in views {
         let ((), counts) = Tracker::counts(|| {
             let mut segments = view.segments();
-            assert_eq!(segments.len(), view.count().into_raw() as usize);
-            while segments.next().is_some() {}
-            assert_eq!(segments.len(), 0);
+            assert_eq!(segments.by_ref().count(), view.count().into_raw() as usize);
             assert!(segments.next().is_none());
             let copy =
                 (view.try_copy()).expect("every body representation must copy its logical bytes");
@@ -126,10 +126,10 @@ fn copies_each_view() {
 fn empty_and_discarded() {
     let ((), counts) = Tracker::counts(|| {
         Tracker::fail_after(0, || {
-            let empty = Shape::<resident::Shared<'static>>::Empty;
+            let empty = Source::EMPTY;
             for view in [body::Ref::from_slice(&[]), body::Ref::from(&empty)] {
                 let mut segments = view.segments();
-                assert_eq!(segments.len(), 0);
+                assert_eq!(segments.by_ref().count(), 0);
                 assert!(segments.next().is_none());
             }
             let copy = (body::Ref::from_slice(&[]).try_copy())

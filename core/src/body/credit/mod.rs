@@ -18,6 +18,39 @@ pub struct Loan<T, O: Origin> {
     pub(in crate::body) origin: O,
 }
 
+pub trait Balance: seal::Balance + Copy + Default {
+    type Prepared<'a> where Self: 'a;
+
+    fn reserve<'a>(
+        &'a mut self, connection: &'a mut Amount, amount: Amount,
+        request: Limits, total: Limits,
+    ) -> Result<Self::Prepared<'a>, Error>;
+    fn commit<E: Evidence>(prepared: Self::Prepared<'_>, event: &mut E);
+    fn retire<E: Evidence>(&mut self, connection: &mut Amount, amount: Amount, event: &mut E);
+    fn amount(self) -> Amount;
+    fn parts(&self) -> &segments::Count;
+}
+
+pub trait Admitted<O: Origin> {
+    fn admit<E: Evidence>(self, ledger: &mut raw::Ledger<'_, O>, event: &mut E);
+}
+
+impl Balance for () {
+    type Prepared<'a> = ();
+
+    fn reserve<'a>(
+        &'a mut self, _: &'a mut Amount, _: Amount, _: Limits, _: Limits,
+    ) -> Result<(), Error> { Ok(()) }
+    fn commit<E: Evidence>((): (), _: &mut E) {}
+    fn retire<E: Evidence>(&mut self, _: &mut Amount, _: Amount, _: &mut E) {}
+    fn amount(self) -> Amount { Amount::default() }
+    fn parts(&self) -> &segments::Count { &segments::Count::EMPTY }
+}
+
+impl<O: Origin> Admitted<O> for () {
+    fn admit<E: Evidence>(self, _: &mut raw::Ledger<'_, O>, _: &mut E) {}
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Amount {
     bytes: usize,
@@ -39,6 +72,11 @@ impl Amount {
 
     pub const fn is_empty(self) -> bool {
         self.bytes == 0 && self.chunks.is_empty()
+    }
+
+    pub(in crate::body) fn retire(&mut self, amount: Self) {
+        self.bytes -= amount.bytes;
+        self.chunks = segments::Count::new(self.chunks.into_raw() - amount.chunks.into_raw());
     }
 
     fn try_add(self, added: Self, scope: Scope) -> Result<Self, Error> {
@@ -104,6 +142,27 @@ impl Default for Amount {
     fn default() -> Self {
         Self::new(0, segments::Count::EMPTY)
     }
+}
+
+impl Balance for Amount {
+    type Prepared<'a> = Change<'a>;
+
+    fn reserve<'a>(
+        &'a mut self, connection: &'a mut Amount, amount: Amount,
+        request: Limits, total: Limits,
+    ) -> Result<Change<'a>, Error> {
+        connection.try_commit(self, amount, request, total)
+    }
+    fn commit<E: Evidence>(prepared: Change<'_>, event: &mut E) {
+        event.reserved(prepared.commit());
+    }
+    fn retire<E: Evidence>(&mut self, connection: &mut Amount, amount: Amount, event: &mut E) {
+        Amount::retire(self, amount);
+        connection.retire(amount);
+        event.released(amount, Disposition::Discarded);
+    }
+    fn amount(self) -> Amount { self }
+    fn parts(&self) -> &segments::Count { &self.chunks }
 }
 
 /// Ownership disposition leaving pre-admission accounting.
@@ -262,6 +321,13 @@ pub enum Discard<O: Origin = raw::Stored> {
     Rejected { release: Release<O>, error: Error },
 }
 
+impl<O: Origin> Admitted<O> for Release<O> {
+    fn admit<E: Evidence>(self, ledger: &mut raw::Ledger<'_, O>, event: &mut E) {
+        ledger.amount().retire(self.amount);
+        event.released(self.amount, Disposition::Admitted);
+    }
+}
+
 impl<O: Origin> Release<O> {
     pub(in crate::body) const fn new(amount: Amount, origin: O) -> Self {
         Self {
@@ -364,7 +430,7 @@ pub enum Error {
 }
 
 /// A fully validated body-credit mutation with exclusive commit authority.
-pub(in crate::body) struct Change<'a> {
+pub struct Change<'a> {
     request: &'a mut Amount,
     connection: &'a mut Amount,
     next_request: Amount,

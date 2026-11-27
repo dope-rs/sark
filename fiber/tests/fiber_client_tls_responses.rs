@@ -3,7 +3,7 @@ pub mod common;
 use std::{cell::Cell, convert::Infallible, net::TcpListener, time::Duration};
 
 use common::client::{
-    assert_shutdown,
+    Shutdown,
     response::head::PIPELINED_RESPONSES,
     runtime::{server::Server, tls::Plan},
     tls::{
@@ -15,9 +15,9 @@ use common::server;
 use dope::{
     core::{
         driver::life::{creation, domain as generation},
-        io::{Reclaimed, socket::Listener},
+        io::socket::Listener,
     },
-    runtime::{executor::session::Completion, shutdown::ReadySource},
+    core::{executor::session::Completion}, runtime::{shutdown::ReadySource},
 };
 use dope_fiber::BlockOn as _;
 use dope_test::harness::{
@@ -45,7 +45,7 @@ fn check_response_server(context: ReadySource<'_>, listener: Listener) -> Result
         server::State(&errors),
         Config::new(server::MAX_CONNECTIONS),
         &mut attempt, &mut teardown, &mut completion,
-        |event| reports.push(event),
+        &mut reports,
     ).expect("TLS response server preparation");
     server::completed(&result);
     drop(result);
@@ -110,7 +110,7 @@ fn payload_has_no_prefix() {
                     let response = response.ok().expect("checked TLS buffered response");
                     assert_eq!(response.body().contiguous(), Some(XML));
                 },
-                assert_shutdown,
+                &mut Shutdown,
                 |cause| panic!("{cause:?}"),
             )
             .expect("run TLS stream client topology");
@@ -155,12 +155,7 @@ fn lanes_reuse_connection() {
                         })).expect("sequential chunked TLS driver");
                         assert!(result.is_ok(), "sequential chunked TLS responses");
                     },
-                    |event| {
-                        assert!(
-                            matches!(event, Reclaimed::Shutdown),
-                            "unexpected client retirement: {event:?}"
-                        )
-                    },
+                    &mut Shutdown,
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("run chunked TLS client topology");
@@ -220,7 +215,7 @@ fn reuses_connection() {
                 })).expect("multi-lane TLS response driver");
                 assert!(result.is_ok(), "multi-lane TLS responses");
             },
-|event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+&mut Shutdown,
             |cause| panic!("{cause:?}"),
         )
         .expect("run multi-lane TLS client topology");
@@ -299,7 +294,7 @@ fn keeps_pipeline_order() {
             })).expect("pipelined TLS response driver");
             assert!(result.is_ok(), "pipelined TLS responses");
         },
-|event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+&mut Shutdown,
         |cause| panic!("{cause:?}"),
     )
     .expect("run pipelined TLS client topology");

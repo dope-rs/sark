@@ -1,7 +1,7 @@
 use std::pin;
 
 use dope::{core::driver::route::Identity, manifold::network::listener::conn};
-use sark_core::{deadline, life, manifold::task::app::Runtime};
+use sark_core::{deadline, life};
 use sark_http::{field::metadata::section::rules, owner::cause};
 
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
     server::{
         state::Transitions,
         task::{
-            self, Book, Target, ingress, registry,
+            self, Book, ingress, registry,
             response::{self, deadline::Deadline},
             timers::Due,
         },
@@ -19,15 +19,15 @@ use crate::{
 pub(in crate::server::task) fn apply<'d, ID: Identity + 'd, R, Q, F>(
     due: deadline::Poll<Due>,
     router: pin::Pin<&mut R>,
-    tasks: &mut registry::Table<'d, ID, R::Task>,
+    tasks: &mut registry::Table,
     conn: conn::Id<'d, ID>,
-    index: &mut registry::Index,
-    state: &mut Book<'d, R>,
-    connection: &mut crate::conn::machine::Connection<crate::ServerRole, F, o3::buffer::resident::Shared<'d>>,
+    index: &mut registry::Index<R::Task>,
+    state: &mut Book<'d, ID, R>,
+    connection: &mut crate::conn::machine::Connection<'d, crate::ServerRole, F, o3::buffer::resident::Shared<'d>>,
     mode: &mut Q,
 ) -> Deadline
 where
-    R: Runtime<'d, Target = Target<'d, ID>>,
+    R: crate::server::task::Application<'d, ID>,
     Q: Transitions<conn::Id<'d, ID>>,
     F: rules::Policy,
 {
@@ -40,9 +40,9 @@ where
         Due::Exchange { key, phase } => {
             let xchg = task::identify(conn, key);
             let mut expiry = None;
-            if let Some((_, task, unreported)) = tasks.take_stream(index, key) {
+            if let Some(task) = tasks.take_stream(index, key) {
                 expiry = Some(xchg.begin_expiry(mode, phase));
-                Runtime::cancel(router, task);
+                let unreported = R::cancel(router, task);
                 if unreported {
                     mode.observe(life::Event::TaskCancelled(xchg));
                 }
@@ -54,7 +54,7 @@ where
                     if expiry.is_none() {
                         expiry = Some(xchg.begin_expiry(mode, phase));
                     }
-                    match ingress::discard::<_, _, _, R, _>(
+                    match ingress::discard(
                         occupied, &mut book.build_ready, &mut book.admission_ready,
                         &mut book.body_credit, mode.body(xchg),
                     ) {

@@ -7,7 +7,7 @@ use o3::{
     mem::Rejected,
 };
 use sark_core::duplex::{self, input, machine};
-use o3::buffer::segments::Shape;
+use o3::buffer::segments::Source;
 
 pub struct Buf(pub VecDeque<storage::Shared>);
 
@@ -54,7 +54,10 @@ impl<'d> input::Buf<'d> for Buf {
         }
     }
 
-    fn push(&mut self, input: Self::Input) -> Result<(), Rejected<Self::Input, Self::Error>> {
+    fn push(
+        &mut self,
+        input: Self::Input,
+    ) -> Result<(), Rejected<Self::Input, Self::Error>> {
         if !input.is_empty() {
             let owned =
                 storage::Shared::try_copy(input).map_err(|error| Rejected::new(input, error))?;
@@ -93,7 +96,7 @@ pub struct Ending<'a>(pub &'a Cell<Vec<Event>>);
 impl<'d> duplex::Session<'d> for Ending<'_> {
     fn receive(
         &mut self,
-        _: Shape<resident::Shared<'d>>,
+        _: Source<'d>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {
@@ -113,7 +116,7 @@ impl<'d> duplex::Session<'d> for Ending<'_> {
 impl<'d> duplex::Session<'d> for Session<'_> {
     fn receive(
         &mut self,
-        input: Shape<resident::Shared<'d>>,
+        input: Source<'d>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {
@@ -138,7 +141,7 @@ impl<'d> duplex::Session<'d> for Session<'_> {
 impl<'d> duplex::Session<'d> for Terminal {
     fn receive(
         &mut self,
-        _: Shape<resident::Shared<'d>>,
+        _: Source<'d>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {
@@ -155,7 +158,7 @@ impl<'d> duplex::Session<'d> for Terminal {
 impl<'d> duplex::Session<'d> for Idle<'_> {
     fn receive(
         &mut self,
-        _: Shape<resident::Shared<'d>>,
+        _: Source<'d>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {
@@ -183,7 +186,7 @@ pub struct Prefix<'a> {
 impl<'d> duplex::Session<'d> for Prefix<'_> {
     fn receive(
         &mut self,
-        _: Shape<resident::Shared<'d>>,
+        _: Source<'d>,
         output: Slice<'_, &mut usize>,
         scratch: &mut Vec<u8>,
     ) -> duplex::Action<'d> {

@@ -6,12 +6,12 @@ use super::{Frame, Writer};
 
 // SAFETY: private constructors bind an immutable payload and mask to the exact
 // Plan. Header and payload initialize that stable wire length without overlap.
-unsafe impl Initializer for Frame<'_> {
+unsafe impl Initializer for &Frame<'_> {
     fn len(&self) -> usize {
         self.plan.wire_len
     }
 
-    unsafe fn initialize(&self, target: *mut MaybeUninit<u8>) {
+    unsafe fn initialize(self, target: *mut MaybeUninit<u8>) {
         let dst = target.cast::<u8>();
         let head = usize::from(self.plan.head);
         let len = self.plan.payload_len;

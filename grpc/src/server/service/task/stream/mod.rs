@@ -2,10 +2,9 @@ use std::{convert::Infallible, pin, task};
 
 use dope::core::driver::schedule::clock::timer;
 use dope_fiber::{abi, context};
-use o3::buffer::resident;
 use sark_h2::stream::Id;
 
-use crate::{metadata, protocol::request};
+use crate::{metadata, protocol::request, server::runtime::state::active};
 
 pub(in crate::server) mod exchange;
 
@@ -50,13 +49,13 @@ impl<T> Call<T> {
 }
 
 pub struct Context<'poll, 'd, Request, Response, Codec = ()> {
-    exchange: &'poll exchange::Exchange<Request, Response, Codec>,
+    exchange: &'poll mut exchange::Exchange<Request, Response, Codec>,
     timer: timer::Timer<'d>,
 }
 
 impl<'poll, 'd, Request, Response, Codec> Context<'poll, 'd, Request, Response, Codec> {
     pub(in crate::server) const fn new(
-        exchange: &'poll exchange::Exchange<Request, Response, Codec>,
+        exchange: &'poll mut exchange::Exchange<Request, Response, Codec>,
         timer: timer::Timer<'d>,
     ) -> Self {
         Self { exchange, timer }
@@ -101,8 +100,8 @@ pub trait Handler {
     type Response;
     type Codec: for<'d> crate::Codec<
             Encode = Self::Response,
-            Owned<resident::Shared<'d>> = Self::Request<'d>,
-        > + Default;
+            Owned<'d> = Self::Request<'d>,
+        >;
     type Route: Route;
     type Task<'life, 'd>: Work<'d, Self::Request<'d>, Self::Response, Self::Codec> + 'life
     where
@@ -132,24 +131,27 @@ pub trait Work<'d, Request, Response, Codec>: Sized {
 /// Scheduler-owned task and its exact request/response exchange.
 #[doc(hidden)]
 #[pin_project::pin_project]
-pub struct Fiber<'d, T, Request, Response, Codec> {
+pub struct Fiber<'r, 'd, T, Request, Response, Codec> {
     #[pin]
     task: T,
     exchange: exchange::Exchange<Request, Response, Codec>,
     timer: timer::Timer<'d>,
+    entry: active::Entry<'r>,
 }
 
-impl<'d, T, Request, Response, Codec> Fiber<'d, T, Request, Response, Codec> {
+impl<'r, 'd, T, Request, Response, Codec> Fiber<'r, 'd, T, Request, Response, Codec> {
     pub(in crate::server) const fn new(
         task: T,
         codec: Codec,
         shape: Shape,
         timer: timer::Timer<'d>,
+        entry: active::Entry<'r>,
     ) -> Self {
         Self {
             task,
             exchange: exchange::Exchange::new(codec, shape),
             timer,
+            entry,
         }
     }
 
@@ -160,7 +162,8 @@ impl<'d, T, Request, Response, Codec> Fiber<'d, T, Request, Response, Codec> {
     }
 }
 
-impl<'d, T, Request, Response, Codec> abi::Fiber<'d> for Fiber<'d, T, Request, Response, Codec>
+impl<'r, 'd, T, Request, Response, Codec> abi::Fiber<'d>
+    for Fiber<'r, 'd, T, Request, Response, Codec>
 where
     T: Work<'d, Request, Response, Codec>,
 {
@@ -174,6 +177,15 @@ where
             if let task::Poll::Ready(finish) = T::poll(this.task, io, admit) {
                 this.exchange.phase = exchange::Phase::Finished(finish);
                 this.exchange.wake();
+            }
+        }
+        match this.exchange.take_events() {
+            exchange::Events::None => {}
+            exchange::Events::Input => this.entry.app(),
+            exchange::Events::Output => this.entry.output(),
+            exchange::Events::Both => {
+                this.entry.app();
+                this.entry.output();
             }
         }
         task::Poll::Pending

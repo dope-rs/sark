@@ -6,7 +6,7 @@ use dope::{
         app::receive,
         network::{
             connection::{egress::{NonEmpty, exec}, slot::types::CloseGate},
-            listener::{conn, handler, handler::{failures, retire, send}},
+            listener::{conn, handler, handler::failures},
             wire::Identity,
         },
     },
@@ -16,7 +16,7 @@ use o3::{
     buffer::{bytes::TryRetain, hold, resident, resident::bound, storage, write::Sink as _},
     mem::slot,
 };
-use sark_core::manifold::{Bytes, Content};
+use sark_core::manifold::Content;
 use sark_h1::{pump, wire::recv};
 use sark_http::payload::fixed;
 
@@ -42,7 +42,7 @@ pub struct Connection<'d> {
     pending: Option<NonEmpty<Content<'d>, bound::AtMost<0>>>,
 }
 
-type Native<'a, 'w, 'd: 'w, ID: route::Identity> =
+type Native<'a, 'w, 'd, ID> =
     conn::Ctx<'a, 'w, 'd, ID, Identity, Content<'d>, (), exec::Guaranteed<bound::AtMost<0>>>;
 
 pub struct App<'a> {
@@ -56,7 +56,7 @@ impl<'a> App<'a> {
         &mut self,
         state: &mut Connection<'d>,
         native: &mut Native<'_, '_, 'd, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) where
         'a: 'd,
     {
@@ -76,7 +76,7 @@ impl<'a> App<'a> {
                 let (reason, ()) = reason.into_inner();
                 assert!(matches!(
                     reason.as_inner(),
-                    Content::Left(Bytes::Fixed(body)) if ptr::eq(body.as_slice(), self.reason)
+                    Content::Fixed(body) if ptr::eq(body.as_slice(), self.reason)
                 ));
                 state.pending = Some(reason);
                 assert_eq!(native.is_closing(), self.close_early);
@@ -87,17 +87,16 @@ impl<'a> App<'a> {
     }
 }
 
-impl<'a: 'd, 'd, ID: route::Identity> handler::Application<'d, ID> for App<'a> {
+impl<'w, 'a: 'd, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for App<'a> {
     type Conn = Connection<'d>;
     type Build = Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = Retirement;
     type Egress = Content<'d>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Coupled;
-    type Send = send::Run;
+    const NOTIFY: bool = true;
 
     fn connection(self: Pin<&Self>, _: &random::Seed) -> Result<Self::Conn, Self::Build> {
         Ok(Connection::default())
@@ -110,8 +109,8 @@ impl<'a: 'd, 'd, ID: route::Identity> handler::Application<'d, ID> for App<'a> {
     fn activate(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut native: Native<'_, '_, 'd, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut native: Native<'_, 'w, 'd, ID>,
+        driver: &mut driver::Local<'d>,
     ) {
         self.get_mut().finish(state, &mut native, driver);
     }
@@ -129,20 +128,21 @@ impl<'a: 'd, 'd, ID: route::Identity> handler::Application<'d, ID> for App<'a> {
     fn close_gate(
         self: Pin<&Self>,
         state: &Self::Conn,
-        _: conn::Ref<'_, '_, 'd, ID, Identity>,
+        _: conn::Ref<'_, 'w, 'd, ID, Identity>,
     ) -> CloseGate {
         if state.pending.is_some() { CloseGate::Deferred } else { CloseGate::Immediate }
     }
-}
 
-impl<'a: 'd, 'd, ID: route::Identity> handler::Borrowed<'d, ID> for App<'a> {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut native: Native<'_, '_, 'd, ID>,
+        mut native: Native<'_, 'w, 'd, ID>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> receive::Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> receive::Outcome
+    where
+        'w: 'call,
+    {
         let this = self.get_mut();
         if state.input.is_empty() && chunk.as_ref() == b"A" {
             recv::append(&mut state.input, pump::Operation::Append, chunk.as_ref())
@@ -154,7 +154,7 @@ impl<'a: 'd, 'd, ID: route::Identity> handler::Borrowed<'d, ID> for App<'a> {
         } else {
             recv::append(&mut state.input, pump::Operation::Append, chunk.as_ref())
                 .expect("input continuation");
-            state.input.as_slice()
+            state.input.as_ref()
         };
         let rejected_suffix = input == b"D";
         assert!(rejected_suffix || input == b"AB" || input == b"C");
@@ -166,7 +166,7 @@ impl<'a: 'd, 'd, ID: route::Identity> handler::Borrowed<'d, ID> for App<'a> {
             let body = resident::Shared::from(
                 storage::Shared::try_copy(b"bound-owner").expect("retained owner"),
             );
-            let output = conn::write::Output::stage(output, Content::Left(Bytes::Retained(body)));
+            let output = conn::write::Output::stage(output, body);
             let (output, charge) = conn::write::Output::measure_observed(output);
             assert!(this.facts.failure.replace(Some(charge)).is_none());
             this.facts.checks[4].set(this.facts.checks[4].get() + 1);
@@ -205,7 +205,7 @@ impl<'a: 'd, 'd, ID: route::Identity> handler::Borrowed<'d, ID> for App<'a> {
         this.facts.rejected.set(this.facts.rejected.get() + 1);
         state.pending = Some(
             conn::write::body::prepare::<_, bound::AtMost<0>>(
-                Content::Left(Bytes::Fixed(fixed::Body::new(this.reason))),
+                Content::Fixed(fixed::Body::new(this.reason)),
             ).ok().expect("nonempty borrowed reason"),
         );
         while native.work().permit().is_some() {
@@ -215,42 +215,33 @@ impl<'a: 'd, 'd, ID: route::Identity> handler::Borrowed<'d, ID> for App<'a> {
         this.finish(state, &mut native, driver);
         receive::Outcome::Continue
     }
-}
 
-impl<'a: 'd, 'd, ID: route::Identity> send::Drive<'d, ID> for App<'a> {
     fn send(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut native: Native<'_, '_, 'd, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut native: Native<'_, 'w, 'd, ID>,
+        driver: &mut driver::Local<'d>,
     ) {
         self.get_mut().finish(state, &mut native, driver);
     }
-}
 
-pub struct Retirement;
-
-impl<'a: 'd, 'd, ID: route::Identity> retire::Policy<'d, App<'a>, ID> for Retirement {
-    fn select() -> Option<Self> { Some(Self) }
-
-    fn retire(
-        self,
-        app: Pin<&mut App<'a>>,
+    fn retired(
+        self: Pin<&mut Self>,
         state: &mut Connection<'d>,
         native: conn::Retired<'_, 'd, ID>,
     ) {
         assert!(state.pending.is_none());
-        match app.facts.failure.get() {
+        match self.facts.failure.get() {
             None => assert!(native.failure().is_none()),
             Some(expected) => {
                 assert!(matches!(native.failure(), Some(conn::Failure::Write(
                     conn::write::body::Failure::Bound { charge, maximum }
                 )) if charge.bytes().get() == expected.logical_bytes
                     && charge.resident().get() == expected.resident_bytes && *maximum == 0));
-                assert_eq!(app.facts.rejected.get(), 1);
+                assert_eq!(self.facts.rejected.get(), 1);
             }
         }
-        app.facts.checks[6].set(app.facts.checks[6].get() + 1);
-        app.facts.released.set(app.facts.released.get() + 1);
+        self.facts.checks[6].set(self.facts.checks[6].get() + 1);
+        self.facts.released.set(self.facts.released.get() + 1);
     }
 }

@@ -27,6 +27,7 @@ pub use plan::{
 
 
 pub type Connection<'d, A, E = event::Ignore> = machine::Connection<
+    'd,
     crate::ServerRole,
     <A as Spec<'d>>::Fields,
     resident::Shared<'d>,

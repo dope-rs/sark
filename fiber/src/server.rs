@@ -8,16 +8,15 @@ use dope::manifold;
 use dope::manifold::app::receive;
 use dope::manifold::network::connection::pool::change;
 use dope::manifold::network::{listener, wire};
-use dope::manifold::network::listener::{handler, Watch};
+use dope::manifold::network::listener::Watch;
 use dope::manifold::timing;
 use dope::manifold::timing::interval;
 use dope::manifold::network::connection::pool::recv::input;
 use dope::manifold::network::wire::domain;
-use dope::runtime::executor;
-use dope::runtime::executor::session;
-use dope::runtime::executor::session::Completion;
-use dope::runtime::shutdown::Requested;
-use dope::runtime::topology::lending;
+use dope::core::executor::{self, Requested};
+use dope::core::executor::session;
+use dope::core::executor::session::Completion;
+use dope::core::topology::lending;
 use dope_fiber::task::storage::scope::Brand;
 use sark_h1::server::{
     date, deadline::policies,
@@ -35,10 +34,14 @@ pub enum PrepareError {
 type Preparation<T> = Result<T, BranchError<run::prepare::Error, settings::errors::Claim>>;
 type Install<E> = BranchError<E, manifold::BuildError<bind::Error>>;
 pub type Outcome<'a, I, O, T, Q = ()> = Result<
-    lending::Result<'a, I, Result<T, listener::ExecutionError>>,
+    lending::Result<'a, I, Result<T, listener::ExecutionError>, <Q as executor::Startup>::Error>,
     BranchError<
         generation::Rejected<executor::create::Error<'a>, O>,
-        generation::Error<'a, Infallible, lending::Result<'a, I, Result<T, listener::ExecutionError>>, Q>,
+        generation::Error<
+            'a, Infallible,
+            lending::Result<'a, I, Result<T, listener::ExecutionError>, <Q as executor::Startup>::Error>,
+            Q,
+        >,
     >,
 >;
 
@@ -53,23 +56,29 @@ pub trait Serve<S>: Sized {
     ) -> Plan<ID, Date, P, Self::Input>;
 
     #[doc(hidden)]
-    fn try_app<'brand: 'a, 'a, 'w, 'c, 'd: 'w + 'a + 'c, W, ID, D>(
+    fn try_listener<'brand: 'a, 'a, 'w, 'c, 'watch, 'd: 'w + 'a + 'c, W, ID, D, P, R>(
         brand: Brand<'brand>,
         state: &'a S,
         config: Self::Config,
-        binding: driver::Binding<'d>,
+        install: listener::Install<'w, ID, manifold::app::env::Bundle<dope::net::tcp::Tcp, W, P>, R>,
+        hash: dope::runtime::random::HashState<'d>,
         deadline: D,
         clock: &'c date::Clock,
+        watch: &'watch mut Watch<'d>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<
-        impl handler::Application<'d, ID, Wire = W, Input = Self::Input>
-            + handler::Runtime<'w, 'd, ID>
-            + sark_core::duplex::Application<'d>,
-        bind::Error,
+        (
+            impl executor::raw::App<'d> + use<'brand, 'a, 'w, 'c, 'watch, 'd, Self, S, W, ID, D, P, R>,
+            listener::Wait<'watch, 'd>,
+        ),
+        manifold::BuildError<bind::Error>,
     >
     where
         W: input::Execution + 'd,
         ID: Identity + 'd,
         D: policies::Policy<'d, ID>,
+        P: settings::Profile + timing::Policy,
+        R: change::Prepare<'w, 'd, ID, W>,
         S: failure::Policy<W>;
 
     fn serve<'owner, ID, Date, P, C>(
@@ -80,7 +89,7 @@ pub trait Serve<S>: Sized {
         attempt: &'owner mut creation::Attempt,
         teardown: &'owner mut generation::Teardown,
         completion: &'owner mut Completion,
-        report: impl FnMut(dope::core::io::Reclaimed),
+        report: &mut impl dope::core::io::Report,
     ) -> Preparation<Outcome<
         'owner,
         Install<Infallible>,
@@ -111,7 +120,7 @@ pub trait Serve<S>: Sized {
         attempt: &'owner mut creation::Attempt,
         teardown: &'owner mut generation::Teardown,
         completion: &'owner mut Completion,
-        report: impl FnMut(dope::core::io::Reclaimed),
+        report: &mut impl dope::core::io::Report,
     ) -> Preparation<Outcome<
         'owner,
         Install<B::Error>,
@@ -216,7 +225,7 @@ fn enter<'owner, A, S, W, B, V, ID, Date, P, C>(
     attempt: &'owner mut creation::Attempt,
     teardown: &'owner mut generation::Teardown,
     completion: &'owner mut Completion,
-    report: impl FnMut(dope::core::io::Reclaimed),
+    report: &mut impl dope::core::io::Report,
 ) -> Outcome<
     'owner, Install<V::Error>, (V, Run<'owner, A, S, W, B, ID, Date, P>),
     Requested<C::Shutdown>, C::Shutdown,
@@ -242,7 +251,7 @@ where
     executor::enter(generation, teardown, storage, op, report).map_err(BranchError::Second)
 }
 
-impl<'r, A, S, W, B, V, ID, Date, P, Q, E> executor::Op<V, Q>
+impl<'r, A, S, W, B, V, ID, Date, P, Q, E, Report: dope::core::io::Report> executor::Op<V, Q, Report>
     for Run<'r, A, S, W, B, ID, Date, P>
 where
     A: Serve<S>,
@@ -255,12 +264,14 @@ where
     P: settings::Profile + timing::Policy,
     Q: executor::Startup,
 {
-    type Output = lending::Result<'r, Install<E>, Result<Requested<Q>, listener::ExecutionError>>;
+    type Output = lending::Result<
+        'r, Install<E>, Result<Requested<Q>, listener::ExecutionError>, Q::Error,
+    >;
 
     fn run<'scope, 'life, 'p, 'd>(
         self,
         storage: storage::Loan<'life, 'p, 'd, V>,
-        mut session: session::Session<'scope, 'life, 'd, Q>,
+        mut session: session::Session<'scope, 'life, 'd, Q, Report>,
     ) -> Self::Output
     where
         'd: 'p,
@@ -277,22 +288,10 @@ where
         let mut watch = Watch::new();
         let hash = dope::runtime::random::HashState::new(&session.driver(), listener::Domain::for_listener(ID::ID.raw()));
         let completed = Brand::with(|brand| {
-            let prepared = install.prepare(hash, &mut session.driver())
-                .map_err(|cause| lending::Error::Build(
-                    BranchError::Second(manifold::BuildError::Create(cause)),
-                ))?;
             let mut driver = session.driver();
-            let app = A::try_app::<W, ID, _>(
-                brand, &state, config, prepared.binding(driver.driver_ref()), deadline, &clock,
-            )
-            .map_err(|cause| lending::Error::Build(
-                BranchError::Second(manifold::BuildError::Factory(cause)),
-            ))?;
-            let (watch, wait) = watch.split();
-            let listener = prepared.build(app, watch, &mut driver)
-                .map_err(|cause| lending::Error::Build(
-                    BranchError::Second(manifold::BuildError::Create(cause)),
-                ))?;
+            let (listener, wait) = A::try_listener::<W, ID, _, P, _>(
+                brand, &state, config, install, hash, deadline, &clock, &mut watch, &mut driver,
+            ).map_err(|cause| lending::Error::Build(BranchError::Second(cause)))?;
             let date = interval::Interval::<Date>::every_second(&mut driver)
                 .map_err(|cause| lending::Error::Build(
                     BranchError::Second(manifold::BuildError::Create(cause)),

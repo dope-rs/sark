@@ -1,10 +1,10 @@
-use std::num::NonZero;
+use std::{borrow::Borrow, num::NonZero};
 
 use crate::{
     field::{head::MAX_HEADER_LINE_BYTES, scan},
     h1::{
         field::{Limit, Progress, syntax::Error},
-        head::line::Request,
+        head::line::{Parts, Request},
     },
 };
 
@@ -26,7 +26,7 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    pub fn after(request: &Request<'_>, count: usize) -> Result<Self, Error> {
+    pub fn after<P: Borrow<Parts>>(request: &Request<'_, P>, count: usize) -> Result<Self, Error> {
         Self::seed(request.end(), 0, Limit::new(count, MAX_HEADER_LINE_BYTES))
     }
 

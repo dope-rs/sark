@@ -47,19 +47,20 @@ pub(super) struct Config {
 }
 
 pub(super) struct Ingress<
+    'd,
     P: rules::Policy,
-    C: session::Storage = storage::Shared,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
     E: event::Evidence = event::Retirement,
 > {
-    pub(super) input: input::FrameInput<C>,
-    pub(super) events: events::Events<Selected<P>, P::Block, C, E>,
+    pub(super) input: input::FrameInput<'d, C>,
+    pub(super) events: events::Events<'d, Selected<P>, P::Block, E>,
     pub(super) headers: headers::Blocks<P>,
     /// The decoder stopped at a resumable capacity boundary. Event ownership
     /// may be drained independently before the next decoder turn.
     pub(super) decoder_blocked: bool,
 }
 
-impl<P: rules::Policy, C: session::Storage, E: event::Evidence> Ingress<P, C, E> {
+impl<'d, P: rules::Policy, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>, E: event::Evidence> Ingress<'d, P, C, E> {
     pub(super) fn try_new(config: Config) -> Result<Self, build::Ingress> {
         use crate::conn::{
             build::Ingress,

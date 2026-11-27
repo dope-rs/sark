@@ -125,7 +125,7 @@ pub fn admit<E, A>(
     Ok((framing, layout))
 }
 
-pub fn method(request: &line::Request<'_>) -> sark_http::payload::response::Method {
+pub fn method<P: Borrow<line::Parts>>(request: &line::Request<'_, P>) -> sark_http::payload::response::Method {
     use sark_http::{method::Known, payload::response::Method};
     match request.matched() {
         Some(Known::Head) => Method::Head,
@@ -186,33 +186,14 @@ pub fn start(input: &[u8]) -> Result<
         .map_err(|cause| Rejection::Failed(Failure::Input(InputError::Storage(cause))))
 }
 
-pub fn parse(
-    source: Snapshot<{ recv::BODY_CAPACITY }>,
-    methods: u8,
-) -> Result<Source, crate::wire::parsing::Rejection<'static>> {
-    use core::ops::ControlFlow;
-    use crate::wire::parsing::Rejection;
-    match Source::try_parse(source, methods) {
-        Ok(ControlFlow::Continue(source)) => Ok(source),
-        Ok(ControlFlow::Break(source)) => {
-            drop(source);
-            Err(Rejection::Close(sark_http::h1::codec::canned::BAD_REQUEST))
-        }
-        Err(rejected) => {
-            drop(rejected);
-            Err(Rejection::Close(sark_http::h1::codec::canned::BAD_REQUEST))
-        }
-    }
-}
-
 impl Header<line::Parts, Snapshot<{ MAX_HEADER_LINE_BYTES + 2 }>, (), (), (), ()> {
-    pub fn try_cold(request: &line::Request<'_>) -> Result<
+    pub fn try_cold<P: Borrow<line::Parts>>(request: &line::Request<'_, P>) -> Result<
         Self, head::Error<core::convert::Infallible, core::convert::Infallible>,
     > {
         if request.end() > head::MAX_BYTES {
             return Err(head::Error::Length { len: request.end() });
         }
-        let parts = request.metadata();
+        let parts = *request.metadata();
         let method = sark_http::payload::response::Method::from_bytes(request.method());
         let cursor = field::Cursor::after(request, 128).map_err(head::Error::Syntax)?;
         Ok(Self {
@@ -262,7 +243,7 @@ pub trait Storage<R: route::Schema, L>: sealed::Storage<L> + Read<R> {
     type Loan<'a>: Copy;
     type Owner;
 
-    fn capture(line: line::Request<'_>, capacity: NonZero<usize>)
+    fn capture(line: &line::Request<'_>, capacity: NonZero<usize>)
         -> Result<<Self as Storage<R, L>>::Source, Self::CaptureError>;
 
     fn append<'a>(source: &mut <Self as Storage<R, L>>::Source, input: &'a [u8])
@@ -282,33 +263,6 @@ pub trait Storage<R: route::Schema, L>: sealed::Storage<L> + Read<R> {
         base: usize,
         start: usize,
     ) -> Result<(), head::Error<R::Error, E>>;
-
-    fn try_header<A: head::Admission>(
-        source: Source,
-        params: R::RawParams,
-    ) -> Result<
-        Header<<Self as Storage<R, L>>::Source, Self::Token, R::RawHeaders, A, R::RawParams, sark_http::field::head::Flags>,
-        head::Error<R::Error, A::Error>,
-    > {
-        let len = source.as_ref().len();
-        if len > A::MAX_BYTES.min(head::MAX_BYTES) {
-            drop(source);
-            return Err(head::Error::Length { len });
-        }
-        let method = method(&source.request());
-        let cursor = field::Cursor::after(&source.request(), 128).map_err(head::Error::Syntax)?;
-        Ok(Header {
-            source: <Self as Storage<R, L>>::Source::from(source),
-            token: Self::Token::default(),
-            raw: R::RawHeaders::default(),
-            admission: A::default(),
-            canonical: Default::default(),
-            flags: Default::default(),
-            cursor,
-            params,
-            method,
-        })
-    }
 
     fn resume<A: head::Admission, const NEGOTIATE: bool>(
         header: &mut Header<
@@ -371,7 +325,7 @@ pub trait Storage<R: route::Schema, L>: sealed::Storage<L> + Read<R> {
         start: usize,
         consumed: usize,
     ) -> Result<
-        (Self::Owner, o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>),
+        (Self::Owner, o3::buffer::segments::Source<'d>),
         Failure,
     >;
 
@@ -408,7 +362,7 @@ where
     type Owner = storage::Shared;
 
     fn capture(
-        line: line::Request<'_>,
+        line: &line::Request<'_>,
         capacity: NonZero<usize>,
     ) -> Result<Source, storage::AllocError> {
         line.try_snapshot(capacity)
@@ -469,16 +423,16 @@ where
         start: usize,
         consumed: usize,
     ) -> Result<
-        (storage::Shared, o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>),
+        (storage::Shared, o3::buffer::segments::Source<'d>),
         Failure,
     > {
-        use o3::buffer::{raw::Segment, resident, segments::Shape};
+        use o3::buffer::{raw::Segment, resident, segments};
         let hold = input.try_retain_prefix(consumed).map_err(Failure::Input)?;
         let (head, tail) = Segment::try_split(hold, start)
             .map_err(|(error, _)| Failure::Bind(request::BindError::Retain(error)))?;
         let body = match tail {
-            Some(tail) => Shape::from(resident::Shared::from(tail)),
-            None => Shape::Empty,
+            Some(tail) => segments::Source::from(resident::Shared::from(tail)),
+            None => segments::Source::EMPTY,
         };
         Ok((head, body))
     }
@@ -525,7 +479,7 @@ where
     R: route::Schema<Frame = request::frame::proof::Maybe, RawParams = ()>,
     T: From<R::RawHeaders> + Copy,
     L: sealed::Line + Borrow<line::Parts> + From<Source>,
-    for<'a> L: TryFrom<(line::Request<'a>, NonZero<usize>), Error = E>,
+    for<'a, 'b> L: TryFrom<(&'a line::Request<'b>, NonZero<usize>), Error = E>,
 {
     type Source = L;
     type Token = Snapshot<{ MAX_HEADER_LINE_BYTES + 2 }>;
@@ -533,7 +487,7 @@ where
     type Loan<'a> = ();
     type Owner = ();
 
-    fn capture(line: line::Request<'_>, _: NonZero<usize>) -> Result<L, E> {
+    fn capture(line: &line::Request<'_>, _: NonZero<usize>) -> Result<L, E> {
         L::try_from((line, NonZero::<usize>::MIN))
     }
 
@@ -597,15 +551,15 @@ where
         start: usize,
         consumed: usize,
     ) -> Result<
-        ((), o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>),
+        ((), o3::buffer::segments::Source<'d>),
         Failure,
     > {
-        use o3::buffer::{resident, segments::Shape};
+        use o3::buffer::{resident, segments};
         let body = input.try_get(start..consumed)
             .map_err(|error| Failure::Input(InputError::Range(error)))?
             .try_retain()
             .map_err(Failure::Input)?;
-        let body = Shape::from(resident::Shared::from(body));
+        let body = segments::Source::from(resident::Shared::from(body));
         Ok(((), body))
     }
 

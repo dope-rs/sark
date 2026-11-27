@@ -39,11 +39,13 @@ pub(super) fn pending_fields(
     let http = &paths.http;
     let [active, active_tag, pending_slot, value] =
         names.locals(["active", "active_tag", "pending_slot", "value"]);
-    let claim = initialized.then(|| quote! {
-        *#active_tag = 1;
-        let #value = unsafe {
-            #http::o3::mem::slot::Vacant::new(#pending_slot).assume_init()
-        };
+    let claim = initialized.then(|| {
+        quote! {
+            *#active_tag = 1;
+            let #value = unsafe {
+                #http::o3::mem::slot::Vacant::new(#pending_slot).assume_init()
+            };
+        }
     });
     quote! {
         let (#active_tag, #pending_slot) = unsafe {
@@ -60,8 +62,7 @@ pub(super) fn borrow_member(
     failed: TokenStream,
 ) -> TokenStream {
     let names = &context.plan.spec.state_generics;
-    let [active, task_key, tasks, member] =
-        names.locals(["active", "task_key", "tasks", "member"]);
+    let [active, task_key, tasks, member] = names.locals(["active", "task_key", "tasks", "member"]);
     let key = if plan.streaming {
         let ty = &plan.state.active;
         quote! {
@@ -101,7 +102,6 @@ pub(super) fn pending_type(
     ))
 }
 
-
 pub(super) fn ready(
     paths: &Paths,
     names: &crate::types::Generics,
@@ -109,19 +109,22 @@ pub(super) fn ready(
     slots: usize,
 ) -> TokenStream {
     let core = &paths.core;
-    let [lifecycle, exchange, observer] =
-        names.locals(["lifecycle", "exchange", "observer"]);
-    let event = fresh.then(|| quote! {
-        #core::life::Mode::observe(
-            #lifecycle, #core::life::Event::TaskPollReady(#exchange),
-        );
-    });
-    let audit = (!fresh || slots != 0).then(|| quote! {
-        if let Some(#observer) = #core::life::Mode::observer(#lifecycle) {
-            #core::life::Observer::audit(
-                #observer, #exchange.connection(),
-                #core::life::audit::Snapshot::default().task_slots(#slots),
+    let [lifecycle, exchange, observer] = names.locals(["lifecycle", "exchange", "observer"]);
+    let event = fresh.then(|| {
+        quote! {
+            #core::life::Mode::observe(
+                #lifecycle, #core::life::Event::TaskPollReady(#exchange),
             );
+        }
+    });
+    let audit = (!fresh || slots != 0).then(|| {
+        quote! {
+            if let Some(#observer) = #core::life::Mode::observer(#lifecycle) {
+                #core::life::Observer::audit(
+                    #observer, #exchange.connection(),
+                    #core::life::audit::Snapshot::default().task_slots(#slots),
+                );
+            }
         }
     });
     quote!(#event #audit)
@@ -144,13 +147,45 @@ pub(super) fn response_arm(
     let projection = quote::format_ident!("{}Projection", phase);
     let future = task.phase("Future");
     let head = task.phase("Head");
-    let [child, id, response, completed, parent, member,
-        lifecycle, exchange, poll_future, ctx, driver, cx, native_slot, native,
-        cause, quotas, deferred, deferred_action] =
-        names.locals(["child", "id", "response", "completed", "parent", "member",
-            "lifecycle", "exchange", "poll_future", "ctx",
-            "driver", "cx", "native_slot", "native", "cause", "quotas", "deferred",
-            "deferred_action"]);
+    let [
+        child,
+        id,
+        response,
+        completed,
+        parent,
+        member,
+        lifecycle,
+        exchange,
+        poll_future,
+        ctx,
+        driver,
+        cx,
+        native_slot,
+        native,
+        cause,
+        quotas,
+        deferred,
+        deferred_action,
+    ] = names.locals([
+        "child",
+        "id",
+        "response",
+        "completed",
+        "parent",
+        "member",
+        "lifecycle",
+        "exchange",
+        "poll_future",
+        "ctx",
+        "driver",
+        "cx",
+        "native_slot",
+        "native",
+        "cause",
+        "quotas",
+        "deferred",
+        "deferred_action",
+    ]);
     let mode = names.ident("__M");
     let activation = names.ident("__ACTIVATE_ONLY");
     let clear = clear_active(context, plan);
@@ -165,11 +200,13 @@ pub(super) fn response_arm(
             unsafe { #member.discard_uninit(); }
         }
     };
-    let stash = (!stored).then(|| quote! {
-        unsafe {
-            ::core::ptr::write(#parent.as_ptr(), #phase::#head {
-                completed: #completed, id: #id, response: #response,
-            });
+    let stash = (!stored).then(|| {
+        quote! {
+            unsafe {
+                ::core::ptr::write(#parent.as_ptr(), #phase::#head {
+                    completed: #completed, id: #id, response: #response,
+                });
+            }
         }
     });
     let admitted = names.local("admitted");
@@ -215,11 +252,6 @@ pub(super) fn response_arm(
             }
         };
     };
-    let early = (!task.is_stream()).then(|| quote! {
-        unsafe { #member.discard_uninit(); }
-        #clear
-        #credit
-    });
     if stored {
         quote! {
             #projection::#head { completed: #completed, id: #id, response: #response } => {
@@ -236,7 +268,6 @@ pub(super) fn response_arm(
                 }
                 #reserve
                 let #completed = unsafe { ::core::ptr::read(#completed) };
-                #early
                 #emit
             }
         }
@@ -260,7 +291,7 @@ pub(super) fn response_arm(
                 let #completed = {
                     let mut #cx = ::core::pin::pin!(
                         #fiber::dope_fiber::context::Context::new(
-                            #ctx.wake_target(), #ctx.work(), #driver.reborrow(),
+                            #ctx.wake_target(), #ctx.work(), #driver,
                         )
                     );
                     unsafe {
@@ -275,7 +306,6 @@ pub(super) fn response_arm(
                 };
                 unsafe { ::core::ptr::drop_in_place(#child.get_unchecked_mut()); }
                 #reserve
-                #early
                 #emit
             }
         }
@@ -283,21 +313,18 @@ pub(super) fn response_arm(
 }
 
 pub(super) fn response_projection(
-    paths: &Paths,
     names: &crate::types::Generics,
     flat: &crate::app::serve::flat::Flat,
 ) -> TokenStream {
-    let fiber = &paths.fiber;
     let [member, parent] = names.locals(["member", "parent"]);
     let ty = &flat.ty;
     quote! {
         let #parent: ::core::ptr::NonNull<#ty> = ::core::ptr::NonNull::from(unsafe {
-            #fiber::dope_fiber::task::storage::fixed::local::Member::value(&mut #member)
+            #member.value()
                 .get_unchecked_mut()
         });
     }
 }
-
 
 pub(super) fn task_publication(
     paths: &Paths,
@@ -310,11 +337,37 @@ pub(super) fn task_publication(
     let core = &paths.core;
     let h1 = &paths.h1;
     let fiber = &paths.fiber;
-    let [native, capture, record, fact, lifecycle, exchange, session, len,
-        charge, linked, tag, deferred, ctx, cause] =
-        names.locals(["native", "capture", "record", "fact", "lifecycle",
-            "exchange", "session", "len", "charge", "linked", "tag", "deferred",
-            "ctx", "cause"]);
+    let [
+        native,
+        capture,
+        record,
+        fact,
+        lifecycle,
+        exchange,
+        session,
+        len,
+        charge,
+        linked,
+        tag,
+        deferred,
+        ctx,
+        cause,
+    ] = names.locals([
+        "native",
+        "capture",
+        "record",
+        "fact",
+        "lifecycle",
+        "exchange",
+        "session",
+        "len",
+        "charge",
+        "linked",
+        "tag",
+        "deferred",
+        "ctx",
+        "cause",
+    ]);
     let observed = ready(paths, names, fresh, 0);
     let submitted = if external {
         quote! {
@@ -336,12 +389,14 @@ pub(super) fn task_publication(
             );
         }
     };
-    let tag = external.then(|| quote! {
-        let #tag = if #charge.resident_bytes != 0 {
-            #core::life::sequence::Mode::tag(#lifecycle, #exchange, #charge)
-        } else {
-            ::core::default::Default::default()
-        };
+    let tag = external.then(|| {
+        quote! {
+            let #tag = if #charge.resident_bytes != 0 {
+                #core::life::sequence::Mode::tag(#lifecycle, #exchange, #charge)
+            } else {
+                ::core::default::Default::default()
+            };
+        }
     });
     let measure = if external {
         quote! {
@@ -420,42 +475,75 @@ pub(super) fn task_response(
     let fixed_label = names.lifetime("fixed");
     let external_label = names.lifetime("external");
     let stream_label = names.lifetime("stream");
-    let [native, output, response, id, capture, completed, date, parent, member,
-        quotas, deferred, lifecycle, exchange, session, ctx,
-        response_body, cause, error, checkpoint, fact, copy, empty] =
-        names.locals(["native", "output", "response", "id", "capture", "completed",
-            "date", "parent", "member", "quotas", "deferred",
-            "lifecycle", "exchange", "session", "ctx", "response_body", "cause",
-            "error", "checkpoint", "fact", "copy", "empty"]);
+    let [
+        native,
+        output,
+        response,
+        id,
+        capture,
+        completed,
+        date,
+        parent,
+        member,
+        quotas,
+        deferred,
+        lifecycle,
+        exchange,
+        session,
+        ctx,
+        response_body,
+        cause,
+        error,
+        checkpoint,
+        fact,
+        copy,
+        empty,
+    ] = names.locals([
+        "native",
+        "output",
+        "response",
+        "id",
+        "capture",
+        "completed",
+        "date",
+        "parent",
+        "member",
+        "quotas",
+        "deferred",
+        "lifecycle",
+        "exchange",
+        "session",
+        "ctx",
+        "response_body",
+        "cause",
+        "error",
+        "checkpoint",
+        "fact",
+        "copy",
+        "empty",
+    ]);
     let conn_id = quote!(
         #fiber::dope::manifold::network::listener::conn::Id<'d, #id_type>
     );
     let credit = task.quota().map(|index| quote!(#quotas[#index] += 1;));
     let clear = clear_active(context, plan);
-    let late = task.is_stream().then(|| quote! {
+    let release = quote! {
         unsafe { #member.discard_uninit(); }
         #clear
         #credit
-    });
+    };
+    let early = (!task.is_stream()).then_some(&release);
+    let late = task.is_stream().then_some(&release);
     let source = if task.is_stream() {
-        let slot = task.request();
-        let scope = context.plan.spec.request_scope(::core::iter::once(task.route.entry));
-        let arguments = scope.application();
+        let slot = task.slot();
         let destination = super::super::transaction::destination(&transaction);
-        quote!(#destination {
+        quote!(#destination::<_, #slot> {
             storage: #parent,
-            marker: ::core::marker::PhantomData::<fn() -> #slot #arguments>,
         })
     } else {
         quote!(())
     };
-    let fixed = |body: TokenStream| {
-        let body = quote!(#core::manifold::Content::Left(#core::manifold::Bytes::Fixed(#body)));
-        if plan.streaming {
-            quote!(#core::o3::base::Either::Left(#body))
-        } else { body }
-    };
-    let fixed_body = fixed(quote!(#response_body));
+    let fixed_body = quote!(#response_body);
     let inline_len = quote! {
         match #fact {
             #core::life::response::Record::Copied(#copy) => #copy.written,
@@ -463,14 +551,22 @@ pub(super) fn task_response(
             | #core::life::response::Record::None => 0,
         }
     };
-    let inline = task_publication(
-        paths, names, !stored, false, inline_len, quote!(#late),
-    );
+    let inline = task_publication(paths, names, !stored, false, inline_len, quote!(#late));
     let inline_fixed = task_publication(
-        paths, names, !stored, false, quote!(#response_body.len()), quote!(#late),
+        paths,
+        names,
+        !stored,
+        false,
+        quote!(#response_body.len()),
+        quote!(#late),
     );
     let external = task_publication(
-        paths, names, !stored, true, TokenStream::new(), quote!(#late),
+        paths,
+        names,
+        !stored,
+        true,
+        TokenStream::new(),
+        quote!(#late),
     );
     let stream_ready = ready(paths, names, !stored, 1);
     let ready = ready(paths, names, !stored, 0);
@@ -509,6 +605,7 @@ pub(super) fn task_response(
                     },
                 ),
             };
+            #early
             match #output {
                 #h1::wire::output::Continuation::Inline(#native) =>
                     break #inline_label #native,
@@ -572,7 +669,9 @@ pub(super) fn task_response(
             );
             return ::core::ops::ControlFlow::Break(());
         }
-    } else { selected };
+    } else {
+        selected
+    };
     quote! {
         let #checkpoint = #native.len();
         let #date = #date.load();
@@ -614,15 +713,40 @@ pub(super) fn stream_pending(
     let fiber = &paths.fiber;
     let admitted = names.local("admitted");
     let admitted_label = names.lifetime("admitted");
-    let [value, charge, ctx, driver, error, cause, active_tag,
-        deferred, tag, owner, lifecycle, session, exchange] =
-        names.locals(["value", "charge", "ctx", "driver", "error", "cause",
-            "active_tag", "deferred", "tag", "owner", "lifecycle", "session", "exchange"]);
+    let [
+        value,
+        charge,
+        ctx,
+        driver,
+        error,
+        cause,
+        active_tag,
+        deferred,
+        tag,
+        owner,
+        lifecycle,
+        session,
+        exchange,
+    ] = names.locals([
+        "value",
+        "charge",
+        "ctx",
+        "driver",
+        "error",
+        "cause",
+        "active_tag",
+        "deferred",
+        "tag",
+        "owner",
+        "lifecycle",
+        "session",
+        "exchange",
+    ]);
     quote! {
         let #charge = #value.0.as_inner().retention();
         #admitted_label: {
             let #error = {
-                let #admitted = #ctx.admit_right(#value, #driver);
+                let #admitted = #ctx.admit(#value, #driver);
                 match #admitted {
                     Ok(()) => break #admitted_label,
                     Err(#error) => #error,
@@ -681,8 +805,14 @@ pub(super) fn stream_retire(
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
     let h1 = &paths.h1;
-    let [member, quotas, deferred, ctx, lifecycle, exchange] =
-        names.locals(["member", "quotas", "deferred", "ctx", "lifecycle", "exchange"]);
+    let [member, quotas, deferred, ctx, lifecycle, exchange] = names.locals([
+        "member",
+        "quotas",
+        "deferred",
+        "ctx",
+        "lifecycle",
+        "exchange",
+    ]);
     let credit = task.quota().map(|index| quote!(#quotas[#index] += 1;));
     let clear = clear_active(context, plan);
     let observe = match readiness {
@@ -706,7 +836,6 @@ pub(super) fn stream_retire(
     }
 }
 
-
 pub(super) fn stream_frame(
     paths: &Paths,
     context: &crate::app::serve::handle::Context<'_, '_, '_>,
@@ -722,11 +851,33 @@ pub(super) fn stream_frame(
     let core = &paths.core;
     let fiber = &paths.fiber;
     let h1 = &paths.h1;
-    let [value, charge, tag, lifecycle, exchange, session, error, cause,
-        ctx, deferred, owner, pending_slot] =
-        names.locals(["value", "charge", "tag", "lifecycle", "exchange",
-            "session", "error", "cause", "ctx", "deferred",
-            "owner", "pending_slot"]);
+    let [
+        value,
+        charge,
+        tag,
+        lifecycle,
+        exchange,
+        session,
+        error,
+        cause,
+        ctx,
+        deferred,
+        owner,
+        pending_slot,
+    ] = names.locals([
+        "value",
+        "charge",
+        "tag",
+        "lifecycle",
+        "exchange",
+        "session",
+        "error",
+        "cause",
+        "ctx",
+        "deferred",
+        "owner",
+        "pending_slot",
+    ]);
     let release = quote! {
         *#deferred = #h1::wire::head::Connection::Close;
         #ctx.close_after();
@@ -761,7 +912,8 @@ pub(super) fn stream_frame(
         let #value = #http::o3::mem::slot::Vacant::new(#pending_slot).insert((#value, #tag));
         #admission
     }
-}pub(super) fn stream_arm(
+}
+pub(super) fn stream_arm(
     paths: &Paths,
     context: &crate::app::serve::handle::Context<'_, '_, '_>,
     plan: &crate::app::serve::handle::H1Plan<'_, '_>,
@@ -778,11 +930,39 @@ pub(super) fn stream_frame(
     let end = crate::app::serve::flat::end(task);
     let mode = names.ident("__M");
     let activation = names.ident("__ACTIVATE_ONLY");
-    let [child, active, ctx, driver,
-        cx, permit, admit, receipt, polled, item, error, parent, lifecycle,
-        exchange, deferred] =
-        names.locals(["child", "active", "ctx", "driver", "cx", "permit", "admit", "receipt", "polled",
-            "item", "error", "parent", "lifecycle", "exchange", "deferred"]);
+    let [
+        child,
+        active,
+        ctx,
+        driver,
+        cx,
+        permit,
+        admit,
+        receipt,
+        polled,
+        item,
+        error,
+        parent,
+        lifecycle,
+        exchange,
+        deferred,
+    ] = names.locals([
+        "child",
+        "active",
+        "ctx",
+        "driver",
+        "cx",
+        "permit",
+        "admit",
+        "receipt",
+        "polled",
+        "item",
+        "error",
+        "parent",
+        "lifecycle",
+        "exchange",
+        "deferred",
+    ]);
     let gate = quote! {
         if #activation
             && #ctx.pending_output() == #fiber::dope::manifold::network::connection::egress::Pending::Present
@@ -800,20 +980,35 @@ pub(super) fn stream_frame(
     let end_observe = ready(paths, names, fresh, 1);
     let end_admit = stream_pending(paths, names, end_observe, end_accepted, end_failed.clone());
     let body_failed = stream_retire(
-        paths, context, plan, task, task.is_stream().then_some(false), rejected.clone(),
+        paths,
+        context,
+        plan,
+        task,
+        task.is_stream().then_some(false),
+        rejected.clone(),
     );
     let body_admit = stream_pending(
-        paths, names, TokenStream::new(), TokenStream::new(), body_failed.clone(),
+        paths,
+        names,
+        TokenStream::new(),
+        TokenStream::new(),
+        body_failed.clone(),
     );
     let chunk = stream_frame(
-        paths, context, plan,
+        paths,
+        context,
+        plan,
         quote!(#h1::server::payload::Frame::chunk(#item)),
-        body_admit.clone(), body_failed,
+        body_admit.clone(),
+        body_failed,
     );
     let terminator = stream_frame(
-        paths, context, plan,
+        paths,
+        context,
+        plan,
         quote!(#h1::server::payload::Frame::terminator()),
-        end_admit.clone(), end_failed,
+        end_admit.clone(),
+        end_failed,
     );
     if ended {
         return quote! {
@@ -828,7 +1023,12 @@ pub(super) fn stream_frame(
         };
     }
     let item_failed = stream_retire(
-        paths, context, plan, task, Some(!task.is_stream()), rejected,
+        paths,
+        context,
+        plan,
+        task,
+        Some(!task.is_stream()),
+        rejected,
     );
     quote! {
         #projection::#body { stream: mut #child } => {
@@ -847,7 +1047,7 @@ pub(super) fn stream_frame(
                 let #polled = {
                     let mut #cx = ::core::pin::pin!(
                         #fiber::dope_fiber::context::Context::new(
-                            #ctx.wake_target(), #ctx.work(), #driver.reborrow(),
+                            #ctx.wake_target(), #ctx.work(), #driver,
                         )
                     );
                     match #cx.as_ref().try_continue() {
@@ -900,7 +1100,6 @@ pub(super) fn stream_frame(
     }
 }
 
-
 pub(super) fn task_drive(
     paths: &Paths,
     context: &crate::app::serve::handle::Context<'_, '_, '_>,
@@ -923,9 +1122,7 @@ pub(super) fn task_drive(
                 arms.push(response_arm(paths, context, plan, task, stored, emit));
             }
         }
-        if task.is_stream()
-            || matches!(task.route.mode, crate::app::serve::Mode::Stream { .. })
-        {
+        if task.is_stream() || matches!(task.route.mode, crate::app::serve::Mode::Stream { .. }) {
             arms.push(stream_arm(paths, context, plan, task, false));
             let end = crate::app::serve::flat::end(task);
             if !ends.contains(&end) {
@@ -934,15 +1131,20 @@ pub(super) fn task_drive(
             }
         }
     }
-    let projection = response_projection(paths, names, flat);
-    let entry = borrow_member(context, plan, quote!(return ::core::ops::ControlFlow::Continue(());), quote! {
-        #ctx.close_after();
-        #core::life::Mode::observe(
-            #lifecycle, #core::life::Event::TaskCancelled(#exchange),
-        );
-        #exchange.retire(#lifecycle, #core::life::Outcome::Cancelled);
-        return ::core::ops::ControlFlow::Break(());
-    });
+    let projection = response_projection(names, flat);
+    let entry = borrow_member(
+        context,
+        plan,
+        quote!(return ::core::ops::ControlFlow::Continue(());),
+        quote! {
+            #ctx.close_after();
+            #core::life::Mode::observe(
+                #lifecycle, #core::life::Event::TaskCancelled(#exchange),
+            );
+            #exchange.retire(#lifecycle, #core::life::Outcome::Cancelled);
+            return ::core::ops::ControlFlow::Break(());
+        },
+    );
     quote! {
         #entry
         #projection
@@ -954,38 +1156,66 @@ pub(super) fn task_drive(
     }
 }
 
-
 pub(super) fn task_close(
     paths: &Paths,
     context: &crate::app::serve::handle::Context<'_, '_, '_>,
     plan: &crate::app::serve::handle::H1Plan<'_, '_>,
     flat: &crate::app::serve::flat::Flat,
 ) -> TokenStream {
-    if context.exec.tasks().is_empty() { return TokenStream::new(); }
+    if context.exec.tasks().is_empty() {
+        return TokenStream::new();
+    }
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
     let phase = crate::app::serve::flat::name(context.plan.spec, false);
     let projection = quote::format_ident!("{}Projection", phase);
     let label = names.lifetime("active_close");
-    let [active, member, parent, lifecycle, session, id, exchange, value,
-        tag, owner, charge, quotas] =
-        names.locals(["active", "member", "parent", "lifecycle", "session", "id",
-            "exchange", "value", "tag", "owner", "charge", "quotas"]);
+    let [
+        active,
+        member,
+        parent,
+        lifecycle,
+        session,
+        id,
+        exchange,
+        value,
+        tag,
+        owner,
+        charge,
+        quotas,
+    ] = names.locals([
+        "active",
+        "member",
+        "parent",
+        "lifecycle",
+        "session",
+        "id",
+        "exchange",
+        "value",
+        "tag",
+        "owner",
+        "charge",
+        "quotas",
+    ]);
     let clear = clear_active(context, plan);
     let cancelled = quote! {
         #core::life::Mode::observe(
             #lifecycle, #core::life::Event::TaskCancelled(#exchange),
         );
     };
-    let retire = |observe: TokenStream| quote! {
-        if let Some(#exchange) = #exchange {
-            #observe
-            #exchange.retire(#lifecycle, #core::life::Outcome::Cancelled);
+    let retire = |observe: TokenStream| {
+        quote! {
+            if let Some(#exchange) = #exchange {
+                #observe
+                #exchange.retire(#lifecycle, #core::life::Outcome::Cancelled);
+            }
         }
     };
     let missing = retire(cancelled.clone());
     let entry = borrow_member(
-        context, plan, quote!(break #label;),
+        context,
+        plan,
+        quote!(break #label;),
         quote! { #clear #missing break #label; },
     );
     let pending = plan.streaming.then(|| {
@@ -1015,9 +1245,7 @@ pub(super) fn task_close(
             phases.push((task.phase("Future"), false));
             phases.push((task.phase("Head"), true));
         }
-        if task.is_stream()
-            || matches!(task.route.mode, crate::app::serve::Mode::Stream { .. })
-        {
+        if task.is_stream() || matches!(task.route.mode, crate::app::serve::Mode::Stream { .. }) {
             phases.push((task.phase("Body"), task.is_stream()));
             let end = crate::app::serve::flat::end(task);
             if !ends.contains(&end) {
@@ -1042,7 +1270,7 @@ pub(super) fn task_close(
             });
         }
     }
-    let projection = response_projection(paths, names, flat);
+    let projection = response_projection(names, flat);
     quote! {
         let #exchange = #core::life::sequence::Mode::current(
             #lifecycle, #session, #id,
@@ -1060,7 +1288,6 @@ pub(super) fn task_close(
     }
 }
 
-
 pub(super) fn methods(
     paths: &Paths,
     context: &crate::app::serve::handle::Context<'_, '_, '_>,
@@ -1077,17 +1304,48 @@ pub(super) fn methods(
     let id_type = names.ident("__ID");
     let mode = names.ident("__M");
     let activation = names.ident("__ACTIVATE_ONLY");
-    let [this, date, app_state, ctx, driver, lifecycle, session, active, deferred,
-        tasks, quotas, exchange, id, poll_future, deferred_action] =
-        names.locals(["this", "date", "app_state", "ctx", "driver", "lifecycle",
-            "session", "active", "deferred", "tasks", "quotas", "exchange", "id",
-            "poll_future", "deferred_action"]);
-    let [f_tasks, f_quotas] =
-        ["tasks", "quotas"].map(crate::macros::tokens::local);
+    let [
+        this,
+        date,
+        app_state,
+        ctx,
+        driver,
+        lifecycle,
+        session,
+        active,
+        deferred,
+        tasks,
+        quotas,
+        exchange,
+        id,
+        poll_future,
+        deferred_action,
+    ] = names.locals([
+        "this",
+        "date",
+        "app_state",
+        "ctx",
+        "driver",
+        "lifecycle",
+        "session",
+        "active",
+        "deferred",
+        "tasks",
+        "quotas",
+        "exchange",
+        "id",
+        "poll_future",
+        "deferred_action",
+    ]);
+    let [f_tasks, f_quotas] = ["tasks", "quotas"].map(crate::macros::tokens::local);
     let request = names.local("request");
     let empty = &plan.state.name;
     let has_tasks = !context.exec.tasks().is_empty();
-    let quota = context.exec.tasks().iter().any(|task| task.quota().is_some())
+    let quota = context
+        .exec
+        .tasks()
+        .iter()
+        .any(|task| task.quota().is_some())
         .then(|| quote!(let #quotas = #this.#f_quotas;));
     let fields = quote! {
         let mut #tasks = #this.#f_tasks.as_mut().scope();
@@ -1117,7 +1375,7 @@ pub(super) fn methods(
             #lifecycle: &mut #mode,
             #date: &#h1::server::date::Clock,
             #ctx: &mut #native,
-            #driver: &mut #fiber::dope::core::driver::Context<'_, 'd>,
+            #driver: &mut #fiber::dope::core::driver::Local<'d>,
             #poll_future: bool,
         ) -> ::core::ops::ControlFlow<()> { #drive }
     };
@@ -1138,11 +1396,12 @@ pub(super) fn methods(
             #id: #fiber::dope::manifold::network::listener::conn::Id<'d, #id_type>,
         ) {
             {
-                let #request = &mut #app_state.request;
+                let #request = &mut #app_state.request.state;
                 #cancel
             }
             #close
-            #app_state.request = #empty::Empty;
+            #app_state.request.state = #empty::Empty;
+            #app_state.request.ranges.clear();
         }
     }
 }

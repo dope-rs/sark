@@ -9,8 +9,8 @@ use crate::conn::{
 };
 
 /// Header bytes either remain in the queue or borrow the current receive turn.
-pub(crate) enum Input<'a, 'bytes, C: session::Storage> {
-    Queued(&'a mut input::FrameInput<C>),
+pub(crate) enum Input<'a, 'bytes, 'd, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>> {
+    Queued(&'a mut input::FrameInput<'d, C>),
     Borrowed {
         bytes: &'bytes [u8],
         consumed: &'a mut bool,
@@ -22,7 +22,7 @@ pub(crate) enum Bytes<'a, C> {
     Borrowed(&'a [u8]),
 }
 
-impl<C: session::Storage> Input<'_, '_, C> {
+impl<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>> Input<'_, '_, 'd, C> {
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Queued(input) => input.bytes.len(),

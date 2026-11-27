@@ -1,5 +1,5 @@
-use o3::buffer::{resident, segments};
-use reply::detach::{Error, Part, Parts, copies::Copies};
+use o3::buffer::{resident, segments::assembly::total};
+use reply::detach::{Error, Part, Parts};
 
 use crate::{protocol::response, reply};
 
@@ -11,87 +11,64 @@ pub(super) enum Mode {
 
 const _: () = assert!(size_of::<Mode>() == 1);
 
-/// Keeps the exact normalized source and copy total through allocation.
-pub(super) struct Plan<'source, 'a, 'd> {
-    source: &'source reply::Scoped<'a, 'd>,
-    bytes: usize,
-    parts: Parts,
+pub(super) fn prepare(
+    source: &mut reply::Scoped<'_, '_>,
+    mode: Mode,
+) -> Result<(usize, Parts), Error> {
+    let mut bytes = 0;
+    let mut parts = Parts::empty();
+    add_fields(&mut source.headers, Part::Headers, &mut bytes, &mut parts)?;
+    match mode {
+        Mode::Detach => {
+            let initial = bytes;
+            bytes =
+                source
+                    .body
+                    .try_prepare_owned(bytes)
+                    .map_err(|(segment, cause)| match cause {
+                        total::Error::Logical(cause) => Error::Overflow {
+                            part: Part::Body,
+                            current: cause.current,
+                            added: cause.added,
+                        },
+                        cause => Error::MetadataCommit {
+                            segment,
+                            cause: cause.into(),
+                        },
+                    })?;
+            if bytes != initial {
+                parts = parts.with(Part::Body);
+            }
+        }
+        Mode::Copy => add(source.body.len(), Part::Body, &mut bytes, &mut parts)?,
+    }
+    if let Some(fields) = source.trailers.as_mut() {
+        add_fields(fields, Part::Trailers, &mut bytes, &mut parts)?;
+    }
+    Ok((bytes, parts))
 }
 
-impl<'source, 'a, 'd> Plan<'source, 'a, 'd> {
-    /// Keeps every original owner alive while unique residents become independent.
-    /// Shared aliases stay bound through the subsequent immutable copy plan.
-    pub(super) fn try_new(
-        source: &'source mut reply::Scoped<'a, 'd>,
-        mode: Mode,
-    ) -> Result<Self, Error> {
-        let mut bytes = 0;
-        let mut parts = Parts::empty();
-        Self::add_fields(&mut source.headers, Part::Headers, &mut bytes, &mut parts)?;
-        match mode {
-            Mode::Detach => {
-                let segments = source.body.segments.count();
-                if let Some(mut front) = source.body.segments.front_entry() {
-                    for index in 0..segments.into_raw() {
-                        let owner = front.take();
-                        let owner = match owner.try_owned() {
-                            Ok(owner) => owner.into(),
-                            Err(owner) => owner,
-                        };
-                        if let Some(owner) = owner.get_ref().scope() {
-                            Self::add(owner.len(), Part::Body, &mut bytes, &mut parts)?;
-                        }
-                        front = source.body.segments.try_insert(owner).map_err(|rejected| {
-                            Error::MetadataCommit {
-                                segment: segments::Count::new(index),
-                                cause: rejected.discard(),
-                            }
-                        })?;
-                    }
-                }
-            }
-            Mode::Copy => Self::add(source.body.len(), Part::Body, &mut bytes, &mut parts)?,
-        }
-        if let Some(fields) = source.trailers.as_mut() {
-            Self::add_fields(fields, Part::Trailers, &mut bytes, &mut parts)?;
-        }
-        Ok(Self {
-            source,
-            bytes,
-            parts,
-        })
+fn add_fields(
+    fields: &mut response::Fields<resident::Shared<'_>>,
+    part: Part,
+    bytes: &mut usize,
+    parts: &mut Parts,
+) -> Result<(), Error> {
+    if let Some(owner) = fields.prepare() {
+        add(owner.len(), part, bytes, parts)?;
     }
+    Ok(())
+}
 
-    pub(super) fn segments(&self) -> segments::Count {
-        self.source.body.segments.count()
-    }
-
-    fn add_fields(
-        fields: &mut response::Fields<resident::Shared<'d>>,
-        part: Part,
-        bytes: &mut usize,
-        parts: &mut Parts,
-    ) -> Result<(), Error> {
-        if let Some(owner) = fields.prepare() {
-            Self::add(owner.len(), part, bytes, parts)?;
-        }
-        Ok(())
-    }
-
-    fn add(added: usize, part: Part, bytes: &mut usize, parts: &mut Parts) -> Result<(), Error> {
-        let Some(total) = bytes.checked_add(added) else {
-            return Err(Error::Overflow {
-                part,
-                current: *bytes,
-                added,
-            });
-        };
-        *bytes = total;
-        *parts = parts.with(part);
-        Ok(())
-    }
-
-    pub(super) fn allocate(self) -> Result<Copies, Error> {
-        Copies::try_new(self.bytes, self.parts)
-    }
+fn add(added: usize, part: Part, bytes: &mut usize, parts: &mut Parts) -> Result<(), Error> {
+    let Some(total) = bytes.checked_add(added) else {
+        return Err(Error::Overflow {
+            part,
+            current: *bytes,
+            added,
+        });
+    };
+    *bytes = total;
+    *parts = parts.with(part);
+    Ok(())
 }

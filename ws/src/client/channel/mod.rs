@@ -7,14 +7,13 @@ use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::app::Work;
 use dope::core::driver::schedule::ready::wake;
 use dope::core::driver::settings::errors;
-use dope::manifold::app::dispatch::identity;
+use dope::manifold::network::connection::identity;
 use dope::manifold::client::{conn, open, port};
 use dope::manifold::network::client::topology::plan;
-use dope::manifold::service::bindings::endpoint;
 use dope::manifold::service::health;
 use dope::manifold::network::connection::egress;
 use dope::net::link::egress::lane::LaneCount;
-use dope::runtime::client;
+use dope::core::client;
 use dope_fiber::{wait, wait::Capacity};
 use egress::metadata::batch;
 use o3::buffer::storage;
@@ -135,27 +134,19 @@ pub struct Port<'d, ID: Identity = KeyTag<0>> {
     pub(super) io: port::Port<'d, storage::Shared, ID>,
 }
 
-impl<'life, 'd: 'life, ID: Identity + 'life>
-    endpoint::Provider<'life, 'd, ID, { u32::MAX as usize }> for Port<'d, ID>
-{
-    type Client<'app, B: ?Sized + 'app>
-        = crate::client::Handle<'app, 'life, 'd, B, ID>
+impl<'life, 'd: 'life, ID: Identity + 'life> client::Provider<'d> for &'life Port<'d, ID> {
+    type Client<'app> = crate::client::Handle<'app, 'life, 'd, Self, ID>
     where
-        'life: 'app,
+        Self: 'app,
         'd: 'app;
 
-    fn provide<'app, B: ?Sized + 'app>(
-        &'life self,
-        bound: client::Bound<'app, 'd, B>,
-    ) -> Self::Client<'app, B>
+    fn provide<'app>(context: client::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
     where
-        'life: 'app,
+        Self: 'app,
         'd: 'app,
     {
-        crate::client::Handle {
-            port: self,
-            _bound: bound,
-        }
+        let (source, bound) = context.into_parts();
+        crate::client::Handle { port: *source.get_ref(), _bound: bound }
     }
 }
 

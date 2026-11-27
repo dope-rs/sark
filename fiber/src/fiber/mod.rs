@@ -11,9 +11,9 @@ pub struct IterStream<I> {
 
 impl<'d, I> abi::Stream<'d> for IterStream<I>
 where
-    I: Iterator<Item = chunk::Chunk<'d>> + Unpin,
+    I: Iterator + Unpin,
 {
-    type Item = chunk::Chunk<'d>;
+    type Item = I::Item;
 
     fn poll_next(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Option<Self::Item>> {
         task::Poll::Ready(call.into_fiber().get_mut().iter.next())

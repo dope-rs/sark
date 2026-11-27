@@ -57,7 +57,8 @@ fn retains_split_and_whole_requests() {
                     + 4;
                 let (head, body) = first.split_at(end);
                 let (prefix, rest) = head.split_at(b"POST /echo/".len());
-                for part in [prefix, rest] {
+                let (fields, ending) = rest.split_at(rest.len() - 2);
+                for part in [prefix, fields, ending] {
                     peer.socket.write_all(part).expect("write first head");
                     thread::sleep(Duration::from_millis(15));
                 }

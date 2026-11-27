@@ -61,7 +61,7 @@ impl<'d> Timing<'d> for timers::On {
     }
 
     fn activity<T>(state: &state::Store<'_, 'd, T, Self>, quiet: bool) -> Quiescence {
-        if quiet && state.output_deadlines.is_empty() {
+        if quiet && state.io.output_deadlines.is_empty() {
             Quiescence::Quiet
         } else {
             Quiescence::Busy

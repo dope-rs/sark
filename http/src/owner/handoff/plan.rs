@@ -1,6 +1,6 @@
 use std::{convert::Infallible, ops::ControlFlow, ptr};
 
-use o3::buffer::{bytes::scope, resident, segments::Shape, storage};
+use o3::buffer::{bytes::scope, segments::Source, storage};
 
 use crate::{
     owner::handoff::{Origin, Slot, stage},
@@ -10,11 +10,11 @@ use crate::{
 
 pub enum Selection<'d, H = Infallible, B = Infallible> {
     Empty,
-    Owned(Vec<u8>),
+    Owned(storage::NonEmpty<Vec<u8>>),
     Copied(storage::Shared),
     Retained(storage::Shared),
-    Segmented(Shape<resident::Shared<'d>>),
-    Linked(Shape<resident::Shared<'d>>),
+    Segmented(Source<'d>),
+    Linked(Source<'d>),
     Fixed(fixed::Body<'d>),
     Body(B),
     Head(H),
@@ -97,12 +97,15 @@ impl<'req, 'd: 'req, H, B: stage::Body<'req, 'd>> Selection<'d, H, B> {
     }
 }
 
-impl<'d, H, B> From<Vec<u8>> for Selection<'d, H, B> {
-    fn from(body: Vec<u8>) -> Self {
-        match body.len() {
-            0 => Self::Empty,
-            _ => Self::Owned(body),
+impl<'d, H, B> From<storage::NonEmpty<Vec<u8>>> for Selection<'d, H, B> {
+    fn from(body: storage::NonEmpty<Vec<u8>>) -> Self { Self::Owned(body) }
+}
+
+impl<'d, H, B> From<Option<storage::NonEmpty<Vec<u8>>>> for Selection<'d, H, B> {
+    fn from(body: Option<storage::NonEmpty<Vec<u8>>>) -> Self {
+        match body {
+            Some(body) => Self::Owned(body),
+            None => Self::Empty,
         }
     }
 }
-

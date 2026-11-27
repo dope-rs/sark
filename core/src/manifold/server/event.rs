@@ -3,7 +3,7 @@ use sark_http::field::metadata::section::state::RetainedHead;
 use crate::manifold::{client::event::Reset, server, stream};
 
 /// One request-side event produced by an HTTP server carrier.
-pub enum Event<C: server::Connection + ?Sized> {
+pub enum Event<'d, C: server::Connection<'d> + ?Sized> {
     /// Carrier control progress with no application-visible request data.
     Control,
     /// The protocol handshake completed for this connection.

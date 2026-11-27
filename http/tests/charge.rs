@@ -1,5 +1,5 @@
 use dope_test::alloc::Tracker;
-use o3::buffer::{Residency as _, hold, resident, segments::Shape, storage};
+use o3::buffer::{Residency as _, hold, resident, segments::Source, storage};
 use sark_http::{
     owner::handoff,
     payload::response::Body as _,
@@ -20,9 +20,9 @@ fn charges_retained() {
     let second = result.expect("the second edge must retain the same backing");
     let borrowed = resident::Shared::from(b"tail".as_slice());
     let tail = borrowed.as_slice().as_ptr();
-    let mut owner = Shape::from(first);
+    let mut owner = Source::from(first);
     for part in [second, borrowed] {
-        let result = owner.try_append(Shape::from(part));
+        let result = owner.try_append(Source::from(part));
         result.expect("the mixed body must preserve every segment");
     }
     let expected = hold::Charge {

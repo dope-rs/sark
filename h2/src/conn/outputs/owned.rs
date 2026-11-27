@@ -1,7 +1,6 @@
 use std::ops::ControlFlow;
 
-use o3::depot::queue::group;
-use sark_core::life::session;
+use o3::{buffer::{resident, segments}, depot::queue::group};
 
 use crate::{
     conn::{
@@ -12,16 +11,16 @@ use crate::{
 };
 
 /// The admitted header block and its actual queue destination.
-pub(super) struct Owned<'a, C: session::Storage> {
-    slot: payloads::Entry<'a, C>,
+pub(super) struct Owned<'a, 'd> {
+    slot: payloads::Entry<'a, 'd>,
     mark: payloads::Mark,
     stream: stream::Key,
     block: wire::Block,
 }
 
-impl<'a, C: session::Storage> Owned<'a, C> {
+impl<'a, 'd> Owned<'a, 'd> {
     pub(super) fn try_new(
-        outbound: &'a mut outputs::Outbound<C>,
+        outbound: &'a mut outputs::Outbound<'d>,
         stream: stream::Key,
         block: wire::Block,
     ) -> Result<ControlFlow<(wire::Block, outputs::Full), Self>, (group::Error<1>, wire::Block)>
@@ -50,7 +49,7 @@ impl<'a, C: session::Storage> Owned<'a, C> {
     }
 
     pub(super) fn commit(self) {
-        let body = C::from(self.block.into_shared());
+        let body = segments::Source::from(resident::Shared::from(self.block.into_shared()));
         let payload = payloads::Shared::wire(self.stream, self.mark, body);
         self.slot.insert(payload);
     }

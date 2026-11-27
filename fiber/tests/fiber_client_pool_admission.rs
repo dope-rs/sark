@@ -1,4 +1,4 @@
-use common::client::assert_shutdown;
+use common::client::Shutdown;
 use common::client::{
     pool::{BURST, WINDOW},
     runtime::peer,
@@ -77,7 +77,7 @@ fn active_skips_idle_lease() {
                 )
                 .try_run(
                     |result| result.expect("client scenario"),
-                    assert_shutdown,
+                    &mut Shutdown,
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("client scenario");
@@ -142,7 +142,7 @@ fn close_head_revokes_pool() {
             )
             .try_run(
                 |result| result.expect("client scenario"),
-                assert_shutdown,
+                &mut Shutdown,
                 |cause| panic!("{cause:?}"),
             )
             .expect("client scenario");
@@ -208,7 +208,7 @@ fn drop_seals_same_poll() {
                 )
                 .try_run(
                     |result| result.expect("client scenario"),
-                    assert_shutdown,
+                    &mut Shutdown,
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("client scenario");
@@ -271,7 +271,7 @@ fn burst_socket_per_request() {
                         let ((a, b), (c, d)) = app.app.block_on(burst).expect("burst drive");
                         [a, b, c, d].map(|result| result.expect("burst response").status().as_u16())
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("burst execution");
@@ -318,7 +318,7 @@ fn queued_body_yields() {
                             "resident events bypassed the continuation budget: {turns}"
                         );
                     },
-                    |_| {},
+                    &mut (),
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("fixed shutdown");

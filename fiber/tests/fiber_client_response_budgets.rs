@@ -1,15 +1,14 @@
 use common::client::runtime::{cases::Flavor, origins, peer, peer::Conn, pools};
 use dope::{
-    core::io::Reclaimed,
     manifold::client::attempt::queue::mailbox,
-    runtime::executor::drive,
+    core::executor::drive,
 };
 use dope_test::harness::peer::AcceptScript;
 pub mod common;
 
 use std::{convert::Infallible, str, time::Duration};
 
-use common::client::{config::FLAVORS, retry::AGGRESSIVE, runtime::cases::request::Request};
+use common::client::{SocketReclaimed, config::FLAVORS, retry::AGGRESSIVE, runtime::cases::request::Request};
 use dope_fiber::{
     BlockOn as _,
     abi::Pending,
@@ -165,14 +164,6 @@ fn staging_ceiling_closes() {
                     );
                     checked = true;
                 };
-                let report = |event| std::assert_matches!(
-                    event,
-                    Reclaimed::Shutdown | Reclaimed::Socket {
-                        result: Ok(()),
-                        close: None,
-                        ..
-                    }
-                );
                 match flavor {
                     Flavor::Fixed => pools::Plan::new(server.addr(), config, 1, 1)
                         .expect("fixed client plan")
@@ -188,7 +179,7 @@ fn staging_ceiling_closes() {
                                 }));
                                 std::assert_matches!(result, Err(drive::Error::Shutdown));
                             },
-                            report,
+                            &mut SocketReclaimed,
                             |cause| panic!("{cause:?}"),
                         )
                         .expect("fixed HTTP request execution"),
@@ -204,7 +195,7 @@ fn staging_ceiling_closes() {
                                 }));
                                 std::assert_matches!(result, Err(drive::Error::Shutdown));
                             },
-                            report,
+                            &mut SocketReclaimed,
                             |cause| panic!("{cause:?}"),
                         )
                         .expect("on-demand HTTP request execution"),

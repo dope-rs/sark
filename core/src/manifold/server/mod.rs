@@ -12,7 +12,7 @@ pub mod timing;
 pub use event::Event;
 
 /// One protocol-native HTTP server connection.
-pub trait Connection {
+pub trait Connection<'d> {
     type Owner: session::Storage;
     type Key: manifold::raw::Key;
     type Block: schedule::Block;
@@ -22,14 +22,14 @@ pub trait Connection {
     /// Carrier proof that an emitted field section passed protocol admission.
     type Control;
     type Permit;
-    type Data: stream::Payload<Self::Owner, Permit = Self::Permit>;
+    type Data: stream::Payload<'d, Permit = Self::Permit>;
     type Retired;
     type Output;
     type Error;
     type Writer<'a>: stream::Write<Self::Output, Block = Self::Block, Error = Self::Error>
     where
         Self: 'a;
-    type Ready<'a>: drain::Ready<Item = Event<Self>>
+    type Ready<'a>: drain::Ready<Item = Event<'d, Self>>
     where
         Self: 'a;
 

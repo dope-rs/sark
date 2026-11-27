@@ -8,7 +8,7 @@ use common::{
 };
 use o3::{
     base::cell::region,
-    buffer::{hold::scope, pool::Pool, resident, storage, write::consume::Consume as _},
+    buffer::{pool::Pool, resident, storage, write::consume::Consume as _},
 };
 use sark_h2::{
     ClientRole, ServerRole,
@@ -63,7 +63,7 @@ fn scoped_ack_pressure() {
         assert!(matches!(
             server
                 .ingress()
-                .borrow_scope(&scope::Input::new(&owner, &budget), &mut consumed),
+                .borrow_scope(&owner, &budget, &mut consumed),
             Err(Error::EventFull { used: 2, limit: 2 })
         ));
         assert_eq!(consumed, 0);
@@ -74,7 +74,7 @@ fn scoped_ack_pressure() {
         assert!(matches!(
             server
                 .ingress()
-                .borrow_scope(&scope::Input::new(&owner, &budget), &mut consumed),
+                .borrow_scope(&owner, &budget, &mut consumed),
             Err(Error::EventFull { used: 2, limit: 2 })
         ));
         assert_eq!(consumed, 9);
@@ -89,7 +89,7 @@ fn scoped_ack_pressure() {
         owner.try_consume(consumed).expect("commit ACK prefix");
         server
             .ingress()
-            .borrow_scope(&scope::Input::new(&owner, &budget), &mut consumed)
+            .borrow_scope(&owner, &budget, &mut consumed)
             .expect("retry HEADERS");
         assert_eq!(consumed, wire.len() - 9);
         assert!(
@@ -103,7 +103,7 @@ fn scoped_ack_pressure() {
             let owner = storage::Shared::try_copy(part).expect("ACK fragment");
             server
                 .ingress()
-                .borrow_scope(&scope::Input::new(&owner, &budget), &mut consumed)
+                .borrow_scope(&owner, &budget, &mut consumed)
                 .expect("retained ACK fragments");
             assert_eq!(consumed, part.len());
         }
@@ -119,7 +119,7 @@ fn scoped_ack_pressure() {
         assert!(matches!(
             server
                 .ingress()
-                .borrow_scope(&scope::Input::new(&owner, &budget), &mut consumed),
+                .borrow_scope(&owner, &budget, &mut consumed),
             Err(Error::ParseError(ParseError::SettingsSize {
                 actual: 6,
                 ack: Ack::Complete,

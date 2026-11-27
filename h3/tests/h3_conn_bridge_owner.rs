@@ -53,11 +53,9 @@ fn settings_round_trip() {
         .expect("client control stream must be admissible");
 
     let t1 = Instant::now();
-    try_send(&mut space, &mut client, &mut server, t1, certificate)
-        .expect("QUIC bridge transfer");
+    try_send(&mut space, &mut client, &mut server, t1, certificate).expect("QUIC bridge transfer");
     try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
-    try_send(&mut space, &mut server, &mut client, t1, certificate)
-        .expect("QUIC bridge transfer");
+    try_send(&mut space, &mut server, &mut client, t1, certificate).expect("QUIC bridge transfer");
     try_receive(&mut peer, &mut client).expect("HTTP/3 bridge ingress");
 
     server.with_scope(|mut scope| {
@@ -105,8 +103,7 @@ fn settings_round_trip() {
         .expect("request output must settle");
 
     let t2 = Instant::now();
-    try_send(&mut space, &mut client, &mut server, t2, certificate)
-        .expect("QUIC bridge transfer");
+    try_send(&mut space, &mut client, &mut server, t2, certificate).expect("QUIC bridge transfer");
     let key = server.with_scope(|mut scope| {
         scope
             .streams()
@@ -168,8 +165,7 @@ fn settings_round_trip() {
         .headers(stream, [literal!(entry(b":status", b"200"))], Boundary::End)
         .expect("response headers");
     h3.egress().settle(&mut server).expect("response output");
-    try_send(&mut space, &mut server, &mut client, ack_at, certificate)
-        .expect("response transfer");
+    try_send(&mut space, &mut server, &mut client, ack_at, certificate).expect("response transfer");
     try_receive(&mut peer, &mut client).expect("response keeps request identity");
     client.with_scope(|mut scope| {
         let response = peer
@@ -212,8 +208,14 @@ fn qpack_limits() {
         peer.egress()
             .start(&mut client)
             .expect("peer control stream");
-        try_send(&mut space, &mut client, &mut server, Instant::now(), certificate)
-            .expect("peer SETTINGS transfer");
+        try_send(
+            &mut space,
+            &mut client,
+            &mut server,
+            Instant::now(),
+            certificate,
+        )
+        .expect("peer SETTINGS transfer");
         try_receive(&mut h3, &mut server).expect("encoder negotiates its own allocation");
     }
 }

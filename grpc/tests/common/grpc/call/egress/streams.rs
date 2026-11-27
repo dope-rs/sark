@@ -1,18 +1,21 @@
+use std::convert::Infallible;
+use sark_grpc::server::runtime::{
+    run::{Business, Start},
+    state::{Store, active, storage::raw::Lazy},
+};
+use sark_h2::server::app;
 use std::{cell::Cell, collections::VecDeque, iter, time::Duration};
 
 use dope_test::harness::{observe::VecCellExt as _, signals::LocalGateRef};
-use o3::buffer;
 use sark_grpc::{
     Code, Codec, Status, message, metadata,
     protocol::request,
     server::service::{
         self,
         handler::{
-            self, Handler,
-            modes::Request,
-            output::{Bidi, BidiFn, BidiRequest, Poll, Response, Stream, StreamFn},
+            self, unary,
+            output::{Bidi, Poll, Producer, Stream},
         },
-        reply::{Reply, Write},
         timers,
     },
 };
@@ -21,60 +24,19 @@ use crate::common::codec::Bytes;
 
 pub type Observed = Cell<Vec<(Vec<u8>, Option<Vec<u8>>, Result<(), metadata::Error>)>>;
 
-pub struct Backpressure<'a>(pub &'a Observed);
+pub struct Backpressure<'a>(pub &'a Observed, pub LocalGateRef<'a>);
 
 pub struct Failure<'a>(pub &'a Cell<Vec<Vec<u8>>>);
 
 pub struct AfterMessage;
 
-impl Handler for AfterMessage {
-    type Call = ();
-    type Timer = timers::Off;
+pub struct Echo<'a>(pub Option<LocalGateRef<'a>>);
 
-    fn start<W: Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut service::Stream,
-        head: &request::Head,
-        reply: &mut Reply<'_, W>,
-    ) -> handler::Start<()> {
-        if head.path() != b"/failure/initial" {
-            reply.push_message(b"sent".to_vec());
-        }
-        handler::Start::live(())
-    }
+pub struct Early<'a>(pub BidiCounts<'a>);
 
-    fn message<S: buffer::raw::Segment, W: Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut (),
-        _: &mut service::Stream,
-        _: message::Frame<S>,
-        reply: &mut Reply<'_, W>,
-    ) {
-        if let Err(error) = reply.metadata_mut().push(b"x-late", b"invalid") {
-            reply.finish_with(error.into());
-        }
-    }
+pub struct Wake<'a>(pub BidiCounts<'a>);
 
-    fn request<S: buffer::raw::Segment, W: Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut (),
-        _: service::Request<'_, S>,
-        _: &mut service::Response<'_, W>,
-    ) -> handler::RequestState {
-        handler::RequestState::Complete
-    }
-}
-
-pub struct Echo;
-
-pub struct Early;
-
-pub struct Wake;
-
-pub struct Timed<'a>(pub &'a Cell<Vec<Vec<u8>>>);
+pub struct Timed<'a>(pub &'a Cell<Vec<Vec<u8>>>, pub Counts<'a>);
 
 pub struct Replies<'a> {
     next: u8,
@@ -100,55 +62,6 @@ impl Drop for Replies<'_> {
     }
 }
 
-impl<'d> StreamFn<LocalGateRef<'d>> for Backpressure<'_> {
-    type Response = Vec<u8>;
-    type Stream = Replies<'d>;
-    type Codec = Bytes;
-
-    fn stream<'a, S: buffer::raw::Segment + 'a>(
-        &mut self,
-        context: &mut LocalGateRef<'d>,
-        request: Request<<Self::Codec as Codec>::Decode<'a, S>>,
-    ) -> Response<Self::Stream> {
-        let mut response = Response::new(Replies {
-            next: 0,
-            dropped: *context,
-        });
-        let fields = response
-            .metadata
-            .push(b"x-owner-initial", b"retained")
-            .and_then(|()| response.trailers.push(b"x-owner-trailer", b"retained"));
-        self.0.push((
-            request.body,
-            request
-                .head
-                .metadata()
-                .values(b"x-owner-request")
-                .next()
-                .map(<[u8]>::to_vec),
-            fields,
-        ));
-        response
-    }
-}
-
-impl StreamFn<()> for Failure<'_> {
-    type Response = Vec<u8>;
-    type Stream = iter::Empty<Vec<u8>>;
-    type Codec = Bytes;
-
-    fn stream<'a, S: buffer::raw::Segment + 'a>(
-        &mut self,
-        _: &mut (),
-        request: Request<<Self::Codec as Codec>::Decode<'a, S>>,
-    ) -> Response<Self::Stream> {
-        self.0.push(request.body);
-        let mut response = Response::new(iter::empty());
-        response.status = Status::from_code(Code::InvalidArgument);
-        response
-    }
-}
-
 pub struct Chat<'a> {
     messages: VecDeque<Vec<u8>>,
     input_closed: bool,
@@ -156,9 +69,9 @@ pub struct Chat<'a> {
 }
 
 impl Bidi<Bytes> for Chat<'_> {
-    fn message<'a, S: buffer::raw::Segment + 'a>(
+    fn message<'a, 'input: 'a>(
         &mut self,
-        mut message: <Bytes as Codec>::Decode<'a, S>,
+        mut message: <Bytes as Codec>::Decode<'a, 'input>,
     ) {
         message.reverse();
         self.messages.push_back(message);
@@ -190,24 +103,6 @@ impl Drop for Chat<'_> {
     }
 }
 
-impl<'d> BidiFn<Option<LocalGateRef<'d>>> for Echo {
-    type Response = Vec<u8>;
-    type Stream = Chat<'d>;
-    type Codec = Bytes;
-
-    fn bidi(
-        &mut self,
-        context: &mut Option<LocalGateRef<'d>>,
-        _: BidiRequest<'_>,
-    ) -> Response<Self::Stream> {
-        Response::new(Chat {
-            messages: VecDeque::new(),
-            input_closed: false,
-            dropped: *context,
-        })
-    }
-}
-
 pub struct Terminal<'a> {
     dropped: LocalGateRef<'a>,
     ingress: &'a Cell<usize>,
@@ -216,7 +111,7 @@ pub struct Terminal<'a> {
 }
 
 impl Bidi<Bytes> for Terminal<'_> {
-    fn message<'a, S: buffer::raw::Segment + 'a>(&mut self, _: <Bytes as Codec>::Decode<'a, S>) {
+    fn message<'a, 'input: 'a>(&mut self, _: <Bytes as Codec>::Decode<'a, 'input>) {
         self.ingress.set(self.ingress.get() + 1);
     }
 
@@ -244,21 +139,6 @@ impl Stream for Terminal<'_> {
 impl Drop for Terminal<'_> {
     fn drop(&mut self) {
         self.dropped.hit();
-    }
-}
-
-impl<'d> BidiFn<BidiCounts<'d>> for Early {
-    type Response = Vec<u8>;
-    type Stream = Terminal<'d>;
-    type Codec = Bytes;
-
-    fn bidi(&mut self, context: &mut BidiCounts<'d>, _: BidiRequest<'_>) -> Response<Self::Stream> {
-        Response::new(Terminal {
-            dropped: context.dropped,
-            ingress: context.ingress,
-            polls: context.polls,
-            error: context.error,
-        })
     }
 }
 
@@ -329,7 +209,7 @@ pub struct BidiDeferred<'a> {
 }
 
 impl Bidi<Bytes> for BidiDeferred<'_> {
-    fn message<'a, S: buffer::raw::Segment + 'a>(&mut self, _: <Bytes as Codec>::Decode<'a, S>) {
+    fn message<'a, 'input: 'a>(&mut self, _: <Bytes as Codec>::Decode<'a, 'input>) {
         self.ingress.set(self.ingress.get() + 1);
     }
 
@@ -385,35 +265,394 @@ impl Drop for Deferred<'_> {
     }
 }
 
-impl<'d> BidiFn<BidiCounts<'d>> for Wake {
-    type Response = Vec<u8>;
-    type Stream = BidiDeferred<'d>;
-    type Codec = Bytes;
+impl<'r, 'd, O> Business<'r, 'd, O> for AfterMessage {
+    type Call = ();
+    type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = false;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn bidi(&mut self, context: &mut BidiCounts<'d>, _: BidiRequest<'_>) -> Response<Self::Stream> {
-        Response::new(BidiDeferred {
-            ingress: context.ingress,
-            output: Deferred {
-                stage: 0,
-                dropped: context.dropped,
-                polls: context.polls,
-                error: context.error,
-            },
-        })
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, mut start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        let reply = start.response();
+        if head.path() != b"/failure/initial" {
+            reply.push_message(b"sent".to_vec());
+        }
+        start.finish((), None, handler::Production::Idle);
+    }
+
+    fn frame(
+        &mut self, _: &mut Self::Call, _: message::Frame<'d>,
+        reply: &mut service::Response<'_>,
+    ) {
+        if let Err(error) = reply.metadata_mut().push(b"x-late", b"invalid") {
+            reply.finish_with(error.into());
+        }
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, _: service::Request<'_, 'd>, _: &mut service::Response<'_>,
+    ) -> handler::Production {
+        handler::Production::Idle
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
+    }
+}
+impl<'r, 'd, 'a, O> Business<'r, 'd, O> for Backpressure<'a> {
+    type Call = Option<Producer<Replies<'a>>>;
+    type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = true;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
+
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish(None, Some(head), handler::Production::Idle);
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        call: &mut Self::Call, input: service::Request<'_, 'd>, reply: &mut service::Response<'_>,
+    ) -> handler::Production {
+        let request = match unary::decode(&mut Bytes, input) {
+            Ok(request) => request,
+            Err(status) => {
+                reply.finish_with(status);
+                return handler::Production::Idle;
+            }
+        };
+        let mut trailers = metadata::Metadata::new();
+        let fields = reply.metadata_mut()
+            .push(b"x-owner-initial", b"retained")
+            .and_then(|()| trailers.push(b"x-owner-trailer", b"retained"));
+        self.0.push((
+            request.body,
+            request.head.metadata().values(b"x-owner-request").next().map(<[u8]>::to_vec),
+            fields,
+        ));
+        drop((request.head, request.trailers));
+        *call = Some(Producer::new(
+            Replies { next: 0, dropped: self.1 }, trailers, Status::ok(),
+        ));
+        handler::Production::Ready
+    }
+
+    fn produce(
+        &mut self, call: &mut Self::Call,
+        timer: &mut timers::Output<'_, 'r, 'd, Self::Timer>,
+        reply: &mut service::Response<'_>,
+    ) -> handler::OutputState {
+        match call.as_mut() {
+            Some(call) => call.turn(&mut Bytes, timer, reply),
+            None => handler::OutputState::Complete,
+        }
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }
 
-impl<'d> StreamFn<Counts<'d>> for Timed<'_> {
-    type Response = Vec<u8>;
-    type Stream = Deferred<'d>;
-    type Codec = Bytes;
+impl<'r, 'd, 'a, O> Business<'r, 'd, O> for Failure<'a> {
+    type Call = Option<Producer<iter::Empty<Vec<u8>>>>;
+    type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = true;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn stream<'a, S: buffer::raw::Segment + 'a>(
-        &mut self,
-        context: &mut Counts<'d>,
-        request: Request<<Self::Codec as Codec>::Decode<'a, S>>,
-    ) -> Response<Self::Stream> {
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish(None, Some(head), handler::Production::Idle);
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        call: &mut Self::Call, input: service::Request<'_, 'd>, reply: &mut service::Response<'_>,
+    ) -> handler::Production {
+        let request = match unary::decode(&mut Bytes, input) {
+            Ok(request) => request,
+            Err(status) => {
+                reply.finish_with(status);
+                return handler::Production::Idle;
+            }
+        };
         self.0.push(request.body);
-        Response::new(Deferred::new(context))
+        drop((request.head, request.trailers));
+        *call = Some(Producer::new(
+            iter::empty(), metadata::Metadata::new(), Status::from_code(Code::InvalidArgument),
+        ));
+        handler::Production::Ready
+    }
+
+    fn produce(
+        &mut self, call: &mut Self::Call,
+        timer: &mut timers::Output<'_, 'r, 'd, Self::Timer>,
+        reply: &mut service::Response<'_>,
+    ) -> handler::OutputState {
+        match call.as_mut() {
+            Some(call) => call.turn(&mut Bytes, timer, reply),
+            None => handler::OutputState::Complete,
+        }
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
+    }
+}
+
+impl<'r, 'd, 'a, O> Business<'r, 'd, O> for Timed<'a> {
+    type Call = Option<Producer<Deferred<'a>>>;
+    type Timer = timers::On;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = true;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
+
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish(None, Some(head), handler::Production::Idle);
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        call: &mut Self::Call, input: service::Request<'_, 'd>, reply: &mut service::Response<'_>,
+    ) -> handler::Production {
+        let request = match unary::decode(&mut Bytes, input) {
+            Ok(request) => request,
+            Err(status) => {
+                reply.finish_with(status);
+                return handler::Production::Idle;
+            }
+        };
+        self.0.push(request.body);
+        drop((request.head, request.trailers));
+        *call = Some(Producer::new(
+            Deferred::new(&self.1), metadata::Metadata::new(), Status::ok(),
+        ));
+        handler::Production::Ready
+    }
+
+    fn produce(
+        &mut self, call: &mut Self::Call,
+        timer: &mut timers::Output<'_, 'r, 'd, Self::Timer>,
+        reply: &mut service::Response<'_>,
+    ) -> handler::OutputState {
+        match call.as_mut() {
+            Some(call) => call.turn(&mut Bytes, timer, reply),
+            None => handler::OutputState::Complete,
+        }
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
+    }
+}
+
+impl<'r, 'd, 'a, O> Business<'r, 'd, O> for Echo<'a> {
+    type Call = Producer<Chat<'a>>;
+    type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = false;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
+
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        _: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish(Producer::new(
+            Chat { messages: VecDeque::new(), input_closed: false, dropped: self.0 },
+            metadata::Metadata::new(), Status::ok(),
+        ), None, handler::Production::Ready);
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, _: service::Request<'_, 'd>, reply: &mut service::Response<'_>,
+    ) -> handler::Production {
+        reply.finish_with(Status::from_code(Code::Internal));
+        handler::Production::Idle
+    }
+
+    fn frame(
+        &mut self, call: &mut Self::Call, frame: message::Frame<'d>,
+        reply: &mut service::Response<'_>,
+    ) {
+        match Bytes.decode(&frame) {
+            Ok(message) => call.source.message(message),
+            Err(status) => reply.finish_with(status),
+        }
+    }
+
+    fn trailers(
+        &mut self, call: &mut Self::Call, trailers: metadata::Decoded,
+        _: &mut service::Response<'_>,
+    ) {
+        call.source.trailers(trailers);
+    }
+
+    fn produce(
+        &mut self, call: &mut Self::Call,
+        timer: &mut timers::Output<'_, 'r, 'd, Self::Timer>,
+        reply: &mut service::Response<'_>,
+    ) -> handler::OutputState {
+        call.turn(&mut Bytes, timer, reply)
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
+    }
+}
+
+impl<'r, 'd, 'a, O> Business<'r, 'd, O> for Early<'a> {
+    type Call = Producer<Terminal<'a>>;
+    type Timer = timers::On;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = false;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
+
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        _: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish(Producer::new(
+            Terminal {
+                dropped: self.0.dropped,
+                ingress: self.0.ingress,
+                polls: self.0.polls,
+                error: self.0.error,
+            },
+            metadata::Metadata::new(), Status::ok(),
+        ), None, handler::Production::Ready);
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, _: service::Request<'_, 'd>, reply: &mut service::Response<'_>,
+    ) -> handler::Production {
+        reply.finish_with(Status::from_code(Code::Internal));
+        handler::Production::Idle
+    }
+
+    fn frame(
+        &mut self, call: &mut Self::Call, frame: message::Frame<'d>,
+        reply: &mut service::Response<'_>,
+    ) {
+        match Bytes.decode(&frame) {
+            Ok(message) => call.source.message(message),
+            Err(status) => reply.finish_with(status),
+        }
+    }
+
+    fn trailers(
+        &mut self, call: &mut Self::Call, trailers: metadata::Decoded,
+        _: &mut service::Response<'_>,
+    ) {
+        call.source.trailers(trailers);
+    }
+
+    fn produce(
+        &mut self, call: &mut Self::Call,
+        timer: &mut timers::Output<'_, 'r, 'd, Self::Timer>,
+        reply: &mut service::Response<'_>,
+    ) -> handler::OutputState {
+        call.turn(&mut Bytes, timer, reply)
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
+    }
+}
+
+impl<'r, 'd, 'a, O> Business<'r, 'd, O> for Wake<'a> {
+    type Call = Producer<BidiDeferred<'a>>;
+    type Timer = timers::On;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = false;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
+
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        _: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish(Producer::new(
+            BidiDeferred {
+                ingress: self.0.ingress,
+                output: Deferred {
+                    stage: 0,
+                    dropped: self.0.dropped,
+                    polls: self.0.polls,
+                    error: self.0.error,
+                },
+            },
+            metadata::Metadata::new(), Status::ok(),
+        ), None, handler::Production::Ready);
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, _: service::Request<'_, 'd>, reply: &mut service::Response<'_>,
+    ) -> handler::Production {
+        reply.finish_with(Status::from_code(Code::Internal));
+        handler::Production::Idle
+    }
+
+    fn frame(
+        &mut self, call: &mut Self::Call, frame: message::Frame<'d>,
+        reply: &mut service::Response<'_>,
+    ) {
+        match Bytes.decode(&frame) {
+            Ok(message) => call.source.message(message),
+            Err(status) => reply.finish_with(status),
+        }
+    }
+
+    fn trailers(
+        &mut self, call: &mut Self::Call, trailers: metadata::Decoded,
+        _: &mut service::Response<'_>,
+    ) {
+        call.source.trailers(trailers);
+    }
+
+    fn produce(
+        &mut self, call: &mut Self::Call,
+        timer: &mut timers::Output<'_, 'r, 'd, Self::Timer>,
+        reply: &mut service::Response<'_>,
+    ) -> handler::OutputState {
+        call.turn(&mut Bytes, timer, reply)
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }

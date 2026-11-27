@@ -5,17 +5,21 @@ use dope::manifold;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::network::wire::domain;
 use dope::runtime::random::HashState;
-use dope::runtime::topology::lending;
+use dope::core::topology::lending;
 pub mod common;
 
-use std::{convert::Infallible, io::Read, net::TcpStream, time::Duration};
+use sark_grpc::server::runtime::run::Application;
+
+use common::grpc::settings::Error as ServeError;
+
+use std::{io::Read, net::TcpStream, time::Duration};
 
 use dope::{
     core::{
         driver::route::{FrameworkTag, Tag, kind},
         io::socket::Listener,
     },
-    runtime::executor::session,
+    core::executor::session,
 };
 use dope_test::{
     fibers,
@@ -26,9 +30,8 @@ use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     message::Compression,
     server::{
-        Bank, Plan,
+        Bank,
         config::{Limits, Output},
-        mode,
     },
 };
 use sark_h2::{
@@ -103,14 +106,10 @@ fn event_budget() {
     let settings = Settings::new(bind, Limits::default());
     let bank =
         Bank::try_new(settings.connections.count(), settings.limits).expect("gRPC readiness bank");
-    let recipe = Plan::new(
-                    Fairness {
+    let recipe = Application::new(Fairness {
                         trace: &trace,
                         first: true,
-                    },
-                    &bank,
-                    mode::Direct,
-                );
+                    }, &bank);
     let plan = settings.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
     let layout = Needs::from_tree(&plan)
         .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
@@ -121,7 +120,7 @@ fn event_budget() {
         (),
         dope_test::scope::Run::new(|_, mut session| {
             let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
-            let app = recipe.build::<wire::Identity, KeyTag<0>>(protocol)
+            let app = sark_h2::server::runtime::app::App::<KeyTag<0>, _, wire::Identity>::new(recipe, protocol, listener::handler::failures::Close)
                 .map_err(manifold::BuildError::Factory).map_err(lending::Error::Build)?;
             let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
             let prepared = install.prepare(hash, &mut session.driver())
@@ -220,7 +219,7 @@ fn output_retries() {
         let settings = Settings::new(address, limits);
         let trace = OutputTrace::new(competing);
         let bank = Bank::try_new(settings.connections.count(), limits).expect("gRPC bank");
-        let recipe = Plan::new(OutputFairness(&trace), &bank, mode::Direct);
+        let recipe = Application::new(OutputFairness(&trace), &bank);
         let plan = settings.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
         let layout = Needs::from_tree(&plan)
             .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
@@ -231,7 +230,7 @@ fn output_retries() {
             (),
             dope_test::scope::Run::new(|_, mut session| {
                 let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
-                let app = recipe.build::<wire::Identity, KeyTag<0>>(protocol)
+                let app = sark_h2::server::runtime::app::App::<KeyTag<0>, _, wire::Identity>::new(recipe, protocol, listener::handler::failures::Close)
                     .map_err(manifold::BuildError::Factory).map_err(lending::Error::Build)?;
                 let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
                 let prepared = install.prepare(hash, &mut session.driver())
@@ -418,22 +417,23 @@ fn stream_turns() {
             move |context, listener| {
                 let trace = Trace::default();
                 let settings = Settings::new(bind, Limits::default());
-                let retired = settings
-                    .try_serve_on(
-                        Fairness {
+                let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                    .map_err(ServeError::Bank)?;
+                let retired = settings.try_serve_on(
+                    Application::new(Fairness {
                             trace: &trace,
                             first: false,
-                        },
-                        context,
-                        listener,
-                        |cause| panic!("{cause:?}"),
-                    )
+                        }, &bank),
+                    context,
+                    listener,
+                    |cause| panic!("{cause:?}"),
+                )
                     .expect("gRPC readiness bank");
                 let events = trace.events.take();
                 assert!(matches!(events.as_slice(), [Event::Probe(seen), Event::Done(total)] if *seen < BURST && *total == BURST), "unfair or repeated events: {events:?}");
                 assert_eq!(trace.flood.get(), BURST, "flood callback count");
                 assert!(retired.is_empty(), "retirement: {retired:?}");
-                Ok::<(), Infallible>(())
+                Ok::<(), ServeError>(())
             },
             move |_| {
                 let ids = [flood, probe];

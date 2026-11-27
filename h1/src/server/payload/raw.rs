@@ -139,3 +139,13 @@ unsafe impl<'d> data::raw::Payload<'d> for Frame<'d> {
         unsafe { resume(self, offset) }
     }
 }
+
+// SAFETY: the final variant retains the same frame and its exact byte,
+// resident, owner-count, and lifetime contracts without allocation or copying.
+unsafe impl<'d> buffer::raw::Convert<sark_core::manifold::Content<'d, Frame<'d>>>
+    for Frame<'d>
+{
+    fn into(self) -> sark_core::manifold::Content<'d, Frame<'d>> {
+        sark_core::manifold::Content::Stream(self)
+    }
+}

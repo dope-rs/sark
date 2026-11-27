@@ -2,7 +2,7 @@ use core::fmt::NumBuffer;
 use std::{collections::TryReserveError, num::ParseIntError, str::Utf8Error};
 
 use cartel_pg::{
-    api::results::{Collection, source},
+    api::results::Collection,
     reply,
 };
 use sark_http::{
@@ -79,8 +79,8 @@ pub(super) fn one<'d>(prefix: &str, row: UserView<'_>) -> Result<String, Error<'
     Ok(text)
 }
 
-pub(super) fn list<'d, B: source::Batch>(
-    rows: &Collection<B, UserAbove>,
+pub(super) fn list<'d>(
+    rows: &Collection<'_, 'd, UserAbove>,
 ) -> Result<String, Error<'d>> {
     let mut text = String::new();
     let usage = rows.usage();

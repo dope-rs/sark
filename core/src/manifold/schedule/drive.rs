@@ -1,218 +1,163 @@
-use o3::depot::{
-    array::Index,
-    queue::indexed::lanes::Table,
-};
-
 use crate::manifold::{
     self,
-    schedule::{
-        Block, CONTROL_READY, DATA_READY, Driver, LANES, Report, Step, Wait, WorkClass,
-        policy::Policy,
-    },
+    schedule::{Block, ControlTurn, Entry, Report, Runtime, Step, Wait, WorkClass, policy::Policy},
 };
+use core::{cell, marker};
+use o3::depot::array::Index;
 
-pub(super) trait Source {
-    type Key: manifold::raw::Key;
-
-    fn len(&self) -> usize;
-
-    fn back(&self, lane: Index<LANES>) -> Option<Self::Key>;
-
-    fn is_vacant(&self, lane: Index<LANES>) -> bool;
-
-    fn turn(&mut self, lane: Index<LANES>, class: WorkClass) -> Turn<Self::Key>;
+enum Phase {
+    Start,
+    FirstData,
+    Control,
+    Data,
 }
 
-pub(super) struct Drive<'a, S> {
-    domain: S,
-    policy: &'a mut Policy,
+struct State<K> {
     report: Report,
     remaining: usize,
+    tail: Option<K>,
+    first: Option<WorkClass>,
+    control: bool,
+    activity: Option<WorkClass>,
+    phase: Phase,
 }
 
-pub(super) struct Uniform<'a, K: manifold::raw::Key, T, D> {
-    domain: &'a mut Table<K, T, LANES>,
-    driver: &'a mut D,
+pub struct Round<'a, K: manifold::raw::Key, T, B: Block, const N: usize, const ONCE: bool> {
+    runtime: &'a mut Runtime<K, T, B, N>,
+    state: State<K>,
 }
 
-impl<'a, K, T, D> Drive<'a, Uniform<'a, K, T, D>>
-where
-    K: manifold::raw::Key,
-    D: Driver<T, Key = K>,
+#[must_use = "consume the admitted turn after its resident entry"]
+pub struct Advance<'a, K, B> {
+    state: &'a mut State<K>,
+    policy: &'a mut Policy,
+    stream: K,
+    source: WorkClass,
+    block: marker::PhantomData<cell::Cell<B>>,
+}
+
+impl<'a, K: manifold::raw::Key, T, B: Block, const N: usize, const ONCE: bool>
+    Round<'a, K, T, B, N, ONCE>
 {
-    pub(super) fn new(
-        domain: &'a mut Table<K, T, LANES>,
-        policy: &'a mut Policy,
-        driver: &'a mut D,
-    ) -> Self {
-        Self::with(Uniform { domain, driver }, policy)
-    }
-}
-
-impl<'a, S: Source> Drive<'a, S> {
-    pub(super) fn with(domain: S, policy: &'a mut Policy) -> Self {
-        let left = domain.len();
+    pub(super) fn new(runtime: &'a mut Runtime<K, T, B, N>) -> Self {
+        let remaining = runtime.len();
         Self {
-            domain,
-            policy,
-            report: Report::default(),
-            remaining: left,
+            runtime,
+            state: State {
+                remaining,
+                report: Report::default(),
+                tail: None,
+                first: None,
+                control: false,
+                activity: None,
+                phase: Phase::Start,
+            },
         }
     }
 
-    pub(super) fn run<const ONE_ROUND: bool>(mut self) -> Report {
-        while self.remaining != 0 {
-            let tail = if self.policy.is_blocked() {
-                None
-            } else {
-                self.domain.back(DATA_READY)
-            };
-            let has_data = tail.is_some();
-            let control = !self.domain.is_vacant(CONTROL_READY);
-            if !has_data && !control {
-                break;
+    pub fn next(&mut self) -> Option<(Entry<'_, K, T, N>, Advance<'_, K, B>)> {
+        let domain = &mut self.runtime.records.slots;
+        let policy = &mut self.runtime.policy;
+        let state = &mut self.state;
+        let class = loop {
+            if state.remaining == 0 {
+                return None;
             }
-            let both = has_data && control;
-            let first = if both {
-                Some(if self.policy.is_data_next() {
-                    WorkClass::Data
-                } else {
-                    WorkClass::Control
-                })
-            } else {
-                None
-            };
-            let mut activity = None;
-            let mut done = false;
-
-            let stop = 'round: {
-                if matches!(first, Some(WorkClass::Data))
-                    && let Some(last) = tail
-                {
-                    let outcome = match self.one(DATA_READY, WorkClass::Data) {
-                        Turn::Ready(outcome) => outcome,
-                        Turn::Empty | Turn::Blocked => break 'round true,
+            match state.phase {
+                Phase::Start => {
+                    state.tail = if policy.is_blocked() {
+                        None
+                    } else {
+                        domain.back(Index::at::<1>())
                     };
-                    done = outcome.stream == last;
-                    activity = Some(outcome.activity);
-                }
-
-                if control && self.remaining != 0 {
-                    let outcome = match self.one(CONTROL_READY, WorkClass::Control) {
-                        Turn::Ready(outcome) => outcome,
-                        Turn::Empty | Turn::Blocked => break 'round true,
+                    state.control = !domain.is_vacant(Index::at::<0>());
+                    if state.tail.is_none() && !state.control {
+                        return None;
+                    }
+                    state.first = if state.tail.is_some() && state.control {
+                        Some(if policy.is_data_next() {
+                            WorkClass::Data
+                        } else {
+                            WorkClass::Control
+                        })
+                    } else {
+                        None
                     };
-                    activity = Some(outcome.activity);
-                }
-
-                while tail.is_some() && !done && self.remaining != 0 && !self.policy.is_blocked() {
-                    let outcome = match self.one(DATA_READY, WorkClass::Data) {
-                        Turn::Ready(outcome) => outcome,
-                        Turn::Empty => break,
-                        Turn::Blocked => break 'round true,
+                    state.phase = if matches!(state.first, Some(WorkClass::Data)) {
+                        Phase::FirstData
+                    } else {
+                        Phase::Control
                     };
-                    done = Some(outcome.stream) == tail;
-                    activity = Some(outcome.activity);
                 }
-                false
-            };
-
-            if let Some(activity) = activity {
-                self.policy.finish_round(first.unwrap_or(activity));
+                Phase::FirstData => {
+                    state.phase = Phase::Control;
+                    break WorkClass::Data;
+                }
+                Phase::Control => {
+                    state.phase = Phase::Data;
+                    if state.control {
+                        break WorkClass::Control;
+                    }
+                }
+                Phase::Data => {
+                    if state.tail.is_some() && !policy.is_blocked() {
+                        break WorkClass::Data;
+                    }
+                    state.finish_round(policy);
+                    if ONCE {
+                        state.remaining = 0;
+                        return None;
+                    }
+                }
             }
-            if stop || ONE_ROUND {
-                break;
-            }
-        }
-        self.report
-    }
-
-    fn one(&mut self, source: Index<LANES>, class: WorkClass) -> Turn<S::Key> {
-        const {
-            assert!(size_of::<Turn<S::Key>>() == size_of::<Option<TurnOutcome<S::Key>>>());
-        }
-        let outcome = match self.domain.turn(source, class) {
-            Turn::Ready(outcome) => outcome,
-            turn => return turn,
         };
-        match outcome.effect {
-            Effect::None => {}
-            Effect::Complete => self.report.completed += 1,
-            Effect::BlockData => self.policy.block_data(),
-        }
-        self.remaining -= 1;
-        self.report.turns += 1;
-        Turn::Ready(outcome)
+        let entry = domain.front(class.ready_lane())?;
+        state.remaining -= 1;
+        let advance = Advance {
+            state,
+            policy,
+            stream: entry.key(),
+            source: class,
+            block: marker::PhantomData,
+        };
+        Some((entry, advance))
+    }
+
+    pub fn finish(mut self) -> (&'a mut Runtime<K, T, B, N>, Report) {
+        self.state.finish_round(&mut self.runtime.policy);
+        (self.runtime, self.state.report)
     }
 }
 
-impl<K, T, D> Source for Uniform<'_, K, T, D>
-where
-    K: manifold::raw::Key,
-    D: Driver<T, Key = K>,
-{
-    type Key = K;
+impl<K> State<K> {
+    fn finish_round(&mut self, policy: &mut Policy) {
+        if let Some(activity) = self.activity.take() {
+            policy.finish_round(self.first.unwrap_or(activity));
+        }
+        self.phase = Phase::Start;
+    }
+}
 
-    fn len(&self) -> usize {
-        self.domain.len()
+impl<K: Eq, B: Block> Advance<'_, K, B> {
+    pub fn class(&self) -> WorkClass {
+        self.source
     }
 
-    fn back(&self, lane: Index<LANES>) -> Option<K> {
-        self.domain.back(lane)
-    }
-
-    fn is_vacant(&self, lane: Index<LANES>) -> bool {
-        self.domain.is_vacant(lane)
-    }
-
-    fn turn(&mut self, source: Index<LANES>, class: WorkClass) -> Turn<K> {
-        let driver = &mut *self.driver;
-        let Some(current) = self.domain.front(source) else {
-            return Turn::Empty;
-        };
-        let Some(permit) = driver.permit() else {
-            return Turn::Blocked;
-        };
-        let stream = current.key();
-        let (step, activity) = driver.turn(permit, current, class).into_parts();
-        let effect = match step {
-            Step::Complete => Effect::Complete,
+    pub fn record(self, turn: ControlTurn<B>) {
+        let (step, activity) = turn.into_parts();
+        if matches!(self.source, WorkClass::Data) && self.state.tail == Some(self.stream) {
+            self.state.tail = None;
+        }
+        match step {
+            Step::Complete => self.state.report.completed += 1,
             Step::Blocked(block)
                 if matches!((activity, block.wait()), (WorkClass::Data, Wait::Egress)) =>
             {
-                Effect::BlockData
+                self.policy.block_data();
             }
-            Step::Progress(_) | Step::Blocked(_) | Step::Idle => Effect::None,
-        };
-        let outcome = TurnOutcome::new(stream, activity, effect);
-        Turn::Ready(outcome)
-    }
-}
-
-pub(super) enum Turn<K> {
-    Empty,
-    Blocked,
-    Ready(TurnOutcome<K>),
-}
-
-pub(super) enum Effect {
-    None,
-    Complete,
-    BlockData,
-}
-
-pub(super) struct TurnOutcome<K> {
-    stream: K,
-    activity: WorkClass,
-    effect: Effect,
-}
-
-impl<K> TurnOutcome<K> {
-    pub(super) const fn new(stream: K, activity: WorkClass, effect: Effect) -> Self {
-        Self {
-            stream,
-            activity,
-            effect,
+            Step::Progress(_) | Step::Blocked(_) | Step::Idle => {}
         }
+        self.state.activity = Some(activity);
+        self.state.report.turns += 1;
     }
 }

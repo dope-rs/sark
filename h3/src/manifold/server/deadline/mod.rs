@@ -1,4 +1,4 @@
-pub(in crate::manifold) mod state;
+pub mod state;
 use std::convert::Infallible;
 
 use dope::core::driver::schedule::clock;

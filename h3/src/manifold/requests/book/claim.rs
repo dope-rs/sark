@@ -1,52 +1,75 @@
 use core::marker::PhantomData;
-use sark_core::manifold::task::app;
+use dope_quic::{conn::id, stream, wire::stream::Id as StreamId};
+use o3::buffer::segments::source::ContiguousPool;
+use sark_core::{body::credit, life};
 
-use o3::buffer::{resident, segments};
 use sark_core::manifold::stream::Boundary;
 use sark_http::payload::response::{Method, status::Code};
 
-use crate::manifold::requests::{
-    self, Id,
-    duplex::{self, input},
-    entries::Reserved,
-};
+use crate::manifold::requests::{Id, entries::Reserved};
 
 pub(in crate::manifold) enum Head<R> {
     Reserved(R),
     Stopped,
 }
 
-/// One reserved slot and its connection-local input pool under an exclusive loan.
+/// One reserved slot under its issuing account's exclusive loan.
 #[must_use = "a reserved request head must be committed or discarded"]
-pub(in crate::manifold) struct Claim<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode, K = ()> {
-    pub(in crate::manifold) reserved: Reserved<'a, 'd, A, M>,
-    segments: &'a mut segments::Pool<resident::Shared<'d>>,
+pub(in crate::manifold) struct Claim<
+    'a,
+    'd,
+    A: crate::manifold::server::Application<'d, ID>,
+    M: dope_quic::stream::release::Mode,
+    const ID: u8,
+    K = (),
+> {
+    pub(in crate::manifold) reserved: Reserved<'a, 'd, A, M, ID>,
+    account: &'a mut credit::raw::Account,
+    segments: &'a ContiguousPool<'d>,
     method: PhantomData<K>,
 }
 
-impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Claim<'a, 'd, A, M> {
+impl<
+    'a,
+    'd,
+    A: crate::manifold::server::Application<'d, ID>,
+    M: dope_quic::stream::release::Mode,
+    const ID: u8,
+> Claim<'a, 'd, A, M, ID>
+{
     pub(super) fn new(
-        reserved: Reserved<'a, 'd, A, M>,
-        segments: &'a mut segments::Pool<resident::Shared<'d>>,
+        reserved: Reserved<'a, 'd, A, M, ID>,
+        account: &'a mut credit::raw::Account,
+        segments: &'a ContiguousPool<'d>,
     ) -> Self {
         Self {
             reserved,
+            account,
             segments,
             method: PhantomData,
         }
     }
 
-    pub(in crate::manifold) fn admit(mut self, method: Method) -> Claim<'a, 'd, A, M, Method> {
+    pub(in crate::manifold) fn admit(mut self, method: Method) -> Claim<'a, 'd, A, M, ID, Method> {
         self.reserved.admit(method);
         Claim {
             reserved: self.reserved,
+            account: self.account,
             segments: self.segments,
             method: PhantomData,
         }
     }
 }
 
-impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode, K> Claim<'a, 'd, A, M, K> {
+impl<
+    'a,
+    'd,
+    A: crate::manifold::server::Application<'d, ID>,
+    M: dope_quic::stream::release::Mode,
+    K,
+    const ID: u8,
+> Claim<'a, 'd, A, M, ID, K>
+{
     pub(in crate::manifold) fn id(&self) -> Id {
         self.reserved.id()
     }
@@ -56,37 +79,52 @@ impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode, K> Claim<
     }
 }
 
-impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Claim<'a, 'd, A, M, Method> {
-    pub(in crate::manifold) fn method(&self) -> Method {
-        self.reserved.method()
-    }
-
-    pub(in crate::manifold) fn into_entry(self) -> Reserved<'a, 'd, A, M> {
-        self.reserved
+impl<
+    'a,
+    'd,
+    A: crate::manifold::server::Application<'d, ID>,
+    M: dope_quic::stream::release::Mode,
+    const ID: u8,
+> Claim<'a, 'd, A, M, ID, Method>
+{
+    pub(in crate::manifold) fn begin<'scope, O, D, B, const RECONCILE: bool>(
+        self,
+        app: &A,
+        head: A::Head,
+        native: crate::manifold::server::Head<'_, 'scope, 'd, A::Plan, O, D, B, ID, RECONCILE>,
+        limit: usize,
+        boundary: Boundary,
+    ) -> crate::manifold::server::Outcome
+    where
+        O: life::Mode<id::Handle<id::Driver<'d>, ID>, StreamId, Retention = M>
+            + crate::manifold::server::failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+        D: crate::manifold::server::deadline::state::State<'d>,
+        B: stream::Recv,
+    {
+        let Self {
+            reserved,
+            account,
+            segments,
+            ..
+        } = self;
+        account.scope(|mut ledger| {
+            let (root, input) =
+                crate::manifold::requests::entries::live::Input::reserved(reserved, &ledger);
+            A::h3_begin(
+                app,
+                head,
+                root,
+                input,
+                &mut ledger,
+                native,
+                segments,
+                limit,
+                boundary,
+            )
+        })
     }
 
     pub(in crate::manifold) fn respond(self, code: Code) {
         self.reserved.respond(code);
-    }
-
-    pub(in crate::manifold) fn connect(
-        self,
-        session: A::Duplex,
-        done: Boundary,
-    ) -> Result<(), requests::Error> {
-        let chain = self
-            .segments
-            .try_chain()
-            .map_err(|error| requests::Error::Segments(segments::Error::Retain(error)))?;
-        let mut input = input::Input::open(session, input::Buf::new(chain));
-        let finished = match done {
-            Boundary::More => Ok(()),
-            Boundary::End => input.finish().map_err(requests::Error::from),
-        };
-        self.reserved.connect(duplex::State {
-            input,
-            response: duplex::Response::Pending,
-        });
-        finished
     }
 }

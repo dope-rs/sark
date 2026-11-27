@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-pub(in crate::server) struct Read<'a, 'work, 'borrow, 'd, A, E, O, H, P>
+pub(in crate::server) struct Read<'a, 'work, 'd, A, E, O, H, P>
 where
     E: event::Evidence,
     A: app::Application<'d, E, O>,
@@ -20,12 +20,12 @@ where
     pub(in crate::server) state: &'a mut A::State,
     pub(in crate::server) connection: &'a mut Connection<'d, A, E>,
     pub(in crate::server) http: &'a mut H,
-    pub(in crate::server) turn: app::Turn<'a, 'work, 'borrow, 'd, O>,
+    pub(in crate::server) turn: app::Turn<'a, 'work, 'd, O>,
     pub(in crate::server) egress: schedule::Egress,
     pub(in crate::server) report: &'a mut P,
 }
 
-impl<'d, A, E, O, H, P> Read<'_, '_, '_, 'd, A, E, O, H, P>
+impl<'d, A, E, O, H, P> Read<'_, '_, 'd, A, E, O, H, P>
 where
     E: event::Evidence,
     A: app::Application<'d, E, O>,
@@ -126,7 +126,7 @@ pub(in crate::server) trait Drain<E> {
     fn drain(&mut self, retry: bool) -> Result<Progress, app::Error<E>>;
 }
 
-impl<'d, A, E, O, P> Drain<A::Failure> for Read<'_, '_, '_, 'd, A, E, O, (), P>
+impl<'d, A, E, O, P> Drain<A::Failure> for Read<'_, '_, 'd, A, E, O, (), P>
 where
     E: event::Evidence,
     A: app::Application<'d, E, O>,

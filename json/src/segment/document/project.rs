@@ -1,11 +1,13 @@
 use std::{num::NonZero, task::Poll};
 
-use crate::segment::{Admitted, Document, Outcome, input::Split};
+use o3::mem::slot;
+
+use crate::segment::{Admitted, Document, Materialize, Outcome, input::Split};
 
 /// Retains the source document until its admitted child transfer completes.
 pub struct Project<'d> {
     pub(in crate::segment) doc: Document<'d>,
-    parts: Option<Split<'d>>,
+    pub(in crate::segment) parts: Option<Split<'d>>,
     field: usize,
     error: Option<Result<(), crate::parsing::Error<'d>>>,
 }
@@ -29,40 +31,6 @@ impl<'d> Project<'d> {
         }
     }
 
-    pub fn release(&mut self, budget: &mut usize) -> Poll<()> {
-        self.error.get_or_insert(Ok(()));
-        if let Some(parts) = &mut self.parts
-            && parts.release(budget).is_pending()
-        {
-            return Poll::Pending;
-        }
-        self.doc.retire(budget)
-    }
-
-    pub fn step(
-        mut self,
-        budget: NonZero<usize>,
-    ) -> Outcome<'d, Self, (Document<'d>, Admitted<'d>)> {
-        let mut left = budget.get();
-        if self.error.is_some() {
-            if self.release(&mut left).is_pending() {
-                return Outcome::Pending(self);
-            }
-            if let Some(Err(error)) = self.error {
-                return Outcome::Failed(error);
-            }
-            return Outcome::Pending(self);
-        }
-        match self.try_step(&mut left) {
-            Ok(None) => Outcome::Pending(self),
-            Ok(Some(input)) => Outcome::Ready((self.doc, Admitted { input })),
-            Err(error) => {
-                self.error = Some(Err(error.into()));
-                Outcome::Pending(self)
-            }
-        }
-    }
-
     fn try_step(
         &mut self,
         budget: &mut usize,
@@ -74,6 +42,46 @@ impl<'d> Project<'d> {
         match &mut self.parts {
             Some(parts) => parts.step(&self.doc.input, budget),
             None => Ok(None),
+        }
+    }
+}
+
+// SAFETY: Pending returns the same owner; terminal projection consumes its exact fields.
+unsafe impl<'d> Materialize<'d, (Document<'d>, Admitted<'d>)> for Project<'d> {
+    fn release(&mut self, budget: &mut usize) -> Poll<()> {
+        self.error.get_or_insert(Ok(()));
+        if let Some(parts) = &mut self.parts
+            && parts.release(budget).is_pending()
+        {
+            return Poll::Pending;
+        }
+        self.doc.retire(budget)
+    }
+
+    fn step<'a>(
+        mut owner: slot::Occupied<'a, Self>, budget: NonZero<usize>,
+    ) -> Outcome<'d, slot::Occupied<'a, Self>, (Document<'d>, Admitted<'d>)> {
+        let state = owner.get_mut();
+        let mut left = budget.get();
+        if state.error.is_some() {
+            if state.release(&mut left).is_pending() {
+                return Outcome::Pending(owner);
+            }
+            return match state.error.take() {
+                Some(Err(error)) => Outcome::Failed(error),
+                error => {
+                    state.error = error;
+                    Outcome::Pending(owner)
+                }
+            };
+        }
+        match state.try_step(&mut left) {
+            Ok(None) => Outcome::Pending(owner),
+            Ok(Some(input)) => Outcome::Ready(crate::segment::raw::project(owner, input)),
+            Err(error) => {
+                state.error = Some(Err(error.into()));
+                Outcome::Pending(owner)
+            }
         }
     }
 }

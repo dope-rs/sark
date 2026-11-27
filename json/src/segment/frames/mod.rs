@@ -8,13 +8,14 @@ use std::{
 use o3::{
     alloc,
     buffer::{resident, storage},
+    mem::slot,
 };
 use sark_http::request;
 
 use crate::{
     Error, Nesting, Plain, Raw, Text,
     input::Taken,
-    segment::{self, Atom, Cursor, End, Outcome, cursor::Replay, input::Input, is_delimiter},
+    segment::{self, Atom, Cursor, End, Materialize, Outcome, cursor::Replay, input::Input, is_delimiter},
     source::string::Scan,
 };
 
@@ -170,41 +171,6 @@ impl<'d, C: Context, F: Capture<C>> Frames<'d, C, F> {
         self.state = State::Delimiter;
     }
 
-    pub fn release(&mut self, budget: &mut usize) -> Poll<()> {
-        if !matches!(self.state, State::Failed(_)) {
-            self.state = State::Failed(None);
-        }
-        while !self.values.is_empty() {
-            if *budget == 0 {
-                return Poll::Pending;
-            }
-            drop(self.values.pop());
-            *budget -= 1;
-        }
-        self.input.release(budget).0
-    }
-
-    pub fn step(mut self, budget: NonZero<usize>) -> Outcome<'d, Self, Vec<F::Value>> {
-        if matches!(self.state, State::Failed(_)) {
-            let mut left = budget.get();
-            if self.release(&mut left).is_pending() {
-                return Outcome::Pending(self);
-            }
-            if let State::Failed(Some(error)) = self.state {
-                return Outcome::Failed(error.into());
-            }
-            return Outcome::Pending(self);
-        }
-        match self.try_step(budget) {
-            Ok(ControlFlow::Continue(())) => Outcome::Pending(self),
-            Ok(ControlFlow::Break(values)) => Outcome::Ready(values),
-            Err(error) => {
-                self.state = State::Failed(Some(error));
-                Outcome::Pending(self)
-            }
-        }
-    }
-
     fn try_step(&mut self, budget: NonZero<usize>) -> crate::Result<ControlFlow<Vec<F::Value>>> {
         let mut left = budget.get();
         while let Some(budget) = NonZero::new(left) {
@@ -342,5 +308,48 @@ impl<'d, C: Context, F: Capture<C>> Frames<'d, C, F> {
             }
         }
         Ok(ControlFlow::Continue(()))
+    }
+}
+
+// SAFETY: only the supplied owner is returned; terminal output drops that exact state.
+unsafe impl<'d, C: Context, F: Capture<C>> Materialize<'d, Vec<F::Value>> for Frames<'d, C, F> {
+    fn release(&mut self, budget: &mut usize) -> Poll<()> {
+        if !matches!(self.state, State::Failed(_)) {
+            self.state = State::Failed(None);
+        }
+        while !self.values.is_empty() {
+            if *budget == 0 {
+                return Poll::Pending;
+            }
+            drop(self.values.pop());
+            *budget -= 1;
+        }
+        self.input.release(budget).0
+    }
+
+    fn step<'a>(
+        mut owner: slot::Occupied<'a, Self>, budget: NonZero<usize>,
+    ) -> Outcome<'d, slot::Occupied<'a, Self>, Vec<F::Value>> {
+        let state = owner.get_mut();
+        if matches!(state.state, State::Failed(_)) {
+            let mut left = budget.get();
+            if state.release(&mut left).is_pending() {
+                return Outcome::Pending(owner);
+            }
+            if let State::Failed(error) = &mut state.state
+                && let Some(error) = error.take()
+            {
+                return Outcome::Failed(error.into());
+            }
+            return Outcome::Pending(owner);
+        }
+        match state.try_step(budget) {
+            Ok(ControlFlow::Continue(())) => Outcome::Pending(owner),
+            Ok(ControlFlow::Break(values)) => Outcome::Ready(values),
+            Err(error) => {
+                state.state = State::Failed(Some(error));
+                Outcome::Pending(owner)
+            }
+        }
     }
 }

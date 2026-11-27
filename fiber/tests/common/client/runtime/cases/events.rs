@@ -4,7 +4,7 @@ use dope_fiber::BlockOn as _;
 use sark_client::protocol::response::Event;
 use sark_client::config::Config;
 
-use crate::common::client::{assert_shutdown, runtime::pools};
+use crate::common::client::{Shutdown, runtime::pools};
 
 pub struct Capture {
     pub status: u16,
@@ -59,7 +59,7 @@ pub fn read(
                     info,
                 }
             },
-            assert_shutdown,
+            &mut Shutdown,
             terminal,
         )
         .expect("HTTP client scope")

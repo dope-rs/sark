@@ -4,7 +4,7 @@ use dope::core::driver::schedule::clock::Check;
 use dope::{
     core::driver::route::Identity,
     manifold::client::{close, conn, port},
-    runtime::client,
+    core::client,
 };
 use dope_fiber::{
     abi, context,

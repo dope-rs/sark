@@ -24,8 +24,8 @@ pub const INVALID_METHOD: &[u8] = b"bad method";
 pub const PATH: &[u8] = b"/probe";
 pub const INVALID_PATH: &[u8] = b"probe";
 
-type Plan = <ProbeRouter as Decode>::Plan;
-type Head<P = Plan> = RetainedHead<<P as section::Policy>::Block, Selected<P>, Option<block::Plan>>;
+type Plan<'d> = <ProbeRouter as Decode<'d>>::Plan;
+type Head<P> = RetainedHead<<P as section::Policy>::Block, Selected<P>, Option<block::Plan>>;
 
 #[derive(Debug)]
 pub enum Error {
@@ -33,8 +33,8 @@ pub enum Error {
     Decode(lower::Error),
 }
 
-pub fn try_head(version: block::Version, method: &[u8], path: &[u8]) -> Result<Head, Error> {
-    try_fields::<Plan>(version, method, path, &[])
+pub fn try_head<'d>(version: block::Version, method: &[u8], path: &[u8]) -> Result<Head<Plan<'d>>, Error> {
+    try_fields::<Plan<'d>>(version, method, path, &[])
 }
 
 pub fn try_fields<P: rules::Policy>(

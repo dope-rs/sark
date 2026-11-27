@@ -64,19 +64,19 @@ impl Capacity {
 }
 
 /// Borrowed resources for one application admission turn.
-pub struct Turn<'a, 'work, 'borrow, 'd, O> {
+pub struct Turn<'a, 'work, 'd, O> {
     owner: O,
     work: app::Work<'work, 'd>,
     wake: ready::Target<'d>,
-    driver: &'a mut driver::Context<'borrow, 'd>,
+    driver: &'a mut driver::Local<'d>,
 }
 
-impl<'a, 'work, 'borrow, 'd, O> Turn<'a, 'work, 'borrow, 'd, O> {
+impl<'a, 'work, 'd, O> Turn<'a, 'work, 'd, O> {
     pub fn new(
         owner: O,
         work: app::Work<'work, 'd>,
         wake: ready::Target<'d>,
-        driver: &'a mut driver::Context<'borrow, 'd>,
+        driver: &'a mut driver::Local<'d>,
     ) -> Self {
         Self {
             owner,
@@ -101,7 +101,7 @@ impl<'a, 'work, 'borrow, 'd, O> Turn<'a, 'work, 'borrow, 'd, O> {
         self.wake
     }
 
-    pub fn driver(&mut self) -> &mut driver::Context<'borrow, 'd> {
+    pub fn driver(&mut self) -> &mut driver::Local<'d> {
         self.driver
     }
 }
@@ -128,13 +128,29 @@ where
     E: event::Evidence,
     A: Application<'d, E, O>,
 {
-    fn next<P: Response<O>>(
+    const HTTP: bool;
+
+    fn next<'s, T, P: Response<O>>(
         &mut self,
         carrier: &mut Connection<'d, A, E>,
         events: &mut drain::Events<'_, 'd>,
-        selected: Option<&A::Selection>,
+        calls: Option<&'s mut schedule::Runtime<crate::stream::Key, T, conn::DataBlock>>,
         report: &mut P,
-    ) -> Result<Option<server::Event<Connection<'d, A, E>>>, conn::Error>;
+    ) -> Result<Option<(
+        server::Event<'d, Connection<'d, A, E>>,
+        Option<schedule::Occupied<'s, crate::stream::Key, T, conn::DataBlock>>,
+    )>, conn::Error>;
+
+    fn event<P: Response<O>>(
+        &mut self,
+        carrier: &mut Connection<'d, A, E>,
+        event: server::Event<'d, Connection<'d, A, E>>,
+        report: &mut P,
+    ) -> Result<(), conn::Error>;
+
+    fn claim(&mut self, key: crate::stream::Key);
+
+    fn retired(&mut self, write: E::Retired);
 
     fn wake(&mut self, wake: schedule::Wake<crate::stream::Key>);
 
@@ -145,15 +161,47 @@ where
     E: event::Evidence,
     A: Application<'d, E, O>,
 {
-    fn next<P: Response<O>>(
+    const HTTP: bool = false;
+
+    fn next<'s, T, P: Response<O>>(
         &mut self,
         carrier: &mut Connection<'d, A, E>,
         events: &mut drain::Events<'_, 'd>,
-        _: Option<&A::Selection>,
+        calls: Option<&'s mut schedule::Runtime<crate::stream::Key, T, conn::DataBlock>>,
         _: &mut P,
-    ) -> Result<Option<server::Event<Connection<'d, A, E>>>, conn::Error> {
-        Ok(events.next(carrier))
+    ) -> Result<Option<(
+        server::Event<'d, Connection<'d, A, E>>,
+        Option<schedule::Occupied<'s, crate::stream::Key, T, conn::DataBlock>>,
+    )>, conn::Error> {
+        use sark_core::manifold::stream::{Message as _, Section};
+        let Some(event) = events.next(carrier) else {
+            return Ok(None);
+        };
+        let key = match &event {
+            server::Event::Head { section: Section::Initial, .. } => None,
+            server::Event::Head { message, .. } | server::Event::Data { message, .. } => {
+                Some(message.key())
+            }
+            server::Event::Reset { stream, .. } => Some(*stream),
+            server::Event::Control | server::Event::Established | server::Event::Retired(_) => None,
+        };
+        let selected = match (key, calls) {
+            (Some(key), Some(calls)) => calls.entry(key),
+            _ => None,
+        };
+        Ok(Some((event, selected)))
     }
+
+    fn event<P: Response<O>>(
+        &mut self,
+        _: &mut Connection<'d, A, E>,
+        _: server::Event<'d, Connection<'d, A, E>>,
+        _: &mut P,
+    ) -> Result<(), conn::Error> { Ok(()) }
+
+    fn claim(&mut self, _: crate::stream::Key) {}
+
+    fn retired(&mut self, _: E::Retired) {}
 
     fn wake(&mut self, _: schedule::Wake<crate::stream::Key>) {}
 
@@ -161,7 +209,6 @@ where
 
 pub trait Application<'d, E: event::Evidence, O>: Spec<'d, Egress: 'd> + Sized {
     type State;
-    type Selection;
     type Timing;
     type Build;
 
@@ -175,7 +222,7 @@ pub trait Application<'d, E: event::Evidence, O>: Spec<'d, Egress: 'd> + Sized {
         &mut self,
         state: &mut Self::State,
         carrier: &mut Connection<'d, Self, E>,
-        turn: &mut Turn<'_, '_, '_, 'd, O>,
+        turn: &mut Turn<'_, '_, 'd, O>,
         egress: schedule::Egress,
         http: &mut H,
         report: &mut P,
@@ -187,11 +234,6 @@ pub trait Application<'d, E: event::Evidence, O>: Spec<'d, Egress: 'd> + Sized {
         carrier: &mut Connection<'d, Self, E>,
         owner: O,
     );
-
-    fn selected(
-        state: Option<&Self::Selection>,
-        event: &server::Event<Connection<'d, Self, E>>,
-    ) -> bool;
 
     fn wake(state: &mut Self::State, wake: schedule::Wake<crate::stream::Key>) -> bool;
 

@@ -2,7 +2,7 @@
 use core::marker;
 use std::borrow::BorrowMut;
 
-use o3::buffer::{resident, segments, write::{Slice, Stage}};
+use o3::buffer::{segments::Source, write::{Slice, Stage}};
 
 use crate::duplex;
 
@@ -10,53 +10,13 @@ const INPUT_FINISH_PENDING: u8 = 1;
 const INPUT_FINISH_HELD: u8 = 1 << 1;
 const INITIAL_ACTIVATION: u8 = 1 << 2;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 #[repr(u8)]
 enum Phase {
     Idle,
     Turn,
-    Wait,
-    Activate,
-    FinishOutput,
-    FinishSession,
-    QueuedWait,
-    QueuedActivate,
-    QueuedFinishOutput,
-    QueuedFinishSession,
+    Action(Staged),
     Finished,
-}
-
-impl Phase {
-    const fn action(self) -> Option<Staged> {
-        let (dir, resume) = match self {
-            Self::Wait => (duplex::Directive::Wait, Resume::Idle),
-            Self::Activate => (duplex::Directive::Activate, Resume::Idle),
-            Self::FinishOutput => (duplex::Directive::FinishOutput, Resume::Idle),
-            Self::FinishSession => (duplex::Directive::FinishSession, Resume::Idle),
-            Self::QueuedWait => (duplex::Directive::Wait, Resume::Turn),
-            Self::QueuedActivate => (duplex::Directive::Activate, Resume::Turn),
-            Self::QueuedFinishOutput => (duplex::Directive::FinishOutput, Resume::Turn),
-            Self::QueuedFinishSession => (duplex::Directive::FinishSession, Resume::Turn),
-            Self::Idle | Self::Turn | Self::Finished => return None,
-        };
-        Some(Staged {
-            directive: dir,
-            resume,
-        })
-    }
-
-    const fn from_action(dir: duplex::Directive, resume: Resume) -> Self {
-        match (dir, resume) {
-            (duplex::Directive::Wait, Resume::Idle) => Self::Wait,
-            (duplex::Directive::Activate, Resume::Idle) => Self::Activate,
-            (duplex::Directive::FinishOutput, Resume::Idle) => Self::FinishOutput,
-            (duplex::Directive::FinishSession, Resume::Idle) => Self::FinishSession,
-            (duplex::Directive::Wait, Resume::Turn) => Self::QueuedWait,
-            (duplex::Directive::Activate, Resume::Turn) => Self::QueuedActivate,
-            (duplex::Directive::FinishOutput, Resume::Turn) => Self::QueuedFinishOutput,
-            (duplex::Directive::FinishSession, Resume::Turn) => Self::QueuedFinishSession,
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -133,7 +93,7 @@ impl Next {
 /// Exact session owner with one mutually exclusive input/output slot.
 pub struct Machine<'d, D: duplex::Session<'d>> {
     /// Released before the session that produced it.
-    pending: Option<segments::Nonempty<resident::Shared<'d>>>,
+    pending: Source<'d>,
     session: D,
     phase: Phase,
     flags: u8,
@@ -164,10 +124,8 @@ pub enum Hold {
     Held,
 }
 impl<'d, D: duplex::Session<'d>> Input<'_, 'd, D> {
-    pub fn commit(self, input: segments::Shape<resident::Shared<'d>>) {
-        if let Some(input) = input.into_nonempty() {
-            self.0.pending = Some(input);
-        }
+    pub fn commit(self, input: Source<'d>) {
+        self.0.pending = input;
     }
 }
 /// Validated orderly-input finish bound to one machine borrow.
@@ -236,7 +194,7 @@ impl<'turn, 'out, 'd, D: duplex::Session<'d>, L>
 
 pub enum Payload<'turn, 'out, 'd, D: duplex::Session<'d>, L> {
     Present {
-        output: segments::Nonempty<resident::Shared<'d>>,
+        output: Source<'d>,
         permit: Permit<'turn, 'out, 'd, D, L, Present>,
     },
     Vacant(Permit<'turn, 'out, 'd, D, L, Vacant>),
@@ -267,7 +225,7 @@ impl<'d, D: duplex::Session<'d>, L: BorrowMut<usize>>
 {
     pub fn pending<R, E>(
         mut self,
-        remainder: segments::Nonempty<resident::Shared<'d>>,
+        remainder: Source<'d>,
         receipt: R,
     ) -> Transaction<R, E> {
         if !self.prefix.body().is_empty() {
@@ -275,14 +233,14 @@ impl<'d, D: duplex::Session<'d>, L: BorrowMut<usize>>
             drop(remainder);
             return Transaction::Violation(Violation::PrefixPending);
         }
-        self.machine.pending = Some(remainder);
+        self.machine.pending = remainder;
         Transaction::Pending { receipt }
     }
 
     pub fn returned<E>(
         self,
         error: E,
-        remainder: segments::Nonempty<resident::Shared<'d>>,
+        remainder: Source<'d>,
     ) -> E {
         drop(remainder);
         self.machine.terminate();
@@ -311,7 +269,7 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
     pub fn new(inner: D) -> Self {
         Self {
             session: inner,
-            pending: None,
+            pending: Source::EMPTY,
             phase: Phase::Turn,
             flags: INITIAL_ACTIVATION,
             output: Output::Open,
@@ -333,28 +291,21 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
         }
     }
 
-    pub const fn access(&self) -> Access<()> {
-        match (&self.pending, self.phase) {
-            (None, Phase::Idle | Phase::Turn) => Access::Vacant(()),
-            (None | Some(_), _) => Access::Blocked,
+    pub fn access(&self) -> Access<()> {
+        if self.pending.is_empty() && matches!(self.phase, Phase::Idle | Phase::Turn) {
+            Access::Vacant(())
+        } else {
+            Access::Blocked
         }
     }
 
-    pub const fn progress(&self) -> Progress {
-        if self.pending.is_some() || self.flags & INPUT_FINISH_PENDING != 0 {
+    pub fn progress(&self) -> Progress {
+        if !self.pending.is_empty() || self.flags & INPUT_FINISH_PENDING != 0 {
             return Progress::Turn;
         }
         match self.phase {
             Phase::Idle => Progress::Idle,
-            Phase::Turn
-            | Phase::Wait
-            | Phase::Activate
-            | Phase::FinishOutput
-            | Phase::FinishSession
-            | Phase::QueuedWait
-            | Phase::QueuedActivate
-            | Phase::QueuedFinishOutput
-            | Phase::QueuedFinishSession => Progress::Turn,
+            Phase::Turn | Phase::Action(_) => Progress::Turn,
             Phase::Finished => Progress::Finished,
         }
     }
@@ -371,7 +322,7 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
         let Some(staged) = self.advance(output.reborrow(), scratch) else {
             return core::ops::ControlFlow::Break(Ok(After::Idle));
         };
-        if self.pending.is_some() {
+        if !self.pending.is_empty() {
             self.terminate();
             return core::ops::ControlFlow::Break(Err(Violation::OutputAfterFinish));
         }
@@ -405,7 +356,7 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
             return Ok(None);
         };
         let written = prefix.body().len();
-        if matches!(self.output, Output::Finished) && (written != 0 || self.pending.is_some()) {
+        if matches!(self.output, Output::Finished) && (written != 0 || !self.pending.is_empty()) {
             self.terminate();
             return Err(Violation::OutputAfterFinish);
         }
@@ -416,22 +367,23 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
             (Output::Open, duplex::Directive::FinishSession) => End::FinishSession,
         };
         let next = Next::reduce(self.flags, self.output, staged);
-        let payload = match self.pending.take() {
-            Some(output) => Payload::Present {
-                output,
+        let payload = if self.pending.is_empty() {
+            Payload::Vacant(Permit {
+                machine: self,
+                prefix,
+                next,
+                mode: marker::PhantomData,
+            })
+        } else {
+            Payload::Present {
+                output: core::mem::take(&mut self.pending),
                 permit: Permit {
                     machine: self,
                     prefix,
                     next,
                     mode: marker::PhantomData,
                 },
-            },
-            None => Payload::Vacant(Permit {
-                machine: self,
-                prefix,
-                next,
-                mode: marker::PhantomData,
-            }),
+            }
         };
         Ok(Some(Emission { payload, end }))
     }
@@ -441,10 +393,10 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
         mut output: Slice<'_, &mut usize>,
         scratch: &mut Vec<u8>,
     ) -> Option<Staged> {
-        match self.phase.action() {
-            Some(staged) => Some(staged),
-            None => {
-                let pending = self.pending.is_some();
+        match self.phase {
+            Phase::Action(staged) => Some(staged),
+            Phase::Idle | Phase::Turn | Phase::Finished => {
+                let pending = !self.pending.is_empty();
                 let turn = matches!(self.phase, Phase::Turn);
                 let finish = self.flags & INPUT_FINISH_PENDING != 0;
                 if !pending && !turn && !finish {
@@ -456,9 +408,9 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
                 } else {
                     Resume::Idle
                 };
-                let action = if let Some(input) = self.pending.take() {
+                let action = if pending {
                     self.session.receive(
-                        input.into_shape(),
+                        core::mem::take(&mut self.pending),
                         output.reborrow(),
                         scratch,
                     )
@@ -469,10 +421,11 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
                     self.flags &= !INPUT_FINISH_PENDING;
                     self.session.finish(output.reborrow(), scratch)
                 };
-                let (output, dir) = action.into_parts();
-                self.pending = output.into_nonempty();
-                self.phase = Phase::from_action(dir, resume);
-                Some(Staged { directive: dir, resume })
+                let duplex::Action { output, directive } = action;
+                self.pending = output;
+                let staged = Staged { directive, resume };
+                self.phase = Phase::Action(staged);
+                Some(staged)
             }
         }
     }
@@ -489,7 +442,7 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
     }
 
     fn terminate(&mut self) {
-        self.pending = None;
+        self.pending = Source::EMPTY;
         self.phase = Phase::Finished;
         self.flags = 0;
         self.output = Output::Finished;
@@ -527,7 +480,7 @@ const _: () = {
     assert!(core::mem::align_of::<Output>() == core::mem::align_of::<u8>());
     assert!(
         core::mem::size_of::<Machine<'static, duplex::Never>>()
-            == core::mem::size_of::<Option<segments::Nonempty<resident::Shared<'static>>>>()
+            == core::mem::size_of::<Source<'static>>()
                 + core::mem::size_of::<usize>()
     );
     assert!(

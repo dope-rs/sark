@@ -4,6 +4,8 @@ use dope::core::driver;
 use dope::core::driver::route::Identity;
 use dope::manifold::network::listener::{conn, handler};
 use dope::manifold::network::wire;
+use dope::net::link::egress::data;
+use o3::buffer::{raw, segments};
 use sark_core::{
     life::mode,
     manifold::{schedule, server::timing},
@@ -15,7 +17,7 @@ use crate::{
         runtime::{
             self, Context,
             app::{App, Fault, State},
-            output::flush::{self, Payload, Progress},
+            output::flush::{self, Progress},
         },
         state,
     },
@@ -26,7 +28,8 @@ where
     A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
     W: wire::Spec + 'd,
     F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
-    B: Payload<'d>,
+    B: data::raw::Payload<'d>,
+    segments::Source<'d>: raw::Convert<B>,
 {
     const TIMING: handler::Timing;
 
@@ -34,14 +37,14 @@ where
         run: &mut App<'d, ID, A, W, F, B>,
         state: &mut State<'d, ID, A>,
         conn: &mut Context<'_, '_, 'd, ID, A, W, B>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 
     fn timeout(
         run: &mut App<'d, ID, A, W, F, B>,
         state: &mut State<'d, ID, A>,
         conn: &mut Context<'_, '_, 'd, ID, A, W, B>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d>;
 }
 
@@ -50,7 +53,8 @@ where
     A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
     W: wire::Spec + 'd,
     F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
-    B: Payload<'d>,
+    B: data::raw::Payload<'d>,
+    segments::Source<'d>: raw::Convert<B>,
 {
     const TIMING: handler::Timing = handler::Timing::disabled();
 
@@ -58,7 +62,7 @@ where
         run: &mut App<'d, ID, A, W, F, B>,
         state: &mut State<'d, ID, A>,
         conn: &mut Context<'_, '_, 'd, ID, A, W, B>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let owner = conn.id();
         let wake = conn.wake_target();
@@ -95,7 +99,7 @@ where
         _: &mut App<'d, ID, A, W, F, B>,
         _: &mut State<'d, ID, A>,
         _: &mut Context<'_, '_, 'd, ID, A, W, B>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         handler::Timeout::Discard
     }
@@ -106,7 +110,8 @@ where
     A: app::Timed<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
     W: wire::Spec + 'd,
     F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
-    B: Payload<'d>,
+    B: data::raw::Payload<'d>,
+    segments::Source<'d>: raw::Convert<B>,
 {
     const TIMING: handler::Timing = handler::Timing::managed();
 
@@ -114,7 +119,7 @@ where
         run: &mut App<'d, ID, A, W, F, B>,
         state: &mut State<'d, ID, A>,
         conn: &mut Context<'_, '_, 'd, ID, A, W, B>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         <timing::Off as Deadline<'d, ID, A, W, F, B>>::flush(run, state, conn, driver);
         if state.carrier.status().is_closing() {
@@ -143,7 +148,7 @@ where
         run: &mut App<'d, ID, A, W, F, B>,
         state: &mut State<'d, ID, A>,
         conn: &mut Context<'_, '_, 'd, ID, A, W, B>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         run.activate::<timing::Off>(state, conn, driver, schedule::Egress::Unchanged, None);
         if state.carrier.status().is_closing() {

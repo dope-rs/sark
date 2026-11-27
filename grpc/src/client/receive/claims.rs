@@ -1,5 +1,5 @@
 use o3::{
-    alloc, buffer,
+    alloc,
     depot::{
         arena::{slab, slab::key},
         capacity,
@@ -43,8 +43,8 @@ const _: () = assert!(
     core::mem::size_of::<Stream>() <= 2 * core::mem::size_of::<Option<key::Handle<EventTag>>>()
 );
 
-struct Event<C: buffer::raw::Segment> {
-    delivery: Delivery<receive::Response<C>>,
+struct Event<'d> {
+    delivery: Delivery<receive::Response<'d>>,
     next: Option<key::Handle<EventTag>>,
 }
 
@@ -93,15 +93,15 @@ impl Rejected {
     }
 }
 
-pub(super) struct Claims<C: buffer::raw::Segment> {
+pub(super) struct Claims<'d> {
     completions: slab::Store<Completion, receive::UnaryTag>,
-    ready: slab::Store<Delivery<receive::UnaryResult<C>>, ReadyTag>,
+    ready: slab::Store<Delivery<receive::UnaryResult<'d>>, ReadyTag>,
     streams: slab::Store<Stream, receive::StreamTag>,
-    events: slab::Store<Event<C>, EventTag>,
+    events: slab::Store<Event<'d>, EventTag>,
     pub(super) offset: usize,
 }
 
-impl<C: buffer::raw::Segment> Claims<C> {
+impl<'d> Claims<'d> {
     pub(super) fn try_new(
         unary: capacity::Count,
         ready: capacity::Count,
@@ -121,7 +121,7 @@ impl<C: buffer::raw::Segment> Claims<C> {
     pub(super) fn poll_unary(
         &mut self,
         key: receive::UnaryKey,
-    ) -> Result<receive::Progress<Delivery<receive::UnaryResult<C>>>, crate::Status> {
+    ) -> Result<receive::Progress<Delivery<receive::UnaryResult<'d>>>, crate::Status> {
         let claim = self
             .completions
             .try_entry(key.0)
@@ -173,7 +173,7 @@ impl<C: buffer::raw::Segment> Claims<C> {
     pub(super) fn poll_stream(
         &mut self,
         key: receive::StreamKey,
-    ) -> Result<receive::Progress<Delivery<receive::Response<C>>>, crate::Status> {
+    ) -> Result<receive::Progress<Delivery<receive::Response<'d>>>, crate::Status> {
         let Self {
             streams,
             events,
@@ -244,7 +244,7 @@ impl<C: buffer::raw::Segment> Claims<C> {
     pub(super) fn push_unary(
         &mut self,
         key: receive::UnaryKey,
-        value: Result<receive::UnaryResult<C>, crate::Status>,
+        value: Result<receive::UnaryResult<'d>, crate::Status>,
         charge: Option<budget::Charge>,
     ) -> Result<(), Rejected> {
         let claims = &mut self.completions;
@@ -271,7 +271,7 @@ impl<C: buffer::raw::Segment> Claims<C> {
     pub(super) fn push_event(
         &mut self,
         key: receive::StreamKey,
-        value: Result<receive::Response<C>, crate::Status>,
+        value: Result<receive::Response<'d>, crate::Status>,
         charge: Option<budget::Charge>,
     ) -> Result<(), Rejected> {
         let Self {

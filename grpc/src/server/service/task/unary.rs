@@ -1,6 +1,5 @@
 use dope::core::driver::schedule::clock::timer;
 use dope_fiber::abi;
-use o3::buffer::resident;
 
 use crate::server::service::handler::modes;
 
@@ -9,7 +8,7 @@ pub trait Handler {
     type Response;
     type Codec: for<'d> crate::Codec<
             Encode = Self::Response,
-            Owned<resident::Shared<'d>> = Self::Request<'d>,
+            Owned<'d> = Self::Request<'d>,
         > + Default;
     type Task<'life, 'd>: abi::Fiber<'d, Output = modes::Response<Self::Response>> + 'life
     where

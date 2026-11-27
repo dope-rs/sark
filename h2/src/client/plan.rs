@@ -50,14 +50,16 @@ impl<F> From<config::Validated<ClientRole>> for Plan<F> {
 }
 
 impl<F: rules::Policy> Plan<F> {
-    pub fn open<C: session::Storage>(self) -> Result<machine::Connection<ClientRole, F, C>, conn::Build> {
+    pub fn open<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>>(
+        self,
+    ) -> Result<machine::Connection<'d, ClientRole, F, C>, conn::Build> {
         machine::Connection::from_plan(self.config)
     }
 
-    pub fn open_seeded<C: session::Storage>(
+    pub fn open_seeded<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>>(
         self,
         seed: &random::Seed,
-    ) -> Result<machine::Connection<ClientRole, F, C>, conn::Build> {
+    ) -> Result<machine::Connection<'d, ClientRole, F, C>, conn::Build> {
         machine::Connection::from_seed(self.config, hash::Seed::new(seed))
     }
 }

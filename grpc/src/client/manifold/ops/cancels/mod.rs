@@ -116,7 +116,7 @@ impl<'d> Call<'d> {
 
     pub(in crate::client::manifold) fn cancel<R: receive::policies::Policy>(
         self,
-        session: &mut session::Session<'d, resident::Shared<'d>>,
+        session: &mut session::Session<'d, 'd, resident::Shared<'d>>,
         done: &R,
     ) {
         let state = &mut session.state;

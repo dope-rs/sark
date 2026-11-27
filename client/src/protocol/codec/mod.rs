@@ -50,12 +50,9 @@ impl<S: buffer::raw::Source> Storage<S> {
 }
 
 impl codec::Codec for Codec {
-    type Head<'input, 'd, R: buffer::Cursor> = ()
-    where
-        R: 'input,
-        'd: 'input;
-    type Error = crate::protocol::Error;
     type Staging = Buffered;
+    type State<'d> = State<'d>;
+    type Storage<S> = Storage<S>;
 
     fn staging(&self) -> Result<staging::Plan, staging::Error> {
         staging::Plan::new(
@@ -63,11 +60,6 @@ impl codec::Codec for Codec {
             self.limits.head_bytes().max(output::DATA_LIMIT),
         )
     }
-}
-
-impl codec::Stateful for Codec {
-    type State<'d> = State<'d>;
-    type Storage<S> = Storage<S>;
 
     fn state<'d>(&self, budget: resident::Budget<'d>) -> State<'d> {
         State::new(budget)

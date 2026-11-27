@@ -15,23 +15,21 @@ use dope::manifold::network::connection::pool::recv::input;
 use dope::net::tcp;
 use dope::runtime::random::HashState;
 use sark_core::{
-    decode::request,
     life::{mode, session},
-    manifold::task::app::Runtime,
 };
 
 use crate::{
     conn::config,
     server::{
-        self, Target,
+        self,
         runtime::{Plan, app::App, startup::Failure},
-        task::{service, works},
+        task::service,
     },
 };
 
 type Bound<'watch, 'w, 'd, ID, R, W, M, D, P, A = service::Native<R>> =
     listener::Listener<
-        'watch, 'w, 'd, ID, App<'d, ID, A, W, P, o3::buffer::resident::Shared<'d>, (R, M, D)>,
+        'watch, 'w, 'd, ID, App<'d, ID, A, W, P, o3::buffer::segments::Source<'d>, (R, M, D)>,
         env::Bundle<tcp::Tcp, W, timing::Throughput>,
     >;
 
@@ -108,20 +106,19 @@ where
         self,
         router: R,
         watch: &'watch listener::Watch<'d>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<
         Bound<'watch, 'w, 'd, ID, R, W, M, D, P, A>,
         manifold::BuildError<Failure<Infallible>>,
     >
     where
-        R: Runtime<'d, Target = Target<'d, ID>>,
-        <R::Head as request::Head<'d>>::Start: works::Family,
+        R: crate::server::task::Application<'d, ID>,
         A: service::Select<'d, R>,
         D: crate::server::task::timers::Policy<'d>,
-        App<'d, ID, A, W, P, o3::buffer::resident::Shared<'d>, (R, M, D)>: handler::Application<
-                'd, ID, Wire = W, Input = receive::Scoped<true>,
+        App<'d, ID, A, W, P, o3::buffer::segments::Source<'d>, (R, M, D)>: handler::Application<
+                'w, 'd, ID, Wire = W, Input = receive::Scoped<true>,
                 Egress = E, EgressTag = K, EgressMode = X,
-            > + handler::Runtime<'w, 'd, ID>,
+            >,
     {
         let (limits, resident, machine, retention, service, deadlines) = self.protocol;
         let app = App::try_task(
@@ -178,7 +175,7 @@ impl<ID: Identity, M, P> Tasks<ID, M, P> {
         self,
         wire: B,
         hash: HashState<'d>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Prepared<'w, 'd, ID, W, B, E, K, X, M, P>, creation::Error>
     where
         ID: 'd,

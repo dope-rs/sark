@@ -12,7 +12,6 @@ use dope_quic::{
     stream::Recv,
     wire::stream::Id,
 };
-use o3::buffer::resident;
 use sark_http::field::metadata::section::{self, rules, state::Selected};
 
 use crate::{conn::event, frame};
@@ -63,7 +62,7 @@ pub enum Credit {
 }
 
 fn close_connection_scoped<'d, const ID: u8, B: Recv, const RECONCILE: bool>(
-    quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+    quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
     code: frame::ErrorCode,
 ) {
     quic.lifecycle()
@@ -164,7 +163,7 @@ impl<'conn> Notification<'conn> {
     >(
         self,
         session: &mut Session<'d, P>,
-        quic: &mut scope::Access<'conn, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'conn, 'd, ID, B, RECONCILE>,
     ) -> Result<BoundNote<'conn>, Error> {
         let owner = session.bind_scope(quic)?.owner();
         let handle = match (self.key, self.event) {
@@ -305,9 +304,7 @@ pub enum Diagnostic<'a> {
 pub enum Phase {
     Missing,
     Reserved,
-    Pending,
-    Building,
-    Deferred,
+    Incoming,
     Responding,
     Duplex,
     Active,

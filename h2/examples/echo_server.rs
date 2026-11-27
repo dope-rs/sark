@@ -25,11 +25,12 @@ use dope::manifold::network::{listener, wire};
 use dope::manifold::network::listener::config;
 use dope::net::tcp;
 use dope::manifold::network::wire::domain;
-use dope::runtime::{executor, process, shutdown};
-use dope::runtime::executor::{Build as _, session};
-use dope::runtime::executor::session::Completion;
+use dope::core::executor;
+use dope::runtime::process;
+use dope::core::executor::{Build as _, session};
+use dope::core::executor::session::Completion;
 use dope::runtime::random::HashState;
-use dope::runtime::topology::lending;
+use dope::core::topology::lending;
 use dope::runtime::process::Context;
 use sark_h2::server::{Config, ConfigError, runtime, service::{self, Handler, Request, Route}};
 use sark_http::{
@@ -67,7 +68,7 @@ type Failure = BranchError<Admission, Execution>;
 fn serve<'run>(
     bind: SocketAddr,
     context: Context<'run>,
-) -> Result<shutdown::Requested<process::Shutdown<'run>>, Failure> {
+) -> Result<dope::core::executor::Requested<process::Shutdown<'run>>, Failure> {
     let plan = runtime::Plan::new(
         config::Prepared {
             bind,
@@ -149,7 +150,7 @@ struct Run<'r> {
 impl<'r, Q: executor::Startup> executor::Op<(), Q> for Run<'r> {
     type Output = lending::Result<
         'r, manifold::BuildError<sark_h2::conn::config::Error>,
-        Result<shutdown::Requested<Q>, listener::ExecutionError>,
+        Result<executor::Requested<Q>, listener::ExecutionError>, Q::Error,
     >;
 
     fn run<'i, 'life, 'p, 'd>(
@@ -206,7 +207,7 @@ fn run() -> io::Result<ExitCode> {
         }
     };
     let runtime =
-        match process::Layout::pinned(cpus.take(1)).and_then(|layout| layout.try_assign([bind])) {
+        match process::Process::pinned(cpus.take(1)) {
             Ok(runtime) => runtime,
             Err(error) => {
                 write(format_args!("echo_server: process creation: {error:?}"))?;
@@ -214,12 +215,13 @@ fn run() -> io::Result<ExitCode> {
             }
         };
     let mut signal = std::mem::MaybeUninit::uninit();
-    match runtime.run(dope::core::o3::mem::slot::Vacant::new(&mut signal), serve) {
+    match runtime.run(dope::core::o3::mem::slot::Vacant::new(&mut signal), [bind], serve) {
         Ok(()) => Ok(ExitCode::SUCCESS),
-        Err(error) => error.fold(Ok(ExitCode::FAILURE), |status, fault| {
-            let status = status?;
-            write(format_args!("echo_server: process: {fault:?}"))?;
-            Ok(status)
-        }),
+        Err(error) => {
+            for fault in error.faults() {
+                write(format_args!("echo_server: process: {fault:?}"))?;
+            }
+            Ok(ExitCode::FAILURE)
+        }
     }
 }

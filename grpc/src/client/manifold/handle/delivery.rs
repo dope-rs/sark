@@ -1,7 +1,6 @@
 use std::ops;
 
-use dope::{core::driver::schedule::ready, runtime::client};
-use o3::buffer::resident;
+use dope::{core::driver::schedule::ready, core::client};
 
 use crate::{client::receive, message};
 
@@ -47,21 +46,20 @@ impl<P: ?Sized, T> ops::Deref for Delivery<'_, '_, P, T> {
 }
 
 impl<'app, 'd: 'app, P: ?Sized + 'app>
-    Delivery<'app, 'd, P, receive::UnaryResult<resident::Shared<'d>>>
+    Delivery<'app, 'd, P, receive::UnaryResult<'d>>
 {
     pub fn into_payload(
         self,
-    ) -> Result<Delivery<'app, 'd, P, message::Payload<resident::Shared<'d>>>, crate::Status> {
+    ) -> Result<Delivery<'app, 'd, P, o3::buffer::segments::Source<'d>>, crate::Status> {
         let value = self.value.into_payload()?;
         Ok(Delivery { value, fence: self.fence })
     }
 }
 
 impl<'app, 'd: 'app, P: ?Sized + 'app> receive::Unary
-    for Delivery<'app, 'd, P, receive::UnaryResult<resident::Shared<'d>>>
+    for Delivery<'app, 'd, P, receive::UnaryResult<'d>>
 {
-    type Storage = resident::Shared<'d>;
-    type Decoded<D: crate::Codec> = Delivery<'app, 'd, P, D::Owned<Self::Storage>>;
+    type Decoded<D: crate::Codec> = Delivery<'app, 'd, P, D::Owned<'d>>;
 
     fn into_decoded<D: crate::Codec>(
         self,
@@ -73,11 +71,10 @@ impl<'app, 'd: 'app, P: ?Sized + 'app> receive::Unary
 }
 
 impl<'app, 'd: 'app, P: ?Sized + 'app> receive::Event
-    for Delivery<'app, 'd, P, receive::Response<resident::Shared<'d>>>
+    for Delivery<'app, 'd, P, receive::Response<'d>>
 {
-    type Storage = resident::Shared<'d>;
     type Decoded<D: crate::Codec> =
-        Delivery<'app, 'd, P, receive::Decoded<D::Owned<Self::Storage>>>;
+        Delivery<'app, 'd, P, receive::Decoded<D::Owned<'d>>>;
 
     fn into_decoded<D: crate::Codec>(
         self,
@@ -96,32 +93,32 @@ const _: () = {
             == mem::size_of::<ready::Target<'static>>()
     );
     assert!(
-        mem::size_of::<Delivery<'static, 'static, str, message::Frame<resident::Shared<'static>>>>(
+        mem::size_of::<Delivery<'static, 'static, str, message::Frame<'static>>>(
         ) == mem::size_of::<(
-            message::Frame<resident::Shared<'static>>,
+            message::Frame<'static>,
             ready::Target<'static>
         )>()
     );
     assert!(
-        mem::align_of::<Delivery<'static, 'static, str, message::Frame<resident::Shared<'static>>>>(
+        mem::align_of::<Delivery<'static, 'static, str, message::Frame<'static>>>(
         ) == mem::align_of::<(
-            message::Frame<resident::Shared<'static>>,
+            message::Frame<'static>,
             ready::Target<'static>
         )>()
     );
     assert!(
         mem::size_of::<
-            Option<Delivery<'static, 'static, str, message::Frame<resident::Shared<'static>>>>,
+            Option<Delivery<'static, 'static, str, message::Frame<'static>>>,
         >() == mem::size_of::<
-            Delivery<'static, 'static, str, message::Frame<resident::Shared<'static>>>,
+            Delivery<'static, 'static, str, message::Frame<'static>>,
         >()
     );
     assert!(
         mem::size_of::<
             Result<
-                Delivery<'static, 'static, str, message::Frame<resident::Shared<'static>>>,
+                Delivery<'static, 'static, str, message::Frame<'static>>,
                 crate::Status,
             >,
-        >() == mem::size_of::<Result<message::Frame<resident::Shared<'static>>, crate::Status>>()
+        >() == mem::size_of::<Result<message::Frame<'static>, crate::Status>>()
     );
 };

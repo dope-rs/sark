@@ -17,17 +17,26 @@ impl parse::Parse for Args {
             if !input.is_empty() {
                 return Err(input.error("unexpected handler argument after impl target"));
             }
-            return Ok(Self { request: None, target: Some(target) });
+            return Ok(Self {
+                request: None,
+                target: Some(target),
+            });
         }
         let name: syn::Ident = input.parse()?;
         if name != "request" {
-            return Err(syn::Error::new(name.span(), "expected `request = Type` or `impl Type`"));
+            return Err(syn::Error::new(
+                name.span(),
+                "expected `request = Type` or `impl Type`",
+            ));
         }
         input.parse::<syn::Token![=]>()?;
         let request = input.parse()?;
         if !input.is_empty() {
             return Err(input.error("unexpected handler argument"));
         }
-        Ok(Self { request: Some(request), target: None })
+        Ok(Self {
+            request: Some(request),
+            target: None,
+        })
     }
 }

@@ -1,9 +1,6 @@
 use std::process::{ExitCode, Termination};
 
-use cartel_redis::{
-    api::{Client, Storage},
-    value::source::Scored as _,
-};
+use cartel_redis::{client::Redis, value::list::pair::ScoredBulks};
 use o3::buffer::write::Sink;
 use sark::http::request::Bytes;
 use sark_http::payload::response::{exact::Overflow, status::Code};
@@ -68,20 +65,19 @@ impl<T: TryEncode> Reply<T> {
     }
 }
 
-type Failure<'region, C> =
-    store::Failure<<C as Storage>::Error, <C as Storage>::Scored, Bytes<'region>>;
+type Failure<'region, 's, 'app, 'd> = store::Failure<'s, 'app, 'd, Bytes<'region>>;
 
 #[sark_json::json(try_encode)]
-struct Problem<'region, C: Storage> {
+struct Problem<'region, 's, 'app, 'd> {
     #[field(nested)]
-    error: Failure<'region, C>,
+    error: Failure<'region, 's, 'app, 'd>,
     added: Option<u64>,
 }
 
-type Error<'region, C> = Reply<Problem<'region, C>>;
+type Error<'region, 's, 'app, 'd> = Reply<Problem<'region, 's, 'app, 'd>>;
 
-impl<'region, C: Storage> Error<'region, C> {
-    fn new(error: Failure<'region, C>, added: Option<u64>) -> Self {
+impl<'region, 's, 'app, 'd> Error<'region, 's, 'app, 'd> {
+    fn new(error: Failure<'region, 's, 'app, 'd>, added: Option<u64>) -> Self {
         Self {
             status: error.status(),
             body: Line(Problem { error, added }),
@@ -89,8 +85,8 @@ impl<'region, C: Storage> Error<'region, C> {
     }
 }
 
-impl<'region, C: Storage> From<Failure<'region, C>> for Error<'region, C> {
-    fn from(error: Failure<'region, C>) -> Self {
+impl<'region, 's, 'app, 'd> From<Failure<'region, 's, 'app, 'd>> for Error<'region, 's, 'app, 'd> {
+    fn from(error: Failure<'region, 's, 'app, 'd>) -> Self {
         Self::new(error, None)
     }
 }
@@ -116,9 +112,7 @@ struct Rank {
 }
 
 #[sark::handler]
-async fn post_score<C>(request: Submit, redis: &C) -> Result<Reply<Added>, Error<'_, C>>
-where
-    C: Client<'_, REDIS_CONNECTOR_ID>,
+async fn post_score<'app, 's: 'app, 'd: 's, B: ?Sized>(request: Submit, redis: &Redis<'app, 's, 'd, B, REDIS_CONNECTOR_ID>) -> Result<Reply<Added>, Error<'d, 's, 'app, 'd>>
 {
     let user = sark_json::Text::try_new(request.user).map_err(store::Failure::utf8)?;
     if user.is_empty() {
@@ -143,13 +137,11 @@ where
         }
     };
     let added = redis
-        .sorted_sets()
-        .add(BOARD_KEY, score, user.as_slice())
+        .float::<u64, false>(b"ZADD", BOARD_KEY, score, user.as_slice())
         .await
         .map_err(store::Failure::Reply)?;
     let total = redis
-        .sorted_sets()
-        .len(BOARD_KEY)
+        .command::<u64, _>(&[b"ZCARD", BOARD_KEY])
         .await
         .map_err(|error| Error::new(store::Failure::Reply(error), Some(added)))?;
     Ok(Reply::ok(Added {
@@ -160,9 +152,7 @@ where
 }
 
 #[sark::handler]
-async fn get_top<C>(request: Top, redis: &C) -> Result<Reply<Scores<C::Text>>, Error<'_, C>>
-where
-    C: Client<'_, REDIS_CONNECTOR_ID>,
+async fn get_top<'app, 's: 'app, 'd: 's, B: ?Sized>(request: Top, redis: &Redis<'app, 's, 'd, B, REDIS_CONNECTOR_ID>) -> Result<Reply<Scores<'s, 'app, 'd>>, Error<'d, 's, 'app, 'd>>
 {
     let value = sark_json::Text::try_new(request.n).map_err(store::Failure::utf8)?;
     let count = value
@@ -176,8 +166,7 @@ where
         .saturating_sub(1)
         .clamp(0, i64::from(store::FRAME_VALUES));
     let rows = redis
-        .sorted_sets()
-        .rev_range(BOARD_KEY, 0, stop)
+        .range::<ScoredBulks<'s, 'app, 'd>, _>(b"ZREVRANGE", &[b"WITHSCORES"], BOARD_KEY, 0, stop)
         .await
         .map_err(store::Failure::Reply)?;
     Ok(Reply::ok(Scores(
@@ -186,30 +175,26 @@ where
 }
 
 #[sark::handler]
-async fn get_rank<C>(request: Rank, redis: &C) -> Result<Reply<Position<'_>>, Error<'_, C>>
-where
-    C: Client<'_, REDIS_CONNECTOR_ID>,
+async fn get_rank<'app, 's: 'app, 'd: 's, B: ?Sized>(request: Rank, redis: &Redis<'app, 's, 'd, B, REDIS_CONNECTOR_ID>) -> Result<Reply<Position<'d>>, Error<'d, 's, 'app, 'd>>
 {
     let user = sark_json::Text::try_new(request.user).map_err(store::Failure::utf8)?;
     if user.is_empty() {
         return Err(store::Failure::EmptyUser.into());
     }
-    let sets = redis.sorted_sets();
-    let rank = sets
-        .reverse_rank(BOARD_KEY, user.as_slice())
+    let rank = redis
+        .command::<Option<u64>, _>(&[b"ZREVRANK", BOARD_KEY, user.as_slice()])
         .await
         .map_err(store::Failure::Reply)?
         .ok_or(store::Failure::Missing)?;
     let score = redis
-        .sorted_sets()
-        .score(BOARD_KEY, user.as_slice())
+        .command::<Option<f64>, _>(&[b"ZSCORE", BOARD_KEY, user.as_slice()])
         .await
         .map_err(store::Failure::Reply)?;
     Ok(Reply::ok(Position { user, rank, score }))
 }
 
 sark::define_route! {
-    App<C>: C where C: Client<'_, REDIS_CONNECTOR_ID> => {
+    App<'app, 's: 'app, 'd: 's, B: ?Sized>: Redis<'app, 's, 'd, B, REDIS_CONNECTOR_ID> => {
         POST "/score" => request(query) async(capacity = MAX_CONNECTIONS, body = discarded) post_score,
         GET "/top" => request(query) async(capacity = MAX_CONNECTIONS, body = discarded) get_top,
         GET "/rank/:user" => request(path) async(capacity = MAX_CONNECTIONS, body = discarded) get_rank,

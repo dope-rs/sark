@@ -179,8 +179,8 @@ impl sark_core::manifold::Route<()> for Head {
 }
 
 pub fn retained<'d>(
-    source: o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>,
-) -> sark_core::body::Body<o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>> {
+    source: o3::buffer::segments::Source<'d>,
+) -> sark_core::body::Body<o3::buffer::segments::Source<'d>> {
     use sark_core::body::admit::{Length, Plan, Retention};
     let len = source.len();
     Plan::new(Retention::Retained, len, Length::Known(len))

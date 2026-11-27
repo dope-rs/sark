@@ -1,6 +1,6 @@
 //! Response detach ownership, failure, and allocation contracts.
 
-use dope::runtime::executor::drive;
+use dope::core::executor::drive;
 use dope_fiber::{BlockOn, abi::Fiber};
 use dope_test::alloc::Tracker;
 use sark_client::{protocol::codec::output, reply};

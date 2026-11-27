@@ -1,4 +1,4 @@
-use o3::buffer::{resident, segments::Shape, write::Slice};
+use o3::buffer::{segments, write::Slice};
 use std::{cell::Cell, marker::PhantomData};
 
 use sark_core::duplex;
@@ -41,7 +41,7 @@ pub struct Session<'a> {
 impl<'d> duplex::Session<'d> for Session<'_> {
     fn receive(
         &mut self,
-        _: Shape<resident::Shared<'d>>,
+        _: segments::Source<'d>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {

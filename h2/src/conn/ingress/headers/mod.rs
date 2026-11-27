@@ -132,11 +132,11 @@ impl<P: rules::Policy> Blocks<P> {
         Ok(used + incoming)
     }
 
-    pub(crate) fn begin<C: session::Storage, A: rules::Push>(
+    pub(crate) fn begin<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>, A: rules::Push>(
         &mut self,
         kind: Option<rules::Kind>,
         head: Pending,
-        input: &mut header::Input<'_, '_, C>,
+        input: &mut header::Input<'_, '_, 'd, C>,
         part: Fragment,
     ) -> Result<(), conn::Error> {
         self.start_mode(kind, head)?;
@@ -204,9 +204,9 @@ impl<P: rules::Policy> Blocks<P> {
         })
     }
 
-    pub(crate) fn discard<C: session::Storage>(
+    pub(crate) fn discard<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>>(
         &mut self,
-        input: &mut header::Input<'_, '_, C>,
+        input: &mut header::Input<'_, '_, 'd, C>,
         part: Fragment,
     ) -> Result<(), conn::Error> {
         let total = part.total;
@@ -233,12 +233,12 @@ impl<P: rules::Policy> Blocks<P> {
         input.consume(total)
     }
 
-    pub(crate) fn prepare<'a, C: session::Storage, A: rules::Push, E: event::Evidence>(
+    pub(crate) fn prepare<'a, 'd, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>, A: rules::Push, E: event::Evidence>(
         &mut self,
-        input: &'a mut header::Input<'_, '_, C>,
-        events: &'a mut events::Events<Selected<P>, P::Block, C, E>,
+        input: &'a mut header::Input<'_, '_, 'd, C>,
+        events: &'a mut events::Events<'d, Selected<P>, P::Block, E>,
         part: Fragment,
-    ) -> Result<header::Prepared<'a, P, C, E>, conn::Error> {
+    ) -> Result<header::Prepared<'a, 'd, P, C, E>, conn::Error> {
         let total = part.total;
         let event = events.vacant()?;
         let out = self.decode_all::<C, A>(input, part)?;
@@ -251,9 +251,9 @@ impl<P: rules::Policy> Blocks<P> {
         ))
     }
 
-    pub(crate) fn feed_range<C: session::Storage, A: rules::Push>(
+    pub(crate) fn feed_range<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>, A: rules::Push>(
         &mut self,
-        input: &input::FrameInput<C>,
+        input: &input::FrameInput<'d, C>,
         range: ops::Range<usize>,
     ) -> Result<(), conn::Error> {
         let len = range.len();
@@ -291,13 +291,13 @@ impl<P: rules::Policy> Blocks<P> {
         self.feed_parts::<A>(part.len(), [part])
     }
 
-    pub(crate) fn resume<'a, C: session::Storage, A: rules::Push, E: event::Evidence>(
+    pub(crate) fn resume<'a, 'd, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>, A: rules::Push, E: event::Evidence>(
         &mut self,
-        input: &'a mut input::FrameInput<C>,
-        events: &'a mut events::Events<Selected<P>, P::Block, C, E>,
+        input: &'a mut input::FrameInput<'d, C>,
+        events: &'a mut events::Events<'d, Selected<P>, P::Block, E>,
         range: ops::Range<usize>,
         total: usize,
-    ) -> Result<header::Prepared<'a, P, C, E>, conn::Error> {
+    ) -> Result<header::Prepared<'a, 'd, P, C, E>, conn::Error> {
         let event = events.vacant()?;
         self.feed_range::<C, A>(input, range)?;
         let out = self.decoder.map_active(|active| match active.source {
@@ -329,9 +329,9 @@ impl<P: rules::Policy> Blocks<P> {
         ))
     }
 
-    pub(crate) fn finish_drop<C: session::Storage, A: rules::Push>(
+    pub(crate) fn finish_drop<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>, A: rules::Push>(
         &mut self,
-        input: &mut input::FrameInput<C>,
+        input: &mut input::FrameInput<'d, C>,
         range: ops::Range<usize>,
         total: usize,
     ) -> Result<(), conn::Error> {
@@ -379,9 +379,9 @@ impl<P: rules::Policy> Blocks<P> {
         Ok(&mut self.decoder.try_mut()?.pending)
     }
 
-    fn decode_all<C: session::Storage, A: rules::Push>(
+    fn decode_all<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>, A: rules::Push>(
         &mut self,
-        input: &header::Input<'_, '_, C>,
+        input: &header::Input<'_, '_, 'd, C>,
         part: Fragment,
     ) -> Result<output::Decoded<P>, conn::Error> {
         Self::admit(0, part.len, self.header_cap)?;

@@ -1,11 +1,10 @@
 use std::convert;
 
 use o3::{
-    buffer::{self, hold, pool, pool::owners, resident, segments, storage},
+    buffer::{hold, pool, pool::owners, segments},
     mem,
 };
 use sark_core::{
-    life::session,
     manifold::stream::{Boundary, Payload, Section},
 };
 use sark_http::field::metadata::{
@@ -39,9 +38,9 @@ const _: () = assert!(size_of::<Option<Rejected>>() == 3);
 
 #[derive(Debug)]
 pub enum Event<
+    'd,
     S = Selected<rules::RetainRaw>,
     B = packed::Decoded,
-    C: session::Storage = storage::Shared,
     E: Evidence = Retirement,
 > {
     PrefaceComplete,
@@ -54,7 +53,7 @@ pub enum Event<
     GoAway {
         last_stream_id: stream::Id,
         error: numbers::ErrorCode,
-        debug: DataPayload<C>,
+        debug: DataPayload<'d>,
     },
     Headers {
         stream_id: stream::Key,
@@ -64,7 +63,7 @@ pub enum Event<
     },
     Data {
         stream_id: stream::Key,
-        data: DataPayload<C>,
+        data: DataPayload<'d>,
         boundary: Boundary,
     },
     StreamReset {
@@ -89,12 +88,12 @@ pub enum Event<
 }
 
 #[must_use = "the returned write owns bytes removed from the connection"]
-pub enum Write<E = Retirement, C: session::Storage = storage::Shared> {
+pub enum Write<'d, E = Retirement> {
     Buffered(usize),
     Owned {
         stream_id: stream::Key,
         prefix_len: usize,
-        body: C,
+        body: segments::Source<'d>,
     },
     Split {
         /// Canonical ownership charge minted by the H2 ledger at the exact
@@ -102,7 +101,7 @@ pub enum Write<E = Retirement, C: session::Storage = storage::Shared> {
         #[doc(hidden)]
         write: E,
         prefix_len: usize,
-        body: C,
+        body: segments::Source<'d>,
     },
 }
 
@@ -149,34 +148,31 @@ impl Evidence for Ignore {
     }
 }
 
-pub trait Receipt<C: session::Storage>: Sized {
-    fn new(stream: stream::Key, bytes: usize, body: &C) -> Self;
+pub trait Receipt: Sized {
+    fn new(stream: stream::Key, bytes: usize, body: &segments::Source<'_>) -> Self;
 }
 
-impl<C: session::Storage> Receipt<C> for () {
-    fn new(_: stream::Key, _: usize, _: &C) {}
+impl Receipt for () {
+    fn new(_: stream::Key, _: usize, _: &segments::Source<'_>) {}
 }
 
-impl<C: session::Storage> Receipt<C> for (stream::Key, usize) {
-    fn new(stream: stream::Key, bytes: usize, _: &C) -> Self {
+impl Receipt for (stream::Key, usize) {
+    fn new(stream: stream::Key, bytes: usize, _: &segments::Source<'_>) -> Self {
         (stream, bytes)
     }
 }
 
-impl<C: session::Storage> Receipt<C> for Retirement {
-    fn new(stream: stream::Key, _: usize, body: &C) -> Self {
+impl Receipt for Retirement {
+    fn new(stream: stream::Key, _: usize, body: &segments::Source<'_>) -> Self {
         Self::from_body(stream, body)
     }
 }
 
 impl Retirement {
-    pub(crate) fn from_body<C: session::Storage>(stream: stream::Key, body: &C) -> Self {
+    pub(crate) fn from_body(stream: stream::Key, body: &segments::Source<'_>) -> Self {
         Self {
             stream_id: stream,
-            charge: hold::Charge::from_owner(
-                body.as_ref().len(),
-                buffer::Residency::resident(body),
-            ),
+            charge: hold::Charge::from(body),
         }
     }
 }
@@ -187,15 +183,15 @@ const _: () = {
 };
 
 #[derive(Debug)]
-pub struct DataPayload<C: session::Storage = storage::Shared> {
-    segments: segments::Chain<C>,
+pub struct DataPayload<'d> {
+    segments: segments::Source<'d>,
     permit: pool::Span<owners::Plain<pool::Width<1>>, pool::Owned, pool::Frozen>,
 }
 
-impl<C: session::Storage> DataPayload<C> {
+impl<'d> DataPayload<'d> {
     #[doc(hidden)]
     pub fn new(
-        segments: segments::Chain<C>,
+        segments: segments::Source<'d>,
         permit: pool::Span<owners::Plain<pool::Width<1>>, pool::Owned, pool::Frozen>,
     ) -> Self {
         Self { segments, permit }
@@ -217,40 +213,22 @@ impl<C: session::Storage> DataPayload<C> {
         self.segments.contiguous()
     }
 
-    pub fn segments(&self) -> segments::Iter<'_, C> {
+    pub fn segments(&self) -> impl Iterator<Item = &[u8]> + core::iter::FusedIterator {
         self.segments.segments()
     }
 
-    /// Visits every retained segment as bytes, in order.
-    pub fn for_each(&self, mut visit: impl FnMut(&[u8])) {
-        for part in self.segments.segments() {
-            visit(part.as_ref());
-        }
-    }
-
     /// Moves DATA into its body, preserving both owners and the permit on rejection.
-    pub(crate) fn try_append(
+    pub fn try_append(
         mut self,
-        target: &mut Option<segments::Chain<C>>,
+        target: &mut segments::Source<'d>,
     ) -> Result<(), mem::Rejected<Self, segments::Error>> {
-        if self.is_empty() {
-            self.discard();
-            return Ok(());
-        }
-        match target {
-            Some(target) => {
-                if let Err(error) = target.try_append(&mut self.segments) {
-                    return Err(mem::Rejected::new(self, error));
-                }
-                self.discard();
+        match target.try_join(&mut self.segments) {
+            Ok(()) => {
+                drop(self);
+                Ok(())
             }
-            None => {
-                let Self { segments, permit } = self;
-                *target = Some(segments);
-                drop(permit);
-            }
+            Err(error) => Err(mem::Rejected::new(self, error)),
         }
-        Ok(())
     }
 
     /// Releases the retained segments before returning the pool permit.
@@ -259,17 +237,17 @@ impl<C: session::Storage> DataPayload<C> {
     }
 }
 
-impl<C: session::Storage> Payload<C> for DataPayload<C> {
+impl<'d> Payload<'d> for DataPayload<'d> {
     type Permit = Permit;
 
-    fn into_parts(self) -> (segments::Chain<C>, Self::Permit) {
+    fn into_parts(self) -> (segments::Source<'d>, Self::Permit) {
         (self.segments, self.permit)
     }
 }
 
-impl<'d> From<DataPayload<resident::Shared<'d>>> for segments::Shape<resident::Shared<'d>> {
-    fn from(data: DataPayload<resident::Shared<'d>>) -> Self {
+impl<'d> From<DataPayload<'d>> for segments::Source<'d> {
+    fn from(data: DataPayload<'d>) -> Self {
         let (segments, _) = data.into_parts();
-        segments.into_shape()
+        segments
     }
 }

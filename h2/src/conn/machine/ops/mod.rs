@@ -44,34 +44,32 @@ const _: () = {
 };
 
 #[repr(transparent)]
-pub struct Flow<
-    'a,
+pub struct Flow<'a, 'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage = storage::Shared,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
-    pub(in crate::conn::machine) conn: &'a mut machine::Connection<R, F, C, A, E>,
+    pub(in crate::conn::machine) conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
 }
 
 #[repr(transparent)]
-pub struct Transfer<
-    'a,
+pub struct Transfer<'a, 'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage = storage::Shared,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
-    pub(in crate::conn::machine) conn: &'a mut machine::Connection<R, F, C, A, E>,
+    pub(in crate::conn::machine) conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
 }
 
-impl<R, F, C, A, E> Flow<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> Flow<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -80,15 +78,15 @@ where
     }
 }
 
-impl<'a, R, F, C, A, E> Transfer<'a, R, F, C, A, E>
+impl<'d, 'a, R, F, C, A, E> Transfer<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + 'a,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> + 'a,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub(in crate::conn::machine) fn new(conn: &'a mut machine::Connection<R, F, C, A, E>) -> Self {
+    pub(in crate::conn::machine) fn new(conn: &'a mut machine::Connection<'d, R, F, C, A, E>) -> Self {
         Self { conn }
     }
 
@@ -127,7 +125,7 @@ where
 
     pub(crate) fn bind_link<const PREFIX: usize>(
         self,
-    ) -> Result<Option<Bound<'a, R, C, PREFIX>>, io::Error> {
+    ) -> Result<Option<Bound<'a, 'd, R, PREFIX>>, io::Error> {
         let conn = self.conn;
         let Some(write) = conn.egress.outbound.transfer().bind_link()? else {
             return Ok(None);
@@ -141,7 +139,7 @@ where
     pub fn take_write(
         &mut self,
         buf: &mut [u8],
-    ) -> Result<event::Write<event::Retirement, C>, conn::Error> {
+    ) -> Result<event::Write<'d, event::Retirement>, conn::Error> {
         self.flush_resets();
         let write = self
             .conn
@@ -156,17 +154,17 @@ where
     /// Takes a write with zero-sized retained-owner evidence.
     /// Disabled lifecycle adapters compile its metadata path out.
     #[doc(hidden)]
-    pub fn take_plain(&mut self, buf: &mut [u8]) -> Result<event::Write<(), C>, io::Error> {
+    pub fn take_plain(&mut self, buf: &mut [u8]) -> Result<event::Write<'d, ()>, io::Error> {
         self.flush_resets();
         let write = self.conn.egress.outbound.transfer().take_write(buf)?;
         Ok(self.finish_write::<()>(write))
     }
 
-    fn finish_write<P: event::Receipt<C>>(
+    fn finish_write<P: event::Receipt>(
         &mut self,
-        write: payloads::Write<C>,
-    ) -> event::Write<P, C> {
-        let write = self.conn.state.finish_write::<C, P>(write);
+        write: payloads::Write<'d>,
+    ) -> event::Write<'d, P> {
+        let write = self.conn.state.finish_write::<P>(write);
         self.flush_resets();
         write
     }
@@ -180,13 +178,13 @@ where
     }
 }
 
-impl<'a, F, C> Transfer<'a, ClientRole, F, C>
+impl<'d, 'a, F, C> Transfer<'a, 'd, ClientRole, F, C>
 where
     F: rules::Policy,
-    C: session::Storage + 'a,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> + 'a,
 {
     /// Borrows the exact client output head across final-link admission.
-    pub fn prepare(mut self, prefix: pool::Cursor) -> Result<client::Prepared<'a, C>, io::Reject> {
+    pub fn prepare(mut self, prefix: pool::Cursor) -> Result<client::Prepared<'a, 'd>, io::Reject> {
         self.flush_resets();
         let conn = self.conn;
         let write = conn.egress.outbound.transfer().bind_write(prefix)?;
@@ -197,8 +195,8 @@ where
 const _: () = {
     use core::mem::{align_of, size_of};
 
-    assert!(size_of::<Flow<'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Flow<'static, crate::ClientRole>>() == align_of::<usize>());
-    assert!(size_of::<Transfer<'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Transfer<'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Flow<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
+    assert!(align_of::<Flow<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Transfer<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
+    assert!(align_of::<Transfer<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
 };

@@ -1,12 +1,12 @@
-use std::{net, num::NonZero, time};
+use std::{net, num::NonZero, pin, time};
 
 use dope::core::driver;
 use dope::core::driver::life::{domain as generation};
 use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::{errors, Resource as _};
-use dope::core::io::socket;
-use dope::manifold::app::{Host, creation, env, receive};
+use dope::core::io::{self, socket};
+use dope::manifold::app::{creation, env, receive};
 use dope::manifold::client::session::codec::staging;
 use dope::manifold::network::client::Pool;
 use dope::manifold::network::client::topology::plan;
@@ -14,9 +14,9 @@ use dope::manifold::network::{listener, wire};
 use dope::manifold::{service, timing};
 use dope::manifold::service::{bindings, sync};
 use dope::net::tcp;
-use dope::runtime::executor::session;
+use dope::core::executor::session;
 use dope::runtime::random::HashState;
-use dope::runtime::topology::lending;
+use dope::core::topology::lending;
 use dope_fiber::net::{read, server};
 use dope_test::{harness::GUARD, scope};
 use sark_grpc::{
@@ -30,16 +30,25 @@ type Network = env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>;
 type Setup = plan::Plan<
     KeyTag<0>, MAX_CONNECTIONS, plan::Standard, plan::Local<staging::Direct>,
 >;
-type Provider<'life, 'd> =
-    bindings::Bound<'life, 'd, channel::Port<'d>, Driver, KeyTag<0>, MAX_CONNECTIONS>;
-type Owner<'life, 'd> = Host<Pool<
-    'd, 'd, KeyTag<0>, MAX_CONNECTIONS, Provider<'life, 'd>,
+type Provider<'life, 'd> = &'life channel::Port<'d>;
+type Owner<'life, 'd> = Pool<
+    'd, 'd, KeyTag<0>, MAX_CONNECTIONS,
+    bindings::Bound<'life, 'd, channel::Port<'d>, Driver, KeyTag<0>, MAX_CONNECTIONS>,
     sync::Preserve, net::SocketAddr, Network,
->>;
+>;
 type Peer<'watch, 'port, 'w, 'd> = server::Listener<
     'watch, 'port, 'w, 'd, KeyTag<1>, tcp::Tcp, wire::Identity,
     for<'a> fn(wire::open::Error<'a, wire::Identity>),
 >;
+
+pub struct Shutdown;
+
+impl io::Report for Shutdown {
+    fn report(&mut self, event: io::Reclaimed) {
+        assert!(matches!(event, io::Reclaimed::Shutdown),
+            "unexpected client retirement: {event:?}");
+    }
+}
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
@@ -48,8 +57,16 @@ pub struct Root<A, B> {
     #[app]
     grpc: A,
     #[pin]
-    #[manifold]
+    #[app]
     peer: B,
+}
+
+impl<'d, A: lending::Root<'d>, B> lending::Root<'d> for Root<A, B> {
+    type Provider = A::Provider;
+
+    fn provider(self: pin::Pin<&Self>) -> pin::Pin<&Self::Provider> {
+        lending::Root::provider(self.project_ref().grpc)
+    }
 }
 
 #[derive(Debug)]
@@ -119,13 +136,13 @@ impl Plan {
         Ok(Self { storage, setup, peers })
     }
 
-    pub fn enter<R>(
+    pub fn enter<R, Report: io::Report>(
         self,
         run: impl for<'app, 'life, 'd> FnOnce(
-            session::App<'app, 'life, 'd, Owner<'life, 'd>>,
+            session::App<'app, 'life, 'd, Owner<'life, 'd>, Report>,
             channel::Handle<'app, 'life, 'd, Provider<'life, 'd>>,
         ) -> R,
-        policy: impl FnMut(dope::core::io::Reclaimed),
+        policy: &mut Report,
         terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<R, Failure> {
         let Self { storage, setup, peers } = self;
@@ -135,7 +152,7 @@ impl Plan {
         let mut completion = session::Completion::new();
         Ok(scope::Driver::new(layout).try_run(
             storage,
-            scope::Run::new::<settings::Settings, (), _>(|storage, mut session| {
+            scope::Run::new::<settings::Settings, (), _, Report>(|storage, mut session| {
                 let port = storage.pinned().get_ref();
                 let root = port.try_bind::<Network>(setup, peers, &mut session.driver())
                     .map_err(lending::Error::Build)?;
@@ -153,18 +170,18 @@ impl Plan {
         ))
     }
 
-    pub fn enter_peer<R>(
+    pub fn enter_peer<R, Report: io::Report>(
         self,
         bound: socket::Listener,
         run: impl for<'app, 'life, 'd, 'watch, 'port, 'w, 'handle> FnOnce(
             session::App<
                 'app, 'life, 'd,
-                Root<Owner<'life, 'd>, Peer<'watch, 'port, 'w, 'd>>,
+                Root<Owner<'life, 'd>, Peer<'watch, 'port, 'w, 'd>>, Report,
             >,
             channel::Handle<'app, 'life, 'd, Provider<'life, 'd>>,
             server::Handle<'handle, 'w, 'd, wire::Identity, KeyTag<1>>,
         ) -> R,
-        policy: impl FnMut(dope::core::io::Reclaimed),
+        policy: &mut Report,
         terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<R, Failure> {
         let capacity = driver::route::table::conn::Capacity::fixed::<1>();
@@ -187,8 +204,8 @@ impl Plan {
         let mut completion = session::Completion::new();
         Ok(scope::Driver::new(layout).try_run(
             storage,
-            scope::Run::new::<settings::Settings, (), _>(|storage, mut session| {
-                let peer_port = peer.try_build(session.driver().storage)
+            scope::Run::new::<settings::Settings, (), _, Report>(|storage, mut session| {
+                let peer_port = peer.try_build(session.driver().storage())
                     .map_err(creation::Error::Allocation).map_err(lending::Error::Build)?;
                 let port = storage.pinned().get_ref();
                 let root = port.try_bind::<Network>(setup, peers, &mut session.driver())
@@ -215,7 +232,7 @@ impl Plan {
                 let peer = native.handle();
                 let completed = match session.admit(None) {
                     Ok(session) => session.with_quiesce(Root { grpc: root, peer: native }, GUARD, |mut app| {
-                        let client = app.client(|root| root.project_ref().grpc);
+                        let client = app.root_client();
                         run(app, client, peer)
                     }),
                     Err(failed) => failed.complete(),

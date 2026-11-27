@@ -1,13 +1,11 @@
-use o3::buffer::{resident, segments::Shape, write::Slice};
+use o3::buffer::{segments::Source, write::Slice};
 pub mod branches;
 pub mod chunked;
 pub mod fields;
-mod layout;
 pub mod terminal;
 
 use core::marker::PhantomData;
 
-pub use layout::Layout;
 use sark_fiber::{
     driver::route::{Identity, KeyTag},
     sark_http::payload::{fixed, response::status::Code},
@@ -85,7 +83,7 @@ impl<'d, ID: Identity> Session<ID> {
 impl<'d, ID: Identity> duplex::Session<'d> for Session<ID> {
     fn receive(
         &mut self,
-        _: Shape<resident::Shared<'d>>,
+        _: Source<'d>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {

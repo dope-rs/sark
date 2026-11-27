@@ -3,14 +3,15 @@ pub mod common;
 use std::convert::Infallible;
 
 use common::response::handoff::Tasks;
-use dope_core::driver::{ settings};
+use dope_core::driver::settings;
 use dope_test::{
     alloc::Tracker,
+    reclaim,
     scope::{Driver, Error},
 };
 use o3::buffer::{
     Residency as _, bytes::scope, hold, pool, resident,
-    segments::{self, Shape},
+    segments::{self, Source},
     storage,
 };
 use sark_http::{
@@ -64,14 +65,14 @@ fn segments_foreign_request() {
         let foreign = ids.try_next().expect("foreign request identity");
         let body = storage::Shared::try_copy(b"foreign")
             .expect("the foreign request fixture must allocate");
-        let body = request::Segments::new(foreign, Shape::from(resident::Shared::from(body)));
+        let body = request::Segments::new(foreign, Source::from(resident::Shared::from(body)));
         let slot = handoff::Slot::task(expected);
         let selected = body.try_resolve(&slot).expect("the response body must resolve");
         let body = match selected {
             handoff::Selection::Segmented(body) => Some(body),
             _ => None,
         }.expect("a foreign request remains independent");
-        assert!(slot.linked_segments(&body).expect("linked charge") == hold::Charge::default());
+        assert!(slot.linked_segments(&body) == hold::Charge::default());
     });
 }
 
@@ -110,7 +111,7 @@ fn releases_unrelated_head() {
 fn defers_request_owner() {
     let owner = storage::Shared::try_copy(b"request").expect("the request fixture must allocate");
     let pointer = owner.as_ref().as_ptr();
-    let owner = Shape::from(resident::Shared::from(owner));
+    let owner = Source::from(resident::Shared::from(owner));
     {
         let view = Ref::from(&owner);
         let selected = view.try_resolve(&handoff::Slot::new(view))
@@ -126,7 +127,7 @@ fn defers_request_owner() {
 #[test]
 fn retains_request_slice() {
     let owner = storage::Shared::try_copy(b"abcdef").expect("the request fixture must allocate");
-    let owner = Shape::from(resident::Shared::from(owner));
+    let owner = Source::from(resident::Shared::from(owner));
     let source = owner.contiguous().expect("the single request segment must be contiguous");
     let slice = &source[1..5];
     let slot = handoff::Slot::new(Ref::from(&owner));
@@ -164,7 +165,7 @@ fn retains_head_offsets() {
 
 #[test]
 fn copies_foreign_borrow() {
-    let request = Shape::<resident::Shared<'static>>::Empty;
+    let request = Source::<'static>::EMPTY;
     let foreign = Vec::from(&b"foreign"[..]);
     let source = foreign.as_ptr();
     let slot = handoff::Slot::new(Ref::from(&request));
@@ -182,10 +183,10 @@ fn keeps_response_segments() {
     let first = storage::Shared::try_copy(b"abc").expect("first response segment");
     let second = storage::Shared::try_copy(b"def").expect("second response segment");
     let pointers = [first.as_ref().as_ptr(), second.as_ref().as_ptr()];
-    let mut response = Shape::from(resident::Shared::from(first));
-    response.try_append(Shape::from(resident::Shared::from(second)))
-        .expect("response segment assembly must succeed");
-    let request = Shape::<resident::Shared<'static>>::Empty;
+    let mut response = Source::from(resident::Shared::from(first));
+    assert!(response.try_append(Source::from(resident::Shared::from(second))).is_ok(),
+        "response segment assembly must succeed");
+    let request = Source::<'static>::EMPTY;
     let slot = handoff::Slot::new(Ref::from(&request));
     let selected = response.try_resolve(&slot).expect("the response body must resolve");
     let retained = match selected {
@@ -201,9 +202,9 @@ fn keeps_request_segments() {
     let first = storage::Shared::try_copy(b"abc").expect("first request segment");
     let second = storage::Shared::try_copy(b"def").expect("second request segment");
     let pointers = [first.as_ref().as_ptr(), second.as_ref().as_ptr()];
-    let mut request = Shape::from(resident::Shared::from(first));
-    request.try_append(Shape::from(resident::Shared::from(second)))
-        .expect("request segment assembly must succeed");
+    let mut request = Source::from(resident::Shared::from(first));
+    assert!(request.try_append(Source::from(resident::Shared::from(second))).is_ok(),
+        "request segment assembly must succeed");
     {
         let view = Ref::from(&request);
         let slot = handoff::Slot::new(view);
@@ -216,10 +217,10 @@ fn keeps_request_segments() {
 }
 
 fn ids(run: impl for<'d> FnOnce(request::Seq<'d>)) {
-    let mut reports = Vec::new();
+    let mut reports = reclaim::Events(Vec::new());
     Driver::new(settings::Config::for_profile::<Tasks>()).with_driver(
         |driver| Tasks::with_ids(driver, run),
-        |event| reports.push(event),
+        &mut reports,
         |result| {
             result
                 .as_ref()
@@ -228,7 +229,7 @@ fn ids(run: impl for<'d> FnOnce(request::Seq<'d>)) {
         },
     );
     assert!(
-        reports.is_empty(),
-        "identity-only scope returned I/O: {reports:?}"
+        reports.0.is_empty(),
+        "identity-only scope returned I/O: {:?}", reports.0
     );
 }

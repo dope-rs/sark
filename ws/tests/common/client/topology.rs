@@ -3,7 +3,7 @@ use std::{net, pin::Pin, time};
 use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, demands, errors};
-use dope::manifold::app::{Host, env};
+use dope::manifold::app::env;
 use dope::manifold::client::app::connect::Full;
 use dope::manifold::client::app::failure::Observed;
 use dope::manifold::client::app::request;
@@ -13,11 +13,10 @@ use dope::manifold::network::client::Connector;
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::{service, timing};
 use dope::manifold::service::{bindings, discover, health, sync};
-use dope::manifold::service::bindings::endpoint::Provider as _;
 use dope::net::tcp;
 use dope::manifold::network::wire;
-use dope::runtime::executor;
-use dope::runtime::executor::{drive, session};
+use dope::core::executor;
+use dope::core::executor::{drive, session};
 use dope_fiber::{BlockOn as _, abi, wait};
 use dope_test::{
     fibers,
@@ -92,12 +91,12 @@ impl Plan {
         self,
         app: channel::App<H, M>,
         run: impl for<'app, 'life, 'd> FnOnce(
-            Scope<'app, 'life, 'd, Host<Connector<
+            Scope<'app, 'life, 'd, Connector<
                 'd, 'd, KeyTag<0>, MAX_CONNECTIONS,
                 bindings::Bound<'life, 'd, channel::Port<'d>, client::Logic<H, M>, KeyTag<0>, MAX_CONNECTIONS>,
                 discover::Watched<channel::Demand<'life, 'd, net::SocketAddr>>,
                 sync::Preserve, net::SocketAddr, (),
-            >>>,
+            >>,
         ) -> R,
         policy: impl FnMut(dope::core::io::Reclaimed),
     ) -> Result<R, Error>
@@ -131,14 +130,8 @@ impl Plan {
                         setup, set, port.demand(), &mut session.driver(),
                     ).expect("WebSocket connector");
                 let mut finish = session::Completion::new();
-                let result = session.with_quiesce(&mut finish, Host::new(pool), GUARD, |mut app| {
-                    let handle = app.client_with(
-                        |root| root,
-                        |context| {
-                            let (root, bound) = context.into_parts();
-                            root.manifold().get_ref().session().root().provide(bound)
-                        },
-                    );
+                let result = session.with_quiesce(&mut finish, pool, GUARD, |mut app| {
+                    let handle = app.root_client();
                     run(Scope { run: app, handle })
                 });
                 result.as_ref().map_err(session::Error::cause).expect("WebSocket session");
@@ -165,7 +158,7 @@ impl Plan {
 /// Active WebSocket client bound to one application lifetime.
 pub struct Scope<'app, 'life: 'app, 'd: 'life, D: executor::raw::App<'d>> {
     run: session::App<'app, 'life, 'd, D>,
-    handle: client::Handle<'app, 'life, 'd, D>,
+    handle: client::Handle<'app, 'life, 'd, &'life channel::Port<'d>>,
 }
 
 impl<'app, 'life: 'app, 'd: 'life, D> Scope<'app, 'life, 'd, D>
@@ -173,12 +166,12 @@ where
     D: executor::raw::App<'d>,
 {
     #[must_use]
-    pub const fn client(&self) -> client::Handle<'app, 'life, 'd, D> {
+    pub const fn client(&self) -> client::Handle<'app, 'life, 'd, &'life channel::Port<'d>> {
         self.handle
     }
 
     pub fn inspect<R>(&mut self, inspect: impl for<'a> FnOnce(Pin<&'a D>) -> R) -> R {
-        self.run.inspect(|root| root, inspect)
+        inspect(self.run.inspect())
     }
 
     pub fn drive<F>(&mut self, fiber: F) -> Result<F::Output, drive::Error>

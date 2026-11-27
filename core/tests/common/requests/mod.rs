@@ -2,7 +2,7 @@ use std::{convert::Infallible, ops::Range};
 
 use dope_test::scope;
 use o3::{
-    buffer::storage::{self, range},
+    buffer::{resident, segments::Source, storage::{self, range}},
     mem::{self, rc},
 };
 use sark_core::{
@@ -16,7 +16,6 @@ use sark_core::{
 };
 use sark_http::{
     method::Method,
-    payload::owned,
     request::{Error, Form, Id, Layout, Seq, Target, span},
 };
 
@@ -82,7 +81,7 @@ pub fn try_retain<'d>(id: Id<'d>, request: storage::Shared) -> Result<Retained<'
         .plan(4)
         .try_admit(4, 4)
         .map_err(Build::Admission)?;
-    let body = Body::try_new(track, owned::Segments::from(body)).map_err(Build::Body)?;
+    let body = Body::try_new(track, Source::from(resident::Shared::from(body))).map_err(Build::Body)?;
     Ok(Retained::from_head(id, head, body))
 }
 
@@ -135,7 +134,7 @@ pub enum Build<'d> {
     Retain(rc::Error),
     Range(mem::Rejected<storage::Shared, range::Error>),
     Admission(body::Error),
-    Body(mem::Rejected<(admit::Track<admit::Finished>, owned::Segments<'d>), body::Error>),
+    Body(mem::Rejected<(admit::Track<admit::Finished>, Source<'d>), body::Error>),
 }
 
 impl Schema {

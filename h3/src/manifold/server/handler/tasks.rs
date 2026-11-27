@@ -1,11 +1,10 @@
 //! HTTP/3 application-budget adapter for generated tasks.
-use std::{fmt, mem, pin};
+use std::{mem, pin};
 
 use app::step;
 use dope::core::driver;
 use dope_quic::{
     conn::id,
-    errors,
     runtime::{
         mux,
         mux::{handler, handler::net},
@@ -15,16 +14,9 @@ use dope_quic::{
 };
 use driver::schedule::{app, ready};
 use mux::app::{Driver, Selected as _, Set, Turn};
-use o3::{buffer::resident, mem::quota};
+use o3::mem::quota;
 use ready::task::owner;
-use sark_core::{
-    life,
-    life::{endpoint, exchange},
-    manifold::task::{
-        app::{Handoff, Runtime, Wake},
-        response,
-    },
-};
+use sark_core::{life, life::endpoint};
 use task::ingress::{item::Item, turn};
 
 use crate::manifold::{
@@ -32,7 +24,8 @@ use crate::manifold::{
     server::{deadline, deadline::state::State, failure, rotation, task},
 };
 
-#[derive(Clone, Copy, dope::WorkGraph)]
+#[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
+#[repr(u8)]
 enum Work {
     Build,
     Task,
@@ -57,68 +50,10 @@ impl Default for Tasks {
     }
 }
 
-struct Sink<'a, O>(&'a mut O);
-
-impl<'d, O, F: response::Completion<'d>, const ID: u8> Handoff<'d, server::Handle<'d, ID>, F>
-    for Sink<'_, O>
+impl<'d, R, O, L, E, Q, const ID: u8, B> Driver<'d, server::Handler<'d, R, O, L, E, Q>, ID, B>
+    for Tasks
 where
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-{
-    type Ready = (server::Handle<'d, ID>, task::Output<'d, F>);
-
-    fn pending(self, target: server::Handle<'d, ID>) {
-        life::Mode::observe(
-            self.0,
-            life::Event::TaskPollPending(exchange::Id::new(target.connection(), target.stream())),
-        );
-    }
-
-    fn complete(
-        self,
-        target: server::Handle<'d, ID>,
-        id: sark_http::request::Id<'d>,
-        value: F,
-    ) -> Self::Ready {
-        (target, task::Output::Fixed { id, value })
-    }
-
-    fn head(self, target: server::Handle<'d, ID>) -> Self::Ready {
-        (target, task::Output::Head)
-    }
-
-    fn chunk<E: fmt::Debug>(
-        self,
-        target: server::Handle<'d, ID>,
-        result: Result<sark_http::payload::response::dispatch::chunk::Chunk<'d>, E>,
-    ) -> Self::Ready {
-        let output = match result {
-            Ok(chunk) => task::Output::Body(Some(chunk)),
-            Err(error) => {
-                failure::Sink::failure(
-                    self.0,
-                    failure::Event::Response {
-                        conn: target.connection(),
-                        stream: target.stream(),
-                        error: &error,
-                    },
-                );
-                task::Output::Failed
-            }
-        };
-        (target, output)
-    }
-
-    fn end(self, target: server::Handle<'d, ID>) -> Self::Ready {
-        (target, task::Output::Body(None))
-    }
-
-}
-
-impl<'d, R, O, L, E, Q, const ID: u8, B>
-    Driver<'d, server::Handler<'d, R, O, L, E, Q>, ID, B, resident::Shared<'d>> for Tasks
-where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
+    R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + endpoint::Mode<id::Domain<id::Driver<'d>, ID>, net::Owner<id::Driver<'d>, ID>>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
@@ -128,15 +63,15 @@ where
     E::State: State<'d>,
     B: stream::Retain<'d>,
     server::Handler<'d, R, O, L, E, Q>: handler::Handler<
+            'd,
             ID,
             B,
-            resident::Shared<'d>,
             id::Driver<'d>,
-            Connection = server::Session<'d, R, L, E::State, O::Retention>,
+            Connection = server::Session<'d, R, ID, L, E::State, O::Retention>,
         >,
 {
     fn has_work(&self, task: pin::Pin<&server::Handler<'d, R, O, L, E, Q>>) -> bool {
-        Runtime::has_work(task.project_ref().router, owner::Scope::Any)
+        R::has_work(task.project_ref().router, owner::Scope::Any)
     }
 
     fn drive<'scope, 'turn, C>(
@@ -144,14 +79,14 @@ where
         turn: Turn<'scope, server::Handler<'d, R, O, L, E, Q>, C>,
         parent: ready::Target<'d>,
         work: app::Work<'turn, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> quota::Admission<step::Flow>
     where
-        C: Set<server::Handler<'d, R, O, L, E, Q>, ID, B, resident::Shared<'d>, id::Driver<'d>>,
+        C: Set<'d, server::Handler<'d, R, O, L, E, Q>, ID, B, id::Driver<'d>>,
     {
         let (mut task, conns) = turn.into_parts();
         let build = conns.has_ready();
-        let tasks = Runtime::has_work(task.as_ref().project_ref().router, owner::Scope::Any);
+        let tasks = R::has_work(task.as_ref().project_ref().router, owner::Scope::Any);
         let source = match self.work.find(|source| match source {
             Work::Build => build,
             Work::Task => tasks,
@@ -161,15 +96,18 @@ where
         };
         let flow = match source {
             Work::Build => {
-                let Some(selected) = conns.next() else {
-                    return quota::Admission::Empty;
-                };
                 let Some(permit) = work.permit() else {
                     parent.wake();
                     return quota::Admission::Exhausted;
                 };
                 let receipt = step::Receipt::direct(permit);
-                let local = selected.run(|mut slot| {
+                let Some(mut selected) = conns.next() else {
+                    return quota::Admission::Empty;
+                };
+                let local = {
+                    let Some(mut slot) = selected.app() else {
+                        return quota::Admission::Empty;
+                    };
                     let local = {
                         let (handle, state, conn) = slot.split();
                         let this = task.as_mut().project();
@@ -190,9 +128,9 @@ where
                     };
                     slot.set_ready(local);
                     local
-                });
-                let tasks =
-                    Runtime::has_work(task.as_ref().project_ref().router, owner::Scope::Any);
+                };
+                selected.finish();
+                let tasks = R::has_work(task.as_ref().project_ref().router, owner::Scope::Any);
                 let flow = match local || tasks {
                     true => step::Flow::Batch,
                     false => step::Flow::Yield,
@@ -200,59 +138,19 @@ where
                 receipt.settle(flow)
             }
             Work::Task => {
-                use sark_core::manifold::task::app::Turn;
-
                 let this = task.as_mut().project();
-                let (mut router, life) = (this.router, this.observer);
-                let now = driver.driver_ref().clock().now();
-                let turn = Runtime::drive(
-                    router.as_mut(),
-                    owner::Scope::Any,
+                match R::drive_tasks::<O, L, E, Q, B, C>(
+                    this.router,
+                    conns,
+                    this.observer,
+                    build,
+                    parent,
                     work,
                     driver,
-                    Sink(&mut *life),
-                );
-                if build {
-                    parent.wake();
-                }
-                match turn {
-                    Turn::Idle => return quota::Admission::Empty,
-                    Turn::Deferred => return quota::Admission::Exhausted,
-                    Turn::Pending(step) => {
-                        let ready = matches!(
-                            Runtime::try_wake(router.as_mut(), owner::Scope::Any),
-                            Wake::Ready
-                        );
-                        let flow = match build || ready {
-                            true => step::Flow::Batch,
-                            false => step::Flow::Yield,
-                        };
-                        step.settle(flow)
-                    }
-                    Turn::PendingReady(step) => step.settle(step::Flow::Batch),
-                    Turn::Ready((target, output), step) => {
-                        match conns.try_select(target.connection()) {
-                            Ok(pick) => pick.run(|mut slot| {
-                                let (handle, state, conn) = slot.split();
-                                Item::new(state, router.as_mut(), life, conn, handle, now)
-                                    .respond(target.request(), output);
-                                let active = state.has_work();
-                                let due = state.deadline();
-                                let mut app = conn.application();
-                                app.set_ready(active);
-                                app.sync(due);
-                            }),
-                            Err(reject) => match reject.discard() {
-                                errors::Access::Closed | errors::Access::InvalidHandle => {}
-                            },
-                        }
-                        let ready = Runtime::has_work(router.as_ref(), owner::Scope::Any);
-                        let flow = match build || ready {
-                            true => step::Flow::Batch,
-                            false => step::Flow::Yield,
-                        };
-                        step.settle(flow)
-                    }
+                ) {
+                    quota::Admission::Empty => return quota::Admission::Empty,
+                    quota::Admission::Exhausted => return quota::Admission::Exhausted,
+                    quota::Admission::Item(flow) => flow,
                 }
             }
         };

@@ -33,11 +33,11 @@ enum Read {
     },
 }
 
-impl<R, F, C, A, E> decoder::Decoder<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> decoder::Decoder<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {

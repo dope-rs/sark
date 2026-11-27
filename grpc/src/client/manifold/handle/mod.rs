@@ -6,10 +6,10 @@ use dope::{
         schedule::ready::wake::{self, queue, table},
     },
     manifold::client::conn,
-    runtime::client,
+    core::client,
 };
 use dope_fiber::{abi, context};
-use o3::{base::cell::region, buffer::resident, depot::queue::resident::Fixed};
+use o3::{base::cell::region, depot::queue::resident::Fixed};
 
 use crate::client::{
     manifold::{
@@ -95,7 +95,7 @@ where
     Self: Completion<
             'life,
             'd,
-            Output = Delivery<'app, 'd, P, receive::Response<resident::Shared<'d>>>,
+            Output = Delivery<'app, 'd, P, receive::Response<'d>>,
         >,
 {
     pub fn recv<'a, D: crate::Codec + 'a>(
@@ -104,7 +104,7 @@ where
     ) -> impl abi::Fiber<
         'd,
         Output = Result<
-            Delivery<'app, 'd, P, receive::Decoded<D::Owned<resident::Shared<'d>>>>,
+            Delivery<'app, 'd, P, receive::Decoded<D::Owned<'d>>>,
             error::Error,
         >,
     > + 'a
@@ -173,7 +173,7 @@ pub use unary::Unary;
 use write::Write;
 
 pub trait Completion<'life, 'd: 'life> {
-    type Output: receive::Event<Storage = resident::Shared<'d>>;
+    type Output: receive::Event;
 
     fn poll(
         &mut self,

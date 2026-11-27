@@ -12,7 +12,7 @@ use dope_test::alloc::Tracker;
 use o3::base::Either;
 use o3::buffer::{
     resident::{self, bound::{Bound as _, Limit}},
-    segments::{self, Shape},
+    segments::{self, Source},
     storage::{self, Shared},
 };
 use sark_http::{
@@ -80,8 +80,8 @@ fn segments_remain_distinct() {
         return;
     };
     let pointers = [first.as_ref().as_ptr(), second.as_ref().as_ptr()];
-    let mut body = Shape::from(resident::Shared::from(first));
-    body.try_append(Shape::from(resident::Shared::from(second)))
+    let mut body = Source::from(resident::Shared::from(first));
+    body.try_append(Source::from(resident::Shared::from(second)))
         .expect("the second segment must append");
     let response = Fixed::new(Code::OK, (), body);
 

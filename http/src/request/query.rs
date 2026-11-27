@@ -1,4 +1,4 @@
-use std::ops;
+use std::{borrow::Borrow, ops};
 
 use o3::buffer::pool::{self, owners};
 
@@ -30,7 +30,9 @@ impl<'a, const WIRE: bool> Entries<'a, WIRE> {
 }
 
 impl<'a> Entries<'a, true> {
-    pub(crate) fn line(request: &crate::h1::head::line::Request<'a>) -> Option<Self> {
+    pub(crate) fn line<P: Borrow<crate::h1::head::line::Parts>>(
+        request: &crate::h1::head::line::Request<'a, P>,
+    ) -> Option<Self> {
         let span = request.plan().query_span()?;
         let source = request.source();
         // SAFETY: the line or its snapshot preserves the same bytes and compact offsets.

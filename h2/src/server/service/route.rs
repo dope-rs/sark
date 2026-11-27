@@ -1,29 +1,29 @@
 use std::{convert::Infallible, ops};
 
 use sark_core::{
-    body::admit::Length,
+    body::{self, admit::Length},
     decode,
-    decode::{dispatch, state as decode_state},
     manifold,
-    request::{BindError, Head},
+    request::{BindError, Head, frame::proof},
     route,
 };
 use sark_http::{
     field::{
         metadata::{
+            map::record,
             packed,
             section::{rules, state},
         },
         text::IntError,
     },
-    request,
+    request::{self, body::Ref},
 };
 
-use crate::server::service::{Handler, Prepared, Selected};
+use crate::server::service::{Handler, Request};
 
 /// A manual handler represented as the canonical protocol-neutral decoder.
 pub struct Route<H> {
-    handler: H,
+    pub(super) handler: H,
 }
 
 #[derive(Default)]
@@ -54,9 +54,7 @@ impl<H> Route<H> {
 }
 
 impl<'d, H: Handler> decode::Decode<'d> for Route<H> {
-    type Head = Selected;
-    type Prepared = Prepared;
-    type Guarded<F: decode_state::Set> = Infallible;
+    type Head = (Head<packed::Decoded>, body::admit::Plan);
     type Plan = rules::RetainRaw;
     type Cause = Infallible;
     type Error<'req> = Infallible;
@@ -64,18 +62,6 @@ impl<'d, H: Handler> decode::Decode<'d> for Route<H> {
 
     fn reject<'req>(error: Self::Error<'req>) -> route::Reject {
         match error {}
-    }
-
-    fn defer_guarded<G: decode_state::admit::Payload>(
-        request: Self::Guarded<decode_state::Routed>,
-    ) -> Self::Guarded<G> {
-        match request {}
-    }
-
-    fn finish_guarded<F: decode_state::admit::End>(
-        request: Self::Guarded<F>,
-    ) -> Result<Self::Guarded<F>, Self::Guarded<F>> {
-        match request {}
     }
 
     fn try_full(
@@ -93,19 +79,10 @@ impl<'d, H: Handler> decode::Decode<'d> for Route<H> {
         // SAFETY: fields was scanned from this exact immutable native head.
         unsafe { fields.bind(head) }
     }
-
-    fn try_dispatch<D: dispatch::Destination<'d>>(
-        &self,
-        ready: decode::state::Ready<'d, Self::Prepared>,
-        destination: D,
-    ) -> Result<D::Output, D::Failure> {
-        let (prepared, body) = ready.into_ready();
-        destination.dispatch::<Self, H>(prepared.into_head(), body, &self.handler)
-    }
 }
 
 impl<H: Handler> manifold::Route<H> for Route<H> {
-    type Request = Prepared;
+    type Request = Self;
     type Kind = sark_http::payload::response::dispatch::Sync;
     type Stream<'d> = sark_http::payload::response::dispatch::Never;
     type Response<'req, 'd> = H::Output<'req, 'd>
@@ -125,20 +102,59 @@ impl<H: Handler> manifold::Route<H> for Route<H> {
     }
 }
 
+impl<H> request::Fields for Route<H> {
+    type Header = request::Discard;
+    type RawHeaders = ();
+    type Error = Infallible;
+
+    fn prefix(_: &[u8]) -> request::Prefix<Self::Header> { request::Prefix::Miss(0) }
+    fn slice(_: &[u8]) -> Option<Self::Header> { None }
+    fn span(_: record::Span<'_>) -> Option<Self::Header> { None }
+    fn set(_: &mut (), slot: Self::Header, _: &[u8], _: request::span::Span)
+        -> Result<(), Infallible>
+    {
+        match slot {}
+    }
+}
+
+impl<H> route::Schema for Route<H> {
+    type Query = route::field::query::Discard;
+    type RawParams = ();
+    type Body = body::Segmented;
+    type Head = packed::Decoded;
+    type Frame = proof::Maybe;
+}
+
+impl<H> route::Project for Route<H> {
+    type Error<'req> = Infallible;
+    type View<'req, 'd> = Request<'req, 'd> where 'd: 'req;
+
+    fn reject<'req>(error: Infallible) -> route::Reject { match error {} }
+
+    fn try_view<'req, 'head: 'req, 'body: 'req, 'd: 'body>(
+        head: &'req Head<packed::Decoded<&'head [u8]>>,
+        body: Ref<'body, 'd>,
+    ) -> Result<Self::View<'req, 'd>, Infallible> {
+        Ok(Request::new(head, body))
+    }
+}
+
 impl Fields {
     /// # Safety
     /// These ranges must have been scanned from this exact immutable head.
     unsafe fn bind(
         self,
         head: state::RetainedHead<packed::Decoded, state::Selected<rules::RetainRaw>>,
-    ) -> Result<Selected, decode::HeadError> {
+    ) -> Result<(Head<packed::Decoded>, body::admit::Plan), decode::HeadError> {
         let length = head
             .framing()
             .and_then(|framing| framing.content_length())
             .map(usize::try_from)
             .transpose()
             .map_err(|_| decode::HeadError::ContentLength(IntError::Overflow))?;
-        let body = Selected::plan(Length::from_option(length));
+        let body = body::admit::Plan::new(
+            body::admit::Retention::Retained, usize::MAX, Length::from_option(length),
+        );
         let (path, path_len) = match self.path {
             Some(Path::Asterisk { range }) => (Some(range), None),
             Some(Path::Origin {
@@ -155,7 +171,7 @@ impl Fields {
         }
         .map_err(|error| decode::HeadError::Bind(BindError::Layout(error)))?;
         let head = Head::try_bound(bound).map_err(decode::HeadError::Bind)?;
-        Ok(Selected::new(head, body))
+        Ok((head, body))
     }
 
     fn scan(fields: &packed::Decoded) -> Self {

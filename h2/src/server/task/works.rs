@@ -1,6 +1,5 @@
-use sark_core::decode::request;
-
-#[derive(dope::WorkGraph)]
+#[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
+#[repr(u8)]
 pub enum Plain {
     Build,
     Task,
@@ -8,29 +7,14 @@ pub enum Plain {
     Egress,
 }
 
-#[derive(dope::WorkGraph)]
+#[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
+#[repr(u8)]
 pub enum Guarded {
     Admission,
     Build,
     Task,
     Ingress,
     Egress,
-}
-
-pub trait Family {
-    type Graph: Default;
-}
-
-impl<U> Family for request::Plain<U> {
-    type Graph = PlainGraph;
-}
-
-impl<G> Family for request::Guarded<G> {
-    type Graph = GuardedGraph;
-}
-
-impl<U, G> Family for request::Start<U, G> {
-    type Graph = GuardedGraph;
 }
 
 const _: () = assert!(std::mem::size_of::<PlainGraph>() == 1);

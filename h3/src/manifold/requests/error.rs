@@ -1,9 +1,9 @@
 use o3::{
-    buffer::{segments, segments::assembly},
+    buffer::segments,
     depot::arena::hash::errors,
 };
 use sark_core::{
-    body::{self, buffered, credit},
+    body::{self, credit},
     duplex::machine,
 };
 
@@ -18,7 +18,6 @@ pub(in crate::manifold) enum Error {
     Malformed,
     Unsupported,
     Body(body::Error),
-    Payload(buffered::Error<assembly::Error>),
     Segments(segments::Error),
     Duplex(machine::FinishError),
     Dispatch,

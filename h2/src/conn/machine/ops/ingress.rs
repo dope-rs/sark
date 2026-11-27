@@ -28,25 +28,24 @@ impl From<Complete> for frame::Block {
 }
 
 #[repr(transparent)]
-pub struct Ingress<
-    'a,
+pub struct Ingress<'a, 'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage = storage::Shared,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
-    pub(in crate::conn::machine) conn: &'a mut machine::Connection<R, F, C, A, E>,
+    pub(in crate::conn::machine) conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
 }
 
 const _: () = {
     use core::mem::{align_of, size_of};
 
-    assert!(size_of::<Ingress<'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Ingress<'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Ingress<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
+    assert!(align_of::<Ingress<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
 };
 
-impl<'d, R, F, A, E> Ingress<'_, R, F, resident::Shared<'d>, A, E>
+impl<'d, R, F, A, E> Ingress<'_, 'd, R, F, resident::Shared<'d>, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
@@ -68,13 +67,14 @@ where
     /// Decodes one exact receive scope, retaining complete DATA only at its
     /// final payload range. `consumed` is reset and records the committed prefix
     /// of this source, including commits made before a returned error.
-    pub fn borrow_scope<S: buffer::Cursor + hold::raw::Retain<'d>, B>(
+    pub fn borrow_scope<S: buffer::Cursor + hold::raw::Retain<'d>>(
         &mut self,
-        source: &scope::Input<'_, 'd, S, B>,
+        source: &S,
+        budget: &resident::Budget<'d>,
         consumed: &mut usize,
     ) -> Result<(), conn::Error> {
         *consumed = 0;
-        self.try_bind(*source.as_parts().1)?;
+        self.try_bind(*budget)?;
         self.prepare()?;
         loop {
             if !self.conn.ingress.input.is_ready()
@@ -84,7 +84,7 @@ where
             {
                 self.resume()?;
             }
-            let mut bytes = &source.as_slice()[*consumed..];
+            let mut bytes = &source.as_ref()[*consumed..];
             let before = bytes.len();
             let result = self.borrow(&mut bytes);
             *consumed += before - bytes.len();
@@ -105,7 +105,7 @@ where
                     let total = frame::HEADER_LEN + header.length.into_usize();
                     if header.length.into_u32() <= max.into_u32() && bytes.len() >= total {
                         let result = data::Data::new(&mut *self.conn)
-                            .apply_scoped(header, source, *consumed, consumed);
+                            .apply_scoped(header, source, budget, *consumed, consumed);
                         self.finish_drive(result)?;
                         continue;
                     }
@@ -130,8 +130,7 @@ where
             }
             let count = self.conn.ingress.input.wire_prefix(bytes, max)?;
             let end = *consumed + count.get();
-            let bytes = source
-                .try_plan(*consumed..end)
+            let bytes = scope::Deferred::try_plan(source, budget, *consumed..end)
                 .map_err(hold::Error::from)?
                 .bind(crate::INGRESS_RETENTION)
                 .try_into()?;
@@ -145,19 +144,19 @@ where
     }
 }
 
-impl<R, F, C, A, E> Ingress<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> Ingress<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub fn poll_event(&mut self) -> Option<event::Event<Selected<F>, F::Block, C, E>> {
+    pub fn poll_event(&mut self) -> Option<event::Event<'d, Selected<F>, F::Block, E>> {
         self.ready_event().map(drain::Ready::take)
     }
 
-    pub fn ready_event(&mut self) -> Option<event::Ready<'_, R, F, C, A, E>> {
+    pub fn ready_event(&mut self) -> Option<event::Ready<'_, 'd, R, F, C, A, E>> {
         machine::ready::Incoming::new(self.conn)
     }
 
@@ -170,11 +169,11 @@ where
     }
 }
 
-impl<R, F, C, A, E> Ingress<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> Ingress<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {

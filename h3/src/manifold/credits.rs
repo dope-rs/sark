@@ -8,7 +8,7 @@ use dope_quic::{
     wire::stream::Id,
 };
 use o3::{
-    alloc, buffer,
+    alloc,
     depot::map::{self, flat},
 };
 
@@ -34,15 +34,15 @@ impl Ledger {
 
     pub(super) fn try_hold<
         'scope,
+        'd,
         const ID: u8,
         B: stream::Recv,
         const RECONCILE: bool,
-        D: buffer::raw::Segment,
     >(
         &mut self,
         id: Id,
         credit: credit::Credit<'scope>,
-        recv: &mut recv::Receive<'_, 'scope, ID, B, RECONCILE, D>,
+        recv: &mut recv::Receive<'_, 'scope, 'd, ID, B, RECONCILE>,
     ) -> Result<(), Credit> {
         let hash = id.number();
         match self.entries.try_entry(hash, |entry| entry.stream_id == id) {

@@ -18,13 +18,12 @@ use common::{
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope::core::driver::{schedule, storage};
 use dope::core::io::socket::Listener;
-use dope::manifold::app::Host;
 use dope::manifold::app::receive::limits::Budget;
 use dope::manifold::timing;
 use dope::manifold::network::wire;
-use dope::runtime::executor;
-use dope::runtime::executor::session;
-use dope::runtime::topology::lending;
+use dope::core::executor;
+use dope::core::executor::session;
+use dope::core::topology::lending;
 use dope::core::driver::settings::claim::Needs;
 use dope_test::scope::Run;
 use dope_fiber::task::storage::scope::Brand;
@@ -46,7 +45,6 @@ use sark_grpc::{
     server::{
         Bank,
         config::{Limits, Output},
-        mode,
     },
 };
 use sark_h1::server::{date, run};
@@ -190,11 +188,11 @@ fn shares_driver_storage_with_h1() {
                 ).expect("partial HTTP head deadline");
                                    let prepared = h2.try_configure(timer, sark_h2::server::task::service::Native::new())
                                        .expect("H2 protocol and retention");
-                                   let h2_app = Shared::try_multiplexed::<Tls<roles::Server>, KeyTag<2>, _>(
+                                   let h2_app = Shared::try_h2::<Tls<roles::Server>, KeyTag<2>>(
                 h2_brand, state, sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
                 let listener = prepared.build(h2_app, &watch, &mut session.driver()).expect("timed TLS listener");
                 let completed = match session.admit(None) {
-        Ok(session) => session.drive_until(server::accept::Listeners::new(root, Host::new(listener)), wait),
+        Ok(session) => session.drive_until(server::accept::Listeners::new(root, listener), wait),
         Err(failed) => failed.complete::<Infallible, _, _>(),
     };
     h1_watch.finish(completed.finish(&mut finish))
@@ -205,11 +203,11 @@ fn shares_driver_storage_with_h1() {
             } else {
                                    let prepared = h2.try_configure(sark_h2::server::task::timers::Disabled, sark_h2::server::task::service::Native::new())
                                        .expect("H2 protocol and retention");
-                                   let h2_app = Shared::try_multiplexed::<Tls<roles::Server>, KeyTag<2>, _>(
+                                   let h2_app = Shared::try_h2::<Tls<roles::Server>, KeyTag<2>>(
                 h2_brand, state, sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
                 let listener = prepared.build(h2_app, &watch, &mut session.driver()).expect("TLS listener");
                 let completed = match session.admit(None) {
-        Ok(session) => session.drive_until(server::accept::Listeners::new(root, Host::new(listener)), wait),
+        Ok(session) => session.drive_until(server::accept::Listeners::new(root, listener), wait),
         Err(failed) => failed.complete::<Infallible, _, _>(),
     };
     h1_watch.finish(completed.finish(&mut finish))
@@ -517,7 +515,7 @@ fn mixed_grpc(reject: bool, pressure: bool) {
                     tls::server_config(None).expect("mixed TLS config"),
                 )).expect("mixed TLS binding");
                 {
-                    let watch = dope::manifold::network::listener::Watch::new();
+                    let mut watch = dope::manifold::network::listener::Watch::new();
                     let hash = dope::runtime::random::HashState::new(&session.driver(),
                         dope::manifold::network::listener::Domain::for_listener(2));
                     let prepared = plan.tasks(1).report(
@@ -561,12 +559,22 @@ fn mixed_grpc(reject: bool, pressure: bool) {
                                 deadline::Phase::Handler, Duration::from_secs(2),
                             ).expect("HTTP handler deadline").try_with(
                                 deadline::Phase::Head, Duration::from_secs(2),
-                            ).expect("partial HTTP head deadline"), reject), mode::Direct.build(tls::Rpc, bank))
+                            ).expect("partial HTTP head deadline"), reject), sark_grpc::server::runtime::run::Application::new(tls::Rpc, bank))
                                                .expect("H2 protocol and retention");
-                                           let factory = Shared::try_multiplexed::<Tls<roles::Server>, KeyTag<2>, _>(
+                                           let factory = Shared::try_h2::<Tls<roles::Server>, KeyTag<2>>(
                             brand, state, sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
-                            let listener = prepared.build(factory, &watch, &mut session.driver()).expect("mixed TLS listener");
-                            session.with_quiesce(&mut finish, Host::new(listener), Duration::from_secs(2), |app| app.run().map(|_| ())).expect("mixed session").expect("mixed drive");
+                            let completed = {
+                                let (watch, wait) = watch.split();
+                                let listener = prepared.build(factory, watch, &mut session.driver()).expect("mixed TLS listener");
+                                session.with_quiesce(&mut finish, listener, Duration::from_secs(2), |app| {
+                                    app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
+                                })
+                            };
+                            watch.finish::<Infallible, _, _>(completed.map_err(lending::Error::Run))
+                                .as_ref().map_err(|cause| match cause {
+                                    lending::Error::Build(never) => match *never {},
+                                    lending::Error::Run(cause) => cause.cause(),
+                                }).expect("mixed session").as_ref().expect("mixed drive");
                         });
                         assert_eq!(state.0.get(), if reject || pressure { 0 } else { 5 }, "HTTP siblings and follow-up");
                     

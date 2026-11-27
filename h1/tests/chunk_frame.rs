@@ -26,12 +26,11 @@ fn scatter_matches_wire() {
         let frame = Frame::chunk(body);
         assert_eq!(frame.len(), expected.len());
         assert_eq!(
-            chunks::try_collect(&frame, NonZero::<usize>::MIN).expect("non-empty frame"),
+            chunks::collect(&frame, NonZero::<usize>::MIN),
             expected
         );
         assert_eq!(
-            chunks::try_collect(&frame, NonZero::new(7).expect("non-zero cap"))
-                .expect("non-empty frame"),
+            chunks::collect(&frame, NonZero::new(7).expect("non-zero cap")),
             expected
         );
     }
@@ -49,21 +48,16 @@ fn offsets_match_suffix() {
     let cap = cap.expect("non-zero traversal cap");
 
     for offset in 0..expected.len() {
-        let cursor =
-            frame.cursor(chunks::try_position(offset).expect("offset fits transfer domain"));
-        let cursor = cursor.expect("in-frame offset has a cursor");
-        let mut chunks = cursor;
+        // SAFETY: this loop admits offsets strictly below the exact frame length.
+        let mut chunks = unsafe {
+            frame.resume(&mut (), chunks::try_position(offset).expect("offset fits transfer domain"))
+        };
         let mut wire = Vec::with_capacity(expected.len() - offset);
         while let Some(chunk) = chunks.take_bytes(cap.get()).next() {
             wire.extend_from_slice(chunk.bytes());
         }
         assert_eq!(wire, expected[offset..]);
     }
-    assert!(
-        frame
-            .cursor(chunks::try_position(expected.len()).expect("offset fits transfer domain"))
-            .is_none()
-    );
 }
 
 #[test]
@@ -75,11 +69,12 @@ fn frames_retain_owners_without_allocation() {
         (Frame::chunk(chunk), Frame::terminator())
     });
     assert_eq!(allocations, 0);
-    let mut cursor = body.start();
+    // SAFETY: the closed Frame constructor retains this nonempty chunk.
+    let mut cursor = unsafe { body.resume(&mut (), dope::net::link::egress::data::Offset::ZERO) };
     let bytes = cursor.take_bytes(usize::MAX).nth(1).expect("chunk payload");
     assert_eq!(bytes.bytes().as_ptr(), pointer);
     assert_eq!(
-        chunks::try_collect(&end, NonZero::new(2).expect("non-zero cap")).expect("terminator"),
+        chunks::collect(&end, NonZero::new(2).expect("non-zero cap")),
         b"0\r\n\r\n"
     );
 }

@@ -1,4 +1,4 @@
-use std::{cell::Cell, io::Read as _, net::TcpStream, num::NonZero, time::Duration};
+use std::{cell::Cell, convert::Infallible, io::Read as _, net::TcpStream, num::NonZero, time::Duration};
 
 use dope::core::driver::life::creation::Attempt;
 use dope::core::driver::life::domain::Teardown;
@@ -8,20 +8,20 @@ use dope::core::io::socket::Listener;
 use dope::manifold::app::receive::limits::Budget;
 use dope::manifold::network::{listener as native, wire};
 use dope::manifold::network::wire::domain;
-use dope::runtime::{executor, shutdown};
-use dope::runtime::executor::{Build as _, session};
+use dope::core::{executor};
+use dope::core::executor::session;
+use dope::core::topology::lending;
 use dope::runtime::random::HashState;
 use dope_fiber::task::storage::scope::Brand;
 use dope_test::scope::Run;
-use o3::{buffer, buffer::hold::limits::Bound};
+use o3::buffer::hold::limits::Bound;
 use sark_core::manifold::stream::{Boundary, Section};
 use sark_fiber::Config;
 use sark_grpc::server::{
     Bank,
     config::Limits,
-    mode,
-    runtime::state::Error,
-    service::{self, handler, reply, timers},
+    runtime::{run, state::{Error, Store, active, storage::raw::Lazy}},
+    service::{self, handler, timers},
 };
 use sark_grpc::{Code, Status, metadata::Metadata, protocol::request};
 use sark_h2::{ClientRole, conn::{DataOutcome, event::Event, machine::Connection}};
@@ -99,10 +99,10 @@ impl<'d> runtime::app::Fault<
 
 struct OwnedRpc;
 
-pub fn check_owned_reply(
-    client: &mut Connection<ClientRole>,
+pub fn check_owned_reply<'d>(
+    client: &mut Connection<'d, ClientRole>,
     socket: &mut TcpStream,
-) -> Result<(), Event> {
+) -> Result<(), Event<'d>> {
     let metadata = Metadata::new();
     let fields = request::Fields::new(super::tls::UNARY, Some(b"localhost"), &metadata)
         .expect("gRPC fields");
@@ -132,7 +132,9 @@ pub fn check_owned_reply(
                 }
                 Event::Data { stream_id, data, .. } => {
                     assert_eq!(stream_id.id(), rpc);
-                    data.for_each(|bytes| body.extend_from_slice(bytes));
+                    for bytes in data.segments() {
+                        body.extend_from_slice(bytes);
+                    }
                 }
                 Event::PrefaceComplete | Event::SettingsApplied | Event::SettingsAck => {}
                 event => return Err(event),
@@ -145,24 +147,44 @@ pub fn check_owned_reply(
     Ok(())
 }
 
-impl handler::Handler for OwnedRpc {
+impl<'r, 'd, O> run::Business<'r, 'd, O> for OwnedRpc {
     type Call = ();
     type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = true;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn request<S: buffer::raw::Segment, W: reply::Write>(
+    fn start(
         &mut self,
+        _: &mut sark_h2::server::app::Turn<'_, '_, 'd, O>,
+        head: request::Head,
+        start: run::Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish((), Some(head), handler::Production::Idle);
+    }
+
+    fn request(
+        &mut self,
+        _: &mut sark_h2::server::app::Turn<'_, '_, 'd, O>,
+        _: active::Entry<'r>,
         _: &mut (),
-        _: &mut (),
-        _: service::Request<'_, S>,
-        response: &mut service::Response<'_, W>,
-    ) -> handler::RequestState {
+        _: service::Request<'_, 'd>,
+        response: &mut service::Response<'_>,
+    ) -> handler::Production {
         response.push_message(vec![8, 1]);
-        handler::RequestState::Complete
+        handler::Production::Idle
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut (), _: &mut service::Response<'_>) {
+        match proof {}
     }
 }
 
 pub fn run(
-    context: shutdown::ReadySource<'_>,
+    context: impl executor::Build<Shutdown: executor::Startup<Error: std::fmt::Debug>>,
     listener: Listener,
     terminal: fn(&dyn std::fmt::Debug) -> !,
 ) -> Result<(Snapshot, usize), Unexpected> {
@@ -193,9 +215,9 @@ pub fn run(
             let protocol = sark_h2::server::Plan::new(
                 super::server::CONFIG, settings::Receive::fixed::<64, { 32 << 10 }>(),
             ).expect("H2 limits");
-            let h2 = sark_grpc::server::Plan::new(OwnedRpc, &bank, mode::Direct)
-                .report(Construction(&failed))
-                .build::<wire::Identity, KeyTag<0>>(protocol).expect("H2 app");
+            let h2 = runtime::app::App::<KeyTag<0>, _, wire::Identity, _>::new(
+                run::Application::new(OwnedRpc, &bank), protocol, Construction(&failed),
+            ).expect("H2 app");
             let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
             let (prepared, deadline) = plan.prepare_in(
                 domain::Local::new(wire::Identity), &clock, hash, &mut session.driver(),
@@ -207,18 +229,23 @@ pub fn run(
                 binding, deadline, &clock,
             ).expect("HTTP app");
             let app = h2.cleartext(h1, budget);
-            let watch = native::Watch::new();
-            let root = prepared.build(app, &watch, &mut session.driver()).expect("combined listener");
-            let outcome = session.with_quiesce(&mut done, root, Duration::from_secs(2), |app| app.run());
+            let mut watch = native::Watch::new();
+            let outcome = {
+                let (watch, wait) = watch.split();
+                let root = prepared.build(app, watch, &mut session.driver()).expect("combined listener");
+                session.with_quiesce(&mut done, root, Duration::from_secs(2), |app| app.drive_until(wait))
+            };
+            let outcome = watch.finish::<Infallible, _, _>(outcome.map_err(lending::Error::Run));
             match &outcome {
                 Ok(Ok(_)) => {}
                 Ok(Err(cause)) => terminal(&("drive", cause)),
-                Err(cause) => terminal(&("session", cause.cause())),
+                Err(lending::Error::Run(cause)) => terminal(&("session", cause.cause())),
+                Err(lending::Error::Build(never)) => match *never {},
             }
             drop(outcome);
             assert!(watch.error().is_none(), "listener accept");
         })),
-        |event| reports.push(event),
+        &mut reports,
     );
     result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
     assert!(
@@ -235,7 +262,7 @@ sark_fiber::define_cleartext_route! {
 }
 
 pub fn run_plain(
-    context: shutdown::ReadySource<'_>,
+    context: impl executor::Build<Shutdown: executor::Startup<Error: std::fmt::Debug>>,
     listener: Listener,
     terminal: fn(&dyn std::fmt::Debug) -> !,
 ) {
@@ -257,8 +284,9 @@ pub fn run_plain(
             let protocol = sark_h2::server::Plan::new(
                 super::server::CONFIG, settings::Receive::fixed::<64, { 32 << 10 }>(),
             ).expect("H2 limits");
-            let h2 = sark_grpc::server::Plan::new(OwnedRpc, &bank, mode::Direct)
-                .build::<wire::Identity, KeyTag<0>>(protocol).expect("H2 app");
+            let h2 = runtime::app::App::<KeyTag<0>, _, wire::Identity, _>::new(
+                run::Application::new(OwnedRpc, &bank), protocol, native::handler::failures::Close,
+            ).expect("H2 app");
             let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
             let (prepared, deadline) = plan.prepare_in(
                 domain::Local::new(wire::Identity), &clock, hash, &mut session.driver(),
@@ -270,18 +298,23 @@ pub fn run_plain(
                 binding, deadline, &clock,
             ).expect("HTTP app");
             let app = h2.cleartext(h1, budget);
-            let watch = native::Watch::new();
-            let root = prepared.build(app, &watch, &mut session.driver()).expect("combined listener");
-            let outcome = session.with_quiesce(&mut done, root, Duration::from_secs(2), |app| app.run());
+            let mut watch = native::Watch::new();
+            let outcome = {
+                let (watch, wait) = watch.split();
+                let root = prepared.build(app, watch, &mut session.driver()).expect("combined listener");
+                session.with_quiesce(&mut done, root, Duration::from_secs(2), |app| app.drive_until(wait))
+            };
+            let outcome = watch.finish::<Infallible, _, _>(outcome.map_err(lending::Error::Run));
             match &outcome {
                 Ok(Ok(_)) => {}
                 Ok(Err(cause)) => terminal(&("drive", cause)),
-                Err(cause) => terminal(&("session", cause.cause())),
+                Err(lending::Error::Run(cause)) => terminal(&("session", cause.cause())),
+                Err(lending::Error::Build(never)) => match *never {},
             }
             drop(outcome);
             assert!(watch.error().is_none(), "listener accept");
         }),
-        |event| reports.push(event),
+        &mut reports,
     );
     result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
     assert!(reports.events().expect("retirement").is_empty(), "{reports:?}");

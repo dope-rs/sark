@@ -1,7 +1,10 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use crate::{app::{serve, spec}, runtime::paths::Paths};
+use crate::{
+    app::{serve, spec},
+    runtime::paths::Paths,
+};
 
 pub(super) fn define(
     paths: &Paths,

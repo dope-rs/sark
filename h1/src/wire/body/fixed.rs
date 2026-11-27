@@ -1,8 +1,8 @@
-use core::{mem, num};
+use core::{mem, num::NonZero};
 
-use sark_core::body::admit::Retention;
+use sark_core::body::{Codec, Intake};
 
-use crate::wire::body::{Fragments, ingress, shape::Shape};
+use sark_core::body::ingress::{self, Ranges, Shape};
 
 #[derive(Clone, Copy)]
 pub struct Complete {
@@ -10,102 +10,74 @@ pub struct Complete {
     pub body_len: usize,
 }
 
-#[derive(Debug)]
-pub enum Error {
-    Bad,
-    Ingress(ingress::Error),
-}
-
-impl From<ingress::Error> for Error {
-    fn from(error: ingress::Error) -> Self {
-        Self::Ingress(error)
-    }
-}
-
-/// Owner-preserving state for a fixed-length body that crossed a transport
-/// boundary. Only one staging page is retained by the protocol; complete pages
-/// move immediately into the routed continuation.
-#[derive(Default)]
-pub enum Fixed {
-    #[default]
-    Vacant,
-    Active {
-        remaining: num::NonZero<usize>,
-        body_len: num::NonZero<usize>,
-    },
+pub struct Fixed {
+    remaining: NonZero<usize>,
 }
 
 impl Fixed {
-    pub(crate) fn begin(
-        &mut self,
-        input: crate::Input<'_>,
-        head: usize,
-        total: usize,
-        keep: Retention,
-        fragments: &mut impl Fragments,
-        store: &mut ingress::Ingress<'_>,
-    ) -> Result<usize, Error> {
-        if !matches!(self, Self::Vacant) {
-            return Err(Error::Bad);
+    /// # Safety
+    /// Pages and ranges are disjoint fields of the same issuing request root.
+    pub unsafe fn begin<'d, C: Codec<'d>>(
+        bytes: &[u8],
+        declared: NonZero<usize>,
+        remaining: NonZero<usize>,
+        scan: &mut C::Scan,
+        pages: &mut ingress::Ingress<'d, C::Buffer>,
+        ranges: &mut Ranges,
+    ) -> Result<Self, ingress::Error> {
+        match C::INTAKE {
+            Intake::Discard => {}
+            Intake::Scan => C::scan(scan, bytes),
+            Intake::Retain => {
+                // SAFETY: the caller owns the unchanged request-root pair.
+                unsafe {
+                    pages.start(ranges, Shape::Flat);
+                    pages.push_flat(ranges, bytes, declared)?;
+                }
+            }
         }
-        let source = input.as_slice();
-        let bytes = source.len();
-        let Some(data) = source.get(head..) else { return Err(Error::Bad); };
-        if bytes >= total { return Err(Error::Bad); }
-        let body_len = num::NonZero::<usize>::MIN.saturating_add(total - head - 1);
-        let left = num::NonZero::<usize>::MIN.saturating_add(total - bytes - 1);
-        store.start(keep, Shape::Flat);
-        *self = Self::Active {
-            remaining: body_len,
-            body_len,
-        };
-        store.push_flat(data, body_len)?;
-        fragments.push(data);
-        *self = Self::Active {
-            remaining: left,
-            body_len,
-        };
-        Ok(bytes)
+        Ok(Self { remaining })
     }
 
-    pub(crate) fn resume(
+    /// # Safety
+    /// Pages and ranges retain the association established by begin.
+    pub unsafe fn resume<'d, C: Codec<'d>>(
         &mut self,
         wire: &[u8],
-        fragments: &mut impl Fragments,
-        store: &mut ingress::Ingress<'_>,
-    ) -> Result<Option<Complete>, Error> {
-        let Self::Active {
-            remaining: left,
-            body_len,
-        } = *self
-        else {
-            return Err(Error::Bad);
-        };
-        let data = match wire.get(..left.get()) {
+        declared: NonZero<usize>,
+        scan: &mut C::Scan,
+        pages: &mut ingress::Ingress<'d, C::Buffer>,
+        ranges: &mut Ranges,
+    ) -> Result<Option<Complete>, ingress::Error> {
+        let data = match wire.get(..self.remaining.get()) {
             Some(data) => data,
             None => wire,
         };
-        let used = data.len();
-        store.push_flat(data, body_len)?;
-        fragments.push(data);
-        if let Some(left) = num::NonZero::new(left.get() - used) {
-            *self = Self::Active {
-                remaining: left,
-                body_len,
-            };
+        match C::INTAKE {
+            Intake::Discard => {}
+            Intake::Scan => C::scan(scan, data),
+            Intake::Retain => {
+                // SAFETY: the original root keeps both fields exclusively borrowed.
+                unsafe { pages.push_flat(ranges, data, declared)?; }
+            },
+        }
+        if let Some(remaining) = NonZero::new(self.remaining.get() - data.len()) {
+            self.remaining = remaining;
             return Ok(None);
         }
-        store.finish()?;
-        *self = Self::Vacant;
+        if C::INTAKE == Intake::Retain {
+            // SAFETY: finish consumes no ranges loan beyond this root borrow.
+            unsafe { pages.finish(ranges)?; }
+        }
         Ok(Some(Complete {
-            consumed: used,
-            body_len: body_len.get(),
+            consumed: data.len(),
+            body_len: declared.get(),
         }))
     }
 }
 
 const _: () = {
-    assert!(mem::size_of::<Fixed>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Fixed>() == mem::size_of::<usize>());
     assert!(mem::align_of::<Fixed>() == mem::align_of::<usize>());
     assert!(!mem::needs_drop::<Fixed>());
 };

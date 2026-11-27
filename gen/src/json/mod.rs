@@ -210,15 +210,21 @@ pub(super) fn build(
     };
 
     let decode = quote::quote! {
-        let mut #v_decode = #ns_json::segment::Decoder::<Self>::one(#v_bytes)?;
+        let mut #v_decode = #ns_json::segment::Decoder::<Self>::new(::std::iter::once(#v_bytes))?;
         loop {
-            match #v_decode.poll(::core::num::NonZero::<::core::primitive::usize>::MAX) {
-                #ns_json::segment::Progress::Ready(#v_done) => return ::core::result::Result::Ok(#v_done),
-                #ns_json::segment::Progress::Failed(#v_error) => return ::core::result::Result::Err(#v_error),
-                #ns_json::segment::Progress::NeedInput => {
-                    return ::core::result::Result::Err(#ns_json::Error::Invalid.into());
-                }
-                #ns_json::segment::Progress::Pending => {}
+            match #v_decode.poll(
+                ::core::num::NonZero::<::core::primitive::usize>::MAX,
+                ::core::ops::ControlFlow::Break(()),
+            ) {
+                ::core::task::Poll::Ready(::core::result::Result::Ok(
+                    ::core::ops::ControlFlow::Break(((), #v_done)),
+                )) => return ::core::result::Result::Ok(#v_done),
+                ::core::task::Poll::Ready(::core::result::Result::Err(#v_error)) =>
+                    return ::core::result::Result::Err(#v_error),
+                ::core::task::Poll::Ready(::core::result::Result::Ok(
+                    ::core::ops::ControlFlow::Continue(#v_error),
+                )) => match #v_error {},
+                ::core::task::Poll::Pending => {}
             }
         }
     };

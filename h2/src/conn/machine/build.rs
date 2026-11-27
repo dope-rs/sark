@@ -11,10 +11,10 @@ use crate::conn::{
     registry::Registry,
 };
 
-impl<F, C, E> Connection<crate::ServerRole, F, C, rules::RejectPush, E>
+impl<'d, F, C, E> Connection<'d, crate::ServerRole, F, C, rules::RejectPush, E>
 where
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     E: event::Evidence,
 {
     pub(crate) fn from_runtime_seed(
@@ -52,11 +52,11 @@ where
     }
 }
 
-impl<R, F, C, A, E> Connection<R, F, C, A, E>
+impl<'d, R, F, C, A, E> Connection<'d, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {

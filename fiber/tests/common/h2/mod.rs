@@ -2,7 +2,6 @@
 
 use std::{net::SocketAddr, ops::ControlFlow, time::Duration};
 
-use dope::manifold::app::Host;
 use sark::{Guard, Head};
 use sark_http::field::{Entry, Pseudo};
 

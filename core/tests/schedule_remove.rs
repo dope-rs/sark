@@ -34,7 +34,7 @@ fn settle_control_failure() {
             live: false,
             dropped: &dropped,
         };
-        let (report, allocs) = Tracker::count(|| run.drive(&mut driver));
+        let (report, allocs) = Tracker::count(|| driver.drive(&mut run));
         assert_eq!(allocs, 0);
         assert_eq!(driver.calls, 1);
         assert!(driver.live);

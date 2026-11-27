@@ -35,7 +35,7 @@ fn setters_and_owner() {
         &input, line.version(),
     ).ok().flatten().is_none());
     let mut source = <Wire as Storage<Request, line::Parts>>::capture(
-        line, NonZero::new(input.len()).expect("nonempty line"),
+        &line, NonZero::new(input.len()).expect("nonempty line"),
     ).expect("owned fields");
     let values = SETS.take();
     assert_eq!(values.as_slice(), [b"once"]);
@@ -82,7 +82,7 @@ fn captured_list_members() {
         ).ok().expect("fields");
         if result.is_none() {
             let mut source = <Wire as Storage<Request, line::Parts>>::capture(
-                line, NonZero::new(split).expect("nonempty prefix"),
+                &line, NonZero::new(split).expect("nonempty prefix"),
             ).expect("owned prefix");
             assert!(head::resume::<Request, (), false>(
                 &mut source, &mut cursor, &mut raw, &mut admission,
@@ -106,7 +106,7 @@ fn bad_field_rejects() {
         bytes, line.version(),
     ).ok().flatten().is_none());
     let mut source = <Wire as Storage<Request, line::Parts>>::capture(
-        line, NonZero::new(bytes.len()).expect("nonempty prefix"),
+        &line, NonZero::new(bytes.len()).expect("nonempty prefix"),
     ).expect("owned prefix");
     assert!(matches!(
         head::resume::<Request, (), false>(
@@ -146,7 +146,7 @@ fn upgrade_errors_follow_canonical_field_admission() {
             let result = match result {
                 Ok(None) => {
                     let mut source = <Wire as Storage<Request, line::Parts>>::capture(
-                        line, NonZero::new(split).expect("nonempty prefix"),
+                        &line, NonZero::new(split).expect("nonempty prefix"),
                     ).expect("owned prefix");
                     head::resume::<Request, Upgrade, false>(
                         &mut source, &mut cursor, &mut raw, &mut admission,
@@ -162,7 +162,7 @@ fn upgrade_errors_follow_canonical_field_admission() {
                         full.plan(), full.version(), target::Policy::Require,
                     ).expect("canonical target").body();
                     let error = <Upgrade as sark_http::h1::head::Admission>::finish(
-                        admission, &full, &canonical, body,
+                        admission, &full.as_ref(), &canonical, body,
                     ).err().expect("invalid opening");
                     Error::Admission(error)
                 }
@@ -197,7 +197,7 @@ fn transfer_coding_admission() {
             ).ok().expect("valid coding");
             if result.is_none() {
                 let mut source = <Wire as Storage<Request, line::Parts>>::capture(
-                    line, NonZero::new(split).expect("nonempty prefix"),
+                    &line, NonZero::new(split).expect("nonempty prefix"),
                 ).expect("owned prefix");
                 assert!(head::resume::<Request, (), false>(
                     &mut source, &mut cursor, &mut raw, &mut admission,
@@ -224,7 +224,7 @@ fn http10_ignores_upgrade() {
         ).ok().expect("HTTP/1.0 fields");
         if result.is_none() {
             let mut source = <Wire as Storage<Request, line::Parts>>::capture(
-                line, NonZero::new(split).expect("nonempty prefix"),
+                &line, NonZero::new(split).expect("nonempty prefix"),
             ).expect("owned prefix");
             assert!(head::resume::<Request, (), false>(
                 &mut source, &mut cursor, &mut raw, &mut admission,
@@ -245,7 +245,7 @@ fn http10_ignores_upgrade() {
         bytes, line.version(),
     ).ok().flatten().is_none());
     let mut source = <Wire as Storage<Request, line::Parts>>::capture(
-        line, NonZero::new(bytes.len()).expect("nonempty prefix"),
+        &line, NonZero::new(bytes.len()).expect("nonempty prefix"),
     ).expect("owned prefix");
     assert!(matches!(
         head::resume::<Request, (), false>(
@@ -275,7 +275,7 @@ fn whole_and_split() {
                 let result = match result {
                     Ok(None) => {
                         let mut source = <Wire as Storage<Request, line::Parts>>::capture(
-                            line, NonZero::new(split).expect("nonempty prefix"),
+                            &line, NonZero::new(split).expect("nonempty prefix"),
                         ).expect("owned prefix");
                         head::resume::<Request, (), false>(
                             &mut source, &mut cursor, &mut raw, &mut admission,
@@ -314,7 +314,7 @@ fn split_head_excludes_following_bytes() {
             first, line.version(),
         ).ok().flatten().is_none());
         let mut source = <Wire as Storage<Request, line::Parts>>::capture(
-            line, NonZero::new(first.len()).expect("nonempty prefix"),
+            &line, NonZero::new(first.len()).expect("nonempty prefix"),
         ).expect("owned prefix");
         assert!(head::resume::<Request, (), false>(
             &mut source, &mut cursor, &mut raw, &mut admission,
@@ -341,7 +341,7 @@ fn split_header_storage_precedes_fields() {
             bytes, line.version(),
         ).ok().flatten().is_none());
         let mut source = <Wire as Storage<Request, line::Parts>>::capture(
-            line, NonZero::new(bytes.len()).expect("nonempty prefix"),
+            &line, NonZero::new(bytes.len()).expect("nonempty prefix"),
         ).expect("owned prefix");
         if fail {
             suffix[2] = b' ';
@@ -402,7 +402,7 @@ fn route_bound_precedes_retention() {
             let result = match result {
                 Ok(None) => {
                     let mut source = <Wire as Storage<Request, line::Parts>>::capture(
-                        line, NonZero::new(split).expect("nonempty prefix"),
+                        &line, NonZero::new(split).expect("nonempty prefix"),
                     ).expect("owned prefix");
                     let measurement = Tracker::begin();
                     let result = head::resume::<Request, head::Admission, false>(
