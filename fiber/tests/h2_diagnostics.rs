@@ -17,12 +17,11 @@ use common::h2::{
 };
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope::core::driver::{schedule, storage};
-use dope::manifold::app::Host;
 use dope::manifold::network::listener::handler::Application;
 use dope::manifold::timing;
 use dope::manifold::network::wire;
-use dope::runtime::executor;
-use dope::runtime::executor::session;
+use dope::core::executor;
+use dope::core::executor::session;
 use dope::core::driver::settings::claim::Needs;
 use dope_test::scope::Run;
 use dope_fiber::task::storage::scope::Brand;
@@ -70,20 +69,21 @@ fn construction_keeps_allocation_owner() {
                                                 causes.push(format!("{cause:?}"));
                                             })).prepare_in(wire::domain::Local::new(wire::Identity), hash, &mut session.driver()).expect("H2 storage");
                                                 let prepared = prepared.try_configure(timers::Disabled, sark_h2::server::task::service::Native::new()).expect("H2 protocol and retention");
-                                                let factory = H2TaskApp::try_multiplexed::<wire::Identity, KeyTag<0>, _>(
+                                                let factory = H2TaskApp::try_h2::<wire::Identity, KeyTag<0>>(
                                                 brand, &server.state, sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
                                                 let listener = prepared.build(factory, &watch, &mut session.driver()).expect("H2 listener");
                                             
                                                     let seed = session.driver().driver_ref().random_seed().map(|words| words);
                                                     session.with_quiesce(
-                                                        &mut done, Host::new(listener), Duration::from_secs(2),
+                                                        &mut done, listener, Duration::from_secs(2),
                                                         |mut app| {
-                                                            let (_, allocations) = app.inspect(Host::manifold, |listener| {
+                                                            let (_, allocations) = {
+                                                                let listener = app.inspect();
                                                                 // SAFETY: the installed listener structurally pins its application.
                                                                 let handler = unsafe { listener.map_unchecked(|listener| listener.handler()) };
                                                                 Tracker::count(|| Application::<KeyTag<0>>::connection(handler, &seed)
                                                                     .map(drop).expect("connection"))
-                                                            });
+                                                            };
                                                             Tracker::fail_after(allocations - remaining, || app.run().map(|_| ()))
                                                         },
                                                     ).expect("runtime").expect("drive");
@@ -110,9 +110,9 @@ fn construction_keeps_allocation_owner() {
 fn stream_failure_isolated() {
     use std::rc::Rc;
 
-    use common::route::body::{
-        Trace,
-        stream::{Failure, StreamFailureDispatch},
+    use common::{
+        chunks::Trace,
+        route::body::stream::{Failure, StreamFailureDispatch},
     };
     use sark_h2::{conn::event::Event, server::runtime::app::Failure as Report};
     use sark_http::field::{self, Entry, Pseudo, Value};
@@ -168,15 +168,11 @@ fn stream_failure_isolated() {
                                     wire::Identity,
                                 ), hash, &mut session.driver()).expect("H2 storage");
                             let prepared = prepared.try_configure(timers::Disabled, sark_h2::server::task::service::Native::new()).expect("H2 protocol and retention");
-                            let router = StreamFailureDispatch::try_multiplexed::<
-                            wire::Identity,
-                            KeyTag<0>,
-                            _,
-                        >(
+                            let router = StreamFailureDispatch::try_h2::<wire::Identity, KeyTag<0>>(
                             brand, &state, sark_fiber::Config::new(2), prepared.binding(session.driver().driver_ref())).expect("H2 application");
                             let listener = prepared.build(router, &watch, &mut session.driver()).expect("H2 listener");
                         
-                                    session.with_quiesce(&mut done, Host::new(listener), Duration::from_secs(2), |app| app.run().map(|_| ()))
+                                    session.with_quiesce(&mut done, listener, Duration::from_secs(2), |app| app.run().map(|_| ()))
                                         .expect("runtime")
                                         .expect("drive")
                                 
@@ -358,10 +354,10 @@ fn response_header_cause_once() {
                                                 
                                                                            let prepared = prepared.try_configure(task::timers::Disabled, mode::Direct.build(Rpc, bank))
                                                                                .expect("H2 protocol and retention");
-                                                                           let router = H2TaskApp::try_multiplexed::<wire::Identity, KeyTag<0>, _>(
+                                                                           let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<0>>(
                                                     brand, &server.state, sark_fiber::Config::new(2), prepared.binding(session.driver().driver_ref())).expect("H2 application");
                                                     let listener = prepared.build(router, &watch, &mut session.driver()).expect("mixed listener");
-                                                    session.with_quiesce(&mut done, Host::new(listener), Duration::from_secs(2), |app| app.run().map(|_| ()))
+                                                    session.with_quiesce(&mut done, listener, Duration::from_secs(2), |app| app.run().map(|_| ()))
                                                         .expect("runtime").expect("drive");
                                                 
                                                 };
@@ -377,11 +373,11 @@ fn response_header_cause_once() {
                                                     panic!("native observer owns response diagnostics")
                                                 }).prepare_in(wire, hash, &mut session.driver()).expect("H2 storage");
                                                     let prepared = prepared.try_configure(timers::Disabled, sark_h2::server::task::service::Native::new()).expect("H2 protocol and retention");
-                                                    let router = H2TaskApp::try_multiplexed::<wire::Identity, KeyTag<0>, _>(
+                                                    let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<0>>(
                                                 brand, &server.state, sark_fiber::Config::new(2), prepared.binding(session.driver().driver_ref())).expect("H2 application");
                                                     let listener = prepared.build(router, &watch, &mut session.driver()).expect("H2 listener");
                                                 
-                                                    session.with_quiesce(&mut done, Host::new(listener), Duration::from_secs(2), |app| app.run().map(|_| ()))
+                                                    session.with_quiesce(&mut done, listener, Duration::from_secs(2), |app| app.run().map(|_| ()))
                                                         .expect("runtime").expect("drive");
                                                 
                                                 };

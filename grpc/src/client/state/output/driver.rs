@@ -40,13 +40,13 @@ impl Pending {
         }
     }
 
-    pub(in crate::client::state) fn turn<C>(
+    pub(in crate::client::state) fn turn<'d, C>(
         &mut self,
-        conn: &mut crate::client::state::Connection<C>,
+        conn: &mut crate::client::state::Connection<'d, C>,
         key: stream::Key,
     ) -> Result<ControlFlow<conn::DataBlock, bool>, conn::Error>
     where
-        C: session::Storage,
+        C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     {
         let sent = match self {
             Self::Message {

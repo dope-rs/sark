@@ -97,7 +97,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Send<'a, 'd, P, A> {
         let conn = self.conn;
         let target = target.into();
         conn.reply()
-            .send(target, output::WritePayload::Shared(data), boundary)
+            .send(target, output::WritePayload::from(data), boundary)
             .map_err(|(error, _)| error)?;
         Ok(())
     }

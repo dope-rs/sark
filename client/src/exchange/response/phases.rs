@@ -1,7 +1,7 @@
 use std::{num::NonZero, ops::ControlFlow, pin, task};
 
 use dope_fiber::{abi, context};
-use o3::buffer::{resident, segments};
+use o3::buffer::segments;
 use o3::mem::slot;
 use crate::{Failure, Safety, protocol::response, reply, reply::assembly};
 
@@ -19,7 +19,7 @@ pub(crate) trait Events<'d>: Unpin {
 impl<'app, 'd, S> Head<'app, 'd, S> {
     pub(crate) fn new(
         stream: S,
-        pool: &'app segments::Pool<resident::Shared<'d>>,
+        pool: &'app segments::source::ContiguousPool<'d>,
     ) -> Self {
         Self {
             state: Some((stream, assembly::Assembly::new(pool))),

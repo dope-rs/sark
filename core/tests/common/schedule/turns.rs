@@ -39,11 +39,19 @@ pub struct Writer {
     pub invalid: bool,
 }
 
-impl schedule::Driver<Stage> for Writer {
-    type Key = key::Handle;
-    type Block = Blocked;
-    type Permit = NonZero<usize>;
+impl Writer {
 
+    pub fn drive(
+        &mut self, run: &mut schedule::Runtime<key::Handle, Stage, Blocked>,
+    ) -> schedule::Report {
+        let mut round = run.round::<false>();
+        while let Some((entry, advance)) = round.next() {
+            let Some(permit) = self.permit() else { break; };
+            let class = advance.class();
+            advance.record(self.turn(permit, entry, class));
+        }
+        round.finish().1
+    }
     fn permit(&mut self) -> Option<NonZero<usize>> {
         let permit = NonZero::new(self.remaining)?;
         self.remaining -= 1;
@@ -53,7 +61,7 @@ impl schedule::Driver<Stage> for Writer {
     fn turn(
         &mut self,
         permit: NonZero<usize>,
-        mut slot: schedule::Entry<'_, Self::Key, Stage>,
+        mut slot: schedule::Entry<'_, key::Handle, Stage>,
         class: schedule::WorkClass,
     ) -> schedule::ControlTurn<Blocked> {
         match class {

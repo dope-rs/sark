@@ -7,7 +7,7 @@ use dope::{
         io::socket::Listener,
     },
     manifold::{network::listener::{self as native, conn}, timing::interval::Interval},
-    runtime::{executor::{self, Build as _, session}, random::HashState, shutdown::ReadySource},
+    core::executor::{self, session}, runtime::random::HashState,
 };
 use sark_core::life;
 use sark_fiber::{
@@ -66,6 +66,7 @@ sark_fiber::define_route! {
         POST "/body" => body,
         GET "/encoding" => request(query) encoding::plain,
         GET "/encoding-gzip" => request(query) encoding::optional,
+        HEAD "/encoding-gzip" => request(query) encoding::optional,
         GET "/encoding-required" => request(query) encoding::required,
     }
 }
@@ -96,7 +97,7 @@ pub fn record(
 
 pub fn try_run(
     plan: server::Http1Plan,
-    context: ReadySource<'_>,
+    context: impl executor::Build<Shutdown: executor::Startup<Error: std::fmt::Debug>>,
     listener: Listener,
     observer: impl for<'d> life::Observer<conn::Id<'d, KeyTag<{ server::HTTP_LISTENER_ID }>>, u64>,
     audits: &Cell<Option<life::audit::Snapshot>>,
@@ -135,7 +136,7 @@ pub fn try_run(
             drop(outcome);
             assert!(watch.error().is_none(), "listener accept");
         }),
-        server::reporting(&mut reports),
+        &mut reports,
     );
     result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
     assert_eq!(audits.get(), None);

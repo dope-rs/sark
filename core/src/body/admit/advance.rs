@@ -1,11 +1,11 @@
-use crate::{body::admit, manifold::stream::Boundary};
+use crate::body::admit;
 
-pub(in crate::body) struct Advance<'a> {
-    pub(super) track: &'a mut admit::Track<Boundary>,
+pub(in crate::body) struct Advance<'a, P = admit::Open, B: admit::Extent = usize> {
+    pub(super) track: &'a mut admit::Track<P, B>,
     pub(super) next: usize,
 }
 
-impl Advance<'_> {
+impl<P, B: admit::Extent> Advance<'_, P, B> {
     pub(in crate::body) fn commit(self) {
         self.track.len = self.next;
     }

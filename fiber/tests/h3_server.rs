@@ -1,8 +1,13 @@
-pub mod common;
+pub mod common {
+    pub mod chunks;
+    pub mod decimal;
+    pub mod full;
+    pub mod h3;
+}
 
-use std::{cell::Cell};
+use std::{cell::Cell, convert::Infallible};
 
-use common::server::h3::{
+use common::h3::{
     apps::{DUPLEX_INITIAL, FAIR_REQUESTS},
     proof::{
         CancelAction, Cancellation, ConnKey, Dispatch, JSON_INPUT, LARGE_JSON_INPUT,
@@ -20,8 +25,11 @@ use sark_core::{
 use sark_h3::{
     conn::options::{self, Egress},
     frame,
-    manifold::server::{deadline, rotation::Policy},
+    manifold::server::{Config, deadline, rotation::Policy},
+    qpack::encoder::Encoder,
 };
+
+use sark_http::field::{Entry, Lower, Pseudo, Value, literal};
 
 fn run(scenario: Scenario<'_>) -> Proof<'_> {
     run_with(scenario, Disabled)
@@ -30,7 +38,7 @@ fn run(scenario: Scenario<'_>) -> Proof<'_> {
 fn run_with<'a>(scenario: Scenario<'a>, lifetime: impl for<'d> Policy<'d>) -> Proof<'a> {
     let name = scenario.name;
     scenario.try_run_with(
-        common::server::h3::sessions::plain,
+        common::h3::sessions::plain,
         options::Config::default(),
         None,
         lifetime,
@@ -171,7 +179,7 @@ fn sync_rejection() {
             linked: 0,
         }
         .try_run_with(
-            common::server::h3::sessions::plain,
+            common::h3::sessions::plain,
             Default::default(),
             None,
             Disabled,
@@ -299,7 +307,7 @@ fn duplex_retries_only_temporary_pressure() {
             linked: 0,
         }
         .try_run_with(
-            common::server::h3::sessions::plain,
+            common::h3::sessions::plain,
             options::Config {
                 egress: Egress {
                     write_capacity: capacity,
@@ -671,7 +679,7 @@ fn json_failure_precedes_next_data() {
         linked: 1,
     }
     .try_run_with(
-        common::server::h3::sessions::plain,
+        common::h3::sessions::plain,
         options::Config::default(),
         None,
         Disabled,
@@ -707,7 +715,7 @@ fn json_failure_precedes_next_data() {
 
 #[test]
 fn stream_observes_without_retention() {
-    use common::server::h3::observer::StreamObserver;
+    use common::h3::observer::StreamObserver;
     use o3::buffer::hold;
 
     let charge = Cell::new(None);
@@ -721,7 +729,7 @@ fn stream_observes_without_retention() {
         linked: 0,
     }
     .try_run_with(
-        common::server::h3::sessions::plain,
+        common::h3::sessions::plain,
         Default::default(),
         None,
         Disabled,
@@ -757,7 +765,7 @@ fn stream_failure_isolated() {
         linked: 0,
     }
     .try_run_with(
-        common::server::h3::sessions::plain,
+        common::h3::sessions::plain,
         Default::default(),
         None,
         Disabled,
@@ -775,7 +783,7 @@ fn stream_failure_isolated() {
 
 #[test]
 fn routed_response_or_unsupported() {
-    use common::server::h3::sessions::Error;
+    use common::h3::sessions::Error;
     use dope::core::io::datagram;
     use dope_quic::runtime::{endpoint::server::Plan, routing};
 
@@ -819,7 +827,7 @@ fn routed_response_or_unsupported() {
 fn quiet_connection_failures() {
     use std::{num::NonZero, time::Duration};
 
-    use common::server::h3::{proof::Failure, sessions::Error};
+    use common::h3::{proof::Failure, sessions::Error};
     use sark_core::life::session::Config;
     use sark_h3::manifold::server::failure::Quiet;
 
@@ -883,7 +891,7 @@ fn quiet_connection_failures() {
             linked: 0,
         }
         .try_run_with(
-            common::server::h3::sessions::plain,
+            common::h3::sessions::plain,
             Default::default(),
             send_bytes,
             Config::try_new(age, drain).expect("finite lifetime"),
@@ -1023,7 +1031,7 @@ fn stream_rejects_intrinsic_pressure() {
             linked: 0,
         }
         .try_run_with(
-            common::server::h3::sessions::plain,
+            common::h3::sessions::plain,
             protocol,
             Some(send_bytes),
             Disabled,
@@ -1139,4 +1147,801 @@ fn scheduler_fairness() {
         must_finish_before_last: Some(quick),
         linked: 0,
     });
+}
+
+#[test]
+fn handler_deadline() {
+    use o3::base::time::Positive;
+    use sark_core::{
+        deadline::{Phase, config::Config},
+        life::Event,
+    };
+
+    for (mut pending, phase) in [
+        (Spec::new(b"/async/cancel", b""), Phase::Handler),
+        (
+            Spec::new(b"/async/stream/park", b"retained-stream"),
+            Phase::Total,
+        ),
+        (Spec::reserved(), Phase::Head),
+    ] {
+        pending.expect.error = Some(frame::ErrorCode::RequestCancelled);
+        let mut quick = Spec::new(b"/async/quick", b"");
+        quick.dispatch = Dispatch::AfterFailure;
+        let proof = Scenario {
+            name: "handler-deadline-then-quick",
+            requests: vec![pending, quick],
+            expected_bodies: vec![None, Some(b"quick")],
+            task_capacity: 1,
+            cancellation: None,
+            must_finish_before_last: None,
+            linked: 0,
+        }
+        .try_run_with(
+            common::h3::sessions::plain,
+            Default::default(),
+            None,
+            Disabled,
+            Config::new(phase, Positive::from_secs::<1>()),
+            |cause| eprintln!("lifecycle diagnostic: {cause:?}"),
+            sark_core::life::mode::Observed::new,
+            |outcome| outcome.expect("handler deadline and same-connection follow-up"),
+        );
+        if phase == Phase::Handler {
+            assert_eq!(proof.cancel.dropped.get(), 1);
+        } else if phase == Phase::Total {
+            assert!(proof.stream.polls.get() >= 3);
+            assert_eq!(proof.stream.drops.get(), 1);
+            assert!(!proof.stream.moved.get());
+        }
+        assert!(proof.cancel.followup);
+        assert_eq!(
+            proof
+                .trace
+                .events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    Event::ExchangeDeadlineExpired {
+                        phase: expired,
+                        ..
+                    } if *expired == phase
+                ))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn reports_rejected_ingress() {
+    let limit = Config::default().protocol.ingress.field_section_bytes;
+    let field = Entry::new(
+        literal!(Lower::try_bytes(b"accept")),
+        literal!(Value::try_bytes(b"*/*")),
+    );
+    let mut block = Vec::new();
+    Encoder::new()
+        .encode(0, vec![field; limit / 41 + 1], &mut block)
+        .expect("static oversized field section");
+    let mut wire = Vec::new();
+    frame::Payload::encode(frame::TYPE_HEADERS, &block, &mut wire).expect("HEADERS frame");
+    let expected = format!(
+        "H3(Qpack(FieldCapacity {{ available: {}, required: 32 }}))",
+        limit % 41
+    );
+
+    let mut deferred = [0x21, 0].repeat(33);
+    deferred.push(frame::TYPE_HEADERS.get() as u8);
+    for (wire, boundary, expected) in [
+        (wire.as_slice(), Boundary::More, expected.as_str()),
+        (wire.as_slice(), Boundary::End, expected.as_str()),
+        (
+            deferred.as_slice(),
+            Boundary::End,
+            "H3(Incomplete { stream_id: 0, buffered: 1, cause: VarInt(Underflow { actual: 0, required: 1 }) })",
+        ),
+    ] {
+        let cause = Cell::new(None);
+        let mut request = Spec::new(b"/", b"");
+        request.head.wire = Some(wire);
+        request.data.boundary = boundary;
+        request.expect.input_finished = false;
+        request.expect.connection_closed = true;
+        Scenario {
+            name: "invalid-ingress-closes",
+            requests: vec![request],
+            expected_bodies: vec![None],
+            task_capacity: 1,
+            cancellation: None,
+            must_finish_before_last: None,
+            linked: 0,
+        }
+        .try_run_with(
+            common::h3::sessions::plain,
+            Default::default(),
+            None,
+            Disabled,
+            deadline::Disabled,
+            |error| assert!(cause.replace(Some(format!("{error:?}"))).is_none()),
+            sark_core::life::mode::Observed::new,
+            |outcome| outcome.expect("invalid ingress closes without waiting for input"),
+        );
+        assert_eq!(cause.take().as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn rejected_head_reconciles_pending_parser_credit() {
+    let length = (Config::default().max_request_body_bytes + 1).to_string();
+    let fields = [
+        Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"POST"))),
+        Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))),
+        Entry::pseudo(
+            Pseudo::Authority,
+            literal!(Value::try_bytes(b"example.com")),
+        ),
+        Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"/body"))),
+        Entry::new(
+            literal!(Lower::try_bytes(b"content-length")),
+            Value::try_bytes(length.as_bytes()).expect("decimal length"),
+        ),
+    ];
+    let mut block = Vec::new();
+    Encoder::new()
+        .encode(0, fields, &mut block)
+        .expect("request head");
+    for unknown in [0, 100] {
+        let mut wire = Vec::new();
+        frame::Payload::encode(frame::TYPE_HEADERS, &block, &mut wire).expect("HEADERS frame");
+        wire.extend_from_slice(&[0x21, 0].repeat(unknown));
+        let mut rejected = Spec::new(b"/body", b"x");
+        rejected.head.wire = Some(&wire);
+        rejected.data.boundary = Boundary::More;
+        rejected.expect.error = Some(frame::ErrorCode::ExcessiveLoad);
+        rejected.expect.input_finished = false;
+        let mut followup = Spec::new(b"/body", b"x");
+        followup.dispatch = Dispatch::AfterFailure;
+        let mut protocol = options::Config::default();
+        protocol.qpack.decoder.blocked_streams = 1;
+        let proof = Scenario {
+            name: "reject-with-pending-parser-credit",
+            requests: vec![rejected, followup],
+            expected_bodies: vec![None, Some(b"x")],
+            task_capacity: 1,
+            cancellation: None,
+            must_finish_before_last: None,
+            linked: 1,
+        }
+        .try_run_with(
+            common::h3::sessions::plain,
+            protocol,
+            None,
+            Disabled,
+            deadline::Disabled,
+            |error| panic!("{unknown} unknown frames: {error:?}"),
+            sark_core::life::mode::Observed::new,
+            |outcome| outcome.unwrap_or_else(|error| panic!("{unknown} unknown frames: {error:?}")),
+        );
+        assert!(proof.cancel.followup);
+    }
+}
+
+#[test]
+fn rejected_request_drains_inflight_data_before_reusing_capacity() {
+    use std::{
+        net::SocketAddr,
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
+    use common::h3::{
+        Client,
+        apps::SrvApp,
+        native::Native,
+        observer::{Probe, StoragePlan, config_with_streams},
+        proof::{DIALER, LISTENER, Proof, Shared},
+    };
+    use dope::core::driver::life::creation::Attempt;
+    use dope::core::driver::life::domain::Teardown;
+    use dope::core::driver::{settings, storage};
+    use dope::core::driver::settings::claim::{Claim, Needs};
+    use dope::core::driver::settings::demands;
+    use dope::core::{control, executor};
+    use dope::core::executor::{Build as _, session};
+    use dope_fiber::task::storage::scope::Brand;
+    use dope_quic::{
+        config,
+        conn::{life::tls::clients::Authority, stream::access::bindings},
+        runtime::{
+            embedded::{self, client, link::Link, plan},
+            routing,
+        },
+    };
+    use sark_core::life::{Event, audit::Capability, mode::Observed};
+    use sark_h3::manifold::{Phase, server::startup::embedded::Embedded};
+    use sark_http::payload::compress::dynamic::hash;
+
+    for (path, status, expected_body, expected_error, stop_before_fin) in [
+        (
+            &b"/body"[..],
+            &b"200"[..],
+            None,
+            Some(frame::ErrorCode::ExcessiveLoad),
+            false,
+        ),
+        (b"/guarded", b"401", Some(&b"denied"[..]), None, false),
+        (b"/missing", b"404", Some(&b""[..]), None, false),
+        (b"/guarded", b"401", Some(&b"denied"[..]), None, true),
+        (b"/missing", b"404", Some(&b""[..]), None, true),
+    ] {
+        let client_addr = SocketAddr::from(([127, 0, 0, 1], 4000));
+        let server_addr = SocketAddr::from(([127, 0, 0, 1], 443));
+        let identity = config::raw::Identity::from_seed(&[0x71; 32]).expect("identity");
+        let mut client_tls =
+            config::raw::Identity::client(identity.public_key()).expect("client TLS");
+        let mut tls = identity.server().expect("server TLS");
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let auth = Authority::try_new(client_tls, server_addr.ip().into()).expect("authority");
+        let plan = plan::Plan::try_new(embedded::Config {
+            max_connections: 1,
+            outgoing_capacity: 8,
+            outgoing_bytes_capacity: 16_384,
+            link_capacity: 2,
+            max_flight_resident_bytes: 4096,
+        })
+        .expect("embedded plan");
+        let client = client::Plan::<DIALER>::new(plan);
+        let mut config = Config {
+            max_request_body_bytes: usize::from(expected_error.is_none()),
+            ..Config::default()
+        };
+        config.protocol.streams.capacity = 1;
+        let server = Embedded::<LISTENER>::try_new(
+            tls,
+            config_with_streams(2, None).expect("server streams"),
+            plan,
+            config,
+        )
+        .expect("server plan");
+        let forward = plan.link::<19, DIALER, LISTENER>(client_addr, server_addr);
+        let reverse = plan.link::<20, LISTENER, DIALER>(server_addr, client_addr);
+        let config = Needs::from_tree(&(&client, &server, &forward, &reverse))
+            .expect("claims")
+            .include(
+                Claim::new(settings::Routes::EMPTY).schedule(demands::Schedule::fixed::<1, 1>()),
+            )
+            .expect("task claims")
+            .apply_to(settings::Config::default())
+            .expect("driver config");
+        let mut rejected = Spec::new(path, b"x");
+        rejected.data.split = Some(0);
+        rejected.data.defer_tail = true;
+        rejected.data.boundary = if stop_before_fin {
+            Boundary::More
+        } else {
+            Boundary::End
+        };
+        rejected.expect.status = status;
+        rejected.expect.error = expected_error;
+        rejected.expect.input_finished = false;
+        let mut quick = Spec::new(b"/async/quick", b"");
+        quick.dispatch = Dispatch::AfterFailure;
+        let proof = Rc::new(Shared::new(Proof::new(
+            vec![rejected, quick],
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )));
+        let storage = StoragePlan {
+            cancel_dropped: Rc::clone(&proof.read().expect("proof").cancel.dropped),
+            errors: Rc::clone(&proof.failures),
+            stream: Rc::clone(&proof.read().expect("proof").stream),
+        };
+        let delivered = Cell::new(false);
+        let mut create = Attempt::new();
+        let generation = ().try_build(&mut create, config)
+            .unwrap_or_else(|error| panic!("driver: {:?}", error.kind()));
+        let arenas = storage::Scope::new((
+            forward.try_arena().expect("forward arena"), reverse.try_arena().expect("reverse arena"),
+        ));
+        let mut teardown = Teardown::default();
+        let mut retirements = dope_test::reclaim::Events::default();
+        executor::scope(
+            generation, &mut teardown, arenas,
+            dope_test::scope::Run::new::<
+                storage::Scope<(
+                    o3::buffer::storage::provided::Arena<
+                        dope_quic::runtime::mux::output::Flight,
+                        embedded::link::Plan<19, DIALER, LISTENER>,
+                    >,
+                    o3::buffer::storage::provided::Arena<
+                        dope_quic::runtime::mux::output::Flight,
+                        embedded::link::Plan<20, LISTENER, DIALER>,
+                    >,
+                )>,
+                (),
+                (),
+                dope_test::reclaim::Events,
+            >(|store, mut session| {
+                let state = storage::Direct::build(storage);
+                Brand::with(|brand| {
+                    let (forward, reverse) = *store.pinned().get_ref();
+                    let runtime = {
+                        let mut driver = session.driver();
+                        let seed = hash::Seed::new(driver.driver_ref().random_seed());
+                        let observer = Observed::new(Probe(
+                            Rc::clone(&proof), |cause: &dyn std::fmt::Debug| panic!("H3: {cause:?}"),
+                        ));
+                        let binding = server.quic.binding(driver.driver_ref());
+                        let router = SrvApp::try_h3::<LISTENER>(
+                            brand, &state, sark_fiber::Config::new(1), binding,
+                        ).expect("server application");
+                        let handler = sark_h3::manifold::server::Handler::<
+                            _, _, _, _, dope_quic::runtime::mux::handler::hook::wire::packet::Off,
+                        >::new(
+                            router, server.config, observer, Disabled, deadline::Disabled, seed.clone(),
+                        );
+                        let server = server.quic.bind_app(
+                            handler, sark_h3::manifold::server::Tasks::new(), &mut driver,
+                        ).expect("server bind");
+                        let client = client.bind(Client::new(seed, Rc::clone(&proof)), &mut driver)
+                            .expect("client bind");
+                        let forward = Link::try_new(forward, &mut driver).expect("forward bind");
+                        let reverse = Link::try_new(reverse, &mut driver).expect("reverse bind");
+                        let mut auth = Some(auth);
+                        let mut phase = 0;
+                        let proof = Rc::clone(&proof);
+                        let delivered = &delivered;
+                        Native { client, server, forward, reverse,
+                            run: move |mut client, mut server, mut forward, mut reverse, now| {
+                                if let Some(auth) = auth.take() {
+                                    client.connect(now, server_addr, &auth,
+                                        config_with_streams(2, None).expect("client streams"), routing::Plain)
+                                        .expect("connect");
+                                }
+                                assert!(client.relay(&mut server, &mut forward, now).is_ok(), "forward relay");
+                                // Deliver STOP after late DATA; FIN cases also wait for server EOF.
+                                if phase == 0 || phase == 3 || (phase == 2 && stop_before_fin) {
+                                    assert!(server.relay(&mut client, &mut reverse, now).is_ok(), "reverse relay");
+                                }
+                                let request = proof.read().expect("proof").replies.streams[0];
+                                let Some((_, stream)) = request else { return control::Flow::More; };
+                                if phase == 0 { phase = 1; return control::Flow::More; }
+                                let client_id = client.sole().expect("same client connection");
+                                let server_id = server.sole().expect("same server connection");
+                                if phase == 1 && proof.read().expect("proof").trace.events.iter().any(
+                                    |event| matches!(event, Event::ExchangeRetired(exchange) if exchange.stream() == stream),
+                                ) {
+                                    server.with(now, server_id, |mut selected| {
+                                        let (_, state, quic) = selected.split();
+                                        assert!(matches!(state.phase(quic, stream).expect("request phase"), Phase::Missing), "retired response retained its request slot");
+                                        let recv = quic.streams().view().resolve_recv(stream).expect("receive identity");
+                                        assert!(!quic.streams().view().is_recv_eof(recv), "request FIN was not sent");
+                                    }).expect("server scope");
+                                    client.with(now, client_id, |mut selected| {
+                                        let (_, link, quic) = selected.split();
+                                        let send = quic.streams().view().resolve_send(stream).expect("send identity");
+                                        assert!(quic.streams().view().stopped(send).is_none());
+                                        let (id, data) = proof.write().expect("proof").tail(0)
+                                            .expect("tail").expect("unsent tail");
+                                        link.h3.send().data(id, data.bytes, data.body_boundary()).expect("late DATA");
+                                        link.h3.egress().settle_scope(quic).expect("late DATA queue");
+                                    }).expect("client scope");
+                                    phase = 2;
+                                } else if phase == 2 {
+                                    let eof = server.with(now, server_id, |mut selected| {
+                                        let (_, state, quic) = selected.split();
+                                        assert!(!quic.view().lifecycle().is_closing(), "late DATA closed the connection");
+                                        let recv = quic.streams().view().resolve_recv(stream).expect("receive identity");
+                                        if !quic.streams().view().is_recv_eof(recv) { return false; }
+                                        assert!(matches!(state.phase(quic, stream).expect("request phase"), Phase::Missing));
+                                        if let Some(handle) = quic.streams().resident().handle(stream) {
+                                            assert!(matches!(quic.streams().binding().try_release(handle), Ok(bindings::Release::Vacant)));
+                                        }
+                                        true
+                                    }).expect("server scope");
+                                    if eof {
+                                        delivered.set(true);
+                                        client.with(now, client_id, |mut selected| {
+                                            let (_, link, quic) = selected.split();
+                                            link.try_send(&proof, quic, Dispatch::AfterFailure).expect("capacity reused");
+                                        }).expect("followup scope");
+                                        phase = 3;
+                                    }
+                                }
+                                control::Flow::More
+                            },
+                        }
+                    };
+                    let completed = match session.admit(None) {
+                        Ok(session) => session.with_app(runtime, |mut app| {
+                            proof.failures.try_wait(&mut app)
+                        }),
+                        Err(failed) => failed.complete(),
+                    };
+                    let mut finish = session::Completion::new();
+                    let result: dope::core::topology::lending::Result<'_, Infallible, _> =
+                        completed.finish(&mut finish);
+                    match result {
+                        Ok(Ok(_)) => assert!(delivered.get(), "late DATA and input termination actually consumed"),
+                        Ok(Err(error)) => panic!("execution: {error:?}"),
+                        Err(error) => panic!("teardown: {error:?}"),
+                    }
+                });
+            }),
+            &mut retirements,
+        ).as_ref().map_err(|error| error.cause()).expect("driver retirement");
+        assert!(
+            retirements.0.is_empty(),
+            "unexpected retirement: {:?}",
+            retirements.0
+        );
+        let proof = Rc::into_inner(proof)
+            .expect("released fixture")
+            .into_inner();
+        assert!(proof.network.failures.values.take().is_empty());
+        assert!(proof.replies.status_ok[1]);
+        if expected_error.is_some() || stop_before_fin {
+            assert!(proof.replies.error_ok[0]);
+        }
+        if let Some(body) = expected_body {
+            assert!(proof.replies.status_ok[0]);
+            assert_eq!(proof.replies.bodies[0], body);
+        }
+        assert_eq!(proof.replies.bodies[1], b"quick");
+        assert!(proof.replies.finished.iter().all(|finished| *finished));
+        for (_, stream) in proof.replies.streams.into_iter().flatten() {
+            assert_eq!(
+                proof
+                    .trace
+                    .events
+                    .iter()
+                    .filter(|event| matches!(
+                        event, Event::ExchangeRetired(exchange) if exchange.stream() == stream,
+                    ))
+                    .count(),
+                1
+            );
+        }
+        let required = Capability::REQUEST_BOOK_ENTRIES
+            .union(Capability::PRE_ADMISSION_BYTES)
+            .union(Capability::H3_RESPONSE_OWNER_BYTES);
+        assert!(!proof.trace.audits.is_empty());
+        assert!(
+            proof
+                .trace
+                .audits
+                .iter()
+                .all(|(_, snapshot)| snapshot.is_zero(required))
+        );
+    }
+}
+
+mod ingress_held_resume {
+    //! Concurrent request bodies on the public H3 server path.
+    //!
+    //! All requests are dispatched initially. The scenarios check exact responses
+    //! and lifecycle accounting for split and consecutive DATA frames; they do not
+    //! establish a full receive-credit ring at DATA resume.
+
+    use std::{ num::NonZero};
+
+    use super::{Boundary, Disabled, Scenario, Spec, common, deadline, options};
+
+    /// Checks responses, lifecycle accounting, and native receive-route teardown.
+    fn run<'a>(scenario: Scenario<'a>, protocol: options::Config) {
+        scenario.try_run_with(
+            common::h3::sessions::plain,
+            protocol,
+            None,
+            Disabled,
+            deadline::Disabled,
+            |error| panic!("server diagnostic: {error:?}"),
+            sark_core::life::mode::Observed::new,
+            |outcome| outcome.unwrap_or_else(|error| panic!("scenario failed: {error:?}")),
+        );
+    }
+
+    /// A three-byte request encoded as two DATA frames.
+    fn split_body_request() -> Spec<'static> {
+        let mut request = Spec::new(b"/body", b"abc");
+        request.data.split = Some(1);
+        request.data.boundary = Boundary::End;
+        request
+    }
+
+    #[test]
+    fn split_body_with_concurrent_requests() {
+        let bulk = vec![b'x'; 40 * 1024];
+        let scenario = Scenario {
+            name: "split-body-concurrent-requests",
+            requests: vec![
+                split_body_request(),
+                Spec::new(b"/body", bulk.as_slice()),
+                Spec::new(b"/body", b"tail"),
+            ],
+            expected_bodies: vec![Some(&b"abc"[..]), Some(bulk.as_slice()), Some(&b"tail"[..])],
+            task_capacity: 3,
+            cancellation: None,
+            must_finish_before_last: None,
+            linked: 3,
+        };
+        run(scenario, options::Config::default());
+    }
+
+    #[test]
+    fn consecutive_data_frames_preserve_body() {
+        let mut request = Spec::new(b"/body", b"abc");
+        request.data.chunk_size = Some(NonZero::<usize>::MIN);
+        let scenario = Scenario {
+            name: "consecutive-data-frames",
+            requests: vec![request, Spec::new(b"/body", b"follow-up")],
+            expected_bodies: vec![Some(&b"abc"[..]), Some(&b"follow-up"[..])],
+            task_capacity: 2,
+            cancellation: None,
+            must_finish_before_last: None,
+            linked: 2,
+        };
+        run(scenario, options::Config::default());
+    }
+
+    #[test]
+    fn split_body_with_advertised_qpack_capacity() {
+        let bulk = vec![b'y'; 48 * 1024];
+        let mut protocol = options::Config::default();
+        protocol.qpack.decoder.table_bytes = 4096;
+        let mut requests = vec![split_body_request()];
+        let mut bodies = vec![Some(&b"abc"[..])];
+        for _ in 0..6 {
+            requests.push(Spec::new(b"/body", b"dq"));
+            bodies.push(Some(&b"dq"[..]));
+        }
+        requests.push(Spec::new(b"/body", bulk.as_slice()));
+        bodies.push(Some(bulk.as_slice()));
+        requests.push(Spec::new(b"/body", b"tail"));
+        bodies.push(Some(&b"tail"[..]));
+        let scenario = Scenario {
+            name: "split-body-advertised-qpack-capacity",
+            requests,
+            expected_bodies: bodies,
+            task_capacity: 9,
+            cancellation: None,
+            must_finish_before_last: None,
+            linked: 9,
+        };
+        run(scenario, protocol);
+    }
+}
+
+#[test]
+fn head_response_paths() {
+    let mut instant = Spec::new(b"/body", b"");
+    instant.head.method = b"HEAD";
+    let mut sync = Spec::new(b"/body", b"sync-body");
+    sync.head.method = b"HEAD";
+    sync.data.split = Some(4);
+    let mut task = Spec::new(b"/async/raw", b"task-body");
+    task.head.method = b"HEAD";
+    let mut stream = Spec::new(b"/async/stream/fail", b"unpolled-stream-body");
+    stream.head.method = b"HEAD";
+    let mut guard = Spec::new(b"/guarded", b"unread");
+    guard.head.method = b"HEAD";
+    guard.data.boundary = Boundary::More;
+    guard.expect.status = b"401";
+    guard.expect.input_finished = false;
+    let proof = Scenario {
+        name: "head-response-paths",
+        requests: vec![instant, sync, task, stream, guard],
+        expected_bodies: vec![Some(b""), Some(b""), Some(b""), Some(b""), Some(b"")],
+        task_capacity: 2,
+        cancellation: None,
+        must_finish_before_last: None,
+        linked: 0,
+    }
+    .try_run_with(
+        common::h3::sessions::plain,
+        Default::default(),
+        None,
+        Disabled,
+        deadline::Disabled,
+        |cause| eprintln!("lifecycle diagnostic: {cause:?}"),
+        sark_core::life::mode::Observed::new,
+        |outcome| outcome.expect("HEAD sync, task and guard responses"),
+    );
+    assert_eq!(proof.stream.polls.get(), 0);
+    assert_eq!(proof.stream.drops.get(), 1);
+}
+
+#[test]
+fn pending_response_head_ownership() {
+    use std::{cell::Cell, num::NonZero};
+
+    use common::h3::{
+        observer::qpack_pressure,
+        proof::{CancelAction, Cancellation, Dispatch, Readiness},
+    };
+    use dope_test::harness::observe::VecCellExt as _;
+    use o3::base::time::Positive;
+    use sark_core::{
+        deadline::{Phase, config::Config},
+        life::Event,
+    };
+    use sark_h3::{conn::options, frame, qpack};
+
+    let unlimited = usize::MAX;
+    for (action, fixed, slots, wire, resident) in [
+        (
+            Some(CancelAction::StopSending),
+            false,
+            2,
+            unlimited,
+            unlimited,
+        ),
+        (
+            Some(CancelAction::RequestCancelled),
+            false,
+            2,
+            unlimited,
+            unlimited,
+        ),
+        (
+            Some(CancelAction::QpackAcknowledgment),
+            false,
+            2,
+            unlimited,
+            unlimited,
+        ),
+        (Some(CancelAction::QpackIncrement), false, 8, 900, unlimited),
+        (None, false, 2, unlimited, unlimited),
+        (Some(CancelAction::StopSending), false, 8, 900, unlimited),
+        (Some(CancelAction::StopSending), false, 8, unlimited, 9000),
+        (Some(CancelAction::StopSending), true, 8, 900, 10000),
+    ] {
+        let invalid_feedback = matches!(
+            action,
+            Some(CancelAction::QpackAcknowledgment | CancelAction::QpackIncrement)
+        );
+        let expired = action.is_none();
+        let cancel_head = action != Some(CancelAction::StopSending);
+        let followup = cancel_head && !invalid_feedback && !expired;
+        let mut blocker = Spec::new(b"/async/stream/two_park", b"");
+        blocker.read_response = false;
+        let pending = Spec::new(
+            if fixed {
+                b"/async/qpack/fixed"
+            } else {
+                b"/async/qpack"
+            },
+            b"q",
+        );
+        let (mut requests, mut expected) = if cancel_head {
+            (vec![pending, blocker], vec![None, None])
+        } else {
+            (vec![blocker, pending], vec![None, Some(b"q".as_slice())])
+        };
+        if expired {
+            for request in &mut requests {
+                request.expect.error = Some(frame::ErrorCode::RequestCancelled);
+            }
+        } else if invalid_feedback {
+            for request in &mut requests {
+                request.expect.connection_closed = true;
+            }
+        } else if cancel_head {
+            requests[1].expect.error = Some(frame::ErrorCode::RequestCancelled);
+            let mut next = Spec::new(b"/async/qpack", b"q");
+            next.dispatch = Dispatch::AfterCancellation;
+            requests.push(next);
+            expected.push(Some(b"q"));
+        }
+        let diagnostics = Cell::new(Vec::new());
+        let mut deadline = Config::new(Phase::Total, Positive::from_secs::<1>());
+        if expired {
+            deadline = deadline.with(Phase::ResponseAdmission, Positive::from_millis::<250>());
+        }
+        let proof = Scenario {
+            name: "pending-response-head",
+            requests,
+            expected_bodies: expected,
+            task_capacity: 2,
+            cancellation: action.map(|action| Cancellation {
+                action,
+                readiness: Readiness::TaskPollReady(usize::from(!cancel_head)),
+            }),
+            must_finish_before_last: None,
+            linked: usize::from(fixed),
+        }
+        .try_run_with(
+            common::h3::sessions::plain,
+            options::Config {
+                egress: options::Egress {
+                    write_capacity: slots,
+                    wire_bytes: wire,
+                    resident_bytes: resident,
+                },
+                ..Default::default()
+            },
+            NonZero::new(700),
+            Disabled,
+            deadline,
+            |cause| diagnostics.push(format!("{cause:?}")),
+            qpack_pressure,
+            |outcome| {
+                outcome.unwrap_or_else(|cause| panic!(
+                "pending head {action:?}/{cancel_head}/{fixed}/{slots}/{wire}/{resident}: {cause:?}"
+            ))
+            },
+        );
+        let (_, stream) = proof.replies.streams[0].expect("first stream");
+        assert_eq!(
+            proof.stream.heads.get(),
+            1 + usize::from(followup),
+            "each response emits its header source once across admission pressure"
+        );
+        if invalid_feedback || expired {
+            let polls = proof
+                .trace
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::TaskPollReady(exchange) if exchange.stream() == stream => Some(true),
+                    Event::TaskPollPending(exchange) if exchange.stream() == stream => Some(false),
+                    _ => None,
+                })
+                .skip_while(|ready| !ready);
+            assert!(polls.eq([true]), "pending head never polls its body");
+        }
+        assert_eq!(
+            proof.stream.drops.get(),
+            if followup { 3 } else { 2 - usize::from(fixed) }
+        );
+        assert!(!proof.stream.moved.get());
+        let committed = proof
+            .trace
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::ResponseCommitted { .. }))
+            .count();
+        assert_eq!(committed, if invalid_feedback || expired { 1 } else { 2 });
+        assert_eq!(proof.cancel.followup, followup);
+        if !invalid_feedback && !expired {
+            assert!(proof.cancel.issued && proof.cancel.retired);
+            assert!(!proof.trace.events.iter().any(|event| matches!(event,
+                Event::ExchangeDeadlineExpired { exchange, .. }
+                    if !cancel_head || exchange.stream() == stream
+            )));
+        }
+        if expired {
+            assert!(proof.trace.events.iter().any(|event| matches!(
+                event,
+                Event::TaskPollReady(exchange) if exchange.stream() == stream
+            )));
+            assert!(proof.trace.events.iter().any(|event| matches!(
+                event,
+                Event::ExchangeDeadlineExpired { exchange, phase: Phase::ResponseAdmission, .. }
+                    if exchange.stream() == stream
+            )));
+        }
+        let expected = if invalid_feedback {
+            let error = if action == Some(CancelAction::QpackIncrement) {
+                qpack::stream::Error::IncrementBeyondTable {
+                    known: 0,
+                    increment: 1,
+                    inserted: 0,
+                }
+            } else {
+                qpack::stream::Error::UnknownSection {
+                    stream_id: stream.get(),
+                }
+            };
+            vec![format!(
+                "{:?}",
+                sark_h3::manifold::Error::H3(sark_h3::conn::Error::QpackDecoderStream(error))
+            )]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(diagnostics.take(), expected);
+    }
 }

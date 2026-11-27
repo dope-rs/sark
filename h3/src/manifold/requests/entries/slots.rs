@@ -1,12 +1,7 @@
-use sark_core::manifold::task::app;
-
 use entries::status;
 use o3::depot::{
     arena::{hash::runtime, slab::key},
     queue::{indexed::keyed, links},
-};
-use sark_core::{
-    body::{self, Ready},
 };
 use sark_http::payload::response::{Method, status::Code};
 
@@ -21,57 +16,67 @@ use crate::manifold::{
 
 /// Allocation-free state of one resident HTTP/3 request.
 #[repr(u8)]
-pub(in crate::manifold) enum Entry<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> {
+pub(in crate::manifold) enum Entry<I = (), C = (), D = (), T = (), R = ()> {
     Reserved,
-    Pending(entries::Buffered<'d, A::Prepared>),
-    Building(A::Build),
-    Built(Ready<A::Build, true>),
-    Deferred(sark_core::decode::request::Admitted<
-        sark_core::decode::exec::Task,
-        A::Prepared,
-        body::Body<o3::buffer::segments::Shape<o3::buffer::resident::Shared<'d>>>,
-    >),
-    Responding(Code),
-    Duplex(duplex::State<'d, A::Duplex>),
-    Active(task::Active<'d, A::Task, M>),
-    Response(encoder::Pending<'d, M>),
-    Closing(encoder::Pending<'d, M>),
-    Stopped = STOPPED,
+    Incoming(I),
+    Responding(C),
+    Duplex(D),
+    Active(T),
+    Response(R),
+    Closing(R),
+    Stopped,
 }
 
-pub(super) const STOPPED: u8 = 10;
+pub(super) type Storage<'d, A, M, const ID: u8> = Entry<
+    <A as crate::manifold::server::Application<'d, ID>>::Incoming,
+    Code,
+    duplex::State<'d, <A as sark_core::duplex::Application<'d>>::Duplex>,
+    task::Active<'d, <A as crate::manifold::server::Application<'d, ID>>::Task, M>,
+    encoder::Pending<'d, M>,
+>;
 
-impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Entry<'d, A, M> {
+// The unit specialization publishes only the repr(u8) leading discriminant.
+const _: [(); 1] = [(); std::mem::size_of::<Entry>()];
+const _: [(); 1] = [(); std::mem::align_of::<Entry>()];
+
+impl<I, C, D, T, R> Entry<I, C, D, T, R> {
     pub(in crate::manifold::requests) const fn phase(&self) -> Phase {
         match self {
             Self::Reserved => Phase::Reserved,
-            Self::Pending(_) => Phase::Pending,
-            Self::Building(_) => Phase::Building,
-            Self::Built(_) | Self::Deferred(_) => Phase::Deferred,
+            Self::Incoming(_) => Phase::Incoming,
             Self::Responding(_) | Self::Response(_) | Self::Closing(_) => Phase::Responding,
             Self::Duplex(_) => Phase::Duplex,
             Self::Active(_) => Phase::Active,
             Self::Stopped => Phase::Stopped,
         }
     }
-
 }
 
-pub(in crate::manifold::requests::entries) struct Slot<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode>
-{
+pub(in crate::manifold::requests::entries) struct Slot<
+    'd,
+    A: crate::manifold::server::Application<'d, ID>,
+    M: dope_quic::stream::release::Mode,
+    const ID: u8,
+> {
     pub(super) identity: requests::Identity,
     pub(super) finished: bool,
     pub(super) method: Method,
     pub(super) queue: status::Queue,
-    pub(super) entry: Entry<'d, A, M>,
+    pub(super) entry: Storage<'d, A, M, ID>,
     pub(super) ready: keyed::Link<key::Handle<runtime::Domain<Tag>>, runtime::Indexed>,
 }
 
-impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Slot<'d, A, M> {
+impl<
+    'd,
+    A: crate::manifold::server::Application<'d, ID>,
+    M: dope_quic::stream::release::Mode,
+    const ID: u8,
+> Slot<'d, A, M, ID>
+{
     pub(super) fn new(
         identity: requests::Identity,
         index: links::Index,
-        entry: Entry<'d, A, M>,
+        entry: Storage<'d, A, M, ID>,
     ) -> Self {
         Self {
             identity,
@@ -87,24 +92,32 @@ impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Slot<'d, A, M
 pub(in crate::manifold::requests::entries) enum State<
     'a,
     'd,
-    A: app::Runtime<'d>,
+    A: crate::manifold::server::Application<'d, ID>,
     M: dope_quic::stream::release::Mode,
+    const ID: u8,
 > {
-    Ready(Member<'a, 'd, A, M>),
-    Blocked(Member<'a, 'd, A, M>),
-    Idle(Detached<'a, 'd, A, M>),
+    Ready(Member<'a, 'd, A, M, ID>),
+    Blocked(Member<'a, 'd, A, M, ID>),
+    Idle(Detached<'a, 'd, A, M, ID>),
 }
 
-impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> State<'a, 'd, A, M> {
+impl<
+    'a,
+    'd,
+    A: crate::manifold::server::Application<'d, ID>,
+    M: dope_quic::stream::release::Mode,
+    const ID: u8,
+> State<'a, 'd, A, M, ID>
+{
     pub(super) fn key(&self) -> key::Handle<runtime::Domain<Tag>> {
         self.owner().entry.key()
     }
 
-    pub(super) fn get(&self) -> &Slot<'d, A, M> {
+    pub(super) fn get(&self) -> &Slot<'d, A, M, ID> {
         self.owner().entry.get()
     }
 
-    pub(super) fn get_mut(&mut self) -> &mut Slot<'d, A, M> {
+    pub(super) fn get_mut(&mut self) -> &mut Slot<'d, A, M, ID> {
         match self {
             Self::Ready(member) | Self::Blocked(member) => member.owner.entry.get_mut(),
             Self::Idle(vacant) => vacant.owner.entry.get_mut(),
@@ -123,7 +136,7 @@ impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> State<'a,
         }
     }
 
-    pub(super) fn ready(self) -> Member<'a, 'd, A, M> {
+    pub(super) fn ready(self) -> Member<'a, 'd, A, M, ID> {
         match self {
             Self::Ready(member) => member,
             Self::Idle(vacant) => vacant.push::<false>(),
@@ -146,7 +159,7 @@ impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> State<'a,
         detached.route().push::<true>();
     }
 
-    pub(super) fn idle(self) -> Detached<'a, 'd, A, M> {
+    pub(super) fn idle(self) -> Detached<'a, 'd, A, M, ID> {
         match self {
             Self::Ready(member) => member.remove(),
             Self::Blocked(member) => member.remove().route(),
@@ -154,7 +167,7 @@ impl<'a, 'd, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> State<'a,
         }
     }
 
-    pub(super) fn owner(&self) -> &Occupied<'a, 'd, A, M> {
+    pub(super) fn owner(&self) -> &Occupied<'a, 'd, A, M, ID> {
         match self {
             Self::Ready(member) | Self::Blocked(member) => &member.owner,
             Self::Idle(vacant) => &vacant.owner,

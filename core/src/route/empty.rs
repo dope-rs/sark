@@ -1,11 +1,9 @@
-use core::{convert::Infallible, num::NonZero};
-use o3::buffer::{resident, segments::{Count, Shape}};
+use core::convert::Infallible;
 use sark_http::request::Id;
 
-use super::{Own, Project, Reject, Schema, Streaming, TaskBuild, field};
+use super::{Own, Project, Reject, Schema, field};
 use crate::{
-    body::{self, admit, credit::Amount, flow::Construction, stream::Stream},
-    manifold::stream::Boundary,
+    body,
     request::{frame::proof, raw::Values},
 };
 
@@ -34,12 +32,11 @@ impl Project for () {
 }
 
 impl Own for () {
-    type Mode = Streaming;
+    type Fields<'d> = ();
+    type Codec<'d> = ();
     type Ready<'d> = ();
     type Input<'d> = ();
     type Error<'d> = Infallible;
-    type TaskBuilder<'d> = ();
-    type Receiver<'d> = Stream<Construction<'d, ()>>;
 
     fn empty_task<'d>() -> Option<Self::Ready<'d>> {
         Some(())
@@ -49,45 +46,11 @@ impl Own for () {
         match error {}
     }
 
-    fn buffered<'d>(_: (), _: Id<'d>, _: body::Body<Shape<resident::Shared<'d>>>) {}
-
-    fn start_task<'d>(
-        _: (),
-        _: Id<'d>,
-        _: body::Body<Shape<resident::Shared<'d>>>,
-    ) -> Result<(), Infallible> {
+    fn fields<'d>(_: (), _: Id<'d>) -> Result<(), Infallible> {
         Ok(())
     }
 
-    fn start_stream<'d>(_: (), _: Id<'d>) -> Result<(), Infallible> {
-        Ok(())
-    }
+    fn finish<'d>(_: (), _: body::Len, _: usize, _: Id<'d>) {}
 
-    fn start_receive<'d>(
-        _: (),
-        _: Id<'d>,
-        open: admit::Track<admit::Open>,
-    ) -> Result<Self::Receiver<'d>, Infallible> {
-        Ok(Stream::new(open, Construction::new(())))
-    }
-}
-
-impl<'d> TaskBuild<'d> for () {
-    type Part = ();
-    type Output = ();
-    type StepError = Infallible;
-
-    fn reject(error: Infallible) -> Reject {
-        match error {}
-    }
-
-    fn poll(&mut self, _: NonZero<usize>, input: Boundary) -> body::Step<(), Infallible> {
-        let released = Amount::new(0, Count::EMPTY);
-        match input {
-            Boundary::More => body::Step::NeedInput { released },
-            Boundary::End => body::Step::Ready { output: (), released },
-        }
-    }
-
-    fn finish(self, _: ()) {}
+    fn buffered<'d>(_: (), _: Id<'d>, _: body::Body<'d, Self::Codec<'d>>) {}
 }

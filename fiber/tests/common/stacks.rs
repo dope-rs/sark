@@ -10,7 +10,7 @@ use dope::{
         io::socket::Listener,
     },
     manifold::network::listener::conn,
-    runtime::executor,
+    core::executor,
 };
 use dope_fiber::task::{
     storage::scope::Brand,
@@ -103,17 +103,18 @@ pub fn observed<C, O>(
     listener: Listener,
     state: &State,
     probe: O,
-    policy: impl FnMut(dope::core::io::Reclaimed),
+    policy: &mut impl dope::core::io::Report,
     terminal: fn(&dyn fmt::Debug) -> !,
 ) -> Result<(), BranchError<prepare::Error, Claim>>
 where
     C: executor::Build,
+    <C::Shutdown as executor::Startup>::Error: fmt::Debug,
     for<'d> O: life::Observer<conn::Id<'d, KeyTag<{ server::HTTP_LISTENER_ID }>>, u64>,
 {
     use dope::{
         core::driver::life::{creation::Attempt, domain::Teardown},
         manifold::{network::listener as native, timing::interval::Interval},
-        runtime::{executor::session, random::HashState},
+        core::{executor::session}, runtime::{random::HashState},
     };
     let (plan, clock, layout) = plan.with_bound(listener).prepare()?;
     let mut finish = session::Completion::new();

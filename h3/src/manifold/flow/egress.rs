@@ -3,7 +3,6 @@ use dope_quic::{
     conn, stream,
     wire::stream::{Direction, Id},
 };
-use o3::buffer::resident;
 use sark_core::life::{self, mode};
 use sark_http::{self, field::metadata::section::rules};
 
@@ -25,7 +24,7 @@ impl<'session, 'd, P: rules::Policy> Egress<'session, 'd, P> {
 
     pub fn start<const ID: u8, B>(
         &mut self,
-        quic: &mut conn::Connection<ID, B, resident::Shared<'d>>,
+        quic: &mut conn::Connection<'d, ID, B>,
     ) -> Result<Id, manifold::Error>
     where
         B: stream::Retain<'d>,
@@ -36,7 +35,7 @@ impl<'session, 'd, P: rules::Policy> Egress<'session, 'd, P> {
     /// Opens the required local H3 streams through an existing QUIC scope.
     pub fn start_scope<const ID: u8, B, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
     ) -> Result<Id, manifold::Error>
     where
         B: stream::Retain<'d>,
@@ -54,7 +53,7 @@ impl<'session, 'd, P: rules::Policy> Egress<'session, 'd, P> {
         const RECONCILE: bool,
     >(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         life: &mut O,
         handle: C,
     ) -> Result<report::Report, manifold::Error>
@@ -67,7 +66,7 @@ impl<'session, 'd, P: rules::Policy> Egress<'session, 'd, P> {
 
     fn start_as<const ID: u8, B, C: Copy, O: life::Mode<C, Id>, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         life: &mut O,
         handle: C,
     ) -> Result<(Id, report::Report), manifold::Error>
@@ -102,7 +101,7 @@ impl<'session, 'd, P: rules::Policy> Egress<'session, 'd, P> {
 
     pub fn open<const ID: u8, B>(
         &mut self,
-        quic: &mut conn::Connection<ID, B, resident::Shared<'d>>,
+        quic: &mut conn::Connection<'d, ID, B>,
     ) -> Result<crate::stream::Owned, manifold::Error>
     where
         B: stream::Recv,
@@ -113,7 +112,7 @@ impl<'session, 'd, P: rules::Policy> Egress<'session, 'd, P> {
     /// Opens one application stream through an existing QUIC scope.
     pub fn open_scope<const ID: u8, B: stream::Recv, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
     ) -> Result<crate::stream::Owned, manifold::Error> {
         let origin = self.session.bind_scope(quic)?.origin();
         self.session.h3.admit()?;
@@ -125,7 +124,7 @@ impl<'session, 'd, P: rules::Policy> Egress<'session, 'd, P> {
 
     pub fn flush<const ID: u8, B>(
         &mut self,
-        quic: &mut conn::Connection<ID, B, resident::Shared<'d>>,
+        quic: &mut conn::Connection<'d, ID, B>,
     ) -> Result<Flush, manifold::Error>
     where
         B: stream::Retain<'d>,
@@ -136,7 +135,7 @@ impl<'session, 'd, P: rules::Policy> Egress<'session, 'd, P> {
     /// Pumps local batches until no unscheduled write work remains.
     pub fn settle<const ID: u8, B>(
         &mut self,
-        quic: &mut conn::Connection<ID, B, resident::Shared<'d>>,
+        quic: &mut conn::Connection<'d, ID, B>,
     ) -> Result<Flush, manifold::Error>
     where
         B: stream::Retain<'d>,
@@ -147,7 +146,7 @@ impl<'session, 'd, P: rules::Policy> Egress<'session, 'd, P> {
     /// Flushes one bounded write turn through an existing QUIC scope.
     pub fn flush_scope<const ID: u8, B, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
     ) -> Result<Flush, manifold::Error>
     where
         B: stream::Retain<'d>,
@@ -159,7 +158,7 @@ impl<'session, 'd, P: rules::Policy> Egress<'session, 'd, P> {
     /// Request queues use [`Self::flush_with`] to account for pending releases.
     pub fn settle_scope<const ID: u8, B, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
     ) -> Result<Flush, manifold::Error>
     where
         B: stream::Retain<'d>,
@@ -177,7 +176,7 @@ impl<'session, 'd, P: rules::Policy> Egress<'session, 'd, P> {
         const RECONCILE: bool,
     >(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         life: &mut O,
         handle: C,
     ) -> Result<report::Report, manifold::Error>
@@ -191,7 +190,7 @@ impl<'session, 'd, P: rules::Policy> Egress<'session, 'd, P> {
 
     pub(super) fn settle_as<const ID: u8, B, C: Copy, O: life::Mode<C, Id>, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         life: &mut O,
         handle: C,
     ) -> Result<report::Report, manifold::Error>

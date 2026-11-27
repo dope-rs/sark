@@ -14,7 +14,7 @@ mod worker;
 
 use cartel_pg::{
     Config, PgRow, PgTable,
-    api::traits::{Begin as _, Client, Transaction as _},
+    api::{Client, Context},
     pg_instance,
     port::{Port, config, ready},
     query_group,
@@ -28,9 +28,10 @@ use dope::manifold::{BuildError, service};
 use dope::manifold::app::env::Bundle;
 use dope::net::tcp::Tcp;
 use dope::manifold::network::wire::{Identity, domain};
-use dope::runtime::{executor, process, shutdown};
-use dope::runtime::executor::{Build as _, session};
-use dope::runtime::topology::lending;
+use dope::core::executor;
+use dope::runtime::process;
+use dope::core::executor::{Build as _, session};
+use dope::core::topology::lending;
 use dope_fiber::task::storage::scope::Brand;
 use sark_fiber::{Throughput, server::PrepareError};
 use sark_h1::server::{date::Clock, listener, run};
@@ -95,10 +96,10 @@ struct Rename {
 }
 
 #[sark::handler]
-async fn get_user<C>(request: Lookup, pg: &C) -> body::Keyed<'d>
-where
-    C: Client<'_, PG_CONNECTOR_ID, Schema = Db>,
-{
+async fn get_user<'app, 'port: 'app, 'd: 'port, B: ?Sized>(
+    request: Lookup,
+    pg: &Client<Context<'app, 'port, 'd, B, Db, PG_CONNECTOR_ID>>,
+) -> body::Keyed<'d> {
     let key = body::key(request.id)?;
     let result = async {
         let user = User::by_id(*pg, body::id(key.as_bytes())?).await?;
@@ -109,10 +110,10 @@ where
 }
 
 #[sark::handler]
-async fn rename_in_tx<C>(request: Rename, pg: &C) -> body::Keyed<'d>
-where
-    C: Client<'_, PG_CONNECTOR_ID, Schema = Db>,
-{
+async fn rename_in_tx<'app, 'port: 'app, 'd: 'port, B: ?Sized>(
+    request: Rename,
+    pg: &Client<Context<'app, 'port, 'd, B, Db, PG_CONNECTOR_ID>>,
+) -> body::Keyed<'d> {
     let key = body::key(request.id)?;
     let result = async {
         let id = body::id(key.as_bytes())?;
@@ -140,10 +141,9 @@ where
 }
 
 #[sark::handler]
-async fn list_users<C>(pg: &C) -> body::Answer<&'static [u8]>
-where
-    C: Client<'_, PG_CONNECTOR_ID, Schema = Db>,
-{
+async fn list_users<'app, 'port: 'app, 'd: 'port, B: ?Sized>(
+    pg: &Client<Context<'app, 'port, 'd, B, Db, PG_CONNECTOR_ID>>,
+) -> body::Answer<&'static [u8]> {
     let result = async {
         let rows = User::above(*pg, 0).await?;
         body::list(&rows)
@@ -153,7 +153,8 @@ where
 }
 
 sark::define_route! {
-    App<C>: C where C: Client<'_, PG_CONNECTOR_ID, Schema = Db> => {
+    App<'app, 'port: 'app, 'd: 'port, B: ?Sized>:
+        Client<Context<'app, 'port, 'd, B, Db, PG_CONNECTOR_ID>> => {
         GET "/users/:id" => request(path) async(capacity = MAX_CONNECTIONS, body = discarded) get_user,
         POST "/tx/:id/:name" => request(path) async(capacity = MAX_CONNECTIONS, body = discarded) rename_in_tx,
         GET "/users" => async(capacity = MAX_CONNECTIONS, body = discarded) list_users,
@@ -173,7 +174,7 @@ impl<P: ready::Policy> Server<P> {
     fn run<'run>(
         self,
         context: process::Context<'run>,
-    ) -> Result<shutdown::Requested<process::Shutdown<'run>>, Setup> {
+    ) -> Result<dope::core::executor::Requested<process::Shutdown<'run>>, Setup> {
         let Self {
             user,
             secret,
@@ -196,11 +197,10 @@ impl<P: ready::Policy> Server<P> {
                 Duration::from_secs(30),
             )
             .map_err(|error| BranchError::First(BranchError::Second(error)))?;
-        let output = std::cell::Cell::new(None);
-        let (plan, config, recovery) = (
+        let mut output = worker::Output::default();
+        let (plan, config) = (
             server.plan::<KeyTag<DATE_UPDATER_ID>>(),
             sark_fiber::Config::new(MAX_CONNECTIONS),
-            worker::observe(&output),
         );
         let clock = Clock::new()
             .map_err(|error| BranchError::Second(BranchError::First(PrepareError::Date(error))))?;
@@ -217,13 +217,13 @@ impl<P: ready::Policy> Server<P> {
         let mut attempt = creation::Attempt::new();
         let mut teardown = generation::Teardown::default();
         let outcome = match context.try_build(&mut attempt, layout) {
-            Ok(generation) => executor::enter(generation, &mut teardown, (), operation, recovery)
+            Ok(generation) => executor::enter(generation, &mut teardown, (), operation, &mut output)
                 .map_err(BranchError::Second),
             Err(cause) => Err(BranchError::First(generation::Rejected {
                 cause, operation: ((), operation),
             })),
         };
-        worker::finish_run(outcome, &output)
+        worker::finish_run(outcome, &mut output)
             .map_err(BranchError::Second)
             .map_err(BranchError::Second)
     }
@@ -242,13 +242,15 @@ struct Run<'r, P: ready::Policy> {
     report: &'r mut session::Completion,
 }
 
-impl<'r, P: ready::Policy, Q: executor::Startup> executor::Op<(), Q> for Run<'r, P> {
-    type Output = lending::Result<'r, Install, Result<shutdown::Requested<Q>, run::ExecutionError>>;
+impl<'r, P: ready::Policy, Q: executor::Startup, Report: dope::core::io::Report> executor::Op<(), Q, Report> for Run<'r, P> {
+    type Output = lending::Result<
+        'r, Install, Result<executor::Requested<Q>, run::ExecutionError>, Q::Error,
+    >;
 
     fn run<'scope, 'life, 'p, 'd>(
         self,
         _: storage::Loan<'life, 'p, 'd, ()>,
-        mut session: session::Session<'scope, 'life, 'd, Q>,
+        mut session: session::Session<'scope, 'life, 'd, Q, Report>,
     ) -> Self::Output
     where
         'd: 'p,
@@ -310,9 +312,10 @@ impl<'r, P: ready::Policy, Q: executor::Startup> executor::Op<(), Q> for Run<'r,
     }
 }
 
-fn assign<'signal, P: ready::Policy>(
+fn serve<'signal, P: ready::Policy>(
     input: input::Postgres,
-) -> Result<process::Runtime<Server<P>>, Error<'signal, config::Error, Setup>> {
+    signal: o3::mem::slot::Vacant<'signal, dope::core::platform::signal::Receiver>,
+) -> Result<(), Error<'signal, config::Error, Setup>> {
     let input::Postgres {
         bind,
         addr,
@@ -351,17 +354,17 @@ fn assign<'signal, P: ready::Policy>(
     .map_err(Error::Output)?;
 
     let cpus = Cpu::current().map_err(Error::Affinity)?;
-    let layout = process::Layout::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
+    let layout = process::Process::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
     layout
-        .try_assign([Server {
+        .run(signal, [Server {
             user,
             secret,
             database,
             addr,
             limits,
             server,
-        }])
-        .map_err(Error::Create)
+        }], Server::run)
+        .map_err(Error::Run)
 }
 
 fn start<'signal>(
@@ -370,13 +373,12 @@ fn start<'signal>(
     let input = input::Postgres::try_parse().map_err(Error::Input)?;
     match input.policy {
         input::PickPolicy::RoundRobin => {
-            assign::<ready::RoundRobin>(input)?.run(signal, Server::run)
+            serve::<ready::RoundRobin>(input, signal)
         }
         input::PickPolicy::LeastInflight => {
-            assign::<ready::LeastInflight>(input)?.run(signal, Server::run)
+            serve::<ready::LeastInflight>(input, signal)
         }
     }
-    .map_err(Error::Run)
 }
 
 fn main() -> ExitCode {

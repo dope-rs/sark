@@ -13,36 +13,28 @@ use crate::{
 };
 
 pub(in crate::segment) struct Scanning<'d> {
-    pub(super) input: Input<'d>,
-    pub(super) cursor: Cursor,
-    pub(super) state: State,
-    pub(super) selection: Selection<'d>,
+    pub(in crate::segment) input: Input<'d>,
+    pub(in crate::segment) cursor: Cursor,
+    pub(in crate::segment) state: State,
+    pub(in crate::segment) selection: Selection<'d>,
     pub(in crate::segment) stream: super::Stream,
 }
 
 pub(in crate::segment) struct Selection<'d> {
-    pub(super) fields: &'d [Field<'d>],
-    order: Order,
-    next: usize,
-    pub(super) values: Vec<Option<state::Value>>,
-    pub(super) comma: bool,
+    pub(in crate::segment) fields: &'d [Field<'d>],
+    pub(in crate::segment) order: Order,
+    pub(in crate::segment) next: usize,
+    pub(in crate::segment) values: Vec<Option<state::Value>>,
+    pub(in crate::segment) comma: bool,
 }
 
 impl<'d> Selection<'d> {
-    pub(in crate::segment) fn try_new(
-        fields: &'d [Field<'d>],
-        order: Order,
-    ) -> Result<Self, alloc::Error> {
-        let values = array::Block::try_new(fields.len(), ())?
+    pub(in crate::segment) fn try_values(
+        fields: &[Field<'_>],
+    ) -> Result<Vec<Option<state::Value>>, alloc::Error> {
+        Ok(array::Block::try_new(fields.len(), ())?
             .init(|_| None)
-            .into_vec();
-        Ok(Self {
-            fields,
-            order,
-            next: 0,
-            values,
-            comma: false,
-        })
+            .into_vec())
     }
 
     fn store(&mut self, capture: Capture, end: usize, kind: ValueKind) {
@@ -55,16 +47,6 @@ impl<'d> Selection<'d> {
 }
 
 impl<'d> Scanning<'d> {
-    pub(super) fn new(input: Input<'d>, selection: Selection<'d>) -> Self {
-        Self {
-            input,
-            cursor: Cursor::new(),
-            state: State::Leading,
-            selection,
-            stream: super::Stream::new(),
-        }
-    }
-
     pub(super) fn skip(&mut self, budget: usize) -> usize {
         let Some(chunk) = self.cursor.chunk(&self.input) else {
             return 0;

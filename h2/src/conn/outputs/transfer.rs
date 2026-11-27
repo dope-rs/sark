@@ -3,10 +3,10 @@ use dope::{
     manifold::network::connection::egress::{NonEmpty, pair, reserve::demand},
 };
 use o3::{
-    buffer::{bytes::window::reserve, pool, write, write::consume},
+    buffer::{bytes::window::reserve, pool, segments, write, write::consume},
     mem::Return,
 };
-use sark_core::{life::session, manifold::client::io};
+use sark_core::manifold::client::io;
 
 use crate::{
     conn::{
@@ -18,28 +18,28 @@ use crate::{
     stream,
 };
 
-pub(crate) struct Transfer<'a, C: session::Storage + 'a> {
-    outbound: &'a mut outputs::Outbound<C>,
+pub(crate) struct Transfer<'a, 'd> {
+    outbound: &'a mut outputs::Outbound<'d>,
 }
 
-pub(crate) struct Prepared<'a, C: session::Storage + 'a, const PREFIX: usize> {
-    selected: Selected<'a, C>,
-    plan: demand::Plan<C, PREFIX>,
+pub(crate) struct Prepared<'a, 'd, const PREFIX: usize> {
+    selected: Selected<'a, 'd>,
+    plan: demand::Plan<segments::Source<'d>, PREFIX>,
 }
 
-pub(crate) struct Pooled<'a, C: session::Storage + 'a> {
-    selected: Selected<'a, C>,
+pub(crate) struct Pooled<'a, 'd> {
+    selected: Selected<'a, 'd>,
     prefix: pool::Cursor,
 }
 
-pub(crate) enum Offer<'a, C: session::Storage> {
+pub(crate) enum Offer<'a, 'd> {
     Prefix {
         value: NonEmpty<pool::Cursor>,
-        owner: Prefix<'a, C>,
+        owner: Prefix<'a, 'd>,
     },
     Body {
-        value: NonEmpty<pair::Source<C>>,
-        owner: Body<'a, C>,
+        value: NonEmpty<pair::Source<segments::Source<'d>>>,
+        owner: Body<'a, 'd>,
     },
 }
 
@@ -50,14 +50,14 @@ struct Pending<'a> {
     barrier: &'a mut outputs::Barrier,
 }
 
-pub(crate) struct Prefix<'a, C: session::Storage> {
+pub(crate) struct Prefix<'a, 'd> {
     pending: Pending<'a>,
-    source: Option<payloads::Restorable<'a, C, payloads::Data<()>>>,
+    source: Option<payloads::Restorable<'a, 'd, payloads::Data<()>>>,
 }
 
-pub(crate) struct Body<'a, C: session::Storage> {
+pub(crate) struct Body<'a, 'd> {
     pending: Pending<'a>,
-    slot: payloads::Vacancy<'a, C>,
+    slot: payloads::Vacancy<'a, 'd>,
     source: Source,
 }
 
@@ -66,11 +66,11 @@ enum Source {
     Wire(payloads::Wire<()>),
 }
 
-struct Selected<'a, C: session::Storage + 'a> {
+struct Selected<'a, 'd> {
     bytes: reserve::Prefix<'a, { limits::Capacity::TERMINAL_SLACK }>,
     head: &'a mut payloads::Mark,
     barrier: &'a mut outputs::Barrier,
-    bound: payloads::Front<'a, C>,
+    bound: payloads::Front<'a, 'd>,
 }
 
 pub(crate) struct Tail<'a> {
@@ -79,7 +79,7 @@ pub(crate) struct Tail<'a> {
     barrier: &'a mut outputs::Barrier,
 }
 
-impl<'a, C: session::Storage + 'a, const PREFIX: usize> Prepared<'a, C, PREFIX> {
+impl<'a, 'd, const PREFIX: usize> Prepared<'a, 'd, PREFIX> {
     pub(crate) fn is_drained(&self) -> bool {
         self.selected.bytes.total() + self.selected.bound.bytes()
             == self.plan.wire_len().widen().get()
@@ -88,13 +88,13 @@ impl<'a, C: session::Storage + 'a, const PREFIX: usize> Prepared<'a, C, PREFIX> 
     pub(crate) fn commit_to<W: write::Sink>(
         self,
         target: &mut W,
-    ) -> Result<(payloads::Write<C>, Tail<'a>), W::Error> {
+    ) -> Result<(payloads::Write<'d>, Tail<'a>), W::Error> {
         self.selected.commit_to(target)
     }
 }
 
-impl<'a, C: session::Storage + 'a> Pooled<'a, C> {
-    fn new(mut selected: Selected<'a, C>, mut prefix: pool::Cursor) -> Result<Self, io::Reject> {
+impl<'a, 'd> Pooled<'a, 'd> {
+    fn new(mut selected: Selected<'a, 'd>, mut prefix: pool::Cursor) -> Result<Self, io::Reject> {
         const {
             assert!(
                 size_of::<Result<Self, io::Reject>>() == size_of::<Result<Self, pool::Cursor>>()
@@ -118,7 +118,7 @@ impl<'a, C: session::Storage + 'a> Pooled<'a, C> {
         Ok(Self { selected, prefix })
     }
 
-    pub(crate) fn try_bind(self) -> Result<Offer<'a, C>, io::Failure> {
+    pub(crate) fn try_bind(self) -> Result<Offer<'a, 'd>, io::Failure> {
         let Selected {
             bytes,
             head,
@@ -141,18 +141,18 @@ impl<'a, C: session::Storage + 'a> Pooled<'a, C> {
             Some((payload, slot)) => match payload {
                 payloads::Shared::Data(data) => {
                     let (source, body) = data.into_parts();
-                    match body {
-                        Some(body) => Body {
+                    if body.is_empty() {
+                        Prefix {
+                            pending,
+                            source: Some((source, slot)),
+                        }.bind(self.prefix)
+                    } else {
+                        Body {
                             pending,
                             slot,
                             source: Source::Data(source),
                         }
-                        .bind(self.prefix, body),
-                        None => Prefix {
-                            pending,
-                            source: Some((source, slot)),
-                        }
-                        .bind(self.prefix),
+                        .bind(self.prefix, body)
                     }
                 }
                 payloads::Shared::Wire(wire) => {
@@ -181,8 +181,8 @@ impl<'a> Pending<'a> {
     }
 }
 
-impl<'a, C: session::Storage> Prefix<'a, C> {
-    fn bind(self, prefix: pool::Cursor) -> Result<Offer<'a, C>, io::Failure> {
+impl<'a, 'd> Prefix<'a, 'd> {
+    fn bind(self, prefix: pool::Cursor) -> Result<Offer<'a, 'd>, io::Failure> {
         match NonEmpty::try_new(prefix) {
             Ok(value) => Ok(Offer::Prefix { value, owner: self }),
             Err(rejected) => {
@@ -195,7 +195,7 @@ impl<'a, C: session::Storage> Prefix<'a, C> {
 
     fn restore(self) {
         if let Some((source, slot)) = self.source {
-            slot.restore(payloads::Shared::Data(source.with(None)));
+            slot.restore(payloads::Shared::Data(source.with(segments::Source::EMPTY)));
         }
     }
 
@@ -205,7 +205,7 @@ impl<'a, C: session::Storage> Prefix<'a, C> {
     }
 }
 
-impl<C: session::Storage> Return for Prefix<'_, C> {
+impl Return for Prefix<'_, '_> {
     type Item = NonEmpty<pool::Cursor>;
 
     fn return_item(self, _: Self::Item) {
@@ -213,8 +213,8 @@ impl<C: session::Storage> Return for Prefix<'_, C> {
     }
 }
 
-impl<'a, C: session::Storage> Body<'a, C> {
-    fn bind(self, prefix: pool::Cursor, body: C) -> Result<Offer<'a, C>, io::Failure> {
+impl<'a, 'd> Body<'a, 'd> {
+    fn bind(self, prefix: pool::Cursor, body: segments::Source<'d>) -> Result<Offer<'a, 'd>, io::Failure> {
         match pair::Source::try_new(prefix, body) {
             Ok(value) => Ok(Offer::Body { value, owner: self }),
             Err(rejected) => {
@@ -225,9 +225,9 @@ impl<'a, C: session::Storage> Body<'a, C> {
         }
     }
 
-    fn restore(self, body: C) {
+    fn restore(self, body: segments::Source<'d>) {
         let payload = match self.source {
-            Source::Data(source) => payloads::Shared::Data(source.with(Some(body))),
+            Source::Data(source) => payloads::Shared::Data(source.with(body)),
             Source::Wire(source) => payloads::Shared::Wire(source.with(body)),
         };
         self.slot.restore(payload);
@@ -245,15 +245,15 @@ impl<'a, C: session::Storage> Body<'a, C> {
     }
 }
 
-impl<C: session::Storage> Return for Body<'_, C> {
-    type Item = NonEmpty<pair::Source<C>>;
+impl<'d> Return for Body<'_, 'd> {
+    type Item = NonEmpty<pair::Source<segments::Source<'d>>>;
 
     fn return_item(self, value: Self::Item) {
         self.restore(value.into_inner().into_parts().1);
     }
 }
 
-impl<'a, C: session::Storage + 'a> Selected<'a, C> {
+impl<'a, 'd> Selected<'a, 'd> {
     fn slices(&self) -> [&[u8]; 4] {
         let (first, second) = self.bytes.as_slices();
         let (header, inline) = match self.bound.get() {
@@ -269,14 +269,14 @@ impl<'a, C: session::Storage + 'a> Selected<'a, C> {
     fn commit_to<W: write::Sink>(
         self,
         target: &mut W,
-    ) -> Result<(payloads::Write<C>, Tail<'a>), W::Error> {
+    ) -> Result<(payloads::Write<'d>, Tail<'a>), W::Error> {
         let sources = self.slices();
         let prefix = sources.iter().map(|source| source.len()).sum();
         target.write_slices(sources)?;
         Ok(self.finish(prefix))
     }
 
-    fn finish(self, prefix: usize) -> (payloads::Write<C>, Tail<'a>) {
+    fn finish(self, prefix: usize) -> (payloads::Write<'d>, Tail<'a>) {
         let Self {
             bytes,
             head,
@@ -296,16 +296,19 @@ impl<'a, C: session::Storage + 'a> Selected<'a, C> {
                     prefix_len: prefix,
                     body: wire.body,
                 },
-                payloads::Shared::Data(data) => match data.body {
-                    Some(body) if !body.as_ref().is_empty() => payloads::Write::Split {
+                payloads::Shared::Data(data) => {
+                    if data.body.is_empty() {
+                        payloads::Write::Buffered {
+                            written: prefix,
+                            accepted: Some(data.credit),
+                        }
+                    } else {
+                        payloads::Write::Split {
                         prefix_len: prefix,
                         credit: data.credit,
-                        body,
-                    },
-                    Some(_) | None => payloads::Write::Buffered {
-                        written: prefix,
-                        accepted: Some(data.credit),
-                    },
+                        body: data.body,
+                        }
+                    }
                 },
             },
         };
@@ -340,8 +343,8 @@ impl outputs::Reset for Tail<'_> {
     }
 }
 
-impl<'a, C: session::Storage + 'a> Transfer<'a, C> {
-    pub(super) fn new(outbound: &'a mut outputs::Outbound<C>) -> Self {
+impl<'a, 'd> Transfer<'a, 'd> {
+    pub(super) fn new(outbound: &'a mut outputs::Outbound<'d>) -> Self {
         Self { outbound }
     }
     pub(crate) fn drain(&mut self, bytes: usize) {
@@ -351,7 +354,7 @@ impl<'a, C: session::Storage + 'a> Transfer<'a, C> {
         read.commit();
     }
 
-    pub(crate) fn bind_write(self, prefix: pool::Cursor) -> Result<Pooled<'a, C>, io::Reject> {
+    pub(crate) fn bind_write(self, prefix: pool::Cursor) -> Result<Pooled<'a, 'd>, io::Reject> {
         if !prefix.is_empty() {
             return Err(io::Reject::Empty(prefix));
         }
@@ -368,22 +371,19 @@ impl<'a, C: session::Storage + 'a> Transfer<'a, C> {
 
     pub(crate) fn bind_link<const PREFIX: usize>(
         self,
-    ) -> Result<Option<Prepared<'a, C, PREFIX>>, io::Error> {
+    ) -> Result<Option<Prepared<'a, 'd, PREFIX>>, io::Error> {
         use demand::Body;
         use dope::net::link::egress::load::Error;
 
         let (selected, prefix) = self.select(demand::Prefix::<PREFIX>::FULL);
         let body = match selected.bound.get() {
             None => None,
-            Some(payload) => match payload.body() {
-                Some(body) => match Body::try_new(body) {
+            Some(payload) => match Body::try_new(payload.body()) {
                     Ok(body) => Some(body),
                     Err(Error::Empty(_)) => None,
                     Err(error @ (Error::Transfer(_) | Error::Resident(_))) => {
                         return Err(io::Error::Body(error));
                     }
-                },
-                None => None,
             },
         };
         let demand = match body {
@@ -402,7 +402,7 @@ impl<'a, C: session::Storage + 'a> Transfer<'a, C> {
     fn select<const PREFIX: usize>(
         self,
         capacity: demand::Prefix<PREFIX>,
-    ) -> (Selected<'a, C>, demand::Prefix<PREFIX>) {
+    ) -> (Selected<'a, 'd>, demand::Prefix<PREFIX>) {
         let outputs::Outbound {
             bytes,
             payloads,
@@ -442,7 +442,7 @@ impl<'a, C: session::Storage + 'a> Transfer<'a, C> {
         )
     }
 
-    pub(crate) fn take_write(&mut self, write: &mut [u8]) -> Result<payloads::Write<C>, io::Error> {
+    pub(crate) fn take_write(&mut self, write: &mut [u8]) -> Result<payloads::Write<'d>, io::Error> {
         let transfer = Transfer::new(&mut *self.outbound);
         let capacity = transfer::Len::prefix(write.len(), transfer::Len::MAX);
         let capacity = demand::Prefix::<{ payloads::MAX_PREFIX }>::FULL.min(capacity);
@@ -458,12 +458,10 @@ impl<'a, C: session::Storage + 'a> Transfer<'a, C> {
 const _: () = {
     use core::mem::size_of;
 
-    use o3::buffer::storage;
-
     type Bytes<'a> = reserve::Prefix<'a, { limits::Capacity::TERMINAL_SLACK }>;
-    type Front<'a> = payloads::Front<'a, storage::Shared>;
+    type Front<'a> = payloads::Front<'a, 'a>;
     assert!(
-        size_of::<Selected<'static, storage::Shared>>()
+        size_of::<Selected<'static, 'static>>()
             == size_of::<(
                 Bytes<'_>,
                 &mut payloads::Mark,

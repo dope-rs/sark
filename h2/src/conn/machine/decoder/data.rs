@@ -5,7 +5,7 @@ use conn::{
 };
 use o3::buffer::{
     self,
-    hold::{self, scope},
+    hold,
     resident,
 };
 use sark_core::{
@@ -26,26 +26,26 @@ use crate::{
 };
 
 #[repr(transparent)]
-pub(in crate::conn::machine) struct Data<'a, R, F, C, A, E>
+pub(in crate::conn::machine) struct Data<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    conn: &'a mut machine::Connection<R, F, C, A, E>,
+    conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
 }
 
-impl<'a, R, F, C, A, E> Data<'a, R, F, C, A, E>
+impl<'d, 'a, R, F, C, A, E> Data<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub(in crate::conn::machine) fn new(conn: &'a mut machine::Connection<R, F, C, A, E>) -> Self {
+    pub(in crate::conn::machine) fn new(conn: &'a mut machine::Connection<'d, R, F, C, A, E>) -> Self {
         Self { conn }
     }
 
@@ -115,7 +115,7 @@ where
                 let retired = self
                     .conn
                     .state
-                    .retire_write::<C, E>(&mut self.conn.egress, id);
+                    .retire_write::<E>(&mut self.conn.egress, id);
                 if let Some(write) = retired {
                     self.conn
                         .ingress
@@ -132,7 +132,7 @@ where
         let retired = self
             .conn
             .state
-            .retire_write::<_, E>(&mut self.conn.egress, key.id());
+            .retire_write::<E>(&mut self.conn.egress, key.id());
         self.conn
             .state
             .active_streams
@@ -148,17 +148,18 @@ where
     }
 }
 
-impl<'d, R, F, A, E> Data<'_, R, F, resident::Shared<'d>, A, E>
+impl<'d, R, F, A, E> Data<'_, 'd, R, F, resident::Shared<'d>, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub(in crate::conn::machine) fn apply_scoped<S: buffer::Cursor + hold::raw::Retain<'d>, B>(
+    pub(in crate::conn::machine) fn apply_scoped<S: buffer::Cursor + hold::raw::Retain<'d>>(
         &mut self,
         header: layout::Header,
-        source: &scope::Input<'_, 'd, S, B>,
+        source: &S,
+        budget: &resident::Budget<'d>,
         offset: usize,
         consumed: &mut usize,
     ) -> Result<(), conn::Error> {
@@ -168,7 +169,7 @@ where
             state,
             ..
         } = &mut *self.conn;
-        let mut input = ingress.input.borrowed(source, offset, consumed)?;
+        let mut input = ingress.input.borrowed(source, budget, offset, consumed)?;
         apply::<R, F, resident::Shared<'d>, E, _>(
             header,
             &mut input,
@@ -179,19 +180,19 @@ where
     }
 }
 
-fn apply<R, F, C, E, I>(
+fn apply<'d, R, F, C, E, I>(
     header: layout::Header,
     input: &mut I,
-    events: &mut events::Events<Selected<F>, F::Block, C, E>,
-    egress: &mut outputs::Egress<C>,
+    events: &mut events::Events<'d, Selected<F>, F::Block, E>,
+    egress: &mut outputs::Egress<'d>,
     state: &mut state::State<R>,
 ) -> Result<(), conn::Error>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     E: event::Evidence,
-    I: input::Source<C>,
+    I: input::Source<'d, C>,
 {
     use numbers::Flags;
 
@@ -279,7 +280,7 @@ where
                 .data_control(proof, receive.bump(), None, Some(error))?;
             receive.commit();
             frame.commit();
-            let retired = state.retire::<C, E>(egress, key);
+            let retired = state.retire::<E>(egress, key);
             events::Reset::new(reset, None).commit(key, error, retired);
             return Ok(());
         }
@@ -307,7 +308,7 @@ where
                 .data_control(proof, conn.bump(), None, Some(error))?;
             conn.commit();
             frame.commit();
-            let retired = state.retire::<C, E>(egress, key);
+            let retired = state.retire::<E>(egress, key);
             events::Reset::new(reset, None).commit(key, error, retired);
             return Ok(());
         }

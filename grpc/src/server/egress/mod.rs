@@ -3,10 +3,12 @@ use std::ops::ControlFlow;
 use o3::{
     alloc,
     buffer::storage,
-    depot::{capacity, queue::pool},
+    depot::{capacity, queue::pool, raw::Project as _},
 };
 use sark_core::manifold::{
-    self, raw::Key as _, schedule, server,
+    self,
+    raw::Key as _,
+    schedule, server,
     stream::{self, Write as _},
 };
 
@@ -16,7 +18,6 @@ use crate::{
     server::call::credits,
 };
 
-pub(in crate::server) mod commit;
 pub(in crate::server) mod draft;
 pub(in crate::server) mod driver;
 use crate::server::runtime::run::Fault;
@@ -29,7 +30,7 @@ pub(super) enum Error<E> {
 
 /// Capacity returned by one committed output transition.
 #[derive(Default)]
-pub(super) struct Release {
+pub(in crate::server) struct Release {
     pub(super) prepared: bool,
     pub(super) output: bool,
 }
@@ -57,24 +58,25 @@ impl Store {
         })
     }
 
-    fn try_pending<K: manifold::raw::Key>(&self, key: K) -> Result<bool, Fault> {
-        let lane = self.lanes.try_bind(key.slot()).map_err(Fault::Lane)?;
-        match lane.state().pending.as_ref() {
-            Some(_) => Ok(true),
-            None if lane.is_empty() => Ok(false),
-            None => Err(Fault::Accounting),
-        }
+    // The caller has selected this store's live call key.
+    pub(super) unsafe fn has_pending<K: manifold::raw::Key>(&self, key: K) -> bool {
+        let lane = unsafe { (&self.lanes).project(key.slot()) };
+        lane.state().pending.is_some()
     }
 
-    pub(super) fn remove<S: server::Connection<Output = storage::Shared>>(
+    /// # Safety
+    /// Key is admitted in this connection's unchanged call and output row extent.
+    pub(super) unsafe fn remove<'d, S: server::Connection<'d, Output = storage::Shared>>(
         &mut self,
         key: S::Key,
         conn: &mut S,
     ) -> Result<Release, Fault> {
-        self.replace(key, conn, None).map(|(released, _)| released)
+        unsafe { self.replace(key, conn, None) }.map(|(released, _)| released)
     }
 
-    pub(super) fn fail<S: server::Connection<Output = storage::Shared>>(
+    /// # Safety
+    /// Key is admitted in this connection's unchanged call and output row extent.
+    pub(super) unsafe fn fail<'d, S: server::Connection<'d, Output = storage::Shared>>(
         &mut self,
         key: S::Key,
         conn: &mut S,
@@ -82,17 +84,18 @@ impl Store {
     ) -> Result<(Release, bool), Fault> {
         let trailer = pending::Trailer::new(status, crate::metadata::Metadata::new())
             .map_err(Fault::Response)?;
-        self.replace(key, conn, Some(trailer))
+        unsafe { self.replace(key, conn, Some(trailer)) }
     }
 
-    fn replace<S: server::Connection<Output = storage::Shared>>(
+    unsafe fn replace<'d, S: server::Connection<'d, Output = storage::Shared>>(
         &mut self,
         key: S::Key,
         conn: &mut S,
         trailer: Option<pending::Trailer>,
     ) -> Result<(Release, bool), Fault> {
         let Self { lanes, credits, .. } = self;
-        let mut lane = lanes.try_bind_mut(key.slot()).map_err(Fault::Lane)?;
+        // SAFETY: the caller retains this store's admitted key.
+        let mut lane = unsafe { lanes.project(key.slot()) };
         let empty = lane.is_empty();
         let state = lane.state_mut();
         let bytes = state.charge.amount();
@@ -124,19 +127,19 @@ impl Store {
         self.credits.used() == 0 && self.lanes.available() == self.lanes.capacity()
     }
 
-    pub(super) fn control<S>(
+    /// # Safety
+    /// Key is admitted in this connection's unchanged call and output row extent.
+    pub(super) unsafe fn control<'d, S>(
         &mut self,
         key: S::Key,
         conn: &mut S,
         released: &mut bool,
     ) -> Result<schedule::DataTurn<S::Block>, Error<S::Error>>
     where
-        S: server::Connection<Output = storage::Shared>,
+        S: server::Connection<'d, Output = storage::Shared>,
     {
-        let mut lane = self
-            .lanes
-            .try_bind_mut(key.slot())
-            .map_err(|error| Error::Fault(Fault::Lane(error)))?;
+        // SAFETY: the caller retains this store's admitted key.
+        let mut lane = unsafe { (&mut self.lanes).project(key.slot()) };
         let ready = !lane.is_empty();
         let current = lane
             .state_mut()
@@ -200,19 +203,20 @@ impl Store {
         })
     }
 
-    pub(super) fn data<S>(
+    /// # Safety
+    /// Key is admitted in this connection's unchanged call and output row extent.
+    pub(super) unsafe fn data<'d, S>(
         &mut self,
         key: S::Key,
         conn: &mut S,
         released: &mut bool,
     ) -> Result<schedule::DataTurn<S::Block>, Error<S::Error>>
     where
-        S: server::Connection<Output = storage::Shared>,
+        S: server::Connection<'d, Output = storage::Shared>,
     {
         let Self { lanes, credits, .. } = self;
-        let mut lane = lanes
-            .try_bind_mut(key.slot())
-            .map_err(|error| Error::Fault(Fault::Lane(error)))?;
+        // SAFETY: the caller retains this store's admitted key.
+        let mut lane = unsafe { lanes.project(key.slot()) };
         let ready = lane.count().get() > 1;
         let mut front = lane.front_mut().ok_or(Error::Fault(Fault::Protocol))?;
         let (payload, state) = front.parts_mut();

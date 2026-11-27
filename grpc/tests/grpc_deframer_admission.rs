@@ -1,5 +1,5 @@
-use o3::buffer::{segments, storage};
-use sark_grpc::message::{Deframer, Error, Payload};
+use o3::buffer::{resident, segments::{self, Source, source}, storage};
+use sark_grpc::message::{DataChunk, Deframer, Error};
 
 #[test]
 fn rejected_header() {
@@ -7,16 +7,14 @@ fn rejected_header() {
         (2, 1, Error::BadCompressionFlag(2)),
         (0, 0, Error::MessageTooLarge { len: 1, max: 0 }),
     ] {
-        let pool = segments::Pool::try_new(segments::Plan {
+        let pool = source::Pool::try_new(segments::Plan {
             segments: 1,
             chains: 0,
         })
         .expect("one input segment");
-        let mut source = pool.try_chain().expect("input owner");
-        source
-            .try_push(storage::Shared::try_copy(&[flag, 0, 0, 0, 1, b'x']).expect("wire bytes"))
-            .expect("input slot");
-        let mut input = Payload::from(source);
+        let mut input = DataChunk::from(Source::from(resident::Shared::from(
+            storage::Shared::try_copy(&[flag, 0, 0, 0, 1, b'x']).expect("wire bytes"),
+        )));
         let mut deframer = Deframer::new(max);
         for _ in 0..2 {
             assert_eq!(
@@ -26,24 +24,17 @@ fn rejected_header() {
         }
         assert_eq!(input.len(), 1);
         assert!(!deframer.is_idle());
-        let mut empty = Payload::from(pool.try_chain().expect("empty input owner"));
+        let mut empty = DataChunk::from(Source::EMPTY);
         assert_eq!(deframer.next(&mut empty, &pool).err(), Some(expected));
     }
 }
 
 #[test]
 fn retry_capacity() {
-    let inputs = segments::Pool::try_new(segments::Plan {
-        segments: 1,
-        chains: 0,
-    })
-    .expect("one input segment");
     let wire = storage::Shared::try_copy(&[0, 0, 0, 0, 1, b'x']).expect("wire bytes");
     let pointer = wire.as_slice().as_ptr().wrapping_add(5);
-    let mut source = inputs.into_chain();
-    source.try_push(wire).expect("input slot");
-    let mut input = Payload::from(source);
-    let full = segments::Pool::try_new(segments::Plan {
+    let mut input = DataChunk::from(Source::from(resident::Shared::from(wire)));
+    let full = source::Pool::try_new(segments::Plan {
         segments: 0,
         chains: 0,
     })
@@ -54,7 +45,7 @@ fn retry_capacity() {
         Err(Error::Transfer(segments::Error::SegmentCapacity(shortage)))
             if shortage.requested.get() == 1 && shortage.available == 0
     ));
-    let ready = segments::Pool::try_new(segments::Plan {
+    let ready = source::Pool::try_new(segments::Plan {
         segments: 1,
         chains: 0,
     })
@@ -74,24 +65,19 @@ fn retry_capacity() {
 
 #[test]
 fn retries_partial_body() {
-    let inputs = segments::Pool::try_new(segments::Plan {
-        segments: 2,
-        chains: 0,
-    })
-    .expect("two input segments");
-    let outputs = segments::Pool::try_new(segments::Plan {
+    let outputs = source::Pool::try_new(segments::Plan {
         segments: 2,
         chains: 1,
     })
     .expect("two output segments and one descriptor");
-    let mut held = outputs.try_chain().expect("held output owner");
-    held.try_push(storage::Shared::try_copy(b"held").expect("held bytes"))
-        .expect("held output slot");
-    let mut source = inputs.try_chain().expect("first input owner");
-    source
-        .try_push(storage::Shared::try_copy(&[0, 0, 0, 0, 2, b'a']).expect("partial wire bytes"))
-        .expect("first input slot");
-    let mut first = Payload::from(source);
+    let mut held_input = Source::from(resident::Shared::from(
+        storage::Shared::try_copy(b"held").expect("held bytes"),
+    ));
+    let mut held = Source::EMPTY;
+    outputs.try_move(&mut held_input, &mut held, 4).expect("held output slot");
+    let mut first = DataChunk::from(Source::from(resident::Shared::from(
+        storage::Shared::try_copy(&[0, 0, 0, 0, 2, b'a']).expect("partial wire bytes"),
+    )));
     let mut deframer = Deframer::new(2);
     assert!(
         deframer
@@ -99,11 +85,9 @@ fn retries_partial_body() {
             .expect("partial body")
             .is_none()
     );
-    let mut source = inputs.into_chain();
-    source
-        .try_push(storage::Shared::try_copy(b"b").expect("remaining wire byte"))
-        .expect("second input slot");
-    let mut input = Payload::from(source);
+    let mut input = DataChunk::from(Source::from(resident::Shared::from(
+        storage::Shared::try_copy(b"b").expect("remaining wire byte"),
+    )));
     assert!(matches!(
         deframer.next(&mut input, &outputs),
         Err(Error::Transfer(segments::Error::SegmentCapacity(shortage)))
@@ -119,7 +103,7 @@ fn retries_partial_body() {
         frame
             .payload
             .segments()
-            .flat_map(|part| part.as_slice().iter().copied())
+            .flat_map(|part| part.iter().copied())
             .collect::<Vec<_>>(),
         b"ab"
     );

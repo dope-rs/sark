@@ -1,6 +1,8 @@
 pub mod common;
 
-use std::convert::Infallible;
+use sark_grpc::server::{Bank, runtime::run::Application};
+
+use common::grpc::settings::Error as ServeError;
 
 use common::{
     codec::Bytes,
@@ -30,16 +32,17 @@ fn cancel_and_reuse() {
     let settings = Settings::new(pair.addr(), limits);
     pair.run(
         move |context, listener| {
-            let retired = settings
-                .try_serve_on(
-                    Join,
-                    context,
-                    listener,
-                    |cause| panic!("{cause:?}"),
-                )
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_serve_on(
+                Application::new(Join, &bank),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("server bank");
             assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
-            Ok::<_, Infallible>(())
+            Ok::<_, ServeError>(())
         },
         |address| {
             let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");

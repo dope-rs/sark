@@ -11,9 +11,9 @@ use sark_h2::{
 use crate::common::grpc::wire::{Failure, Peer, transfer};
 use crate::common::headers;
 
-pub fn try_peer(
-    client: &mut session::Session<'_>,
-) -> Result<(Connection<ServerRole>, Vec<stream::Key>), Failure> {
+pub fn try_peer<'d>(
+    client: &mut session::Session<'_, 'd>,
+) -> Result<(Connection<'d, ServerRole>, Vec<stream::Key>), Failure> {
     let (mut server, streams) = Peer::try_server(client)?;
     transfer::try_response(client, &mut server)?;
     Ok((server, streams))
@@ -45,7 +45,7 @@ pub trait Server {
     fn try_finish(&mut self, stream: stream::Key) -> Result<(), Error>;
 }
 
-impl Server for Connection<ServerRole> {
+impl Server for Connection<'_, ServerRole> {
     fn try_finish(&mut self, stream: stream::Key) -> Result<(), Error> {
         let fields = [
             headers::status(b"200"),

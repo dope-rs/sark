@@ -1,18 +1,17 @@
-use o3::mem::Rejected;
-
-use crate::{body, body::admit, manifold::stream::Boundary};
+use crate::{body, body::admit};
 
 /// Linear length proof coupled to its admission phase.
 ///
 #[derive(Debug)]
-pub struct Track<P> {
-    bound: admit::Bound<P>,
+#[repr(C)]
+pub struct Track<P, B: admit::Extent = usize> {
+    bound: admit::Bound<P, B>,
     pub(super) len: usize,
 }
 
-impl<P> Track<P> {
-    pub const fn bound(&self) -> usize {
-        self.bound.value
+impl<P, B: admit::Extent> Track<P, B> {
+    pub fn bound(&self) -> usize {
+        self.bound.value.value()
     }
 
     pub const fn len(&self) -> usize {
@@ -35,8 +34,8 @@ impl<P> Track<P> {
         if valid { Ok(()) } else { Err(body::Error::SegmentMismatch) }
     }
 
-    fn try_check(&self) -> Result<(), body::Error> {
-        if matches!(self.bound.kind, admit::Kind::Exact) && self.len != self.bound() {
+    pub(in crate::body) fn try_check(&self) -> Result<(), body::Error> {
+        if B::exact(self.bound.kind) && self.len != self.bound() {
             return Err(body::Error::LengthMismatch {
                 actual: self.len,
                 declared: self.bound(),
@@ -51,115 +50,86 @@ impl<P> Track<P> {
             added,
         })?;
         if next > self.bound() {
-            return Err(match self.bound.kind {
-                admit::Kind::Exact => body::Error::LengthMismatch {
+            return Err(if B::exact(self.bound.kind) {
+                body::Error::LengthMismatch {
                     actual: next,
                     declared: self.bound(),
-                },
-                admit::Kind::Limit => body::Error::TooLarge {
+                }
+            } else {
+                body::Error::TooLarge {
                     actual: next,
                     limit: self.bound(),
-                },
+                }
             });
         }
         Ok(next)
     }
 }
 
-impl Track<admit::Open> {
-    pub(super) const fn new(bound: admit::Bound<admit::Open>) -> Self {
+impl<B: admit::Extent> Track<admit::Open, B> {
+    pub(super) const fn new(bound: admit::Bound<admit::Open, B>) -> Self {
         Self { bound, len: 0 }
     }
 
-    pub(in crate::body) fn into_flow(self) -> Track<Boundary> {
-        Track {
-            bound: self.bound.map(|admit::Open| Boundary::More),
-            len: self.len,
-        }
-    }
-
-    pub(super) fn try_admit(mut self, len: usize) -> Result<Track<admit::Finished>, body::Error> {
+    pub(super) fn try_admit(mut self, len: usize) -> Result<Track<admit::Finished, B>, body::Error> {
         self.len = self.try_next(len)?;
         self.try_complete()
     }
 
-    pub(super) fn try_complete(self) -> Result<Track<admit::Finished>, body::Error> {
+    pub(super) fn try_complete(self) -> Result<Track<admit::Finished, B>, body::Error> {
         self.try_check()?;
         Ok(Track {
-            bound: self.bound.map(|admit::Open| admit::Finished),
+            bound: self.bound.with_phase(admit::Finished),
             len: self.len,
         })
-    }
-}
-
-impl Track<admit::Finished> {
-    pub(in crate::body) fn into_flow(self) -> Track<Boundary> {
-        Track {
-            bound: self.bound.map(|admit::Finished| Boundary::End),
-            len: self.len,
-        }
-    }
-}
-
-impl Track<Boundary> {
-    pub(in crate::body) fn try_discard(&mut self, bytes: usize) -> Result<(), body::Error> {
-        if self.retention() != admit::Retention::Discarded {
-            return Err(body::Error::SegmentMismatch);
-        }
-        self.try_advance(bytes)?.commit();
-        Ok(())
-    }
-
-    pub(in crate::body) const fn boundary(&self) -> Boundary {
-        self.bound.phase
     }
 
     pub(in crate::body) fn try_advance(
         &mut self,
         added: usize,
-    ) -> Result<admit::Advance<'_>, body::Error> {
-        match self.bound.phase {
-            Boundary::End => return Err(body::Error::InputFinished),
-            Boundary::More => {}
-        }
+    ) -> Result<admit::Advance<'_, admit::Open, B>, body::Error> {
         let next = self.try_next(added)?;
         Ok(admit::Advance { track: self, next })
     }
 
-    pub(in crate::body) fn try_end<const ALLOW_FINISHED: bool>(
-        &mut self,
-    ) -> Result<usize, body::Error> {
-        match self.bound.phase {
-            Boundary::End if ALLOW_FINISHED => return Ok(self.len),
-            Boundary::End => return Err(body::Error::InputFinished),
-            Boundary::More => {}
+    pub(in crate::body) fn try_exact(&mut self, len: usize) -> Result<(), body::Error> {
+        match self.retention() {
+            admit::Retention::Retained if self.len != len => Err(body::Error::SegmentMismatch),
+            admit::Retention::Retained => Ok(()),
+            admit::Retention::Discarded => {
+                let added = len.checked_sub(self.len).ok_or(body::Error::SegmentMismatch)?;
+                self.try_advance(added)?.commit();
+                Ok(())
+            }
         }
-        self.try_check()?;
-        self.bound.phase = Boundary::End;
-        Ok(self.len)
     }
 
-    pub(in crate::body) fn try_complete(
-        self,
-    ) -> Result<Track<admit::Finished>, Rejected<Self, body::Error>> {
-        if matches!(self.bound.phase, Boundary::More)
-            && let Err(error) = self.try_check()
-        {
-            return Err(Rejected::new(self, error));
+}
+
+impl Track<admit::Open, core::num::NonZero<usize>> {
+    pub fn try_fixed(
+        declared: core::num::NonZero<usize>,
+        limit: usize,
+        retention: admit::Retention,
+    ) -> Result<Self, body::Error> {
+        if declared.get() > limit {
+            return Err(body::Error::TooLarge { actual: declared.get(), limit });
         }
-        Ok(Track {
-            bound: self.bound.map(|_| admit::Finished),
-            len: self.len,
-        })
+        Ok(Self::new(admit::Bound {
+            value: declared,
+            kind: (),
+            retention,
+            phase: admit::Open,
+        }))
     }
+
+    pub const fn declared(&self) -> core::num::NonZero<usize> { self.bound.value }
 }
 
 const _: () = {
     use core::mem::size_of;
     assert!(size_of::<Track<admit::Open>>() == 3 * size_of::<usize>());
     assert!(size_of::<Track<admit::Finished>>() == 3 * size_of::<usize>());
-    assert!(size_of::<Track<Boundary>>() == 3 * size_of::<usize>());
     assert!(size_of::<Option<Track<admit::Open>>>() == size_of::<Track<admit::Open>>());
     assert!(size_of::<Option<Track<admit::Finished>>>() == size_of::<Track<admit::Finished>>());
-    assert!(size_of::<Option<Track<Boundary>>>() == size_of::<Track<Boundary>>());
 };

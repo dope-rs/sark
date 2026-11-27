@@ -17,24 +17,24 @@ pub(in crate::conn) struct Plan {
     pub(in crate::conn) segments: segments::Plan,
 }
 
-pub(super) struct Store<C: session::Storage> {
+pub(super) struct Store<'d> {
     permits: pool::Pool<state::Uninit, owners::Plain<pool::Width<1>>>,
-    segments: segments::Pool<C>,
+    segments: segments::source::Pool<'d>,
 }
 
-impl<C: session::Storage> Store<C> {
+impl<'d> Store<'d> {
     pub(super) fn try_new(plan: Plan) -> Result<Self, alloc::Error> {
         Ok(Self {
             permits: pool::Pool::try_from(plan.permits)?,
-            segments: segments::Pool::try_new(plan.segments)?,
+            segments: segments::source::Pool::try_new(plan.segments)?,
         })
     }
 
-    pub(super) fn try_retain(
+    pub(super) fn try_retain<C: session::Storage + o3::buffer::raw::Convert<resident::Shared<'d>>>(
         &self,
         bytes: queue::Slice<'_, C>,
         policy: &hold::Retention<C>,
-    ) -> Result<event::DataPayload<C>, conn::Error> {
+    ) -> Result<event::DataPayload<'d>, conn::Error> {
         let permit = self.try_permit()?;
         let segments = bytes.try_bound(&self.segments, policy, crate::INGRESS_RETENTION)?;
         Ok(event::DataPayload::new(segments, permit))
@@ -54,11 +54,11 @@ impl<C: session::Storage> Store<C> {
     }
 }
 
-impl<'d> Store<resident::Shared<'d>> {
+impl<'d> Store<'d> {
     pub(super) fn try_scoped<R: hold::raw::Retain<'d>>(
         &self,
         source: scope::Bound<'_, 'd, R>,
-    ) -> Result<event::DataPayload<resident::Shared<'d>>, conn::Error> {
+    ) -> Result<event::DataPayload<'d>, conn::Error> {
         let permit = self.try_permit()?;
         let segments = self.segments.try_retain::<R, conn::Error>(source)?;
         Ok(event::DataPayload::new(segments, permit))

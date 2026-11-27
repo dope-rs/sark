@@ -7,15 +7,15 @@ use sark_http::field::metadata::section::{rules, state::Selected};
 
 use crate::conn::{event, machine::ready::Incoming, registry::store::Notice};
 
-impl<R, F, C, A, E> AsRef<event::Event<Selected<F>, F::Block, C, E>> for Incoming<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> AsRef<event::Event<'d, Selected<F>, F::Block, E>> for Incoming<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    fn as_ref(&self) -> &event::Event<Selected<F>, F::Block, C, E> {
+    fn as_ref(&self) -> &event::Event<'d, Selected<F>, F::Block, E> {
         let queue = &self.0.ingress.events.queue;
         // SAFETY: construction admitted the nonempty queue; this exclusive
         // connection loan prevents any mutation of its initialized front.
@@ -23,15 +23,15 @@ where
     }
 }
 
-impl<R, F, C, A, E> drain::Ready for Incoming<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> drain::Ready for Incoming<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    type Item = event::Event<Selected<F>, F::Block, C, E>;
+    type Item = event::Event<'d, Selected<F>, F::Block, E>;
 
     fn take(self) -> Self::Item {
         // SAFETY: this consumes the same exclusive nonempty connection loan

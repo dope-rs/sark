@@ -1,3 +1,9 @@
+use std::convert::Infallible;
+use sark_grpc::server::runtime::{
+    run::{Business, Start},
+    state::{Store, active, storage::raw::Lazy},
+};
+use sark_h2::server::app;
 use std::{
     cell::Cell,
     io::{self, Write},
@@ -9,17 +15,15 @@ use dope_test::harness::{
     observe::VecCellExt as _,
     signals::{LocalGate, Progress},
 };
-use o3::buffer;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code, Status,
-    message::Frame,
+    message,
     metadata,
     protocol::request,
     server::service::{
-        self, Stream,
-        handler::{Handler, OutputState, RequestState, Start},
-        reply::{self, Reply},
+        self,
+        handler::{self, OutputState},
         timers,
     },
 };
@@ -86,22 +90,27 @@ pub struct OutputCall {
     blocked: bool,
 }
 
-impl Handler for OutputFairness<'_> {
+impl<'r, 'd, O> Business<'r, 'd, O> for OutputFairness<'_> {
     type Call = OutputCall;
     type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = false;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn start<W: reply::Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut Stream,
-        head: &request::Head,
-        reply: &mut Reply<'_, W>,
-    ) -> Start<Self::Call> {
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, mut start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        let reply = start.response();
         if head.path() == HELD {
             reply.push_message(vec![0; OUTPUT_BYTES / 2]);
-            return Start::live(OutputCall::default());
+            start.finish(OutputCall::default(), None, handler::Production::Idle);
+            return;
         }
-        Start::live(OutputCall {
+        start.finish(OutputCall {
             remaining: if head.path() == FLOOD || head.path() == OTHER_FLOOD {
                 BURST
             } else {
@@ -110,37 +119,27 @@ impl Handler for OutputFairness<'_> {
             payload: (head.path() == CHECK).then(|| vec![1; OUTPUT_BYTES / 2]),
             index: usize::from(head.path() == OTHER_FLOOD),
             blocked: false,
-        })
-        .producing()
+        }, None, handler::Production::Ready);
     }
 
-    fn message<P: buffer::raw::Segment, W: reply::Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut Self::Call,
-        _: &mut Stream,
-        _: Frame<P>,
-        _: &mut Reply<'_, W>,
+    fn frame(
+        &mut self, _: &mut Self::Call, _: message::Frame<'d>,
+        _: &mut service::Response<'_>,
     ) {
     }
 
-    fn request<P: buffer::raw::Segment, W: reply::Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut Self::Call,
-        _: service::Request<'_, P>,
-        _: &mut service::Response<'_, W>,
-    ) -> RequestState {
-        RequestState::Complete
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, _: service::Request<'_, 'd>, _: &mut service::Response<'_>,
+    ) -> handler::Production {
+        handler::Production::Idle
     }
 
-    fn output<W: reply::Write>(
-        &mut self,
-        _: &mut (),
-        call: &mut Self::Call,
-        _: &mut timers::Output<'_, '_, '_, timers::Off>,
-        reply: &mut Reply<'_, W>,
-    ) -> OutputState {
+    fn produce(
+        &mut self, call: &mut Self::Call,
+        _: &mut timers::Output<'_, 'r, 'd, Self::Timer>,
+        reply: &mut service::Response<'_>,
+    ) -> handler::OutputState {
         let probe = call.payload.is_some();
         if !probe && call.remaining != 0 && self.0.competing && !self.0.armed.get() {
             return OutputState::Pending;
@@ -189,6 +188,10 @@ impl Handler for OutputFairness<'_> {
         reply.finish_with(Status::ok());
         OutputState::Complete
     }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -217,27 +220,26 @@ pub struct Fairness<'a> {
     pub first: bool,
 }
 
-impl Handler for Fairness<'_> {
+impl<'r, 'd, O> Business<'r, 'd, O> for Fairness<'_> {
     type Call = ();
     type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = false;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn start<W: reply::Write>(
-        &mut self,
-        &mut (): &mut (),
-        _: &mut Stream,
-        _: &request::Head,
-        _: &mut Reply<'_, W>,
-    ) -> Start<Self::Call> {
-        Start::live(())
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        _: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish((), None, handler::Production::Idle);
     }
 
-    fn message<P: buffer::raw::Segment, W: reply::Write>(
-        &mut self,
-        &mut (): &mut (),
-        &mut (): &mut (),
-        _: &mut Stream,
-        message: Frame<P>,
-        reply: &mut Reply<'_, W>,
+    fn frame(
+        &mut self, _: &mut Self::Call, message: message::Frame<'d>,
+        reply: &mut service::Response<'_>,
     ) {
         if message.is_empty() {
             let flood = self.trace.flood.get() + 1;
@@ -252,33 +254,30 @@ impl Handler for Fairness<'_> {
         }
         let mut payload = Vec::with_capacity(message.len());
         for segment in message.payload.segments() {
-            payload.extend_from_slice(segment.as_ref());
+            payload.extend_from_slice(segment);
         }
         self.trace.events.push(Event::Probe(self.trace.flood.get()));
         reply.push_message(payload);
     }
 
-    fn trailers<W: reply::Write>(
-        &mut self,
-        &mut (): &mut (),
-        &mut (): &mut (),
-        _: &mut Stream,
-        _: metadata::Decoded,
-        reply: &mut Reply<'_, W>,
+    fn trailers(
+        &mut self, _: &mut Self::Call, _: metadata::Decoded,
+        reply: &mut service::Response<'_>,
     ) {
         reply.finish_with(Status::ok());
         self.trace.finished.handle().hit();
     }
 
-    fn request<P: buffer::raw::Segment, W: reply::Write>(
-        &mut self,
-        &mut (): &mut (),
-        &mut (): &mut (),
-        _: service::Request<'_, P>,
-        _: &mut service::Response<'_, W>,
-    ) -> RequestState {
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, _: service::Request<'_, 'd>, _: &mut service::Response<'_>,
+    ) -> handler::Production {
         self.trace.events.push(Event::Buffered);
-        RequestState::Complete
+        handler::Production::Idle
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }
 
@@ -309,7 +308,7 @@ pub trait Client {
     fn try_flush(&mut self, socket: &TcpStream) -> Result<(), io::Error>;
 }
 
-impl Client for Connection<ClientRole> {
+impl Client for Connection<'_, ClientRole> {
     fn try_send_all(&mut self, stream: Id, bytes: &[u8]) -> Result<usize, conn::Error> {
         let mut offset = 0;
         while offset < bytes.len() {
@@ -335,10 +334,10 @@ impl Client for Connection<ClientRole> {
             self.transfer().drain(len);
         }
     }
-}
+    }
 
 pub fn assert_replies<const N: usize>(
-    client: &mut Connection<ClientRole>,
+    client: &mut Connection<'_, ClientRole>,
     ids: &[Id; N],
     bodies: &mut [Vec<u8>; N],
     done: &mut [bool; N],
@@ -358,7 +357,9 @@ pub fn assert_replies<const N: usize>(
                     .iter()
                     .position(|id| *id == key.id())
                     .expect("reply stream");
-                data.for_each(|part| bodies[index].extend_from_slice(part));
+                for part in data.segments() {
+                    bodies[index].extend_from_slice(part);
+                }
             }
             event::Event::Headers {
                 stream_id: key,

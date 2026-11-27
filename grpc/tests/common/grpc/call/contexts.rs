@@ -1,12 +1,16 @@
+use std::convert::Infallible;
+use sark_grpc::server::runtime::{
+    run::{Business, Start},
+    state::{Store, active, storage::raw::Lazy},
+};
+use sark_h2::server::app;
 use std::{cell::Cell, rc::Rc};
 
 use dope_test::harness::{observe::VecCellExt as _, signals::Gate};
-use o3::buffer;
 use sark_grpc::{
-    Code, Codec, Status, encode, message,
-    server::service::handler::modes::{Messages, Request, Response, StreamingFn, UnaryFn},
+    Code, Codec, Status, encode, message, protocol::request,
+    server::service::{self, handler::{self, modes::{Messages, Response}, unary}, timers},
 };
-
 use crate::common::codec::Bytes;
 
 pub struct Owner {
@@ -15,20 +19,14 @@ pub struct Owner {
 }
 
 impl Drop for Owner {
-    fn drop(&mut self) {
-        self.report.set(Some(self.calls));
-    }
+    fn drop(&mut self) { self.report.set(Some(self.calls)); }
 }
 
-pub struct Echo;
-
+pub struct Echo(pub Owner);
 pub struct NoMessage;
-
-pub struct First;
-
-pub struct FirstOnly<'a>(pub &'a Cell<Vec<(usize, Option<usize>)>>);
-
-pub struct All;
+pub struct First(pub Owner);
+pub struct FirstOnly<'a>(pub &'a Cell<Vec<(usize, Option<usize>)>>, pub Count);
+pub struct All(pub Count);
 
 pub struct Count {
     pub decoded: Gate,
@@ -47,11 +45,8 @@ impl Count {
 
 impl Codec for Count {
     type Encode = Vec<u8>;
-    type Decode<'a, C: buffer::raw::Segment>
-        = Vec<u8>
-    where
-        C: 'a;
-    type Owned<C: buffer::raw::Segment> = Vec<u8>;
+    type Decode<'a, 'input> = Vec<u8> where 'input: 'a;
+    type Owned<'input> = Vec<u8>;
 
     fn encode<S: encode::Sink>(
         &mut self,
@@ -61,109 +56,218 @@ impl Codec for Count {
         sink.try_slices([item.as_slice()])
     }
 
-    fn decode<'a, C: buffer::raw::Segment + 'a>(
+    fn decode<'a, 'input: 'a>(
         &mut self,
-        input: message::View<'a, C>,
-    ) -> Result<Self::Decode<'a, C>, Status> {
+        input: &'a message::Frame<'input>,
+    ) -> Result<Self::Decode<'a, 'input>, Status> {
         self.check(Bytes.decode(input)?)
     }
 
-    fn decode_frame<C: buffer::raw::Segment>(
+    fn decode_frame<'input>(
         &mut self,
-        frame: message::Frame<C>,
-    ) -> Result<Self::Owned<C>, Status> {
+        frame: message::Frame<'input>,
+    ) -> Result<Self::Owned<'input>, Status> {
         self.check(Bytes.decode_frame(frame)?)
     }
 }
 
-impl UnaryFn<Owner> for Echo {
-    type Response = Vec<u8>;
-    type Codec = Bytes;
+impl<'r, 'd, O> Business<'r, 'd, O> for Echo {
+    type Call = ();
+    type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = true;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn unary<'a, S: buffer::raw::Segment + 'a>(
-        &mut self,
-        context: &mut Owner,
-        request: Request<<Self::Codec as Codec>::Decode<'a, S>>,
-    ) -> Response<Self::Response> {
-        context.calls += 1;
-        Response::new(request.body)
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish((), Some(head), handler::Production::Idle);
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, input: service::Request<'_, 'd>, reply: &mut service::Response<'_>,
+    ) -> handler::Production {
+        let mut codec = Bytes;
+        let mut response = match unary::decode(&mut codec, input) {
+            Ok(request) => {
+                self.0.calls += 1;
+                Response::new(request.body)
+            }
+            Err(status) => Response::empty(status),
+        };
+        response.apply(&mut codec, reply);
+        handler::Production::Idle
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }
 
-impl UnaryFn for NoMessage {
-    type Response = Vec<u8>;
-    type Codec = Bytes;
+impl<'r, 'd, O> Business<'r, 'd, O> for NoMessage {
+    type Call = ();
+    type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = true;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn unary<'a, S: buffer::raw::Segment + 'a>(
-        &mut self,
-        _: &mut (),
-        _: Request<<Self::Codec as Codec>::Decode<'a, S>>,
-    ) -> Response<Self::Response> {
-        let mut response = Response::empty(Status::ok());
-        response
-            .metadata
-            .push(b"x-initial", b"kept")
-            .expect("initial metadata");
-        response
-            .trailers
-            .push(b"x-trailing", b"kept")
-            .expect("trailing metadata");
-        response
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish((), Some(head), handler::Production::Idle);
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, input: service::Request<'_, 'd>, reply: &mut service::Response<'_>,
+    ) -> handler::Production {
+        let mut codec = Bytes;
+        let mut response = match unary::decode(&mut codec, input) {
+            Ok(_) => {
+                let mut response = Response::<Vec<u8>>::empty(Status::ok());
+                response.metadata.push(b"x-initial", b"kept").expect("initial metadata");
+                response.trailers.push(b"x-trailing", b"kept").expect("trailing metadata");
+                response
+            }
+            Err(status) => Response::empty(status),
+        };
+        response.apply(&mut codec, reply);
+        handler::Production::Idle
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }
 
-impl StreamingFn<Owner> for First {
-    type Response = Vec<u8>;
-    type Codec = Bytes;
+impl<'r, 'd, O> Business<'r, 'd, O> for First {
+    type Call = ();
+    type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = true;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn stream<P: buffer::raw::Segment>(
-        &mut self,
-        context: &mut Owner,
-        mut request: Request<Messages<'_, '_, Self::Codec, P>>,
-    ) -> Response<Self::Response> {
-        context.calls += 1;
-        match request.body.next() {
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish((), Some(head), handler::Production::Idle);
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, input: service::Request<'_, 'd>, reply: &mut service::Response<'_>,
+    ) -> handler::Production {
+        let mut codec = Bytes;
+        let mut messages = Messages::new(input.messages, &mut codec);
+        self.0.calls += 1;
+        let mut response = match messages.next() {
             Some(Ok(message)) => Response::new(message),
             Some(Err(status)) => Response::empty(status),
             None => Response::new(Vec::new()),
-        }
+        };
+        drop(messages);
+        drop((input.head, input.trailers));
+        response.apply(&mut codec, reply);
+        handler::Production::Idle
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }
 
-impl StreamingFn for FirstOnly<'_> {
-    type Response = Vec<u8>;
-    type Codec = Count;
+impl<'r, 'd, O> Business<'r, 'd, O> for FirstOnly<'_> {
+    type Call = ();
+    type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = true;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn stream<P: buffer::raw::Segment>(
-        &mut self,
-        _: &mut (),
-        mut request: Request<Messages<'_, '_, Self::Codec, P>>,
-    ) -> Response<Self::Response> {
-        self.0.push(request.body.size_hint());
-        match request.body.next() {
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish((), Some(head), handler::Production::Idle);
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, input: service::Request<'_, 'd>, reply: &mut service::Response<'_>,
+    ) -> handler::Production {
+        let mut messages = Messages::new(input.messages, &mut self.1);
+        self.0.push(messages.size_hint());
+        let mut response = match messages.next() {
             Some(Ok(message)) => Response::new(message),
             Some(Err(status)) => Response::empty(status),
             None => Response::empty(Status::from_code(Code::InvalidArgument)),
-        }
+        };
+        drop(messages);
+        drop((input.head, input.trailers));
+        response.apply(&mut self.1, reply);
+        handler::Production::Idle
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }
 
-impl StreamingFn for All {
-    type Response = Vec<u8>;
-    type Codec = Count;
+impl<'r, 'd, O> Business<'r, 'd, O> for All {
+    type Call = ();
+    type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = true;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn stream<P: buffer::raw::Segment>(
-        &mut self,
-        _: &mut (),
-        request: Request<Messages<'_, '_, Self::Codec, P>>,
-    ) -> Response<Self::Response> {
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        start.finish((), Some(head), handler::Production::Idle);
+    }
+
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, input: service::Request<'_, 'd>, reply: &mut service::Response<'_>,
+    ) -> handler::Production {
+        let mut messages = Messages::new(input.messages, &mut self.0);
         let mut last = Vec::new();
-        for message in request.body {
-            match message {
-                Ok(message) => last = message,
-                Err(status) => return Response::empty(status),
+        let mut response = loop {
+            match messages.next() {
+                Some(Ok(message)) => last = message,
+                Some(Err(status)) => {
+                    drop(last);
+                    break Response::empty(status);
+                }
+                None => break Response::new(last),
             }
-        }
-        Response::new(last)
+        };
+        drop(messages);
+        drop((input.head, input.trailers));
+        response.apply(&mut self.0, reply);
+        handler::Production::Idle
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }

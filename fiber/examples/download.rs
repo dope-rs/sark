@@ -88,11 +88,9 @@ fn start<'signal>(
     .map_err(Error::Output)?;
 
     let cpus = Cpu::current().map_err(Error::Affinity)?;
-    let layout = process::Layout::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
+    let layout = process::Process::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
     layout
-        .try_assign([listener::plan(bind)])
-        .map_err(Error::Create)?
-        .run(signal, |plan, context| {
+        .run(signal, [listener::plan(bind)], |plan, context| {
             listener::serve::<DownloadApp, _>(plan, context, CONNECTIONS)
         })
         .map_err(Error::Run)

@@ -1,9 +1,9 @@
-use std::{mem, num::NonZero, task::Poll};
+use std::{mem, num::NonZero, ops::ControlFlow, task::Poll};
 
-use o3::buffer::{resident, segments};
+use o3::buffer::segments;
 
 use crate::segment::{
-    Admitted, Document, Field, Order, Push, ScanProgress, input, is_overlap,
+    Document, input, is_overlap,
     state::{Pin, Value},
 };
 mod plan;
@@ -11,12 +11,6 @@ mod prepared;
 mod scan;
 pub(super) use prepared::Prepared;
 pub(super) use scan::{Scanning, Selection};
-
-pub(super) enum Scanner<'d> {
-    Open(Scanning<'d>),
-    Closed(Scanning<'d>),
-    Preparing(Prepared<'d>),
-}
 
 pub(super) struct Released {
     pub(super) bytes: usize,
@@ -48,29 +42,26 @@ impl Released {
 }
 
 pub(super) struct Stream {
-    release: segments::Count,
+    release: input::Position,
     field: usize,
     bytes: usize,
     chunks: segments::Count,
 }
 impl Stream {
-    fn new() -> Self {
+    pub(in crate::segment) fn new() -> Self {
         Self {
-            release: segments::Count::EMPTY,
+            release: input::Position::START,
             field: 0,
             bytes: 0,
             chunks: segments::Count::EMPTY,
         }
     }
-    /// Advances past one reaped segment. A reaping walk covers at most the
-    /// input's own table, and the input constructor already proved that table
-    /// fits `u32`, so the count stays inside the segment domain.
-    fn advance(&mut self) {
-        self.release = segments::Count::new(self.release.into_raw() + 1);
+    fn advance(&mut self, next: input::Position) {
+        self.release = next;
         self.field = 0;
     }
     fn restart(&mut self) {
-        self.release = segments::Count::EMPTY;
+        self.release = input::Position::START;
         self.field = 0;
     }
     /// Each field comparison or empty owner advances within the same budget.
@@ -82,23 +73,26 @@ impl Stream {
         &mut self,
         input: &mut input::Input<'_>,
         fields: &[Option<Value>],
-        end: usize,
+        end: input::Position,
         pin: Pin,
         budget: &mut usize,
     ) -> Poll<()> {
-        let count = end.saturating_sub(self.release.into_raw() as usize);
-        for part in input.tail(self.release).take(count) {
+        while self.release < end {
             if *budget == 0 {
                 return Poll::Pending;
             }
+            let Some(part) = input.entry(self.release) else {
+                return Poll::Ready(());
+            };
+            let next = part.next;
             let Some(bytes) = NonZero::new(part.len()) else {
                 *budget -= 1;
-                self.advance();
+                self.advance(next);
                 continue;
             };
-            let range = part.range();
+            let range = &part.range;
             if let Pin::Range(ref pin) = pin
-                && is_overlap(pin, &range)
+                && is_overlap(pin, range)
             {
                 return Poll::Ready(());
             }
@@ -109,10 +103,7 @@ impl Stream {
                 }
                 *budget -= 1;
                 self.field += 1;
-                if value
-                    .as_ref()
-                    .is_some_and(|value| value.is_retained(&range))
-                {
+                if value.as_ref().is_some_and(|value| value.is_retained(range)) {
                     retained = true;
                     break;
                 }
@@ -126,7 +117,7 @@ impl Stream {
                 self.bytes += bytes.get();
                 self.chunks = segments::Count::new(self.chunks.into_raw() + 1);
             }
-            self.advance();
+            self.advance(next);
         }
         Poll::Ready(())
     }
@@ -137,70 +128,16 @@ impl Stream {
         }
     }
 }
-impl<'d> Scanner<'d> {
-    pub(super) fn admitted(input: Admitted<'d>, selection: Selection<'d>) -> Self {
-        Self::Closed(Scanning::new(input.input, selection))
-    }
-
-    pub(super) fn try_stream(
-        fields: &'d [Field<'d>],
-        order: Order,
-    ) -> Result<Self, crate::segment::Create> {
-        Ok(Self::Open(Scanning::new(
-            input::Input::empty(),
-            Selection::try_new(fields, order)?,
-        )))
-    }
-    pub(super) fn new<I, O>(owners: I, fields: &'d [Field<'d>], order: Order) -> crate::Result<Self>
-    where
-        I: IntoIterator<Item = O>,
-        I::IntoIter: ExactSizeIterator,
-        resident::Shared<'d>: From<O>,
-    {
-        Ok(Self::Closed(Scanning::new(
-            input::Input::new(owners)?,
-            Selection::try_new(fields, order).map_err(crate::Error::Allocation)?,
-        )))
-    }
-    pub(super) fn try_new(
-        owners: segments::Shape<resident::Shared<'d>>,
-        fields: &'d [Field<'d>],
-        order: Order,
-    ) -> Result<Self, crate::segment::Create> {
-        Ok(Self::Closed(Scanning::new(
-            input::Input::try_new(owners)?,
-            Selection::try_new(fields, order)?,
-        )))
-    }
-    pub(super) fn push(&mut self, segment: resident::Shared<'d>) -> Result<(), Push<'d>> {
-        let Self::Open(scanner) = self else {
-            return Err(Push::Complete(segment));
-        };
-        scanner.input.push(segment)
-    }
-    pub(super) fn close(self) -> Self {
-        match self {
-            Self::Open(scan) => Self::Closed(scan),
-            closed => closed,
-        }
-    }
-    pub(super) fn release(self) -> crate::segment::Release<'d> {
-        match self {
-            Self::Open(scan) | Self::Closed(scan) => scan.release(),
-            Self::Preparing(prep) => prep.release(),
-        }
-    }
-}
 impl<'d> Scanning<'d> {
     pub(super) fn release(self) -> crate::segment::Release<'d> {
         Document::new(self.input, self.selection.values).release()
     }
 
-    pub(super) fn step(
+    pub(super) fn step<E, W>(
         &mut self,
         budget: NonZero<usize>,
-        closed: bool,
-    ) -> crate::Result<(ScanProgress, usize)> {
+        boundary: ControlFlow<E, W>,
+    ) -> crate::Result<Poll<(ControlFlow<E, W>, usize)>> {
         let mut left = budget.get();
         while left != 0 {
             let pin = self.state.pin(self.cursor.absolute);
@@ -213,10 +150,13 @@ impl<'d> Scanning<'d> {
                 break;
             }
             if self.state.is_done() {
-                return Ok((ScanProgress::Ready, left));
+                return Ok(Poll::Ready((boundary, left)));
             }
-            if !closed && self.cursor.absolute == self.input.len() && self.state.can_wait() {
-                return Ok((ScanProgress::NeedInput, left));
+            if boundary.is_continue()
+                && self.cursor.absolute == self.input.len()
+                && self.state.can_wait()
+            {
+                return Ok(Poll::Ready((boundary, left)));
             }
             if left == 0 {
                 break;
@@ -228,6 +168,6 @@ impl<'d> Scanning<'d> {
                 self.transition(&mut left)?;
             }
         }
-        Ok((ScanProgress::Pending, left))
+        Ok(Poll::Pending)
     }
 }

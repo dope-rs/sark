@@ -10,9 +10,7 @@ use common::{
         native::{Peer, UNIMPLEMENTED_RESPONSE, ZERO_WINDOW},
     },
 };
-use dope::core::{
-    io::{Reclaimed, socket::Listener},
-};
+use dope::core::io::socket::Listener;
 use dope_fiber::{
     abi, context,
     task::{batch, done::Once},
@@ -151,12 +149,7 @@ fn finish_wakes_sender() {
             );
                 (result, finished.get(), quiet)
             },
-            |event| {
-                    assert!(
-                        matches!(event, Reclaimed::Shutdown),
-                        "client retirement: {event:?}"
-                    )
-                },
+            &mut clients::Shutdown,
             |cause| panic!("{cause:?}"),
         )
         .expect("client runtime");

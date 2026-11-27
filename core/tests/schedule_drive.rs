@@ -24,7 +24,7 @@ fn retains_blocked_work() {
             remaining: 1,
             probes: 0,
         };
-        assert_eq!(runtime.drive(&mut driver).turns, 0);
+        assert_eq!(driver.drive(&mut runtime).turns, 0);
         assert_eq!(driver.probes, 0);
         let keys = [0, 1]
             .map(|index| key::Handle::from_parts(key::Parts::new(index, key::Generation::MIN)));
@@ -33,6 +33,11 @@ fn retains_blocked_work() {
                 .as_ref()
                 .expect("test operation must succeed");
         }
+        let mut round = runtime.round::<false>();
+        drop(round.next().expect("first selection"));
+        drop(round.next().expect("second bounded selection"));
+        assert!(round.next().is_none());
+        assert_eq!(round.finish().1.turns, 0);
         *runtime
             .entry(keys[0])
             .expect("first scheduled owner")
@@ -41,7 +46,7 @@ fn retains_blocked_work() {
             remaining: 1,
             probes: 0,
         };
-        let (report, allocs) = Tracker::count(|| runtime.drive(&mut driver));
+        let (report, allocs) = Tracker::count(|| driver.drive(&mut runtime));
         assert_eq!(allocs, 0);
         assert_eq!(report.turns, 1);
         assert_eq!(driver.probes, 2);
@@ -52,7 +57,7 @@ fn retains_blocked_work() {
             remaining: 2,
             probes: 0,
         };
-        let (report, allocs) = Tracker::count(|| runtime.drive(&mut driver));
+        let (report, allocs) = Tracker::count(|| driver.drive(&mut runtime));
         assert_eq!(allocs, 0);
         assert_eq!(report.turns, 2);
         assert_eq!(driver.probes, 2);
@@ -84,7 +89,7 @@ fn alternates_one_permit() {
             remaining: 1,
             probes: 0,
         };
-        assert_eq!(runtime.drive(&mut driver).turns, 1);
+        assert_eq!(driver.drive(&mut runtime).turns, 1);
         assert_eq!(driver.probes, 2);
         assert_eq!(
             keys.map(|key| *runtime.get(key).expect("scheduled owner")),

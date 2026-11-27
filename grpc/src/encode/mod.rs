@@ -1,14 +1,11 @@
 use core::marker;
 
-use o3::buffer::{self, pool, storage};
+use o3::buffer::{self, pool, storage, write::SpareExt as _};
 
 use crate::{Reason, Status};
 
-mod field;
+pub(crate) mod raw;
 
-pub use field::Field;
-
-/// A consuming destination for the actual measured bytes of one message.
 pub trait Sink: Sized {
     type Output;
 
@@ -17,6 +14,8 @@ pub trait Sink: Sized {
         source: Option<buffer::raw::Slices<'_, N>>,
     ) -> Result<Self::Output, Status>;
 
+    fn try_prost<M: prost::Message>(self, message: &M) -> Result<Self::Output, Status>;
+
     fn try_slices<const N: usize>(self, sources: [&[u8]; N]) -> Result<Self::Output, Status> {
         let source = buffer::raw::Slices::try_new(sources)
             .map_err(|error| Status::capacity(Reason::MessageLarge, error))?;
@@ -24,32 +23,20 @@ pub trait Sink: Sized {
     }
 }
 
-/// Protobuf encoding that supplies actual bytes instead of reporting a length.
-pub trait Message {
-    type Plan<'a>: Plan
-    where
-        Self: 'a;
-
-    fn plan(&self) -> Self::Plan<'_>;
+pub(crate) fn length<M: prost::Message>(message: &M) -> Result<u32, Status> {
+    let len = message.encoded_len();
+    buffer::write::consume::Error::check(len, u32::MAX as usize)
+        .map_err(|error| Status::capacity(Reason::MessageLarge, error))?;
+    Ok(len as u32)
 }
 
-/// One encoding recipe that retains the exact source until its single write.
-pub trait Plan {
-    fn write<S: Sink>(self, sink: S) -> Result<S::Output, Status>;
-}
-
-impl Message for () {
-    type Plan<'a> = ();
-
-    fn plan(&self) -> Self::Plan<'_> {
-        *self
-    }
-}
-
-impl Plan for () {
-    fn write<S: Sink>(self, sink: S) -> Result<S::Output, Status> {
-        sink.try_write(None::<buffer::raw::Slices<'_, 0>>)
-    }
+pub(crate) fn owned<M: prost::Message>(message: &M, len: u32) -> Result<storage::Shared, Status> {
+    let mut owner = storage::Owned::try_with(len as usize)?;
+    let mut spare = owner.spare();
+    // SAFETY: this exclusive stage retains its own count and entire unwritten suffix.
+    unsafe { raw::encode(message, spare.spare_parts()) };
+    spare.commit();
+    Ok(owner.freeze())
 }
 
 impl Sink for &mut storage::Shared {
@@ -66,6 +53,11 @@ impl Sink for &mut storage::Shared {
                 .into_shared(),
             None => storage::Shared::new(),
         };
+        Ok(())
+    }
+
+    fn try_prost<M: prost::Message>(self, message: &M) -> Result<(), Status> {
+        *self = owned(message, length(message)?)?;
         Ok(())
     }
 }
@@ -86,6 +78,18 @@ impl Sink for pool::Span {
         };
         Ok(frozen.into_shared())
     }
+
+    fn try_prost<M: prost::Message>(mut self, message: &M) -> Result<Self::Output, Status> {
+        let len = length(message)?;
+        buffer::write::consume::Error::check(len as usize, self.capacity().get() as usize)
+            .map_err(|error| Status::capacity(Reason::RetainedCapacity, error))?;
+        self.truncate(0);
+        let mut spare = self.spare();
+        // SAFETY: this stage retains the admitted pool slot and its initialized count.
+        unsafe { raw::encode(message, spare.spare_parts()) };
+        spare.commit();
+        Ok(self.freeze().into_shared())
+    }
 }
 
 #[derive(Default)]
@@ -99,31 +103,28 @@ impl<Encode, Decode> Prost<Encode, Decode> {
 
 impl<Encode, Decode> crate::Codec for Prost<Encode, Decode>
 where
-    Encode: Message,
+    Encode: prost::Message,
     Decode: prost::Message + Default,
 {
     type Encode = Encode;
-    type Decode<'a, C>
-        = Decode
-    where
-        C: buffer::raw::Segment + 'a;
-    type Owned<C: buffer::raw::Segment> = Decode;
+    type Decode<'a, 'd> = Decode where 'd: 'a;
+    type Owned<'d> = Decode;
 
     fn encode<S: Sink>(&mut self, item: &Encode, sink: S) -> Result<S::Output, crate::Status> {
-        item.plan().write(sink)
+        sink.try_prost(item)
     }
 
-    fn decode<'a, C: buffer::raw::Segment + 'a>(
+    fn decode<'a, 'd: 'a>(
         &mut self,
-        input: crate::message::View<'a, C>,
+        input: &'a crate::message::Frame<'d>,
     ) -> Result<Decode, crate::Status> {
         Ok(Decode::decode(input.cursor())?)
     }
 
-    fn decode_frame<C: buffer::raw::Segment>(
+    fn decode_frame<'d>(
         &mut self,
-        frame: crate::message::Frame<C>,
+        frame: crate::message::Frame<'d>,
     ) -> Result<Decode, crate::Status> {
-        self.decode(frame.view())
+        self.decode(&frame)
     }
 }

@@ -1,6 +1,5 @@
 //! Allocation-free scheduling over carrier-owned stream records.
 
-
 mod drive;
 mod occupied;
 mod policy;
@@ -8,6 +7,7 @@ mod records;
 mod runtime;
 mod vacant;
 
+pub use drive::{Advance, Round};
 use o3::depot::{array::Index, map::direct, queue::indexed::lanes};
 pub use occupied::Occupied;
 pub use records::Records;
@@ -16,25 +16,9 @@ pub use vacant::Vacant;
 
 use crate::manifold;
 
-const LANES: usize = 7;
-pub type Entry<'a, K, T> = lanes::entry::Occupied<'a, K, T, LANES>;
-pub type Vacancy<'a, K, T> = lanes::entry::Vacancy<'a, K, T, LANES>;
-const CONTROL_READY: Index<LANES> = Index::at::<0>();
-const DATA_READY: Index<LANES> = Index::at::<1>();
-const CONNECTION_WAIT: Index<LANES> = Index::at::<2>();
-const STREAM_WAIT: Index<LANES> = Index::at::<3>();
-const CONTROL_EGRESS_WAIT: Index<LANES> = Index::at::<4>();
-const CONTROL_CONNECTION_WAIT: Index<LANES> = Index::at::<5>();
-const CONTROL_STREAM_WAIT: Index<LANES> = Index::at::<6>();
-const ALL: [Index<LANES>; LANES] = [
-    CONTROL_READY,
-    DATA_READY,
-    CONNECTION_WAIT,
-    STREAM_WAIT,
-    CONTROL_EGRESS_WAIT,
-    CONTROL_CONNECTION_WAIT,
-    CONTROL_STREAM_WAIT,
-];
+pub const LANES: usize = 7;
+pub type Entry<'a, K, T, const N: usize = LANES> = lanes::entry::Occupied<'a, K, T, N>;
+pub type Vacancy<'a, K, T, const N: usize = LANES> = lanes::entry::Vacancy<'a, K, T, N>;
 
 /// Physical resource that owns a blocked stream's next wakeup.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,22 +83,22 @@ pub enum WorkClass {
 }
 
 impl WorkClass {
-    pub const fn ready_lane(self) -> Index<LANES> {
+    pub const fn ready_lane<const N: usize>(self) -> Index<N> {
         match self {
-            Self::Control => CONTROL_READY,
-            Self::Data => DATA_READY,
+            Self::Control => Index::<N>::at::<0>(),
+            Self::Data => Index::<N>::at::<1>(),
         }
     }
 
-    const fn blocked_lane(self, blocked: Option<Wait>) -> Index<LANES> {
+    const fn blocked_lane<const N: usize>(self, blocked: Option<Wait>) -> Index<N> {
         match (blocked, self) {
             (None, class) => class.ready_lane(),
-            (Some(Wait::Egress), Self::Control) => CONTROL_EGRESS_WAIT,
-            (Some(Wait::Egress), Self::Data) => DATA_READY,
-            (Some(Wait::Connection), Self::Control) => CONTROL_CONNECTION_WAIT,
-            (Some(Wait::Connection), Self::Data) => CONNECTION_WAIT,
-            (Some(Wait::Stream), Self::Control) => CONTROL_STREAM_WAIT,
-            (Some(Wait::Stream), Self::Data) => STREAM_WAIT,
+            (Some(Wait::Egress), Self::Control) => Index::<N>::at::<4>(),
+            (Some(Wait::Egress), Self::Data) => Index::<N>::at::<1>(),
+            (Some(Wait::Connection), Self::Control) => Index::<N>::at::<5>(),
+            (Some(Wait::Connection), Self::Data) => Index::<N>::at::<2>(),
+            (Some(Wait::Stream), Self::Control) => Index::<N>::at::<6>(),
+            (Some(Wait::Stream), Self::Data) => Index::<N>::at::<3>(),
         }
     }
 }
@@ -183,7 +167,7 @@ impl<B: Copy> ControlTurn<B> {
 
 impl<B: Block> ControlTurn<B> {
     /// Applies the selected turn to the same resident slot.
-    pub fn apply<K: manifold::raw::Key, T>(self, slot: Entry<'_, K, T>) -> Self {
+    pub fn apply<K: manifold::raw::Key, T, const N: usize>(self, mut slot: Entry<'_, K, T, N>) -> Self {
         match self.step {
             Step::Complete => slot.discard(),
             Step::Idle => slot.unlink(),
@@ -191,7 +175,7 @@ impl<B: Block> ControlTurn<B> {
             Step::Blocked(block) => {
                 let wait = block.wait();
                 if !matches!((wait, self.activity), (Wait::Egress, WorkClass::Data))
-                    || slot.lane() != Some(DATA_READY)
+                    || slot.lane() != Some(Index::<N>::at::<1>())
                 {
                     slot.move_to_back(self.activity.blocked_lane(Some(wait)));
                 }
@@ -236,6 +220,16 @@ pub enum Activation<B> {
 }
 
 impl<B> Activation<B> {
+    pub const fn ready(class: Option<WorkClass>) -> Self {
+        match class {
+            Some(class) => Self::Activate {
+                blocked: None,
+                class,
+            },
+            None => Self::Keep,
+        }
+    }
+
     pub const fn data(blocked: Option<B>) -> Self {
         Self::Activate {
             blocked,
@@ -249,22 +243,6 @@ impl<B> Activation<B> {
             class: WorkClass::Control,
         }
     }
-}
-
-/// Runs one turn while owning its exact resident slot.
-pub trait Driver<T> {
-    type Key: manifold::raw::Key;
-    type Block: Block;
-    type Permit;
-
-    fn permit(&mut self) -> Option<Self::Permit>;
-
-    fn turn(
-        &mut self,
-        permit: Self::Permit,
-        slot: Entry<'_, Self::Key, T>,
-        class: WorkClass,
-    ) -> ControlTurn<Self::Block>;
 }
 
 /// Exact amount of scheduler work performed by one drive.

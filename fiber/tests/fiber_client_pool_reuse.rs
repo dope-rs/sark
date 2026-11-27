@@ -1,4 +1,4 @@
-use common::client::assert_shutdown;
+use common::client::Shutdown;
 use common::client::runtime::peer;
 use dope_test::harness::peer::AcceptScript;
 pub mod common;
@@ -110,7 +110,7 @@ fn rejects_excess_response_before_reusing_one_slot() {
                         }))
                         .expect("sequential requests")
                 },
-                assert_shutdown,
+                &mut Shutdown,
                 |cause| panic!("{cause:?}"),
             )
             .expect("client scenario");

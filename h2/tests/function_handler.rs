@@ -10,7 +10,7 @@ use dope::core::driver::settings::Receive;
 use o3::{base::cell::region, buffer::resident};
 use sark_core::{
     body,
-    decode::{Decode, request::Head as _},
+    decode::Decode,
     manifold::stream::Boundary,
 };
 use sark_h2::{
@@ -92,12 +92,11 @@ fn admitted_content_length() {
             .try_request()
             .ok()
             .expect("valid request control");
-        let selected = route.try_head(head).expect("admitted request length");
+        let (_, body) = route.try_head(head).expect("admitted request length");
         assert_eq!(
-            selected
+            body
                 .try_start(limit, Boundary::More)
-                .err()
-                .map(|failure| failure.into_parts().1),
+                .err(),
             expected,
         );
     }

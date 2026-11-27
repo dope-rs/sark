@@ -10,34 +10,32 @@ use dope::manifold::network::listener::{conn, handler};
 use dope::manifold::network::connection::slot::types::CloseGate;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::scoped;
-use handler::{Application, Scoped, send::Drive};
+use handler::Application;
+use dope::net::link::egress::data;
 use sark_http::preface::{self, Prefix};
 
-use super::{Build, app::{App, State}, output::flush::Payload};
+use super::{Build, app::{App, State}};
 use crate::{conn::event::Ignore, server::app};
 
 type Link<'a, 'w, 'd, ID, A> = conn::Ctx<
     'a, 'w, 'd, ID,
-    <A as Application<'d, ID>>::Wire,
-    <A as Application<'d, ID>>::Egress,
-    <A as Application<'d, ID>>::EgressTag,
-    <A as Application<'d, ID>>::EgressMode,
+    <A as Application<'w, 'd, ID>>::Wire,
+    <A as Application<'w, 'd, ID>>::Egress,
+    <A as Application<'w, 'd, ID>>::EgressTag,
+    <A as Application<'w, 'd, ID>>::EgressMode,
 >;
 type Read<'s> = Result<receive::Outcome, scoped::Pending<'s>>;
 
-pub trait Http1<'d, ID: Identity>: Application<'d, ID> + Drive<'d, ID> {
-    type CleartextInput: receive::Mode<wire::Identity>;
+pub trait Http1<'w, 'd: 'w, ID: Identity>: Application<'w, 'd, ID> {
     type TransportTag;
     fn prefixed(prefix: Prefix) -> Self::Conn;
-    fn receive_head<'s, 'w>(
+    fn receive_head<'s>(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
         conn: Link<'_, 'w, 'd, ID, Self>,
         head: scoped::Head<'s, 'w, 'd, Self::Wire>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Read<'s>
-    where
-        'd: 'w;
+        driver: &mut driver::Local<'d>,
+    ) -> Read<'s>;
 }
 
 #[pin_project::pin_project]
@@ -49,11 +47,14 @@ pub struct Cleartext<H, T> {
 }
 
 impl<'d, ID: Identity, A: app::Spec<'d>, F, B> App<'d, ID, A, wire::Identity, F, B> {
-    pub fn cleartext<H: Http1<'d, ID>>(
+    pub fn cleartext<'w, H: Http1<'w, 'd, ID>>(
         self,
         http: H,
         retention: Budget,
-    ) -> Cleartext<H, App<'d, ID, A, wire::Identity, F, H::Egress>> {
+    ) -> Cleartext<H, App<'d, ID, A, wire::Identity, F, H::Egress>>
+    where
+        'd: 'w,
+    {
         let retention = self.retention.max(retention);
         Cleartext {
             http,
@@ -80,22 +81,33 @@ pub enum Connection<H, T> {
     Http2(T),
 }
 
-impl<'d, ID: Identity, H, T, I: receive::Mode<wire::Identity>> Application<'d, ID> for Cleartext<H, T>
+impl<'w, 'd: 'w, ID: Identity, H, A, F, B, I: receive::Mode<wire::Identity>>
+    Application<'w, 'd, ID> for Cleartext<H, App<'d, ID, A, wire::Identity, F, B>>
 where
-    H: Http1<'d, ID, Wire = wire::Identity, Input = I, TransportTag = (), EgressTag = ()>,
-    T: Application<'d, ID, Wire = wire::Identity, Egress = H::Egress, EgressTag = (), EgressMode = H::EgressMode>
-        + Drive<'d, ID>,
+    H: Http1<'w, 'd, ID, Wire = wire::Identity, Input = I, TransportTag = (), EgressTag = ()>,
+    A: app::Application<'d, Ignore, conn::Id<'d, ID>>,
+    B: data::raw::Payload<'d>,
+    App<'d, ID, A, wire::Identity, F, B>: Application<
+        'w, 'd, ID,
+        Wire = wire::Identity,
+        Input = receive::Scoped<true>,
+        Conn = State<'d, ID, A>,
+        Build = Build<A::Build>,
+        Egress = H::Egress,
+        EgressTag = (),
+        EgressMode = H::EgressMode,
+    >,
 {
-    type Conn = Connection<H::Conn, T::Conn>;
+    type Conn = Connection<H::Conn, State<'d, ID, A>>;
     type Build = Infallible;
     type Wire = wire::Identity;
-    type Retirement = handler::retire::Close;
     type WireFailure = handler::failures::Close;
     type Egress = H::Egress;
     type EgressTag = ();
     type EgressMode = H::EgressMode;
-    type Input = H::CleartextInput;
-    type Send = handler::send::Run;
+    type Input = receive::Scoped<true>;
+    const NOTIFY: bool = true;
+    const DRAIN_NOTIFY: bool = H::DRAIN_NOTIFY;
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Infallible> {
         Ok(Connection::Preface(Prefix::default()))
@@ -112,14 +124,14 @@ where
     fn is_gated(state: &Self::Conn) -> bool {
         match state {
             Connection::Http1(_) => I::APPLICATION_GATED,
-            Connection::Http2(state) => T::is_gated(state),
+            Connection::Http2(state) => <App<'d, ID, A, wire::Identity, F, B> as Application<'w, 'd, ID>>::is_gated(state),
             Connection::Preface(_) => false,
         }
     }
     fn is_blocked(
         self: Pin<&Self>,
         state: &Self::Conn,
-        conn: conn::Ref<'_, '_, 'd, ID, wire::Identity>,
+        conn: conn::Ref<'_, 'w, 'd, ID, wire::Identity>,
     ) -> bool {
         match state {
             Connection::Http1(state) => self.project_ref().http.is_blocked(state, conn),
@@ -130,7 +142,7 @@ where
     fn can_receive(
         self: Pin<&Self>,
         state: &Self::Conn,
-        conn: conn::Ref<'_, '_, 'd, ID, wire::Identity>,
+        conn: conn::Ref<'_, 'w, 'd, ID, wire::Identity>,
     ) -> bool {
         match state {
             Connection::Http1(state) => self.project_ref().http.can_receive(state, conn),
@@ -140,7 +152,7 @@ where
     fn close_gate(
         self: Pin<&Self>,
         state: &Self::Conn,
-        conn: conn::Ref<'_, '_, 'd, ID, wire::Identity>,
+        conn: conn::Ref<'_, 'w, 'd, ID, wire::Identity>,
     ) -> CloseGate {
         match state {
             Connection::Http1(state) => self.project_ref().http.close_gate(state, conn),
@@ -151,8 +163,8 @@ where
     fn timeout(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: Link<'_, '_, 'd, ID, Self>,
-        driver: &mut driver::Context<'_, 'd>,
+        conn: Link<'_, 'w, 'd, ID, Self>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         match state {
             Connection::Http1(state) => self.project().http.timeout(state, conn, driver),
@@ -163,8 +175,8 @@ where
     fn drain(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: Link<'_, '_, 'd, ID, Self>,
-        driver: &mut driver::Context<'_, 'd>,
+        conn: Link<'_, 'w, 'd, ID, Self>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Drain {
         match state {
             Connection::Http1(state) => self.project().http.drain(state, conn, driver),
@@ -175,8 +187,8 @@ where
     fn activate(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: Link<'_, '_, 'd, ID, Self>,
-        driver: &mut driver::Context<'_, 'd>,
+        conn: Link<'_, 'w, 'd, ID, Self>,
+        driver: &mut driver::Local<'d>,
     ) {
         match state {
             Connection::Http1(state) => self.project().http.activate(state, conn, driver),
@@ -187,9 +199,9 @@ where
     fn eof(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: Link<'_, '_, 'd, ID, Self>,
+        conn: Link<'_, 'w, 'd, ID, Self>,
         end: receive::End,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         if let Connection::Http1(state) = state {
             self.project().http.eof(state, conn, end, driver);
@@ -198,8 +210,8 @@ where
     fn discarded(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: Link<'_, '_, 'd, ID, Self>,
-        driver: &mut driver::Context<'_, 'd>,
+        conn: Link<'_, 'w, 'd, ID, Self>,
+        driver: &mut driver::Local<'d>,
     ) {
         if let Connection::Http1(state) = state {
             self.project().http.discarded(state, conn, driver);
@@ -216,19 +228,12 @@ where
             Connection::Preface(_) => {}
         }
     }
-}
 
-impl<'d, ID: Identity, H, T> Drive<'d, ID> for Cleartext<H, T>
-where
-    H: Http1<'d, ID, Wire = wire::Identity, TransportTag = (), EgressTag = ()>,
-    T: Application<'d, ID, Wire = wire::Identity, Egress = H::Egress, EgressTag = (), EgressMode = H::EgressMode>
-        + Drive<'d, ID>,
-{
     fn send(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: Link<'_, '_, 'd, ID, Self>,
-        driver: &mut driver::Context<'_, 'd>,
+        conn: Link<'_, 'w, 'd, ID, Self>,
+        driver: &mut driver::Local<'d>,
     ) {
         match state {
             Connection::Http1(state) => self.project().http.send(state, conn, driver),
@@ -236,60 +241,38 @@ where
             Connection::Preface(_) => {}
         }
     }
-}
 
-impl<'d, ID: Identity, H, T> handler::Gated<'d, ID> for Cleartext<H, T>
-where
-    H: Http1<'d, ID, Wire = wire::Identity, TransportTag = (), EgressTag = ()>
-        + handler::Gated<'d, ID>,
-    T: Application<'d, ID, Wire = wire::Identity, Egress = H::Egress, EgressTag = (), EgressMode = H::EgressMode>
-        + Drive<'d, ID>,
-{
     fn drains(state: &Self::Conn) -> bool {
         matches!(state, Connection::Http1(http) if H::drains(http))
     }
     fn send_drained(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Drained<'_, '_, 'd, ID, wire::Identity>,
+        conn: conn::Drained<'_, 'w, 'd, ID, wire::Identity>,
     ) -> handler::PostDrain {
         match state {
             Connection::Http1(state) => self.project().http.send_drained(state, conn),
             Connection::Http2(_) | Connection::Preface(_) => handler::PostDrain::Idle,
         }
     }
-}
 
-impl<'w, 'd: 'w, ID: Identity, H, A, F, B> Scoped<'w, 'd, ID>
-    for Cleartext<H, App<'d, ID, A, wire::Identity, F, B>>
-where
-    H: Http1<'d, ID, Wire = wire::Identity, TransportTag = (), EgressTag = ()>,
-    A: app::Application<'d, Ignore, conn::Id<'d, ID>>,
-    B: Payload<'d>,
-    App<'d, ID, A, wire::Identity, F, B>: Scoped<
-            'w, 'd, ID,
-            Wire = wire::Identity,
-            Conn = State<'d, ID, A>,
-            Build = Build<A::Build>,
-            Egress = H::Egress,
-            EgressTag = (),
-            EgressMode = H::EgressMode,
-        > + Drive<'d, ID>,
-{
     fn retention(&self) -> Budget {
         self.h2.retention
     }
 
-    fn scoped_chunk<'s>(
+    fn receive<'s, R: o3::buffer::bytes::TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
         mut conn: Link<'_, 'w, 'd, ID, Self>,
         input: scoped::Input<'s, 'w, 'd, wire::Identity>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Read<'s> {
+        driver: &mut driver::Local<'d>,
+    ) -> Read<'s>
+    where
+        'w: 's,
+    {
         let this = self.project();
         match state {
-            Connection::Http2(state) => this.h2.scoped_chunk(state, conn, input, driver),
+            Connection::Http2(state) => this.h2.receive::<R>(state, conn, input, driver),
             Connection::Http1(state) => {
                 let Some(head) = input.head() else {
                     return Ok(receive::Outcome::Continue);
@@ -301,7 +284,7 @@ where
                     return Ok(receive::Outcome::Continue);
                 };
                 let partial = !prefix.as_ref().is_empty();
-                match mem::take(prefix).read(head.input().as_slice()) {
+                match mem::take(prefix).read(head.input().as_ref()) {
                     Ok((_, preface::Read::Pending(matched))) => {
                         *prefix = matched;
                         if !partial
@@ -319,7 +302,7 @@ where
                         }
                     }
                     Ok((count, preface::Read::Complete(complete))) => {
-                        select_h2(this.h2, state, conn, complete, partial, head, count, driver)
+                        select_h2::<R, _, _, _, _, _>(this.h2, state, conn, complete, partial, head, count, driver)
                     }
                     Err(mismatch) => {
                         let mut selected = H::prefixed(mismatch.into_parts().0);
@@ -334,7 +317,7 @@ where
 }
 
 #[inline(never)]
-fn select_h2<'s, 'w, 'd: 'w, ID: Identity, H, A, F, B>(
+fn select_h2<'s, 'w, 'd: 'w, R: o3::buffer::bytes::TryRetain, ID: Identity, H, A, F, B>(
     app: Pin<&mut App<'d, ID, A, wire::Identity, F, B>>,
     state: &mut Connection<H, State<'d, ID, A>>,
     mut conn: Link<'_, 'w, 'd, ID, App<'d, ID, A, wire::Identity, F, B>>,
@@ -342,14 +325,15 @@ fn select_h2<'s, 'w, 'd: 'w, ID: Identity, H, A, F, B>(
     partial: bool,
     head: scoped::Head<'s, 'w, 'd, wire::Identity>,
     count: usize,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
 ) -> Read<'s>
 where
     A: app::Application<'d, Ignore, conn::Id<'d, ID>>,
-    B: Payload<'d>,
-    App<'d, ID, A, wire::Identity, F, B>: Scoped<
+    B: data::raw::Payload<'d>,
+    App<'d, ID, A, wire::Identity, F, B>: Application<
         'w, 'd, ID,
         Wire = wire::Identity,
+        Input = receive::Scoped<true>,
         Conn = State<'d, ID, A>,
         Build = Build<A::Build>,
     >,
@@ -366,7 +350,7 @@ where
         conn.cancel_deadline();
     }
     let result = match head.consume_max(count) {
-        Ok(rest) => app.scoped_chunk(&mut selected, conn, rest, driver),
+        Ok(rest) => app.receive::<R>(&mut selected, conn, rest, driver),
         Err(cause) => Ok(receive::Outcome::Failed(receive::Failure::Input(cause))),
     };
     *state = Connection::Http2(selected);

@@ -1,13 +1,15 @@
 use dope_quic::wire::varint::VarInt;
-use o3::{alloc, buffer::{hold, resident, segments::Shape}};
-use sark_core::manifold::stream::Boundary;
+use o3::{
+    alloc,
+    buffer::{hold, segments::source::Sequence},
+};
 use sark_h3::{
     conn::{
         event::{Event, Identity},
         output,
-        output::{WritePayload, WritePrefix},
+        output::{Content, WritePayload, WritePrefix},
     },
-    link::{Outcome, Transport},
+    frame::TYPE_DATA,
 };
 
 pub trait Prefix {
@@ -23,52 +25,11 @@ impl Prefix for VarInt {
     }
 }
 
-#[derive(Default)]
-pub struct Capture {
-    pub inline_writes: usize,
-    pub owned_writes: usize,
-    pub finishes: usize,
-}
-
-impl<'d> Transport<'d> for Capture {
-    fn send_write(&mut self, write: &output::Write<'d>) -> Outcome {
-        let boundary = write.boundary();
-        match &write.prefix {
-            WritePrefix::Inline(_) => self.inline_writes += 1,
-            WritePrefix::Owned(_) => self.owned_writes += 1,
-        }
-        if let Some(payload) = write.payload.as_ref() {
-            match payload {
-                WritePayload::Owned(_) => self.owned_writes += 1,
-                WritePayload::Shared(_) => self.owned_writes += 1,
-                WritePayload::Retained(_) => self.owned_writes += 1,
-                WritePayload::Segmented(_) => self.owned_writes += 1,
-            }
-        }
-        if matches!(boundary, Boundary::End) {
-            self.finishes += 1;
-        }
-        Outcome::Accepted
-    }
-}
-
-pub trait Owned {
-    fn into_owned(self) -> Option<Vec<u8>>;
-}
-impl Owned for Option<WritePayload<'_>> {
-    fn into_owned(self) -> Option<Vec<u8>> {
-        match self {
-            Some(WritePayload::Owned(bytes)) => Some(bytes),
-            _ => None,
-        }
-    }
-}
-
 pub trait Data<'d> {
-    fn into_data(self) -> Option<Shape<resident::Shared<'d>>>;
+    fn into_data(self) -> Option<Sequence<'d>>;
 }
 impl<'d, S, B, I: Identity> Data<'d> for Option<Event<'d, S, B, I>> {
-    fn into_data(self) -> Option<Shape<resident::Shared<'d>>> {
+    fn into_data(self) -> Option<Sequence<'d>> {
         match self {
             Some(Event::Data { data, .. }) => Some(data),
             _ => None,
@@ -82,17 +43,24 @@ pub trait Write {
 }
 impl Write for output::Write<'_> {
     fn into_bytes(self) -> Vec<u8> {
-        let mut bytes = match self.prefix {
-            WritePrefix::Inline(prefix) => prefix.as_ref().to_vec(),
-            WritePrefix::Owned(bytes) => bytes,
+        let (mut bytes, payload) = match self.content {
+            Content::Wire { prefix, payload } => (
+                match prefix {
+                    WritePrefix::Inline(prefix) => prefix.as_ref().to_vec(),
+                    WritePrefix::Owned(bytes) => bytes,
+                },
+                payload.map(WritePayload::Owned),
+            ),
+            Content::Data { length, payload } => (
+                TYPE_DATA.try_prefix(length).expect("DATA prefix"),
+                Some(payload),
+            ),
         };
-        if let Some(payload) = self.payload {
+        if let Some(payload) = payload {
             match payload {
                 WritePayload::Owned(payload) => bytes.extend_from_slice(&payload),
-                WritePayload::Shared(payload) => bytes.extend_from_slice(payload.as_ref()),
-                WritePayload::Retained(payload) => bytes.extend_from_slice(payload.as_ref()),
-                WritePayload::Segmented(payload) => {
-                    for segment in payload.as_chain().segments() {
+                WritePayload::Retained(payload) => {
+                    for segment in payload.segments() {
                         bytes.extend_from_slice(segment);
                     }
                 }
@@ -106,19 +74,28 @@ impl Write for output::Write<'_> {
             resident_bytes: bytes.capacity(),
             owners: usize::from(!bytes.is_empty() && bytes.capacity() != 0),
         };
-        let prefix = match &self.prefix {
-            WritePrefix::Inline(_) => hold::Charge::default(),
-            WritePrefix::Owned(bytes) => owned(bytes),
+        let (prefix, payload) = match &self.content {
+            Content::Wire { prefix, payload } => (
+                match prefix {
+                    WritePrefix::Inline(_) => hold::Charge::default(),
+                    WritePrefix::Owned(bytes) => owned(bytes),
+                },
+                payload.as_ref(),
+            ),
+            Content::Data {
+                payload: WritePayload::Owned(bytes),
+                ..
+            } => (hold::Charge::default(), Some(bytes)),
+            Content::Data {
+                payload: WritePayload::Retained(_),
+                ..
+            } => return None,
         };
-        let fields = match &self.payload {
-            None => hold::Charge::default(),
-            Some(WritePayload::Owned(bytes)) => owned(bytes),
-            Some(_) => return None,
-        };
+        let body = payload.map_or(hold::Charge::default(), owned);
         Some(hold::Charge {
-            logical_bytes: prefix.logical_bytes + fields.logical_bytes,
-            resident_bytes: prefix.resident_bytes + fields.resident_bytes,
-            owners: prefix.owners + fields.owners,
+            logical_bytes: prefix.logical_bytes + body.logical_bytes,
+            resident_bytes: prefix.resident_bytes + body.resident_bytes,
+            owners: prefix.owners + body.owners,
         })
     }
 }

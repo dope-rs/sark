@@ -32,7 +32,7 @@ impl<'d> Prepared<'d> {
         let mut left = budget;
         while let Some(budget) = NonZero::new(left) {
             if self.sweep {
-                let end = self.document.input.count();
+                let end = self.document.input.end();
                 if self
                     .stream
                     .reap(

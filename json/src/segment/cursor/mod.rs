@@ -1,21 +1,31 @@
-use crate::{input::Taken, segment::input::Input};
+use crate::{
+    input::Taken,
+    segment::input::{Input, Position},
+};
 
 mod replay;
 pub(super) use replay::Replay;
 
 pub(super) struct Cursor {
     pub(super) absolute: usize,
-    pub(super) segment: usize,
+    pub(super) segment: Position,
     local: usize,
 }
 
 pub(super) struct Chunk<'a> {
     bytes: &'a [u8],
+    group_end: bool,
 }
 
 pub(super) struct Advance {
     bytes: usize,
-    reaches_end: bool,
+    movement: Movement,
+}
+
+enum Movement {
+    Bytes,
+    Row,
+    Group,
 }
 
 impl<'a> Chunk<'a> {
@@ -27,7 +37,13 @@ impl<'a> Chunk<'a> {
     pub(super) fn advance(self, skipped: &[u8]) -> Advance {
         Advance {
             bytes: skipped.len(),
-            reaches_end: skipped.len() == self.bytes.len(),
+            movement: if skipped.len() != self.bytes.len() {
+                Movement::Bytes
+            } else if self.group_end {
+                Movement::Group
+            } else {
+                Movement::Row
+            },
         }
     }
 }
@@ -36,7 +52,7 @@ impl Cursor {
     pub(super) const fn new() -> Self {
         Self {
             absolute: 0,
-            segment: 0,
+            segment: Position::START,
             local: 0,
         }
     }
@@ -45,7 +61,7 @@ impl Cursor {
         if absolute == input.len() {
             return Some(Self {
                 absolute,
-                segment: input.count(),
+                segment: input.end(),
                 local: 0,
             });
         }
@@ -58,21 +74,15 @@ impl Cursor {
     }
 
     pub(super) fn read(&self, input: &Input<'_>) -> Option<(u8, Advance)> {
-        let tail = input.bytes_at(self.segment, self.local)?;
-        let byte = *tail.first()?;
-        Some((
-            byte,
-            Advance {
-                bytes: 1,
-                reaches_end: tail.len() == 1,
-            },
-        ))
+        let chunk = self.chunk(input)?;
+        let byte = chunk.bytes.first()?;
+        Some((*byte, chunk.advance(std::slice::from_ref(byte))))
     }
 
     pub(super) fn chunk<'a>(&self, input: &'a Input<'_>) -> Option<Chunk<'a>> {
         input
             .bytes_at(self.segment, self.local)
-            .map(|bytes| Chunk { bytes })
+            .map(|(bytes, group_end)| Chunk { bytes, group_end })
     }
 
     pub(super) fn take(&mut self, input: &Input<'_>, want: u8) -> Taken {
@@ -96,10 +106,16 @@ impl Cursor {
 
     pub(super) fn advance(&mut self, advance: Advance) {
         self.absolute += advance.bytes;
-        self.local += advance.bytes;
-        if advance.reaches_end {
-            self.segment += 1;
-            self.local = 0;
+        match advance.movement {
+            Movement::Bytes => self.local += advance.bytes,
+            Movement::Row => {
+                self.segment = self.segment.next(false);
+                self.local = 0;
+            }
+            Movement::Group => {
+                self.segment = self.segment.next(true);
+                self.local = 0;
+            }
         }
     }
 }

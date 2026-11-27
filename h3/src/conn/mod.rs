@@ -8,7 +8,7 @@ use dope_quic::{
     },
 };
 use o3::{
-    buffer::{hold, resident, segments, storage::inline},
+    buffer::{hold, segments, storage::inline},
     depot::{array::Index, map, queue::ring},
 };
 use sark_core::manifold::stream::Boundary;
@@ -243,7 +243,7 @@ pub enum CreditMode {
 
 pub(super) struct IngressState<'d> {
     pub(super) budget: ByteBudget,
-    pub(super) segments: segments::Pool<resident::Shared<'d>>,
+    pub(super) segments: segments::source::ContiguousPool<'d>,
     pub(super) data_credit: CreditMode,
 }
 
@@ -318,7 +318,7 @@ impl<'d, P: rules::Policy, A: rules::Push> Connection<'d, P, A> {
         };
         let outgoing = match self
             .streams
-            .outgoing(target, &self.ingress.segments, method)
+            .outgoing(&self.ingress.segments, target, method)
         {
             Ok(outgoing) => outgoing,
             Err(error) => {
@@ -394,12 +394,3 @@ fn start_uni_stream<P: rules::Policy, A: rules::Push>(
     state.queues.enqueue(target, prefix)
 }
 
-fn frame_prefix(kind: varint::VarInt, length: varint::VarInt) -> output::WritePrefix {
-    let kind = kind.pack();
-    let length = length.pack();
-    let mut prefix = inline::Bytes::new();
-    let fill = inline::Fill::new(&mut prefix);
-    let (fill, _) = fill.write::<8, 16>((&kind).into());
-    let (_, _) = fill.write::<8, 8>((&length).into());
-    output::WritePrefix::Inline(prefix)
-}

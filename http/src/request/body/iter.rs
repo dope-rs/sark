@@ -1,6 +1,6 @@
 use std::iter::FusedIterator;
 
-use o3::buffer::{hold::ranges, resident, segments};
+use o3::buffer::{hold::ranges, segments::source};
 
 use crate::request::body;
 
@@ -12,8 +12,8 @@ enum Storage<'req, 'd> {
     Empty,
     /// One nonempty slice, admitted by the source or `Self::from_slice`.
     Slice(&'req [u8]),
-    Retained(segments::Owners<'req, resident::Shared<'d>>),
-    Ranges(ranges::Iter<'req, 'req, 'req, [u8]>),
+    Retained(source::Segments<'req, 'd>),
+    Ranges(ranges::Iter<'req, 'req, &'req [u8]>),
 }
 
 impl<'req> Storage<'req, '_> {
@@ -33,13 +33,10 @@ impl<'req, 'd> Slices<'req, 'd> {
             body::RefStorage::Discarded | body::RefStorage::Empty(_) => Storage::Empty,
             body::RefStorage::Slice(slice) => Storage::Slice(slice),
             body::RefStorage::Retained(body::Retained::Segments(owner)) => {
-                Storage::Retained(owner.owners())
+                Storage::Retained(owner.segments())
             }
             body::RefStorage::Retained(body::Retained::Resident(owner)) => {
                 Storage::from_slice(owner.as_slice())
-            }
-            body::RefStorage::Retained(body::Retained::Shared(owner)) => {
-                Storage::from_slice(owner.as_ref())
             }
             body::RefStorage::Ranges(ranges) => Storage::Ranges(ranges.iter()),
         };
@@ -58,26 +55,11 @@ impl<'req> Iterator for Slices<'req, '_> {
                 self.storage = Storage::Empty;
                 Some(bytes)
             }
-            Storage::Retained(parts) => parts.next().map(AsRef::as_ref),
+            Storage::Retained(parts) => parts.next(),
             Storage::Ranges(parts) => parts.next().map(|view| view.as_slice()),
         }
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = match &self.storage {
-            Storage::Empty => 0,
-            Storage::Slice(_) => 1,
-            Storage::Retained(parts) => parts.len(),
-            Storage::Ranges(parts) => parts.len(),
-        };
-        (left, Some(left))
-    }
 }
 
-impl ExactSizeIterator for Slices<'_, '_> {}
 impl FusedIterator for Slices<'_, '_> {}
-
-const _: () = {
-    assert!(size_of::<Slices<'_, '_>>() == 4 * size_of::<usize>());
-    assert!(size_of::<Option<Slices<'_, '_>>>() == size_of::<Slices<'_, '_>>());
-};

@@ -14,16 +14,6 @@ mod types;
 use macros::fibers;
 use runtime::paths;
 
-/// Derives borrowed protobuf encoding for one declared bytes field.
-#[proc_macro_derive(Message, attributes(prost))]
-pub fn message(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let input = syn::parse_macro_input!(input as syn::DeriveInput);
-    match macros::message::expand(input) {
-        Ok(tokens) => tokens.into(),
-        Err(error) => error.into_compile_error().into(),
-    }
-}
-
 /// Produces a statically validated direct response header name.
 #[proc_macro]
 pub fn header_name(input: proc_macro::TokenStream) -> proc_macro::TokenStream {

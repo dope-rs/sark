@@ -25,7 +25,7 @@ pub struct Drained {
 }
 
 impl Drained {
-    pub fn try_for<R: Decode>(server: &mut sync::Conn<'_, '_, R>) -> Result<Self, Error> {
+    pub fn try_for<'d, R: Decode<'d>>(server: &mut sync::Conn<'_, 'd, R>) -> Result<Self, Error> {
         let mut prefix = [0_u8; 64 << 10];
         let mut drained = Self::default();
         while !server.output().is_empty() {

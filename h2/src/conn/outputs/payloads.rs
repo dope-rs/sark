@@ -1,7 +1,7 @@
 use dope::core::io::transfer;
 use o3::{
     alloc,
-    buffer::{hold, storage},
+    buffer::{Residency, hold, segments},
     depot::{
         array::Index,
         queue::{
@@ -10,9 +10,7 @@ use o3::{
         },
     },
 };
-use sark_core::life::session;
-
-use crate::{flow, frame, stream};
+use crate::{conn::event, flow, frame, stream};
 
 /// gRPC's fixed message prefix is the only copied prefix on the retained DATA
 /// path. Keeping this exact avoids inflating every staged record.
@@ -32,9 +30,9 @@ pub(crate) enum Inline {
     Five([u8; INLINE_PREFIX]),
 }
 
-pub(in crate::conn) enum Shared<C: session::Storage> {
-    Data(Data<Option<C>>),
-    Wire(Wire<C>),
+pub(in crate::conn) enum Shared<'d> {
+    Data(Data<segments::Source<'d>>),
+    Wire(Wire<segments::Source<'d>>),
 }
 
 pub(in crate::conn) struct Data<B> {
@@ -116,25 +114,25 @@ impl Wire<()> {
     }
 }
 
-pub(super) type Vacancy<'a, C> = group::Vacancy<'a, Shared<C>, 1>;
-pub(super) type Restorable<'a, C, T = Shared<C>> = (T, Vacancy<'a, C>);
+pub(super) type Vacancy<'a, 'd> = group::Vacancy<'a, Shared<'d>, 1>;
+pub(super) type Restorable<'a, 'd, T = Shared<'d>> = (T, Vacancy<'a, 'd>);
 
-pub(crate) struct Ledger<C: session::Storage> {
-    records: group::Ledger<Shared<C>, 1>,
+pub(crate) struct Ledger<'d> {
+    records: group::Ledger<Shared<'d>, 1>,
     bytes: usize,
     resident: usize,
 }
 
 /// One admitted destination and the byte account of that exact ledger.
-pub(in crate::conn) struct Entry<'a, C: session::Storage> {
-    slot: vacant::Entry<'a, Shared<C>, 1>,
+pub(in crate::conn) struct Entry<'a, 'd> {
+    slot: vacant::Entry<'a, Shared<'d>, 1>,
     bytes: &'a mut usize,
     resident: &'a mut usize,
 }
 
 /// The selected native head and its ledger remain borrowed together.
-pub(super) struct Front<'a, C: session::Storage> {
-    slot: Option<group::Front<'a, Shared<C>, 1>>,
+pub(super) struct Front<'a, 'd> {
+    slot: Option<group::Front<'a, Shared<'d>, 1>>,
     bytes: &'a mut usize,
     resident: &'a mut usize,
 }
@@ -147,7 +145,7 @@ pub(super) struct Taken<'a> {
     retained: usize,
 }
 
-pub(crate) enum Write<C: session::Storage> {
+pub(crate) enum Write<'d> {
     Buffered {
         written: usize,
         accepted: Option<flow::Reserved>,
@@ -155,12 +153,12 @@ pub(crate) enum Write<C: session::Storage> {
     Split {
         prefix_len: usize,
         credit: flow::Reserved,
-        body: C,
+        body: segments::Source<'d>,
     },
     Owned {
         stream: stream::Key,
         prefix_len: usize,
-        body: C,
+        body: segments::Source<'d>,
     },
 }
 
@@ -202,7 +200,7 @@ impl Mark {
     }
 }
 
-impl<C: session::Storage> Shared<C> {
+impl<'d> Shared<'d> {
     pub(super) fn head_len(&self) -> transfer::Len {
         match self {
             Self::Data(data) => match &data.inline {
@@ -218,7 +216,7 @@ impl<C: session::Storage> Shared<C> {
     }
 
     pub(super) fn body_len(&self) -> usize {
-        self.body().map_or(0, |body| body.as_ref().len())
+        self.body().len()
     }
 
     pub(in crate::conn) fn data_len(&self) -> usize {
@@ -227,9 +225,7 @@ impl<C: session::Storage> Shared<C> {
 
     fn resident(&self) -> usize {
         match self {
-            Self::Data(data) => data.body.as_ref().map_or(0, |body| {
-                hold::Charge::from_owner(body.as_ref().len(), body.resident()).resident_bytes
-            }),
+            Self::Data(data) => data.body.resident(),
             Self::Wire(_) => 0,
         }
     }
@@ -241,10 +237,10 @@ impl<C: session::Storage> Shared<C> {
         }
     }
 
-    pub(super) fn body(&self) -> Option<&C> {
+    pub(super) fn body(&self) -> &segments::Source<'d> {
         match self {
-            Self::Data(data) => data.body.as_ref(),
-            Self::Wire(wire) => Some(&wire.body),
+            Self::Data(data) => &data.body,
+            Self::Wire(wire) => &wire.body,
         }
     }
 
@@ -252,7 +248,7 @@ impl<C: session::Storage> Shared<C> {
         mark: Mark,
         header: [u8; frame::HEADER_LEN],
         inline: Inline,
-        body: Option<C>,
+        body: segments::Source<'d>,
         credit: flow::Reserved,
     ) -> Self {
         Self::Data(Data {
@@ -264,13 +260,13 @@ impl<C: session::Storage> Shared<C> {
         })
     }
 
-    pub(super) fn wire(stream: stream::Key, mark: Mark, body: C) -> Self {
+    pub(super) fn wire(stream: stream::Key, mark: Mark, body: segments::Source<'d>) -> Self {
         Self::Wire(Wire { stream, mark, body })
     }
 }
 
-impl<C: session::Storage> Ledger<C> {
-    pub(crate) const MAX_MATERIALIZED_TAIL: usize = group::Ledger::<Shared<C>, 1>::record_bytes();
+impl<'d> Ledger<'d> {
+    pub(crate) const MAX_MATERIALIZED_TAIL: usize = group::Ledger::<Shared<'d>, 1>::record_bytes();
 
     pub(super) fn try_new(capacity: capacity::Count<1>) -> Result<Self, alloc::Error> {
         Ok(Self {
@@ -296,7 +292,7 @@ impl<C: session::Storage> Ledger<C> {
     pub(in crate::conn) fn try_reserve(
         &mut self,
         owner: u64,
-    ) -> Result<Entry<'_, C>, group::Error<1>> {
+    ) -> Result<Entry<'_, 'd>, group::Error<1>> {
         let slot = group::Batch::new(&mut self.records)?.bind([(Index::at::<0>(), owner)])?;
         Ok(Entry {
             slot,
@@ -319,15 +315,18 @@ impl<C: session::Storage> Ledger<C> {
         self.records.clear(|payload| match payload {
             Shared::Wire(_) => {}
             Shared::Data(data) => {
-                let body_len = data.body.as_ref().map_or(0, |body| body.as_ref().len());
-                let resident = data.body.as_ref().map_or(0, |body| body.resident());
+                let charge = if M::ENABLED {
+                    hold::Charge::from(&data.body)
+                } else {
+                    hold::Charge::default()
+                };
                 drop(data.body);
                 let stream = data.credit.stream();
                 state.cancel_flow(data.credit);
                 sark_core::life::owners::Projection::new(mode).apply(
                     sark_http::owner::Effect::new(
                         sark_core::life::exchange::Id::new(connection, stream),
-                        hold::Charge::from_owner(body_len, resident),
+                        charge,
                         sark_http::owner::Change::StagingReleased(sark_http::owner::cause::Staging::Closed),
                     ),
                 );
@@ -337,13 +336,14 @@ impl<C: session::Storage> Ledger<C> {
         self.resident = 0;
     }
 
-    pub(in crate::conn) fn drain(
+    pub(in crate::conn) fn retire<R: crate::Role, E: event::Evidence>(
         &mut self,
         id: stream::Id,
-        mut release: impl FnMut(Shared<C>, usize),
-    ) {
+        state: &mut crate::conn::machine::ops::state::State<R>,
+    ) -> Option<E::Retired> {
         let bytes = &mut self.bytes;
         let resident = &mut self.resident;
+        let mut retired: Option<event::Retirement> = None;
         self.records
             .drain_owner(u64::from(id.into_u32()), Index::at::<0>(), |payload| {
                 let charge = payload.data_len();
@@ -355,8 +355,26 @@ impl<C: session::Storage> Ledger<C> {
                     retained,
                 }
                 .commit();
-                release(payload, retained);
+                if let Shared::Data(data) = payload {
+                    if E::OBSERVED {
+                        let released = hold::Charge::from(&data.body);
+                        let charge = match &retired {
+                            Some(event::Retirement { charge: total, .. }) => hold::Charge::from_commit(
+                                total.logical_bytes.wrapping_add(released.logical_bytes),
+                                total.resident_bytes.wrapping_add(released.resident_bytes),
+                                total.owners.wrapping_add(released.owners),
+                            ),
+                            None => released,
+                        };
+                        retired = Some(event::Retirement {
+                            stream_id: data.credit.stream(),
+                            charge,
+                        });
+                    }
+                    state.cancel_flow(data.credit);
+                }
             });
+        retired.and_then(E::project)
     }
 
     pub(super) fn is_full(&self) -> bool {
@@ -369,11 +387,11 @@ impl<C: session::Storage> Ledger<C> {
         (used, used + view.available())
     }
 
-    pub(super) fn front(&self) -> Option<&Shared<C>> {
+    pub(super) fn front(&self) -> Option<&Shared<'d>> {
         self.records.front(Index::at::<0>())
     }
 
-    pub(super) fn bind_front(&mut self) -> Front<'_, C> {
+    pub(super) fn bind_front(&mut self) -> Front<'_, 'd> {
         Front {
             slot: self.records.bind_front(Index::at::<0>()),
             bytes: &mut self.bytes,
@@ -386,20 +404,20 @@ impl<C: session::Storage> Ledger<C> {
     }
 }
 
-impl<C: session::Storage> Entry<'_, C> {
-    pub(in crate::conn) fn insert(self, payload: Shared<C>) {
+impl<'d> Entry<'_, 'd> {
+    pub(in crate::conn) fn insert(self, payload: Shared<'d>) {
         *self.bytes += payload.data_len();
         *self.resident += payload.resident();
         self.slot.insert([payload]);
     }
 }
 
-impl<'a, C: session::Storage> Front<'a, C> {
+impl<'a, 'd> Front<'a, 'd> {
     pub(super) fn bytes(&self) -> usize {
         *self.bytes
     }
 
-    pub(super) fn get(&self) -> Option<&Shared<C>> {
+    pub(super) fn get(&self) -> Option<&Shared<'d>> {
         self.slot.as_ref().map(group::Front::get)
     }
 
@@ -407,8 +425,11 @@ impl<'a, C: session::Storage> Front<'a, C> {
         self.slot = None;
     }
 
-    pub(super) fn remove(self) -> (Option<Shared<C>>, &'a usize) {
-        let payload = self.slot.map(group::Front::remove);
+    pub(super) fn remove(self) -> (Option<Shared<'d>>, &'a usize) {
+        let payload = match self.slot {
+            Some(slot) => Some(slot.remove()),
+            None => None,
+        };
         if let Some(payload) = &payload {
             Taken {
                 bytes: &mut *self.bytes,
@@ -421,7 +442,7 @@ impl<'a, C: session::Storage> Front<'a, C> {
         (payload, self.bytes)
     }
 
-    pub(super) fn take(self) -> (Option<Restorable<'a, C>>, Taken<'a>) {
+    pub(super) fn take(self) -> (Option<Restorable<'a, 'd>>, Taken<'a>) {
         let payload = self.slot.map(group::Front::take);
         let charge = payload
             .as_ref()
@@ -458,27 +479,19 @@ const _: () = {
     assert!(core::mem::align_of::<Inline>() == 1);
 };
 const _: () = {
-    assert!(core::mem::size_of::<Data<Option<storage::Shared>>>() == 64);
-    assert!(core::mem::size_of::<Shared<storage::Shared>>() == 64);
-};
-const _: () = assert!(
-    core::mem::size_of::<Option<storage::Shared>>() == core::mem::size_of::<storage::Shared>()
-);
-
-const _: () = {
     use core::mem::size_of;
-    type Payload = Shared<storage::Shared>;
+    type Payload = Shared<'static>;
 
     assert!(
-        size_of::<Ledger<storage::Shared>>()
+        size_of::<Ledger<'static>>()
             == size_of::<(group::Ledger<Payload, 1>, usize, usize)>()
     );
     assert!(
-        size_of::<Entry<'static, storage::Shared>>()
+        size_of::<Entry<'static, 'static>>()
             == size_of::<(vacant::Entry<'static, Payload, 1>, &mut usize, &mut usize)>()
     );
     assert!(
-        size_of::<Front<'static, storage::Shared>>()
+        size_of::<Front<'static, 'static>>()
             == size_of::<(
                 Option<group::Front<'static, Payload, 1>>,
                 &mut usize,

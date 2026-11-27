@@ -3,7 +3,6 @@ use o3::{
     buffer::{bytes::window::reserve, pool, write::consume},
     depot::{capacity::Count, queue::group::capacity},
 };
-use sark_core::life::session;
 use sark_http::payload::compress::dynamic;
 
 use crate::conn::{self, build, config};
@@ -21,7 +20,7 @@ use crate::{
     stream,
 };
 
-pub(crate) enum Full {
+pub enum Full {
     Append(consume::Error),
     Barrier,
     Payloads {
@@ -53,14 +52,14 @@ pub(in crate::conn) trait Reset {
     fn set_barrier(&mut self, barrier: Barrier);
 }
 
-pub(crate) struct Egress<C: session::Storage> {
-    pub(crate) outbound: Outbound<C>,
+pub(crate) struct Egress<'d> {
+    pub(crate) outbound: Outbound<'d>,
     pub(crate) headers: headers::Encoder,
 }
 
-pub(crate) struct Outbound<C: session::Storage> {
+pub(crate) struct Outbound<'d> {
     pub(in crate::conn) bytes: reserve::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
-    pub(in crate::conn) payloads: payloads::Ledger<C>,
+    pub(in crate::conn) payloads: payloads::Ledger<'d>,
     pub(in crate::conn) head: payloads::Mark,
     terminal_barrier: Barrier,
 }
@@ -68,13 +67,13 @@ pub(crate) struct Outbound<C: session::Storage> {
 const _: () = {
     use core::mem::size_of;
 
-    use o3::{buffer::storage, depot::queue::group};
+    use o3::depot::queue::group;
 
     assert!(
-        size_of::<Outbound<storage::Shared>>()
+        size_of::<Outbound<'static>>()
             == size_of::<(
                 reserve::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
-                group::Ledger<payloads::Shared<storage::Shared>, 1>,
+                group::Ledger<payloads::Shared<'static>, 1>,
                 usize,
                 usize,
                 payloads::Mark,
@@ -83,7 +82,7 @@ const _: () = {
     );
 };
 
-impl<C: session::Storage> Egress<C> {
+impl<'d> Egress<'d> {
     pub(crate) fn try_new<R: crate::Role>(
         initial: limits::Initial<R>,
         payloads: Count,
@@ -101,7 +100,7 @@ impl<C: session::Storage> Egress<C> {
     }
 }
 
-impl<C: session::Storage> Outbound<C> {
+impl<'d> Outbound<'d> {
     pub(crate) fn try_new<R: crate::Role>(
         initial: limits::Initial<R>,
         payloads: Count,
@@ -120,7 +119,7 @@ impl<C: session::Storage> Outbound<C> {
         Ok(outbound)
     }
 
-    pub(crate) fn transfer(&mut self) -> transfer::Transfer<'_, C> {
+    pub(crate) fn transfer(&mut self) -> transfer::Transfer<'_, 'd> {
         transfer::Transfer::new(self)
     }
 
@@ -295,7 +294,7 @@ impl<C: session::Storage> Outbound<C> {
     }
 }
 
-impl<C: session::Storage> Reset for Outbound<C> {
+impl Reset for Outbound<'_> {
     fn write(&mut self, stream: stream::Key, error: numbers::ErrorCode) -> Result<(), Full> {
         let wire = controls::RstStream::from_stream(stream.nonzero(), error).wire_bytes();
         self.append([&wire], self.bytes.capacity())

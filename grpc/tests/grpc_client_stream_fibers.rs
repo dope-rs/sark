@@ -1,17 +1,17 @@
 pub mod common;
 
-use std::convert::Infallible;
+use sark_grpc::server::{Bank, runtime::run::Application};
+
+use common::grpc::settings::Error as ServeError;
 
 use common::{
     codec::Bytes,
     grpc::{
-        State,
         call::{calls, egress::streams},
         clients,
         settings::Settings,
     },
 };
-use dope::core::io::Reclaimed;
 use dope_test::{fibers, harness::server::Pair};
 use sark_grpc::{
     Code, Reason,
@@ -24,7 +24,7 @@ use sark_grpc::{
     details::Diagnostic,
     encode::Prost,
     metadata::Metadata,
-    server::{config::Limits, service::handler::output::Duplex},
+    server::config::Limits,
 };
 
 #[test]
@@ -33,15 +33,17 @@ fn admission_and_retirement() {
     let server = Settings::new(pair.addr(), Limits::default());
     pair.run(
         move |context, listener| {
-            let handler = State::new(
-                Duplex::new(streams::Echo, Bytes),
-                None,
-            );
-            let retired = server.try_serve_on(handler, context, listener,
+            let handler = streams::Echo(None);
+            let bank = Bank::try_new(server.connections.count(), server.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = server.try_serve_on(
+                Application::new(handler, &bank),
+                context,
+                listener,
                 |cause| panic!("{cause:?}"),
             ).expect("gRPC server runtime");
             assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
-            Ok::<_, Infallible>(())
+            Ok::<_, ServeError>(())
         },
         |address| {
             let limits = calls::Settings::new(Some(1), Some(1), Some(8), Some(1))
@@ -116,7 +118,7 @@ fn admission_and_retirement() {
                             assert_eq!(messages, expected);
                         }
                     })).expect("stream fibers complete");
-                }, |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+                }, &mut clients::Shutdown,
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("gRPC client runtime");
@@ -131,14 +133,18 @@ fn tiny_input_preserves_control_progress() {
         let server = Settings::new(pair.addr(), Limits::default());
         pair.run(
             move |context, listener| {
-                let handler = State::new(Duplex::new(streams::Echo, Bytes), None);
-                let retired = server
-                    .try_serve_on(handler, context, listener,
-                        |cause| panic!("{cause:?}"),
-                    )
+                let handler = streams::Echo(None);
+                let bank = Bank::try_new(server.connections.count(), server.limits)
+                    .map_err(ServeError::Bank)?;
+                let retired = server.try_serve_on(
+                    Application::new(handler, &bank),
+                    context,
+                    listener,
+                    |cause| panic!("{cause:?}"),
+                )
                     .expect("gRPC server runtime");
                 assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
-                Ok::<_, Infallible>(())
+                Ok::<_, ServeError>(())
             },
             |address| {
                 let limits = calls::Settings::try_ingress(1, 1, 8, 1, input_bytes)
@@ -179,7 +185,7 @@ fn tiny_input_preserves_control_progress() {
                                     .await.expect("payload release preserves empty protobuf progress"));
                             })).expect("tiny input fibers complete");
                         },
-                        |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+                        &mut clients::Shutdown,
                         |cause| panic!("{cause:?}"),
                     )
                     .expect("gRPC client runtime");
@@ -287,7 +293,7 @@ fn rejected_calls_reset() {
                 assert_eq!(reset.0.into_u32(), if unary { 1 } else { 3 });
                 assert_eq!(reset.1, if unary { ErrorCode::Cancel } else { ErrorCode::RefusedStream });
                 drop(retained);
-            }, |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+            }, &mut clients::Shutdown,
                 |cause| panic!("{cause:?}"),
             )
             .expect("gRPC client runtime");
@@ -408,7 +414,7 @@ fn sender_notification_survives_cancel() {
                     });
                 let result = app.drive_for(GUARD, Once::new(abi::race::Race::new(calls, release)));
                 assert!(matches!(result.expect("canceled notification must wake the surviving sender"), o3::base::Either::Left(())));
-            }, |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+            }, &mut clients::Shutdown,
                 |cause| panic!("{cause:?}"),
             )
             .expect("gRPC client runtime");
@@ -468,7 +474,7 @@ fn queued_cancellations_release_before_refill() {
                     .into_payload().expect("successful response");
                 assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
             }))).expect("cancellation batch completes");
-        }, |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+        }, &mut clients::Shutdown,
             |cause| panic!("{cause:?}"),
         )
         .expect("gRPC client runtime");
@@ -549,7 +555,7 @@ fn split_cancellation_preserves_reused_claim() {
                     }
                     drop(retained);
                 }))).expect("both split drop orders preserve the reused call");
-            }, |event| assert!(matches!(event, Reclaimed::Shutdown), "unexpected client retirement: {event:?}"),
+            }, &mut clients::Shutdown,
                 |cause| panic!("{cause:?}"),
             )
             .expect("gRPC client runtime");

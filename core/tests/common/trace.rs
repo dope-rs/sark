@@ -13,14 +13,3 @@ impl credit::Evidence for Trace {
     }
 }
 
-pub struct Released<F>(pub F);
-
-impl<F: FnMut()> credit::Evidence for Released<F> {
-    type Change = credit::Mutation;
-
-    fn record(&mut self, change: Self::Change) {
-        if matches!(change, credit::Mutation::Released { .. }) {
-            (self.0)();
-        }
-    }
-}

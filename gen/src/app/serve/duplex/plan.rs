@@ -19,7 +19,7 @@ impl State {
     pub(in crate::app::serve) fn input_type(self, paths: &Paths) -> proc_macro2::TokenStream {
         let ns_fiber = &paths.fiber;
         match self {
-            Self::Enabled => quote::quote!(#ns_fiber::dope::manifold::app::receive::GatedScoped),
+            Self::Enabled => quote::quote!(#ns_fiber::dope::manifold::app::receive::Scoped<true>),
             Self::Disabled => quote::quote!(#ns_fiber::dope::manifold::app::receive::Coupled),
         }
     }
@@ -229,7 +229,7 @@ impl<'spec> Plan<'spec> {
                 #[inline(always)]
                 fn receive(
                     &mut self,
-                    #v_input: #ns_http::o3::buffer::segments::Shape<#ns_http::o3::buffer::resident::Shared<'d>>,
+                    #v_input: #ns_http::o3::buffer::segments::Source<'d>,
                     #v_output: #ns_core::o3::buffer::write::Slice<'_, &mut ::core::primitive::usize>,
                     #v_scratch: &mut ::std::vec::Vec<::core::primitive::u8>,
                 ) -> #ns_core::duplex::Action<'d> {

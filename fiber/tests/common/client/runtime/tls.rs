@@ -7,8 +7,8 @@ use dope::core::driver::route::{KeyTag, table};
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::{settings, storage};
 use dope::core::driver::settings::claim::Needs;
-use dope::core::io::Reclaimed;
-use dope::manifold::app::{Host, env};
+use dope::core::io;
+use dope::manifold::app::env;
 use dope::manifold::client::attempt;
 use dope::manifold::client::session::policy::start;
 use dope::manifold::network::client;
@@ -17,10 +17,10 @@ use dope::manifold::service::{health, sync};
 use dope::net;
 use dope::net::tcp;
 use dope::manifold::network::wire::{domain, failure, open};
-use dope::runtime::executor;
-use dope::runtime::executor::{Build as _, session};
+use dope::core::executor;
+use dope::core::executor::{Build as _, session};
 use dope::runtime::random::HashState;
-use dope::runtime::topology::lending;
+use dope::core::topology::lending;
 use dope_test::{
     fibers,
     scope::Run,
@@ -39,7 +39,7 @@ use crate::common::client::{
 
 type Network = env::Bundle<tcp::Tcp, tls::Tls<roles::Client>, timing::Balanced>;
 
-type Owner<'s, 'w, 'd> = Host<client::Pool<
+type Owner<'s, 'w, 'd> = client::Pool<
     'w, 'd, KeyTag<0>, MAX_CONNECTIONS,
     Connector<
         's, KeyTag<0>,
@@ -47,7 +47,7 @@ type Owner<'s, 'w, 'd> = Host<client::Pool<
         OpenFailures,
     >,
     sync::Preserve, SocketAddr, Network,
->>;
+>;
 
 type Handle<'app, 's, 'w, 'd> = request::Handle<
     'app, 'w, 'd,
@@ -102,7 +102,7 @@ impl<'w, 'd: 'w> start::Sink<'w, 'd, tls::Tls<roles::Client>, KeyTag<0>, failure
         &self,
         _: attempt::Completion<'_, 'd>,
         cause: open::Error<'w, tls::Tls<roles::Client>>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.0.push(cause.into_cause());
     }
@@ -160,12 +160,12 @@ impl Plan {
         })
     }
 
-    pub fn enter<R>(
+    pub fn enter<R, Report: io::Report>(
         self,
         run: impl for<'app, 'life, 's, 'w, 'd> FnOnce(
-            Scope<'app, 'life, 's, 'w, 'd>,
+            Scope<'app, 'life, 's, 'w, 'd, Report>,
         ) -> R,
-        report: impl FnMut(Reclaimed),
+        report: &mut Report,
         terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<R, Error<R>> {
         let Self { http, tls, address, endpoint } = self;
@@ -186,7 +186,7 @@ impl Plan {
             generation,
             &mut teardown,
             storage::Value::new(tls),
-            Run::new::<storage::Value<domain::Owner<tls::Tls<roles::Client>, KeyTag<0>>>, (), _>(|storage, mut session| {
+            Run::new::<storage::Value<domain::Owner<tls::Tls<roles::Client>, KeyTag<0>>>, (), _, Report>(|storage, mut session| {
                 let port = http.try_build(&mut session.driver())
                     .map_err(|error| lending::Error::Build(Failure::Port(error)))?;
                 let hash = HashState::new(&session.driver(), health::Domain::DEFAULT);
@@ -205,7 +205,7 @@ impl Plan {
                     )
                     .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
                 let completed = match session.admit(None) {
-                    Ok(session) => session.with_quiesce(Host::new(pool), GUARD, |mut app| {
+                    Ok(session) => session.with_quiesce(pool, GUARD, |mut app| {
                         let handle = app.root_client();
                         run(Scope { app, handle })
                     }),
@@ -223,13 +223,13 @@ impl Plan {
 }
 
 /// Live HTTPS client bound to one application and TLS-storage lifetime.
-pub struct Scope<'app, 'life: 'app, 's, 'w, 'd: 'life + 'w> {
-    pub app: session::App<'app, 'life, 'd, Owner<'s, 'w, 'd>>,
+pub struct Scope<'app, 'life: 'app, 's, 'w, 'd: 'life + 'w, Report: io::Report> {
+    pub app: session::App<'app, 'life, 'd, Owner<'s, 'w, 'd>, Report>,
     pub handle: Handle<'app, 's, 'w, 'd>,
 }
 
-impl<'app, 'life: 'app, 's, 'w, 'd: 'life + 'w>
-    Scope<'app, 'life, 's, 'w, 'd>
+impl<'app, 'life: 'app, 's, 'w, 'd: 'life + 'w, Report: io::Report>
+    Scope<'app, 'life, 's, 'w, 'd, Report>
 where
     Owner<'s, 'w, 'd>: executor::raw::App<'d>,
 {

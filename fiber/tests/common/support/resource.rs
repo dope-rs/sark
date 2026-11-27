@@ -2,12 +2,8 @@ use std::time::Duration;
 
 use dope::{
     core::driver::{self, route, route::{KeyTag, indices::SlotIndex}},
-    manifold::{app::{creation, dispatch}, timing::interval},
-    runtime::{
-        client::{Bound, Context, Provider},
-        executor::{self, session},
-        topology::lending,
-    },
+    manifold::{app::creation, timing::interval},
+    core::{client::{Bound, Context, Provider}, executor::{self, session}, topology::lending},
 };
 type ID = KeyTag<2>;
 
@@ -15,7 +11,7 @@ type ID = KeyTag<2>;
 #[derive(dope_gen::Application)]
 pub struct Tick<'d> {
     #[pin]
-    #[manifold]
+    #[app]
     pub interval: interval::Interval<'d, ID>,
     #[dispatcher(state)]
     pub target: route::Target<'d, ID>,
@@ -24,10 +20,7 @@ pub struct Tick<'d> {
 // SAFETY: Tick forwards shutdown and quiescence to its sole pinned interval.
 // Its Target is an identity-only Copy value; clients own no native work.
 // The interval's Resume proof covers timer retirement and subsequent release.
-unsafe impl<'d> lending::raw::Resume<'d> for Tick<'d> where
-    interval::Interval<'d, ID>: dispatch::raw::Resume<'d>
-{
-}
+unsafe impl<'d> lending::raw::Resume<'d> for Tick<'d> {}
 
 pub struct Guard<'app, 'd: 'app>(Bound<'app, 'd, Tick<'d>, route::Target<'d, ID>>);
 
@@ -43,7 +36,7 @@ impl<'d> Provider<'d> for Tick<'d> {
 }
 
 impl<'d> Tick<'d> {
-    pub fn try_new(driver: &mut driver::Context<'_, 'd>) -> Result<Self, creation::Error> {
+    pub fn try_new(driver: &mut driver::Local<'d>) -> Result<Self, creation::Error> {
         let target = driver.driver_ref().targets::<ID>()
             .bind(SlotIndex::ZERO, route::Epoch::INITIAL);
         Ok(Self { interval: interval::Interval::<ID>::every_second(driver)?, target })
@@ -52,8 +45,11 @@ impl<'d> Tick<'d> {
     pub fn serve<'i, 'life: 'i, Q: executor::Startup + 'life>(
         self,
         app: impl executor::raw::App<'d>,
-        session: session::Session<'i, 'life, 'd, Q>,
-    ) where 'd: 'life {
+        session: session::Session<'i, 'life, 'd, Q, impl dope::core::io::Report>,
+    ) where
+        'd: 'life,
+        Q::Error: std::fmt::Debug,
+    {
         let target = self.target;
         let mut finish = session::Completion::new();
         let (result, matched) = session.with_provider(&mut finish, self, |cold| {

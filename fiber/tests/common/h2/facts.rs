@@ -18,7 +18,7 @@ pub struct State {
     pub invalid: Cell<bool>,
     pub sleep: Cell<Option<sleep::Error>>,
     pub layout: Cell<Option<(usize, usize)>>,
-    pub stream: Rc<crate::common::route::body::Trace>,
+    pub stream: Rc<crate::common::chunks::Trace>,
 }
 
 impl State {

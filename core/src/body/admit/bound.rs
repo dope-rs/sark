@@ -1,26 +1,53 @@
+use core::{fmt::Debug, num::NonZero};
+
 use crate::body::admit;
 
-#[derive(Debug)]
-pub(super) enum Kind {
+#[derive(Clone, Copy, Debug)]
+pub enum Kind {
     Exact,
     Limit,
 }
 
+mod sealed {
+    pub trait Extent {}
+    impl Extent for usize {}
+    impl Extent for core::num::NonZero<usize> {}
+}
+
+pub trait Extent: sealed::Extent + Copy + Debug {
+    type Kind: Copy + Debug;
+    fn value(self) -> usize;
+    fn exact(kind: Self::Kind) -> bool;
+}
+
+impl Extent for usize {
+    type Kind = Kind;
+    fn value(self) -> usize { self }
+    fn exact(kind: Kind) -> bool { matches!(kind, Kind::Exact) }
+}
+
+impl Extent for NonZero<usize> {
+    type Kind = ();
+    fn value(self) -> usize { self.get() }
+    fn exact(_: ()) -> bool { true }
+}
+
 #[derive(Debug)]
-pub(super) struct Bound<P> {
-    pub(super) kind: Kind,
-    pub(super) value: usize,
+#[repr(C)]
+pub(super) struct Bound<P, B: Extent = usize> {
+    pub(super) value: B,
+    pub(super) kind: B::Kind,
     pub(super) retention: admit::Retention,
     pub(super) phase: P,
 }
 
-impl<P> Bound<P> {
-    pub(super) fn map<Q>(self, map: impl FnOnce(P) -> Q) -> Bound<Q> {
+impl<P, B: Extent> Bound<P, B> {
+    pub(super) fn with_phase<Q>(self, phase: Q) -> Bound<Q, B> {
         Bound {
             kind: self.kind,
             value: self.value,
             retention: self.retention,
-            phase: map(self.phase),
+            phase,
         }
     }
 }

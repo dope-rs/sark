@@ -46,21 +46,21 @@ where
     pub stream: A,
 }
 
-type Empty<'out, 'a, 'w, 'io, 'd, ID, W, B, K, M, G> = slot::Occupied<'out,
-    Output<'a, 'w, 'io, 'd, ID, W, B, K, M,
+type Empty<'out, 'a, 'w, 'd, ID, W, B, K, M, G> = slot::Occupied<'out,
+    Output<'a, 'w, 'd, ID, W, B, K, M,
         reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<Charge>, false>>;
-type Full<'out, 'a, 'w, 'io, 'd, ID, W, B, K, M, G> = slot::Occupied<'out,
-    Output<'a, 'w, 'io, 'd, ID, W, B, K, M,
+type Full<'out, 'a, 'w, 'd, ID, W, B, K, M, G> = slot::Occupied<'out,
+    Output<'a, 'w, 'd, ID, W, B, K, M,
         reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<Charge>, true>>;
 
-impl<'e, 'input, 'req, 'out, 'a, 'w, 'io, 'd: 'req + 'a + 'w,
+impl<'e, 'input, 'req, 'out, 'a, 'w, 'd: 'req + 'a + 'w,
     ID, W, P, K, M, G, Q, O, C, E, A> dispatch::Transaction<'req, 'd>
-    for Transaction<'e, 'req, 'd, Empty<'out, 'a, 'w, 'io, 'd, ID, W, P, K, M, G>,
+    for Transaction<'e, 'req, 'd, Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, P>, K, M, G>,
         Q, O, C, E, A>
 where
     ID: Identity,
     W: wire::Spec + 'w + 'd,
-    P: data::raw::Payload<'d> + From<Content<'d>>,
+    P: data::raw::Payload<'d>,
     K: Copy + 'd,
     M: exec::Mode,
     G: bound::Bound,
@@ -73,53 +73,197 @@ where
 {
     type Stream = A::Stream;
     type Done = Continuation<'d,
-        Empty<'out, 'a, 'w, 'io, 'd, ID, W, P, K, M, G>,
-        Full<'out, 'a, 'w, 'io, 'd, ID, W, P, K, M, G>,
+        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, P>, K, M, G>,
+        Full<'out, 'a, 'w, 'd, ID, W, Content<'d, P>, K, M, G>,
         O::Deferred, A::Key>;
 
-    fn fixed<F, Body>(mut self, status: sark_http::payload::response::status::Code, fields: F, body: Body) -> Self::Done
+    fn fixed<F, Body>(
+        mut self,
+        status: sark_http::payload::response::status::Code,
+        fields: F,
+        body: Body,
+    ) -> Self::Done
     where
         F: sark_http::field::Source<sark_http::payload::response::headers::Application>,
         Body: sark_http::payload::response::Body<'d>,
     {
         use o3::buffer::write::Sink as _;
-        if let Some(frame) = match self.date.omission(status) { Ok(value) => value, Err(error) => return Continuation::Rejected(self.native, error.into()), } {
-            let mut out = crate::wire::response::Writer::exact(self.native.get_mut().header());
-            match crate::wire::output::head::emit_framed_head::<_, _, ()>(&mut out, self.date, status, &fields, frame) { Ok(value) => value, Err(error) => return Continuation::Rejected(self.native, Error::Wire(error).into()), };
-            return Continuation::Inline(self.native);
+        use sark_http::owner::handoff::Selection;
+        if let Some(frame) = match self.date.omission(status) {
+            Ok(value) => value,
+            Err(error) => return Continuation::Rejected(self.native, error.into()),
+        } {
+            let mut out = Writer::exact(self.native.get_mut().header());
+            return match super::head::emit_framed_head::<_, _, ()>(
+                &mut out, self.date, status, &fields, frame,
+            ) {
+                Ok(_) => Continuation::Inline(self.native),
+                Err(error) => Continuation::Rejected(self.native, Error::Wire(error).into()),
+            };
         }
-        match &mut self.mode {
+        let selected: handoff::Selection<'d, Q::Selection, O> = 'selected: {
+            match &mut self.mode {
             Mode::Plain => {
                 let mut out = Writer::exact(self.native.get_mut().header());
-                let (head, encoded) = match crate::wire::output::head::emit_head::<_, bool>(&mut out, self.date, status, &fields, body.len()) { Ok(value) => value, Err(error) => return Continuation::Rejected(self.native, Error::Wire(error).into()), };
-        if Body::INLINE && let Some(raw) = body.as_slice() {
-            if head.checked_add(raw.len()).is_none() {
-                return Continuation::Rejected(
-                    self.native,
-                    Error::Overflow { base: head, added: raw.len() }.into(),
-                );
+                let (head, encoded) = match super::head::emit_head::<_, bool>(
+                    &mut out, self.date, status, &fields, body.len(),
+                ) {
+                    Ok(value) => value,
+                    Err(error) => return Continuation::Rejected(self.native, Error::Wire(error).into()),
+                };
+                if Body::INLINE && let Some(raw) = body.as_slice() {
+                    if head.checked_add(raw.len()).is_none() {
+                        return Continuation::Rejected(
+                            self.native, Error::Overflow { base: head, added: raw.len() }.into(),
+                        );
+                    }
+                    if out.reborrow().write_slice(raw).is_ok() {
+                        if let Err(error) = super::identity(self.date.response, encoded) {
+                            return Continuation::Rejected(self.native, error.into());
+                        }
+                        if let Some(record) = self.capture.record() {
+                            *record = sark_core::life::response::Record::Copied(
+                                sark_http::owner::evidence::Copy {
+                                    read: raw.len(),
+                                    written: raw.len(),
+                                    cause: sark_http::owner::evidence::Cause::Inline,
+                                },
+                            );
+                        }
+                        return Continuation::Inline(self.native);
+                    }
+                }
+                let selected = match body.try_resolve(&self.slot) {
+                    Ok(value) => value,
+                    Err(error) => return Continuation::Rejected(self.native, Error::Owner(error).into()),
+                };
+                if let Err(error) = super::identity(self.date.response, encoded) {
+                    return Continuation::Rejected(self.native, error.into());
+                }
+                break 'selected selected.into();
             }
-            if out.reborrow().write_slice(raw).is_ok() {
-                match crate::wire::output::identity(self.date.response, encoded) { Ok(value) => value, Err(error) => return Continuation::Rejected(self.native, error.into()), };
-                if let Some(record) = self.capture.record() {
-            *record = sark_core::life::response::Record::Copied(sark_http::owner::evidence::Copy {
-                read: raw.len(),
-                written: raw.len(),
-                cause: sark_http::owner::evidence::Cause::Inline,
-            });
+            Mode::Compress { gzip, required: force } => {
+                let required = *force || !self.date.response.coding().identity();
+                let mut out = Writer::exact(self.native.get_mut().header());
+                let encodings = match super::head::emit_fields(
+                    &mut out, self.date, status, &fields,
+                ) {
+                    Ok(value) => value,
+                    Err(error) => return Continuation::Rejected(self.native, Error::Wire(error).into()),
+                };
+                let mut tail = match super::gzip::staged_tail(&mut out, self.date, body.len()) {
+                    Ok(value) => value,
+                    Err(error) => return Continuation::Rejected(self.native, error.into()),
+                };
+                if encodings != 0 {
+                    if *force {
+                        return Continuation::Rejected(
+                            self.native, Error::Encoding { actual: encodings }.into(),
+                        );
+                    }
+                } else if let Some(raw) = body.as_slice() {
+                    let read = raw.len();
+                    let zipped = match super::gzip::encode(&mut **gzip, raw, required) {
+                        Ok(value) => value,
+                        Err(error) => return Continuation::Rejected(self.native, error.into()),
+                    };
+                    match zipped {
+                        sark_http::payload::compress::Output::Plain => {
+                            let selected = match body.try_resolve_into(&self.slot, &mut tail.body()) {
+                                Ok(value) => value,
+                                Err(error) => return Continuation::Rejected(self.native, Error::Owner(error).into()),
+                            };
+                            tail.commit();
+                            match selected {
+                                core::ops::ControlFlow::Break(written) => {
+                                    if let Some(record) = self.capture.record() {
+                                        *record = sark_core::life::response::Record::Copied(
+                                            sark_http::owner::evidence::Copy {
+                                                read: written,
+                                                written,
+                                                cause: sark_http::owner::evidence::Cause::Inline,
+                                            },
+                                        );
+                                    }
+                                    return Continuation::Inline(self.native);
+                                }
+                                core::ops::ControlFlow::Continue(selected) =>
+                                    break 'selected selected.into(),
+                            }
+                        }
+                        sark_http::payload::compress::Output::Compressed(zipped) => {
+                            drop(tail);
+                            if let Err(error) = super::gzip::tail(&mut out, self.date, zipped.len()) {
+                                return Continuation::Rejected(self.native, error.into());
+                            }
+                            return Self::encoded_output(self.native, self.capture, required, zipped, read);
+                        }
+                    }
+                } else if required {
+                    return Continuation::Rejected(
+                        self.native,
+                        Error::Compression(sark_http::payload::compress::Error::Unavailable).into(),
+                    );
+                }
+                tail.commit();
+                let selected = match body.try_resolve(&self.slot) {
+                    Ok(value) => value.into(),
+                    Err(error) => return Continuation::Rejected(self.native, Error::Owner(error).into()),
+                };
+                break 'selected match selected {
+                    Selection::Fixed(body) => return Continuation::Fixed(self.native, body),
+                    selected => selected,
+                };
+            }
+            }
         };
-                return Continuation::Inline(self.native);
+        let segments = match selected {
+            Selection::Empty => return Continuation::Inline(self.native),
+            Selection::Body(body) => return Continuation::Deferred(self.native, body.defer()),
+            Selection::Head(input) => return match input.into() {
+                crate::Input::Borrowed(bytes) => {
+                    let owner = match o3::buffer::storage::Shared::try_copy(bytes) {
+                        Ok(owner) => owner,
+                        Err(error) => return Continuation::Rejected(self.native,
+                            crate::wire::Failure::Input(crate::wire::InputError::Storage(error))),
+                    };
+                    if let Some(record) = self.capture.record() {
+                        *record = sark_core::life::response::Record::Copied(
+                            sark_http::owner::evidence::Copy::borrowed(bytes.len()));
+                    }
+                    Continuation::External(Output::stage(self.native, owner))
+                }
+                crate::Input::Buffered(view) => {
+                    let owner = match view.try_retain() {
+                        Ok(owner) => owner,
+                        Err(error) => return Continuation::Rejected(self.native,
+                            crate::wire::Failure::Input(crate::wire::InputError::Share(error))),
+                    };
+                    Continuation::External(Output::stage(self.native, owner))
+                }
+            },
+            Selection::Owned(body) => return Continuation::External(Output::stage(self.native, body)),
+            Selection::Copied(body) => {
+                if let Some(record) = self.capture.record() {
+                    *record = sark_core::life::response::Record::Copied(
+                        sark_http::owner::evidence::Copy::borrowed(body.len()));
+                }
+                return Continuation::External(Output::stage(self.native, body));
             }
-        }
-        let selected = match body.try_resolve(&self.slot) { Ok(value) => value, Err(error) => return Continuation::Rejected(self.native, Error::Owner(error).into()), };
-        match crate::wire::output::identity(self.date.response, encoded) { Ok(value) => value, Err(error) => return Continuation::Rejected(self.native, error.into()), };
-        let selected = selected.into();
-        Self::select::<true>(self.native, self.capture, selected)
+            Selection::Retained(body) => return Continuation::External(Output::stage(self.native, body)),
+            Selection::Fixed(body) => return Continuation::External(Output::stage(self.native, body)),
+            Selection::Linked(body) => {
+                if let Some(record) = self.capture.record() {
+                    *record = sark_core::life::response::Record::Linked;
+                }
+                body
             }
-            Mode::Compress { gzip, required } => Self::compressed(
-                self.native, self.date, &self.slot, self.capture,
-                &mut **gzip, *required, status, fields, body,
-            ),
+            Selection::Segmented(body) => body,
+        };
+        if segments.is_empty() {
+            Continuation::Inline(self.native)
+        } else {
+            Continuation::External(Output::stage(self.native, segments))
         }
     }
 
@@ -132,16 +276,14 @@ where
     where
         F: sark_http::field::Source<sark_http::payload::response::headers::Application>,
     {
+        if matches!(self.mode, Mode::Compress { required, .. }
+            if required || !self.date.response.coding().identity()) {
+            return self.fixed(status, fields, body);
+        }
         if let Some(frame) = match self.date.omission(status) { Ok(value) => value, Err(error) => return Continuation::Rejected(self.native, error.into()), } {
             let mut out = crate::wire::response::Writer::exact(self.native.get_mut().header());
             match crate::wire::output::head::emit_framed_head::<_, _, ()>(&mut out, self.date, status, &fields, frame) { Ok(value) => value, Err(error) => return Continuation::Rejected(self.native, Error::Wire(error).into()), };
             return Continuation::Inline(self.native);
-        }
-        if let Mode::Compress { gzip, required: true } = &mut self.mode {
-            return Self::compressed(
-                self.native, self.date, &self.slot, self.capture,
-                &mut **gzip, true, status, fields, body,
-            );
         }
         let mut out = Writer::exact(self.native.get_mut().header());
         let (_, encoded) = match crate::wire::output::head::emit_head::<_, bool>(
@@ -189,8 +331,8 @@ where
                     Ok(value) => value,
                     Err(error) => return Continuation::Rejected(self.native, Error::Wire(error).into()),
                 },
-                Mode::Compress { gzip, required } => {
-                    let required = *required;
+                Mode::Compress { gzip, required: force } => {
+                    let required = *force || !self.date.response.coding().identity();
                     let encodings = match super::head::emit_fields(
                         &mut out, self.date, status, &fields,
                     ) {
@@ -205,7 +347,7 @@ where
                     let tail_head = tail.body().len();
                     let head = base + tail_head;
                     if encodings != 0 {
-                        if required {
+                        if *force {
                             return Continuation::Rejected(
                                 self.native, Error::Encoding { actual: encodings }.into(),
                             );
@@ -256,7 +398,7 @@ where
                                 if body.is_empty() { return Continuation::Inline(self.native); }
                                 return Continuation::External(Output::stage(
                                     self.native,
-                                    Content::Left(sark_core::manifold::Bytes::Retained(body.into())).into(),
+                                    body,
                                 ));
                             }
                             Ok(sark_http::payload::compress::Output::Compressed(value)) => value,
@@ -304,7 +446,7 @@ where
                 Continuation::Inline(self.native)
             } else {
                 Continuation::External(Output::stage(
-                    self.native, Content::Left(sark_core::manifold::Bytes::Retained(body.into())).into(),
+                    self.native, body,
                 ))
             };
         }
@@ -318,39 +460,32 @@ where
                 Ok(value) => value,
                 Err(error) => return Continuation::Rejected(self.native, error.into()),
             };
-            match &mut self.mode {
-                Mode::Plain => {
-                    let encoded = match pending.finish::<bool>() {
-                        Ok(value) => value,
-                        Err(error) => return Continuation::Rejected(self.native, Error::Wire(error).into()),
-                    };
-                    if let Err(error) = super::identity(self.date.response, encoded) {
-                        return Continuation::Rejected(self.native, error.into());
-                    }
-                }
-                Mode::Compress { gzip, required } => {
-                    let required = *required;
-                    if required || pending.encodings() == 0 {
-                        match super::gzip::encode(&mut **gzip, pending.body(), required) {
-                            Ok(sark_http::payload::compress::Output::Compressed(zipped)) => {
-                                drop(pending);
-                                if let Err(error) = super::gzip::head(
-                                    &mut out, self.date, status, &fields, zipped.len(),
-                                ) {
-                                    return Continuation::Rejected(self.native, error.into());
-                                }
-                                return Self::encoded_output(
-                                    self.native, self.capture, required, zipped, len,
-                                );
+            if let Mode::Compress { gzip, required } = &mut self.mode {
+                if *required || pending.encodings() == 0 {
+                    let required = *required || !self.date.response.coding().identity();
+                    match super::gzip::encode(&mut **gzip, pending.body(), required) {
+                        Ok(sark_http::payload::compress::Output::Compressed(zipped)) => {
+                            drop(pending);
+                            if let Err(error) = super::gzip::head(
+                                &mut out, self.date, status, &fields, zipped.len(),
+                            ) {
+                                return Continuation::Rejected(self.native, error.into());
                             }
-                            Ok(sark_http::payload::compress::Output::Plain) => {}
-                            Err(error) => return Continuation::Rejected(self.native, error.into()),
+                            return Self::encoded_output(
+                                self.native, self.capture, required, zipped, len,
+                            );
                         }
-                    }
-                    if let Err(error) = pending.finish::<()>() {
-                        return Continuation::Rejected(self.native, Error::Wire(error).into());
+                        Ok(sark_http::payload::compress::Output::Plain) => {}
+                        Err(error) => return Continuation::Rejected(self.native, error.into()),
                     }
                 }
+            }
+            let encoded = match pending.finish::<bool>() {
+                Ok(value) => value,
+                Err(error) => return Continuation::Rejected(self.native, Error::Wire(error).into()),
+            };
+            if let Err(error) = super::identity(self.date.response, encoded) {
+                return Continuation::Rejected(self.native, error.into());
             }
             if let Some(record) = self.capture.record() {
                 *record = sark_core::life::response::Record::Copied(
@@ -379,8 +514,8 @@ where
                     return Continuation::Rejected(self.native, error.into());
                 }
             }
-            Mode::Compress { gzip, required } => {
-                let required = *required;
+            Mode::Compress { gzip, required: force } => {
+                let required = *force || !self.date.response.coding().identity();
                 let encodings = match super::head::emit_fields(&mut out, self.date, status, &fields) {
                     Ok(value) => value,
                     Err(error) => return Continuation::Rejected(self.native, Error::Wire(error).into()),
@@ -390,7 +525,7 @@ where
                     Err(error) => return Continuation::Rejected(self.native, error.into()),
                 };
                 if encodings != 0 {
-                    if required {
+                    if *force {
                         return Continuation::Rejected(
                             self.native, Error::Encoding { actual: encodings }.into(),
                         );
@@ -417,7 +552,7 @@ where
             Continuation::Inline(self.native)
         } else {
             Continuation::External(Output::stage(
-                self.native, Content::Left(sark_core::manifold::Bytes::Retained(body.into())).into(),
+                self.native, body,
             ))
         }
     }
@@ -456,7 +591,8 @@ where
                                 self.native, Error::Wire(error).into(),
                             ),
                         };
-                    if matches!(self.mode, Mode::Compress { required: true, .. }) {
+                    if matches!(self.mode, Mode::Compress { required, .. }
+                        if required || !self.date.response.coding().identity()) {
                         return Continuation::Rejected(
                             self.native,
                             Error::Compression(
@@ -485,14 +621,14 @@ where
         }
 }
 
-impl<'e, 'input, 'req, 'out, 'a, 'w, 'io, 'd: 'req + 'a + 'w,
+impl<'e, 'input, 'req, 'out, 'a, 'w, 'd: 'req + 'a + 'w,
     ID, W, P, K, M, G, Q, O, C, E, A>
-    Transaction<'e, 'req, 'd, Empty<'out, 'a, 'w, 'io, 'd, ID, W, P, K, M, G>,
+    Transaction<'e, 'req, 'd, Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, P>, K, M, G>,
         Q, O, C, E, A>
 where
     ID: Identity,
     W: wire::Spec + 'w + 'd,
-    P: data::raw::Payload<'d> + From<Content<'d>>,
+    P: data::raw::Payload<'d>,
     K: Copy + 'd,
     M: exec::Mode,
     G: bound::Bound,
@@ -503,77 +639,8 @@ where
     E: Capture,
     A: Destination,
 {
-    fn compressed<F, Body>(
-        mut native: Empty<'out, 'a, 'w, 'io, 'd, ID, W, P, K, M, G>,
-        date: Headers<'e>,
-        slot: &handoff::Slot<'req, 'd, Q, O>,
-        capture: &mut E,
-        gzip: &mut C,
-        required: bool,
-        status: sark_http::payload::response::status::Code,
-        fields: F,
-        body: Body,
-    ) -> <Self as dispatch::Transaction<'req, 'd>>::Done
-    where
-        F: sark_http::field::Source<sark_http::payload::response::headers::Application>,
-        Body: sark_http::payload::response::Body<'d>,
-    {
-        let mut out = Writer::exact(native.get_mut().header());
-        let encodings = match crate::wire::output::head::emit_fields(&mut out, date, status, &fields) { Ok(value) => value, Err(error) => return Continuation::Rejected(native, Error::Wire(error).into()), };
-        let mut tail = match crate::wire::output::gzip::staged_tail(&mut out, date, body.len()) { Ok(value) => value, Err(error) => return Continuation::Rejected(native, error.into()), };
-        if encodings != 0 {
-            if required {
-                return Continuation::Rejected(
-                    native, Error::Encoding { actual: encodings }.into(),
-                );
-            }
-            tail.commit();
-            let selected = (match body.try_resolve(slot) { Ok(value) => value, Err(error) => return Continuation::Rejected(native, Error::Owner(error).into()), }).into();
-            Self::select::<false>(native, capture, selected)
-        } else if let Some(raw) = body.as_slice() {
-            let read = raw.len();
-            let zipped = match match crate::wire::output::gzip::encode(gzip, raw, required) { Ok(value) => value, Err(error) => return Continuation::Rejected(native, error.into()), } {
-                sark_http::payload::compress::Output::Plain => {
-                    let selected = match body.try_resolve_into(slot, &mut tail.body()) { Ok(value) => value, Err(error) => return Continuation::Rejected(native, Error::Owner(error).into()), };
-                    tail.commit();
-                    match selected {
-                        ::core::ops::ControlFlow::Break(written) => {
-                            if let Some(record) = capture.record() {
-            *record = sark_core::life::response::Record::Copied(sark_http::owner::evidence::Copy {
-                read: written,
-                written: written,
-                cause: sark_http::owner::evidence::Cause::Inline,
-            });
-        };
-                            return Continuation::Inline(native);
-                        }
-                        ::core::ops::ControlFlow::Continue(selected) => {
-                            return Self::select::<true>(native, capture, selected);
-                        }
-                    }
-                }
-                sark_http::payload::compress::Output::Compressed(zipped) => zipped,
-            };
-            drop(tail);
-            match crate::wire::output::gzip::tail(&mut out, date, zipped.len()) { Ok(value) => value, Err(error) => return Continuation::Rejected(native, error.into()), };
-            Self::encoded_output(native, capture, required, zipped, read)
-        } else {
-            if required {
-                return Continuation::Rejected(
-                    native,
-                    Error::Compression(
-                        sark_http::payload::compress::Error::Unavailable,
-                    ).into(),
-                );
-            }
-            tail.commit();
-            let selected = (match body.try_resolve(slot) { Ok(value) => value, Err(error) => return Continuation::Rejected(native, Error::Owner(error).into()), }).into();
-            Self::select::<false>(native, capture, selected)
-        }
-    }
-
     fn encoded_output(
-        mut native: Empty<'out, 'a, 'w, 'io, 'd, ID, W, P, K, M, G>,
+        mut native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, P>, K, M, G>,
         capture: &mut E,
         required: bool,
         zipped: sark_http::payload::compress::Frozen,
@@ -592,77 +659,8 @@ where
             return Continuation::Inline(native);
         }
         Continuation::External(Output::stage(
-            native, Content::Left(sark_core::manifold::Bytes::Frozen(zipped)).into(),
+            native, zipped,
         ))
     }
 
-    fn select<const EXTERNAL: bool>(
-        native: Empty<'out, 'a, 'w, 'io, 'd, ID, W, P, K, M, G>,
-        capture: &mut E,
-        selected: handoff::Selection<'d, Q::Selection, O>,
-    ) -> <Self as dispatch::Transaction<'req, 'd>>::Done {
-        use sark_http::owner::handoff::Selection;
-        let content = 'content: {
-            let body = 'segments: {
-                let content = match selected {
-            Selection::Empty => return Continuation::Inline(native),
-            Selection::Body(body) => return Continuation::Deferred(native, body.defer()),
-            Selection::Head(input) => match input.into() {
-                crate::Input::Borrowed(bytes) => {
-                    let owner = match sark_http::o3::buffer::storage::Shared::try_copy(bytes) {
-                        Ok(owner) => owner,
-                        Err(error) => return Continuation::Rejected(native,
-                            crate::wire::Failure::Input(crate::wire::InputError::Storage(error))),
-                    };
-                    if let Some(record) = capture.record() {
-                        *record = sark_core::life::response::Record::Copied(
-                            sark_http::owner::evidence::Copy::borrowed(bytes.len()));
-                    }
-                    sark_core::manifold::Content::Left(sark_core::manifold::Bytes::Retained(owner.into()))
-                }
-                crate::Input::Buffered(view) => {
-                    let owner = match view.try_retain() {
-                        Ok(owner) => owner,
-                        Err(error) => return Continuation::Rejected(native,
-                            crate::wire::Failure::Input(crate::wire::InputError::Share(error))),
-                    };
-                    sark_core::manifold::Content::Left(sark_core::manifold::Bytes::Retained(owner.into()))
-                }
-            },
-            Selection::Owned(body) => sark_core::manifold::Content::Left(
-                sark_core::manifold::Bytes::Owned(body)),
-            Selection::Copied(body) => {
-                if let Some(record) = capture.record() {
-                    *record = sark_core::life::response::Record::Copied(
-                        sark_http::owner::evidence::Copy::borrowed(body.len()));
-                }
-                sark_core::manifold::Content::Left(sark_core::manifold::Bytes::Retained(body.into()))
-            }
-            Selection::Retained(body) => sark_core::manifold::Content::Left(
-                sark_core::manifold::Bytes::Retained(body.into())),
-            Selection::Fixed(body) => if EXTERNAL {
-    Content::Left(sark_core::manifold::Bytes::Fixed(body))
-} else {
-    return Continuation::Fixed(native, body);
-},
-            Selection::Linked(body) => {
-                if let Some(record) = capture.record() {
-                    *record = sark_core::life::response::Record::Linked;
-                }
-                break 'segments body
-            }
-            Selection::Segmented(body) => break 'segments body,
-                };
-                break 'content content;
-            };
-            match body {
-    o3::buffer::segments::Shape::Empty => return Continuation::Inline(native),
-    o3::buffer::segments::Shape::One(owner) =>
-        Content::Left(sark_core::manifold::Bytes::Retained(owner.into_storage())),
-    o3::buffer::segments::Shape::Many(chain) => Content::Right(chain.into()),
-}
-        };
-        Continuation::External(
-            Output::stage(native, content.into()))
-    }
 }

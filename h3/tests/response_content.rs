@@ -16,7 +16,7 @@ use common::{
     },
 };
 use dope_quic::wire::{stream::Id, varint::VarInt};
-use sark_core::manifold::{stream::Boundary, task::response::Destination as _};
+use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection, Error,

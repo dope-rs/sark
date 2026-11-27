@@ -49,13 +49,16 @@ where
         self,
         app: A,
         watch: &'watch listener::Watch<'d>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<Root<'watch, 'w, 'd, ListenerId, DateId, A, E>, creation::Error>
+        driver: &mut driver::Local<'d>,
+    ) -> Result<
+        Root<'w, 'd, DateId, listener::Listener<'watch, 'w, 'd, ListenerId, A, E>>,
+        creation::Error,
+    >
     where
         A: handler::Application<
-                'd, ListenerId, Wire = E::Wire, Input = I,
+                'w, 'd, ListenerId, Wire = E::Wire, Input = I,
                 Egress = B, EgressTag = K, EgressMode = M,
-            > + handler::Runtime<'w, 'd, ListenerId>,
+            >,
     {
         let listener = self.listener.build(app, watch, driver)?;
         Ok(Root::new(listener, self.clock, self.date))

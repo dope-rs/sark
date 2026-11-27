@@ -1,4 +1,4 @@
-use o3::buffer::{resident, segments::Shape};
+use o3::buffer::segments::source::Sequence;
 use core::{hash, mem};
 use std::num;
 
@@ -26,7 +26,7 @@ pub enum Event<'d, S = Selected<rules::RetainRaw>, B = packed::Decoded, I: Ident
     },
     Data {
         message: Message<I>,
-        data: Shape<resident::Shared<'d>>,
+        data: Sequence<'d>,
     },
     PushPromise {
         message: Message<I>,
@@ -70,7 +70,7 @@ pub enum Event<'d, S = Selected<rules::RetainRaw>, B = packed::Decoded, I: Ident
     PushData {
         message: Message<I>,
         push_id: u64,
-        data: Shape<resident::Shared<'d>>,
+        data: Sequence<'d>,
     },
     GoAway {
         id: u64,

@@ -2,7 +2,7 @@ use data::raw::Payload as _;
 use dope::net::link::egress::data;
 use dope_test::alloc::Tracker;
 use o3::buffer::raw::Scatter as _;
-use sark_core::manifold::Bytes;
+use sark_core::manifold::Content;
 use sark_http::payload::compress::{Compression as _, Gzip, Output};
 
 #[global_allocator]
@@ -21,13 +21,13 @@ fn compressed_owner_returns() {
                 if let Output::Compressed(owner) = output {
                     let pointer = owner.as_ref().as_ptr();
                     let len = owner.len();
-                    let value = Bytes::Frozen(owner);
+                    let value: Content<'_> = Content::Frozen(owner);
                     assert_eq!(value.len(), len);
                     assert_eq!(value.charge().resident_bytes, Gzip::CAPACITY.get());
                     assert_eq!(value.charge().owners, 1);
-                    let cursor = value.cursor(data::Offset::ZERO);
-                    let cursor = cursor.expect("compressed data owns its cursor");
-                    let mut chunks = cursor;
+                    let mut position = Default::default();
+                    // SAFETY: the compressed output owns a complete nonempty gzip frame.
+                    let mut chunks = unsafe { value.resume(&mut position, data::Offset::ZERO) };
                     let mut view = chunks.take_bytes(len);
                     let first = view.next();
                     let first = first.expect("nonempty compressed frame has its first segment");
@@ -47,11 +47,11 @@ fn compressed_owner_returns() {
     let output = gzip.encode(&[b'x'; 256]);
     assert!(matches!(&output, Output::Compressed(_)));
     if let Output::Compressed(owner) = output {
-        let value = Bytes::Frozen(owner);
+        let value: Content<'_> = Content::Frozen(owner);
         drop(gzip);
-        let cursor = value.cursor(data::Offset::ZERO);
-        let cursor = cursor.expect("compressed data owns its cursor");
-        let mut chunks = cursor;
+        let mut position = Default::default();
+        // SAFETY: the compressed output owns a complete nonempty gzip frame.
+        let mut chunks = unsafe { value.resume(&mut position, data::Offset::ZERO) };
         let first = chunks.take_bytes(value.len()).next();
         let first = first.expect("nonempty compressed frame has its first segment");
         assert!(first.bytes().starts_with(&[0x1f, 0x8b]));

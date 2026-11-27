@@ -1,11 +1,11 @@
 use std::{collections, mem};
 
-use sark_core::body::admit::Retention;
+use sark_core::body::{Codec, Intake};
 use sark_http::h1::chunk::{self, Boundary};
 
-use crate::wire::body::{Fragments, Payload, fixed, ingress, shape::Shape};
+use crate::wire::body::{Payload, fixed};
+use sark_core::body::ingress::{self, Ranges, Shape};
 
-/// The exact completed decoder, frozen until its source-bound frame is consumed.
 pub struct Borrowed<'frame> {
     source: &'frame Chunked,
 }
@@ -39,22 +39,10 @@ impl From<ingress::Error> for Decode {
     }
 }
 
-/// Per-connection chunk framing with borrowed one-shot ranges and owned
-/// cross-transport payload pages.
 pub struct Chunked {
     decoder: chunk::Framer,
-    limits: chunk::Limit,
     ranges: Vec<(u32, u32)>,
-    progress: Progress,
     boundary: Boundary,
-}
-
-#[derive(Clone, Copy)]
-enum Progress {
-    Idle,
-    Borrowed,
-    Streamed(Retention),
-    Complete,
 }
 
 #[derive(Clone, Copy)]
@@ -63,226 +51,190 @@ enum Flow {
     Streamed,
 }
 
+impl Default for Chunked {
+    fn default() -> Self { Self::new(Vec::new()) }
+}
+
 impl Chunked {
     pub(crate) fn new(ranges: Vec<(u32, u32)>) -> Self {
         Self {
             decoder: chunk::Framer::new(),
-            limits: chunk::Limit::with_body(0),
             ranges,
-            progress: Progress::Idle,
             boundary: Boundary::End,
         }
     }
-    pub(crate) fn decode<'frame, 'd, F: Fragments>(
-        &'frame mut self,
+
+    /// # Safety
+    /// Pages and ranges are disjoint fields of the same issuing request root.
+    pub unsafe fn decode<'ranges, 'pages, 'd, C: Codec<'d>>(
+        &'ranges mut self,
         input: crate::Input<'_>,
         head: usize,
         max: usize,
-        keep: Retention,
-        fragments: &mut F,
-        store: &'frame mut ingress::Ingress<'d>,
-    ) -> Result<Option<(usize, Payload<'frame, 'd>)>, Decode> {
-        if !matches!(self.progress, Progress::Idle) {
-            return Err(Decode::Framing);
-        }
+        limits: &chunk::Limit,
+        scan: &mut C::Scan,
+        pages: &'pages mut ingress::Ingress<'d, C::Buffer>,
+        ranges: &mut Ranges,
+    ) -> Result<Option<(usize, Payload<'ranges, 'pages, 'd, C>)>, Decode> {
         let Some(suffix) = input.as_slice().get(head..) else {
             return Err(Decode::Framing);
         };
-        self.limits = chunk::Limit::with_body(max);
+        self.decoder = chunk::Framer::new();
+        self.boundary = Boundary::End;
         self.ranges.clear();
-        let cap = max.min(crate::MAX_CHUNK_PAYLOAD_RANGES);
-        if let Retention::Retained = keep
-            && self.ranges.capacity() < cap
-        {
-            self.ranges
-                .try_reserve_exact(cap)
-                .map_err(Decode::Reserve)?;
+        if C::INTAKE == Intake::Retain {
+            let cap = max.min(crate::MAX_CHUNK_PAYLOAD_RANGES);
+            if self.ranges.capacity() < cap {
+                self.ranges.try_reserve_exact(cap).map_err(Decode::Reserve)?;
+            }
+            // SAFETY: decode has the original exclusive request-root pair.
+            unsafe { pages.start(ranges, Shape::Segmented); }
         }
-        store.start(keep, Shape::Segmented);
-        self.progress = Progress::Borrowed;
-        self.drive(input, suffix, keep, Flow::Borrowed, fragments, store)
+        // SAFETY: drive receives the same pair without changing either owner.
+        unsafe { self.drive::<C, true>(input, suffix, limits, scan, pages, ranges) }
     }
 
-    fn drive<'frame, 'd, F: Fragments>(
-        &'frame mut self,
+    unsafe fn drive<'ranges, 'pages, 'd, C: Codec<'d>, const FIRST: bool>(
+        &'ranges mut self,
         input: crate::Input<'_>,
         mut suffix: &[u8],
-        keep: Retention,
-        mut flow: Flow,
-        fragments: &mut F,
-        store: &'frame mut ingress::Ingress<'d>,
-    ) -> Result<Option<(usize, Payload<'frame, 'd>)>, Decode> {
+        limits: &chunk::Limit,
+        scan: &mut C::Scan,
+        pages: &'pages mut ingress::Ingress<'d, C::Buffer>,
+        ranges: &mut Ranges,
+    ) -> Result<Option<(usize, Payload<'ranges, 'pages, 'd, C>)>, Decode> {
         let req = input.as_slice();
-
-        let consumed = if !F::READ && keep == Retention::Discarded {
-            let before = self.decoder.wire_bytes();
-            let scanned = self
-                .decoder
-                .scan(suffix, &self.limits)
-                .map_err(Decode::Wire)?;
+        let mut flow = if FIRST { Flow::Borrowed } else { Flow::Streamed };
+        if C::INTAKE == Intake::Discard {
+            let scanned = match self.decoder.scan(suffix, limits) {
+                Ok(scanned) => scanned,
+                Err(error) => return Err(Decode::Wire(error)),
+            };
             if !scanned.is_complete() {
-                self.progress = Progress::Streamed(keep);
                 return Ok(None);
             }
-            req.len() - suffix.len() + (self.decoder.wire_bytes() - before)
-        } else {
-            loop {
-                let event = self
-                    .decoder
-                    .decode(suffix, &self.limits, usize::MAX)
-                    .map_err(Decode::Wire)?;
-                let used = match &event {
-                    chunk::Fragment::More(consumed) => *consumed,
-                    chunk::Fragment::Trailer(consumed)
-                    | chunk::Fragment::Data { consumed, .. }
-                    | chunk::Fragment::Complete { consumed, .. } => consumed.get(),
-                };
-                let Some(rest) = suffix.get(used..) else {
-                    return Err(Decode::Framing);
-                };
-                suffix = rest;
-                let end = req.len() - suffix.len();
-
-                match event {
-                    chunk::Fragment::More(_) | chunk::Fragment::Trailer(_) => {
-                        if matches!(flow, Flow::Borrowed) {
-                            self.promote(input, keep, store)?;
-                        }
-                        return Ok(None);
+            let end = req.len() - suffix.len() + scanned.into_slice().len();
+            return Ok(Some((end, Payload::Discarded(self.decoder.body_bytes()))));
+        }
+        let consumed = loop {
+            let event = match self.decoder.decode(suffix, limits, usize::MAX) {
+                Ok(event) => event,
+                Err(error) => return Err(Decode::Wire(error)),
+            };
+            let used = match &event {
+                chunk::Fragment::More(consumed) => *consumed,
+                chunk::Fragment::Trailer(consumed)
+                | chunk::Fragment::Data { consumed, .. }
+                | chunk::Fragment::Complete { consumed, .. } => consumed.get(),
+            };
+            let Some(rest) = suffix.get(used..) else {
+                return Err(Decode::Framing);
+            };
+            suffix = rest;
+            let end = req.len() - suffix.len();
+            match event {
+                chunk::Fragment::More(_) | chunk::Fragment::Trailer(_) => {
+                    if let Flow::Borrowed = flow {
+                        // SAFETY: promotion uses this drive's original pair.
+                        unsafe { self.promote::<C>(input, pages, ranges)?; }
                     }
-                    chunk::Fragment::Data {
-                        bytes: chunk,
-                        boundary,
-                        ..
-                    } => {
-                        if !chunk.is_empty() {
-                            if F::READ {
-                                fragments.push(chunk);
-                            } else if matches!(flow, Flow::Streamed) {
-                                store.push_segment(chunk, boundary)?;
-                            } else if self.ranges.len() == crate::MAX_CHUNK_PAYLOAD_RANGES {
-                                self.promote(input, keep, store)?;
-                                flow = Flow::Streamed;
-                                store.push_segment(chunk, boundary)?;
-                            } else {
-                                let start = end - chunk.len();
-                                self.push_range(start, end, boundary)?;
-                            }
-                        }
-                    }
-                    chunk::Fragment::Complete { .. } => break end,
+                    return Ok(None);
                 }
+                chunk::Fragment::Data { bytes, boundary, .. } => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    if C::INTAKE == Intake::Scan {
+                        C::scan(scan, bytes);
+                    } else if let Flow::Streamed = flow {
+                        // SAFETY: both storage fields belong to the current request.
+                        unsafe { pages.push_segment(ranges, bytes, boundary)?; }
+                    } else if self.ranges.len() == crate::MAX_CHUNK_PAYLOAD_RANGES {
+                        // SAFETY: promotion uses this drive's original pair.
+                        unsafe { self.promote::<C>(input, pages, ranges)?; }
+                        flow = Flow::Streamed;
+                        // SAFETY: both storage fields belong to the current request.
+                        unsafe { pages.push_segment(ranges, bytes, boundary)?; }
+                    } else {
+                        self.push_range(end - bytes.len(), end, boundary)?;
+                    }
+                }
+                chunk::Fragment::Complete { .. } => break end,
             }
         };
-        let body_len = self.decoder.body_bytes();
-        let body = match (flow, keep) {
-            (Flow::Borrowed, Retention::Retained) => {
-                self.progress = Progress::Complete;
-                Payload::Chunked(Borrowed { source: self })
-            }
-            (Flow::Borrowed, Retention::Discarded) => {
-                self.progress = Progress::Complete;
-                Payload::Discarded(body_len)
-            }
-            (Flow::Streamed, Retention::Retained) => {
-                let body = store.finish()?;
-                self.progress = Progress::Complete;
-                Payload::Streamed(body)
-            }
-            (Flow::Streamed, Retention::Discarded) => {
-                store.finish()?;
-                self.progress = Progress::Complete;
-                Payload::Discarded(body_len)
-            }
+        let payload = match (C::INTAKE, flow) {
+            (Intake::Retain, Flow::Borrowed) => Payload::Chunked(Borrowed { source: self }),
+            (Intake::Retain, Flow::Streamed) => {
+                // SAFETY: the resulting Finished borrows only pages.
+                Payload::Streamed(unsafe { pages.finish(ranges)? })
+            },
+            (Intake::Discard | Intake::Scan, _) => Payload::Discarded(self.decoder.body_bytes()),
         };
-        Ok(Some((consumed, body)))
+        Ok(Some((consumed, payload)))
     }
 
-    pub(crate) fn resume(
+    /// # Safety
+    /// Pages and ranges retain the association established by decode.
+    pub unsafe fn resume<'d, C: Codec<'d>>(
         &mut self,
         wire: &[u8],
-        fragments: &mut impl Fragments,
-        store: &mut ingress::Ingress<'_>,
+        limits: &chunk::Limit,
+        scan: &mut C::Scan,
+        pages: &mut ingress::Ingress<'d, C::Buffer>,
+        ranges: &mut Ranges,
     ) -> Result<Option<fixed::Complete>, Decode> {
-        let Progress::Streamed(keep) = self.progress else {
-            return Err(Decode::Framing);
-        };
-        let consumed = match self.drive(
-            crate::Input::Borrowed(wire),
-            wire,
-            keep,
-            Flow::Streamed,
-            fragments,
-            store,
-        )? {
-            Some((consumed, _)) => consumed,
-            None => return Ok(None),
-        };
-        Ok(Some(fixed::Complete {
-            consumed,
-            body_len: self.decoder.body_bytes(),
-        }))
+        // SAFETY: the caller preserves the same pending root between turns.
+        let frame = unsafe { self.drive::<C, false>(
+            crate::Input::Borrowed(wire), wire, limits, scan, pages, ranges,
+        )? };
+        match frame {
+            Some((consumed, _)) => Ok(Some(fixed::Complete {
+                consumed, body_len: self.decoder.body_bytes(),
+            })),
+            None => Ok(None),
+        }
     }
 
-    fn promote(
+    unsafe fn promote<'d, C: Codec<'d>>(
         &mut self,
         input: crate::Input<'_>,
-        keep: Retention,
-        store: &mut ingress::Ingress<'_>,
+        pages: &mut ingress::Ingress<'d, C::Buffer>,
+        ranges: &mut Ranges,
     ) -> Result<(), Decode> {
-        if let Retention::Retained = keep {
+        if C::INTAKE == Intake::Retain {
             let req = input.as_slice();
             let count = self.ranges.len();
             for (index, &(start, end)) in self.ranges.iter().enumerate() {
-                // SAFETY: decode clears ranges before Borrowed drive records
-                // Framer fragments from this same immutable input. Only that
-                // drive calls promote before returning; Streamed resume cannot.
+                // These ranges came from Framer fragments of this same input.
+                // Only the first drive calls promote before returning.
                 let part = unsafe { req.get_unchecked(start as usize..end as usize) };
-                let boundary = if index + 1 == count {
-                    self.boundary
-                } else {
-                    Boundary::End
-                };
-                store.push_segment(part, boundary)?;
+                let boundary = if index + 1 == count { self.boundary } else { Boundary::End };
+                // SAFETY: this is the issuing root's original pair.
+                unsafe { pages.push_segment(ranges, part, boundary)?; }
             }
             self.ranges.clear();
         }
-        self.progress = Progress::Streamed(keep);
         Ok(())
     }
 
     fn push_range(&mut self, start: usize, end: usize, boundary: Boundary) -> Result<(), Decode> {
-        let max = u32::MAX as usize;
-        if start > max || end > max {
-            return Err(Decode::Range {
-                start,
-                end,
-                maximum: max,
-            });
+        let maximum = u32::MAX as usize;
+        if start > maximum || end > maximum {
+            return Err(Decode::Range { start, end, maximum });
         }
         let start = start as u32;
         let end = end as u32;
-        if let Some(last) = self.ranges.last_mut()
-            && last.1 == start
-        {
+        if let Some(last) = self.ranges.last_mut() && last.1 == start {
             last.1 = end;
-            self.boundary = boundary;
-            return Ok(());
+        } else {
+            self.ranges.push((start, end));
         }
-        self.ranges.push((start, end));
         self.boundary = boundary;
         Ok(())
-    }
-
-    pub(crate) fn take_ranges(&mut self) -> Vec<(u32, u32)> {
-        self.ranges.clear();
-        mem::take(&mut self.ranges)
     }
 }
 
 const _: () = {
     assert!(mem::size_of::<Flow>() == 1);
-    assert!(mem::size_of::<(usize, Payload<'static, 'static>)>() == 3 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Progress>() == 1);
     assert!(mem::size_of::<Borrowed<'static>>() == mem::size_of::<usize>());
 };

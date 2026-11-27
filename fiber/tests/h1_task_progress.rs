@@ -22,8 +22,8 @@ use dope::core::driver::settings::errors::Claim;
 use dope::core::driver::storage::With;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::domain;
-use dope::runtime::executor::session;
-use dope::runtime::topology;
+use dope::core::executor::session;
+use dope::core::topology;
 use dope_test::{
     harness::{peer::Error as PeerError, server::Pair},
     reclaim,
@@ -245,7 +245,7 @@ fn timer_floor_covers_all() {
                                 .map_err(topology::Failure::Install)?
                             })
                         },
-                        server::reporting(&mut reports),
+                        &mut reports,
                         |result| {
                             let result = result.map_err(topology::RunError::from);
                             result

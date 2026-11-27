@@ -25,6 +25,8 @@ pub struct Bank {
 }
 
 impl Bank {
+    pub const fn limits(&self) -> &config::Limits { &self.limits }
+
     pub fn try_new(cap: num::NonZero<u32>, limits: config::Limits) -> Result<Self, alloc::Error> {
         let domain = index::Domain::from(Count::new(limits.calls.get()));
         let mut first = None;

@@ -1,5 +1,5 @@
 //! Carrier-generic duplex input ownership and terminal ordering.
-use o3::buffer::{resident, segments::Shape};
+use o3::buffer::segments::Source;
 
 use crate::{
     duplex::{self, machine},
@@ -13,10 +13,12 @@ pub trait Buf<'d> {
     type Input;
     type Error;
     type Receipt;
-
     fn state(&self) -> Buffer;
 
-    fn push(&mut self, input: Self::Input) -> Result<(), Rejected<Self::Input, Self::Error>>;
+    fn push(
+        &mut self,
+        input: Self::Input,
+    ) -> Result<(), Rejected<Self::Input, Self::Error>>;
 
     fn take(&mut self) -> Take<'d, Self::Receipt>;
 }
@@ -33,7 +35,7 @@ pub enum Buffer {
 pub enum Take<'d, R> {
     Empty,
     Item {
-        input: Shape<resident::Shared<'d>>,
+        input: Source<'d>,
         receipt: R,
     },
 }
@@ -120,7 +122,7 @@ where
         self.buffer
     }
 
-    pub const fn status(&self) -> Status {
+    pub fn status(&self) -> Status {
         match (self.phase, self.raw.progress()) {
             (Phase::Open, machine::Progress::Idle | machine::Progress::Turn) => Status::Open,
             (Phase::Finished | Phase::Closed, _) | (Phase::Open, machine::Progress::Finished) => {

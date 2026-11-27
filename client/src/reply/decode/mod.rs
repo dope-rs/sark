@@ -1,5 +1,8 @@
 use dope::core::driver::schedule::clock::Check;
-use o3::{base::cell::region, buffer::resident};
+use o3::{
+    base::cell::region,
+    buffer::{raw::Chunks as _, resident},
+};
 use sark_http::{
     h1::head::response::Coding,
     payload::compress::inflate::{self, Checked},
@@ -65,10 +68,12 @@ impl<'d> Decoder<'d> {
         };
         match decoded {
             Ok(body) => {
-                response
-                    .body
-                    .replace_with(body)
-                    .map_err(|error| Checked::Work(crate::Error::Capacity(error)))?;
+                response.body.clear();
+                response.body.try_push(body).map_err(|rejected| {
+                    Checked::Work(crate::Error::Capacity(
+                        crate::capacity::Error::ResponseSegments(rejected.discard()),
+                    ))
+                })?;
                 response.coding = None;
             }
             Err(Checked::Work(error)) if self.policy == Policy::Strict => {

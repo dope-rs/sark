@@ -1,3 +1,4 @@
+use std::{ops::ControlFlow, task::Poll};
 pub mod common;
 
 use std::num::NonZero;
@@ -19,7 +20,7 @@ use o3::{
 use sark_json::{
     Error,
     parsing::{self, Decode, Request},
-    segment::{Decoder, Progress},
+    segment::{Decoder},
     writing::TryEncode,
 };
 
@@ -58,13 +59,13 @@ fn ignored_value_grammar() {
 #[test]
 fn string_rejection_does_not_allocate() {
     for input in NON_STRING_FIELDS {
-        let mut decoder = Decoder::<OwnedItem>::from_scoped(vec![resident::Shared::from(input)])
+        let mut decoder = Decoder::<OwnedItem>::new(vec![resident::Shared::from(input)])
             .expect("decoder");
         let error = Tracker::fail_after(0, || {
             loop {
-                match decoder.poll(NonZero::<usize>::MIN) {
-                    Progress::Pending => {}
-                    Progress::Failed(error) => break error,
+                match decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())) {
+                    Poll::Pending => {}
+                    Poll::Ready(Err(error)) => break error,
                     _ => panic!("invalid text"),
                 }
             }
@@ -116,16 +117,16 @@ fn optional_presence() {
         let mut decoder =
             Decoder::<Optional>::new(input.try_segments().expect("segments")).expect("decoder");
         assert!(matches!(
-            decoder.poll(NonZero::<usize>::MAX),
-            Progress::Ready(Optional { value }) if value == expected
+            decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())),
+            Poll::Ready(Ok(ControlFlow::Break(((), Optional { value })))) if value == expected
         ));
     }
     let mut decoder =
-        Decoder::<NullableText>::from_scoped(vec![resident::Shared::from(NULL_TEXT_DUPLICATE)])
+        Decoder::<NullableText>::new(vec![resident::Shared::from(NULL_TEXT_DUPLICATE)])
             .expect("nullable decoder");
     assert!(matches!(
-        Tracker::fail_after(0, || decoder.poll(NonZero::<usize>::MAX)),
-        Progress::Ready(NullableText { name: None }),
+        Tracker::fail_after(0, || decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(()))),
+        Poll::Ready(Ok(ControlFlow::Break(((), NullableText { name: None })))),
     ));
 }
 
@@ -176,9 +177,9 @@ fn raw_sequence() {
     let input = RAW_SEQUENCE.try_segments().expect("raw sequence owners");
     let mut decoder = Decoder::<RawSequence>::new(input).expect("raw decoder");
     let decoded = loop {
-        let next = decoder.poll(NonZero::<usize>::MIN);
-        assert!(!matches!(next, Progress::NeedInput | Progress::Failed(_)));
-        if let Progress::Ready(value) = next {
+        let next = decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(()));
+        assert!(!matches!(next, Poll::Ready(Err(_))));
+        if let Poll::Ready(Ok(ControlFlow::Break(((), value)))) = next {
             break value;
         }
     };

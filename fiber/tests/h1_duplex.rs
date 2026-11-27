@@ -26,7 +26,7 @@ use dope::{
     core::{driver::life::{creation, domain as generation}, io::socket::Listener},
     manifold::app::receive::limits::Budget,
     manifold::network::wire::{self, domain},
-    runtime::{executor::{self, Build as _, session}, random::HashState, topology::lending},
+    core::{executor::{self, Build as _, session}, topology::lending}, runtime::{random::HashState},
     manifold::{network::listener as native, timing::interval::Interval},
 };
 use dope_fiber::task::storage::scope::Brand;
@@ -77,7 +77,7 @@ fn serve(
             let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
             let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
             let binding = prepared.binding(session.driver().driver_ref());
-            let router = ConnectDispatch::try_with_observer::<wire::Identity, _, _, _>(
+            let router = ConnectDispatch::try_with_observer::<wire::Identity, _, _, _, _>(
                 brand, &state,
                 Config::new(server::MAX_CONNECTIONS).with_budget(Budget::new(Bound::new(4096), 0)),
                 stacks::Probe(&events, &audit, |cause: &dyn std::fmt::Debug| {
@@ -113,7 +113,7 @@ fn serve(
             }).expect("runtime");
             assert!(watch.error().is_none(), "listener accept");
         })),
-        |event| reports.push(event),
+        &mut reports,
     );
     result.as_ref().map_err(|error| error.cause()).expect("server");
     assert!(
@@ -337,7 +337,7 @@ fn tls_finish_after_switch() {
                         Config::new(server::MAX_CONNECTIONS)
                             .with_budget(Budget::new(Bound::new(4096), 0)),
                         &mut attempt, &mut teardown, &mut completion,
-                        |event| reports.push(event),
+                        &mut reports,
                     );
                     let result = result.expect("TLS duplex server");
                     server::completed(&result);
@@ -402,7 +402,7 @@ fn drain_stops_input() {
                     Config::new(server::MAX_CONNECTIONS)
                         .with_budget(Budget::new(Bound::new(4096), 0)),
                     &mut attempt, &mut teardown, &mut completion,
-                    |event| reports.push(event),
+                    &mut reports,
                 );
                 let result = result.expect("draining duplex server");
                 server::completed(&result);
@@ -552,7 +552,7 @@ fn runs_scoped_duplex() {
                                 }
                             }
                         }),
-                        |event| reports.push(event),
+                        &mut reports,
                     );
                     result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
                     assert!(reports.events().expect("reclaimed resources").is_empty(), "server retirement: {reports:?}");

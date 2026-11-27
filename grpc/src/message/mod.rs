@@ -1,61 +1,19 @@
 use std::mem;
 
-use o3::{
-    buffer,
-    buffer::{pool, pool::owners, resident, segments, storage},
-    mem::rc,
+use o3::buffer::{
+    pool, pool::owners, segments::{self, Source, source}, write::consume,
 };
 use prost::bytes::Buf;
-use sark_core::{life::session, manifold::stream};
+use sark_core::manifold::stream;
 
 use crate::Reason;
 
 mod deframer;
-pub mod input;
-mod view;
 
 pub use deframer::Deframer;
-pub use view::View;
 
 /// Number of wire bytes preceding every gRPC message payload.
 pub const HEADER_LEN: usize = 5;
-
-#[repr(transparent)]
-pub struct Payload<C: buffer::raw::Segment = storage::Shared> {
-    segments: segments::Chain<C>,
-}
-
-impl<C: buffer::raw::Segment> Payload<C> {
-    pub fn len(&self) -> usize {
-        self.segments.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.segments.is_empty()
-    }
-
-    pub fn count(&self) -> segments::Count {
-        self.segments.count()
-    }
-
-    pub fn contiguous(&self) -> Option<&[u8]> {
-        self.segments.contiguous()
-    }
-
-    pub fn segments(&self) -> segments::Iter<'_, C> {
-        self.segments.segments()
-    }
-
-    pub fn try_flatten(&self) -> Result<storage::Shared, storage::AllocError> {
-        self.segments.try_flatten()
-    }
-}
-
-impl<C: buffer::raw::Segment> From<segments::Chain<C>> for Payload<C> {
-    fn from(segments: segments::Chain<C>) -> Self {
-        Self { segments }
-    }
-}
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub struct Plain;
@@ -76,27 +34,19 @@ pub struct Wire {
     compression: Compression,
 }
 
-pub struct Frame<C: buffer::raw::Segment = storage::Shared, S = Plain> {
-    pub payload: Payload<C>,
+pub struct Frame<'d, S = Plain> {
+    pub payload: Source<'d>,
     state: S,
 }
 
-impl<C: buffer::raw::Segment> PartialEq for Frame<C, Plain> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cursor().is_equal(&mut other.cursor())
-    }
-}
-
-impl<C: buffer::raw::Segment> Eq for Frame<C, Plain> {}
-
-impl<C: buffer::raw::Segment> PartialEq for Frame<C, Wire> {
+impl<S: PartialEq> PartialEq for Frame<'_, S> {
     fn eq(&self, other: &Self) -> bool {
         self.state == other.state
             && Cursor::new(&self.payload).is_equal(&mut Cursor::new(&other.payload))
     }
 }
 
-impl<C: buffer::raw::Segment> Eq for Frame<C, Wire> {}
+impl<S: Eq> Eq for Frame<'_, S> {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -104,17 +54,15 @@ pub enum Error {
     MessageTooLarge { len: usize, max: usize },
     Incomplete,
     LengthOverflow { len: usize },
-    BodyLength { expected: usize, actual: usize },
-    Input(input::Error),
+    Input(consume::Error),
     Transfer(segments::Error),
-    Retain(rc::Error),
 }
 
 impl Error {
     pub(crate) fn code(&self) -> crate::Code {
         match self {
             Self::BadCompressionFlag(_) | Self::Incomplete => crate::Code::Internal,
-            Self::MessageTooLarge { .. } | Self::Retain(_) => crate::Code::ResourceExhausted,
+            Self::MessageTooLarge { .. } => crate::Code::ResourceExhausted,
             Self::Transfer(error) => match error {
                 segments::Error::SegmentCapacity(_)
                 | segments::Error::ChainCapacity(_)
@@ -125,15 +73,13 @@ impl Error {
                 | segments::Error::Resident(_)
                 | segments::Error::Boundary(_) => crate::Code::Internal,
             },
-            Self::LengthOverflow { .. } | Self::BodyLength { .. } | Self::Input(_) => {
-                crate::Code::Internal
-            }
+            Self::LengthOverflow { .. } | Self::Input(_) => crate::Code::Internal,
         }
     }
 }
 
-impl<C: buffer::raw::Segment> Frame<C, Wire> {
-    pub fn into_plain(self) -> Result<Frame<C>, crate::Status> {
+impl<'d> Frame<'d, Wire> {
+    pub fn into_plain(self) -> Result<Frame<'d>, crate::Status> {
         match self.state.compression {
             Compression::Plain => Ok(Frame {
                 payload: self.payload,
@@ -147,20 +93,13 @@ impl<C: buffer::raw::Segment> Frame<C, Wire> {
     }
 }
 
-impl<C: buffer::raw::Segment> Frame<C> {
-    pub fn from_payload(payload: Payload<C>) -> Self {
-        Self {
-            payload,
-            state: Plain,
-        }
+impl<'d> Frame<'d> {
+    pub fn from_payload(payload: Source<'d>) -> Self {
+        Self { payload, state: Plain }
     }
 
-    pub fn cursor(&self) -> Cursor<'_, C> {
+    pub fn cursor(&self) -> Cursor<'_, 'd> {
         Cursor::new(&self.payload)
-    }
-
-    pub fn view(&self) -> View<'_, C> {
-        View::new(&self.payload)
     }
 
     pub fn len(&self) -> usize {
@@ -170,9 +109,7 @@ impl<C: buffer::raw::Segment> Frame<C> {
     pub fn is_empty(&self) -> bool {
         self.payload.is_empty()
     }
-}
 
-impl Frame<storage::Shared, Plain> {
     pub fn try_header(mode: Compression, len: usize) -> Result<[u8; HEADER_LEN], Error> {
         if len > u32::MAX as usize {
             return Err(Error::LengthOverflow { len });
@@ -190,25 +127,12 @@ impl Frame<storage::Shared, Plain> {
     }
 }
 
-pub struct Cursor<'a, C: buffer::raw::Segment = storage::Shared> {
-    segments: segments::Iter<'a, C>,
-    current: &'a [u8],
-    remaining: usize,
-}
+#[repr(transparent)]
+pub struct Cursor<'a, 'd>(source::Cursor<'a, 'd>);
 
-impl<'a, C: buffer::raw::Segment> Cursor<'a, C> {
-    pub fn new(payload: &'a Payload<C>) -> Self {
-        let mut segments = payload.segments();
-        let current = segments.next().map_or(&[][..], AsRef::as_ref);
-        Self {
-            segments,
-            current,
-            remaining: payload.len(),
-        }
-    }
-
-    fn next_segment(&mut self) {
-        self.current = self.segments.next().map_or(&[][..], AsRef::as_ref);
+impl<'a, 'd> Cursor<'a, 'd> {
+    pub fn new(payload: &'a Source<'d>) -> Self {
+        Self(payload.runs())
     }
 
     fn is_equal(&mut self, other: &mut Self) -> bool {
@@ -229,129 +153,95 @@ impl<'a, C: buffer::raw::Segment> Cursor<'a, C> {
     }
 }
 
-impl<C: buffer::raw::Segment> Buf for Cursor<'_, C> {
+impl Buf for Cursor<'_, '_> {
     fn remaining(&self) -> usize {
-        self.remaining
+        self.0.remaining()
     }
 
     fn chunk(&self) -> &[u8] {
-        self.current
+        self.0.chunk()
     }
 
-    fn advance(&mut self, mut cnt: usize) {
-        cnt = cnt.min(self.remaining);
-        self.remaining -= cnt;
-        while cnt != 0 {
-            let span = self.current.len();
-            if cnt < span {
-                self.current = &self.current[cnt..];
-                return;
-            }
-            cnt -= span;
-            self.next_segment();
-        }
+    fn advance(&mut self, count: usize) {
+        self.0.advance(count);
     }
 }
 
-pub(crate) struct DataChunk<
-    C: buffer::raw::Segment,
-    P = pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
-> {
-    data: Payload<C>,
+pub struct DataChunk<'d, P = ()> {
+    data: Source<'d>,
     permit: Option<P>,
 }
 
-impl<C: buffer::raw::Segment, P> DataChunk<C, P> {
-    pub(crate) fn new<D>(data: D) -> Self
-    where
-        C: session::Storage,
-        D: stream::Payload<C, Permit = P>,
-    {
-        let (segments, permit) = data.into_parts();
-        let mut chunk = Self {
-            data: Payload::from(segments),
-            permit: Some(permit),
-        };
+impl<'d> From<Source<'d>> for DataChunk<'d> {
+    fn from(data: Source<'d>) -> Self {
+        Self { data, permit: None }
+    }
+}
+
+impl<'d, P> DataChunk<'d, P> {
+    pub(crate) fn new<D: stream::Payload<'d, Permit = P>>(data: D) -> Self {
+        let (data, permit) = data.into_parts();
+        let mut chunk = Self { data, permit: Some(permit) };
         chunk.release();
         chunk
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.data.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
-    fn release(&mut self) {
-        if !self.data.is_empty() {
-            return;
+    fn try_copy(&mut self, mut output: &mut [u8]) -> Result<(), consume::Error> {
+        let prefix = self.data.prefix::<0>(output.len())?;
+        let source: &Source<'d> = prefix.as_ref();
+        for bytes in source.segments() {
+            if output.is_empty() {
+                break;
+            }
+            let len = output.len().min(bytes.len());
+            let (target, rest) = output.split_at_mut(len);
+            target.copy_from_slice(&bytes[..len]);
+            output = rest;
         }
-        self.permit = None;
+        prefix.discard::<true>();
+        self.release();
+        Ok(())
+    }
+
+    fn try_move(
+        &mut self,
+        len: usize,
+        target: &mut Source<'d>,
+        pool: &source::Pool<'d>,
+    ) -> Result<(), segments::Error> {
+        let result = pool.try_move(&mut self.data, target, len);
+        self.release();
+        result
+    }
+
+    fn release(&mut self) {
+        if self.data.is_empty() {
+            self.permit = None;
+        }
     }
 }
 
 const _: () = assert!(mem::size_of::<Error>() == mem::size_of::<segments::Error>());
+const _: () = assert!(
+    mem::size_of::<Frame<'static>>() == mem::size_of::<Source<'static>>()
+        && mem::align_of::<Frame<'static>>() == mem::align_of::<Source<'static>>()
+        && mem::size_of::<Frame<'static, Wire>>()
+            <= mem::size_of::<Source<'static>>() + mem::align_of::<Source<'static>>()
+);
 const _: () = {
-    assert!(
-        mem::size_of::<Option<storage::Shared>>() == mem::size_of::<storage::Shared>()
-            && mem::size_of::<Option<resident::Shared<'static>>>()
-                == mem::size_of::<resident::Shared<'static>>()
-            && mem::size_of::<Payload<storage::Shared>>()
-                == mem::size_of::<segments::Chain<storage::Shared>>()
-            && mem::align_of::<Payload<storage::Shared>>()
-                == mem::align_of::<segments::Chain<storage::Shared>>()
-    );
+    type Permit = pool::Span<owners::Plain<pool::Width<1>>, pool::Owned, pool::Frozen>;
+    assert!(mem::size_of::<DataChunk<'static, Permit>>()
+        == mem::size_of::<(Source<'static>, Permit)>());
+    assert!(mem::align_of::<DataChunk<'static, Permit>>()
+        == mem::align_of::<(Source<'static>, Permit)>());
+    assert!(mem::size_of::<Cursor<'static, 'static>>()
+        == mem::size_of::<source::Cursor<'static, 'static>>());
 };
-const _: () = assert!(
-    mem::size_of::<Frame<storage::Shared>>() == mem::size_of::<Payload<storage::Shared>>()
-        && mem::align_of::<Frame<storage::Shared>>() == mem::align_of::<Payload<storage::Shared>>()
-        && mem::size_of::<Frame<resident::Shared<'static>>>()
-            == mem::size_of::<Frame<storage::Shared>>()
-        && mem::size_of::<Frame<storage::Shared, Wire>>()
-            <= mem::size_of::<Payload<storage::Shared>>()
-                + mem::align_of::<Payload<storage::Shared>>()
-);
-const _: () = assert!(
-    mem::size_of::<
-        DataChunk<
-            storage::Shared,
-            pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
-        >,
-    >() == mem::size_of::<(
-        Payload<storage::Shared>,
-        pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>
-    )>() && mem::align_of::<
-        DataChunk<
-            storage::Shared,
-            pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
-        >,
-    >() == mem::align_of::<(
-        Payload<storage::Shared>,
-        pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>
-    )>()
-);
-const _: () = assert!(
-    mem::size_of::<
-        DataChunk<
-            resident::Shared<'static>,
-            pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
-        >,
-    >() == mem::size_of::<
-        DataChunk<
-            storage::Shared,
-            pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
-        >,
-    >() && mem::align_of::<
-        DataChunk<
-            resident::Shared<'static>,
-            pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
-        >,
-    >() == mem::align_of::<
-        DataChunk<
-            storage::Shared,
-            pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
-        >,
-    >()
-);

@@ -10,11 +10,7 @@ use dope::{
         settings::{self, claim::Needs},
         storage,
     },
-    runtime::{
-        control,
-        executor::{Executor, session},
-        shutdown,
-    },
+    core::{control, executor::{Executor, session}}, runtime::{shutdown},
 };
 use dope_quic::{
     config,

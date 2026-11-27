@@ -1,14 +1,14 @@
 pub mod common;
 
-use std::{cell::Cell, convert::Infallible, mem, rc::Rc};
+use sark_grpc::server::{Bank, runtime::run::Application};
 
-use common::{
-    codec::Bytes,
-    grpc::{
-        State,
+use common::grpc::settings::Error as ServeError;
+
+use std::{cell::Cell, rc::Rc};
+
+use common::grpc::{
         call::{contexts::*, egress::reply::Reply},
         settings::Settings,
-    },
 };
 use dope_test::harness::{
     server::Pair,
@@ -19,7 +19,6 @@ use sark_grpc::{
     Code,
     server::{
         config::Limits,
-        service::handler::modes::{Streaming, Unary},
     },
 };
 
@@ -29,16 +28,17 @@ fn empty_unary_status() {
     let settings = Settings::new(pair.addr(), Limits::default());
     pair.run(
         move |context, listener| {
-            let retired = settings
-                .try_serve_on(
-                    Unary::new(NoMessage, Bytes),
-                    context,
-                    listener,
-                    |cause| panic!("{cause:?}"),
-                )
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_serve_on(
+                Application::new(NoMessage, &bank),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("server bank");
             assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
-            Ok::<_, Infallible>(())
+            Ok::<_, ServeError>(())
         },
         |address| {
             let reply = Reply::try_exchange(address, b"/test/empty", &[b"request"], true)
@@ -67,27 +67,25 @@ fn owned_state() {
     pair.run(
         move |context, listener| {
             let observed = Rc::new(Cell::new(None));
-            let route = Unary::<_, Owner>::new(Echo, Bytes);
-            assert_eq!(mem::size_of_val(&route), 0);
-            let state = State::new(
-                route,
-                Owner {
-                    calls: 0,
-                    report: Rc::clone(&observed),
-                },
-            );
-            assert_eq!(mem::size_of_val(&state), mem::size_of::<Owner>());
-            let retired = settings
-                .try_serve_on(state, context, listener,
-                    |cause| panic!("{cause:?}"),
-                )
+            let state = Echo(Owner {
+                calls: 0,
+                report: Rc::clone(&observed),
+            });
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_serve_on(
+                Application::new(state, &bank),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("server bank");
             assert!(
                 retired.is_empty(),
                 "unexpected server retirement: {retired:?}"
             );
             assert_eq!(observed.take(), Some(1));
-            Ok::<_, Infallible>(())
+            Ok::<_, ServeError>(())
         },
         |address| {
             let reply = Reply::try_exchange(address, b"/use.case/echo", &[b"proof"], true)
@@ -106,26 +104,25 @@ fn owned_stream() {
     pair.run(
         move |context, listener| {
             let observed = Rc::new(Cell::new(None));
-            let route = Streaming::<_, Owner>::new(First, Bytes);
-            assert_eq!(mem::size_of_val(&route), 0);
-            let state = State::new(
-                route,
-                Owner {
-                    calls: 0,
-                    report: Rc::clone(&observed),
-                },
-            );
-            let retired = settings
-                .try_serve_on(state, context, listener,
-                    |cause| panic!("{cause:?}"),
-                )
+            let state = First(Owner {
+                calls: 0,
+                report: Rc::clone(&observed),
+            });
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_serve_on(
+                Application::new(state, &bank),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("server bank");
             assert!(
                 retired.is_empty(),
                 "unexpected server retirement: {retired:?}"
             );
             assert_eq!(observed.take(), Some(1));
-            Ok::<_, Infallible>(())
+            Ok::<_, ServeError>(())
         },
         |address| {
             let reply = Reply::try_exchange(address, b"/use.case/stream", &[b"one", b"two"], true)
@@ -146,13 +143,14 @@ fn lazy_decode() {
             let events = Gate::new();
             let decoded = events.clone();
             let mut sizes = Cell::new(Vec::new());
-            let retired = settings
-                .try_serve_on(
-                    Streaming::new(FirstOnly(&sizes), Count { decoded }),
-                    context,
-                    listener,
-                    |cause| panic!("{cause:?}"),
-                )
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_serve_on(
+                Application::new(FirstOnly(&sizes, Count { decoded }), &bank),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("server bank");
             assert!(
                 retired.is_empty(),
@@ -160,7 +158,7 @@ fn lazy_decode() {
             );
             assert_eq!(events.hits(), 1);
             assert_eq!(sizes.get_mut().as_slice(), &[(0, Some(2))]);
-            Ok::<_, Infallible>(())
+            Ok::<_, ServeError>(())
         },
         |address| {
             let reply = Reply::try_exchange(address, b"/use.case/lazy", &[b"one", b"two"], true)
@@ -180,20 +178,21 @@ fn decode_error() {
         move |context, listener| {
             let events = Gate::new();
             let decoded = events.clone();
-            let retired = settings
-                .try_serve_on(
-                    Streaming::new(All, Count { decoded }),
-                    context,
-                    listener,
-                    |cause| panic!("{cause:?}"),
-                )
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_serve_on(
+                Application::new(All(Count { decoded }), &bank),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("server bank");
             assert!(
                 retired.is_empty(),
                 "unexpected server retirement: {retired:?}"
             );
             assert_eq!(events.hits(), 2);
-            Ok::<_, Infallible>(())
+            Ok::<_, ServeError>(())
         },
         |address| {
             let reply =

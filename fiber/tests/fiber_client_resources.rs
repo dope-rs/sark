@@ -2,7 +2,7 @@ pub mod common;
 
 use std::{mem, net::SocketAddr, time};
 
-use common::client::{assert_shutdown};
+use common::client::{Shutdown};
 use common::client::runtime::{origins, pools};
 use dope::core::driver;
 use dope::core::driver::life::creation::Attempt;
@@ -13,8 +13,8 @@ use dope::core::driver::storage::Exhausted;
 use dope::core::io::Reclaimed;
 use dope::manifold::app::creation;
 use dope::manifold::timing::Balanced;
-use dope::runtime::executor;
-use dope::runtime::executor::session;
+use dope::core::executor;
+use dope::core::executor::session;
 use dope_test::{alloc::Tracker, scope::{Driver, Run}};
 use driver::settings::claim::Needs;
 use o3::buffer::pool::LayoutError;
@@ -57,7 +57,7 @@ fn retains_provider_state() {
     use dope::manifold::network::listener::config;
     use dope::net::tcp::Tcp;
     use dope::manifold::network::wire::{Identity, domain};
-    use dope::runtime::topology::lending;
+    use dope::core::topology::lending;
     use dope_fiber::task::storage::scope::Brand;
     use dope_test::harness::server::Pair;
     use sark_core::manifold::stream::Boundary;
@@ -211,7 +211,7 @@ fn retains_provider_state() {
                                             )),
                                         )), ()),
                                     };
-                                    let router = match App::try_multiplexed::<_, 2, Identity, KeyTag<3>, _>(
+                                    let router = match App::try_h2::<_, 2, Identity, KeyTag<3>>(
                                         h2_brand, state, config, h2.binding(session.driver().driver_ref()),
                                     ) {
                                         Ok(router) => router,
@@ -419,7 +419,7 @@ fn fixed_host_is_borrowed() {
             assert_eq!(host, "Example.TEST:8080");
             assert_eq!(alloc, (0, 0));
         },
-        assert_shutdown,
+        &mut Shutdown,
         |cause| panic!("{cause:?}"),
     )
     .expect("fixed application shutdown");
@@ -437,7 +437,7 @@ fn host_borrows_authority() {
                 assert_eq!(host, "[2001:DB8::1]:8080");
                 assert_eq!(alloc, (0, 0));
             },
-            assert_shutdown,
+            &mut Shutdown,
             |cause| panic!("{cause:?}"),
         )
         .expect("on-demand application shutdown");

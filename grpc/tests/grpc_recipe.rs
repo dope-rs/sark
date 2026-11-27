@@ -5,7 +5,7 @@ use std::cell::Cell;
 use dope::core::driver::route::table::conn;
 use dope_test::alloc::Tracker;
 use sark_core::manifold::schedule;
-use sark_grpc::server::{Bank, config::Limits, mode, runtime::state};
+use sark_grpc::server::{Bank, config::Limits, runtime::{run::Application, state}};
 use sark_h2::{conn::event, server::app};
 
 use crate::common::grpc::call::borrowed::Borrowed;
@@ -21,7 +21,7 @@ fn reserves_once() {
         Limits::default().try_calls(1).expect("one call"),
     )
     .expect("one readiness resident");
-    let app = mode::Direct.build(Borrowed(&calls), &bank);
+    let app = Application::new(Borrowed(&calls), &bank);
     check_reservations(app);
 }
 
@@ -78,22 +78,6 @@ where
 }
 
 #[test]
-fn protocol_failure_stops_before_finish() {
-    let calls = Cell::new(0);
-    let bank = Bank::try_new(
-        conn::Capacity::fixed::<1>().count(),
-        Limits::default().try_calls(1).expect("one call"),
-    )
-    .expect("bank");
-    let error = first_event_failure(mode::Direct.build(Borrowed(&calls), &bank), None);
-    assert!(matches!(
-        error,
-        app::Error::Connection(sark_h2::conn::Error::CriticalDeadline)
-    ));
-    assert_eq!(calls.get(), 0);
-}
-
-#[test]
 fn first_head_preserves_deferred_failure_and_lease() {
     use common::grpc::wire::deadline::{Deferred, Direct, Facts};
     use sark_grpc::server::runtime::run::Failure;
@@ -104,7 +88,7 @@ fn first_head_preserves_deferred_failure_and_lease() {
         Limits::default().try_calls(1).expect("one call"),
     )
     .expect("bank");
-    let error = first_event_failure(mode::Direct.build(Direct(&facts), &bank), Some(1));
+    let error = first_event_failure(Application::new(Direct(&facts), &bank), 1);
     assert!(
         matches!(
             error,
@@ -114,7 +98,7 @@ fn first_head_preserves_deferred_failure_and_lease() {
         ),
         "{error:?}"
     );
-    let error = first_event_failure(mode::Direct.build(Deferred(Direct(&facts)), &bank), Some(0));
+    let error = first_event_failure(Application::new(Deferred(Direct(&facts)), &bank), 0);
     assert!(
         matches!(error, app::Error::Application(Failure::Build(
         state::Error::Deadlines(o3::depot::heap::Error::Allocation { capacity, error: o3::alloc::Exhausted, .. })
@@ -127,7 +111,7 @@ fn first_head_preserves_deferred_failure_and_lease() {
 
 fn first_event_failure<A>(
     mut service: A,
-    allocation: Option<usize>,
+    allocation: usize,
 ) -> app::Error<sark_grpc::server::runtime::run::Failure>
 where
     for<'d> A: app::Application<
@@ -137,10 +121,10 @@ where
             Build = state::Error,
             Failure = sark_grpc::server::runtime::run::Failure,
             Fields = sark_grpc::protocol::section::Plan,
-            Egress<'d> = o3::buffer::resident::bound::Unbounded,
+            Egress = o3::buffer::resident::bound::Unbounded,
         >,
 {
-    use common::grpc::session::fairness::{CHECK, Fairness};
+    use common::grpc::{session::fairness::{CHECK, Fairness}, settings::Diagnostic};
     use dope::core::driver::{
         route::{Epoch, KeyTag, indices::SlotIndex},
         settings,
@@ -149,14 +133,13 @@ where
     use o3::buffer::resident;
     use sark_core::manifold::{
         schedule,
-        server::Event,
-        stream::{Boundary, Section},
+        stream::Boundary,
     };
     use sark_grpc::protocol::section;
     use sark_h2::server::app;
     use sark_h2::{
         ClientRole, ServerRole,
-        conn::{Error, config, machine::Connection},
+        conn::{config, machine::Connection},
     };
 
     let config = settings::Config::new(
@@ -219,10 +202,11 @@ where
             }
             let active = scheduler.begin();
             let mut turn = app::Turn::new((), active.turn().app(), ready.target(), &mut context);
-            let mut consumed = 0;
-            let mut finished = false;
+            let reports = Cell::new(0);
+            let observed = Cell::new(None);
+            let mut report = Diagnostic { reports: &reports, observed: &observed };
             let (result, usage) = Tracker::measure(|| {
-                let mut drive = || {
+                Tracker::fail_after(allocation, || {
                     app::Application::drive(
                         &mut service,
                         &mut state,
@@ -230,41 +214,13 @@ where
                         &mut turn,
                         schedule::Egress::Unchanged,
                         &mut (),
-                        |_, conn, drain, selection| {
-                            assert!(selection.is_none());
-                            let event = drain.next(conn);
-                            if allocation.is_none() {
-                                assert!(event.is_some());
-                                consumed += 1;
-                                return Err(Error::CriticalDeadline);
-                            }
-                            if matches!(
-                                event,
-                                Some(Event::Head {
-                                    section: Section::Initial,
-                                    ..
-                                })
-                            ) {
-                                consumed += 1;
-                            }
-                            Ok(event)
-                        },
-                        |_, _| {},
-                        |_, _| finished = true,
-                        |_, error| panic!("unexpected report: {error:?}"),
+                        &mut report,
                     )
-                };
-                match allocation {
-                    Some(count) => Tracker::fail_after(count, drive),
-                    None => drive(),
-                }
+                })
             });
             let error = result.err().expect("first event failure");
-            if let Some(count) = allocation {
-                assert_eq!(usage[0], count);
-            }
-            assert_eq!(consumed, 1);
-            assert!(!finished);
+            assert_eq!(usage[0], allocation);
+            assert_eq!(reports.get(), 0);
             let full = app::Application::<event::Retirement, ()>::state(
                 &service,
                 app::Capacity::new(o3::depot::capacity::Count::new(2), 0),

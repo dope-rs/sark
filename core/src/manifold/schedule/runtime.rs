@@ -1,25 +1,26 @@
 use std::{cell, marker, ops};
 
-use o3::{alloc, depot::capacity};
+use o3::{
+    alloc,
+    depot::{array::Index, capacity},
+};
 
 use crate::manifold::{
     self,
     schedule::{
-        Activation, Block, CONNECTION_WAIT, CONTROL_CONNECTION_WAIT, CONTROL_EGRESS_WAIT,
-        CONTROL_READY, CONTROL_STREAM_WAIT, DATA_READY, Driver, InsertResult, Occupied,
-        Records, Report, STREAM_WAIT, Vacant, Wake,
-        drive::Drive, policy::Policy,
+        Activation, Block, InsertResult, LANES, Occupied, Records, Vacant, Wake, drive::Round,
+        policy::Policy,
     },
 };
 
 /// Bounded scheduling driver over one canonical resident queue domain.
-pub struct Runtime<K: manifold::raw::Key, T, B: Block> {
-    records: Records<K, T>,
-    policy: Policy,
+pub struct Runtime<K: manifold::raw::Key, T, B: Block, const N: usize = LANES> {
+    pub(super) records: Records<K, T, N>,
+    pub(super) policy: Policy,
     block: marker::PhantomData<cell::Cell<B>>,
 }
 
-impl<K: manifold::raw::Key, T, B: Block> Runtime<K, T, B> {
+impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
     pub fn try_bounded(cap: capacity::Count, limit: capacity::Count) -> Result<Self, alloc::Error> {
         Ok(Self {
             records: Records::try_new(cap, limit)?,
@@ -29,23 +30,50 @@ impl<K: manifold::raw::Key, T, B: Block> Runtime<K, T, B> {
     }
 
     pub fn has_runnable(&self) -> bool {
-        !self.records.slots.is_vacant(CONTROL_READY)
-            || (!self.policy.is_blocked() && !self.records.slots.is_vacant(DATA_READY))
+        !self.records.slots.is_vacant(Index::<N>::at::<0>())
+            || (!self.policy.is_blocked() && !self.records.slots.is_vacant(Index::<N>::at::<1>()))
     }
 
     /// Admits one resident owner and retains its exact queue membership.
-    pub fn entry(&mut self, stream: K) -> Option<Occupied<'_, K, T, B>> {
+    pub fn entry(&mut self, stream: K) -> Option<Occupied<'_, K, T, B, N>> {
         Some(Occupied::new(
             self.records.slots.entry(stream)?,
             &mut self.policy,
         ))
     }
 
-    pub fn vacant(&mut self, stream: K) -> Option<Vacant<'_, K, T, B>> {
+    pub fn entry_at_mut(&mut self, index: usize) -> Option<Occupied<'_, K, T, B, N>> {
+        Some(Occupied::new(
+            self.records.slots.entry_at_mut(index)?,
+            &mut self.policy,
+        ))
+    }
+
+    pub fn select(
+        &mut self,
+        stream: K,
+    ) -> Result<ops::ControlFlow<Occupied<'_, K, T, B, N>, Vacant<'_, K, T, B, N>>, super::Insert<K, ()>> {
+        let used = self.records.len();
+        let limit = self.records.limit.get();
+        match self.records.slots.select(stream) {
+            Ok(ops::ControlFlow::Break(slot)) => {
+                Ok(ops::ControlFlow::Break(Occupied::new(slot, &mut self.policy)))
+            }
+            Ok(ops::ControlFlow::Continue(slot)) => {
+                if used == limit {
+                    return Err(super::Insert::Full { stream, value: (), used, limit });
+                }
+                Ok(ops::ControlFlow::Continue(Vacant::new(slot, &mut self.policy)))
+            }
+            Err(error) => Err(super::Insert::from_direct(error, ())),
+        }
+    }
+
+    pub fn vacant(&mut self, stream: K) -> Option<Vacant<'_, K, T, B, N>> {
         if self.records.len() == self.records.limit.get() {
             return None;
         }
-        self.records.slots.vacant(stream).map(Vacant::new)
+        Some(Vacant::new(self.records.slots.vacant(stream)?, &mut self.policy))
     }
 
     pub fn try_insert(&mut self, stream: K, value: T, next: Activation<B>) -> InsertResult<K, T> {
@@ -55,9 +83,12 @@ impl<K: manifold::raw::Key, T, B: Block> Runtime<K, T, B> {
         Ok(())
     }
 
-    pub fn try_vacant(&mut self, stream: K) -> Result<Vacant<'_, K, T, B>, super::Insert<K, ()>> {
+    pub fn try_vacant(
+        &mut self,
+        stream: K,
+    ) -> Result<Vacant<'_, K, T, B, N>, super::Insert<K, ()>> {
         let (slot, ()) = self.records.try_vacant(stream, ())?;
-        Ok(Vacant::new(slot))
+        Ok(Vacant::new(slot, &mut self.policy))
     }
 
     pub fn wake(&mut self, wake: Wake<K>) -> usize {
@@ -65,17 +96,20 @@ impl<K: manifold::raw::Key, T, B: Block> Runtime<K, T, B> {
             Wake::Connection => {
                 self.records
                     .slots
-                    .move_all(CONTROL_CONNECTION_WAIT, CONTROL_READY)
-                    + self.records.slots.move_all(CONNECTION_WAIT, DATA_READY)
+                    .move_all(Index::<N>::at::<5>(), Index::<N>::at::<0>())
+                    + self
+                        .records
+                        .slots
+                        .move_all(Index::<N>::at::<2>(), Index::<N>::at::<1>())
             }
             Wake::Stream(stream) => {
-                let entry = match self.records.slots.entry(stream) {
+                let mut entry = match self.records.slots.entry(stream) {
                     Some(entry) => entry,
                     None => return 0,
                 };
                 let next = match entry.lane() {
-                    Some(lane) if lane == CONTROL_STREAM_WAIT => CONTROL_READY,
-                    Some(lane) if lane == STREAM_WAIT => DATA_READY,
+                    Some(lane) if lane == Index::<N>::at::<6>() => Index::<N>::at::<0>(),
+                    Some(lane) if lane == Index::<N>::at::<3>() => Index::<N>::at::<1>(),
                     _ => return 0,
                 };
                 entry.move_to_back(next);
@@ -87,7 +121,7 @@ impl<K: manifold::raw::Key, T, B: Block> Runtime<K, T, B> {
     pub fn wake_egress(&mut self) {
         self.records
             .slots
-            .move_all(CONTROL_EGRESS_WAIT, CONTROL_READY);
+            .move_all(Index::<N>::at::<4>(), Index::<N>::at::<0>());
         self.policy.release_data();
     }
 
@@ -96,38 +130,30 @@ impl<K: manifold::raw::Key, T, B: Block> Runtime<K, T, B> {
         self.policy.reset();
     }
 
-    pub fn drive<D>(&mut self, driver: &mut D) -> Report
-    where
-        D: Driver<T, Key = K, Block = B>,
-    {
-        Drive::new(&mut self.records.slots, &mut self.policy, driver).run::<false>()
+    pub fn round<const ONCE: bool>(&mut self) -> Round<'_, K, T, B, N, ONCE> {
+        Round::new(self)
     }
 
-    pub fn drive_round<D>(&mut self, driver: &mut D) -> Report
-    where
-        D: Driver<T, Key = K, Block = B>,
-    {
-        Drive::new(&mut self.records.slots, &mut self.policy, driver).run::<true>()
-    }
-
-    pub fn front_data(&mut self) -> Option<Occupied<'_, K, T, B>> {
+    pub fn front_data(&mut self) -> Option<Occupied<'_, K, T, B, N>> {
         if self.policy.is_blocked() {
             return None;
         }
-        Some(Occupied::new(self.records.slots.front(DATA_READY)?, &mut self.policy))
+        Some(Occupied::new(
+            self.records.slots.front(Index::<N>::at::<1>())?,
+            &mut self.policy,
+        ))
     }
-
 }
 
-impl<K: manifold::raw::Key, T, B: Block> ops::Deref for Runtime<K, T, B> {
-    type Target = Records<K, T>;
+impl<K: manifold::raw::Key, T, B: Block, const N: usize> ops::Deref for Runtime<K, T, B, N> {
+    type Target = Records<K, T, N>;
 
     fn deref(&self) -> &Self::Target {
         &self.records
     }
 }
 
-impl<K: manifold::raw::Key, T, B: Block> ops::DerefMut for Runtime<K, T, B> {
+impl<K: manifold::raw::Key, T, B: Block, const N: usize> ops::DerefMut for Runtime<K, T, B, N> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.records
     }

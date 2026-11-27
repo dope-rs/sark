@@ -1,3 +1,4 @@
+use std::{ops::ControlFlow, task::Poll};
 pub mod common;
 
 use std::num::NonZero;
@@ -15,7 +16,7 @@ use o3::buffer::storage::Shared;
 use sark_json::{
     Error,
     parsing::{self, Decode, Request},
-    segment::{Decoder, Progress},
+    segment::{Decoder},
 };
 
 #[test]
@@ -26,8 +27,8 @@ fn signed_fields() {
         let mut decoder =
             Decoder::<Signed>::new(input.try_segments().expect("segments")).expect("decoder");
         assert!(matches!(
-            decoder.poll(NonZero::<usize>::MAX),
-            Progress::Ready(value) if (value.price, value.quantity) == expected,
+            decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())),
+            Poll::Ready(Ok(ControlFlow::Break(((), value)))) if (value.price, value.quantity) == expected,
         ));
     }
     for input in SIGNED_INVALID {
@@ -38,9 +39,9 @@ fn signed_fields() {
         let mut decoder =
             Decoder::<Signed>::new(input.try_segments().expect("segments")).expect("decoder");
         let error = loop {
-            match decoder.poll(NonZero::<usize>::MAX) {
-                Progress::Pending => {}
-                Progress::Failed(error) => break error,
+            match decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())) {
+                Poll::Pending => {}
+                Poll::Ready(Err(error)) => break error,
                 _ => panic!("invalid signed value"),
             }
         };

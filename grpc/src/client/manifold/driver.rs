@@ -1,5 +1,5 @@
 use o3::base::Either;
-use std::ops::ControlFlow;
+use std::{num::NonZero, ops::ControlFlow};
 use bindings::endpoint::State;
 use buffer::pool;
 use dope::core::{Errno, driver};
@@ -7,7 +7,7 @@ use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::{Waits, clock};
 use dope::core::driver::schedule::app::Work;
 use dope::core::driver::schedule::ready::wake::table;
-use dope::core::io::socket;
+use dope::core::io::{socket, transfer};
 use dope::manifold::client::{app, attempt, close, conn, port};
 use dope::manifold::client::app::admit::Registered;
 use dope::manifold::client::app::connect::Full;
@@ -15,8 +15,7 @@ use dope::manifold::client::app::failure::Observed;
 use dope::manifold::client::app::request;
 use dope::manifold::client::session::app::drain::Ready;
 use dope::manifold::client::session::{codec, policy, response, turns};
-use dope::manifold::client::session::codec::mode;
-use dope::manifold::client::session::protocol::{Plain, Spec};
+use dope::manifold::client::session::protocol::Spec;
 use dope::manifold::service::bindings;
 use dope::manifold::network::connection::egress;
 use dope::manifold::client::open;
@@ -62,24 +61,72 @@ impl<'life, 'd: 'life, ID: Identity>
     type Connect = Full;
     type ConnState = ();
     type Failure = Observed;
-    type Mode = mode::Plain;
     type Receipt = ();
     type Requests = request::Enabled;
     type Response = response::Resume<Pending<'d>, Pending<'d>>;
-    type Send = Either<pool::Cursor, pair::Source<resident::Shared<'d>>>;
+    type Send = Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>;
 
     fn codec<'a>(owner: &'a Owner<'life, 'd, ID>) -> &'a Self::Codec {
         &owner.logic().codec
     }
+
+    fn decode<S>(
+        owner: &mut Owner<'life, 'd, ID>,
+        _: conn::Id<'d, ID>,
+        storage: &mut S,
+        _: &mut (),
+        budget: &resident::Budget<'d>,
+        limit: codec::staging::Limit,
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
+    ) -> codec::Step<response::Delivery<Pending<'d>>>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let Some(count) = NonZero::new(storage.as_ref().len()) else {
+            return codec::Step::wait(storage, limit, None);
+        };
+        let input = match buffer::Input::from(storage)
+            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+        {
+            Ok(input) => input,
+            Err(cause) => {
+                return codec::Step::rejected(Self::reject(owner, cause, context));
+            }
+        };
+        let delivery = Self::retain(owner, input.defer(budget), context);
+        codec::Step::item(input, delivery)
+    }
+
+    fn decode_eof<S>(
+        owner: &mut Owner<'life, 'd, ID>,
+        input: &mut (S, ()),
+        budget: &resident::Budget<'d>,
+        _: codec::staging::Limit,
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
+    ) -> Result<codec::Finish<response::Delivery<Pending<'d>>>, response::Delivery<Pending<'d>>>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let source = &input.0;
+        let len = source.as_ref().len();
+        if len == 0 {
+            return Ok(codec::Finish::Empty);
+        }
+        let head = match Deferred::try_plan(source, budget, 0..len) {
+            Ok(head) => head,
+            Err(cause) => {
+                return Err(Self::reject(owner, scope::Error::Range(cause), context));
+            }
+        };
+        Ok(codec::Finish::Item(Self::retain(owner, head, context)))
+    }
 }
 
-impl<'life, 'd: 'life, ID: Identity>
-    Plain<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Driver
-{
-    fn reject(
+impl Driver {
+    fn reject<'life, 'd: 'life, ID: Identity>(
         owner: &mut Owner<'life, 'd, ID>,
         cause: scope::Error,
-        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
+        context: &mut turns::Context<'_, 'd, (), Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>, ID>,
     ) -> response::Delivery<Pending<'d>> {
         let port = owner.root();
         let conn = context.conn_id;
@@ -95,10 +142,10 @@ impl<'life, 'd: 'life, ID: Identity>
         response::Delivery::Committed
     }
 
-    fn deliver<'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn retain<'input, 'life, 'd: 'life, ID: Identity, R: buffer::Cursor + hold::raw::Retain<'d>>(
         owner: &mut Owner<'life, 'd, ID>,
         head: Deferred<'input, 'd, R>,
-        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
+        context: &mut turns::Context<'_, 'd, (), Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>, ID>,
     ) -> response::Delivery<Pending<'d>>
     where
         'd: 'input,
@@ -235,7 +282,7 @@ impl<'life, 'd: 'life, ID: Identity>
         owner: &mut Owner<'life, 'd, ID>,
         _: attempt::Completion<'_, 'd, ID>,
         _: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         owner.root().shared.wake();
         owner.root().shared.wake_senders();
@@ -249,7 +296,7 @@ impl<'life, 'd: 'life, ID: Identity>
         owner: &mut Owner<'life, 'd, ID>,
         _: attempt::Completion<'_, 'd, ID>,
         cause: open::Exhaustion,
-        context: &mut driver::Context<'_, 'd>,
+        context: &mut driver::Local<'d>,
     ) {
         let port = owner.root();
         port.shared.get_mut(context.state_token()).exhaust(cause);
@@ -286,7 +333,7 @@ impl<'life, 'd: 'life, ID: Identity + 'life>
     ) {
         let port = owner.root();
         let conn = context.conn_id;
-        let mut parts = context.parts();
+        let parts = context.parts();
         let state = port.shared.get_mut(parts.driver.state_token());
         state.fail(conn, error::Error::Transport(failure));
         port.shared.wake_all();
@@ -332,7 +379,7 @@ impl<'life, 'd: 'life, ID: Identity + 'life>
         let conn = context.connection();
         let port = owner.root();
         let state = port.shared.get_mut(context.state_token());
-        state.disconnect(conn, reason);
+        state.disconnect(conn, *reason);
         port.shared.wake_all();
     }
 }

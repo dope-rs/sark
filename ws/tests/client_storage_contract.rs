@@ -6,7 +6,7 @@ use dope::core::io::Reclaimed;
 use dope::manifold::service::health;
 use dope::manifold::timing::Balanced;
 use dope::manifold::network::connection::egress;
-use dope::runtime::executor::session;
+use dope::core::executor::session;
 use dope_test::scope::{Driver, Run};
 use sark_ws::client::{
     self, Config, Error, Layout,

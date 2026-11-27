@@ -2,7 +2,7 @@ use dope_quic::wire::stream::Id;
 use sark_h3::{
     conn::{
         io::replies,
-        output::{Write, WritePayload},
+        output::{Content, Write, WritePayload},
     },
     frame::Header,
 };
@@ -54,11 +54,12 @@ fn keeps_body_owner() {
         .prepare(stream, [literal!(entry(b":status", b"200"))])
         .expect("fixture response head must encode");
 
-    let done =
-        replies::Data::try_new(WritePayload::Owned(body)).map(|body| (prepared, body));
+    let done = replies::Data::try_new(WritePayload::Owned(body)).map(|body| (prepared, body));
     assert!(done.is_ok(), "fixture body fits one DATA frame");
     if let Ok((prepared, body)) = done {
-        let charge = prepared.commit(Some(body), Boundary::End).expect("prepared response commits");
+        let charge = prepared
+            .commit(Some(body), Boundary::End)
+            .expect("prepared response commits");
         assert_eq!(charge.logical_bytes, b"owner-preserved".len());
         assert_eq!(charge.resident_bytes, conn.resident_len());
         assert_eq!(charge.owners, 1);
@@ -67,12 +68,21 @@ fn keeps_body_owner() {
         assert!(matches!(headers.boundary(), Boundary::More));
         let data = frame(&mut conn, TYPE_DATA);
         let boundary = data.boundary();
-        let payload = data.payload.expect("response retains its owned body");
         assert!(
-            matches!(&payload, WritePayload::Owned(_)),
+            matches!(
+                &data.content,
+                Content::Data {
+                    payload: WritePayload::Owned(_),
+                    ..
+                }
+            ),
             "response retains its owned body"
         );
-        if let WritePayload::Owned(body) = payload {
+        if let Content::Data {
+            payload: WritePayload::Owned(body),
+            ..
+        } = data.content
+        {
             assert_eq!(body.as_ptr(), pointer);
             assert_eq!(body, b"owner-preserved");
             assert!(matches!(boundary, Boundary::End));
@@ -87,11 +97,10 @@ fn frame<'d>(conn: &mut Connection<'d>, kind: VarInt) -> Write<'d> {
         .poll_write()
         .expect("write queue")
         .expect("queued write");
-    assert!(
-        (Header::parse(&write.prefix)
-            .expect("valid frame prefix")
-            .kind)
-            == (kind)
-    );
+    let actual = match &write.content {
+        Content::Wire { prefix, .. } => Header::parse(prefix).expect("valid frame prefix").kind,
+        Content::Data { .. } => TYPE_DATA,
+    };
+    assert!(actual == kind);
     write
 }

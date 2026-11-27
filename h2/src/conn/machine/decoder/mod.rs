@@ -17,15 +17,15 @@ pub(super) mod data;
 pub(super) mod headers;
 mod settings;
 
-pub(super) struct Decoder<'a, R, F, C, A, E>
+pub(super) struct Decoder<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub(super) conn: &'a mut machine::Connection<R, F, C, A, E>,
+    pub(super) conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
 }
 
 pub(in crate::conn::machine) enum Feed<T> {
@@ -45,17 +45,17 @@ const _: () = {
     assert!(core::mem::align_of::<Refill>() == core::mem::align_of::<bool>());
 };
 
-impl<R, F, C, A, E> Decoder<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> Decoder<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
     pub(super) fn push_event(
         &mut self,
-        event: event::Event<Selected<F>, F::Block, C, E>,
+        event: event::Event<'d, Selected<F>, F::Block, E>,
     ) -> Result<(), conn::Error> {
         self.conn.ingress.events.push(event)
     }

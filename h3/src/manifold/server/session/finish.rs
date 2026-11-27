@@ -6,9 +6,9 @@ use dope_quic::{
     stream,
     wire::stream::Id,
 };
-use o3::{buffer::resident, depot::arena::hash::errors::Create};
+use o3::depot::arena::hash::errors::Create;
 use requests::entries;
-use sark_core::{deadline::timeline, life, manifold::task::app};
+use sark_core::{deadline::timeline, life};
 use sark_http::field::metadata::section::rules;
 
 use crate::{
@@ -29,13 +29,13 @@ pub(in crate::manifold::server) fn release<
     R,
     const RECONCILE: bool,
 >(
-    state: &mut server::Session<'d, A, L, E, M>,
-    quic: &mut scope::Access<'_, ID, R, RECONCILE, resident::Shared<'d>>,
+    state: &mut server::Session<'d, A, ID, L, E, M>,
+    quic: &mut scope::Access<'_, 'd, ID, R, RECONCILE>,
     id: requests::Id,
     now: clock::Moment<'d>,
 ) -> Result<(), Retire>
 where
-    A: app::Runtime<'d>,
+    A: server::Application<'d, ID>,
     L: rotation::Policy<'d>,
     E: State<'d>,
     R: stream::Recv,
@@ -51,7 +51,7 @@ pub(in crate::manifold) fn removed<'d, P, E, const ID: u8, R, const RECONCILE: b
     h3: &mut manifold::Session<'d, P>,
     deadline: &mut E,
     now: clock::Moment<'d>,
-    quic: &mut scope::Access<'_, ID, R, RECONCILE, resident::Shared<'d>>,
+    quic: &mut scope::Access<'_, 'd, ID, R, RECONCILE>,
     id: requests::Id,
     discard_input: bool,
 ) -> Result<(), Retire>
@@ -74,7 +74,7 @@ pub(in crate::manifold) fn retained<'d, E: State<'d>>(
 
 fn retire_slot<'d, P: rules::Policy, const ID: u8, R, const RECONCILE: bool>(
     h3: &mut manifold::Session<'d, P>,
-    quic: &mut scope::Access<'_, ID, R, RECONCILE, resident::Shared<'d>>,
+    quic: &mut scope::Access<'_, 'd, ID, R, RECONCILE>,
     id: requests::Id,
     discard_input: bool,
 ) -> Result<(), Retire>
@@ -121,14 +121,14 @@ pub(in crate::manifold::server) fn reject_new<
     R,
     const RECONCILE: bool,
 >(
-    state: &mut server::Session<'d, A, L, E, O::Retention>,
+    state: &mut server::Session<'d, A, ID, L, E, O::Retention>,
     life: &mut O,
-    quic: &mut scope::Access<'scope, ID, R, RECONCILE, resident::Shared<'d>>,
+    quic: &mut scope::Access<'scope, 'd, ID, R, RECONCILE>,
     handle: id::Handle<id::Driver<'d>, ID>,
     resident: Handle<'scope>,
     failure: Create<entries::Tag>,
 ) where
-    A: app::Runtime<'d>,
+    A: server::Application<'d, ID>,
     L: rotation::Policy<'d>,
     E: State<'d>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,

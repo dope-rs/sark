@@ -11,29 +11,28 @@ use crate::{
 };
 
 #[repr(transparent)]
-pub struct Control<
-    'a,
+pub struct Control<'a, 'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage = storage::Shared,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
-    pub(in crate::conn::machine) conn: &'a mut machine::Connection<R, F, C, A, E>,
+    pub(in crate::conn::machine) conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
 }
 
 const _: () = {
     use core::mem::{align_of, size_of};
 
-    assert!(size_of::<Control<'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Control<'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Control<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
+    assert!(align_of::<Control<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
 };
 
-impl<R, F, C, A, E> Control<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> Control<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {

@@ -11,11 +11,10 @@ use dope::manifold::client::{conn, port, session};
 use dope::manifold::client::session::policy::{end, start};
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::connection::egress::metadata::arena;
-use dope::manifold::service::bindings::endpoint;
 use dope::manifold::client::open as opening;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::{failure, terminal};
-use dope::runtime::client;
+use dope::core::client;
 use dope_fiber::reply;
 use o3::{base::cell::region, buffer::segments};
 use session::ingress;
@@ -156,26 +155,22 @@ impl<
     ID: Identity + 'life,
     W: wire::Spec + 'w,
     F: 'w,
-> endpoint::Provider<'life, 'd, ID, { u32::MAX as usize }>
-    for Port<'w, 'd, ID, W, F>
+> client::Provider<'d> for &'life Port<'w, 'd, ID, W, F>
 where
     F: report::Policy<terminal::Error<'w, W>>,
 {
-    type Client<'app, B: ?Sized + 'app>
-        = Handle<'app, 'w, 'd, B, ID, W, F>
+    type Client<'app> = Handle<'app, 'w, 'd, Self, ID, W, F>
     where
-        'life: 'app,
+        Self: 'app,
         'd: 'app;
 
-    fn provide<'app, B: ?Sized + 'app>(
-        &'life self,
-        bound: client::Bound<'app, 'd, B>,
-    ) -> Self::Client<'app, B>
+    fn provide<'app>(context: client::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
     where
-        'life: 'app,
+        Self: 'app,
         'd: 'app,
     {
-        Handle { port: self, bound }
+        let (source, bound) = context.into_parts();
+        Handle { port: *source.get_ref(), bound }
     }
 }
 
@@ -250,7 +245,7 @@ where
 impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
     pub fn try_build<'w, 'd>(
         self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Port<'w, 'd, ID, W, F>, creation::Error>
     where
         Self: 'w,
@@ -273,9 +268,9 @@ impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
         let replies = reply::Storage::try_new(net.arena(), driver.regions().0.proof())
             .and_then(reply::Storage::try_arena)
             .map_err(creation::Error::Allocation)?;
-        let builder = &mut driver.storage;
+        let builder = &mut driver.storage();
         let ingress = ingress::Plan::local(ingress::Bytes::new(resident), parts);
-        let parts = segments::Pool::try_new(segments::Plan {
+        let parts = segments::source::ContiguousPool::try_new(segments::Plan {
             segments: parts.get(),
             chains: parts.get() / 2,
         })

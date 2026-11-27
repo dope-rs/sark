@@ -1,35 +1,42 @@
-use std::{mem, ops::ControlFlow};
+use std::ops::ControlFlow;
 
-use dope::core::driver::schedule::clock;
-use sark_core::manifold::{
-    schedule,
-    server::{self, Connection as _, drain},
-    stream::Section,
-};
-use sark_h2::{conn::event, server::app};
-use state::active;
-
-use crate::server::{
-    call::Handler,
-    calls,
-    config::Limits,
-    egress,
-    runtime::{
-        Connection, policy,
-        run::Failure,
-        state::{self, Store, lanes, storage::Storage as _},
+use crate::{
+    message,
+    protocol::{request, section},
+    server::{
+        Bank, call, calls, egress,
+        runtime::{
+            Connection,
+            state::{self, Store, Timing as _, active, lanes, storage::Storage as _},
+        },
+        service::{
+            self,
+            handler::{OutputState, Production},
+            timers,
+        },
     },
-    service::{handler::Production, timers},
 };
+use dope::core::driver::schedule::clock;
+use o3::buffer::resident::bound;
+use sark_core::{
+    decode,
+    manifold::{
+        schedule,
+        server::{self, Connection as _, drain, timing},
+        stream::{Boundary, Message as _, Section},
+    },
+};
+use sark_h2::{
+    conn::event,
+    server::{
+        app,
+        task::service::{Retention, Select},
+    },
+    stream::Key,
+};
+use sark_http::field::metadata::section::state::{RetainedHead, Selected as SelectedHead};
 
-pub(super) struct Driver<'a, X, O, P> {
-    pub(super) exec: &'a mut X,
-    pub(super) owner: O,
-    pub(super) report: &'a mut P,
-    pub(super) limits: &'a Limits,
-}
-
-pub(super) trait Mode<'d>: state::Timing<'d> {
+pub trait Mode<'d>: state::Timing<'d> {
     fn has_output<'r>(
         now: clock::Moment<'d>,
         times: &Self::State<'r, 'd>,
@@ -42,11 +49,7 @@ pub(super) trait Mode<'d>: state::Timing<'d> {
             || <Self as state::Timing<'d>>::deadline(times).is_some_and(|at| at <= now)
     }
 
-    fn poll<'r, T>(
-        now: clock::Moment<'d>,
-        state: &mut Store<'r, 'd, T, Self>,
-        active: &'r active::Signals,
-    ) -> Option<active::Entry<'r>>;
+    fn due<'r>(now: clock::Moment<'d>, times: &mut Self::State<'r, 'd>) -> Option<Key>;
 
     fn output<'a, 'r: 'a>(
         now: clock::Moment<'d>,
@@ -58,12 +61,8 @@ pub(super) trait Mode<'d>: state::Timing<'d> {
 }
 
 impl<'d> Mode<'d> for timers::Off {
-    fn poll<'r, T>(
-        _: clock::Moment<'d>,
-        state: &mut Store<'r, 'd, T, Self>,
-        active: &'r active::Signals,
-    ) -> Option<active::Entry<'r>> {
-        state.poll_output(active)
+    fn due<'r>(_: clock::Moment<'d>, _: &mut Self::State<'r, 'd>) -> Option<Key> {
+        None
     }
 
     fn output<'a, 'r: 'a>(
@@ -79,17 +78,8 @@ impl<'d> Mode<'d> for timers::Off {
 }
 
 impl<'d> Mode<'d> for timers::On {
-    fn poll<'r, T>(
-        now: clock::Moment<'d>,
-        state: &mut Store<'r, 'd, T, Self>,
-        active: &'r active::Signals,
-    ) -> Option<active::Entry<'r>> {
-        if let Some(entry) = state.output_deadlines.pop(now)
-            && matches!(state.calls.production(entry.key()), Some(Production::Ready))
-        {
-            entry.output();
-        }
-        state.poll_output(active)
+    fn due<'r>(now: clock::Moment<'d>, times: &mut Self::State<'r, 'd>) -> Option<Key> {
+        Some(times.pop(now)?.key())
     }
 
     fn output<'a, 'r: 'a>(
@@ -104,272 +94,975 @@ impl<'d> Mode<'d> for timers::On {
     }
 }
 
-impl<'a, 'r, 'd, X, O, P> Driver<'a, X, O, P>
-where
-    O: Copy + Eq + 'd,
-    X: policy::Dispatch<'d, O, Target = active::Entry<'r>>,
-    X::Timer: Mode<'d>,
-    P: app::Diagnostic<Failure, O>,
-    X::Storage<Store<'r, 'd, Handler<X::Call, X::State>, X::Timer>>:
-        state::storage::Storage<'r, 'd, Handler<X::Call, X::State>, X::Timer>,
-{
-    pub(super) fn egress<E, H>(
-        &mut self,
-        state: &mut Store<'r, 'd, Handler<X::Call, X::State>, X::Timer>,
-        conn: &mut Connection<'d, E>,
-        active: &active::Signals,
-        egress: schedule::Egress,
-        http: &mut H,
-    ) -> (schedule::Report, active::Edge)
-    where
-        E: event::Evidence,
-        H: app::Exchange<'d, super::Service<'r, X>, E, O>,
-    {
-        let (report, released) = {
-            let Store {
-                calls,
-                egress: output,
-                output_deadlines: times,
-                call_deadlines: book,
-                ..
-            } = state;
-            let calls::Store { records, data, messages } = calls;
-            while let Some(wake) = conn.poll_wake() {
-                http.wake(wake);
-                records.wake(wake);
-            }
-            if matches!(egress, schedule::Egress::Released) {
-                records.wake_egress();
-            }
-            let mut driver = egress::driver::Driver {
-                exec: &mut *self.exec,
-                owner: self.owner,
-                report: &mut *self.report,
-                connection: conn,
-                store: output,
-                data,
-                messages,
-                times,
-                deadlines: book,
-                released: egress::Release::default(),
-            };
-            let report = records.drive(&mut driver);
-            (report, driver.released)
-        };
-        state.release(released);
-        let edge = if active
-            .blocked(state.work.waiting, state.work.retries)
-            .is_some()
-        {
-            active::Edge::Wake
-        } else {
-            active::Edge::None
-        };
-        (report, edge)
+pub struct Scan {
+    next: lanes::Kind,
+    remaining: usize,
+}
+
+impl Scan {
+    pub fn new<'r, 'd, O, B: Business<'r, 'd, O>>(next: lanes::Kind) -> Self {
+        Self {
+            next,
+            remaining: if B::TASKS { 4 } else { 3 },
+        }
     }
 
-    /// The turn time is fixed, and new call deadlines use positive durations,
-    /// so only the initial due set needs draining. Output callbacks can add
-    /// due output timers, which remain polled by the lane loop.
-    pub(super) fn drain<E, H>(
-        &mut self,
-        state: &mut state::State<
-            'r,
-            X::Storage<Store<'r, 'd, Handler<X::Call, X::State>, X::Timer>>,
-        >,
-        conn: &mut Connection<'d, E>,
-        turn: &mut app::Turn<'_, '_, '_, 'd, O>,
-        http: &mut H,
-    ) -> Result<drain::Progress, app::Error<Failure>>
-    where
+    pub(in crate::server::runtime) fn next<
+        'r,
+        'd,
+        O,
+        T,
+        M: Mode<'d>,
         E: event::Evidence,
-        H: app::Exchange<'d, super::Service<'r, X>, E, O>,
+        B: Business<'r, 'd, O>,
+    >(
+        &mut self,
+        state: &Store<'r, 'd, T, M>,
+        active: &active::Signals,
+        now: clock::Moment<'d>,
+        conn: &mut Connection<'d, E>,
+    ) -> Option<lanes::Kind<B::Completion>> {
+        while self.remaining != 0 {
+            self.remaining -= 1;
+            let plane = self.next;
+            self.next = plane.next(B::TASKS, B::COMPLETION.is_some());
+            match plane {
+                lanes::Kind::Protocol if conn.has_event() => return Some(lanes::Kind::Protocol),
+                lanes::Kind::Semantic if active.has_semantic() => {
+                    return Some(lanes::Kind::Semantic);
+                }
+                lanes::Kind::Output
+                    if B::COMPLETION.is_none()
+                        && M::has_output(
+                            now,
+                            &state.io.output_deadlines,
+                            active,
+                            state.io.work.waiting,
+                            state.io.work.retries,
+                        ) =>
+                {
+                    return Some(lanes::Kind::Output);
+                }
+                lanes::Kind::Completion(()) if active.has_output() => {
+                    if let Some(proof) = B::COMPLETION {
+                        return Some(lanes::Kind::Completion(proof));
+                    }
+                }
+                lanes::Kind::Task if B::TASKS => return Some(lanes::Kind::Task),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+pub trait RequestResult {
+    fn is_pending(&self) -> bool;
+    fn production(self) -> Production;
+}
+
+impl RequestResult for Production {
+    fn is_pending(&self) -> bool {
+        false
+    }
+    fn production(self) -> Production {
+        self
+    }
+}
+
+impl RequestResult for core::task::Poll<()> {
+    fn is_pending(&self) -> bool {
+        core::task::Poll::is_pending(self)
+    }
+    fn production(self) -> Production {
+        Production::Idle
+    }
+}
+
+pub trait Business<'r, 'd, O> {
+    type Call;
+    type Timer: Mode<'d>;
+    type Storage: state::storage::Storage<'r, 'd, Self::Call, Self::Timer>;
+    type Request: RequestResult;
+    type Completion: Copy;
+    const BUFFERED: bool;
+    const TASKS: bool;
+    const COMPLETION: Option<Self::Completion>;
+
+    fn start(
+        &mut self,
+        turn: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head,
+        start: super::Start<'_, 'r, '_, 'd, Self::Call>,
+    );
+
+    fn request(
+        &mut self,
+        turn: &mut app::Turn<'_, '_, 'd, O>,
+        entry: active::Entry<'r>,
+        call: &mut Self::Call,
+        input: service::Request<'_, 'd>,
+        reply: &mut service::Response<'_>,
+    ) -> Self::Request;
+
+    fn frame(
+        &mut self,
+        _: &mut Self::Call,
+        _: message::Frame<'d>,
+        reply: &mut service::Response<'_>,
+    ) {
+        reply.finish_with(crate::Status::from_code(crate::Code::Internal));
+    }
+
+    fn trailers(
+        &mut self,
+        _: &mut Self::Call,
+        _: crate::metadata::Decoded,
+        reply: &mut service::Response<'_>,
+    ) {
+        reply.finish_with(crate::Status::from_code(crate::Code::Internal));
+    }
+
+    fn produce(
+        &mut self,
+        _: &mut Self::Call,
+        _: &mut timers::Output<'_, 'r, 'd, Self::Timer>,
+        reply: &mut service::Response<'_>,
+    ) -> OutputState {
+        reply.finish_with(crate::Status::from_code(crate::Code::Internal));
+        OutputState::Complete
+    }
+
+    fn completed(
+        &mut self,
+        proof: Self::Completion,
+        call: &mut Self::Call,
+        reply: &mut service::Response<'_>,
+    );
+
+    fn cancel(&mut self, _: &mut Self::Call) {}
+    fn has_tasks(&self, _: O) -> bool {
+        false
+    }
+    fn poll_tasks(&mut self, _: &mut app::Turn<'_, '_, 'd, O>) -> drain::Progress {
+        drain::Progress::default()
+    }
+    fn completion_released(&mut self) {}
+}
+
+pub struct Application<'r, B> {
+    business: B,
+    bank: &'r Bank,
+}
+
+type Root<'a, 'r, 'd, B, O> =
+    super::Root<'a, 'r, 'd, <B as Business<'r, 'd, O>>::Call, <B as Business<'r, 'd, O>>::Timer>;
+type Selected<'a, 'r, 'd, B, O> = super::Selected<
+    'a,
+    'r,
+    'd,
+    <B as Business<'r, 'd, O>>::Call,
+    <B as Business<'r, 'd, O>>::Timer,
+>;
+type Context<'a, 'r, 'd, B, O> =
+    super::Context<'a, 'r, 'd, <B as Business<'r, 'd, O>>::Call, <B as Business<'r, 'd, O>>::Timer>;
+
+impl<'r, B> Application<'r, B> {
+    pub const fn new(business: B, bank: &'r Bank) -> Self {
+        Self { business, bank }
+    }
+
+    fn fail<'a, 'd, O, E, R>(
+        &mut self,
+        mut selected: Selected<'a, 'r, 'd, B, O>,
+        conn: &mut Connection<'d, E>,
+        status: crate::Status,
+        owner: O,
+        report: &mut R,
+    ) -> Option<Selected<'a, 'r, 'd, B, O>>
+    where
+        B: Business<'r, 'd, O>,
+        O: Copy,
+        E: event::Evidence,
+        R: app::Diagnostic<super::Failure, O>,
     {
+        if let Some(call) = selected.handler() {
+            self.business.cancel(call);
+        }
+        selected.fail(conn, status, owner, report)
+    }
+
+    fn finish<'d, O, E: event::Evidence>(
+        &mut self,
+        mut context: Context<'_, 'r, 'd, B, O>,
+        conn: &mut Connection<'d, E>,
+    ) where
+        B: Business<'r, 'd, O>,
+    {
+        context.cancel_timer();
+        self.business.cancel(context.handler());
+        if context.finish().is_err() {
+            conn.fail();
+        }
+    }
+
+    fn initial<'d, O, E, R>(
+        &mut self,
+        root: &mut Root<'_, 'r, 'd, B, O>,
+        conn: &mut Connection<'d, E>,
+        now: clock::Moment<'d>,
+        key: Key,
+        boundary: Boundary,
+        raw: section::Owner,
+        turn: &mut app::Turn<'_, '_, 'd, O>,
+        report: &mut R,
+    ) -> Result<(), active::Error>
+    where
+        B: Business<'r, 'd, O>,
+        O: Copy,
+        E: event::Evidence,
+        R: app::Diagnostic<super::Failure, O>,
+    {
+        let owner = turn.owner();
+        let entry = root.active.try_entry(key)?;
+        let head = request::Head::from_owner(raw);
+        let used = root.store.calls.len();
+        let capacity = root.store.calls.capacity();
+        let full = used >= capacity;
+        let selected = match root.store.calls.select(key) {
+            Ok(selected) => selected,
+            Err(schedule::Insert::Occupied { .. }) => {
+                conn.reset(key, sark_core::manifold::client::event::Reset::Internal);
+                return Ok(());
+            }
+            Err(schedule::Insert::Excluded { .. } | schedule::Insert::Full { .. }) => {
+                conn.reset(key, sark_core::manifold::client::event::Reset::Internal);
+                let error = if full {
+                    calls::Reserve::Capacity(calls::capacity::Error::new(used, capacity))
+                } else {
+                    calls::Reserve::Occupied
+                };
+                report.diagnostic(
+                    owner,
+                    super::Failure::from_output(
+                        key,
+                        egress::Error::Fault(super::Fault::Response(error.into())),
+                    ),
+                );
+                return Ok(());
+            }
+        };
+        let io = &mut root.store.io;
+        let mut vacant = match selected {
+            ControlFlow::Break(slot) => {
+                let status = match head {
+                    Err(status) => status,
+                    Ok(_) if full => {
+                        calls::Reserve::Capacity(calls::capacity::Error::new(used, capacity)).into()
+                    }
+                    Ok(_) => calls::Reserve::Occupied.into(),
+                };
+                drop(self.fail(super::Selected::new(slot, io), conn, status, owner, report));
+                return Ok(());
+            }
+            ControlFlow::Continue(vacant) => vacant,
+        };
+        call::State::prepare(&mut vacant, entry);
+        let head = match head {
+            Ok(head) => head,
+            Err(status) => {
+                let slot = unsafe { vacant.assume_init(None) };
+                drop(self.fail(super::Selected::new(slot, io), conn, status, owner, report));
+                return Ok(());
+            }
+        };
+        let deadline = match head.timeout() {
+            Some(timeout) => match o3::base::time::Positive::try_new(timeout) {
+                Ok(timeout) => state::try_deadline(
+                    &mut io.call_deadlines,
+                    io.deadline_capacity,
+                    key,
+                    now,
+                    timeout,
+                ),
+                Err(_) => Err(crate::Status::from_code(crate::Code::DeadlineExceeded)),
+            },
+            None => Ok(()),
+        };
+        if let Err(status) = deadline {
+            let slot = unsafe { vacant.assume_init(None) };
+            if let Some(mut selected) =
+                self.fail(super::Selected::new(slot, io), conn, status, owner, report)
+            {
+                selected.end(boundary);
+            }
+            return Ok(());
+        }
+        let mut response = std::mem::MaybeUninit::uninit();
+        // SAFETY: this vacancy and the split I/O owner retain the same fixed output row.
+        let mut reply = unsafe {
+            service::Response::new::<false, _>(
+                o3::mem::slot::Vacant::new(&mut response),
+                &mut io.egress,
+                key,
+            )
+        };
+        // SAFETY: prepare initialized this original State; the vacancy still owns it.
+        let record = unsafe { vacant.as_mut_ptr().as_mut() };
+        self.business.start(
+            turn,
+            head,
+            super::Start {
+                record: &mut *record,
+                reply: reply.get_mut(),
+                limit: self.bank.limits.bytes(),
+            },
+        );
+        let done = reply.is_finished();
+        let work = service::Response::commit(reply, service::Lifecycle::Keep);
+        let Some(production) = record.production() else {
+            let slot = unsafe { vacant.assume_init(None) };
+            let mut selected = super::Selected::new(slot, io);
+            match work {
+                Ok(work) => selected.activate(work),
+                Err(status) => {
+                    drop(self.fail(selected, conn, status, owner, report));
+                }
+            }
+            return Ok(());
+        };
+        let mut selected = match work {
+            // SAFETY: prepare and Start::finish initialized this original State.
+            Ok(work) => super::Selected::new(unsafe { vacant.assume_init(work) }, io),
+            Err(status) => {
+                // SAFETY: the complete call and input remain owned by this exact vacancy.
+                let selected = super::Selected::new(unsafe { vacant.assume_init(None) }, io);
+                if let Some(mut selected) = self.fail(selected, conn, status, owner, report) {
+                    selected.end(boundary);
+                }
+                return Ok(());
+            }
+        };
+        if done {
+            match selected.context() {
+                Ok(context) => self.finish::<O, E>(context, conn),
+                Err(_) => conn.fail(),
+            }
+        } else if matches!(production, Production::Ready) {
+            selected.wake_output();
+        }
+        selected.end(boundary);
+        Ok(())
+    }
+
+    fn semantic<'d, O, E: event::Evidence>(
+        &mut self,
+        selected: &mut Selected<'_, 'r, 'd, B, O>,
+        conn: &mut Connection<'d, E>,
+        turn: &mut app::Turn<'_, '_, 'd, O>,
+    ) -> Result<(), crate::Status>
+    where
+        B: Business<'r, 'd, O>,
+    {
+        let mut context = selected.context()?;
+        let entry = context.entry();
+        let production = context.production();
+        let (call, mut input) = context.incoming()?;
+        let step = input.step(self.bank.limits.input().messages())?;
+        match step {
+            super::Input::Frame(frame) => {
+                let bytes = frame.len() + message::HEADER_LEN;
+                let mut response = std::mem::MaybeUninit::uninit();
+                // SAFETY: this input loan retains the same admitted output row.
+                let mut reply = unsafe {
+                    service::Response::new::<false, _>(
+                        o3::mem::slot::Vacant::new(&mut response),
+                        &mut input.io.egress,
+                        entry.key(),
+                    )
+                };
+                self.business.frame(call, frame, reply.get_mut());
+                let done = reply.is_finished();
+                let work = service::Response::commit(reply, service::Lifecycle::Keep)?;
+                let released = input.release_live(bytes);
+                let rearm = !B::TASKS && released.is_ok() && !done && input.pending();
+                drop(input);
+                if done && released.is_ok() {
+                    self.finish::<O, E>(context, conn);
+                } else {
+                    drop(context);
+                }
+                selected.activate(work);
+                released?;
+                if !done && matches!(production, Production::Ready) {
+                    selected.wake_output();
+                }
+                if rearm {
+                    selected.wake_input();
+                }
+                Ok(())
+            }
+            super::Input::Complete => {
+                input.release()?;
+                let (head, trailers) = (input.head(), input.take_trailers());
+                drop(input);
+                let mut response = std::mem::MaybeUninit::uninit();
+                let (next, result) = match head {
+                    Some(head) => {
+                        use o3::depot::raw::Project as _;
+                        let call = &mut context.live.get_mut().handler;
+                        // SAFETY: this active loan retains the same admitted buffered row.
+                        let mut lane = unsafe {
+                            (&mut context.io.input.messages)
+                                .project(sark_core::manifold::raw::Key::slot(entry.key()))
+                        };
+                        // SAFETY: this active loan retains the same admitted output row.
+                        let mut reply = unsafe {
+                            service::Response::new::<true, _>(
+                                o3::mem::slot::Vacant::new(&mut response),
+                                &mut context.io.egress,
+                                entry.key(),
+                            )
+                        };
+                        let request = service::Request {
+                            stream_id: entry.key().id(),
+                            head,
+                            messages: service::messages::Messages::new(lane.borrow_mut()),
+                            trailers,
+                        };
+                        let next =
+                            self.business
+                                .request(turn, entry, call, request, reply.get_mut());
+                        lane.clear();
+                        drop(lane);
+                        if next.is_pending() {
+                            drop(reply);
+                            context.live.get_mut().input = None;
+                            return Ok(());
+                        }
+                        let next = next.production();
+                        let life = match next {
+                            Production::Idle => service::Lifecycle::Keep,
+                            Production::Ready => service::Lifecycle::Open,
+                        };
+                        (next, service::Response::commit(reply, life))
+                    }
+                    None => {
+                        let call = &mut context.live.get_mut().handler;
+                        // SAFETY: this active loan retains the same admitted output row.
+                        let mut reply = unsafe {
+                            service::Response::new::<false, _>(
+                                o3::mem::slot::Vacant::new(&mut response),
+                                &mut context.io.egress,
+                                entry.key(),
+                            )
+                        };
+                        self.business.trailers(call, trailers, reply.get_mut());
+                        let next = match (production, reply.is_finished()) {
+                            (_, true) => Production::Idle,
+                            (Production::Ready, false) => Production::Ready,
+                            (Production::Idle, false) => {
+                                reply.get_mut().finish_with(crate::Status::ok());
+                                Production::Idle
+                            }
+                        };
+                        (
+                            next,
+                            service::Response::commit(reply, service::Lifecycle::Keep),
+                        )
+                    }
+                };
+                context.end_input();
+                let work = result?;
+                match next {
+                    Production::Ready => {
+                        context.producing();
+                        drop(context);
+                    }
+                    Production::Idle => self.finish::<O, E>(context, conn),
+                }
+                selected.activate(work);
+                if matches!(next, Production::Ready) {
+                    selected.wake_output();
+                }
+                Ok(())
+            }
+            super::Input::Pending => {
+                drop(input);
+                drop(context);
+                selected.wake_input();
+                Ok(())
+            }
+            super::Input::Incomplete => Err(message::Error::Incomplete.into()),
+            super::Input::Idle => Ok(()),
+        }
+    }
+
+    fn producing<'d, O, E: event::Evidence>(
+        &mut self,
+        selected: &mut Selected<'_, 'r, 'd, B, O>,
+        conn: &mut Connection<'d, E>,
+        now: clock::Moment<'d>,
+    ) -> Result<(), crate::Status>
+    where
+        B: Business<'r, 'd, O>,
+    {
+        let mut context = selected.context()?;
+        let mut response = std::mem::MaybeUninit::uninit();
+        // SAFETY: the original occupied call retains this exact output row.
+        let mut reply = unsafe {
+            service::Response::new::<false, _>(
+                o3::mem::slot::Vacant::new(&mut response),
+                &mut context.io.egress,
+                context.entry.key(),
+            )
+        };
+        let mut timer = B::Timer::output(now, context.entry, &mut context.io.output_deadlines);
+        let phase = self
+            .business
+            .produce(
+                &mut context.live.get_mut().handler,
+                &mut timer,
+                reply.get_mut(),
+            )
+            .resolve(reply.get_mut())?;
+        let work = service::Response::commit(reply, service::Lifecycle::Keep)?;
+        drop(timer);
+        match phase {
+            OutputState::Produced | OutputState::Blocked => {
+                context.cancel_output_timer();
+                drop(context);
+            }
+            OutputState::Complete => self.finish::<O, E>(context, conn),
+            OutputState::Pending => drop(context),
+        }
+        selected.activate(work);
+        match phase {
+            OutputState::Produced => selected.wake_output(),
+            OutputState::Blocked => selected.block_output(),
+            OutputState::Pending | OutputState::Complete => {}
+        }
+        Ok(())
+    }
+
+    fn completed<'d, O, E: event::Evidence>(
+        &mut self,
+        proof: B::Completion,
+        selected: &mut Selected<'_, 'r, 'd, B, O>,
+        conn: &mut Connection<'d, E>,
+    ) -> Result<(), crate::Status>
+    where
+        B: Business<'r, 'd, O>,
+    {
+        let mut context = selected.context()?;
+        let mut response = std::mem::MaybeUninit::uninit();
+        // SAFETY: the original occupied call retains this exact output row.
+        let mut reply = unsafe {
+            service::Response::new::<true, _>(
+                o3::mem::slot::Vacant::new(&mut response),
+                &mut context.io.egress,
+                context.entry.key(),
+            )
+        };
+        self.business
+            .completed(proof, &mut context.live.get_mut().handler, reply.get_mut());
+        let work = service::Response::commit(reply, service::Lifecycle::Keep)?;
+        self.finish::<O, E>(context, conn);
+        selected.activate(work);
+        Ok(())
+    }
+
+    fn egress<'d, O, E, X, R>(
+        &mut self,
+        root: &mut Root<'_, 'r, 'd, B, O>,
+        conn: &mut Connection<'d, E>,
+        owner: O,
+        released: bool,
+        http: &mut X,
+        report: &mut R,
+    ) -> bool
+    where
+        B: Business<'r, 'd, O>,
+        O: Copy + Eq + 'd,
+        E: event::Evidence,
+        X: app::Exchange<'d, Self, E, O>,
+        R: app::Diagnostic<super::Failure, O>,
+    {
+        while let Some(wake) = conn.poll_wake() {
+            http.wake(wake);
+            root.store.calls.wake(wake);
+        }
+        if released {
+            root.store.calls.wake_egress();
+        }
+        let state::Store { calls, io } = &mut *root.store;
+        let mut round = calls.round::<false>();
+        let mut driver = egress::driver::Driver {
+            owner,
+            report,
+            connection: conn,
+            store: &mut io.egress,
+            released: egress::Release::default(),
+        };
+        while let Some((mut slot, advance)) = round.next() {
+            let class = advance.class();
+            let stream = slot.key();
+            let turn = 'turn: {
+                // SAFETY: this original round retains the admitted fixed output row.
+                let result = match class {
+                    schedule::WorkClass::Control => unsafe {
+                        driver.store.control(
+                            stream,
+                            driver.connection,
+                            &mut driver.released.prepared,
+                        )
+                    },
+                    schedule::WorkClass::Data => unsafe {
+                        driver
+                            .store
+                            .data(stream, driver.connection, &mut driver.released.output)
+                    },
+                };
+                let pending = match result {
+                    Ok(
+                        step @ (schedule::DataTurn::Progress(_) | schedule::DataTurn::Blocked(_)),
+                    ) => {
+                        break 'turn schedule::ControlTurn::from_step(step, class).apply(slot);
+                    }
+                    // SAFETY: the selected call retains this same output row.
+                    Ok(schedule::DataTurn::Idle) => {
+                        if unsafe { driver.store.has_pending(stream) } || !slot.get_mut().is_done()
+                        {
+                            break 'turn schedule::ControlTurn::from_step(
+                                schedule::DataTurn::Idle,
+                                class,
+                            )
+                            .apply(slot);
+                        }
+                        Ok(())
+                    }
+                    Ok(schedule::DataTurn::Complete) => {
+                        // SAFETY: the selected call retains this exact output row.
+                        let result = unsafe { driver.remove(stream) };
+                        if result.is_ok() && !slot.get_mut().is_done() {
+                            break 'turn schedule::ControlTurn::from_step(
+                                schedule::DataTurn::Idle,
+                                class,
+                            )
+                            .apply(slot);
+                        }
+                        result
+                    }
+                    Err(error) => {
+                        // SAFETY: the failed write still belongs to this admitted row.
+                        let result = unsafe { driver.remove(stream) };
+                        driver.terminal(stream, error);
+                        result
+                    }
+                };
+                if let Err(fault) = pending {
+                    driver.connection.fail();
+                    driver.terminal(stream, fault.into());
+                    break 'turn schedule::ControlTurn::from_step(schedule::DataTurn::Idle, class)
+                        .apply(slot);
+                }
+                let record = slot.get_mut();
+                let entry = record.entry;
+                if let Some(book) = &mut io.call_deadlines {
+                    use sark_core::deadline::Book as _;
+                    book.cancel(entry.key());
+                }
+                B::Timer::cancel(&mut io.output_deadlines, entry);
+                let released = match record.active() {
+                    Some(call) => {
+                        self.business.cancel(&mut call.handler);
+                        // SAFETY: this original active call retains the admitted input row.
+                        unsafe { io.input.release(stream, call) }
+                    }
+                    None => Ok(()),
+                };
+                match released {
+                    Ok(()) => schedule::ControlTurn::from_step(schedule::DataTurn::Complete, class)
+                        .apply(slot),
+                    Err(error) => {
+                        driver.connection.fail();
+                        driver.terminal(stream, super::Fault::Response(error.status()).into());
+                        schedule::ControlTurn::from_step(schedule::DataTurn::Idle, class)
+                            .apply(slot)
+                    }
+                }
+            };
+            advance.record(turn);
+        }
+        let (calls, _) = round.finish();
+        if driver.released.prepared {
+            calls.wake_egress();
+        }
+        if driver.released.output {
+            io.work.retries = calls.capacity();
+        }
+        root.active
+            .blocked(io.work.waiting, io.work.retries)
+            .is_some()
+    }
+}
+
+impl<'r, 'd, B> app::Spec<'d> for Application<'r, B> {
+    type Failure = super::Failure;
+    type Fields = section::Plan;
+    type Egress = bound::Unbounded;
+    fn layout(&self) -> app::Layout {
+        self.bank.limits.layout()
+    }
+}
+
+impl<B> Retention for Application<'_, B> {
+    type Retention = o3::buffer::hold::limits::Bound;
+    fn try_retention(&self) -> Result<Self::Retention, o3::buffer::hold::limits::Error> {
+        super::INGRESS_RETENTION.try_limit(self.bank.limits.layout().bytes())
+    }
+    fn retention(admitted: &Self::Retention) -> Self::Retention {
+        *admitted
+    }
+}
+
+impl<'r, 'd, B, R: decode::Full<'d>> Select<'d, R> for Application<'r, B> {
+    const ENABLED: bool = true;
+    fn try_head(
+        router: &R,
+        head: RetainedHead<section::Owner, SelectedHead<section::Plan>>,
+    ) -> Result<R::Head, decode::HeadError<R::Cause>> {
+        decode::Full::try_prefixed(router, head)
+    }
+}
+
+impl<'r, 'd, O, B, E> app::Application<'d, E, O> for Application<'r, B>
+where
+    B: Business<'r, 'd, O>,
+    O: Copy + Eq + 'd,
+    E: event::Evidence,
+{
+    type State = state::State<'r, B::Storage>;
+    type Timing = timing::On;
+    type Build = state::Error;
+
+    fn state(&self, capacity: app::Capacity) -> Result<Self::State, Self::Build> {
+        Self::State::try_new(self.bank, capacity, B::BUFFERED)
+    }
+
+    fn drive<X: app::Exchange<'d, Self, E, O>, R: app::Diagnostic<super::Failure, O>>(
+        &mut self,
+        state: &mut Self::State,
+        conn: &mut Connection<'d, E>,
+        turn: &mut app::Turn<'_, '_, 'd, O>,
+        egress: schedule::Egress,
+        http: &mut X,
+        report: &mut R,
+    ) -> Result<drain::Progress, app::Error<super::Failure>> {
+        if matches!(egress, schedule::Egress::Released) {
+            state.released();
+        }
         let now = turn.driver().driver_ref().clock().now();
-        let owner = self.owner;
+        let owner = turn.owner();
         let work = turn.work();
         let wake = turn.wake();
+        let mut events = drain::Events::new(work);
         let active = state.active.get();
-        let mut drain = drain::Events::new(work);
-        let store = match state.storage.entry() {
-            ControlFlow::Continue(store) => Some(store),
+        let root = match state.storage.entry() {
+            ControlFlow::Continue(store) => Some(super::Root { store, active }),
             ControlFlow::Break((storage, capacity)) => 'cold: {
                 while conn.has_event() {
-                    let Some(event) = http.next(conn, &mut drain, None, self.report)
+                    let Some((event, _)) = http
+                        .next::<(), _>(conn, &mut events, None, report)
                         .map_err(app::Error::Connection)?
                     else {
                         break;
                     };
-                    if matches!(
-                        event,
+                    match event {
                         server::Event::Head {
+                            message,
+                            head,
                             section: Section::Initial,
-                            ..
+                        } if !X::HTTP || super::is_grpc(head.fields()) => {
+                            let key = message.key();
+                            http.claim(key);
+                            let store =
+                                state::Store::try_new(&self.bank.limits, capacity, B::BUFFERED)
+                                    .map_err(super::Failure::Build)
+                                    .map_err(app::Error::Application)?;
+                            let store = storage.insert(store);
+                            store.io.work.plane = lanes::Kind::Semantic;
+                            let mut root = super::Root { store, active };
+                            self.initial(
+                                &mut root,
+                                conn,
+                                now,
+                                key,
+                                message.boundary(),
+                                head.into_parts().0,
+                                turn,
+                                report,
+                            )
+                            .map_err(super::Failure::Readiness)
+                            .map_err(app::Error::Application)?;
+                            break 'cold Some(root);
                         }
-                    ) {
-                        break 'cold Some(
-                            self.try_ready(storage, capacity, conn, turn, active, now, event)?,
-                        );
+                        event => http
+                            .event(conn, event, report)
+                            .map_err(app::Error::Connection)?,
                     }
                 }
                 None
             }
         };
         let mut tasks = drain::Progress::default();
-        let rearm = if let Some(store) = store {
+        let rearm = if let Some(mut root) = root {
             'work: {
-                let state = &mut *store;
-                while state.deadline().is_some_and(|at| at <= now) {
-                    let Some(_permit) = drain.permit() else {
+                while root.due(now) {
+                    let Some(_permit) = events.permit() else {
                         break 'work;
                     };
-                    let Some(key) = state.pop_deadline(now) else {
-                        conn.fail();
-                        break 'work;
-                    };
-                    if let Some(entry) = state.calls.entry(key) {
-                        self.fail(
-                            state,
+                    if let Some(selected) = root.expire(now, conn) {
+                        drop(self.fail(
+                            selected,
                             conn,
                             crate::Status::from_code(crate::Code::DeadlineExceeded),
-                            entry,
-                        );
+                            owner,
+                            report,
+                        ));
                     }
                 }
                 loop {
-                    let state = &mut *store;
-                    if mem::take(&mut state.egress_released) {
-                        self.egress(
-                            state,
-                            conn,
-                            active,
-                            schedule::Egress::Released,
-                            http,
-                        );
+                    if root.released() {
+                        self.egress(&mut root, conn, owner, true, http, report);
                     }
-                    let cursor = state.work.waiting;
-                    let retries = state.work.retries;
-                    let mut plane = state.work.plane;
-                    let selected = 'pick: {
-                        for _ in 0..if X::TASKS { 5 } else { 3 } {
-                            let ready = match plane {
-                                lanes::Kind::Protocol if conn.has_event() => Some(lanes::Kind::Protocol),
-                                lanes::Kind::Semantic if active.has_semantic() => Some(lanes::Kind::Semantic),
-                                lanes::Kind::Output
-                                    if X::completion().is_none()
-                                        && X::Timer::has_output(
-                                            now, &state.output_deadlines, active, cursor, retries,
-                                        ) => Some(lanes::Kind::Output),
-                                lanes::Kind::Completion(()) => match X::completion() {
-                                    Some(permission) if active.has_output() =>
-                                        Some(lanes::Kind::Completion(permission)),
-                                    Some(_) | None => None,
-                                },
-                                lanes::Kind::Task if X::TASKS && self.exec.has_tasks(owner) =>
-                                    Some(lanes::Kind::Task),
-                                _ => None,
-                            };
-                            if let Some(ready) = ready {
-                                state.work.plane = plane.next(X::TASKS);
-                                break 'pick Some(ready);
-                            }
-                            plane = plane.next(X::TASKS);
+                    let mut scan = root.scan::<O, B>();
+                    let plane = loop {
+                        let Some(plane) = root.next::<O, B, _>(&mut scan, now, conn) else {
+                            break None;
+                        };
+                        if matches!(plane, lanes::Kind::Task) && !self.business.has_tasks(owner) {
+                            continue;
                         }
-                        None
+                        root.select::<O, B>(plane);
+                        break Some(plane);
                     };
-                    match selected {
+                    match plane {
                         Some(lanes::Kind::Protocol) => {
-                            let Some(event) =
-                                http.next(conn, &mut drain, Some(store), self.report)
-                                    .map_err(app::Error::Connection)?
+                            let Some((event, slot)) = http
+                                .next(conn, &mut events, Some(&mut root.store.calls), report)
+                                .map_err(app::Error::Connection)?
                             else {
                                 break;
                             };
-                            self.event(now, store, conn, turn, active, event)
-                                .map_err(Failure::Readiness)
-                                .map_err(app::Error::Application)?;
+                            if let Some(slot) = slot {
+                                let mut selected = super::Selected::new(slot, &mut root.store.io);
+                                let result = match event {
+                                    server::Event::Head { head, message, .. } => {
+                                        selected.trailers(head.into_parts().0, message.boundary())
+                                    }
+                                    server::Event::Data { message, data } => selected.data(
+                                        data,
+                                        message.boundary(),
+                                        self.bank.limits.input(),
+                                    ),
+                                    server::Event::Reset { retired, .. } => {
+                                        if let Some(write) = retired {
+                                            http.retired(write);
+                                        }
+                                        if let Some(call) = selected.handler() {
+                                            self.business.cancel(call);
+                                        }
+                                        selected.discard(conn);
+                                        continue;
+                                    }
+                                    server::Event::Control
+                                    | server::Event::Established
+                                    | server::Event::Retired(_) => Ok(()),
+                                };
+                                if let Err(status) = result {
+                                    drop(self.fail(selected, conn, status, owner, report));
+                                }
+                            } else {
+                                match event {
+                                    server::Event::Head {
+                                        message,
+                                        head,
+                                        section: Section::Initial,
+                                    } if !X::HTTP || super::is_grpc(head.fields()) => {
+                                        let key = message.key();
+                                        http.claim(key);
+                                        self.initial(
+                                            &mut root,
+                                            conn,
+                                            now,
+                                            key,
+                                            message.boundary(),
+                                            head.into_parts().0,
+                                            turn,
+                                            report,
+                                        )
+                                        .map_err(super::Failure::Readiness)
+                                        .map_err(app::Error::Application)?;
+                                    }
+                                    event => http
+                                        .event(conn, event, report)
+                                        .map_err(app::Error::Connection)?,
+                                }
+                            }
                         }
                         Some(lanes::Kind::Semantic) => {
-                            let Some(_permit) = drain.permit() else {
+                            let Some(_permit) = events.permit() else {
                                 break;
                             };
-                            let Some(entry) = state.poll_ready::<0>(active) else {
+                            let Ok(mut selected) = root.ready::<0>() else {
                                 conn.fail();
                                 break;
                             };
-                            self.semantic(state, conn, turn, entry);
+                            if let Err(status) = self.semantic(&mut selected, conn, turn) {
+                                drop(self.fail(selected, conn, status, owner, report));
+                            }
                         }
                         Some(lanes::Kind::Output) => {
-                            let Some(_permit) = drain.permit() else {
+                            let Some(_permit) = events.permit() else {
                                 break;
                             };
-                            let Some(entry) = X::Timer::poll(now, state, active) else {
+                            let Ok(mut selected) = root.producing(now) else {
                                 conn.fail();
                                 break;
                             };
-                            if let Err(status) = self.output(now, state, conn, entry) {
-                                self.fail(state, conn, status, entry);
+                            if let Err(status) = self.producing::<O, E>(&mut selected, conn, now) {
+                                drop(self.fail(selected, conn, status, owner, report));
                             }
                         }
-                        Some(lanes::Kind::Completion(permission)) => {
-                            let Some(_permit) = drain.permit() else {
+                        Some(lanes::Kind::Completion(proof)) => {
+                            let Some(_permit) = events.permit() else {
                                 break;
                             };
-                            let Some(entry) = state.poll_ready::<1>(active) else {
+                            let Ok(mut selected) = root.ready::<1>() else {
                                 conn.fail();
                                 break;
                             };
-                            if let Err(status) = self.completion(permission, state, conn, entry) {
-                                self.fail(state, conn, status, entry);
+                            if let Err(status) = self.completed::<O, E>(proof, &mut selected, conn)
+                            {
+                                drop(self.fail(selected, conn, status, owner, report));
                             }
-                            self.exec.wake_tasks();
+                            self.business.completion_released();
                         }
                         Some(lanes::Kind::Task) => {
-                            tasks = self.exec.drive_tasks(owner, work, turn.driver());
-                            self.egress(
-                                state,
-                                conn,
-                                active,
-                                schedule::Egress::Unchanged,
-                                http,
-                            );
+                            tasks = self.business.poll_tasks(turn);
+                            self.egress(&mut root, conn, owner, false, http, report);
                             break;
                         }
                         None => {
-                            let (_, edge) = self.egress(
-                                state,
-                                conn,
-                                active,
-                                schedule::Egress::Unchanged,
-                                http,
-                            );
-                            match edge {
-                                active::Edge::None => break,
-                                active::Edge::Wake => {}
+                            if !self.egress(&mut root, conn, owner, false, http, report) {
+                                break;
                             }
                         }
                     }
                 }
             }
-            let state = &*store;
-            if X::TASKS && self.exec.has_tasks(owner) {
-                tasks.exhaust();
-            }
-            let task = X::TASKS && active.has_work();
-            let output = X::completion().is_none()
-                && X::Timer::has_output(
-                    now,
-                    &state.output_deadlines,
-                    active,
-                    state.work.waiting,
-                    state.work.retries,
-                );
-            conn.has_event()
-                || state.deadline().is_some_and(|at| at <= now)
-                || state.egress_released
-                || task
-                || output
-                || state.calls.has_runnable()
+            root.pending::<O, B, _>(now, conn)
         } else {
             let pending = conn.has_event();
             if !pending {
@@ -379,70 +1072,56 @@ where
             }
             pending
         };
-        let mut result = drain.finish();
-        result.merge(tasks);
-        if rearm && !result.is_exhausted() {
+        if self.business.has_tasks(owner) {
+            tasks.exhaust();
+        }
+        let mut progress = events.finish();
+        progress.merge(tasks);
+        if rearm && !progress.is_exhausted() {
             wake.wake();
         }
-        Ok(result)
+        Ok(progress)
     }
 
-    #[inline(never)]
-    fn try_ready<'s, E: event::Evidence>(
-        &mut self,
-        storage: &'s mut X::Storage<Store<'r, 'd, Handler<X::Call, X::State>, X::Timer>>,
-        capacity: app::Capacity,
-        conn: &mut Connection<'d, E>,
-        turn: &mut app::Turn<'_, '_, '_, 'd, O>,
-        active: &'r active::Signals,
-        now: clock::Moment<'d>,
-        event: server::Event<Connection<'d, E>>,
-    ) -> Result<&'s mut Store<'r, 'd, Handler<X::Call, X::State>, X::Timer>, app::Error<Failure>>
-    where
-        X::Storage<Store<'r, 'd, Handler<X::Call, X::State>, X::Timer>>:
-            state::storage::Storage<'r, 'd, Handler<X::Call, X::State>, X::Timer>,
-    {
-        let store = Store::try_new(self.limits, capacity, X::BUFFERED)
-            .map_err(Failure::Build)
-            .map_err(app::Error::Application)?;
-        let store = storage.insert(store);
-        store.work.plane = lanes::Kind::Semantic;
-        self.event(now, store, conn, turn, active, event)
-            .map_err(Failure::Readiness)
-            .map_err(app::Error::Application)?;
-        Ok(store)
+    fn close(&mut self, state: &mut Self::State, conn: &mut Connection<'d, E>, _: O) {
+        if let ControlFlow::Continue(store) = state.storage.entry() {
+            let mut root = super::Root {
+                store,
+                active: state.active.get(),
+            };
+            if B::TASKS || B::Timer::timers(&mut root.store.io.output_deadlines).is_some() {
+                for index in 0..root.capacity() {
+                    let Some(mut selected) = root.call(index) else {
+                        continue;
+                    };
+                    if let Some(call) = selected.handler() {
+                        self.business.cancel(call);
+                    }
+                    selected.cancel_output_timer();
+                }
+            }
+            root.close(conn);
+        }
     }
 
-    pub(super) fn fail<E: event::Evidence>(
-        &mut self,
-        state: &mut Store<'r, 'd, Handler<X::Call, X::State>, X::Timer>,
-        conn: &mut Connection<'d, E>,
-        status: crate::Status,
-        entry: active::Entry<'r>,
-    ) {
-        self.cancel(state, entry);
-        state.send_error(conn, status, entry, self.owner, self.report)
+    fn wake(state: &mut Self::State, wake: schedule::Wake<Key>) -> bool {
+        state.wake(wake)
     }
-
-    pub(super) fn complete<E: event::Evidence>(
-        &mut self,
-        state: &mut Store<'r, 'd, Handler<X::Call, X::State>, X::Timer>,
-        conn: &mut Connection<'d, E>,
-        entry: active::Entry<'r>,
-    ) {
-        <X::Timer as state::Timing<'d>>::cancel(&mut state.output_deadlines, entry);
-        self.cancel(state, entry);
-        state.complete(conn, entry);
+    fn released(state: &mut Self::State) {
+        state.released();
     }
+    fn activity(state: &Self::State) -> schedule::Quiescence {
+        state.activity()
+    }
+}
 
-    pub(super) fn cancel(
-        &mut self,
-        state: &mut Store<'r, 'd, Handler<X::Call, X::State>, X::Timer>,
-        entry: active::Entry<'r>,
-    ) {
-        let Some(call) = state.calls.handler_mut(entry.key()) else {
-            return;
-        };
-        self.exec.cancel(self.owner, entry, call)
+impl<'r, 'd, O, B, E> app::Timed<'d, E, O> for Application<'r, B>
+where
+    B: Business<'r, 'd, O>,
+    O: Copy + Eq + 'd,
+    E: event::Evidence,
+{
+    fn deadline(&self, state: &Self::State) -> Option<clock::Deadline<'d>> {
+        state.deadline()
     }
 }

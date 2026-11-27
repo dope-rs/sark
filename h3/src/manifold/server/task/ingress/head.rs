@@ -1,73 +1,434 @@
-use sark_core::body::{Policy, receive::raw::Receive};
-use core::{convert::Infallible, ops::ControlFlow};
+use std::{mem::MaybeUninit, num::NonZero, ops::ControlFlow, pin::Pin};
 
-use conn::scope;
-use dope::core::driver::schedule::clock;
-use dope_quic::{conn, conn::id, stream, wire::stream::Id};
-use o3::buffer::{resident, segments::Shape};
-use requests::{book::claim, entries};
+use dope::core::driver::{
+    self,
+    schedule::{app, clock, ready},
+};
+use dope_quic::{
+    conn::{self, id, scope},
+    stream,
+    wire::stream::Id,
+};
+use o3::{
+    buffer::segments,
+    mem::{quota, slot},
+};
 use sark_core::{
-    body::{admit, buffered},
+    body::credit,
     deadline::timeline,
-    decode::{
-        exec, request,
-        request::admit::{Start as _, Stop as _},
-        state,
-    },
-    duplex, life,
-    manifold::{
-        stream::Boundary,
-        task::{app::Runtime, response},
-    },
+    life::{self, exchange},
+    manifold::{stream::Boundary, task::app::Spec},
 };
-use sark_http::payload::{
-    response::{Method, status::Code},
-};
+use sark_http::field::metadata::section::rules;
 
 use crate::{
     frame,
     manifold::{
-        self, encoder, requests,
-        server::{self, deadline, deadline::state::State, failure, rotation},
+        self, encoder, owners, requests,
+        requests::entries::live::Input,
+        server::{self, deadline, deadline::state::State, failure, rotation, session::finish},
     },
 };
 
-/// The request transition has consumed its resident loan before session I/O resumes.
-pub(in crate::manifold::server) enum Outcome {
+pub enum Outcome {
     Done,
     Reject(frame::ErrorCode),
     Close(frame::ErrorCode),
 }
 
-pub(in crate::manifold::server) struct Head<'a, 'd, R, O, E, const ID: u8>
+#[derive(Clone, Copy, Debug)]
+pub enum InputWork {
+    NeedInput,
+    PollRequired,
+}
+
+pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID>> {
+    type Task;
+    type Incoming: sark_core::decode::incoming::Incoming;
+
+    fn rejection(
+        error: &sark_core::manifold::task::Error<Self::Admission>,
+    ) -> sark_core::route::Reject;
+
+    fn register(
+        self: Pin<&Self>,
+        owner: ready::task::owner::Owner<Self::Target>,
+    ) -> Result<(), Self::OwnerCause>;
+
+    fn try_retire(
+        self: Pin<&Self>,
+        owner: ready::task::owner::Owner<Self::Target>,
+    ) -> Result<(), Self::RetireCause>;
+
+    fn has_work(self: Pin<&Self>, scope: ready::task::owner::Scope<Self::Target>) -> bool;
+
+    fn wake(self: Pin<&mut Self>, scope: ready::task::owner::Scope<Self::Target>) -> bool;
+
+    fn cancel(self: Pin<&mut Self>, task: Self::Task);
+
+    fn resume(
+        self: Pin<&mut Self>,
+        task: &Self::Task,
+    ) -> sark_core::manifold::task::response::Access<()>;
+
+    fn consume_head<'a, 'out, O>(
+        self: Pin<&mut Self>,
+        task: &Self::Task,
+        destination: encoder::Encoder<
+            'a,
+            'd,
+            Self::Plan,
+            slot::Occupied<
+                'out,
+                encoder::Initial<O::Retention, MaybeUninit<crate::conn::io::replies::Pending<'d>>>,
+            >,
+            (),
+            (),
+            O,
+            id::Handle<id::Driver<'d>, ID>,
+        >,
+    ) -> sark_core::manifold::task::response::Access<
+        Result<slot::Occupied<'out, encoder::Pending<'d, O::Retention>>, crate::conn::Error>,
+    >
+    where
+        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
+        O::Retention: stream::release::Mode;
+
+    fn h3_begin<'a, 'scope, G, O, D, B, const RECONCILE: bool>(
+        &self,
+        head: Self::Head,
+        root: Input<'a, 'd, Self, O::Retention, G, ID>,
+        vacancy: credit::Loan<slot::Vacant<'a, Self::Incoming>, G>,
+        ledger: &mut credit::raw::Ledger<'_, G>,
+        native: Head<'_, 'scope, 'd, Self::Plan, O, D, B, ID, RECONCILE>,
+        segments: &segments::source::ContiguousPool<'d>,
+        limit: usize,
+        boundary: Boundary,
+    ) -> Outcome
+    where
+        Self: 'a,
+        G: credit::Origin,
+        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
+            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+        O::Retention: stream::release::Mode,
+        D: State<'d>,
+        B: stream::Recv;
+
+    fn push_incoming<'a, 'scope, G, O, D, B, const RECONCILE: bool>(
+        root: Input<'a, 'd, Self, O::Retention, G, ID>,
+        input: credit::Loan<slot::Occupied<'a, Self::Incoming>, G>,
+        ledger: &mut credit::raw::Ledger<'_, G>,
+        native: Head<'_, 'scope, 'd, Self::Plan, O, D, B, ID, RECONCILE>,
+        source: segments::Source<'d>,
+        boundary: Boundary,
+        request: credit::Limits,
+        connection: credit::Limits,
+    ) -> Option<InputWork>
+    where
+        Self: 'a,
+        G: credit::Origin,
+        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
+            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+        O::Retention: stream::release::Mode,
+        D: State<'d>,
+        B: stream::Recv;
+
+    fn finish_incoming<'a, 'scope, G, O, D, B, const RECONCILE: bool>(
+        &self,
+        root: Input<'a, 'd, Self, O::Retention, G, ID>,
+        input: credit::Loan<slot::Occupied<'a, Self::Incoming>, G>,
+        ledger: &mut credit::raw::Ledger<'_, G>,
+        native: Head<'_, 'scope, 'd, Self::Plan, O, D, B, ID, RECONCILE>,
+    ) where
+        Self: 'a,
+        G: credit::Origin,
+        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
+            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+        O::Retention: stream::release::Mode,
+        D: State<'d>,
+        B: stream::Recv;
+
+    fn poll_incoming<'a, 'scope, G, O, D, B, const RECONCILE: bool>(
+        self: Pin<&mut Self>,
+        root: Input<'a, 'd, Self, O::Retention, G, ID>,
+        input: credit::Loan<slot::Occupied<'a, Self::Incoming>, G>,
+        ledger: &mut credit::raw::Ledger<'_, G>,
+        native: Head<'_, 'scope, 'd, Self::Plan, O, D, B, ID, RECONCILE>,
+        budget: NonZero<usize>,
+        parent: ready::Target<'d>,
+    ) -> ControlFlow<(), Option<requests::Id>>
+    where
+        Self: 'a,
+        G: credit::Origin,
+        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
+            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+        O::Retention: stream::release::Mode,
+        D: State<'d>,
+        B: stream::Recv;
+
+    fn drive_tasks<'turn, O, L, E, Q, B, C>(
+        self: Pin<&mut Self>,
+        conns: C,
+        life: &mut O,
+        build: bool,
+        parent: ready::Target<'d>,
+        work: app::Work<'turn, 'd>,
+        driver: &mut driver::Local<'d>,
+    ) -> quota::Admission<app::step::Flow>
+    where
+        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
+            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+        O::Retention: stream::release::Mode,
+        L: rotation::Policy<'d>,
+        E: deadline::Policy<'d>,
+        E::State: State<'d>,
+        B: stream::Retain<'d>,
+        server::Handler<'d, Self, O, L, E, Q>: dope_quic::runtime::mux::handler::Handler<
+                'd,
+                ID,
+                B,
+                id::Driver<'d>,
+                Connection = server::Session<'d, Self, ID, L, E::State, O::Retention>,
+            >,
+        C: dope_quic::runtime::mux::app::Set<
+                'd,
+                server::Handler<'d, Self, O, L, E, Q>,
+                ID,
+                B,
+                id::Driver<'d>,
+            >;
+}
+
+pub struct Head<'a, 'scope, 'd, P, O, D, B, const ID: u8, const RECONCILE: bool>
 where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
+    P: rules::Policy,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
-    O::Retention: dope_quic::stream::release::Mode,
-    E: State<'d>,
+    O::Retention: stream::release::Mode,
+    D: State<'d>,
+    B: stream::Recv,
 {
-    pub(super) h3: &'a mut manifold::Session<'d, R::Plan>,
-    pub(super) deadline: &'a mut E,
-    pub(super) app: &'a R,
-    pub(super) life: &'a mut O,
-    pub(super) handle: id::Handle<id::Driver<'d>, ID>,
-    pub(super) claim: claim::Claim<'a, 'd, R, O::Retention, Method>,
-    pub(super) now: clock::Moment<'d>,
+    pub(in crate::manifold) h3: &'a mut manifold::Session<'d, P>,
+    pub(in crate::manifold) deadline: &'a mut D,
+    pub(in crate::manifold) life: &'a mut O,
+    pub(in crate::manifold) conn: &'a mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
+    pub(in crate::manifold) handle: id::Handle<id::Driver<'d>, ID>,
+    pub(in crate::manifold) now: clock::Moment<'d>,
+}
+
+impl<'scope, 'd, P, O, D, B, const ID: u8, const RECONCILE: bool>
+    Head<'_, 'scope, 'd, P, O, D, B, ID, RECONCILE>
+where
+    P: rules::Policy,
+    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
+        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+    O::Retention: stream::release::Mode,
+    D: State<'d>,
+    B: stream::Recv,
+{
+    pub fn connection(&self) -> id::Handle<id::Driver<'d>, ID> {
+        self.handle
+    }
+
+    pub fn unsupported(&mut self) -> frame::ErrorCode {
+        let error = requests::Error::Unsupported;
+        self.life.diagnostic(&error);
+        server::request_error_code(error)
+    }
+
+    pub fn admitted<A, G>(
+        &mut self,
+        input: &Input<'_, 'd, A, O::Retention, G, ID>,
+        boundary: Boundary,
+    ) -> Result<(), frame::ErrorCode>
+    where
+        A: Application<'d, ID, Plan = P>,
+        G: credit::Origin,
+    {
+        let id = input.id();
+        let transition = match boundary {
+            Boundary::More => timeline::Transition::HeadAdmitted,
+            Boundary::End => timeline::Transition::InputAdmitted,
+        };
+        D::transition(self.deadline, id, transition, self.now).map_err(deadline::code)?;
+        let flow = exchange::Id::new(self.handle, id.stream_id());
+        self.life.observe(life::Event::HeadAdmitted(flow));
+        if matches!(boundary, Boundary::End) {
+            self.life.observe(life::Event::InputFinished(flow));
+        }
+        Ok(())
+    }
+
+    pub fn input_finished<A, G>(&mut self, input: &Input<'_, 'd, A, O::Retention, G, ID>)
+    where
+        A: Application<'d, ID, Plan = P>,
+        G: credit::Origin,
+    {
+        self.life
+            .observe(life::Event::InputFinished(exchange::Id::new(
+                self.handle,
+                input.id().stream_id(),
+            )));
+    }
+
+    pub fn evidence<'a, A, G>(
+        &'a mut self,
+        input: &Input<'_, 'd, A, O::Retention, G, ID>,
+    ) -> O::Body<'a>
+    where
+        A: Application<'d, ID, Plan = P>,
+        G: credit::Origin,
+    {
+        self.life
+            .body(exchange::Id::new(self.handle, input.id().stream_id()))
+    }
+
+    pub fn response_ready<A, G>(
+        &mut self,
+        input: &Input<'_, 'd, A, O::Retention, G, ID>,
+    ) -> Result<(), frame::ErrorCode>
+    where
+        A: Application<'d, ID, Plan = P>,
+        G: credit::Origin,
+    {
+        input.response_ready(self.deadline, self.now)
+    }
+
+    pub fn encoder<'a, 's, A, G>(
+        &'a mut self,
+        input: &Input<'_, 'd, A, O::Retention, G, ID>,
+        initial: &'s mut encoder::Initial<O::Retention, ()>,
+    ) -> encoder::Encoder<
+        'a,
+        'd,
+        P,
+        &'s mut encoder::Initial<O::Retention, ()>,
+        (),
+        (),
+        O,
+        id::Handle<id::Driver<'d>, ID>,
+    >
+    where
+        A: Application<'d, ID, Plan = P>,
+        G: credit::Origin,
+    {
+        encoder::Encoder::deferred::<O, id::Handle<id::Driver<'d>, ID>>(
+            self.h3.h3_mut(),
+            input.id().target(),
+            input.method(),
+            initial,
+        )
+    }
+
+    pub fn close(&mut self, code: frame::ErrorCode) {
+        manifold::close_connection_scoped(self.conn, code);
+    }
+
+    pub(in crate::manifold) fn started(&mut self, id: requests::Id) {
+        self.life
+            .observe(life::Event::TaskAdmitted(exchange::Id::new(
+                self.handle,
+                id.stream_id(),
+            )));
+        if let Err(error) = D::transition(
+            self.deadline,
+            id,
+            timeline::Transition::HandlerStarted,
+            self.now,
+        ) {
+            self.close(deadline::code(error));
+        }
+    }
+
+    pub(in crate::manifold) fn response_error(
+        &mut self,
+        id: requests::Id,
+        error: Result<frame::ErrorCode, crate::conn::Error>,
+    ) -> frame::ErrorCode {
+        match error {
+            Ok(code) => code,
+            Err(error) => failure::response(self.life, self.handle, id, error),
+        }
+    }
+
+    pub(in crate::manifold) fn reject_input(
+        &mut self,
+        id: requests::Id,
+        code: frame::ErrorCode,
+    ) -> Option<conn::stream::resident::Handle<'scope>> {
+        let resident = match self.h3.bind(self.conn, id.local()) {
+            Ok(resident) => resident,
+            Err(error) => {
+                self.close(error.code());
+                return None;
+            }
+        };
+        if let Err(error) = self.h3.ingress().reject(self.conn, id.stream_id()) {
+            self.life.diagnostic(&error);
+            self.close(error.code());
+            return None;
+        }
+        let code = dope_quic::errors::Code::from_u16(code.wire_code());
+        if let Err(error) = self.conn.streams().try_stop(resident, code) {
+            let error: manifold::Error = error.into();
+            self.close(error.code());
+            return None;
+        }
+        Some(resident)
+    }
+
+    pub(in crate::manifold) fn rejected(
+        &mut self,
+        id: requests::Id,
+        resident: conn::stream::resident::Handle<'scope>,
+        code: frame::ErrorCode,
+    ) {
+        owners::Projection::new(self.life, self.handle).reset_bound(self.conn, resident, code);
+        self.retired(id, false);
+    }
+
+    pub(in crate::manifold) fn retired(&mut self, id: requests::Id, retained: bool) {
+        let retired = if retained {
+            finish::retained(self.deadline, id, self.now)
+        } else {
+            finish::removed(self.h3, self.deadline, self.now, self.conn, id, false)
+        };
+        exchange::Id::new(self.handle, id.stream_id()).retire(self.life, life::Outcome::Rejected);
+        if let Err(error) = retired {
+            self.close(error.code());
+        }
+    }
+
+    pub(in crate::manifold) fn task_rejected<A: Application<'d, ID>>(
+        &mut self,
+        id: requests::Id,
+        retained: bool,
+        error: sark_core::manifold::task::Error<A::Admission>,
+    ) {
+        let code = match A::rejection(&error) {
+            sark_core::route::Reject::Unavailable | sark_core::route::Reject::PayloadTooLarge => {
+                frame::ErrorCode::ExcessiveLoad
+            }
+            sark_core::route::Reject::BadRequest => frame::ErrorCode::Message,
+            sark_core::route::Reject::Internal => frame::ErrorCode::Internal,
+        };
+        owners::Projection::new(self.life, self.handle).reset(self.conn, id.target(), code);
+        self.retired(id, retained);
+    }
 }
 
 pub(super) fn finish<'d, R, O, L, E, B, const ID: u8, const RECONCILE: bool>(
-    state: &mut server::Session<'d, R, L, E, O::Retention>,
+    state: &mut server::Session<'d, R, ID, L, E, O::Retention>,
     app: &R,
     life: &mut O,
-    conn: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+    conn: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
     handle: id::Handle<id::Driver<'d>, ID>,
     id: requests::Id,
     now: clock::Moment<'d>,
 ) where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
+    R: Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: dope_quic::stream::release::Mode,
+    O::Retention: stream::release::Mode,
     L: rotation::Policy<'d>,
     E: State<'d>,
     B: stream::Recv,
@@ -82,307 +443,4 @@ pub(super) fn finish<'d, R, O, L, E, B, const ID: u8, const RECONCILE: bool>(
         return;
     }
     state.finish_input(app, life, conn, handle, id, now);
-}
-
-impl<'a, 'd, R, O, E, const ID: u8> Head<'a, 'd, R, O, E, ID>
-where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: dope_quic::stream::release::Mode,
-    E: State<'d>,
-{
-
-    fn reject(self, error: requests::Error) -> Outcome {
-        self.life.diagnostic(&error);
-        Outcome::Reject(server::request_error_code(error))
-    }
-
-    fn status(self, code: Code) -> Outcome {
-        let id = self.claim.id();
-        self.claim.respond(code);
-        match E::transition(
-            self.deadline,
-            id,
-            timeline::Transition::ResponseReady,
-            self.now,
-        ) {
-            Ok(()) => Outcome::Done,
-            Err(error) => Outcome::Close(deadline::code(error)),
-        }
-    }
-
-    fn build<S: state::TaskSlot<'d, R::Prepared>>(
-        self,
-        slot: S,
-        mode: <S::Request as sark_core::route::Own>::Mode,
-        start: admit::Start,
-    ) -> Outcome
-    where
-        <R::Prepared as request::Prepared<'d>>::Family:
-            state::Family<'d, R::Prepared, Native = R::Build>,
-    {
-        use sark_core::route::Mode as _;
-        let (id, build) = match S::start(slot, self.app.sequence()) {
-            Ok(build) => build,
-            Err(sark_core::decode::dispatch::Error::Invalid(reject)) =>
-                return self.status(reject.status()),
-            Err(sark_core::decode::dispatch::Error::Busy | sark_core::decode::dispatch::Error::Sequence(_)) =>
-                return Outcome::Reject(frame::ErrorCode::ExcessiveLoad),
-            Err(sark_core::decode::dispatch::Error::Body(never)
-                | sark_core::decode::dispatch::Error::Encode(never)) => match never {},
-            Err(sark_core::decode::dispatch::Error::Pending
-                | sark_core::decode::dispatch::Error::Moved
-                | sark_core::decode::dispatch::Error::Unsupported) =>
-                    return Outcome::Reject(frame::ErrorCode::Internal),
-        };
-        let receiver = match start {
-            admit::Start::Open(open) => sark_core::body::stream::Stream::new(
-                open, sark_core::body::flow::Construction::new(build),
-            ),
-            admit::Start::Finished(done) =>
-                sark_core::body::stream::Stream::finished(done, build),
-        };
-        self.claim.into_entry().build(S::native(id, mode.into_native(receiver)));
-        Outcome::Done
-    }
-
-    fn task(
-        self,
-        request: request::Admitted<exec::Task, R::Prepared, admit::Track<admit::Finished>>,
-    ) -> Outcome {
-        match self.claim.into_entry().task(request) {
-            Ok(()) => Outcome::Done,
-            Err(error) => Outcome::Reject(server::body_error_code(error.error().error())),
-        }
-    }
-
-    fn duplex<K>(self, slot: K, done: Boundary) -> Outcome
-    where
-        K: state::Slot<'d, R::Prepared, Prepared = R::Prepared>,
-    {
-        let request = slot.admit::<exec::Duplex, _>(());
-        match duplex::Application::try_open(self.app, request) {
-            Ok((peer, ())) => match self.claim.connect(peer, done) {
-                Ok(()) => Outcome::Done,
-                Err(error) => {
-                    self.life.diagnostic(&error);
-                    Outcome::Reject(server::request_error_code(error))
-                }
-            },
-            Err((error, ())) => {
-                let code = match error {
-                    duplex::OpenError::InvalidRequest(error) => R::reject(error).status(),
-                    duplex::OpenError::Length => Code::BAD_REQUEST,
-                    duplex::OpenError::Unsupported => Code::INTERNAL_SERVER_ERROR,
-                };
-                self.status(code)
-            }
-        }
-    }
-}
-
-impl<'d, R, O, E, const ID: u8> state::Map<'d, R::Prepared, state::Admitted, entries::Receiving<'d>>
-    for Head<'_, 'd, R, O, E, ID>
-where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: dope_quic::stream::release::Mode,
-    E: State<'d>,
-{
-    type Break = Outcome;
-    type Retained = Self;
-
-    fn sync_open<S: state::Slot<'d, R::Prepared, Kind = exec::Sync>>(
-        self,
-        slot: S,
-        body: admit::Track<admit::Open>,
-    ) -> ControlFlow<Self::Break, (Self, S, <S::Body as Policy>::Receiving<'d, Shape<resident::Shared<'d>>>)> {
-        ControlFlow::Continue((self, slot, <<S::Body as Policy>::Receiving<'d, Shape<resident::Shared<'d>>> as Receive<'d, Shape<resident::Shared<'d>>>>::new(body)))
-    }
-
-    fn sync_done<S: state::Slot<'d, R::Prepared, Kind = exec::Sync>>(
-        self,
-        slot: S,
-        body: admit::Track<admit::Finished>,
-    ) -> ControlFlow<Self::Break, (Self, S, Infallible)> {
-        ControlFlow::Break(self.sync(slot, body))
-    }
-
-    fn task_open<S: state::TaskSlot<'d, R::Prepared>>(
-        self,
-        slot: S,
-        body: admit::Track<admit::Open>,
-    ) -> ControlFlow<Self::Break, (Self, S, buffered::State<Shape<resident::Shared<'d>>>)> {
-        match <<S::Request as sark_core::route::Own>::Mode as sark_core::route::Mode>::streaming() {
-            Some(mode) =>
-                ControlFlow::Break(self.build(slot, mode, admit::Start::Open(body))),
-            None => ControlFlow::Continue((self, slot, buffered::State::new(body))),
-        }
-    }
-
-    fn task_done<S: state::TaskSlot<'d, R::Prepared>>(
-        self,
-        slot: S,
-        body: admit::Track<admit::Finished>,
-    ) -> ControlFlow<Self::Break, (Self, S, Infallible)> {
-        match <<S::Request as sark_core::route::Own>::Mode as sark_core::route::Mode>::streaming() {
-            Some(mode) =>
-                ControlFlow::Break(self.build(slot, mode, admit::Start::Finished(body))),
-            None => ControlFlow::Break(self.task(slot.admit(body))),
-        }
-    }
-
-    fn duplex_open<S: state::Slot<'d, R::Prepared, Prepared = R::Prepared>>(
-        self,
-        slot: S,
-        _: (),
-    ) -> ControlFlow<Self::Break, (Self, S, Infallible)> {
-        ControlFlow::Break(self.duplex(slot, Boundary::More))
-    }
-
-    fn duplex_done<S: state::Slot<'d, R::Prepared, Prepared = R::Prepared>>(
-        self,
-        slot: S,
-        _: (),
-    ) -> ControlFlow<Self::Break, (Self, S, Infallible)> {
-        ControlFlow::Break(self.duplex(slot, Boundary::End))
-    }
-
-    fn reject_open<S: state::Slot<'d, R::Prepared>>(
-        self,
-        _: S,
-        _: admit::Track<admit::Open>,
-    ) -> ControlFlow<Self::Break, (Self, S, Infallible)> {
-        ControlFlow::Break(self.reject(requests::Error::Unsupported))
-    }
-
-    fn reject_done<S: state::Slot<'d, R::Prepared>>(
-        self,
-        _: S,
-        _: admit::Track<admit::Finished>,
-    ) -> ControlFlow<Self::Break, (Self, S, Infallible)> {
-        ControlFlow::Break(self.reject(requests::Error::Unsupported))
-    }
-}
-
-mod raw {
-    use super::*;
-    use std::ptr;
-    use o3::mem::slot as storage;
-    use crate::manifold::requests::entries::live::raw as resident;
-
-    impl<'a, 'd, R, O, E, const ID: u8> Head<'a, 'd, R, O, E, ID>
-    where
-        R: Runtime<'d, Target = server::Handle<'d, ID>>,
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        O::Retention: dope_quic::stream::release::Mode,
-        E: State<'d>,
-    {
-        pub(in crate::manifold::server::task::ingress) fn begin(
-            mut self,
-            request: <R::Head as request::Head<'d>>::Start,
-        ) -> Outcome {
-            let id = self.claim.id();
-            let method = self.claim.method();
-            let place = ptr::from_mut(self.claim.reserved.entry_mut());
-            // This Head owns the still-empty Reserved slot. No map or queue
-            // operation runs until the selected reply owner has ended.
-            unsafe { resident::stop(place) };
-            let response = match 'response: {
-                let request = {
-                    let output: storage::Vacant<'_, encoder::Pending<'d, O::Retention>> =
-                        unsafe { resident::vacant(place.cast::<u8>()) };
-                    let destination = encoder::Encoder::resident::<O, id::Handle<id::Driver<'d>, ID>>(
-                        self.h3.h3_mut(), id.target(), method, output,
-                        response::State::Complete(life::Outcome::Rejected),
-                    );
-                    match request.admit(self.app, destination) {
-                        ControlFlow::Continue(request) => {
-                            unsafe { place.write(entries::Entry::Reserved) };
-                            request
-                        }
-                        ControlFlow::Break(stop) => break 'response stop.into_result(),
-                    }
-                };
-                return match state::Flow::map_retain(request, self) {
-                    ControlFlow::Continue((this, request)) => {
-                        this.claim.into_entry().buffer(request);
-                        Outcome::Done
-                    }
-                    ControlFlow::Break(outcome) => outcome,
-                };
-            } {
-                Ok(response) => response,
-                Err(error) => {
-                    unsafe { place.write(entries::Entry::Reserved) };
-                    return Outcome::Reject(match error {
-                        Ok(code) => code,
-                        Err(cause) => failure::response(self.life, self.handle, id, cause),
-                    });
-                }
-            };
-            if let Err(error) = E::transition(
-                self.deadline, id, timeline::Transition::ResponseReady, self.now,
-            ) {
-                encoder::Pending::discard(response, self.h3.h3_mut(), id);
-                unsafe { place.write(entries::Entry::Reserved) };
-                return Outcome::Close(deadline::code(error));
-            }
-            unsafe {
-                place.write(entries::Entry::Closing(response.into_inner()));
-            }
-            self.claim.into_entry().ready();
-            Outcome::Done
-        }
-
-        pub(super) fn sync<S: state::Slot<'d, R::Prepared, Kind = exec::Sync>>(
-            mut self,
-            slot: S,
-            body: admit::Track<admit::Finished>,
-        ) -> Outcome {
-            let id = self.claim.id();
-            let method = self.claim.method();
-            let body = match S::Body::empty(body) {
-                Ok(body) => body,
-                Err(error) => {
-                    let place = ptr::from_mut(self.claim.reserved.entry_mut());
-                    unsafe { resident::stop(place) };
-                    return Outcome::Reject(server::body_error_code(&error));
-                }
-            };
-            let request = slot.finished::<state::Received<'d>>(body);
-            if let Err(error) = E::transition(
-                self.deadline, id, timeline::Transition::ResponseReady, self.now,
-            ) {
-                return Outcome::Close(deadline::code(error));
-            }
-            let place = ptr::from_mut(self.claim.reserved.entry_mut());
-            unsafe { resident::stop(place) };
-            let output: storage::Vacant<'_, encoder::Pending<'d, O::Retention>> =
-                unsafe { resident::vacant(place.cast::<u8>()) };
-            let destination = encoder::Encoder::resident::<O, id::Handle<id::Driver<'d>, ID>>(
-                self.h3.h3_mut(), id.target(), method, output,
-                response::State::Complete(life::Outcome::Completed),
-            );
-            match self.app.try_dispatch(request, destination) {
-                Ok(response) => {
-                    unsafe {
-                        place.write(entries::Entry::Response(response.into_inner()));
-                    }
-                    self.claim.into_entry().ready();
-                    Outcome::Done
-                }
-                Err(error) => {
-                    unsafe { place.write(entries::Entry::Reserved) };
-                    Outcome::Reject(match error {
-                        Ok(code) => code,
-                        Err(cause) => failure::response(self.life, self.handle, id, cause),
-                    })
-                }
-            }
-        }
-    }
 }

@@ -417,7 +417,7 @@ impl Config {
             },
             ingress: conn::IngressState {
                 budget: conn::ByteBudget::new(ingress.retained_bytes),
-                segments: segments::Pool::try_new(segments::Plan {
+                segments: segments::source::ContiguousPool::try_new(segments::Plan {
                     segments: ingress.segment_capacity,
                     chains: ingress.segment_capacity / 2,
                 })?,

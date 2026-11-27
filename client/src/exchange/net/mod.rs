@@ -45,7 +45,7 @@ pub(crate) mod waiters;
 pub(crate) use claim::Claim;
 use claim::{Acquire, Arm};
 pub(crate) use outcome::Outcome;
-pub(crate) use output::Output;
+pub(crate) use output::publish;
 pub(crate) use pools::Pool;
 pub(crate) use queues::{PoolTag, ReadyQueue};
 pub(crate) use tagged::Tagged;
@@ -192,7 +192,7 @@ where
 {
     pub(crate) fn note_connect(
         &self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         id: Id<'d, ID>,
     ) -> Result<(), Open> {
         let state = self

@@ -1,9 +1,9 @@
-use cartel_redis::value::source::ScoredText;
+use cartel_redis::value::list::pair::ScoredText;
 use o3::buffer::write::Sink;
 use sark_http::payload::response::exact::Overflow;
 use sark_json::writing::{TryEncode, TrySize};
 
-pub(super) struct Scores<T>(pub(super) T);
+pub(super) struct Scores<'s, 'app, 'd>(pub(super) ScoredText<'s, 'app, 'd>);
 
 #[sark_json::json(try_encode)]
 struct Entry<'a> {
@@ -20,7 +20,7 @@ impl<'a> From<(&'a str, f64)> for Entry<'a> {
     }
 }
 
-impl<T: ScoredText> TrySize for Scores<T> {
+impl TrySize for Scores<'_, '_, '_> {
     fn try_size(&self) -> Result<usize, Overflow> {
         let mut size = 2;
         for (i, row) in self.0.iter().enumerate() {
@@ -31,7 +31,7 @@ impl<T: ScoredText> TrySize for Scores<T> {
     }
 }
 
-impl<T: ScoredText> TryEncode for Scores<T> {
+impl TryEncode for Scores<'_, '_, '_> {
     fn try_write<W: Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
         writer.write_slice(b"[")?;
         for (i, row) in self.0.iter().enumerate() {

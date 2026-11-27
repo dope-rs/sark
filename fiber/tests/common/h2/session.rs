@@ -1,4 +1,4 @@
-use o3::buffer::{resident, segments::Shape, write::Slice};
+use o3::buffer::{resident, segments::Source, write::Slice};
 use sark_core::duplex;
 
 use crate::common::h2::apps::{DuplexEcho, STATIC_DUPLEX_BODY, STATIC_DUPLEX_INPUT};
@@ -6,7 +6,7 @@ use crate::common::h2::apps::{DuplexEcho, STATIC_DUPLEX_BODY, STATIC_DUPLEX_INPU
 impl<'d> duplex::Session<'d> for DuplexEcho {
     fn receive(
         &mut self,
-        input: Shape<resident::Shared<'d>>,
+        input: Source<'d>,
         _: Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
     ) -> duplex::Action<'d> {

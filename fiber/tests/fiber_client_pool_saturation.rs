@@ -8,7 +8,7 @@ use common::client::{
         SATURATION_INFLIGHT, SATURATION_LAST_RESPONSE, SATURATION_MAX_CONNECTIONS, SATURATION_PATH,
         SATURATION_WAVES,
     },
-    assert_shutdown,
+    Shutdown,
     runtime::{
         peer::{self, Conn, Error},
         pools,
@@ -174,7 +174,7 @@ fn saturates_each_lane() {
                             (0, Some(200), 2)
                         );
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("fixed saturation client topology must install, drive, and shut down");

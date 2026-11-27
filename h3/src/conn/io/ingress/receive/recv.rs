@@ -25,11 +25,11 @@ pub(in crate::conn) struct Recv<'d> {
     pub(in crate::conn) wait_lane: wait::Lane,
 }
 
-const _: () = assert!(size_of::<Recv<'static>>() == 7 * size_of::<usize>());
+const _: () = assert!(size_of::<Recv<'static>>() == size_of::<Buf<'static>>() + 5 * size_of::<usize>());
 
 impl<'d> Recv<'d> {
     pub(in crate::conn) fn try_new(
-        pool: &segments::Pool<resident::Shared<'d>>,
+        pool: &segments::source::ContiguousPool<'d>,
         token: event::Token,
     ) -> Result<Self, conn::Error> {
         Ok(Self {
@@ -96,39 +96,47 @@ impl<'d> Recv<'d> {
         }
     }
 
-    pub(in crate::conn) fn append(&mut self, source: &[u8]) -> Result<(), conn::Error> {
+    pub(in crate::conn) fn append(
+        &mut self, source: &[u8], boundary: Boundary,
+    ) -> Result<(), conn::Error> {
         self.check_hold(source.is_empty())?;
-        self.buf.append(source)
+        self.buf.append(source)?;
+        self.merge(boundary);
+        Ok(())
     }
 
-    pub(in crate::conn) fn append_owned(&mut self, source: Vec<u8>) -> Result<(), conn::Error> {
+    pub(in crate::conn) fn append_owned(
+        &mut self, source: Vec<u8>, boundary: Boundary,
+    ) -> Result<(), conn::Error> {
         self.check_hold(source.is_empty())?;
-        self.buf.append_owned(source)
+        self.buf.append_owned(source)?;
+        self.merge(boundary);
+        Ok(())
     }
 
     pub(in crate::conn) fn append_pool(
-        &mut self,
-        source: resident::Shared<'d>,
+        &mut self, source: resident::Shared<'d>, boundary: Boundary,
     ) -> Result<(), conn::Error> {
         self.check_hold(source.is_empty())?;
-        self.buf.push(source)
+        self.buf.push(source)?;
+        self.merge(boundary);
+        Ok(())
     }
 
     pub(in crate::conn) fn append_held(
-        &mut self,
-        source: resident::Shared<'d>,
+        &mut self, source: resident::Shared<'d>, boundary: Boundary,
     ) -> Result<(), conn::Error> {
-        if source.is_empty() {
-            return Ok(());
+        if !source.is_empty() {
+            if !self.buf.is_empty() && self.credit != conn::CreditMode::Held {
+                return Err(conn::Error::ReceiveState {
+                    buffered: crate::Source::len(&self.buf),
+                    held: self.credit,
+                });
+            }
+            self.buf.push(source)?;
+            self.credit = conn::CreditMode::Held;
         }
-        if !self.buf.is_empty() && self.credit != conn::CreditMode::Held {
-            return Err(conn::Error::ReceiveState {
-                buffered: crate::Source::len(&self.buf),
-                held: self.credit,
-            });
-        }
-        self.buf.push(source)?;
-        self.credit = conn::CreditMode::Held;
+        self.merge(boundary);
         Ok(())
     }
 
@@ -150,7 +158,7 @@ impl<'d> Recv<'d> {
         range: ops::Range<usize>,
         mode: conn::CreditMode,
         budget: &mut conn::ByteBudget,
-    ) -> Result<(segments::Shape<resident::Shared<'d>>, usize), conn::Error> {
+    ) -> Result<(segments::source::Sequence<'d>, usize), conn::Error> {
         let header = range.start;
         let len = range.end;
         let payload = self.buf.take_payload(range)?;

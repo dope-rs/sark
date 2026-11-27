@@ -1,4 +1,4 @@
-use std::{convert::Infallible, num::NonZero};
+use std::{borrow::Borrow, convert::Infallible, num::NonZero};
 
 use line::error;
 
@@ -44,8 +44,8 @@ pub(in crate::h1::head::request) struct Start {
 pub(in crate::h1::head::request) struct Kind;
 
 impl Start {
-    pub(super) fn try_new(
-        line: line::Request<'_>,
+    pub(super) fn try_new<P: Borrow<line::Parts>>(
+        line: line::Request<'_, P>,
         limit: Limit,
     ) -> Result<Self, ParseError<Infallible>> {
         if line.end() > limit.bytes() {
@@ -54,7 +54,7 @@ impl Start {
         Self::from(line).map_err(ParseError::Boundary)
     }
 
-    pub(super) fn from(line: line::Request<'_>) -> Result<Self, Boundary> {
+    pub(super) fn from<P: Borrow<line::Parts>>(line: line::Request<'_, P>) -> Result<Self, Boundary> {
         let fields = line.end();
         let fields = u32::try_from(fields).map_err(|_| Boundary::TooLarge {
             actual: fields,

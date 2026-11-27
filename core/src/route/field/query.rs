@@ -31,9 +31,9 @@ pub trait Fields<R: Schema> {
         >,
     ) -> Result<(), R::Error>;
 
-    fn parse_line(
+    fn parse_line<P: core::borrow::Borrow<sark_http::h1::head::line::Parts>>(
         headers: &mut R::RawHeaders,
-        line: &sark_http::h1::head::line::Request<'_>,
+        line: &sark_http::h1::head::line::Request<'_, P>,
     ) -> Result<(), R::Error> {
         if Self::READ && let Some(entries) = line.query() {
             Self::parse(headers, entries)?;

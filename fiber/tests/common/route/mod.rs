@@ -1,5 +1,5 @@
 use dope::core::driver::{life, settings};
-use dope_test::scope::{Driver, Error};
+use dope_test::{reclaim::Events, scope::{Driver, Error}};
 
 pub mod body;
 pub mod chunked;
@@ -11,15 +11,15 @@ pub mod skip;
 
 pub fn with_scope(
     config: settings::Config,
-    run: impl for<'a, 'd> FnOnce(&mut life::Scope<'a, 'd>),
+    run: impl for<'a, 'd> FnOnce(&mut life::Scope<'a, 'd, Events>),
 ) {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
     Driver::new(config).with_scope(
         run,
-        |event| reports.push(event),
+        &mut reports,
         |result| {
             result.as_ref().map_err(Error::cause).expect("route driver");
         },
     );
-    assert!(reports.is_empty(), "driver retirement: {reports:?}");
+    assert!(reports.0.is_empty(), "driver retirement: {:?}", reports.0);
 }

@@ -11,7 +11,7 @@ use sark_h2::stream::Key;
 use crate::server::{config, runtime::state::active};
 
 /// One connection's readiness storage and checked row authority.
-pub(in crate::server) struct Signals {
+pub struct Signals {
     sets: set::State<config::Call, usize, 3>,
 }
 
@@ -58,7 +58,7 @@ impl Signals {
         !self.sets.get::<0>().is_empty()
     }
 
-    pub(in crate::server::runtime) fn blocked(
+    pub(in crate::server) fn blocked(
         &self,
         cursor: usize,
         rows: usize,

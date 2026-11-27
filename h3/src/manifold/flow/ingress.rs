@@ -8,7 +8,7 @@ use dope_quic::{
     wire::stream::{Direction, Id, Kind},
 };
 use io::ingress::schedule::Credit;
-use o3::buffer::{hold, resident};
+use o3::buffer::hold;
 use sark_core::life::{self, mode};
 use sark_http::{
     self,
@@ -35,7 +35,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
     /// Ingests one transport event within its original QUIC scope.
     pub fn ingest<'scope, const ID: u8, B, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
         event: manifold::Notification<'scope>,
     ) -> Result<(), manifold::Error>
     where
@@ -56,7 +56,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
         const RECONCILE: bool,
     >(
         &mut self,
-        quic: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
         note: manifold::BoundNote<'scope>,
         life: &mut O,
         handle: C,
@@ -147,7 +147,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
     /// Terminal bindings retire through the same resident proof as server ingress.
     pub fn consume<'scope, const ID: u8, B, const RECONCILE: bool, R>(
         &mut self,
-        quic: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
         consume: impl FnOnce(
             &event::Event<'d, Selected<P>, P::Block, Id, std::convert::Infallible>,
         ) -> R,
@@ -231,7 +231,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
         const RECONCILE: bool,
     >(
         &mut self,
-        quic: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
         life: &mut O,
         connection: C,
     ) -> Result<io::Step<manifold::Delivery<'scope, 'd, P>>, manifold::Error>
@@ -339,7 +339,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
     }
 
     fn identity<'scope, const ID: u8, B: stream::Recv, const RECONCILE: bool>(
-        quic: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
         selected: &mut Option<conn::stream::resident::Handle<'scope>>,
         token: event::Token,
         origin: event::Origin,
@@ -362,7 +362,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
         const RECONCILE: bool,
     >(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         id: Id,
         life: &mut O,
         handle: C,
@@ -380,7 +380,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
 
     fn cancel<'scope, const ID: u8, B, C: Copy, O, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
         id: Id,
         life: &mut O,
         handle: C,
@@ -430,7 +430,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
         const RECONCILE: bool,
     >(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         id: Id,
         bytes: usize,
     ) -> Result<(), manifold::Error> {
@@ -440,7 +440,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
 
     pub(in crate::manifold) fn release<const ID: u8, B: stream::Recv, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         id: Id,
         bytes: usize,
     ) -> Result<(), manifold::Error> {
@@ -461,7 +461,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
         const RECONCILE: bool,
     >(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         id: Id,
     ) -> Result<(), manifold::Error> {
         Credit::new(&mut self.session.h3).resume(id)?;
@@ -472,7 +472,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
 
     pub(in crate::manifold) fn discard<const ID: u8, B: stream::Recv, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         id: Id,
     ) -> Result<(), manifold::Error> {
         self.clear(quic, id, false)
@@ -480,7 +480,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
 
     pub(in crate::manifold) fn reject<const ID: u8, B: stream::Recv, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         id: Id,
     ) -> Result<(), manifold::Error> {
         self.clear(quic, id, true)
@@ -488,7 +488,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
 
     fn clear<const ID: u8, B: stream::Recv, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         id: Id,
         retain: bool,
     ) -> Result<(), manifold::Error> {
@@ -527,7 +527,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
 
     fn reconcile<const ID: u8, B: stream::Recv, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         id: Id,
         bytes: usize,
         queued: usize,
@@ -566,7 +566,7 @@ impl<'session, 'd, P: rules::Policy> Ingress<'session, 'd, P> {
 
     fn negotiate<const ID: u8, B, C: Copy, O: life::Mode<C, Id>, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
         life: &mut O,
         handle: C,
     ) -> Result<Option<report::Report>, manifold::Error>

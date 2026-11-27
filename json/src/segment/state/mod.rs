@@ -207,12 +207,6 @@ impl State {
     }
 }
 
-pub(super) enum ScanProgress {
-    NeedInput,
-    Pending,
-    Ready,
-}
-
 pub(super) fn is_delimiter(byte: u8) -> bool {
     crate::input::is_whitespace(byte) || matches!(byte, b',' | b'}' | b']')
 }

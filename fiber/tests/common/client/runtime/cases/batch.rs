@@ -2,14 +2,14 @@ use std::{fmt, net::SocketAddr, num::NonZero, time::Duration};
 
 use dope::{
     core::driver::schedule::clock,
-    runtime::executor::{self, session},
+    core::executor::{self, session},
 };
 use dope_fiber::{BlockOn, task::done};
 use sark_client::{Ready, Request, config::Config};
 use sark_http::method::Method;
 
 use crate::common::client::{
-    assert_shutdown,
+    Shutdown,
     runtime::{
         WaitError,
         cases::{
@@ -37,7 +37,7 @@ fn get<'app, 'd: 'app>(
 }
 
 fn timed_pair<'app, 'd: 'app, D: executor::raw::App<'d>>(
-    app: &mut session::Manual<'_, '_, 'd, D>,
+    app: &mut session::Manual<'_, '_, 'd, D, Shutdown>,
     client: &impl Request<'app, 'd, Error: fmt::Debug>,
     start: clock::Deadline<'d>,
     gap: Duration,
@@ -85,7 +85,7 @@ impl Flavor {
                         get(&mut app.app, &app.handle, second, &mut codes)?;
                         Ok(codes)
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     terminal,
                 )
                 .map_err(Error::Fixed)?,
@@ -103,7 +103,7 @@ impl Flavor {
                         get(&mut app.app, &app.handle, second, &mut codes)?;
                         Ok(codes)
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     terminal,
                 )
                 .map_err(Error::Dynamic)?,
@@ -132,7 +132,7 @@ impl Flavor {
                             .map_err(|error| Step::Wait(WaitError::Connector(error)))?;
                         timed_pair(&mut app.app, &app.handle, app.start, gap)
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     terminal,
                 )
                 .map_err(Error::Fixed)?,
@@ -141,7 +141,7 @@ impl Flavor {
                 .enter_at(
                     offset,
                     |mut app| timed_pair(&mut app.app, &app.handle, app.start, gap),
-                    assert_shutdown,
+                    &mut Shutdown,
                     terminal,
                 )
                 .map_err(Error::Dynamic)?,

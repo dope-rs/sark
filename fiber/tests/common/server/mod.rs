@@ -15,7 +15,7 @@ use dope::{
     },
     manifold::{app::receive, network::listener::config},
     net::tcp,
-    runtime::{executor::session::Completion, shutdown::ReadySource},
+    core::executor::{self, session::Completion},
 };
 use dope_test::{
     harness::{observe::VecCellExt as _, server::Pair},
@@ -25,14 +25,12 @@ use sark_fiber::{Config, server::Serve};
 use sark_h1::server::{listener, run};
 
 
-pub fn reporting(reports: &mut Reports<1>) -> impl FnMut(dope::core::io::Reclaimed) + '_ {
-    move |event| reports.push(event)
-}
-
-pub fn completed<I: fmt::Debug, O, T, Q>(
+pub fn completed<I: fmt::Debug, O, T, Q: executor::Startup>(
     result: &sark_fiber::server::Outcome<'_, I, O, T, Q>,
-) {
-    use dope::runtime::topology::lending;
+) where
+    Q::Error: fmt::Debug,
+{
+    use dope::core::topology::lending;
     match result {
         Ok(Ok(output)) => { output.as_ref().expect("server execution"); }
         Ok(Err(lending::Error::Build(cause))) => {
@@ -71,7 +69,7 @@ pub(super) type Http1Plan =
 
 pub fn try_serve<A, S>(
     plan: Http1Plan,
-    context: ReadySource<'_>,
+    context: impl executor::Build<Shutdown: executor::Startup<Error: fmt::Debug>>,
     listener: socket::Listener,
     state: S,
     tasks: usize,
@@ -85,7 +83,7 @@ where
     let mut completion = Completion::new();
     let result = A::serve(
         plan.with_bound(listener), context, state, Config::new(tasks),
-        &mut attempt, &mut teardown, &mut completion, reporting(&mut reports),
+        &mut attempt, &mut teardown, &mut completion, &mut reports,
     )?;
     completed(&result);
     drop(result);
@@ -172,7 +170,6 @@ fn listener(bind: net::SocketAddr) -> config::Prepared<sark_fiber::Tcp> {
 }
 
 pub mod accept;
-pub mod h3;
 
 use std::cell::Cell;
 

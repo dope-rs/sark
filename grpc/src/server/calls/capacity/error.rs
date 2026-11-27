@@ -6,7 +6,7 @@ pub(crate) struct Error {
 }
 
 impl Error {
-    pub(in crate::server::calls) const fn new(active: usize, limit: usize) -> Self {
+    pub(in crate::server) const fn new(active: usize, limit: usize) -> Self {
         Self { active, limit }
     }
 }

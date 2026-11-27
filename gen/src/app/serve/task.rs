@@ -26,12 +26,8 @@ impl<'a, 'spec> Task<'a, 'spec> {
         self.spec.variant()
     }
 
-    pub(in crate::app::serve) const fn prepared(self) -> &'a syn::Ident {
-        &self.route.prepared
-    }
-
-    pub(in crate::app::serve) const fn request(self) -> &'a syn::Ident {
-        &self.route.request
+    pub(in crate::app::serve) const fn slot(self) -> usize {
+        self.spec.slot
     }
 
     pub(in crate::app::serve) fn quota(self) -> Option<usize> {
@@ -48,6 +44,7 @@ impl<'a, 'spec> Task<'a, 'spec> {
         symbols: &crate::types::Generics,
         fiber: &serve::Fiber<'_>,
         rejected: proc_macro2::TokenStream,
+        failure: proc_macro2::TokenStream,
     ) -> proc_macro2::TokenStream {
         let ns = &paths.fiber;
         let core = &paths.core;
@@ -60,27 +57,27 @@ impl<'a, 'spec> Task<'a, 'spec> {
             quote::quote! {
                 if #this.#quotas[#index] == 0 {
                     #rejected
-                    return Err(#core::manifold::task::Error::Admission(
+                    let #error = #core::manifold::task::Error::Admission(
                         #ns::dope_fiber::task::storage::fixed::schedule::queue::Error::Task(
                             #ns::dope::core::driver::schedule::ready::task::Error::Capacity {
                                 requested: ::core::num::NonZero::<usize>::MIN,
                                 available: 0,
                             },
                         ),
-                    ));
+                    );
+                    #failure
                 }
             }
         });
         quote::quote! {
             #check
             let mut #scope = #this.#tasks.as_mut().scope();
-            let #admit = match #scope.try_admit(#owner, #parent) {
+            let #admit = match #scope.try_admit(#owner, #parent.into()) {
                 ::core::result::Result::Ok(#admit) => #admit,
                 ::core::result::Result::Err(#error) => {
                     #rejected
-                    return ::core::result::Result::Err(
-                        #core::manifold::task::Error::Admission(#error),
-                    );
+                    let #error = #core::manifold::task::Error::Admission(#error);
+                    #failure
                 }
             };
         }

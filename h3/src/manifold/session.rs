@@ -7,7 +7,6 @@ use dope_quic::{
     stream::Recv,
     wire::stream::Id,
 };
-use o3::buffer::resident;
 use sark_http::{field::metadata::section::rules, owner, payload::compress::dynamic::hash};
 
 use crate::{
@@ -56,7 +55,7 @@ impl<'d, P: rules::Policy> Session<'d, P> {
 impl<'d, P: rules::Policy> Session<'d, P> {
     pub(in crate::manifold) fn validate<const ID: u8, B, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'_, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
     ) -> Result<(), Error>
     where
         B: Recv,
@@ -79,7 +78,7 @@ impl<'d, P: rules::Policy> Session<'d, P> {
 
     pub(in crate::manifold) fn bind_scope<'scope, const ID: u8, B, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
     ) -> Result<Binding<'scope>, Error>
     where
         B: Recv,
@@ -100,7 +99,7 @@ impl<'d, P: rules::Policy> Session<'d, P> {
 
     pub(in crate::manifold) fn bind<'scope, const ID: u8, B: Recv, const RECONCILE: bool>(
         &mut self,
-        quic: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
         local: Local,
     ) -> Result<Handle<'scope>, Error> {
         let owner = self.bind_scope(quic)?.owner();

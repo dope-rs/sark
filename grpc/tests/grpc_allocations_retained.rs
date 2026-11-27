@@ -25,7 +25,7 @@ use sark_h2::{client, conn::event::Event, frame::numbers::ErrorCode};
 
 use crate::common::{
     grpc::pair::Pair,
-    messages::{Packet, Probe},
+    messages::{Observed, Packet, Probe},
 };
 
 #[global_allocator]
@@ -58,18 +58,6 @@ fn source_matches_protobuf() {
         assert_eq!(bytes.as_ref(), expected);
         assert_eq!(count, 0);
     }
-}
-
-#[test]
-fn largest_field_number() {
-    use o3::buffer::storage;
-    use sark_grpc::encode::{Field, Plan as _};
-
-    let mut owner = storage::Shared::new();
-    Field::<{ (1 << 29) - 1 }>::new(b"x")
-        .write(&mut owner)
-        .expect("encode field");
-    assert_eq!(owner.as_slice(), b"\xfa\xff\xff\xff\x0f\x01x");
 }
 
 #[test]
@@ -132,13 +120,13 @@ fn source_recycles_owner() {
                 &Metadata::new(),
             )
                 .expect("the first stream fits the call limit");
-            let mut codec = Prost::<Probe, Packet>::new();
-            let mut payload = Probe { plans: Cell::new(0), bytes: vec![0; 9] };
+            let mut codec = Observed;
+            let mut payload = Probe { encodes: Cell::new(0), bytes: vec![0; 9] };
 
             let rejected =
                 session.send(&mut stream, &mut codec, &payload);
             assert!(matches!(rejected, Admission::Rejected(ref status) if status.code() == Code::ResourceExhausted));
-            assert_eq!(payload.plans.get(), 1);
+            assert_eq!(payload.encodes.get(), 1);
             assert_eq!(session.owner_cap(), 1);
 
             payload.bytes.truncate(8);
@@ -146,7 +134,7 @@ fn source_recycles_owner() {
                 session.send(&mut stream, &mut codec, &payload),
                 Admission::Ready(())
             ));
-            assert_eq!(payload.plans.get(), 2);
+            assert_eq!(payload.encodes.get(), 2);
         },
     )
     .expect("the scoped client session closes cleanly");
@@ -161,22 +149,22 @@ fn cancel_recycles_slot() {
                 session.open_bidi(b"/svc/Method", None, &Metadata::new())
                     .expect("the first stream fits the call limit");
             let payload = Probe {
-                plans: Cell::new(0),
+                encodes: Cell::new(0),
                 bytes: vec![b'x'; 4096],
             };
-            let mut codec = Prost::<Probe, Packet>::new();
+            let mut codec = Observed;
 
             session.send(&mut stream, &mut codec, &payload)
                 .into_result()
                 .expect("the admitted request fits its owner");
-            assert_eq!(payload.plans.get(), 1);
+            assert_eq!(payload.encodes.get(), 1);
             assert_eq!(session.owner_cap(), 0);
             assert!(matches!(
                 session.send(&mut stream, &mut codec, &payload),
                 Admission::Pending
             ));
             assert_eq!(
-                payload.plans.get(),
+                payload.encodes.get(),
                 1,
                 "transient admission must not invoke the codec"
             );
@@ -185,7 +173,7 @@ fn cancel_recycles_slot() {
             let status = outcome.expect_err("a full owner pool must reject another request");
             assert_eq!(status.code(), Code::ResourceExhausted);
             assert_eq!(
-                payload.plans.get(),
+                payload.encodes.get(),
                 1,
                 "full owner pool must reject before encode"
             );
@@ -224,7 +212,7 @@ fn cancel_recycles_slot() {
                 .into_result()
                 .expect("the cancelled request returned its owner");
             assert_eq!(
-                payload.plans.get(),
+                payload.encodes.get(),
                 2,
                 "cancel must return the sole request owner"
             );

@@ -1,4 +1,4 @@
-use dope::{core::driver::route::Identity, manifold::timing::interval, runtime::control};
+use dope::{core::driver::route::Identity, manifold::timing::interval, core::control};
 
 use crate::server::date::Clock;
 
@@ -11,7 +11,7 @@ use crate::server::date::Clock;
 #[doc(hidden)]
 pub struct Root<'c, 'd, ID: Identity> {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     interval: interval::Interval<'d, ID>,
     #[dispatcher(state)]
     clock: &'c Clock,

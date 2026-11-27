@@ -7,14 +7,14 @@ use o3::{
 use crate::{
     conn,
     conn::{
-        io::write::{Queues, Stage, budget, plan},
+        io::write::{Queues, Stage, budget},
         output,
     },
     stream,
 };
 
 pub(in crate::conn) struct Single<'a, 'd, T> {
-    slot: vacant::Entry<'a, plan::Record<'d>, 2>,
+    slot: vacant::Entry<'a, output::Write<'d>, 2>,
     change: budget::Change<'a>,
     target: stream::Target,
     entry: T,
@@ -51,13 +51,14 @@ impl<'a, 'd, T: Stage<'d>> Single<'a, 'd, T> {
             Ok(change) => change,
             Err(error) => return Err(mem::Rejected::new([entry], error)),
         };
-        let slot =
-            match group::Batch::new(&mut queues.writes).and_then(|slots| slots.bind([(lane, owner)])) {
-                Ok(slot) => slot,
-                Err(error) => {
-                    return Err(mem::Rejected::new([entry], conn::Error::Egress(error)));
-                }
-            };
+        let slot = match group::Batch::new(&mut queues.writes)
+            .and_then(|slots| slots.bind([(lane, owner)]))
+        {
+            Ok(slot) => slot,
+            Err(error) => {
+                return Err(mem::Rejected::new([entry], conn::Error::Egress(error)));
+            }
+        };
         Ok(Self {
             slot,
             change,
@@ -69,7 +70,11 @@ impl<'a, 'd, T: Stage<'d>> Single<'a, 'd, T> {
     pub(in crate::conn) fn commit<M: release::Mode>(self) -> M::Projection {
         self.change.commit();
         let write = self.entry.into_write(self.target);
-        let retained = M::project(|| write.retained());
+        let retained = if M::ENABLED {
+            write.retained().into()
+        } else {
+            M::Projection::default()
+        };
         self.slot.insert([write]);
         retained
     }

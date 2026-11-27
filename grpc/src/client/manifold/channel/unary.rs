@@ -5,7 +5,7 @@ use dope::core::driver::{
     schedule::ready::wake::{queue, table},
 };
 use dope_fiber::{abi, context};
-use o3::{buffer::resident, depot::queue::resident::Fixed};
+use o3::depot::queue::resident::Fixed;
 
 use crate::{
     client::{
@@ -86,13 +86,13 @@ where
     'd: 'app + 'target,
 {
     type Output =
-        Result<handle::Delivery<'app, 'd, P, D::Owned<resident::Shared<'d>>>, error::Error>;
+        Result<handle::Delivery<'app, 'd, P, D::Owned<'d>>, error::Error>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
         let (this, mut context) = call.into_parts();
         let this = this.get_mut();
         let wake = context.as_ref().completion();
-        let mut driver = context.as_mut().driver();
+        let driver = context.as_mut().driver();
         let token = driver.state_token();
         loop {
             match &mut this.phase {

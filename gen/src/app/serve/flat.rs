@@ -6,7 +6,6 @@ use crate::{app::serve, runtime::paths::Paths};
 pub(super) struct Flat {
     pub(super) definition: TokenStream,
     pub(super) ty: TokenStream,
-    pub(super) mode: syn::Ident,
     pub(super) parameters: TokenStream,
     pub(super) generic: TokenStream,
     pub(super) body_tags: Vec<usize>,
@@ -80,6 +79,7 @@ pub(super) fn remove(
     queued: bool,
     entry: &syn::Ident,
     quotas: TokenStream,
+    discard: TokenStream,
 ) -> TokenStream {
     let flat = name(spec, queued);
     let arms: Vec<_> = exec.tasks().iter().filter_map(|task| {
@@ -103,7 +103,7 @@ pub(super) fn remove(
         Some(quote!(#phases => Some(&mut #quotas[#index]),))
     }).collect();
     if arms.is_empty() {
-        return quote!(#entry.remove(););
+        return discard;
     }
     let quota = spec.state_generics.local("__quota");
     let total = if queued {
@@ -113,27 +113,25 @@ pub(super) fn remove(
     };
     let other = (arms.len() < total).then(|| quote!(_ => None));
     quote! {
-        let #quota = match #entry.get() { #(#arms)* #other };
-        #entry.remove();
+        let #quota = match #entry.value().as_ref().get_ref() { #(#arms)* #other };
+        #discard
         if let Some(#quota) = #quota { *#quota += 1; }
     }
 }
 
-fn direct(
-    paths: &Paths,
-    spec: &crate::app::spec::Spec,
-    exec: &serve::Execution<'_, '_>,
-) -> Flat {
+fn direct(paths: &Paths, spec: &crate::app::spec::Spec, exec: &serve::Execution<'_, '_>) -> Flat {
     let ns = &paths.fiber;
     let http = &paths.http;
     let h1 = &paths.h1;
     let flat = name(spec, false);
     let projection = format_ident!("{}Projection", flat);
-    let mode = format_ident!("{}Mode", flat);
     if exec.tasks().is_empty() {
         return Flat {
-            definition: TokenStream::new(), ty: quote!(()), mode,
-            parameters: TokenStream::new(), generic: quote!(()), body_tags: Vec::new(),
+            definition: TokenStream::new(),
+            ty: quote!(()),
+            parameters: TokenStream::new(),
+            generic: quote!(()),
+            body_tags: Vec::new(),
         };
     }
     let lifetime = (!exec.fibers().is_empty()).then(|| quote!('d,));
@@ -178,7 +176,10 @@ fn direct(
                 });
             }
             serve::Mode::Stream { .. } => {
-                args.push(crate::app::spec::store_stream(paths, task.route(), spec.state.ty()).0);
+                let core = &paths.core;
+                let route = task.route();
+                let state = spec.state.ty();
+                args.push(quote!(<#route as #core::manifold::Route<#state>>::Stream<'d>));
             }
             serve::Mode::Sync | serve::Mode::Duplex { .. } => continue,
         }
@@ -207,7 +208,6 @@ fn direct(
             }
         },
         ty: quote!(#flat<#lifetime #(#args),*>),
-        mode,
         parameters: quote!(#(#params),*),
         generic: quote!(#flat<#lifetime #(#params),*>),
         body_tags: Vec::new(),
@@ -223,13 +223,11 @@ pub(super) fn queued(
     let http = &paths.http;
     let flat = name(spec, true);
     let projection = format_ident!("{}Projection", flat);
-    let mode = format_ident!("{}Mode", flat);
     let mut params = Vec::new();
     let mut args = Vec::new();
     let mut variants = Vec::new();
     let mut body_tags = Vec::new();
     let mut ordinal = 0usize;
-    let mut held = Vec::new();
     let mut ends = Vec::new();
     for (task, fiber) in exec.fibers() {
         let future = task.phase("Future");
@@ -244,11 +242,6 @@ pub(super) fn queued(
             },
         });
         ordinal += 1;
-        let error = if fiber.stream { quote!(Active) } else { quote!(Absent) };
-        held.push(quote! {
-            #projection::#future { .. } =>
-                Err(#ns::dope_fiber::task::storage::fixed::schedule::result::Error::#error),
-        });
         if fiber.stream {
             let head = task.phase("Head");
             let body = task.phase("Body");
@@ -271,13 +264,9 @@ pub(super) fn queued(
                 #head { completed: #o, id: #http::request::Id<'d>, held: bool },
                 #body { #[pin] stream: #s, held: bool },
             });
-            held.push(quote! {
-                #projection::#head { held, .. } | #projection::#body { held, .. } => Ok(held),
-            });
             if !ends.contains(&end) {
                 variants.push(quote!(#end { held: bool },));
                 ordinal += 1;
-                held.push(quote!(#projection::#end { held } => Ok(held),));
                 ends.push(end);
             }
         }
@@ -286,7 +275,6 @@ pub(super) fn queued(
         return Flat {
             definition: TokenStream::new(),
             ty: quote!(()),
-            mode,
             parameters: TokenStream::new(),
             generic: quote!(()),
             body_tags,
@@ -302,12 +290,14 @@ pub(super) fn queued(
         quote!(usize)
     };
     let layout = body_layout(spec);
-    let fields = (!body_tags.is_empty()).then(|| quote! {
-        #[repr(C)]
-        struct #layout<S> {
-            tag: #repr,
-            stream: ::core::mem::MaybeUninit<S>,
-            held: ::core::mem::MaybeUninit<bool>,
+    let fields = (!body_tags.is_empty()).then(|| {
+        quote! {
+            #[repr(C)]
+            struct #layout<S> {
+                tag: #repr,
+                stream: ::core::mem::MaybeUninit<S>,
+                held: ::core::mem::MaybeUninit<bool>,
+            }
         }
     });
     Flat {
@@ -317,24 +307,9 @@ pub(super) fn queued(
             enum #flat<'d, #(#params),*> { #(#variants)* }
             #fields
 
-            struct #mode;
 
-            // SAFETY: each returned flag belongs to that retained phase.
-            unsafe impl<'d, #(#params),*>
-                #ns::dope_fiber::task::storage::fixed::schedule::Mode<'d, #flat<'d, #(#params),*>>
-                for #mode
-            {
-                const INITIAL: Self = Self;
-
-                fn held<'a>(&'a mut self, fiber: ::core::pin::Pin<&'a mut #flat<'d, #(#params),*>>)
-                    -> Result<&'a mut bool, #ns::dope_fiber::task::storage::fixed::schedule::result::Error>
-                {
-                    match fiber.project() { #(#held)* }
-                }
-            }
         },
         ty: quote!(#flat<'d, #(#args),*>),
-        mode,
         parameters: quote!(#(#params),*),
         generic: quote!(#flat<'d, #(#params),*>),
         body_tags,
@@ -347,5 +322,9 @@ pub(super) fn build(
     exec: &serve::Execution<'_, '_>,
     queued: bool,
 ) -> Flat {
-    if queued { self::queued(paths, spec, exec) } else { direct(paths, spec, exec) }
+    if queued {
+        self::queued(paths, spec, exec)
+    } else {
+        direct(paths, spec, exec)
+    }
 }

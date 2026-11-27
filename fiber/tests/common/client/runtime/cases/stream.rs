@@ -1,9 +1,9 @@
 use std::{convert::Infallible, net::SocketAddr, num::NonZero, time::Duration};
 
 use dope::{
-    core::io::Reclaimed,
+    core::io::Report,
     manifold::client::attempt::queue::mailbox,
-    runtime::executor::drive,
+    core::executor::drive,
 };
 use dope_fiber::{BlockOn as _, task::time::sleep};
 use dope_test::alloc::Tracker;
@@ -70,7 +70,7 @@ impl<'a> Stream<'a> {
     pub fn try_run<R, C>(
         self,
         check: C,
-        report: impl FnMut(Reclaimed),
+        report: &mut impl Report,
         terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<R, Error>
     where

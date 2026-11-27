@@ -164,7 +164,7 @@ fn failed_origin_keeps_slot() {
                             .expect("origin capacity retained");
                         assert_eq!(reply.status().as_u16(), 204);
                     },
-                    |_| {},
+                    &mut (),
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("dynamic shutdown");

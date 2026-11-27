@@ -16,13 +16,13 @@ use crate::{
     stream,
 };
 
-pub(in crate::server) enum Count {
+pub enum Count {
     Pending,
     Settled,
 }
 
 #[repr(C)]
-pub(in crate::server) struct Head<'d> {
+pub struct Head<'d> {
     pub(in crate::server) pending: Pending<'d>,
     pub(in crate::server) state: State,
     pub(in crate::server) linked: hold::Charge,
@@ -30,9 +30,9 @@ pub(in crate::server) struct Head<'d> {
     pub(in crate::server) count: Count,
 }
 
-pub(in crate::server) struct Staged<'a, 'd, F: rules::Policy, E: event::Evidence> {
-    pub(in crate::server) connection: &'a mut machine::Connection<
-        crate::ServerRole, F, resident::Shared<'d>, rules::RejectPush, E,
+pub struct Staged<'a, 'd, F: rules::Policy, E: event::Evidence> {
+    pub connection: &'a mut machine::Connection<
+        'd, crate::ServerRole, F, resident::Shared<'d>, rules::RejectPush, E,
     >,
     pub(in crate::server) stream: stream::Key,
 }

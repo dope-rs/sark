@@ -1,6 +1,6 @@
 mod section;
 
-use o3::{buffer::hold, depot::{capacity, queue::ring}, mem::slot};
+use o3::{buffer::hold, depot::{capacity, queue::ring}};
 use sark_core::manifold::stream::Boundary;
 use sark_http::field::metadata::section::{rules, state::Selected};
 
@@ -110,12 +110,11 @@ impl<'a, 'd, P: rules::Policy> Prepared<'a, 'd, P> {
         Ok(retained)
     }
 
-    pub(crate) fn defer<'s>(
+    pub(crate) fn defer(
         mut self,
         body: Option<replies::Data<'d>>,
         boundary: Boundary,
-        target: slot::Vacant<'s, replies::Pending<'d>>,
-    ) -> Result<slot::Occupied<'s, replies::Pending<'d>>, conn::Error> {
+    ) -> Result<replies::Pending<'d>, conn::Error> {
         let trailing = self.trailing(body, boundary);
         if let Err(error) = self.stage(&trailing) {
             self.discard();
@@ -123,7 +122,7 @@ impl<'a, 'd, P: rules::Policy> Prepared<'a, 'd, P> {
         }
         let Section { entry, qpack, .. } = self.fields;
         qpack.defer();
-        Ok(target.insert(replies::Pending::new(entry, trailing)))
+        Ok(replies::Pending::new(entry, trailing))
     }
 
     pub(crate) fn discard(self) { self.fields.discard(); }

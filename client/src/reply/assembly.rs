@@ -10,7 +10,7 @@ use crate::{
 
 /// Waits for one response head while retaining its exact metadata-pool borrow.
 pub struct Assembly<'a, 'd> {
-    pool: &'a segments::Pool<resident::Shared<'d>>,
+    pool: &'a segments::source::ContiguousPool<'d>,
 }
 
 /// Aggregates body events with the response head already admitted and owned.
@@ -21,7 +21,7 @@ pub struct Body<'a, 'd> {
 }
 
 impl<'a, 'd> Assembly<'a, 'd> {
-    pub const fn new(pool: &'a segments::Pool<resident::Shared<'d>>) -> Self {
+    pub const fn new(pool: &'a segments::source::ContiguousPool<'d>) -> Self {
         Self { pool }
     }
 
@@ -36,7 +36,7 @@ impl<'a, 'd> Assembly<'a, 'd> {
             Event::Informational(_) => Ok(ControlFlow::Continue(self)),
             Event::Head(head) => Ok(ControlFlow::Break(Body {
                 head,
-                body: body::Scoped::new(self.pool),
+                body: self.pool.scoped(),
                 trailers: None,
             })),
             Event::Data(_) => Err(sequence(sequence::Phase::Head, sequence::Event::Data)),
@@ -58,7 +58,9 @@ impl<'a, 'd> Body<'a, 'd> {
             Event::Informational(_) => Err(self.sequence(sequence::Event::Informational)),
             Event::Head(_) => Err(self.sequence(sequence::Event::Head)),
             Event::Data(data) if self.trailers.is_none() => {
-                self.body.push(data.into_owner()).map_err(Error::Capacity)
+                self.body.try_push(data.into_owner()).map_err(|rejected| {
+                    Error::Capacity(crate::capacity::Error::ResponseSegments(rejected.discard()))
+                })
             }
             Event::Data(_) => Err(self.sequence(sequence::Event::Data)),
             Event::Trailers(trailers) if self.trailers.is_none() => {

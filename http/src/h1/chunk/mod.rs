@@ -317,7 +317,7 @@ impl<'input> Run<'input> {
         }
     }
 
-    pub const fn is_complete(self) -> bool {
+    pub const fn is_complete(&self) -> bool {
         self.state & Self::COMPLETE != 0
     }
 

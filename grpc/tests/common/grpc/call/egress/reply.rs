@@ -186,7 +186,9 @@ impl Reply {
                         data,
                         ..
                     } if id.id() == stream => {
-                        data.for_each(|part| wire.extend_from_slice(part));
+                        for part in data.segments() {
+                            wire.extend_from_slice(part);
+                        }
                     }
                     event::Event::Headers {
                         stream_id: id,

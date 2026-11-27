@@ -23,26 +23,26 @@ pub(crate) mod output;
 pub(in crate::client) mod plan;
 pub(super) mod ticket;
 
-pub(in crate::client) type Connection<C> = conn::machine::Connection<sark_h2::ClientRole, section::Plan, C>;
+pub(in crate::client) type Connection<'d, C> = conn::machine::Connection<'d, sark_h2::ClientRole, section::Plan, C>;
 
-pub(super) struct State<C>
+pub(super) struct State<'d, C>
 where
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
 {
     pub(in crate::client) scheme: request::Scheme,
-    pub(super) connection: crate::client::state::Connection<C>,
-    pub(super) calls: calls::Store<C>,
+    pub(super) connection: crate::client::state::Connection<'d, C>,
+    pub(super) calls: calls::Store<'d>,
     pub(super) egress: pool::Pool,
-    pub(super) ingress: receive::Assembler<C>,
+    pub(super) ingress: receive::Assembler<'d>,
 }
 
-impl<C> State<C>
+impl<'d, C> State<'d, C>
 where
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
 {
     pub(super) fn try_new(
         plan: plan::Plan,
-        conn: crate::client::state::Connection<C>,
+        conn: crate::client::state::Connection<'d, C>,
     ) -> Result<Self, Create> {
         let limits = plan.limits;
         Ok(Self {
@@ -75,7 +75,7 @@ where
         &mut self,
         key: receive::UnaryKey,
         policy: &R,
-    ) -> Result<receive::Progress<receive::UnaryResult<C>>, crate::Status> {
+    ) -> Result<receive::Progress<receive::UnaryResult<'d>>, crate::Status> {
         let result = match self.ingress.poll_unary(key)? {
             receive::Progress::Ready(result) => result,
             receive::Progress::Pending(index) => return Ok(receive::Progress::Pending(index)),
@@ -99,7 +99,7 @@ where
         &mut self,
         key: receive::StreamKey,
         policy: &R,
-    ) -> Result<receive::Progress<receive::Response<C>>, crate::Status> {
+    ) -> Result<receive::Progress<receive::Response<'d>>, crate::Status> {
         match self.ingress.poll_stream(key)? {
             receive::Progress::Ready(result) => {
                 self.refill(policy);

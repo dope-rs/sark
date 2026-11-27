@@ -19,7 +19,6 @@ use o3::{
     base::cell::region,
     buffer::{
         self,
-        hold::scope,
         pool::Pool,
         resident, storage,
     },
@@ -394,7 +393,7 @@ fn scoped_retains_payload() {
             let (result, allocs) = Tracker::count(|| {
                 server
                     .ingress()
-                    .borrow_scope(&scope::Input::new(&owner, &budget), &mut consumed)
+                    .borrow_scope(&owner, &budget, &mut consumed)
             });
             result.expect("retain the final DATA range within budget");
             assert_eq!(consumed, wire.len());

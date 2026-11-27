@@ -1,10 +1,11 @@
 //! Cooperative JSON decoding over independently retained transport segments.
 
-use std::{iter, marker, mem, num::NonZero, ops::ControlFlow, task::Poll};
+use std::{convert::Infallible, marker, mem, num::NonZero, ops::ControlFlow, task::Poll};
 
 use o3::{
     alloc,
-    buffer::{resident, segments, storage},
+    base::marker::ThreadBound,
+    buffer::{resident, segments},
     mem::slot,
 };
 use sark_http::request;
@@ -15,6 +16,7 @@ mod document;
 pub mod frames;
 mod input;
 mod nested;
+mod raw;
 mod scanner;
 mod state;
 
@@ -24,9 +26,9 @@ pub use document::{
     Document, admitted::Admitted, project::Project, release::Release, value::Value,
 };
 pub use nested::{Nested, release};
-use scanner::{Prepared, Scanner};
+use scanner::{Prepared, Scanning, Selection};
 pub(crate) use state::ValueKind;
-use state::{Capture, ScanProgress, State, Stored, is_delimiter, is_overlap};
+use state::{Capture, State, Stored, is_delimiter, is_overlap};
 
 /// Bytes examined by one task poll before it yields to the application plane.
 pub const DEFAULT_STEP_BUDGET: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(4 * 1024 - 1);
@@ -91,8 +93,13 @@ pub trait IntoRequest: Decode {
     type Request<'d>: Decode<request::Id<'d>>;
 }
 
-pub trait Materialize<'d, T>: Sized {
-    fn step(self, budget: NonZero<usize>) -> Outcome<'d, Self, T>;
+/// # Safety
+/// Pending must return the exact initialized owner supplied to step.
+/// Ready and Failed must consume that owner and leave no surviving slot loan.
+pub unsafe trait Materialize<'d, T>: Sized {
+    fn step<'a>(
+        owner: slot::Occupied<'a, Self>, budget: NonZero<usize>,
+    ) -> Outcome<'d, slot::Occupied<'a, Self>, T>;
 
     /// Retains pending owners until their budgeted retirement is complete.
     fn release(&mut self, budget: &mut usize) -> Poll<()>;
@@ -128,32 +135,24 @@ impl<'d, T> Ready<'d, T> {
     }
 }
 
-impl<'d, T> Materialize<'d, T> for Ready<'d, T> {
-    fn step(self, budget: NonZero<usize>) -> Outcome<'d, Self, T> {
-        match self.release.step(budget) {
-            ControlFlow::Continue(release) => Outcome::Pending(Self {
-                value: self.value,
-                release,
-            }),
-            ControlFlow::Break(()) => match self.value {
-                Ok(value) => Outcome::Ready(value),
-                Err(error) => Outcome::Failed(error),
-            },
+// SAFETY: Pending returns owner unchanged; terminal extraction consumes its exact fields.
+unsafe impl<'d, T> Materialize<'d, T> for Ready<'d, T> {
+    fn step<'a>(
+        mut owner: slot::Occupied<'a, Self>, budget: NonZero<usize>,
+    ) -> Outcome<'d, slot::Occupied<'a, Self>, T> {
+        let mut left = budget.get();
+        if owner.get_mut().release.retire(&mut left).is_pending() {
+            return Outcome::Pending(owner);
+        }
+        match raw::ready(owner) {
+            Ok(value) => Outcome::Ready(value),
+            Err(error) => Outcome::Failed(error),
         }
     }
 
     fn release(&mut self, budget: &mut usize) -> Poll<()> {
         self.release.retire(budget)
     }
-}
-
-/// Observable progress of a feedable decoder. `NeedInput` tells runtimes not
-/// to poll again until another request segment arrives.
-pub enum Progress<'d, T> {
-    NeedInput,
-    Pending,
-    Ready(T),
-    Failed(crate::parsing::Error<'d>),
 }
 
 /// Failure to allocate the initial decoder state.
@@ -176,22 +175,12 @@ impl From<alloc::Error> for Create {
 const _: () = assert!(mem::size_of::<Create>() == 1);
 
 /// Failure to transfer one retained input owner into a streaming decoder.
-pub enum Push<'d> {
-    Complete(resident::Shared<'d>),
-    Length {
-        len: usize,
-        add: usize,
-        owner: resident::Shared<'d>,
-    },
-    Segments {
-        current: segments::Count,
-        add: segments::Count,
-        owner: resident::Shared<'d>,
-    },
-    Allocation {
-        error: alloc::Error,
-        owner: resident::Shared<'d>,
-    },
+#[derive(Debug)]
+pub enum PushError {
+    Complete,
+    Length { len: usize, add: usize },
+    Segments { current: segments::Count, add: segments::Count },
+    Allocation(alloc::Error),
 }
 
 /// Resumable decoder. Input, replay, field lookup, and owner release work are
@@ -202,109 +191,111 @@ pub enum Push<'d> {
 /// Fixed-schema scalar destruction and allocation metadata are constant work;
 /// an arbitrary user-provided materializer or destructor must uphold its own
 /// cooperative work contract. Dropping a decoder cancels it immediately.
-pub struct Decoder<'d, T: Decode<C>, C: Copy = ()> {
-    phase: slot::Storage<Phase<'d, T::State<'d>>>,
+#[repr(C)]
+pub struct Decoder<'d, T: Decode<C>, C: Copy = (), E = (), W = Infallible> {
+    phase: Phase<'d, T::State<'d>, E>,
     context: C,
     bytes: usize,
     chunks: segments::Count,
-    marker: marker::PhantomData<fn() -> T>,
+    marker: marker::PhantomData<fn() -> (T, W)>,
+    bound: ThreadBound,
 }
 
-enum Phase<'d, S> {
-    Scan(Scanner<'d>),
-    Start(Document<'d>),
-    Build(S),
+#[repr(u8)]
+enum Phase<'d, S, E, Scan = Scanning<'d>> {
+    Empty = 0,
+    Scan(Scan) = 1,
+    Preparing(Prepared<'d>, E) = 2,
+    Start(Document<'d>, E) = 3,
+    Build(S, E) = 4,
     Release {
         release: Release<'d>,
         error: Option<crate::parsing::Error<'d>>,
-    },
-    ReleaseBuild(S),
+    } = 5,
+    ReleaseBuild(S, E) = 6,
 }
 
 impl<'d, T: Decode> Decoder<'d, T> {
-    /// Creates a decoder whose input is still being received.
-    pub fn try_stream() -> Result<Self, Create> {
-        Self::try_feed(())
-    }
-
-    pub fn new(segments: Vec<storage::Shared>) -> crate::Result<Self> {
-        let scan = Scanner::new(segments, T::fields(), T::ORDER)?;
-        Ok(Self::with_scan(scan, ()))
-    }
-
-    pub fn one(segment: storage::Shared) -> crate::Result<Self> {
-        let scan = Scanner::new(iter::once(segment), T::fields(), T::ORDER)?;
-        Ok(Self::with_scan(scan, ()))
-    }
-
-    /// Creates a decoder over owners which remain tied to their driver.
-    pub fn from_scoped(segments: Vec<resident::Shared<'d>>) -> crate::Result<Self> {
-        let scan = Scanner::new(segments, T::fields(), T::ORDER)?;
-        Ok(Self::with_scan(scan, ()))
+    pub fn new<I, O>(owners: I) -> crate::Result<Self>
+    where
+        I: IntoIterator<Item = O>,
+        I::IntoIter: ExactSizeIterator,
+        resident::Shared<'d>: From<O>,
+    {
+        let fields = T::fields();
+        let input = input::Input::new(owners)?;
+        let values = Selection::try_values(fields).map_err(crate::Error::Allocation)?;
+        let mut output = mem::MaybeUninit::uninit();
+        Ok(raw::initialize::<T, (), (), Infallible>(
+            slot::Vacant::new(&mut output), input, fields, T::ORDER, values, (),
+        ).into_inner())
     }
 }
 
 impl<'d, T: Decode<C>, C: Copy> Decoder<'d, T, C> {
-    fn with_scan(scan: Scanner<'d>, context: C) -> Self {
-        Self {
-            phase: slot::Storage::filled(Phase::Scan(scan), ()),
-            context,
-            bytes: 0,
-            chunks: segments::Count::EMPTY,
-            marker: marker::PhantomData,
-        }
+    pub fn try_feed<'a>(
+        context: C,
+        output: slot::Vacant<'a, Decoder<'d, T, C, Infallible, ()>>,
+    ) -> Result<slot::Occupied<'a, Decoder<'d, T, C, Infallible, ()>>, Create> {
+        let fields = T::fields();
+        let input = input::Input::empty();
+        let values = Selection::try_values(fields)?;
+        Ok(raw::initialize::<T, C, Infallible, ()>(
+            output, input, fields, T::ORDER, values, context,
+        ))
     }
 
-    /// Starts streaming directly into the final output representation.
-    pub fn try_feed(context: C) -> Result<Self, Create> {
-        let scan = Scanner::try_stream(T::fields(), T::ORDER)?;
-        Ok(Self::with_scan(scan, context))
-    }
-
-    /// Builds a recursive worker without reconstructing its admitted owner table.
-    /// Allocation failure leaves the input unchanged; success transfers it once.
+    /// Allocation failure leaves the admitted input unchanged.
     #[doc(hidden)]
     pub fn try_admitted(input: &mut Admitted<'d>, context: C) -> crate::Result<Box<Self>> {
-        let selection =
-            scanner::Selection::try_new(T::fields(), T::ORDER).map_err(crate::Error::Allocation)?;
-        let slot: Box<mem::MaybeUninit<Self>> =
+        let fields = T::fields();
+        let values = Selection::try_values(fields).map_err(crate::Error::Allocation)?;
+        let mut output: Box<mem::MaybeUninit<Self>> =
             alloc::BoxExt::try_new(mem::MaybeUninit::uninit()).map_err(crate::Error::Exhausted)?;
-        let input = Admitted {
-            input: mem::replace(&mut input.input, input::Input::empty()),
-        };
-        let scan = Scanner::admitted(input, selection);
-        Ok(Box::write(slot, Self::with_scan(scan, context)))
+        let input = mem::replace(&mut input.input, input::Input::empty());
+        let initialized = raw::initialize::<T, C, (), Infallible>(
+            slot::Vacant::new(output.as_mut()), input, fields, T::ORDER, values, context,
+        );
+        drop(initialized.into_uninit());
+        // SAFETY: initialize wrote every field in this exact allocation.
+        Ok(unsafe { output.assume_init() })
     }
 
-    /// Builds directly from exact retained payload owners.
+    /// Builds from exact retained payload owners.
     #[doc(hidden)]
-    pub fn try_scoped(
-        segments: segments::Shape<resident::Shared<'d>>,
+    pub fn try_scoped<'a>(
+        segments: segments::Source<'d>,
         context: C,
-    ) -> Result<Self, Create> {
-        let scan = Scanner::try_new(segments, T::fields(), T::ORDER)?;
-        Ok(Self::with_scan(scan, context))
+        output: slot::Vacant<'a, Self>,
+    ) -> Result<slot::Occupied<'a, Self>, Create> {
+        let fields = T::fields();
+        let input = input::Input::try_new(segments)?;
+        let values = Selection::try_values(fields)?;
+        Ok(raw::initialize::<T, C, (), Infallible>(
+            output, input, fields, T::ORDER, values, context,
+        ))
     }
 
-    /// Transfers one retained transport owner into the decoder.
-    pub fn try_push(&mut self, segment: resident::Shared<'d>) -> Result<(), Push<'d>> {
-        match self.phase.get_mut() {
-            Some(Phase::Scan(scanner)) => scanner.push(segment),
-            _ => Err(Push::Complete(segment)),
+    pub fn close<'a>(
+        owner: slot::Occupied<'a, Decoder<'d, T, C, Infallible, ()>>,
+    ) -> slot::Occupied<'a, Self> {
+        raw::close(owner)
+    }
+}
+
+impl<'d, T: Decode<C>, C: Copy> Decoder<'d, T, C, Infallible, ()> {
+    pub fn try_push(
+        &mut self,
+        segment: segments::Source<'d>,
+    ) -> Result<(), o3::mem::Rejected<segments::Source<'d>, PushError>> {
+        match &mut self.phase {
+            Phase::Scan(scan) => scan.input.push(segment),
+            _ => Err(o3::mem::Rejected::new(segment, PushError::Complete)),
         }
     }
+}
 
-    /// Declares that no more input segments can arrive.
-    pub fn close(&mut self) {
-        if let Some(phase) = self.phase.occupied() {
-            let (phase, vacant) = phase.take();
-            vacant.insert(match phase {
-                Phase::Scan(scanner) => Phase::Scan(scanner.close()),
-                phase => phase,
-            });
-        }
-    }
-
+impl<'d, T: Decode<C>, C: Copy, E: Copy, W: Copy> Decoder<'d, T, C, E, W> {
     /// Returns original input bytes retired by scanning or scanner-error cleanup
     /// since the previous call. Materialization and cancellation retain the
     /// caller's remaining transport credit until its terminal settlement.
@@ -320,141 +311,147 @@ impl<'d, T: Decode<C>, C: Copy> Decoder<'d, T, C> {
 
     /// Cooperatively retires this decoder without materializing another value.
     pub fn release(&mut self, budget: &mut usize) -> Poll<()> {
-        let Some(phase) = self.phase.occupied() else {
-            return Poll::Ready(());
-        };
-        let (phase, vacant) = phase.take();
-        let (mut release, error) = match phase {
-            Phase::Scan(scanner) => (scanner.release(), None),
-            Phase::Start(document) => (document.release(), None),
-            Phase::Build(mut state) | Phase::ReleaseBuild(mut state) => {
-                let done = Materialize::release(&mut state, budget);
-                if done.is_pending() {
-                    vacant.insert(Phase::ReleaseBuild(state));
-                }
-                return done;
-            }
-            Phase::Release { release, error } => (release, error),
-        };
-        let done = release.retire(budget);
-        if done.is_pending() {
-            vacant.insert(Phase::Release { release, error });
-        }
-        done
-    }
-
-    /// Performs bounded work while preserving whether the decoder needs
-    /// scheduling or another transport segment.
-    pub fn poll(&mut self, budget: NonZero<usize>) -> Progress<'d, T> {
-        let Some(phase) = self.phase.occupied() else {
-            return Progress::Pending;
-        };
-        let (phase, vacant) = phase.take();
-        let (state, budget, vacant) = match phase {
-            Phase::ReleaseBuild(mut state) => {
-                let mut left = budget.get();
-                if Materialize::release(&mut state, &mut left).is_pending() {
-                    vacant.insert(Phase::ReleaseBuild(state));
-                }
-                return Progress::Pending;
-            }
-            Phase::Release { mut release, error } => {
-                let mut left = budget.get();
-                let (done, released) = release.drain(&mut left);
-                // Every reported owner is a disjoint member of this decoder's
-                // admitted input, whose total length and count already fit.
-                (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
-                if done.is_ready() {
-                    return match error {
-                        Some(error) => Progress::Failed(error),
-                        None => Progress::Pending,
-                    };
-                }
-                vacant.insert(Phase::Release { release, error });
-                return Progress::Pending;
-            }
-            Phase::Build(state) => (state, budget, vacant),
-            Phase::Start(document) => (T::start(document, self.context), budget, vacant),
-            Phase::Scan(scanner) => {
-                let (document, left, released) = {
-                    let mut prepared;
-                    let left = 'prepare: {
-                        let (mut scan, closed) = match scanner {
-                            Scanner::Open(scan) => (scan, false),
-                            Scanner::Closed(scan) => (scan, true),
-                            Scanner::Preparing(value) => {
-                                prepared = value;
-                                break 'prepare budget.get();
-                            }
-                        };
-                        let (progress, left) = match scan.step(budget, closed) {
-                            Ok(progress) => progress,
-                            Err(error) => {
-                                let released = scan.stream.drain();
-                                let release = scan.release();
-                                (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
-                                vacant.insert(Phase::Release {
-                                    release,
-                                    error: Some(error.into()),
-                                });
-                                return Progress::Pending;
-                            }
-                        };
-                        let progress = match progress {
-                            ScanProgress::Ready => {
-                                prepared = Prepared::new(scan);
-                                break 'prepare left;
-                            }
-                            ScanProgress::NeedInput => Progress::NeedInput,
-                            ScanProgress::Pending => Progress::Pending,
-                        };
-                        let released = scan.stream.drain();
-                        vacant.insert(Phase::Scan(if closed {
-                            Scanner::Closed(scan)
-                        } else {
-                            Scanner::Open(scan)
-                        }));
-                        (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
-                        return progress;
-                    };
-                    let progress = match prepared.step(left) {
-                        Ok(progress) => progress,
-                        Err(error) => {
-                            let released = prepared.stream.drain();
-                            let release = prepared.release();
-                            (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
-                            vacant.insert(Phase::Release {
-                                release,
-                                error: Some(error.into()),
-                            });
-                            return Progress::Pending;
+        let phase = std::ptr::addr_of_mut!(self.phase);
+        loop {
+            let release = 'release: {
+                let state = match &mut self.phase {
+                    Phase::Empty => return Poll::Ready(()),
+                    Phase::Scan(scan) => {
+                        // SAFETY: scan is the sole active payload of this exact phase.
+                        break 'release unsafe { raw::take(phase, scan) }.release();
+                    }
+                    Phase::Preparing(prepared, _) => {
+                        // SAFETY: prepared is the sole active payload of this exact phase.
+                        break 'release unsafe { raw::take(phase, prepared) }.release();
+                    }
+                    Phase::Start(document, _) => {
+                        // SAFETY: document is the sole active payload of this exact phase.
+                        break 'release unsafe { raw::take(phase, document) }.release();
+                    }
+                    Phase::Build(state, _) => {
+                        // SAFETY: only the tag changes; this exact S remains in place.
+                        unsafe { raw::cancel(phase) };
+                        state
+                    }
+                    Phase::ReleaseBuild(state, _) => state,
+                    Phase::Release { release, .. } => {
+                        let done = release.retire(budget);
+                        if done.is_ready() {
+                            self.phase = Phase::Empty;
                         }
-                    };
-                    let released = prepared.stream.drain();
-                    match progress {
-                        Poll::Ready(left) => (prepared.document, left, released),
-                        Poll::Pending => {
-                            vacant.insert(Phase::Scan(Scanner::Preparing(prepared)));
-                            (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
-                            return Progress::Pending;
-                        }
+                        return done;
                     }
                 };
-                (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
-                let Some(left) = NonZero::new(left) else {
-                    vacant.insert(Phase::Start(document));
-                    return Progress::Pending;
-                };
-                (T::start(document, self.context), left, vacant)
+                let done = Materialize::release(state, budget);
+                if done.is_ready() {
+                    self.phase = Phase::Empty;
+                }
+                return done;
+            };
+            self.phase = Phase::Release { release, error: None };
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        budget: NonZero<usize>,
+        boundary: ControlFlow<E, W>,
+    ) -> Poll<Result<ControlFlow<(E, T), W>, crate::parsing::Error<'d>>> {
+        let phase = std::ptr::addr_of_mut!(self.phase);
+        let mut left = budget.get();
+        let mut work = budget;
+        loop {
+            let scan = match &mut self.phase {
+                Phase::Empty => return Poll::Pending,
+                Phase::ReleaseBuild(state, _) => {
+                    if Materialize::release(state, &mut left).is_ready() {
+                        self.phase = Phase::Empty;
+                    }
+                    return Poll::Pending;
+                }
+                Phase::Release { release, error } => {
+                    let (done, released) = release.drain(&mut left);
+                    (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
+                    if done.is_pending() {
+                        return Poll::Pending;
+                    }
+                    let error = error.take();
+                    self.phase = Phase::Empty;
+                    return match error {
+                        Some(error) => Poll::Ready(Err(error)),
+                        None => Poll::Pending,
+                    };
+                }
+                Phase::Build(state, end) => {
+                    // SAFETY: state is the exact active payload; its owner survives Pending.
+                    return unsafe { raw::materialize(phase, state, *end, work) };
+                }
+                Phase::Start(document, end) => {
+                    let end = *end;
+                    // SAFETY: document is the sole active payload of this exact phase.
+                    let document = unsafe { raw::take(phase, document) };
+                    self.phase = Phase::Build(T::start(document, self.context), end);
+                    continue;
+                }
+                Phase::Preparing(prepared, end) => {
+                    let progress = prepared.step(left);
+                    let released = prepared.stream.drain();
+                    match progress {
+                        Ok(Poll::Pending) => {
+                            (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
+                            return Poll::Pending;
+                        }
+                        Err(error) => {
+                            // SAFETY: prepared is the active payload and is consumed once.
+                            let release = unsafe { raw::take(phase, prepared) }.release();
+                            (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
+                            self.phase = Phase::Release { release, error: Some(error.into()) };
+                            return Poll::Pending;
+                        }
+                        Ok(Poll::Ready(remaining)) => {
+                            let end = *end;
+                            // SAFETY: prepared is the active payload and is consumed once.
+                            let prepared = unsafe { raw::take(phase, prepared) };
+                            let document = prepared.document;
+                            (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
+                            let Some(remaining) = NonZero::new(remaining) else {
+                                self.phase = Phase::Start(document, end);
+                                return Poll::Pending;
+                            };
+                            self.phase = Phase::Build(T::start(document, self.context), end);
+                            work = remaining;
+                        }
+                    }
+                    continue;
+                }
+                Phase::Scan(scan) => scan,
+            };
+            match scan.step(budget, boundary) {
+                Ok(Poll::Ready((ControlFlow::Break(end), remaining))) => {
+                    // SAFETY: scan is the active payload; only this transition consumes it.
+                    let prepared = Prepared::new(unsafe { raw::take(phase, scan) });
+                    self.phase = Phase::Preparing(prepared, end);
+                    left = remaining;
+                }
+                Ok(Poll::Pending) => {
+                    let released = scan.stream.drain();
+                    (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
+                    return Poll::Pending;
+                }
+                Ok(Poll::Ready((ControlFlow::Continue(wait), _))) => {
+                    let released = scan.stream.drain();
+                    (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
+                    return Poll::Ready(Ok(ControlFlow::Continue(wait)));
+                }
+                Err(error) => {
+                    let released = scan.stream.drain();
+                    // SAFETY: scan is the active payload; only this transition consumes it.
+                    let release = unsafe { raw::take(phase, scan) }.release();
+                    (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
+                    self.phase = Phase::Release { release, error: Some(error.into()) };
+                    return Poll::Pending;
+                }
             }
-        };
-        match Materialize::step(state, budget) {
-            Outcome::Ready(value) => Progress::Ready(value),
-            Outcome::Pending(state) => {
-                vacant.insert(Phase::Build(state));
-                Progress::Pending
-            }
-            Outcome::Failed(error) => Progress::Failed(error),
         }
     }
 }

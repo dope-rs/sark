@@ -47,8 +47,7 @@ impl<'d> Data<'d> {
             Ok(length) => length,
             Err(error) => return Err((Error::Length(error), body)),
         };
-        let prefix = conn::frame_prefix(frame::TYPE_DATA, length);
-        let plan = match plan::Plan::try_measured(prefix, body, charge) {
+        let plan = match plan::Plan::try_measured(length, body, charge) {
             Ok(plan) => plan,
             Err(rejected) => {
                 let (body, error) = rejected.into_parts();
@@ -75,7 +74,7 @@ impl<'d> Pending<'d> {
         reply: Reply<'_, 'd, P, A>,
         target: stream::Target,
     ) {
-        reply.conn.qpack.qpack_encoder.discard_initial(target.stream_id().get());
+        reply.discard_initial(target);
         drop(owner);
     }
 }
@@ -161,8 +160,7 @@ pub(crate) fn try_data<'d, T: output::Payload<'d>>(data: T) -> Result<Plan<T>, (
         Ok(length) => length,
         Err(error) => return Err((conn::Error::Length(error), data)),
     };
-    let prefix = conn::frame_prefix(frame::TYPE_DATA, length);
-    Plan::try_measured(prefix, data, charge).map_err(|rejected| {
+    Plan::try_measured(length, data, charge).map_err(|rejected| {
         let (data, error) = rejected.into_parts();
         (conn::Error::Output(error), data)
     })
@@ -177,8 +175,8 @@ impl<'d, T: output::Payload<'d>> write::Stage<'d> for (Plan<T>, Boundary) {
         self.0.charge()
     }
 
-    fn into_write(self, target: stream::Target) -> plan::Record<'d> {
-        self.0.freeze().into_write(target, self.1)
+    fn into_write(self, target: stream::Target) -> output::Write<'d> {
+        self.0.into_write(target, self.1)
     }
 }
 
@@ -193,8 +191,8 @@ impl<'d, T: output::Payload<'d>> write::Stage<'d>
         self.0.charge()
     }
 
-    fn into_write(self, target: stream::Target) -> plan::Record<'d> {
-        self.0.into_inner().freeze().into_write(target, self.1)
+    fn into_write(self, target: stream::Target) -> output::Write<'d> {
+        self.0.into_inner().into_write(target, self.1)
     }
 }
 
@@ -207,6 +205,10 @@ pub struct Reply<'a, 'd, P: rules::Policy = rules::RetainRaw, A: rules::Push = r
 impl<'a, 'd, P: rules::Policy, A: rules::Push> Reply<'a, 'd, P, A> {
     pub(in crate::conn) const fn new(conn: &'a mut conn::Connection<'d, P, A>) -> Self {
         Self { conn }
+    }
+
+    pub(crate) fn discard_initial(self, target: stream::Target) {
+        self.conn.qpack.qpack_encoder.discard_initial(target.stream_id().get());
     }
 
     pub fn finish(self, target: impl Into<stream::Target>) -> Result<hold::Charge, conn::Error> {

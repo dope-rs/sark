@@ -29,18 +29,23 @@ pub(super) struct Handler {
 impl Handler {
     pub(super) fn new(args: args::Args, fun: syn::ItemFn, entry: Entry) -> syn::Result<Self> {
         if let (Entry::Duplex, Some(request)) = (&entry, &args.request) {
-            return Err(syn::Error::new_spanned(request, "duplex requires a request argument"));
+            return Err(syn::Error::new_spanned(
+                request,
+                "duplex requires a request argument",
+            ));
         }
         fun.modifiers.require_empty()?;
         Inputs::validate(&fun.sig)?;
         if let syn::Safety::Unsafe(token) = &fun.sig.safety {
             return Err(syn::Error::new_spanned(
-                token, "#[sark_gen::handler] does not support unsafe functions",
+                token,
+                "#[sark_gen::handler] does not support unsafe functions",
             ));
         }
         if !names::is_function_name(&fun.sig.ident) {
             return Err(syn::Error::new_spanned(
-                &fun.sig.ident, "handler function names must use snake_case",
+                &fun.sig.ident,
+                "handler function names must use snake_case",
             ));
         }
         Ok(Self { fun, entry, args })
@@ -53,26 +58,47 @@ impl Handler {
 
         let ns_core = &paths.core;
         let ns_fiber = &paths.fiber;
-        let Self { mut fun, entry, args: args::Args { request, target } } = self;
+        let Self {
+            mut fun,
+            entry,
+            args: args::Args { request, target },
+        } = self;
         let marker = names::marker(&fun.sig.ident);
         let vis = fun.vis.clone();
         let mode = match (entry, fun.sig.asyncness.as_ref()) {
             (Entry::Handler, None) => Mode::Native,
             (Entry::Handler, Some(_)) => Mode::Task,
             (Entry::Duplex, None) => Mode::Duplex,
-            (Entry::Duplex, Some(token)) => return Err(syn::Error::new_spanned(
-                token, "duplex session construction must be synchronous",
-            )),
+            (Entry::Duplex, Some(token)) => {
+                return Err(syn::Error::new_spanned(
+                    token,
+                    "duplex session construction must be synchronous",
+                ));
+            }
         };
         if target.is_some() && !matches!(mode, Mode::Task) {
-            return Err(syn::Error::new_spanned(&fun.sig, "impl target requires an async handler"));
+            return Err(syn::Error::new_spanned(
+                &fun.sig,
+                "impl target requires an async handler",
+            ));
         }
         let attrs = if target.is_some() {
             if let Some(attr) = fun.attrs.iter().find(|attr| {
-                ["gzip", "max_body", "skip", "status", "header", "header_static"]
-                    .iter().any(|name| attr.path().is_ident(name))
+                [
+                    "gzip",
+                    "max_body",
+                    "skip",
+                    "status",
+                    "header",
+                    "header_static",
+                ]
+                .iter()
+                .any(|name| attr.path().is_ident(name))
             }) {
-                return Err(syn::Error::new_spanned(attr, "impl target cannot redefine route metadata"));
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "impl target cannot redefine route metadata",
+                ));
             }
             None
         } else {
@@ -81,20 +107,29 @@ impl Handler {
         if attrs.as_ref().is_some_and(|attrs| attrs.required_gzip) {
             if !matches!(mode, Mode::Native) {
                 return Err(syn::Error::new_spanned(
-                    &fun.sig, "#[gzip(required)] requires a synchronous response handler",
+                    &fun.sig,
+                    "#[gzip(required)] requires a synchronous response handler",
                 ));
             }
             if matches!(h1, crate::runtime::H1::Missing) {
-                return Err(syn::Error::new_spanned(&fun.sig, "#[gzip(required)] requires sark-h1"));
+                return Err(syn::Error::new_spanned(
+                    &fun.sig,
+                    "#[gzip(required)] requires sark-h1",
+                ));
             }
         }
         let implicit = request.is_none()
             && !matches!(mode, Mode::Duplex)
             && fun.sig.inputs.first().is_none_or(|argument| {
-                let FnArg::Typed(argument) = argument else { return false };
+                let FnArg::Typed(argument) = argument else {
+                    return false;
+                };
                 match argument.ty.as_ref() {
                     syn::Type::Reference(_) => true,
-                    syn::Type::Path(path) if matches!(mode, Mode::Task) => path.path.segments.iter()
+                    syn::Type::Path(path) if matches!(mode, Mode::Task) => path
+                        .path
+                        .segments
+                        .iter()
                         .any(|segment| !matches!(segment.arguments, syn::PathArguments::None)),
                     _ => false,
                 }
@@ -110,12 +145,16 @@ impl Handler {
         let life = Lifetimes::new(&output);
         let input = Inputs::parse(&mut fun, request, implicit)?;
         let state_lt = match (mode, &input.request, &input.state) {
-            (Mode::Duplex, Request::Argument { .. }, State::Argument { lifetime, .. }) =>
-                lifetime.as_ref(),
+            (Mode::Duplex, Request::Argument { .. }, State::Argument { lifetime, .. }) => {
+                lifetime.as_ref()
+            }
             (Mode::Native | Mode::Task, _, _) => None,
-            (Mode::Duplex, _, _) => return Err(syn::Error::new_spanned(
-                &fun.sig.inputs, "duplex constructors require request and state arguments",
-            )),
+            (Mode::Duplex, _, _) => {
+                return Err(syn::Error::new_spanned(
+                    &fun.sig.inputs,
+                    "duplex constructors require request and state arguments",
+                ));
+            }
         };
         let req = match &input.request {
             Request::Declared(ty) | Request::Argument { ty, .. } => ty,
@@ -132,27 +171,39 @@ impl Handler {
         }
         if Generics::bind_driver(&mut fun.sig.generics).is_some() && !matches!(mode, Mode::Task) {
             return Err(syn::Error::new_spanned(
-                &fun.sig.generics, "driver placeholders in state bounds require an async handler",
+                &fun.sig.generics,
+                "driver placeholders in state bounds require an async handler",
             ));
         }
         let state = match mode {
             Mode::Task => {
                 let lives = Lifetimes::new(source_state);
-                if lives.driver(true)? { lives.anonymous("d") } else { source_state.clone() }
+                if lives.driver(true)? {
+                    lives.anonymous("d")
+                } else {
+                    source_state.clone()
+                }
             }
-            Mode::Native | Mode::Duplex => Lifetimes::new(source_state).distinct("__sark_state_data").0,
+            Mode::Native | Mode::Duplex => {
+                Lifetimes::new(source_state).distinct("__sark_state_data").0
+            }
         };
         let mut generics = Generics::new(fun.sig.generics.clone());
-        generics.lifetimes.retain(|lt| lt.ident.unraw() != "req" && lt.ident.unraw() != "d");
+        generics
+            .lifetimes
+            .retain(|lt| lt.ident.unraw() != "req" && lt.ident.unraw() != "d");
         let state_lives = Lifetimes::new(&state).named();
         generics.include(state_lives.iter().cloned());
         generics.reserve().visit_signature(&fun.sig);
         generics.reserve().visit_type(&output);
         generics.reserve().visit_type(req);
         generics.predicates.retain(|bound| {
-            let syn::WherePredicate::Lifetime(bound) = bound else { return true };
+            let syn::WherePredicate::Lifetime(bound) = bound else {
+                return true;
+            };
             let invocation = |lt: &syn::Lifetime| {
-                lt.ident.unraw() == "req" || (lt.ident.unraw() == "d" && !matches!(mode, Mode::Task))
+                lt.ident.unraw() == "req"
+                    || (lt.ident.unraw() == "d" && !matches!(mode, Mode::Task))
             };
             !invocation(&bound.lifetime) && !bound.bounds.iter().any(invocation)
         });
@@ -161,32 +212,55 @@ impl Handler {
         let lts = &generics.lifetimes;
         let params = &generics.parameters;
         let bounds = &generics.predicates;
-        let task_lts = lts.iter().filter(|lt| lt.ident.unraw() != "d").collect::<Vec<_>>();
+        let task_lts = lts
+            .iter()
+            .filter(|lt| lt.ident.unraw() != "d")
+            .collect::<Vec<_>>();
         let state_ty = match &input.state {
             State::Generic(_) => quote::quote!(__SarkState,),
             State::Argument { .. } => TokenStream::new(),
         };
-        let impl_lts = if lts.is_empty() && params.is_empty() && matches!(input.state, State::Argument { .. }) {
-            TokenStream::new()
-        } else {
-            quote::quote!(<#(#lts,)* #(#params,)* #state_ty>)
-        };
+        let impl_lts =
+            if lts.is_empty() && params.is_empty() && matches!(input.state, State::Argument { .. })
+            {
+                TokenStream::new()
+            } else {
+                quote::quote!(<#(#lts,)* #(#params,)* #state_ty>)
+            };
         let request = matches!(&input.request, Request::Argument { .. });
         let state_at = match &input.state {
             State::Argument { index, .. } => Some(*index),
             State::Generic(_) => None,
         };
-        let patterns = fun.sig.inputs.iter().map(|arg| match arg {
-            FnArg::Typed(arg) => Ok(&arg.pat),
-            FnArg::Receiver(arg) => Err(syn::Error::new_spanned(arg, "handler arguments must be typed")),
-        }).collect::<syn::Result<Vec<_>>>()?;
+        let patterns = fun
+            .sig
+            .inputs
+            .iter()
+            .map(|arg| match arg {
+                FnArg::Typed(arg) => Ok(&arg.pat),
+                FnArg::Receiver(arg) => Err(syn::Error::new_spanned(
+                    arg,
+                    "handler arguments must be typed",
+                )),
+            })
+            .collect::<syn::Result<Vec<_>>>()?;
         let success = if target.is_none() {
             crate::response::headers::success(paths, &marker, &mut fun.attrs, &generics)?
-        } else { None };
-        let metadata = attrs.map(|attrs| configs::build(
-            paths, &marker, matches!(mode, Mode::Native).then_some(&output), attrs, h1,
-        ));
-        let declaration = target.is_none().then(|| quote::quote!(#vis struct #marker;));
+        } else {
+            None
+        };
+        let metadata = attrs.map(|attrs| {
+            configs::build(
+                paths,
+                &marker,
+                matches!(mode, Mode::Native).then_some(&output),
+                attrs,
+                h1,
+            )
+        });
+        let declaration = target
+            .is_none()
+            .then(|| quote::quote!(#vis struct #marker;));
         let name = match target {
             Some(target) => quote::quote!(#target),
             None => quote::quote!(#marker),
@@ -200,10 +274,15 @@ impl Handler {
                 let owned = life.response(&static_lifetime, None, &state_lives);
                 let drive = life.response(&out_d, None, &state_lives);
                 let http = &paths.http;
-                let binding = if implicit { quote::quote!(_) } else { quote::quote!(#v_rqst) };
+                let binding = if implicit {
+                    quote::quote!(_)
+                } else {
+                    quote::quote!(#v_rqst)
+                };
                 let request_value = request.then(|| quote::quote!(#v_rqst,));
                 let state_value = state_at.map(|_| quote::quote!(#v_state,));
-                let discard = (!implicit && !request).then(|| quote::quote!(::core::mem::drop(#v_rqst);));
+                let discard =
+                    (!implicit && !request).then(|| quote::quote!(::core::mem::drop(#v_rqst);));
                 quote::quote! {
                     impl #impl_lts #ns_core::manifold::Route<#state> for #name
                     where #(#bounds,)*
@@ -233,14 +312,32 @@ impl Handler {
                 }
             }
             Mode::Task => {
+                let http = &paths.http;
                 let built = generics.lifetime("__sark_built");
-                let [raw, admitted, state_arg, timer_arg, task, part, error, old, yielded, cx] =
-                    generics.locals([
-                        "__input", "__request", "__state", "__timer", "__build",
-                        "__part", "__error", "__old_build", "__yielded", "__cx",
-                    ]);
-                let [head, id, body_input] =
-                    generics.locals(["__head", "__id", "__body"]);
+                let [
+                    raw,
+                    admitted,
+                    state_arg,
+                    timer_arg,
+                    fields,
+                    part,
+                    error,
+                    body_len,
+                    result,
+                ] = generics.locals([
+                    "__input",
+                    "__request",
+                    "__state",
+                    "__timer",
+                    "__fields",
+                    "__part",
+                    "__error",
+                    "__body_len",
+                    "__result",
+                ]);
+                let [head, id, body_input, body_slot, body_owner] =
+                    generics.locals(["__head", "__id", "__body", "__body_slot", "__body_owner"]);
+                let rejected = generics.local("__rejected");
                 let reject = if implicit {
                     quote::quote!(::core::convert::Infallible)
                 } else {
@@ -249,51 +346,57 @@ impl Handler {
                 let normalize = (!implicit).then(|| {
                     let own = quote::quote!(<#req as #ns_core::route::Own>);
                     let input_ty = quote::quote!(#ns_core::manifold::task::request::Input);
-                    let build = quote::quote!(#ns_core::route::TaskBuild);
-                    let step = quote::quote!(#ns_core::body::Step);
+                    let codec_type = quote::quote!(#own::Codec<'d>);
+                    let codec = quote::quote!(<#codec_type as #ns_core::body::Codec<'d>>);
+                    let receiving = quote::quote!(#ns_core::body::Receiving<
+                        'd, #codec_type, #ns_core::body::admit::Finished,
+                        #codec::Parts,
+                    >);
                     quote::quote! {
                         let #admitted = #built: {
-                            let mut #task = match #raw {
+                            let (#head, #id, #body_input) = match #raw {
                                 #input_ty::Ready { request: #admitted } =>
                                     break #built #admitted,
                                 #input_ty::Buffered { head: #head, id: #id, body: #body_input } =>
-                                    match #own::start_task(#head, #id, #body_input) {
-                                        ::core::result::Result::Ok(#task) => #task,
-                                        ::core::result::Result::Err(#error) =>
-                                            return ::core::result::Result::Err(#own::reject(#error)),
-                                    },
+                                    (#head, #id, #body_input),
                             };
-                            loop {
-                                match #build::poll(
-                                    &mut #task,
-                                    #ns_core::body::DEFAULT_BUILD_STEP_BUDGET,
-                                    #ns_core::manifold::stream::Boundary::End,
+                            let mut #body_slot = ::core::mem::MaybeUninit::uninit();
+                            let (mut #body_owner, #fields) = {
+                                let #fields = match #own::fields(#head, #id) {
+                                    ::core::result::Result::Ok(#fields) => #fields,
+                                    ::core::result::Result::Err(#error) =>
+                                        return ::core::result::Result::Err(#own::reject(#error)),
+                                };
+                                let #body_owner = match <#receiving>::buffered(
+                                    #http::o3::mem::slot::Vacant::new(&mut #body_slot),
+                                    #codec::context(#id),
+                                    #body_input,
                                 ) {
-                                    #step::Ready { output: #part, .. } =>
-                                        break #built #build::finish(#task, #part),
-                                    #step::Failed { error: #error, .. } =>
-                                        return ::core::result::Result::Err({
-                                            let #old = #task;
-                                            <#own::TaskBuilder<'d> as #build<'d>>::reject(#error)
-                                        }),
-                                    #step::NeedInput { .. } | #step::Pending { .. } => {}
+                                    ::core::result::Result::Ok(#body_owner) => #body_owner,
+                                    ::core::result::Result::Err(#error) =>
+                                        return ::core::result::Result::Err(#codec::reject_init(&#error)),
+                                };
+                                (#body_owner, #fields)
+                            };
+                            let #result = #body_owner.get_mut().await;
+                            let #part = match #result {
+                                ::core::result::Result::Ok(#part) => #part,
+                                ::core::result::Result::Err(ref #error) => {
+                                    let #rejected = #codec::reject(#error);
+                                    ::core::mem::drop(#result);
+                                    ::core::mem::drop(#fields);
+                                    ::core::mem::drop(#body_owner);
+                                    return ::core::result::Result::Err(#rejected);
                                 }
-                                let mut #yielded = false;
-                                #ns_fiber::abi::poll_fn(move |#cx| {
-                                    if #yielded {
-                                        ::core::task::Poll::Ready(())
-                                    } else {
-                                        #yielded = true;
-                                        #cx.wake();
-                                        ::core::task::Poll::Pending
-                                    }
-                                }).await;
-                            }
+                            };
+                            let #body_len = #body_owner.len();
+                            let #part = <#receiving>::finish_buffered(#body_owner, #part);
+                            break #built #own::finish(#fields, #part, #body_len, #id);
                         };
                     }
                 });
-                let discard = (!implicit && !request)
-                    .then(|| quote::quote!(::core::mem::drop(#admitted);));
+                let discard =
+                    (!implicit && !request).then(|| quote::quote!(::core::mem::drop(#admitted);));
                 let request_value = request.then(|| quote::quote!(#admitted,));
                 let state_value = state_at.map(|_| quote::quote!(#state_arg,));
                 let timer_value =

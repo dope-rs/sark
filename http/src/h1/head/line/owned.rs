@@ -23,23 +23,23 @@ pub struct Parts {
 }
 
 impl Parts {
-    pub const fn target_span(self) -> span::Span {
+    pub const fn target_span(&self) -> span::Span {
         self.target
     }
 
-    pub const fn plan(self) -> target::Target {
+    pub const fn plan(&self) -> target::Target {
         self.plan
     }
 
-    pub const fn version(self) -> Version {
+    pub const fn version(&self) -> Version {
         self.version
     }
 
-    pub const fn matched(self) -> Option<method::Known> {
+    pub const fn matched(&self) -> Option<method::Known> {
         self.matched
     }
 
-    pub const fn end(self) -> usize {
+    pub const fn end(&self) -> usize {
         self.target.end() + 11
     }
 }
@@ -65,23 +65,11 @@ impl<const MAX: usize> Owned<MAX> {
     }
 
     /// Borrows the admitted line from its exact retained input.
-    pub fn request(&self) -> Request<'_> {
+    pub fn request(&self) -> Request<'_, &Parts> {
         Request {
             source: self.source.as_ref(),
-            parts: self.parts,
+            parts: &self.parts,
         }
-    }
-
-    pub const fn metadata(&self) -> Parts {
-        self.parts
-    }
-
-    pub const fn matched(&self) -> Option<method::Known> {
-        self.parts.matched
-    }
-
-    pub fn path(&self) -> Option<&[u8]> {
-        self.parts.plan.route_path(self.source.as_ref())
     }
 
     pub(in crate::h1::head) fn into_source(self) -> Snapshot<MAX> {
@@ -130,19 +118,19 @@ impl<const MAX: usize> From<Owned<MAX>> for Parts {
     }
 }
 
-impl<'a> From<(Request<'a>, std::num::NonZero<usize>)> for Parts {
-    fn from((line, _): (Request<'a>, std::num::NonZero<usize>)) -> Self {
-        line.metadata()
+impl<'a, 'b> From<(&'a Request<'b>, std::num::NonZero<usize>)> for Parts {
+    fn from((line, _): (&'a Request<'b>, std::num::NonZero<usize>)) -> Self {
+        *line.metadata()
     }
 }
 
-impl<'a, const MAX: usize> TryFrom<(Request<'a>, std::num::NonZero<usize>)>
+impl<'a, 'b, const MAX: usize> TryFrom<(&'a Request<'b>, std::num::NonZero<usize>)>
     for Owned<MAX>
 {
     type Error = storage::AllocError;
 
     fn try_from(
-        (line, capacity): (Request<'a>, std::num::NonZero<usize>),
+        (line, capacity): (&'a Request<'b>, std::num::NonZero<usize>),
     ) -> Result<Self, Self::Error> {
         line.try_line_snapshot(capacity)
     }

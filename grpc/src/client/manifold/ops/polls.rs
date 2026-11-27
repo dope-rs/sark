@@ -5,7 +5,7 @@ use dope::core::driver::{
         wake::{self, table},
     },
 };
-use o3::{base::cell::region, buffer::resident};
+use o3::base::cell::region;
 use table::raw::Index as _;
 
 use crate::client::{
@@ -60,7 +60,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity>
         call: &unary::Handle<'d>,
         wait: Wait<'_, 'target, 'd>,
     ) -> Result<
-        Option<Delivery<'app, 'd, P, receive::UnaryResult<resident::Shared<'d>>>>,
+        Option<Delivery<'app, 'd, P, receive::UnaryResult<'d>>>,
         error::Error,
     >
     where
@@ -94,7 +94,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity>
         token: &mut region::Token<region::Identity<'d, 1>>,
         call: &response::Stream<'d>,
         wait: Wait<'_, 'target, 'd>,
-    ) -> Result<Option<Delivery<'app, 'd, P, receive::Response<resident::Shared<'d>>>>, error::Error>
+    ) -> Result<Option<Delivery<'app, 'd, P, receive::Response<'d>>>, error::Error>
     where
         'life: 'target,
     {

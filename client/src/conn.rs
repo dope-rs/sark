@@ -230,7 +230,8 @@ impl<D: Detail> Error<D> {
 const _: () = {
     assert!(mem::size_of::<Cause<'static, ()>>() == mem::size_of::<usize>());
     assert!(
-        mem::size_of::<Error<usize>>()
-            <= mem::size_of::<(conn::Transmit, Option<Errno>, Option<usize>, usize)>()
+        mem::size_of::<Error<usize>>() <= mem::size_of::<(receive::Failure, usize)>()
+            || mem::size_of::<Error<usize>>()
+                <= mem::size_of::<(conn::Transmit, Option<Errno>, Option<usize>, usize)>()
     );
 };

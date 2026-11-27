@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::client::assert_shutdown;
+use common::client::Shutdown;
 use common::client::{
     Cause, runtime,
     runtime::{
@@ -128,7 +128,7 @@ fn recycles_failures() {
                         );
                     }
                 },
-                assert_shutdown,
+                &mut Shutdown,
                 |cause| panic!("{cause:?}"),
             );
             result.expect("run retained-failure client");
@@ -240,7 +240,7 @@ fn skips_blocked_report() {
                         .ok()
                         .expect("released report reused");
                 },
-                assert_shutdown,
+                &mut Shutdown,
                 |cause| panic!("{cause:?}"),
             )
             .expect("TLS client execution");

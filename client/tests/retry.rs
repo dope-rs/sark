@@ -400,7 +400,7 @@ fn mailbox_preserves_cause() {
     use dope::{
         core::{driver::life::creation::Attempt, io::socket::option},
         manifold::{client::attempt, timing::Throughput},
-        runtime::executor::Executor,
+        core::executor::Executor,
     };
     use o3::depot::capacity;
 

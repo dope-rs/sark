@@ -1,10 +1,6 @@
 use dope::{
     core::driver::route::Identity,
-    manifold::{
-        app::env,
-        network::listener::{self, handler},
-        timing::interval::Interval,
-    },
+    manifold::timing::interval::Interval,
 };
 
 use crate::server::date;
@@ -13,31 +9,20 @@ use crate::server::date;
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
 #[doc(hidden)]
-pub struct Root<'watch, 'w, 'd: 'w, ListenerId: Identity, DateId: Identity, A, E>
-where
-    A: handler::Application<'d, ListenerId, Wire = E::Wire>
-        + handler::Runtime<'w, 'd, ListenerId>,
-    E: env::Spec,
-{
-    #[pin]
-    #[manifold]
-    pub(super) listener: listener::Listener<'watch, 'w, 'd, ListenerId, A, E>,
+pub struct Root<'w, 'd, Date: Identity, L> {
     #[pin]
     #[app]
-    pub(super) date: date::Root<'w, 'd, DateId>,
+    pub(super) listener: L,
+    #[pin]
+    #[app]
+    pub(super) date: date::Root<'w, 'd, Date>,
 }
 
-impl<'watch, 'w, 'd: 'w, ListenerId: Identity, DateId: Identity, A, E>
-    Root<'watch, 'w, 'd, ListenerId, DateId, A, E>
-where
-    A: handler::Application<'d, ListenerId, Wire = E::Wire>
-        + handler::Runtime<'w, 'd, ListenerId>,
-    E: env::Spec,
-{
+impl<'w, 'd, Date: Identity, L> Root<'w, 'd, Date, L> {
     pub fn new(
-        listener: listener::Listener<'watch, 'w, 'd, ListenerId, A, E>,
+        listener: L,
         clock: &'w date::Clock,
-        interval: Interval<'d, DateId>,
+        interval: Interval<'d, Date>,
     ) -> Self {
         Self { listener, date: date::Root::new(clock, interval) }
     }

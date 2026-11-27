@@ -11,24 +11,24 @@ use crate::{
 };
 
 /// Exclusive write turn for one H2 server stream.
-pub struct Writer<'a, F, C, E>
+pub struct Writer<'a, 'd, F, C, E>
 where
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     E: event::Evidence,
 {
-    connection: &'a mut machine::Connection<ServerRole, F, C, rules::RejectPush, E>,
+    connection: &'a mut machine::Connection<'d, ServerRole, F, C, rules::RejectPush, E>,
     key: Key,
 }
 
-impl<'a, F, C, E> Writer<'a, F, C, E>
+impl<'d, 'a, F, C, E> Writer<'a, 'd, F, C, E>
 where
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     E: event::Evidence,
 {
     pub(in crate::conn::machine) fn new(
-        conn: &'a mut machine::Connection<ServerRole, F, C, rules::RejectPush, E>,
+        conn: &'a mut machine::Connection<'d, ServerRole, F, C, rules::RejectPush, E>,
         key: Key,
     ) -> Self {
         Self {
@@ -38,10 +38,10 @@ where
     }
 }
 
-impl<F, C, E> stream::Write<storage::Shared> for Writer<'_, F, C, E>
+impl<'d, F, C, E> stream::Write<storage::Shared> for Writer<'_, 'd, F, C, E>
 where
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     E: event::Evidence,
 {
     type Block = conn::DataBlock;

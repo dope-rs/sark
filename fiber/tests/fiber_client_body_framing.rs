@@ -51,7 +51,7 @@ fn preserves_segments() {
                 .try_scoped(|result| {
                     let response = result.expect("scoped response");
                     assert_eq!(response.status().as_u16(), 200);
-                    assert_eq!(response.body().segments().len(), 2);
+                    assert_eq!(response.body().count().into_raw(), 2);
                     assert!(response.body().contiguous().is_none());
                     for (segment, expected) in response.body().segments().zip([b'a', b'b']) {
                         assert_eq!(segment.len(), SEGMENT);
@@ -301,7 +301,7 @@ fn sized_body_keeps_tail() {
 
 #[test]
 fn head_proof() {
-    use common::client::{assert_shutdown, runtime::pools};
+    use common::client::{Shutdown, runtime::pools};
     use dope_fiber::BlockOn as _;
     use o3::buffer::segments;
     use sark_client::{
@@ -339,7 +339,7 @@ fn head_proof() {
                         replies.push(events);
                     }
                     let mut replies = replies.into_iter();
-                    let pool = segments::Pool::try_new(segments::Plan {
+                    let pool = segments::source::ContiguousPool::try_new(segments::Plan {
                         segments: 1,
                         chains: 0,
                     })
@@ -411,7 +411,7 @@ fn head_proof() {
                     assert_eq!(data.as_ptr(), pointer);
                     assert_eq!(data, b"x");
                 },
-                assert_shutdown,
+                &mut Shutdown,
                 |cause| panic!("{cause:?}"),
             )
             .expect("client shutdown");

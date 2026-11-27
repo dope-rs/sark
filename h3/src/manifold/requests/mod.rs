@@ -9,4 +9,5 @@ mod id;
 pub(in crate::manifold) mod task;
 
 pub(in crate::manifold) use error::Error;
-pub(in crate::manifold) use id::{Id, Identity};
+pub use id::Id;
+pub(in crate::manifold) use id::Identity;

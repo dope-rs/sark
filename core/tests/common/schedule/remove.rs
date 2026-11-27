@@ -52,19 +52,27 @@ impl Reject<'_> {
     }
 }
 
-impl<'a> schedule::Driver<Box<usize>> for Reject<'a> {
-    type Key = key::Handle;
-    type Block = Blocked;
-    type Permit = Permit<'a>;
+impl<'a> Reject<'a> {
 
-    fn permit(&mut self) -> Option<Self::Permit> {
+    pub fn drive(
+        &mut self, run: &mut schedule::Runtime<key::Handle, Box<usize>, Blocked>,
+    ) -> schedule::Report {
+        let mut round = run.round::<false>();
+        while let Some((entry, advance)) = round.next() {
+            let Some(permit) = self.permit() else { break; };
+            let class = advance.class();
+            advance.record(self.turn(permit, entry, class));
+        }
+        round.finish().1
+    }
+    fn permit(&mut self) -> Option<Permit<'a>> {
         (self.calls == 0).then(|| Permit(self.dropped))
     }
 
     fn turn(
         &mut self,
-        permit: Self::Permit,
-        slot: schedule::Entry<'_, Self::Key, Box<usize>>,
+        permit: Permit<'a>,
+        slot: schedule::Entry<'_, key::Handle, Box<usize>>,
         class: schedule::WorkClass,
     ) -> schedule::ControlTurn<Blocked> {
         match class {

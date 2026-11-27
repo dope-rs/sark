@@ -9,14 +9,14 @@ use crate::{
     stream,
 };
 
-pub(super) fn apply<R, F, C, A, E>(
-    conn: &mut machine::Connection<R, F, C, A, E>,
+pub(super) fn apply<'d, R, F, C, A, E>(
+    conn: &mut machine::Connection<'d, R, F, C, A, E>,
     header: layout::Header,
 ) -> Result<(), conn::Error>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {

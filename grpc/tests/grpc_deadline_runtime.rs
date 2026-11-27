@@ -1,6 +1,10 @@
 pub mod common;
 
-use std::{convert::Infallible, thread, time::Duration};
+use sark_grpc::server::{Bank, runtime::run::Application};
+
+use common::grpc::settings::Error as ServeError;
+
+use std::{thread, time::Duration};
 
 use common::grpc::{
     call::egress::capacity,
@@ -75,19 +79,20 @@ fn expiry() {
         pair.run(
             move |context, listener| {
                 let facts = Facts::default();
-                let retired = settings
-                    .try_serve_on(
-                        Direct(&facts),
-                        context,
-                        listener,
-                        |cause| panic!("{cause:?}"),
-                    )
+                let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                    .map_err(ServeError::Bank)?;
+                let retired = settings.try_serve_on(
+                    Application::new(Direct(&facts), &bank),
+                    context,
+                    listener,
+                    |cause| panic!("{cause:?}"),
+                )
                     .expect("server resources");
                 assert!(retired.is_empty(), "deadline cleanup: {retired:?}");
                 assert_eq!(facts.starts.get(), starts);
                 assert_eq!(facts.messages.get(), 0, "incomplete message was delivered");
                 assert_eq!(facts.drops.get(), starts, "retained handler lifetime");
-                Ok::<_, Infallible>(())
+                Ok::<_, ServeError>(())
             },
             move |address| {
                 let mut peer =
@@ -134,13 +139,14 @@ fn deferred() {
     pair.run(
         move |context, listener| {
             let facts = Facts::default();
-            let retired = settings
-                .try_serve_on(
-                    Deferred(Direct(&facts)),
-                    context,
-                    listener,
-                    |cause| panic!("{cause:?}"),
-                )
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_serve_on(
+                Application::new(Deferred(Direct(&facts)), &bank),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("server resources");
             assert!(retired.is_empty(), "deferred cleanup: {retired:?}");
             assert_eq!(
@@ -150,7 +156,7 @@ fn deferred() {
             );
             assert_eq!(facts.drops.get(), 1);
             assert!(facts.error.get().is_none());
-            Ok::<_, Infallible>(())
+            Ok::<_, ServeError>(())
         },
         |address| {
             let mut peer =
@@ -182,17 +188,18 @@ fn reuse() {
     pair.run(
         move |context, listener| {
             let facts = Facts::default();
-            let retired = settings
-                .try_serve_on(
-                    Direct(&facts),
-                    context,
-                    listener,
-                    |cause| panic!("{cause:?}"),
-                )
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_serve_on(
+                Application::new(Direct(&facts), &bank),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("server resources");
             assert!(retired.is_empty(), "reused deadline cleanup: {retired:?}");
             assert_eq!((facts.starts.get(), facts.drops.get()), (3, 3));
-            Ok::<_, Infallible>(())
+            Ok::<_, ServeError>(())
         },
         |address| {
             let mut peer =

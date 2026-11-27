@@ -1,4 +1,7 @@
+pub mod chunks;
 pub mod client;
+pub mod decimal;
+pub mod full;
 pub mod h1;
 pub mod h2;
 pub mod retained;

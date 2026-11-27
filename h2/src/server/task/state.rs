@@ -2,20 +2,20 @@ use dope::{
     core::driver::route::Identity,
     manifold::network::listener::{conn::Id, handler},
 };
-use sark_core::manifold::{schedule, task::app::Runtime};
+use sark_core::manifold::schedule;
 
 use crate::{
     conn::event,
     server::{
         app,
         runtime::{self, output::{self, flush::End}},
-        task::{Book, Target, registry, service, timers},
+        task::{Book, registry, service, timers},
     },
 };
 
-pub struct State<'d, R: Runtime<'d>, D: timers::Policy<'d>> {
-    pub(in crate::server::task) book: Book<'d, R>,
-    pub(in crate::server::task) task_index: registry::Index,
+pub struct State<'d, ID: Identity + 'd, R: crate::server::task::Application<'d, ID>, D: timers::Policy<'d>> {
+    pub(in crate::server::task) book: Book<'d, ID, R>,
+    pub(in crate::server::task) task_index: registry::Index<R::Task>,
     pub(in crate::server::task) deadlines: D::State,
 }
 
@@ -23,8 +23,7 @@ impl<'d, ID, R, M, D, A>
     runtime::app::State<'d, ID, A, (R, M, D)>
 where
     ID: Identity + 'd,
-    R: Runtime<'d, Target = Target<'d, ID>>,
-    <R::Head as sark_core::decode::request::Head<'d>>::Start: crate::server::task::works::Family,
+    R: crate::server::task::Application<'d, ID>,
     D: timers::Policy<'d>,
     A: service::Select<'d, R> + app::Application<'d, event::Retirement, Id<'d, ID>>,
 {
@@ -63,8 +62,7 @@ impl<'d, ID, R, M, D, A> output::State<'d>
     for runtime::app::State<'d, ID, A, (R, M, D)>
 where
     ID: Identity + 'd,
-    R: Runtime<'d, Target = Target<'d, ID>>,
-    <R::Head as sark_core::decode::request::Head<'d>>::Start: crate::server::task::works::Family,
+    R: crate::server::task::Application<'d, ID>,
     D: timers::Policy<'d>,
     A: service::Select<'d, R> + app::Application<'d, event::Retirement, Id<'d, ID>>,
 {

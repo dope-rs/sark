@@ -11,8 +11,8 @@ use dope::manifold::network::listener::{config, handler};
 use dope::manifold::network::listener::topology::Layout;
 use dope::manifold::timing::Throughput;
 use dope::net::tcp;
-use dope::runtime::executor;
-use dope::runtime::executor::{Build as _, session};
+use dope::core::executor;
+use dope::core::executor::{Build as _, session};
 use dope::runtime::random::HashState;
 use dope_test::{harness::GUARD, scope::Run};
 use sark_ws::server::{self, app};
@@ -53,8 +53,7 @@ pub fn run<A, C>(
 )
 where
     C: executor::Build,
-    for<'d> A: handler::Application<'d, KeyTag<0>, Wire = wire::Identity, Input = receive::Coupled>
-        + handler::Runtime<'d, 'd, KeyTag<0>>,
+    for<'d> A: handler::Application<'d, 'd, KeyTag<0>, Wire = wire::Identity, Input = receive::Coupled>,
 {
     let mut attempt = Attempt::new();
     let generation = context.try_build(&mut attempt, layout).expect("driver creation");

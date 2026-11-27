@@ -1,4 +1,3 @@
-pub(crate) mod copies;
 mod error;
 mod part;
 mod parts;

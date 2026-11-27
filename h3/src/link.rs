@@ -7,15 +7,10 @@ use o3::buffer::resident;
 use sark_core::manifold::stream::Boundary;
 use sark_http::{self, field::metadata::section::rules};
 
-use crate::conn::{
-    self, event,
-    io::{self, write},
-    output,
-};
+use crate::conn::{self, event, io};
 
 const RECEIVE_QUANTUM: usize = 32;
 const CREDIT_QUANTUM: usize = 32;
-const WRITE_QUANTUM: u8 = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Flush {
@@ -57,73 +52,6 @@ pub enum Receive<'d, C> {
         credit: C,
     },
     Finished,
-}
-
-pub enum Outcome {
-    Accepted,
-    Blocked,
-}
-
-/// Drains one bounded turn while borrowing each pending write until admission.
-pub(crate) fn pump<'d, P: rules::Policy, A: rules::Push, E: From<conn::Error>>(
-    conn: &mut conn::Connection<'d, P, A>,
-    mut send: impl for<'q> FnMut(write::Front<'q, 'd>) -> Result<Option<write::Completion>, E>,
-) -> Result<(Flush, bool), E> {
-    if io::ingress::schedule::Status::new(conn).cancelled(None) {
-        return Ok((Flush::Blocked, false));
-    }
-    let mut released = false;
-    for _ in 0..WRITE_QUANTUM {
-        if let Err(error) = conn.publish_encoder()
-            && !conn.queues.is_pressure(&error)
-        {
-            return Err(error.into());
-        }
-        let feedback = conn.session.qpack_decoder;
-        let Some(front) = conn.queues.front(&mut conn.qpack.feedback, feedback) else {
-            return Ok((Flush::Drained, released));
-        };
-        let Some(done) = send(front)? else {
-            return Ok((Flush::Blocked, released));
-        };
-        match done {
-            write::Completion::Queued => released = true,
-            write::Completion::Feedback => {
-                conn.events().resume()?;
-                if io::ingress::schedule::Status::new(conn).cancelled(None) {
-                    return Ok((Flush::Blocked, released));
-                }
-            }
-        }
-    }
-    let flush = if conn.queues.has_write(&conn.qpack.feedback) || conn.qpack.has_pending_encoder() {
-        Flush::Pending
-    } else {
-        Flush::Drained
-    };
-    Ok((flush, released))
-}
-
-pub trait Transport<'d> {
-    /// Attempts one indivisible write.
-    fn send_write(&mut self, write: &output::Write<'d>) -> Outcome;
-
-    fn pump_writes<P: rules::Policy, A: rules::Push>(
-        &mut self,
-        conn: &mut conn::Connection<'d, P, A>,
-    ) -> Result<Flush, conn::Error> {
-        pump(conn, |write| {
-            Ok(match self.send_write(write.get()) {
-                Outcome::Accepted => {
-                    let done = write.completion();
-                    drop(write.into_output());
-                    Some(done)
-                }
-                Outcome::Blocked => None,
-            })
-        })
-        .map(|(flush, _)| flush)
-    }
 }
 
 pub trait Recv<'d> {

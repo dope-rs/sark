@@ -10,25 +10,21 @@ use dope::core::driver::settings::errors;
 use dope::core::io::{Reclaimed, socket};
 use dope::core::io::socket::{Listener, option};
 use dope::manifold;
-use dope::manifold::app::env;
+use dope::manifold::app::{env, receive};
 use dope::manifold::app::env::quota;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::network::listener::config::Flights;
-use dope::manifold::network::listener::handler::{Application, Runtime, failures};
+use dope::manifold::network::listener::handler::{Application, failures};
 use dope::manifold::timing;
 use dope::net::tcp;
 use dope::manifold::network::wire::domain;
-use dope::runtime::executor;
-use dope::runtime::executor::session::Completion;
+use dope::core::executor;
+use dope::core::executor::session::Completion;
 use dope::runtime::random::HashState;
-use dope::runtime::topology::lending;
+use dope::core::topology::lending;
 use dope_test::reclaim::{self, Reports};
 use o3::alloc;
-use sark_grpc::server::{
-    Bank, Plan, config::Limits, mode,
-    runtime::{direct, run, state::active},
-    service::handler::Handler,
-};
+use sark_grpc::server::config::Limits;
 use sark_h2::server::{self, runtime, runtime::app::App};
 
 const H2: u8 = 0;
@@ -89,61 +85,61 @@ impl Settings {
         )
     }
 
-    pub fn bind<'a, 'watch, 'd, H: Handler, R>(
+    pub fn bind<'watch, 'd, A: server::app::Spec<'d>, R>(
         plan: runtime::Plan<KeyTag<H2>>,
-        app: Plan<'a, H, mode::Direct, R>,
+        app: A,
+        report: R,
         watch: &'watch listener::Watch<'d>,
-        driver: &mut dope::core::driver::Context<'_, 'd>,
+        driver: &mut dope::core::driver::Local<'d>,
     ) -> Result<
         listener::Listener<
             'watch, 'd, 'd, KeyTag<H2>,
-            App<'d, KeyTag<H2>, run::Service<'a, direct::Policy<H, active::Entry<'a>>>, wire::Identity, R>,
+            App<'d, KeyTag<H2>, A, wire::Identity, R>,
             env::Bundle<tcp::Tcp, wire::Identity, timing::Throughput>,
         >,
         manifold::BuildError<sark_h2::conn::config::Error>,
     >
     where
-        App<'d, KeyTag<H2>, run::Service<'a, direct::Policy<H, active::Entry<'a>>>, wire::Identity, R>:
-            Application<'d, KeyTag<H2>, Wire = wire::Identity>
-                + Runtime<'d, 'd, KeyTag<H2>>,
+        App<'d, KeyTag<H2>, A, wire::Identity, R>:
+            Application<'d, 'd, KeyTag<H2>, Wire = wire::Identity, Input = receive::Scoped<true>>,
     {
         let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
-        let app = app.build::<wire::Identity, KeyTag<H2>>(protocol).map_err(manifold::BuildError::Factory)?;
+        let app = App::new(app, protocol, report).map_err(manifold::BuildError::Factory)?;
         let hash = HashState::new(driver, listener::Domain::for_listener(H2));
         let prepared = install.prepare(hash, driver).map_err(manifold::BuildError::Create)?;
         prepared.build(app, watch, driver).map_err(manifold::BuildError::Create)
     }
 
-    pub fn try_serve_on<H: Handler, C: executor::Build>(
+    pub fn try_serve_on<A, C: executor::Build>(
         self,
-        handler: H,
+        app: A,
         context: C,
         listener: Listener,
         terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<Vec<Reclaimed>, Error>
     where
-        for<'a, 'd> App<'d, KeyTag<H2>, run::Service<'a, direct::Policy<H, active::Entry<'a>>>>:
-            Application<'d, KeyTag<H2>, Wire = wire::Identity>
-                + Runtime<'d, 'd, KeyTag<H2>>,
+        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
+        for<'d> A: server::app::Spec<'d>,
+        for<'d> App<'d, KeyTag<H2>, A>:
+            Application<'d, 'd, KeyTag<H2>, Wire = wire::Identity, Input = receive::Scoped<true>>,
     {
-        self.try_report(handler, context, listener, failures::Close, terminal)
+        self.try_report(app, context, listener, failures::Close, terminal)
     }
 
-    pub fn try_report<H: Handler, C: executor::Build, R>(
+    pub fn try_report<A, C: executor::Build, R>(
         self,
-        handler: H,
+        app: A,
         context: C,
         listener: Listener,
         report: R,
         terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<Vec<Reclaimed>, Error>
     where
-        for<'a, 'd> App<'d, KeyTag<H2>, run::Service<'a, direct::Policy<H, active::Entry<'a>>>, wire::Identity, R>:
-            Application<'d, KeyTag<H2>, Wire = wire::Identity>
-                + Runtime<'d, 'd, KeyTag<H2>>,
+        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
+        for<'d> A: server::app::Spec<'d>,
+        for<'d> App<'d, KeyTag<H2>, A, wire::Identity, R>:
+            Application<'d, 'd, KeyTag<H2>, Wire = wire::Identity, Input = receive::Scoped<true>>,
     {
-        let bank = Bank::try_new(self.connections.count(), self.limits).map_err(Error::Bank)?;
-        let app = Plan::new(handler, &bank, mode::Direct).report(report);
         let plan = self.h2::<KeyTag<H2>>().map_err(Error::Config)?.with_bound(listener);
         let layout = Needs::from_tree(&plan)
             .and_then(|needs| needs.apply_to(settings::Config::for_profile::<timing::Throughput>()))
@@ -164,16 +160,16 @@ impl Settings {
                 let mut watch = listener::Watch::new();
                 let completed = {
                     let (watch, wait) = watch.split();
-                    let native = Self::bind(plan, app, watch, &mut session.driver())
+                    let native = Self::bind(plan, app, report, watch, session.driver())
                         .map_err(lending::Error::Build)?;
                     match session.admit(None) {
-                        Ok(session) => session.drive_until(dope::manifold::app::Host::new(native), wait),
+                        Ok(session) => session.drive_until(native, wait),
                         Err(failed) => failed.complete(),
                     }
                 };
                 watch.finish(completed.finish(&mut finish))
             }),
-            |event| reports.push(event),
+            &mut reports,
         );
         match &outcome {
             Ok(Ok(Ok(_))) => {}

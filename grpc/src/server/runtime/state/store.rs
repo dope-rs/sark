@@ -1,13 +1,13 @@
 use dope::core::driver::schedule::clock;
 use o3::{
     base::time::Positive,
-    buffer::{resident, segments},
+    buffer::segments::source,
     depot::{capacity, index::set, queue::pool},
 };
 use sark_core::manifold::server::Connection as _;
 use sark_core::{
     deadline::{self, Book},
-    manifold::{self, client::event::Reset},
+    manifold::{client::event::Reset, schedule},
 };
 use sark_h2::{
     conn::{self, event},
@@ -29,9 +29,14 @@ use crate::server::{
 
 pub struct Store<'r, 'd, T, P: timers::Policy> {
     pub(in crate::server::runtime) calls:
-        calls::Store<'r, T, resident::Shared<'d>, event::Permit, conn::DataBlock>,
+        schedule::Runtime<Key, call::State<'r, 'd, T>, conn::DataBlock>,
+    pub(in crate::server::runtime) io: Io<'r, 'd, P>,
+}
+
+pub(in crate::server::runtime) struct Io<'r, 'd, P: timers::Policy> {
+    pub(in crate::server::runtime) input: calls::Input<'d>,
     pub(in crate::server::runtime) egress: egress::Store,
-    pub(in crate::server::runtime) segments: segments::Pool<resident::Shared<'d>>,
+    pub(in crate::server::runtime) segments: source::Pool<'d>,
     pub(in crate::server::runtime) output_deadlines: P::State<'r, 'd>,
     pub(in crate::server::runtime) work: lanes::Schedule,
     pub(in crate::server::runtime) egress_released: bool,
@@ -67,50 +72,15 @@ where
         &mut self,
         conn: &mut Connection<'d, E>,
     ) {
-        for index in 0..self.calls.capacity() {
-            let Some(stream) = self.calls.key_at(index) else {
+        let capacity = self.calls.capacity();
+        for index in 0..capacity {
+            let Some(slot) = self.calls.entry_at_mut(index) else {
                 continue;
             };
-            self.remove(conn, stream);
+            self.io.cancel_time(slot.key());
+            drop(self.io.remove(slot, conn, capacity));
         }
-        self.egress_released = false;
-    }
-
-    fn remove<E: event::Evidence>(&mut self, conn: &mut Connection<'d, E>, stream: Key) {
-        match self.egress.remove(stream, conn) {
-            Ok(released) => self.release(released),
-            Err(
-                Fault::Accounting
-                | Fault::Lane(..)
-                | Fault::Credit(..)
-                | Fault::Protocol
-                | Fault::Response(_),
-            ) => conn.fail(),
-        }
-        self.remove_call(conn, stream);
-    }
-
-    pub(in crate::server::runtime) fn release(&mut self, released: egress::Release) {
-        if released.prepared {
-            self.calls.wake_egress();
-        }
-        if released.output {
-            self.work.retries = self.calls.capacity();
-        }
-    }
-
-    fn remove_call<E: event::Evidence>(&mut self, conn: &mut Connection<'d, E>, stream: Key) {
-        self.cancel_time(stream);
-        match self.calls.try_remove(stream) {
-            Ok(()) => {}
-            Err(
-                calls::Error::Call(..)
-                | calls::Error::Credit(..)
-                | calls::Error::Chunks(..)
-                | calls::Error::Lane(..)
-                | calls::Error::State,
-            ) => conn.fail(),
-        }
+        self.io.egress_released = false;
     }
 
     pub(in crate::server::runtime) fn try_new(
@@ -128,38 +98,43 @@ where
             pool::Plan::from_counts(capacity::Count::new(0), capacity::Count::new(0))
         };
         Ok(Self {
-            calls: calls::Store::try_new(cap.streams(), chunks, messages)
+            calls: schedule::Runtime::try_bounded(cap.streams(), cap.streams())
                 .map_err(state::Error::Storage)?,
-            egress: egress::Store::try_new(
-                cap.streams(),
-                capacity::Count::new(output.messages.get()),
-                output.wire_bytes(),
-                limits.message_bytes,
-            )
-            .map_err(state::Error::Storage)?,
-            segments: segments::Pool::try_new(segments::Plan {
-                segments: input.segments(),
-                chains: input.segments() / 2,
-            })
-            .map_err(state::Error::Storage)?,
-            output_deadlines: times,
-            work: lanes::Schedule::default(),
-            egress_released: false,
-            deadline_capacity: cap.streams(),
-            call_deadlines: None,
+            io: Io {
+                input: calls::Input::try_new(cap.streams(), chunks, messages)
+                    .map_err(state::Error::Storage)?,
+                egress: egress::Store::try_new(
+                    cap.streams(),
+                    capacity::Count::new(output.messages.get()),
+                    output.wire_bytes(),
+                    limits.message_bytes,
+                )
+                .map_err(state::Error::Storage)?,
+                segments: source::Pool::try_new(o3::buffer::segments::Plan {
+                    segments: input.segments(),
+                    chains: input.segments() / 2,
+                })
+                .map_err(state::Error::Storage)?,
+                output_deadlines: times,
+                work: lanes::Schedule::default(),
+                egress_released: false,
+                deadline_capacity: cap.streams(),
+                call_deadlines: None,
+            },
         })
     }
 
     pub(in crate::server::runtime) fn is_quiescent(&self, active: &active::Signals) -> bool {
-        self.calls.is_quiescent()
-            && self.egress.is_quiescent()
+        self.calls.is_empty()
+            && self.io.input.is_empty()
+            && self.io.egress.is_quiescent()
             && active.is_quiescent()
-            && self.segments.is_idle()
+            && self.io.segments.available() == self.io.segments.capacity()
             && self.deadline().is_none()
     }
 
     pub(in crate::server::runtime) fn deadline(&self) -> Option<clock::Deadline<'d>> {
-        self.call_deadlines
+        self.io.call_deadlines
             .as_ref()?
             .peek()
             .map(|(_, item)| item.at)
@@ -169,137 +144,172 @@ where
         &mut self,
         now: clock::Moment<'d>,
     ) -> Option<Key> {
-        self.call_deadlines
+        self.io.call_deadlines
             .as_mut()?
             .pop_due(now.into())
             .map(|item| item.key)
     }
 
-    fn cancel_time(&mut self, stream: Key) {
-        if let Some(book) = &mut self.call_deadlines {
-            book.cancel(stream);
-        }
-    }
 
-    /// Ends the application half of a call while preserving any already
-    /// committed response owner until the egress driver releases it.
-    pub(in crate::server::runtime) fn complete<E: event::Evidence>(
-        &mut self,
-        conn: &mut Connection<'d, E>,
-        entry: active::Entry<'r>,
-    ) {
-        let stream = entry.key();
-        match self.calls.complete(stream) {
-            Ok(()) => {}
-            Err(
-                calls::Error::Call(..)
-                | calls::Error::Credit(..)
-                | calls::Error::Chunks(..)
-                | calls::Error::Lane(..)
-                | calls::Error::State,
-            ) => conn.fail(),
-        }
-    }
 
-    pub(in crate::server::runtime) fn poll_output<'a>(
+    pub(in crate::server::runtime) fn poll_output(
         &mut self,
-        active: &'a active::Signals,
-    ) -> Option<active::Entry<'r>> {
-        let blocked = active.blocked(self.work.waiting, self.work.retries);
-        let ready = if self.work.retry_next && blocked.is_some() {
+        active: &active::Signals,
+    ) -> Option<usize> {
+        let blocked = active.blocked(self.io.work.waiting, self.io.work.retries);
+        let ready = if self.io.work.retry_next && blocked.is_some() {
             None
         } else {
             active.pop::<1>()
         };
         let index = match ready {
             Some(entry) => {
-                self.work.retry_next = true;
+                self.io.work.retry_next = true;
                 entry.index().raw()
             }
             None => {
                 let entry = blocked?;
-                self.work.retry_next = false;
+                self.io.work.retry_next = false;
                 let index = entry.index().raw();
-                let rows = if index >= self.work.waiting {
-                    index - self.work.waiting + 1
+                let rows = if index >= self.io.work.waiting {
+                    index - self.io.work.waiting + 1
                 } else {
-                    active.capacity() - self.work.waiting + index + 1
+                    active.capacity() - self.io.work.waiting + index + 1
                 };
-                self.work.retries -= rows;
+                self.io.work.retries -= rows;
                 entry.clear(set::Id::at::<2>());
                 let next = index + 1;
-                self.work.waiting = if next == active.capacity() { 0 } else { next };
+                self.io.work.waiting = if next == active.capacity() { 0 } else { next };
                 index
             }
         };
-        self.calls.entry_at(index)
+        Some(index)
     }
 
-    pub(in crate::server::runtime) fn poll_ready<'a, const PLANE: usize>(
-        &mut self,
-        active: &'a active::Signals,
-    ) -> Option<active::Entry<'r>> {
-        self.calls.entry_at(active.pop::<PLANE>()?.index().raw())
-    }
 
-    pub(in crate::server::runtime) fn discard<E: event::Evidence>(
-        &mut self,
-        entry: active::Entry<'r>,
-        conn: &mut Connection<'d, E>,
-    ) {
-        let stream = entry.key();
-        if self.calls.key_at(manifold::raw::Key::slot(stream)) != Some(stream) {
-            return;
+
+
+}
+
+impl<'r, 'd, P: state::Timing<'d>> Io<'r, 'd, P> {
+    fn cancel_time(&mut self, key: Key) {
+        if let Some(book) = &mut self.call_deadlines {
+            book.cancel(key);
         }
-        P::cancel(&mut self.output_deadlines, entry);
-        self.remove(conn, stream);
     }
 
-    pub(in crate::server::runtime) fn send_error<E: event::Evidence, O: Copy, R: app::Diagnostic<Failure, O>>(
+    fn release<T>(
         &mut self,
+        slot: &mut schedule::Occupied<'_, Key, call::State<'r, 'd, T>, conn::DataBlock>,
+        released: egress::Release,
+        capacity: usize,
+    ) {
+        if released.prepared {
+            slot.wake_egress();
+        }
+        if released.output {
+            self.work.retries = capacity;
+        }
+    }
+
+    fn remove_call<'a, T, E: event::Evidence>(
+        &mut self,
+        mut slot: schedule::Occupied<'a, Key, call::State<'r, 'd, T>, conn::DataBlock>,
+        conn: &mut Connection<'d, E>,
+    ) -> Option<schedule::Occupied<'a, Key, call::State<'r, 'd, T>, conn::DataBlock>> {
+        // SAFETY: slot retains this input store's original admitted value and row.
+        match unsafe { self.input.release_record(slot.get_mut()) } {
+            Ok(()) => {
+                slot.discard();
+                None
+            }
+            Err(_) => {
+                conn.fail();
+                Some(slot)
+            }
+        }
+    }
+
+    fn remove<'a, T, E: event::Evidence>(
+        &mut self,
+        mut slot: schedule::Occupied<'a, Key, call::State<'r, 'd, T>, conn::DataBlock>,
+        conn: &mut Connection<'d, E>,
+        capacity: usize,
+    ) -> Option<schedule::Occupied<'a, Key, call::State<'r, 'd, T>, conn::DataBlock>> {
+        let key = slot.key();
+        // SAFETY: slot retains this output store's original admitted row.
+        match unsafe { self.egress.remove(key, conn) } {
+            Ok(released) => self.release(&mut slot, released, capacity),
+            Err(_) => conn.fail(),
+        }
+        self.remove_call(slot, conn)
+    }
+
+    pub(in crate::server::runtime) fn discard<T, E: event::Evidence>(
+        &mut self,
+        mut slot: schedule::Occupied<'_, Key, call::State<'r, 'd, T>, conn::DataBlock>,
+        conn: &mut Connection<'d, E>,
+        capacity: usize,
+    ) {
+        let entry = slot.get_mut().entry;
+        self.cancel_time(entry.key());
+        P::cancel(&mut self.output_deadlines, entry);
+        drop(self.remove(slot, conn, capacity));
+    }
+
+    pub(in crate::server::runtime) fn send_error<
+        'a, T, E: event::Evidence, O: Copy, R: app::Diagnostic<Failure, O>,
+    >(
+        &mut self,
+        mut slot: schedule::Occupied<'a, Key, call::State<'r, 'd, T>, conn::DataBlock>,
         conn: &mut Connection<'d, E>,
         status: crate::Status,
-        entry: active::Entry<'r>,
+        capacity: usize,
         owner: O,
         report: &mut R,
-    ) {
-        let stream = entry.key();
-        match self.calls.key_at(manifold::raw::Key::slot(stream)) {
-            Some(current) if current != stream => {
-                return conn.reset(stream, Reset::Internal);
-            }
-            Some(_) => {}
-            None => match self.calls.try_reserve(entry) {
-                Ok(vacant) => vacant.store(call::State::reserved(entry), None),
-                Err(error) => {
-                    conn.reset(stream, Reset::Internal);
-                    return report.diagnostic(owner, Failure::from_output(
-                        stream, egress::Error::Fault(Fault::Response(error.into())),
-                    ));
-                }
-            },
-        }
-        self.cancel_time(stream);
+    ) -> Option<schedule::Occupied<'a, Key, call::State<'r, 'd, T>, conn::DataBlock>> {
+        let entry = slot.get_mut().entry;
+        let key = entry.key();
+        self.cancel_time(key);
         P::cancel(&mut self.output_deadlines, entry);
-        let (released, retained) = match self.egress.fail(stream, conn, status) {
+        // SAFETY: slot retains this output store's original admitted row.
+        let (released, retained) = match unsafe { self.egress.fail(key, conn, status) } {
             Ok(next) => next,
             Err(fault) => {
-                self.discard(entry, conn);
-                conn.reset(stream, Reset::Internal);
-                return report.diagnostic(owner, Failure::from_output(stream, egress::Error::Fault(fault)));
+                let slot = self.remove(slot, conn, capacity);
+                conn.reset(key, Reset::Internal);
+                report.diagnostic(owner, Failure::from_output(key, egress::Error::Fault(fault)));
+                return slot;
             }
         };
-        self.release(released);
+        self.release(&mut slot, released, capacity);
         if !retained {
-            self.remove_call(conn, stream);
-            return conn.reset(stream, Reset::Internal);
+            let slot = self.remove_call(slot, conn);
+            conn.reset(key, Reset::Internal);
+            return slot;
         }
-        if let Err(error) = self.calls.reject(stream) {
-            self.discard(entry, conn);
-            conn.reset(stream, Reset::Internal);
-            report.diagnostic(owner, Failure::from_output(
-                stream, egress::Error::Fault(Fault::Response(error.status())),
-            ));
+        let result = match slot.get_mut().occupied() {
+            Some(live) => {
+                // SAFETY: live and both input pools still belong to this original call row.
+                unsafe { self.input.finish(key, live) }
+            }
+            None => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                slot.activate(schedule::Activation::control(None));
+                Some(slot)
+            }
+            Err(error) => {
+                let slot = self.remove(slot, conn, capacity);
+                conn.reset(key, Reset::Internal);
+                report.diagnostic(
+                    owner, Failure::from_output(
+                        key, egress::Error::Fault(Fault::Response(error.status())),
+                    ),
+                );
+                slot
+            }
         }
     }
 }

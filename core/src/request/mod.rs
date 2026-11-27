@@ -3,7 +3,7 @@
 use std::{mem, ops, ops::Deref};
 
 use o3::{
-    buffer::{pool, resident, segments::Shape, storage},
+    buffer::{pool, storage},
     mem::rc,
 };
 use sark_http::{
@@ -100,14 +100,14 @@ impl<'d, P: proof::Proof> Parts<'d, P> {
 #[doc(hidden)]
 pub struct Retained<'d, P = proof::Maybe> {
     parts: Parts<'d, P>,
-    body: body::Body<Shape<resident::Shared<'d>>>,
+    body: body::Body<'d>,
 }
 
 impl<'d, P: proof::Proof> Retained<'d, P> {
     pub fn from_head(
         id: Id<'d>,
         head: Head<storage::Shared, P>,
-        body: body::Body<Shape<resident::Shared<'d>>>,
+        body: body::Body<'d>,
     ) -> Self {
         Self {
             parts: Parts::from_head(id, head),
@@ -123,7 +123,7 @@ impl<'d, P: proof::Proof> Retained<'d, P> {
         request::Segments::new(self.parts.id, self.body.into_source())
     }
 
-    pub fn into_parts(self) -> (Parts<'d, P>, body::Body<Shape<resident::Shared<'d>>>) {
+    pub fn into_parts(self) -> (Parts<'d, P>, body::Body<'d>) {
         (self.parts, self.body)
     }
 }

@@ -1,3 +1,4 @@
+use crate::common::full::{Full, OK_BODY};
 use sark_http::payload::{fixed, response::status};
 
 #[sark_fiber::response(raw)]
@@ -7,7 +8,6 @@ pub struct PingReply<'d> {
     body: fixed::Body<'d>,
 }
 
-static OK_BODY: [u8; 2] = *b"ok";
 
 const OK: PingReply<'static> = PingReply {
     status: status::Code::OK,
@@ -19,9 +19,6 @@ const OK: PingReply<'static> = PingReply {
 #[skip(date, server)]
 pub struct Lean;
 
-#[sark_fiber::static_response(status::Code::OK, &OK_BODY)]
-#[header("content-type", "text/plain")]
-pub struct Full;
 
 #[sark_fiber::handler]
 #[skip(server)]

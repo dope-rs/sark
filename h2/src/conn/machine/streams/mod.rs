@@ -2,7 +2,7 @@ use std::num::NonZero;
 
 use conn::{event, outputs::modes, registry};
 use o3::buffer::{resident, segments, storage};
-use sark_core::{life::session, manifold::stream::Boundary};
+use sark_core::{life::{mode, owners, session}, manifold::stream::Boundary};
 use sark_http::{self, field::metadata::section::rules};
 
 use crate::{
@@ -22,14 +22,6 @@ use prepared::{Outcome, Prepared, Source};
 pub use retained::Retained;
 pub use writer::Writer;
 
-pub(crate) enum Flow<'d> {
-    Blocked(conn::DataBlock, segments::Nonempty<resident::Shared<'d>>),
-    Sent {
-        bytes: numbers::Length,
-        rest: segments::Shape<resident::Shared<'d>>,
-    },
-}
-
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct Limit(NonZero<usize>);
@@ -44,42 +36,40 @@ impl Limit {
 }
 
 #[repr(transparent)]
-pub struct Set<
-    'a,
+pub struct Set<'a, 'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage = storage::Shared,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
-    pub(super) conn: &'a mut machine::Connection<R, F, C, A, E>,
+    pub(super) conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
 }
 
 const _: () = {
     use core::mem::{align_of, size_of};
 
-    assert!(size_of::<Set<'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Set<'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Set<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
+    assert!(align_of::<Set<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
     assert!(size_of::<Limit>() == size_of::<usize>());
     assert!(size_of::<Option<Limit>>() == size_of::<usize>());
-    assert!(size_of::<Flow<'static>>() == 5 * size_of::<usize>());
 };
 
-impl<R, F, C, A, E> Set<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> Set<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub fn retained(&mut self) -> Retained<'_, R, F, C, A, E> {
+    pub fn retained(&mut self) -> Retained<'_, 'd, R, F, C, A, E> {
         Retained {
             conn: &mut *self.conn,
         }
     }
 
-    pub fn headers(&mut self) -> Headers<'_, R, F, C, A, E> {
+    pub fn headers(&mut self) -> Headers<'_, 'd, R, F, C, A, E> {
         Headers {
             conn: &mut *self.conn,
         }
@@ -119,7 +109,7 @@ where
         let done = self
             .conn
             .state
-            .retire_write::<_, event::Retirement>(&mut self.conn.egress, key.id());
+            .retire_write::<event::Retirement>(&mut self.conn.egress, key.id());
         self.flush_reset();
         done
     }
@@ -128,7 +118,7 @@ where
         let _ = self
             .conn
             .state
-            .retire_write::<_, event::Ignore>(&mut self.conn.egress, key.id());
+            .retire_write::<event::Ignore>(&mut self.conn.egress, key.id());
         self.flush_reset();
     }
 
@@ -174,14 +164,14 @@ where
         max: Limit,
     ) -> Result<conn::DataOutcome, conn::Error> {
         let parts = layout::Parts::new(first, second);
-        let ready = match Prepared::<_, modes::Buffered, _>::prepare(
+        let ready = match Prepared::<modes::Buffered, _>::prepare::<0, _, _, _, _, _>(
             self.conn, key, parts, boundary, max,
         ) {
             Outcome::Ready(ready) => ready,
-            Outcome::Blocked(block, _) => {
+            Outcome::Blocked(block) => {
                 return Ok(conn::DataOutcome::Blocked(block));
             }
-            Outcome::Failed(error, _) => return Err(error),
+            Outcome::Failed(error) => return Err(error),
         };
         let sent = ready.send()?;
         if matches!(sent.state, stream::State::Closed) {
@@ -201,10 +191,12 @@ where
             .status()
             .stream_key(id)
             .ok_or(conn::Error::UnknownStream(id))?;
-        let owner = C::from(data.try_clone().map_err(conn::Error::Retain)?);
-        match self.retained().try_to(key, owner, boundary, Limit::MAX) {
-            Ok((out, ..)) => Ok(out),
-            Err((error, ..)) => Err(error),
-        }
+        let mut owner = segments::Source::from(resident::Shared::from(
+            data.try_clone().map_err(conn::Error::Retain)?,
+        ));
+        let mut mode = mode::Disabled;
+        self.try_source::<false, _, _>(
+            key, &mut owner, boundary, Limit::MAX, &mut owners::Sink::new(&mut mode, ()),
+        )
     }
 }

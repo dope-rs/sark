@@ -7,7 +7,7 @@ use dope::{
     },
     manifold::network::listener::conn::Id,
 };
-use o3::buffer::{self, hold, resident};
+use o3::buffer::resident;
 use sark_core::{
     duplex::{
         input::{Feed, Work},
@@ -18,14 +18,13 @@ use sark_core::{
         schedule,
         stream::Boundary,
         task::{
-            app::Runtime,
             response::{Access, Completion, State},
         },
     },
 };
 use sark_http::{
     field::metadata::section::rules,
-    owner::{self, cause},
+    owner::cause,
 };
 
 use crate::{
@@ -33,7 +32,7 @@ use crate::{
         self,
         machine::{
             Connection,
-            streams::{self, Flow},
+            streams,
         },
     },
     frame::numbers,
@@ -49,21 +48,20 @@ use crate::{
     stream,
 };
 
-pub(in crate::server::task) struct Driver<
+pub struct Driver<
     'a,
     'd,
-    ID: Identity,
-    R: Runtime<'d>,
+    ID: Identity + 'd,
+    R: crate::server::task::Application<'d, ID>,
     M,
     F: rules::Policy,
     P,
 > {
-    pub(in crate::server::task) router: pin::Pin<&'a mut R>,
-    pub(in crate::server::task) tasks: &'a mut registry::Table<'d, ID, R::Task>,
-    pub(in crate::server::task) index: &'a mut registry::Index,
+    pub(in crate::server::task) tasks: &'a mut registry::Table,
+    pub(in crate::server::task) index: &'a mut registry::Index<R::Task>,
     pub(in crate::server::task) connection_id: Id<'d, ID>,
     pub(in crate::server::task) connection:
-        &'a mut Connection<crate::ServerRole, F, resident::Shared<'d>>,
+        &'a mut Connection<'d, crate::ServerRole, F, resident::Shared<'d>>,
     pub(in crate::server::task) limits: server::Config,
     pub(in crate::server::task) work: app::Work<'a, 'd>,
     pub(in crate::server::task) mode: &'a mut M,
@@ -72,12 +70,34 @@ pub(in crate::server::task) struct Driver<
 
 impl<'d, ID: Identity + 'd, R, M, F, P> Driver<'_, 'd, ID, R, M, F, P>
 where
-    R: Runtime<'d, Target = Target<'d, ID>>,
+    R: crate::server::task::Application<'d, ID>,
     M: state::Transitions<Id<'d, ID>>,
     F: rules::Policy,
     P: crate::server::app::Response<Id<'d, ID>>,
 {
-    pub(super) fn error(&mut self, stream: stream::Key, cause: conn::Error) -> numbers::ErrorCode {
+    pub fn conn(&self) -> Id<'d, ID> { self.connection_id }
+
+    pub fn mode(&mut self) -> &mut M { self.mode }
+
+    pub fn limits(&self) -> server::Config { self.limits }
+
+    /// # Safety
+    /// The old response payload is consumed; keep this exact vacancy unpublished
+    /// until the returned head has been consumed or installed there.
+    pub unsafe fn encoder<'a, 'head, I, S: sark_core::manifold::task::response::StreamSlot>(
+        &'a mut self,
+        vacant: &mut response::Vacancy<'head, 'd, R::Duplex, R::Fixed>,
+        stream: stream::Key,
+        state: State,
+        count: Count,
+        input: I,
+        storage: S,
+    ) -> Encoder<'a, 'head, 'd, F, crate::conn::event::Retirement, M, I, S, Id<'d, ID>> {
+        let target = unsafe { crate::server::response::raw::destination(vacant) };
+        Encoder::new(self.connection, stream, target, state, count, input, storage)
+    }
+
+    pub fn error(&mut self, stream: stream::Key, cause: conn::Error) -> numbers::ErrorCode {
         server::runtime::app::response(
             self.mode,
             identify(self.connection_id, stream),
@@ -87,23 +107,22 @@ where
         cause.code()
     }
 
-    fn release_task(&mut self, stream: stream::Key) -> bool {
-        let Some((_, task, unreported)) = self.tasks.take_stream(self.index, stream) else {
+    fn release_task(&mut self, router: pin::Pin<&mut R>, stream: stream::Key) -> bool {
+        let Some(task) = self.tasks.take_stream(self.index, stream) else {
             return false;
         };
-        Runtime::cancel(self.router.as_mut(), task);
-        unreported
+        R::cancel(router, task)
     }
 
     fn finish(&mut self, stream: stream::Key, outcome: life::Outcome) {
         identify(self.connection_id, stream).retire(self.mode, outcome);
     }
 
-    fn resume(&mut self, stream: stream::Key) -> Result<(), numbers::ErrorCode> {
-        let Some(task) = self.tasks.get(self.index, stream) else {
+    fn resume(&mut self, router: pin::Pin<&mut R>, stream: stream::Key) -> Result<(), numbers::ErrorCode> {
+        let Some(task) = self.tasks.entry(self.index, stream) else {
             return Err(numbers::ErrorCode::InternalError);
         };
-        match Runtime::resume(self.router.as_mut(), task) {
+        match R::resume(router, task) {
             Access::Ready(()) => Ok(()),
             Access::Absent | Access::Active => Err(numbers::ErrorCode::InternalError),
         }
@@ -111,6 +130,7 @@ where
 
     fn drive_body(
         &mut self,
+        mut router: pin::Pin<&mut R>,
         stream: stream::Key,
         pending: &mut Pending<'d>,
         state: &State,
@@ -124,7 +144,7 @@ where
             .turn_seen(self.connection, stream, end, &mut owner)
             .map_err(|error| self.error(stream, error))?;
         if matches!(state, State::Streaming) && matches!(turn, schedule::Turn::Complete) {
-            self.resume(stream)?;
+            self.resume(router.as_mut(), stream)?;
             return Ok(schedule::Turn::Idle);
         }
         Ok(turn)
@@ -144,36 +164,33 @@ where
             Ok(Some(emission)) => {
             let (payload, end) = emission.into_parts();
             match payload {
-                machine::Payload::Present { output, permit } => {
-                    let boundary = match (end, output.is_single()) {
-                        (machine::End::Open, _)
-                        | (machine::End::FinishOutput | machine::End::FinishSession, false) => {
-                            Boundary::More
-                        }
-                        (machine::End::FinishOutput | machine::End::FinishSession, true) => {
-                            Boundary::End
-                        }
+                machine::Payload::Present { mut output, permit } => {
+                    let boundary = match end {
+                        machine::End::Open => Boundary::More,
+                        machine::End::FinishOutput | machine::End::FinishSession => Boundary::End,
                     };
-                    let held = buffer::Residency::resident(output.front());
-                    match self.connection.streams().retained().try_chunk(
-                        stream,
-                        output,
-                        boundary,
-                        streams::Limit::QUANTUM,
-                    ) {
-                        Ok(Flow::Blocked(block, rest)) => {
-                            permit.pending(rest, schedule::Turn::Blocked(block))
+                    let result = {
+                        let mut owner = owners::Sink::new(self.mode, self.connection_id);
+                        self.connection.streams().try_source::<false, _, _>(
+                            stream, &mut output, boundary, streams::Limit::QUANTUM, &mut owner,
+                        )
+                    };
+                    match result {
+                        Ok(conn::DataOutcome::Blocked(block)) => {
+                            permit.pending(output, schedule::Turn::Blocked(block))
                         }
-                        Ok(Flow::Sent { bytes, rest }) => {
-                            if bytes != numbers::Length::ZERO {
-                                self.acquire_out(stream, bytes.into_usize(), held);
-                            }
-                            match rest.into_nonempty() {
-                                Some(rest) => permit.pending(rest, schedule::Turn::Progress),
-                                None => machine::Transaction::Committed { receipt: schedule::Turn::Progress, after: permit.commit() },
+                        Ok(conn::DataOutcome::Sent(_) | conn::DataOutcome::Ended) => {
+                            if output.is_empty() {
+                                machine::Transaction::Committed {
+                                    receipt: schedule::Turn::Progress, after: permit.commit(),
+                                }
+                            } else {
+                                permit.pending(output, schedule::Turn::Progress)
                             }
                         }
-                        Err((error, rest)) => machine::Transaction::Rejected(permit.returned(self.error(stream, error), rest)),
+                        Err(error) => machine::Transaction::Rejected(
+                            permit.returned(self.error(stream, error), output),
+                        ),
                     }
                 }
                 machine::Payload::Vacant(permit) => match end {
@@ -227,21 +244,10 @@ where
         }
     }
 
-    pub(super) fn acquire_out(&mut self, stream: stream::Key, written: usize, held: usize) {
-        if M::ENABLED && written != 0 {
-            owners::Projection::new(self.mode).apply(owner::Effect::new(
-                identify(self.connection_id, stream),
-                hold::Charge::from_owner(written, held),
-                owner::Change::StagingAcquired(cause::Acquire::StreamChunk),
-            ));
-        }
-    }
-
-
-
-    pub(super) fn status<const RETRY: bool>(
+    pub fn status<const RETRY: bool>(
         &mut self,
-        mut vacant: response::Vacancy<'_, 'd, R::Prepared, R::Duplex, R::Fixed>,
+        mut router: pin::Pin<&mut R>,
+        mut vacant: response::Vacancy<'_, 'd, R::Duplex, R::Fixed>,
         stream: stream::Key,
         status: sark_http::payload::response::status::Code,
     ) -> schedule::ControlTurn<conn::DataBlock> {
@@ -268,14 +274,15 @@ where
             Ok(mut entry) => {
                 let place = ptr::NonNull::from(entry.get_mut());
                 let head = unsafe { crate::server::response::raw::head_ptr(place) };
-                unsafe { self.head::<false, false>(entry, place, head) }
+                unsafe { self.head::<false, false>(router.as_mut(), entry, place, head) }
             }
-            Err(error) => self.removed(stream, BranchError::First(error)),
+            Err(error) => self.removed(router.as_mut(), stream, BranchError::First(error)),
         }
     }
 
-    pub(super) fn removed(
+    pub fn removed(
         &mut self,
+        mut router: pin::Pin<&mut R>,
         stream: stream::Key,
         error: BranchError<conn::Error, numbers::ErrorCode>,
     ) -> schedule::ControlTurn<conn::DataBlock> {
@@ -283,13 +290,14 @@ where
             BranchError::First(error) => self.error(stream, error),
             BranchError::Second(code) => code,
         };
-        self.reject(identify(self.connection_id, stream), error);
+        self.reject(router.as_mut(), identify(self.connection_id, stream), error);
         schedule::ControlTurn::idle()
     }
 
-    pub(super) fn failed(
+    pub fn failed(
         &mut self,
-        slot: response::Entry<'_, 'd, R::Prepared, R::Duplex, R::Fixed>,
+        mut router: pin::Pin<&mut R>,
+        slot: response::Entry<'_, 'd, R::Duplex, R::Fixed>,
         error: numbers::ErrorCode,
     ) -> schedule::ControlTurn<conn::DataBlock> {
         let stream = slot.key();
@@ -297,16 +305,17 @@ where
             slot.into_owner(), self.connection, identify(self.connection_id, stream),
             self.mode, cause::Staging::Reset,
         );
-        self.reject(identify(self.connection_id, stream), error);
+        self.reject(router.as_mut(), identify(self.connection_id, stream), error);
         schedule::ControlTurn::idle()
     }
 
     fn reject(
         &mut self,
+        mut router: pin::Pin<&mut R>,
         exchange: exchange::Id<Id<'d, ID>, stream::Key>,
         error: numbers::ErrorCode,
     ) {
-        if self.release_task(exchange.stream()) {
+        if self.release_task(router.as_mut(), exchange.stream()) {
             self.mode.observe(life::Event::TaskCancelled(exchange));
         }
         if let Some(write) = self.connection.streams().retire(exchange.stream(), error) {
@@ -322,7 +331,8 @@ where
 
     fn body(
         &mut self,
-        slot: response::Entry<'_, 'd, R::Prepared, R::Duplex, R::Fixed>,
+        mut router: pin::Pin<&mut R>,
+        slot: response::Entry<'_, 'd, R::Duplex, R::Fixed>,
         pending: ptr::NonNull<Pending<'d>>,
         state: ptr::NonNull<State>,
     ) -> schedule::ControlTurn<conn::DataBlock> {
@@ -333,7 +343,7 @@ where
             State::Complete(outcome) => Some(*outcome),
             State::Streaming => None,
         };
-        match self.drive_body(stream, pending, state) {
+        match self.drive_body(router.as_mut(), stream, pending, state) {
             Ok(schedule::Turn::Complete) => {
                 slot.discard();
                 if let Some(outcome) = complete { self.finish(stream, outcome); }
@@ -344,14 +354,15 @@ where
                 schedule::ControlTurn::fused(schedule::Turn::Idle, schedule::WorkClass::Data)
             }
             Ok(turn) => schedule::ControlTurn::fused(turn, schedule::WorkClass::Data).apply(slot),
-            Err(error) => self.failed(slot, error),
+            Err(error) => self.failed(router.as_mut(), slot, error),
         }
     }
 
-    unsafe fn head<const FRESH: bool, const TASK: bool>(
+    pub unsafe fn head<const FRESH: bool, const TASK: bool>(
         &mut self,
-        slot: response::Entry<'_, 'd, R::Prepared, R::Duplex, R::Fixed>,
-        place: ptr::NonNull<Resident<'d, R>>,
+        mut router: pin::Pin<&mut R>,
+        slot: response::Entry<'_, 'd, R::Duplex, R::Fixed>,
+        place: ptr::NonNull<Resident<'d, ID, R>>,
         mut head: ptr::NonNull<Head<'d>>,
     ) -> schedule::ControlTurn<conn::DataBlock> {
         let stream = slot.key();
@@ -361,12 +372,12 @@ where
                 // A failed initial/deferred commit releases the body before staged headers.
                 slot.discard();
                 if FRESH { self.connection.streams().headers().discard(stream); }
-                return self.removed(stream, BranchError::First(error));
+                return self.removed(router.as_mut(), stream, BranchError::First(error));
             }
         };
         let current = unsafe { head.as_mut() };
         if TASK && matches!(current.state, State::Complete(_)) {
-            self.release_task(stream);
+            self.release_task(router.as_mut(), stream);
         }
         if let ops::ControlFlow::Break(_) = progress {
             return schedule::ControlTurn::blocked(conn::DataBlock::Egress).apply(slot);
@@ -377,16 +388,16 @@ where
             let state = ptr::NonNull::from(&mut current.state);
             // Head and Body share their exact Pending/State prefix; no owner moves.
             unsafe { raw::body(place) };
-            return self.body(slot, pending, state);
+            return self.body(router.as_mut(), slot, pending, state);
         }
         let settled = matches!(current.count, Count::Settled);
         match current.state {
-            State::Streaming => match self.resume(stream) {
+            State::Streaming => match self.resume(router.as_mut(), stream) {
                 Ok(()) => {
                     slot.discard();
                     schedule::ControlTurn::idle()
                 }
-                Err(error) => self.failed(slot, error),
+                Err(error) => self.failed(router.as_mut(), slot, error),
             },
             State::Complete(outcome) => {
                 self.finish(stream, outcome);
@@ -401,39 +412,39 @@ where
     }
 }
 
-impl<'a, 'd, ID: Identity + 'd, R, M, F, P> schedule::Driver<Resident<'d, R>>
-    for Driver<'a, 'd, ID, R, M, F, P>
+impl<'a, 'd, ID: Identity + 'd, R, M, F, P> Driver<'a, 'd, ID, R, M, F, P>
 where
-    R: Runtime<'d, Target = Target<'d, ID>>,
+    R: crate::server::task::Application<'d, ID>,
     M: state::Transitions<Id<'d, ID>>,
     F: rules::Policy,
     P: crate::server::app::Response<Id<'d, ID>>,
 {
-    type Key = stream::Key;
-    type Block = conn::DataBlock;
-    type Permit = app::Permit<'a, 'd>;
-
-    fn permit(&mut self) -> Option<Self::Permit> {
+    pub(in crate::server::task) fn permit(&mut self) -> Option<app::Permit<'a, 'd>> {
         if self.connection.output().len() >= self.limits.max_outbound_bytes {
             return None;
         }
         self.work.permit()
     }
 
-    fn turn(
+    pub(in crate::server::task) fn turn(
         &mut self,
-        _: Self::Permit,
-        mut slot: schedule::Entry<'_, stream::Key, Resident<'d, R>>,
+        mut router: pin::Pin<&mut R>,
+        _: app::Permit<'a, 'd>,
+        mut slot: schedule::Entry<'_, stream::Key, Resident<'d, ID, R>>,
         _: schedule::WorkClass,
-    ) -> schedule::ControlTurn<Self::Block> {
+        incoming: &mut o3::depot::map::direct::Table<stream::Key, R::Incoming>,
+        credit: &mut sark_core::body::credit::raw::Account,
+    ) -> schedule::ControlTurn<conn::DataBlock>
+    where R: Application<'d, ID> {
+
         use sark_http::owner::handoff;
 
         let stream = slot.key();
         let place = ptr::NonNull::from(slot.get_mut());
         // The admitted Entry keeps the whole table loan while this one variant is selected.
         match unsafe { &mut *place.as_ptr() } {
-            Response::Status(_) | Response::Sync(_) | Response::Fixed { .. } |
-            Response::Task | Response::DuplexOpen { .. }
+            Response::Status(_) | Response::Input | Response::Fixed { .. } |
+            Response::Task
                 if !self.connection.streams().headers().is_ready() =>
             {
                 schedule::ControlTurn::blocked(conn::DataBlock::Egress).apply(slot)
@@ -452,42 +463,25 @@ where
                     }
                     Err(error) => {
                         slot.discard();
-                        self.removed(stream, BranchError::First(error))
+                        self.removed(router.as_mut(), stream, BranchError::First(error))
                     }
                 }
             }
             Response::Status(status) => {
                 let status = *status;
-                self.status::<true>(slot.into_uninit(), stream, status)
+                self.status::<true>(router.as_mut(), slot.into_uninit(), stream, status)
             }
-            Response::Sync(request) => {
-                let request = ptr::NonNull::from(request);
-                let mut vacant = slot.into_uninit();
-                // Queue/key retirement preceded taking this sole request owner.
-                let request = unsafe { request.as_ptr().read() };
-                let ready = {
-                    let target = unsafe { crate::server::response::raw::destination(&mut vacant) };
-                    let encoder = Encoder::<_, _, M, _, _, Id<'d, ID>>::new(
-                        self.connection, stream, target,
-                        State::Complete(life::Outcome::Completed), Count::Pending, (), (),
-                    );
-                    match self.router.as_ref().get_ref().try_dispatch(request, encoder) {
-                        Ok((staged, head)) => {
-                            let entry = vacant.insert(Response::Head(head.into_inner()));
-                            std::mem::forget(staged);
-                            Ok(entry)
-                        }
-                        Err(error) => Err(error),
-                    }
+            Response::Input => {
+                let Some(input) = incoming.entry(stream) else {
+                    slot.discard();
+                    return self.removed(router.as_mut(), stream, BranchError::Second(numbers::ErrorCode::InternalError));
                 };
-                match ready {
-                    Ok(mut entry) => {
-                        let place = ptr::NonNull::from(entry.get_mut());
-                        let head = unsafe { crate::server::response::raw::head_ptr(place) };
-                        unsafe { self.head::<true, false>(entry, place, head) }
-                    }
-                    Err((error, failed)) => self.removed(failed, error),
-                }
+                credit.scope(|mut ledger| {
+                    let mut input = std::mem::ManuallyDrop::new(input);
+                    // The selected input has never left this exact Book account.
+                    let input = unsafe { ledger.bind_mut(&mut *input).into_slot() };
+                    R::respond_incoming(router.as_mut(), input, &mut ledger, self, slot)
+                })
             }
             Response::Fixed { id, output } => {
                 let id = *id;
@@ -518,15 +512,15 @@ where
                     Ok(mut entry) => {
                         let place = ptr::NonNull::from(entry.get_mut());
                         let head = unsafe { crate::server::response::raw::head_ptr(place) };
-                        unsafe { self.head::<true, false>(entry, place, head) }
+                        unsafe { self.head::<true, false>(router.as_mut(), entry, place, head) }
                     }
-                    Err((error, failed)) => self.removed(failed, BranchError::First(error)),
+                    Err((error, failed)) => self.removed(router.as_mut(), failed, BranchError::First(error)),
                 }
             }
             Response::Task => {
-                let Some(task) = self.tasks.get(self.index, stream) else {
+                let Some(task) = self.tasks.entry(self.index, stream) else {
                     slot.discard();
-                    return self.removed(stream, BranchError::Second(numbers::ErrorCode::InternalError));
+                    return self.removed(router.as_mut(), stream, BranchError::Second(numbers::ErrorCode::InternalError));
                 };
                 let mut vacant = slot.into_uninit();
                 let ready = {
@@ -535,7 +529,7 @@ where
                         self.connection, stream, target,
                         State::Complete(life::Outcome::Completed), Count::Pending, (), (),
                     );
-                    match Runtime::consume(self.router.as_mut(), task, encoder) {
+                    match R::consume_head(router.as_mut(), task, encoder) {
                         Access::Ready(Ok((staged, head))) => {
                             let entry = vacant.insert(Response::Head(head.into_inner()));
                             std::mem::forget(staged);
@@ -551,22 +545,16 @@ where
                         // The producer restored its Body/End before returning this Done.
                         let place = ptr::NonNull::from(entry.get_mut());
                         let head = unsafe { crate::server::response::raw::head_ptr(place) };
-                        unsafe { self.head::<true, true>(entry, place, head) }
+                        unsafe { self.head::<true, true>(router.as_mut(), entry, place, head) }
                     }
-                    Err((error, failed)) => self.removed(failed, error),
+                    Err((error, failed)) => self.removed(router.as_mut(), failed, error),
                 }
             }
             Response::Head(head) =>
-                unsafe { self.head::<false, false>(slot, place, ptr::NonNull::from(head)) },
+                unsafe { self.head::<false, false>(router.as_mut(), slot, place, ptr::NonNull::from(head)) },
             Response::Body { pending, state } =>
-                self.body(slot, ptr::NonNull::from(pending), ptr::NonNull::from(state)),
-            Response::DuplexOpen { request } => {
-                let request = ptr::NonNull::from(request);
-                let vacant = slot.into_uninit();
-                let request = unsafe { request.as_ptr().read() };
-                self.open(vacant, stream, request)
-            }
-            Response::DuplexHead { .. } => self.resume_open(slot),
+                self.body(router.as_mut(), slot, ptr::NonNull::from(pending), ptr::NonNull::from(state)),
+            Response::DuplexHead { .. } => self.resume_open(router.as_mut(), slot),
             Response::Duplex { input } => {
                 let turn = self.drive_duplex(stream, input);
                 match turn {
@@ -578,7 +566,7 @@ where
                     }
                     Ok(turn) =>
                         schedule::ControlTurn::fused(turn, schedule::WorkClass::Data).apply(slot),
-                    Err(error) => self.failed(slot, error),
+                    Err(error) => self.failed(router.as_mut(), slot, error),
                 }
             }
         }

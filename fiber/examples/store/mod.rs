@@ -1,5 +1,4 @@
 use std::{
-    cell::Cell,
     net::SocketAddr,
     num::{ParseFloatError, ParseIntError},
 
@@ -9,7 +8,7 @@ use std::{
 
 use cartel_redis::{
     client::{plan, settings},
-    value::{list::pair, reply, source},
+    value::{list::pair, reply},
 };
 use dope::core::BranchError;
 use dope::core::driver::route::KeyTag;
@@ -22,9 +21,10 @@ use dope::manifold::{BuildError, service};
 use dope::manifold::app::env::Bundle;
 use dope::net::tcp::Tcp;
 use dope::manifold::network::wire::{Identity, domain};
-use dope::runtime::{executor, process, shutdown};
-use dope::runtime::executor::{Build as _, session};
-use dope::runtime::topology::lending;
+use dope::core::executor;
+use dope::runtime::process;
+use dope::core::executor::{Build as _, session};
+use dope::core::topology::lending;
 use dope_fiber::task::storage::scope::Brand;
 use sark_fiber::{Throughput, server::PrepareError};
 use sark_h1::server::{date::Clock, listener, run};
@@ -58,15 +58,13 @@ pub(super) fn start<'signal>(
     .map_err(Error::Output)?;
     let config = config()?;
     let cpus = Cpu::current().map_err(Error::Affinity)?;
-    let layout = process::Layout::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
+    let layout = process::Process::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
     layout
-        .try_assign([Server {
+        .run(signal, [Server {
             server,
             upstream,
             config,
-        }])
-        .map_err(Error::Create)?
-        .run(signal, Server::run)
+        }], Server::run)
         .map_err(Error::Run)
 }
 
@@ -82,7 +80,7 @@ impl Server {
     fn run<'run>(
         self,
         context: process::Context<'run>,
-    ) -> Result<shutdown::Requested<process::Shutdown<'run>>, Setup> {
+    ) -> Result<dope::core::executor::Requested<process::Shutdown<'run>>, Setup> {
         let Self {
             server,
             upstream,
@@ -101,11 +99,10 @@ impl Server {
                 Plan::new(),
             )
             .map_err(BranchError::First)?;
-        let output = Cell::new(None);
-        let (plan, config, recovery) = (
+        let mut output = worker::Output::default();
+        let (plan, config) = (
             server.plan::<KeyTag<DATE_UPDATER_ID>>(),
             sark_fiber::Config::new(MAX_CONNECTIONS),
-            worker::observe(&output),
         );
         let clock = Clock::new()
             .map_err(PrepareError::Date)
@@ -124,13 +121,13 @@ impl Server {
         let mut attempt = creation::Attempt::new();
         let mut teardown = generation::Teardown::default();
         let outcome = match context.try_build(&mut attempt, layout) {
-            Ok(generation) => executor::enter(generation, &mut teardown, (), operation, recovery)
+            Ok(generation) => executor::enter(generation, &mut teardown, (), operation, &mut output)
                 .map_err(BranchError::Second),
             Err(cause) => Err(BranchError::First(generation::Rejected {
                 cause, operation: ((), operation),
             })),
         };
-        worker::finish_run(outcome, &output)
+        worker::finish_run(outcome, &mut output)
             .map_err(BranchError::Second)
             .map_err(BranchError::Second)
     }
@@ -149,13 +146,15 @@ struct Run<'r> {
     report: &'r mut session::Completion,
 }
 
-impl<'r, Q: executor::Startup> executor::Op<(), Q> for Run<'r> {
-    type Output = lending::Result<'r, Install, Result<shutdown::Requested<Q>, run::ExecutionError>>;
+impl<'r, Q: executor::Startup, Report: dope::core::io::Report> executor::Op<(), Q, Report> for Run<'r> {
+    type Output = lending::Result<
+        'r, Install, Result<executor::Requested<Q>, run::ExecutionError>, Q::Error,
+    >;
 
     fn run<'scope, 'life, 'p, 'd>(
         self,
         _: storage::Loan<'life, 'p, 'd, ()>,
-        mut session: session::Session<'scope, 'life, 'd, Q>,
+        mut session: session::Session<'scope, 'life, 'd, Q, Report>,
     ) -> Self::Output
     where
         'd: 'p,
@@ -222,18 +221,18 @@ impl<'r, Q: executor::Startup> executor::Op<(), Q> for Run<'r> {
     }
 }
 
-pub enum Failure<E, R, B> {
+pub enum Failure<'s, 'app, 'd, B> {
     Utf8 { value: B, error: Utf8Error },
     Number { value: B, error: ParseFloatError },
     Nonfinite { value: B, number: f64 },
-    Member(pair::TextError<R>),
+    Member(pair::TextError<pair::ScoredBulks<'s, 'app, 'd>>),
     Count { value: B, error: ParseIntError },
     EmptyUser,
     Missing,
-    Reply(E),
+    Reply(cartel_redis::client::ReplyError<'app, 'd, { crate::REDIS_CONNECTOR_ID }>),
 }
 
-impl<E: source::Error, R, B> Failure<E, R, B> {
+impl<B> Failure<'_, '_, '_, B> {
     pub fn utf8(rejected: o3::mem::Rejected<B, Utf8Error>) -> Self {
         let (value, error) = rejected.into_parts();
         Self::Utf8 { value, error }
@@ -261,13 +260,13 @@ impl<E: source::Error, R, B> Failure<E, R, B> {
             Self::Count { .. } => b"n must be an integer",
             Self::EmptyUser => b"user must be non-empty",
             Self::Missing => b"not found",
-            Self::Reply(error) => reply_message(error),
+            Self::Reply(error) => reply_message(error.kind()),
         }
     }
 }
 
-pub(super) fn reply_message(error: &impl source::Error) -> &'static [u8] {
-    match error.kind() {
+pub(super) fn reply_message(kind: reply::Kind) -> &'static [u8] {
+    match kind {
         reply::Kind::Control => b"redis control failure",
         reply::Kind::Server => b"redis server failure",
         reply::Kind::Number => b"redis number failure",
@@ -275,13 +274,13 @@ pub(super) fn reply_message(error: &impl source::Error) -> &'static [u8] {
     }
 }
 
-impl<E: source::Error, R, B> Size for Failure<E, R, B> {
+impl<B> Size for Failure<'_, '_, '_, B> {
     fn json_size(&self) -> usize {
         self.bytes().len() + 2
     }
 }
 
-impl<E: source::Error, R, B> TryEncode for Failure<E, R, B> {
+impl<B> TryEncode for Failure<'_, '_, '_, B> {
     fn try_write<W: Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
         writer.write_slice(b"\"")?;
         writer.write_slice(self.bytes())?;

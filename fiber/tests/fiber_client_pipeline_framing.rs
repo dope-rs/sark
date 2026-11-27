@@ -1,6 +1,6 @@
 pub mod common;
 
-use common::client::assert_shutdown;
+use common::client::Shutdown;
 use common::client::{
     config::FLAVORS,
     response::{framing, head::PIPELINED_RESPONSES},
@@ -41,7 +41,7 @@ fn pipelined_request() {
                     flavor,
                     peer.addr(),
                     |result| result.expect("pipeline response"),
-                    assert_shutdown,
+                    &mut Shutdown,
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("pipeline execution");
@@ -106,7 +106,7 @@ fn orders_informational() {
                             .expect("drive HTTP request")
                             .expect("HTTP response")
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("client scope");

@@ -50,12 +50,15 @@ impl Entry {
         let core = &paths.core;
         let fiber = &paths.fiber;
         match self.mode {
-            Mode::Sync | Mode::Stream { .. } =>
-                quote::quote!(<#route as #core::manifold::Route<#state>>::Request),
-            Mode::Fiber { .. } =>
-                quote::quote!(<#route as #fiber::manifold::runtime::TaskRoute<'d, #state>>::Request),
-            Mode::Duplex =>
-                quote::quote!(<#route as #core::duplex::Route<#environment, #state>>::Request),
+            Mode::Sync | Mode::Stream { .. } => {
+                quote::quote!(<#route as #core::manifold::Route<#state>>::Request)
+            }
+            Mode::Fiber { .. } => {
+                quote::quote!(<#route as #fiber::manifold::runtime::TaskRoute<'d, #state>>::Request)
+            }
+            Mode::Duplex => {
+                quote::quote!(<#route as #core::duplex::Route<#environment, #state>>::Request)
+            }
         }
     }
 }
@@ -97,22 +100,6 @@ pub(super) enum StateScope {
 }
 
 impl Spec {
-    pub(in crate::app) fn prepared<'a>(
-        &self,
-        entries: impl Iterator<Item = &'a Entry> + Clone,
-    ) -> (syn::Ident, proc_macro2::TokenStream) {
-        let name = if entries.clone().any(|entry|
-            matches!(entry.mode, Mode::Fiber { .. } | Mode::Duplex))
-        {
-            quote::format_ident!("{}Prepared", self.name)
-        } else {
-            quote::format_ident!("{}Head", self.name)
-        };
-        let arguments = self.request_scope(entries).application();
-        let ty = quote::quote!(#name #arguments);
-        (name, ty)
-    }
-
     pub(in crate::app) fn request_scope<'a>(
         &self,
         entries: impl Iterator<Item = &'a Entry>,
@@ -156,18 +143,28 @@ impl Spec {
         let routes = entries.map(|entry| {
             let route = &entry.route;
             match &entry.mode {
-                Mode::Sync | Mode::Stream { .. } =>
-                    quote!(#route: #core::manifold::Route<#state>,),
-                Mode::Fiber { body, .. } => {
-                    let request = entry.schema(paths, state, &environment);
-                    let body = super::serve::body_bound(paths, body, &request);
-                    quote!(#route: #fiber::manifold::runtime::TaskRoute<'d, #state>, #body)
+                Mode::Sync | Mode::Stream { .. } => quote!(#route: #core::manifold::Route<#state>,),
+                Mode::Fiber { .. } => {
+                    quote!(#route: #fiber::manifold::runtime::TaskRoute<'d, #state>,)
                 }
-                Mode::Duplex =>
-                    quote!(#route: #core::duplex::Route<#environment, #state>,),
+                Mode::Duplex => quote!(#route: #core::duplex::Route<#environment, #state>,),
             }
         });
         quote!(#( #clauses, )* #( #routes )*)
+    }
+
+    pub(in crate::app) fn decode_bounds(&self, paths: &Paths) -> proc_macro2::TokenStream {
+        let requests = self.request_bounds(paths, self.route_specs.iter());
+        let heads = self.route_specs.iter().enumerate().map(|(index, entry)| {
+            build_head_bound(
+                paths,
+                &self.state_generics,
+                entry,
+                self.state.ty(),
+                self.route_plan.capture_type(paths, index),
+            )
+        });
+        quote::quote!(#requests #( #heads )*)
     }
 
     pub(super) fn bounds(&mut self, paths: &Paths) {
@@ -177,7 +174,13 @@ impl Spec {
             .enumerate()
             .map(|(index, entry)| {
                 let captures = self.route_plan.capture_type(paths, index);
-                build_route_bound(paths, &self.state_generics, entry, self.state.ty(), captures)
+                build_route_bound(
+                    paths,
+                    &self.state_generics,
+                    entry,
+                    self.state.ty(),
+                    captures,
+                )
             })
             .collect();
     }
@@ -331,27 +334,12 @@ fn build_route_bound(
     let http = &paths.http;
     let h1 = &paths.h1;
     let route = &entry.route;
-    let guards = &entry.guards;
-    let schema = entry.schema(paths, state_ty, &environment);
-    let request = (!entry.request.any()).then(|| quote! {
-        #schema: #http::request::Fields<Error = ::core::convert::Infallible>,
-    });
-    let path = if entry.request.path {
+    let head = build_head_bound(paths, generics, entry, state_ty, captures);
+    let upgrade = entry.upgrade.then(|| {
         quote! {
-            <#schema as #core::route::Schema>::RawParams: #core::route::Params<Captures = #captures>,
+            <#route as #core::duplex::Route<#environment, #state_ty>>::Session:
+                #h1::wire::head::websocket::Upgrade,
         }
-    } else {
-        quote! { #schema: #core::route::Schema<RawParams = ()>, }
-    };
-    let header = (!entry.request.header).then(|| quote! {
-        #schema: #http::request::Fields<Header = #http::request::Discard>,
-    });
-    let query = (!entry.request.query).then(|| quote! {
-        #schema: #core::route::Schema<Query = #core::route::field::query::Discard>,
-    });
-    let upgrade = entry.upgrade.then(|| quote! {
-        <#route as #core::duplex::Route<#environment, #state_ty>>::Session:
-            #h1::wire::head::websocket::Upgrade,
     });
     let invoke = match &entry.mode {
         Mode::Sync => quote! {
@@ -361,19 +349,11 @@ fn build_route_bound(
                 Stream<#stream> = #http::payload::response::dispatch::Never,
             >,
         },
-        Mode::Fiber { body, stream, .. } => {
-            let invoke = fiber_bound(paths, route, state_ty, *stream);
-            let body = super::serve::body_bound(paths, body, &schema);
-            quote!(#invoke #body)
-        },
-        Mode::Stream { .. } => {
-            let (_, source) = store_stream(paths, route, state_ty);
-            quote! {
-                #route: #core::manifold::Route<
-                    #state_ty, Kind = #http::payload::response::dispatch::Polled,
-                >,
-                #source
-            }
+        Mode::Fiber { stream, .. } => fiber_bound(paths, route, state_ty, *stream),
+        Mode::Stream { .. } => quote! {
+            #route: #core::manifold::Route<
+                #state_ty, Kind = #http::payload::response::dispatch::Polled,
+            >,
         },
         Mode::Duplex => quote! {
             #route: #core::duplex::Route<#environment, #state_ty>,
@@ -383,35 +363,53 @@ fn build_route_bound(
     };
     quote! {
         #invoke
+        #head
+        #upgrade
+    }
+}
+
+fn build_head_bound(
+    paths: &Paths,
+    generics: &types::Generics,
+    entry: &Entry,
+    state_ty: &syn::Type,
+    captures: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    use quote::quote;
+    let core = &paths.core;
+    let http = &paths.http;
+    let guards = &entry.guards;
+    let schema = entry.schema(paths, state_ty, &generics.lifetime("env"));
+    let request = (!entry.request.any()).then(|| {
+        quote! {
+            #schema: #http::request::Fields<Error = ::core::convert::Infallible>,
+        }
+    });
+    let path = if entry.request.path {
+        quote! {
+            <#schema as #core::route::Schema>::RawParams: #core::route::Params<Captures = #captures>,
+        }
+    } else {
+        quote! { #schema: #core::route::Schema<RawParams = ()>, }
+    };
+    let header = (!entry.request.header).then(|| {
+        quote! {
+            #schema: #http::request::Fields<Header = #http::request::Discard>,
+        }
+    });
+    let query = (!entry.request.query).then(|| {
+        quote! {
+            #schema: #core::route::Schema<Query = #core::route::field::query::Discard>,
+        }
+    });
+    quote! {
         <#schema as #core::route::Schema>::Head: #core::request::raw::Read<#schema>,
         #request
         #path
         #header
         #query
         #( #guards: #core::route::guard::Guard<#state_ty>, )*
-        #upgrade
     }
-}
-
-pub(super) fn store_stream(
-    paths: &Paths,
-    route: &syn::TypePath,
-    state: &syn::Type,
-) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
-    let ns_core = &paths.core;
-    let ns_fiber = &paths.fiber;
-    let ns_http = &paths.http;
-    let ty = quote::quote!(<#route as #ns_core::manifold::Route<#state>>::Stream<'d>);
-    let bound = quote::quote! {
-        #ty: #ns_fiber::dope_fiber::abi::Stream<
-            'd,
-            Item: ::core::convert::TryInto<
-                #ns_http::payload::response::dispatch::chunk::Chunk<'d>,
-                Error: ::core::fmt::Debug,
-            >,
-        >,
-    };
-    (ty, bound)
 }
 
 pub(super) fn fiber_bound(

@@ -4,17 +4,16 @@ use sark_core::body::{self, credit};
 use crate::frame::numbers;
 
 #[derive(Debug)]
-pub(crate) enum Error {
+pub enum Error {
     Body(body::Error),
     Segments(segments::Error),
 }
 
 impl Error {
-    pub(crate) const fn code(&self) -> numbers::ErrorCode {
+    pub const fn code(&self) -> numbers::ErrorCode {
         match self {
             Self::Body(
                 body::Error::LengthMismatch { .. }
-                | body::Error::InputIncomplete
                 | body::Error::InputFinished,
             ) => numbers::ErrorCode::ProtocolError,
             Self::Body(

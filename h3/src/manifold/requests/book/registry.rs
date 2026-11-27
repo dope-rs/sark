@@ -1,7 +1,5 @@
 //! Canonical generational identity registry for one connection-local book.
 
-use sark_core::manifold::task::app;
-
 use o3::depot::arena::hash::errors;
 
 use crate::manifold::{
@@ -13,7 +11,13 @@ use crate::manifold::{
     },
 };
 
-impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Book<'d, A, M> {
+impl<
+    'd,
+    A: crate::manifold::server::Application<'d, ID>,
+    M: dope_quic::stream::release::Mode,
+    const ID: u8,
+> Book<'d, A, M, ID>
+{
     pub(in crate::manifold) fn resolve(
         &mut self,
         ident: requests::Identity,
@@ -49,8 +53,12 @@ impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Book<'d, A, M
     pub(in crate::manifold) fn reserve_head(
         &mut self,
         ident: requests::Identity,
-    ) -> Result<claim::Claim<'_, 'd, A, M>, errors::Create<entries::Tag>> {
+    ) -> Result<claim::Claim<'_, 'd, A, M, ID>, errors::Create<entries::Tag>> {
         let reserved = self.entries.reserve(ident)?;
-        Ok(claim::Claim::new(reserved, &mut self.segments))
+        Ok(claim::Claim::new(
+            reserved,
+            &mut self.body_credit,
+            &self.segments,
+        ))
     }
 }

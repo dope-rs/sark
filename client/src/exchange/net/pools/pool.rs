@@ -108,7 +108,7 @@ where
 
     pub(in crate::exchange::net) fn complete(
         &self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         bound: &Bound<'_, 'd, ID, Tag, F::State<'d>>,
         budget: reuse::Budget,
         cause: Option<capacity::Error>,
@@ -134,7 +134,7 @@ where
 
     pub(in crate::exchange::net) fn release(
         &self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         bound: Bound<'_, 'd, ID, Tag, F::State<'d>>,
         policy: reuse::Policy,
     ) -> Option<Tag> {
@@ -296,7 +296,7 @@ where
     /// Visits each ready slot at most once, preserving FIFO on report exhaustion.
     pub(in crate::exchange::net) fn acquire(
         &self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         tag: Tag,
         io: &port::Port<'d, pool::Cursor, ID>,
     ) -> net::Acquire<Bound<'_, 'd, ID, Tag, F::State<'d>>, F::Stored> {

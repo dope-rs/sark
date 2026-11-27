@@ -2,8 +2,11 @@ use dope::core::io::socket::Backlog;
 
 pub mod common;
 
+use sark_grpc::server::{Bank, runtime::run::Application};
+
+use common::grpc::settings::Error as ServeError;
+
 use std::{
-    convert,
     time::{Duration, Instant},
 };
 
@@ -105,20 +108,21 @@ fn accept_capacity() {
         .run(
             move |context, listener| {
                 let mut accepted = Vec::new();
-                let retired = config
-                    .try_serve_on(
-                        Accept(&mut accepted),
-                        context,
-                        listener,
-                        |cause| panic!("{cause:?}"),
-                    )
+                let bank = Bank::try_new(config.connections.count(), config.limits)
+                    .map_err(ServeError::Bank)?;
+                let retired = config.try_serve_on(
+                    Application::new(Accept(&mut accepted), &bank),
+                    context,
+                    listener,
+                    |cause| panic!("{cause:?}"),
+                )
                     .expect("gRPC readiness bank");
                 assert!(
                     retired.is_empty(),
                     "unexpected server retirement: {retired:?}"
                 );
                 assert_eq!(accepted.as_slice(), [Id::FIRST_CLIENT]);
-                Ok::<(), convert::Infallible>(())
+                Ok::<(), ServeError>(())
             },
             |bind| {
                 let socket = peer::Peer::at(bind)

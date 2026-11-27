@@ -32,35 +32,35 @@ pub enum Create {
     Ingress(alloc::Error),
 }
 
-pub struct Session<'scope, C = storage::Shared>
+pub struct Session<'scope, 'd, C = storage::Shared>
 where
-    C: Storage,
+    C: Storage + o3::buffer::raw::Convert<resident::Shared<'d>>,
 {
     pub(in crate::client) brand: marker::PhantomData<fn(&'scope ()) -> &'scope ()>,
-    pub(in crate::client) state: state::State<C>,
+    pub(in crate::client) state: state::State<'d, C>,
 }
 
-impl<'d> Session<'_, resident::Shared<'d>> {
+impl<'d> Session<'_, 'd, resident::Shared<'d>> {
     /// Binds receive copies to one resident domain, rejecting a different domain.
     pub fn try_bind(&mut self, budget: resident::Budget<'d>) -> Result<(), conn::Error> {
         self.state.connection.ingress().try_bind(budget)
     }
 }
 
-impl Session<'_, storage::Shared>
+impl<'d> Session<'_, 'd, storage::Shared>
 {
     /// Runs a client session under a fresh invariant capability brand.
     pub fn with<R>(
         carrier: client::Plan<section::Plan>,
-        run: impl for<'scope> FnOnce(Session<'scope>) -> R,
+        run: impl for<'scope> FnOnce(Session<'scope, 'd>) -> R,
     ) -> Result<R, Create> {
         Self::with_limits(carrier, Limits::default(), run)
     }
 }
 
-impl<'scope, C> Session<'scope, C>
+impl<'scope, 'd, C> Session<'scope, 'd, C>
 where
-    C: Storage,
+    C: Storage + o3::buffer::raw::Convert<resident::Shared<'d>>,
 {
     /// Selects the origin scheme emitted by subsequent requests.
     pub fn with_scheme(mut self, scheme: Scheme) -> Self {
@@ -68,11 +68,11 @@ where
         self
     }
 
-    /// Runs a session whose retained responses preserve storage type `C`.
+    /// Runs a session with input storage `C`.
     pub fn with_limits<R>(
         carrier: client::Plan<section::Plan>,
         limits: Limits,
-        run: impl for<'brand> FnOnce(Session<'brand, C>) -> R,
+        run: impl for<'brand> FnOnce(Session<'brand, 'd, C>) -> R,
     ) -> Result<R, Create> {
         let plan = plan::Plan::new(limits, carrier);
         let conn = carrier.open().map_err(Create::Connection)?;
@@ -80,14 +80,14 @@ where
         Ok(run(session))
     }
 
-    pub(in crate::client) fn flush<'d, ID: Identity, R: policies::Policy>(
+    pub(in crate::client) fn flush<ID: Identity, R: policies::Policy>(
         &mut self,
         prefix: pool::Cursor,
         requests: &mut request::Requests<
             '_,
             '_,
             'd,
-            Either<pool::Cursor, pair::Source<C>>,
+            Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>,
             ID,
         >,
         done: &R,
@@ -154,8 +154,8 @@ where
 
     pub(in crate::client) fn try_plan<'brand>(
         plan: plan::Plan,
-        conn: crate::client::state::Connection<C>,
-    ) -> Result<Session<'brand, C>, Create> {
+        conn: crate::client::state::Connection<'d, C>,
+    ) -> Result<Session<'brand, 'd, C>, Create> {
         Ok(Session {
             brand: marker::PhantomData,
             state: state::State::try_new(plan, conn)?,
@@ -169,7 +169,7 @@ where
         metadata: &metadata::Metadata,
     ) -> Result<call::unary::Handle<'scope, T>, crate::Status>
     where
-        T: state::ticket::Ticket<C>,
+        T: state::ticket::Ticket<'d>,
     {
         let state = &mut self.state;
         if state.ingress.closed {
@@ -203,7 +203,7 @@ where
         policy: &R,
     ) -> call::Admission<call::unary::Handle<'scope, T>>
     where
-        T: state::ticket::Ticket<C>,
+        T: state::ticket::Ticket<'d>,
     {
         let payload = match self.state.reserve(codec, message) {
             call::Admission::Ready(payload) => payload,
@@ -252,7 +252,7 @@ where
     pub fn poll(
         &mut self,
         call: &call::unary::Handle<'scope>,
-    ) -> Result<Option<receive::UnaryResult<C>>, crate::Status> {
+    ) -> Result<Option<receive::UnaryResult<'d>>, crate::Status> {
         let mut policy = ();
         self.state
             .poll_unary(call.completion, &mut policy)
@@ -262,7 +262,7 @@ where
     pub fn try_poll(
         &mut self,
         call: &call::unary::Handle<'scope>,
-    ) -> Result<Option<receive::UnaryResult<C>>, crate::Status> {
+    ) -> Result<Option<receive::UnaryResult<'d>>, crate::Status> {
         if let Some(result) = self.poll(call)? {
             return Ok(Some(result));
         }
@@ -331,7 +331,7 @@ where
     pub fn poll_stream(
         &mut self,
         stream: &call::response::Stream<'scope>,
-    ) -> Result<Option<receive::Response<C>>, crate::Status> {
+    ) -> Result<Option<receive::Response<'d>>, crate::Status> {
         let mut policy = ();
         self.state
             .poll_stream(stream.completion, &mut policy)
@@ -398,7 +398,7 @@ where
     pub fn poll_bidi(
         &mut self,
         stream: &call::bidi::Stream<'scope>,
-    ) -> Result<Option<receive::Response<C>>, crate::Status> {
+    ) -> Result<Option<receive::Response<'d>>, crate::Status> {
         let mut policy = ();
         self.state
             .poll_stream(stream.response.completion, &mut policy)
@@ -415,7 +415,7 @@ where
         self.state.drive(before, &())
     }
 
-    pub fn take_write(&mut self, prefix: &mut [u8]) -> Result<(carrier_io::Output<C>, Result<schedule::Report, crate::Status>), carrier_io::Error> {
+    pub fn take_write(&mut self, prefix: &mut [u8]) -> Result<(carrier_io::Output<o3::buffer::segments::Source<'d>>, Result<schedule::Report, crate::Status>), carrier_io::Error> {
         let before = self.state.connection.output().len();
         let write = match self.state.connection.transfer().take_plain(prefix)? {
             conn::event::Write::Buffered(written) => carrier_io::Output::Buffered(written),

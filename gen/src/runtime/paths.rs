@@ -11,6 +11,8 @@ pub(crate) struct Paths {
     pub(crate) json: Path,
     pub(crate) fiber: Path,
     pub(crate) h1: Path,
+    pub(crate) h2: Path,
+    pub(crate) h3: Path,
 }
 
 pub(crate) enum Library {
@@ -19,6 +21,8 @@ pub(crate) enum Library {
     Json,
     Fiber,
     H1,
+    H2,
+    H3,
 }
 
 impl Library {
@@ -29,6 +33,8 @@ impl Library {
             Self::Json => "sark-json",
             Self::Fiber => "sark-fiber",
             Self::H1 => "sark-h1",
+            Self::H2 => "sark-h2",
+            Self::H3 => "sark-h3",
         }
     }
 }
@@ -81,6 +87,8 @@ impl Paths {
         let fiber = runtime::optional("sark-fiber")?;
         let json = runtime::optional("sark-json")?;
         let h1 = runtime::optional("sark-h1")?;
+        let h2 = runtime::optional("sark-h2")?;
+        let h3 = runtime::optional("sark-h3")?;
         let (core, http) = match &facade {
             Some(root) => (
                 Path::Found(quote::quote!(#root::core)),
@@ -106,6 +114,8 @@ impl Paths {
             fiber: Path::dependency(Library::Fiber, fiber),
             json: Path::dependency(Library::Json, json),
             h1: Path::dependency(Library::H1, h1),
+            h2: Path::dependency(Library::H2, h2),
+            h3: Path::dependency(Library::H3, h3),
         };
         match need {
             runtime::Requirement::Portable => paths.core.require()?,
@@ -120,7 +130,7 @@ impl Paths {
         &self,
         tokens: proc_macro2::TokenStream,
     ) -> syn::Result<proc_macro2::TokenStream> {
-        for path in [&self.core, &self.http, &self.json, &self.fiber, &self.h1] {
+        for path in [&self.core, &self.http, &self.json, &self.fiber, &self.h1, &self.h2, &self.h3] {
             if let Path::Missing { used, .. } = path
                 && used.get()
             {
@@ -134,6 +144,20 @@ impl Paths {
         match self.h1 {
             Path::Found(_) => runtime::H1::Available(None),
             Path::Missing { .. } => runtime::H1::Missing,
+        }
+    }
+
+    pub(crate) fn h2(&self) -> Option<&Path> {
+        match &self.h2 {
+            path @ Path::Found(_) => Some(path),
+            Path::Missing { .. } => None,
+        }
+    }
+
+    pub(crate) fn h3(&self) -> Option<&Path> {
+        match &self.h3 {
+            path @ Path::Found(_) => Some(path),
+            Path::Missing { .. } => None,
         }
     }
 }

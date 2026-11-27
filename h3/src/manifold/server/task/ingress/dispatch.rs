@@ -2,12 +2,9 @@ use dope_quic::{conn::id, stream, wire::stream::Id};
 use requests::book::claim;
 use sark_core::{
     deadline::timeline,
-    decode::{self, request},
+    decode,
     life::{self, exchange},
-    manifold::{
-        stream::{Boundary, Section},
-        task::app::Runtime,
-    },
+    manifold::stream::{Boundary, Section},
 };
 use sark_http::field::metadata::{
     block,
@@ -41,7 +38,7 @@ pub(super) fn accept<'a, 'scope, 'd, R, O, L, E, B, const ID: u8, const RECONCIL
     head: RetainedHead<<R::Plan as section::Policy>::Block, Selected<R::Plan>, Option<block::Plan>>,
     section: Section,
 ) where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
+    R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     O::Retention: dope_quic::stream::release::Mode,
@@ -126,45 +123,20 @@ pub(super) fn accept<'a, 'scope, 'd, R, O, L, E, B, const ID: u8, const RECONCIL
             return;
         }
     };
-    let request = match request::Head::try_start(request, limit, boundary) {
-        Ok(request) => request,
-        Err(error) => {
-            if matches!(boundary, Boundary::End) {
-                life.observe(life::Event::InputFinished(span));
-            }
-            state.reject(
-                life,
-                conn,
-                handle,
-                id,
-                server::body_error_code(error.error()),
-                now,
-            );
-            return;
-        }
-    };
-    let step = match boundary {
-        Boundary::End => timeline::Transition::InputAdmitted,
-        Boundary::More => timeline::Transition::HeadAdmitted,
-    };
-    if let Err(error) = E::transition(&mut state.deadline, id, step, now) {
-        manifold::close_connection_scoped(conn, deadline::code(error));
-        return;
-    }
-    life.observe(life::Event::HeadAdmitted(span));
-    if matches!(boundary, Boundary::End) {
-        life.observe(life::Event::InputFinished(span));
-    }
-    let outcome = Head {
-        h3: &mut state.h3,
-        deadline: &mut state.deadline,
+    let outcome = claim.begin(
         app,
-        life,
-        handle,
-        claim,
-        now,
-    }
-    .begin(request);
+        request,
+        Head {
+            h3: &mut state.h3,
+            deadline: &mut state.deadline,
+            life,
+            conn,
+            handle,
+            now,
+        },
+        limit,
+        boundary,
+    );
     match outcome {
         Outcome::Done => {}
         Outcome::Reject(code) => state.reject(life, conn, handle, id, code, now),

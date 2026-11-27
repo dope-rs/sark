@@ -20,7 +20,7 @@ pub struct Listeners<'d, A, B> {
     #[app]
     first: A,
     #[pin]
-    #[manifold]
+    #[app]
     second: B,
     #[dispatcher(state)]
     driver: PhantomData<driver::Reference<'d>>,

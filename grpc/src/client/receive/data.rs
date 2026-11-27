@@ -22,29 +22,29 @@ enum Resource {
     Chains,
 }
 
-pub(super) struct Data<'a, 'turn, C, R>
+pub(super) struct Data<'a, 'turn, 'd, C, R>
 where
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     R: policies::Policy,
 {
-    turn: &'a mut turn::Turn<'turn, C, R>,
+    turn: &'a mut turn::Turn<'turn, 'd, C, R>,
     stream: stream::Key,
-    data: message::DataChunk<C, conn::event::Permit>,
+    data: message::DataChunk<'d, conn::event::Permit>,
     boundary: Boundary,
-    ready: Option<message::Frame<C>>,
+    ready: Option<message::Frame<'d>>,
 }
 
-impl<'a, 'turn, C, R> Data<'a, 'turn, C, R>
+impl<'a, 'turn, 'd, C, R> Data<'a, 'turn, 'd, C, R>
 where
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     R: policies::Policy,
 {
     pub(super) fn new(
-        turn: &'a mut turn::Turn<'turn, C, R>,
+        turn: &'a mut turn::Turn<'turn, 'd, C, R>,
         stream: stream::Key,
-        data: message::DataChunk<C, conn::event::Permit>,
+        data: message::DataChunk<'d, conn::event::Permit>,
         boundary: Boundary,
-        ready: Option<message::Frame<C>>,
+        ready: Option<message::Frame<'d>>,
     ) -> Self {
         Self {
             turn,
@@ -197,19 +197,17 @@ where
             segments: 0,
             chains: 0,
         };
+        let pool = &self.turn.assembler.segments;
         for response in self.turn.calls.responses() {
-            for count in [
-                response.deframer.count(),
-                response
-                    .message
-                    .as_ref()
-                    .map_or(segments::Count::EMPTY, |held| held.frame.payload.count()),
-            ] {
-                used.segments += count.into_raw() as usize;
-                used.chains += usize::from(count.is_many());
+            for source in response.deframer.payload().into_iter().chain(
+                response.message.as_ref().map(|held| &held.frame.payload),
+            ) {
+                let actual = pool.usage(source);
+                used.segments += actual.segments;
+                used.chains += actual.chains;
             }
         }
-        let cap = self.turn.assembler.segments.capacity();
+        let cap = pool.capacity();
         let (room, error) = match resource {
             Resource::Segments => (
                 cap.segments - used.segments,

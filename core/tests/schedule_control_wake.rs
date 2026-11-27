@@ -20,10 +20,10 @@ fn resumes_blocked_control() {
             remaining: 2,
             ..Writer::default()
         };
-        run.drive(&mut writer);
+        writer.drive(&mut run);
         assert!(!run.has_runnable());
         assert_eq!(run.wake(wake), 1);
-        run.drive(&mut writer);
+        writer.drive(&mut run);
         assert_eq!((writer.control, writer.data), (2, 0));
         assert!(!writer.invalid);
         assert!(matches!(run.get(key), Some(Stage::Body)));
@@ -47,7 +47,7 @@ fn resumes_inserted_control() {
             remaining: 1,
             ..Writer::default()
         };
-        assert_eq!(run.drive(&mut writer).completed, 1);
+        assert_eq!(writer.drive(&mut run).completed, 1);
         assert_eq!((writer.control, writer.data), (1, 0));
         assert!(!writer.invalid);
     }
@@ -78,7 +78,7 @@ fn preserves_egress_order() {
             ..Writer::default()
         };
         assert!(matches!(
-            run.drive(&mut writer),
+            writer.drive(&mut run),
             Report {
                 turns: 1,
                 completed: 0
@@ -89,7 +89,7 @@ fn preserves_egress_order() {
         run.wake_egress();
         writer.remaining = 1;
         assert!(matches!(
-            run.drive(&mut writer),
+            writer.drive(&mut run),
             Report {
                 turns: 1,
                 completed: 0

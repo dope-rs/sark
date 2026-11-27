@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, time::Duration};
 
-use dope::core::{driver::route::Identity, io::Reclaimed};
+use dope::core::{driver::route::Identity, io::Report};
 use dope_fiber::BlockOn as _;
 use sark_client::protocol::response::Event;
 use sark_client::{Stream, config::report};
@@ -32,7 +32,7 @@ pub fn try_run<R>(
     flavor: Flavor,
     addr: SocketAddr,
     check: impl for<'d> FnOnce(Result<(Capture, Capture), Exchange<'d>>) -> R,
-    report: impl FnMut(Reclaimed),
+    report: &mut impl Report,
     terminal: fn(&dyn std::fmt::Debug) -> !,
 ) -> Result<R, Error> {
     let config = flavor

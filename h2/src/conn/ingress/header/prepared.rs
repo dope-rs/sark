@@ -22,20 +22,20 @@ use crate::{
     stream,
 };
 
-pub(crate) type Reset<'a, P, C, E> =
-    events::Reset<'a, Selected<P>, <P as section::Policy>::Block, C, E>;
+pub(crate) type Reset<'a, 'd, P, E> =
+    events::Reset<'a, 'd, Selected<P>, <P as section::Policy>::Block, E>;
 
-pub(crate) struct Prepared<'a, P: rules::Policy, C: session::Storage, E: event::Evidence> {
+pub(crate) struct Prepared<'a, 'd, P: rules::Policy, C: session::Storage, E: event::Evidence> {
     frame: input::Frame<'a, C>,
-    event: events::Vacant<'a, Selected<P>, P::Block, C, E>,
+    event: events::Vacant<'a, 'd, Selected<P>, P::Block, E>,
     head: Final<P>,
     validation: header::Validation,
 }
 
-impl<'a, P: rules::Policy, C: session::Storage, E: event::Evidence> Prepared<'a, P, C, E> {
+impl<'a, 'd, P: rules::Policy, C: session::Storage, E: event::Evidence> Prepared<'a, 'd, P, C, E> {
     pub(in crate::conn::ingress) fn new(
         frame: input::Frame<'a, C>,
-        event: events::Vacant<'a, Selected<P>, P::Block, C, E>,
+        event: events::Vacant<'a, 'd, Selected<P>, P::Block, E>,
         head: Final<P>,
         check: header::Validation,
     ) -> Self {
@@ -93,7 +93,7 @@ impl<'a, P: rules::Policy, C: session::Storage, E: event::Evidence> Prepared<'a,
         });
     }
 
-    pub(crate) fn reject(self) -> Reset<'a, P, C, E> {
+    pub(crate) fn reject(self) -> Reset<'a, 'd, P, E> {
         self.frame.commit();
         let check = match self.validation {
             header::Validation::Valid => None,

@@ -1,6 +1,6 @@
 use std::{iter::FusedIterator, ops::ControlFlow};
 
-use o3::buffer::{bytes::scope, resident, segments::Shape, storage, write::Slice};
+use o3::buffer::{bytes::scope, resident, segments::Source, storage, write::Slice};
 
 use crate::{
     owner::{handoff, handoff::stage},
@@ -26,7 +26,7 @@ pub trait Body<'d>: Sized + Sealed {
 
     fn as_slice(&self) -> Option<&[u8]>;
 
-    fn segments(&self) -> impl ExactSizeIterator<Item = &[u8]> + FusedIterator {
+    fn segments(&self) -> impl Iterator<Item = &[u8]> + FusedIterator {
         self.as_slice().filter(|body| !body.is_empty()).into_iter()
     }
 
@@ -46,8 +46,8 @@ pub trait Body<'d>: Sized + Sealed {
         self,
         slot: &handoff::Slot<'req, 'd, H, O>,
         _: &mut Slice<'_, L>,
-    ) -> Result<ControlFlow<usize, handoff::Selection<'d, H::Selection, O>>, owned::Error> {
-        Ok(ControlFlow::Continue(self.try_resolve(slot)?.into()))
+    ) -> Result<ControlFlow<usize, Self::Selected<H::Selection, O>>, owned::Error> {
+        Ok(ControlFlow::Continue(self.try_resolve(slot)?))
     }
 }
 
@@ -115,7 +115,7 @@ where
 
 impl<'d> Body<'d> for Vec<u8> {
     type Bound = resident::bound::Unbounded;
-    type Selected<S, B> = Vec<u8>;
+    type Selected<S, B> = Option<storage::NonEmpty<Vec<u8>>>;
 
     const INLINE: bool = true;
 
@@ -131,16 +131,37 @@ impl<'d> Body<'d> for Vec<u8> {
         self,
         _: &handoff::Slot<'req, 'd, H, O>,
     ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
-        match self.len() {
-            0 => Ok(Self::new()),
-            _ => Ok(self),
-        }
+        Ok(match storage::NonEmpty::try_new(self) {
+            Ok(body) => Some(body),
+            Err(empty) => {
+                drop(empty);
+                None
+            }
+        })
+    }
+}
+
+impl<'d> Body<'d> for storage::NonEmpty<Vec<u8>> {
+    type Bound = resident::bound::Unbounded;
+    type Selected<S, B> = Self;
+
+    const INLINE: bool = true;
+
+    fn len(&self) -> usize { storage::NonEmpty::len(self).get() }
+    fn is_empty(&self) -> bool { false }
+    fn as_slice(&self) -> Option<&[u8]> { Some(self.as_ref()) }
+
+    fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
+        self,
+        _: &handoff::Slot<'req, 'd, H, O>,
+    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
+        Ok(self)
     }
 }
 
 impl<'d> Body<'d> for String {
     type Bound = resident::bound::Unbounded;
-    type Selected<S, B> = Vec<u8>;
+    type Selected<S, B> = Option<storage::NonEmpty<Vec<u8>>>;
 
     const INLINE: bool = true;
 
@@ -216,24 +237,24 @@ impl<'d> Body<'d> for resident::Shared<'d> {
         self,
         slot: &handoff::Slot<'req, 'd, H, O>,
     ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
-        Ok(slot.segmented(Shape::from(self)))
+        Ok(slot.segmented(Source::from(self)))
     }
 }
 
-impl<'d> Body<'d> for Shape<resident::Shared<'d>> {
+impl<'d> Body<'d> for Source<'d> {
     type Bound = resident::bound::Unbounded;
     type Selected<S, B> = handoff::Selection<'d, S, B>;
 
     fn len(&self) -> usize {
-        Shape::len(self)
+        Source::len(self)
     }
 
     fn as_slice(&self) -> Option<&[u8]> {
         self.contiguous()
     }
 
-    fn segments(&self) -> impl ExactSizeIterator<Item = &[u8]> + FusedIterator {
-        Shape::segments(self)
+    fn segments(&self) -> impl Iterator<Item = &[u8]> + FusedIterator {
+        Source::segments(self)
     }
 
     fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(

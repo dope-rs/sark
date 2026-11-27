@@ -25,7 +25,7 @@ use sark_h2::{
 };
 use sark_http::field::metadata::map::Owned;
 
-pub fn flush(client: &mut Connection<ClientRole>, wire: &mut impl io::Write) -> io::Result<()> {
+pub fn flush(client: &mut Connection<'_, ClientRole>, wire: &mut impl io::Write) -> io::Result<()> {
     loop {
         let output = client.output().first();
         if output.is_empty() {
@@ -68,22 +68,22 @@ pub enum Error {
     },
 }
 
-pub struct Peer<'a> {
+pub struct Peer<'a, 'd> {
     pub socket: &'a mut TcpStream,
-    pub client: &'a mut Connection<ClientRole>,
+    pub client: &'a mut Connection<'d, ClientRole>,
 }
-impl<'a> Peer<'a> {
-    pub fn new(socket: &'a mut TcpStream, client: &'a mut Connection<ClientRole>) -> Self {
+impl<'a, 'd> Peer<'a, 'd> {
+    pub fn new(socket: &'a mut TcpStream, client: &'a mut Connection<'d, ClientRole>) -> Self {
         Self { socket, client }
     }
-    pub fn connect(addr: SocketAddr) -> (TcpStream, Connection<ClientRole>) {
+    pub fn connect(addr: SocketAddr) -> (TcpStream, Connection<'d, ClientRole>) {
         Self::try_connect(addr, Duration::from_secs(3)).expect("H2 peer connection")
     }
 
     pub fn try_connect(
         addr: SocketAddr,
         timeout: Duration,
-    ) -> Result<(TcpStream, Connection<ClientRole>), Error> {
+    ) -> Result<(TcpStream, Connection<'d, ClientRole>), Error> {
         let socket = Self::try_open(addr, timeout).map_err(Error::Io)?;
         let client = Connection::<ClientRole>::try_new().map_err(Error::Config)?;
         Ok((socket, client))
@@ -279,7 +279,9 @@ impl<'a> Peer<'a> {
                         data,
                         boundary,
                     } if stream == wanted => {
-                        data.for_each(|segment| body.extend_from_slice(segment));
+                        for segment in data.segments() {
+                            body.extend_from_slice(segment);
+                        }
                         if matches!(boundary, Boundary::End) {
                             break 'read;
                         }
@@ -380,7 +382,9 @@ impl<'a> Peer<'a> {
                             else {
                                 continue;
                             };
-                            data.for_each(|segment| bodies[index].extend_from_slice(segment));
+                            for segment in data.segments() {
+                                bodies[index].extend_from_slice(segment);
+                            }
                             if matches!(boundary, Boundary::End) && !done[index] {
                                 done[index] = true;
                                 order.push(index);
@@ -421,7 +425,7 @@ impl<'a> Peer<'a> {
 }
 
 pub fn try_send(
-    client: &mut Connection<ClientRole>,
+    client: &mut Connection<'_, ClientRole>,
     stream: Id,
     bytes: &[u8],
     boundary: Boundary,

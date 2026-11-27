@@ -1,5 +1,5 @@
 //! Exact generated HTTP/2 task preparation failures.
-use o3::{alloc, depot::capacity};
+use o3::depot::capacity;
 
 use crate::conn::config;
 
@@ -8,6 +8,5 @@ pub enum Failure<E> {
     Protocol(config::Error),
     Router(E),
     TaskCapacity(capacity::Error),
-    Tasks(alloc::Error),
     ZeroTaskCapacity,
 }

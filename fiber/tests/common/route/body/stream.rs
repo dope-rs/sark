@@ -17,7 +17,8 @@ use sark_core::life::{self, audit};
 use sark_fiber::fiber::{IntoStream, IterStream};
 use sark_http::field::{self, Value};
 
-use crate::common::route::body::{Chunks, OwnedReply, Trace};
+use super::OwnedReply;
+use crate::common::chunks::{Chunks, Trace};
 
 #[sark_fiber::request]
 pub struct EchoReq {
@@ -112,7 +113,7 @@ pub fn pending() -> Stream<Chunks<Chunk<'d>>, [Entry<'static>; 1]> {
 
 sark_fiber::define_route! {
     pub StreamPendingDispatch: () => {
-        GET "/pipeline" => crate::common::route::skip::Full,
+        GET "/pipeline" => crate::common::full::Full,
         GET "/stream" => stream(capacity = 32) pending,
     }
 }

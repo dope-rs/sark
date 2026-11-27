@@ -1,4 +1,5 @@
-use std::{num::NonZero, task::Poll};
+use std::{mem::MaybeUninit, num::NonZero, ptr, task::Poll};
+use o3::mem::slot;
 
 use sark_json::{
     parsing,
@@ -87,25 +88,39 @@ impl<const CANCEL: bool> Decode for Projected<CANCEL> {
     }
 }
 
-impl<'d, const CANCEL: bool> Materialize<'d, Projected<CANCEL>> for ProjectState<'d, CANCEL> {
-    fn step(mut self, budget: NonZero<usize>) -> Outcome<'d, Self, Projected<CANCEL>> {
-        if CANCEL && (1..=3).contains(&self.pending) {
+// SAFETY: project is the sole owning field; Pending restores that exact field.
+unsafe impl<'d, const CANCEL: bool> Materialize<'d, Projected<CANCEL>> for ProjectState<'d, CANCEL> {
+    fn step<'a>(
+        mut owner: slot::Occupied<'a, Self>, budget: NonZero<usize>,
+    ) -> Outcome<'d, slot::Occupied<'a, Self>, Projected<CANCEL>> {
+        let state = owner.get_mut();
+        if CANCEL && (1..=3).contains(&state.pending) {
             let mut zero = 0;
-            let _ = self.project.release(&mut zero);
+            let _ = state.project.release(&mut zero);
             let mut left = budget.get();
-            let _ = self.project.release(&mut left);
-            self.pending += 1;
-            return Outcome::Pending(self);
+            let _ = state.project.release(&mut left);
+            state.pending += 1;
+            return Outcome::Pending(owner);
         }
-        match self.project.step(budget) {
-            Outcome::Pending(project) => Outcome::Pending(Self {
-                project,
-                pending: self.pending + 1,
-            }),
-            Outcome::Ready(_) => Outcome::Ready(Projected {
-                pending: self.pending,
-            }),
-            Outcome::Failed(error) => Outcome::Failed(error),
+        let pending = state.pending;
+        let project = unsafe {
+            slot::Vacant::new(&mut *ptr::from_mut(&mut state.project)
+                .cast::<MaybeUninit<Project<'d>>>()).assume_init()
+        };
+        match Materialize::step(project, budget) {
+            Outcome::Pending(project) => {
+                drop(project.into_uninit());
+                owner.get_mut().pending = pending + 1;
+                Outcome::Pending(owner)
+            }
+            Outcome::Ready(_) => {
+                drop(owner.into_uninit());
+                Outcome::Ready(Projected { pending })
+            }
+            Outcome::Failed(error) => {
+                drop(owner.into_uninit());
+                Outcome::Failed(error)
+            }
         }
     }
 
@@ -141,23 +156,37 @@ impl Decode for CancelSequence {
     }
 }
 
-impl<'d> Materialize<'d, CancelSequence> for CancelSequenceState<'d> {
-    fn step(mut self, budget: NonZero<usize>) -> Outcome<'d, Self, CancelSequence> {
-        if !self.released {
+// SAFETY: state is the sole owning field; Pending restores that exact field.
+unsafe impl<'d> Materialize<'d, CancelSequence> for CancelSequenceState<'d> {
+    fn step<'a>(
+        mut owner: slot::Occupied<'a, Self>, budget: NonZero<usize>,
+    ) -> Outcome<'d, slot::Occupied<'a, Self>, CancelSequence> {
+        let state = owner.get_mut();
+        if !state.released {
             let mut zero = 0;
-            let _ = self.state.release(&mut zero);
+            let _ = state.state.release(&mut zero);
             let mut left = budget.get();
-            let _ = self.state.release(&mut left);
-            self.released = true;
-            return Outcome::Pending(self);
+            let _ = state.state.release(&mut left);
+            state.released = true;
+            return Outcome::Pending(owner);
         }
-        match self.state.step(budget) {
-            Outcome::Pending(state) => Outcome::Pending(Self {
-                state,
-                released: true,
-            }),
-            Outcome::Ready(_) => Outcome::Ready(CancelSequence),
-            Outcome::Failed(error) => Outcome::Failed(error),
+        let state = unsafe {
+            slot::Vacant::new(&mut *ptr::from_mut(&mut state.state)
+                .cast::<MaybeUninit<<super::schema::Sequence as Decode>::State<'d>>>()).assume_init()
+        };
+        match Materialize::step(state, budget) {
+            Outcome::Pending(state) => {
+                drop(state.into_uninit());
+                Outcome::Pending(owner)
+            }
+            Outcome::Ready(_) => {
+                drop(owner.into_uninit());
+                Outcome::Ready(CancelSequence)
+            }
+            Outcome::Failed(error) => {
+                drop(owner.into_uninit());
+                Outcome::Failed(error)
+            }
         }
     }
 

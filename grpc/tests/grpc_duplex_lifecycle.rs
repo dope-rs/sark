@@ -1,9 +1,11 @@
 use dope::{
     core::driver::{life::{creation::Attempt, domain::Teardown}, route::KeyTag, settings::{self, claim::Needs}},
     manifold::{self, network::listener},
-    runtime::{executor::{self, Build as _}, topology::lending},
+    core::{executor::{self, Build as _}, topology::lending},
 };
 pub mod common;
+
+use sark_grpc::server::runtime::run::Application;
 
 use std::{
     cell::Cell,
@@ -13,7 +15,7 @@ use std::{
 
 use dope::{
     core::driver::route::{FrameworkTag, Tag, kind},
-    runtime::executor::session,
+    core::executor::session,
 };
 use dope_test::{
     harness::{
@@ -23,16 +25,12 @@ use dope_test::{
     reclaim::Reports,
 };
 use sark_grpc::server::{
-    Bank, Plan,
+    Bank,
     config::{Limits, Output},
-    mode,
-    service::handler::output::Duplex,
 };
 
 use crate::common::{
-    codec::Bytes,
     grpc::{
-        State,
         call::egress::{reply::Reply, streams},
         settings::Settings,
     },
@@ -52,10 +50,10 @@ fn bidi_ingress() {
             move |context, listener| {
                 let drops = LocalGate::new();
                 let dropped = drops.handle();
-                let handler = State::new(Duplex::new(streams::Echo, Bytes), Some(dropped));
+                let handler = streams::Echo(Some(dropped));
                 let bank = Bank::try_new(config.connections.count(), config.limits)
                     .expect("gRPC readiness bank");
-                let recipe = Plan::new(handler, &bank, mode::Direct);
+                let recipe = Application::new(handler, &bank);
                 let plan = config.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
                 let layout = Needs::from_tree(&plan)
                     .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
@@ -72,7 +70,7 @@ fn bidi_ingress() {
                         let mut watch = listener::Watch::new();
                         let completed = {
                             let (watch, wait) = watch.split();
-                            let native = Settings::bind(plan, recipe, watch, &mut session.driver())
+                            let native = Settings::bind(plan, recipe, listener::handler::failures::Close, watch, &mut session.driver())
                                 .map_err(lending::Error::Build)?;
                             match session.admit(None) {
                                 Ok(session) => session.with_app(manifold::app::Host::new(native), |app| {
@@ -121,13 +119,10 @@ fn late_ingress() {
                 let ingress = Cell::new(0);
                 let polls = Cell::new(0);
                 let error = Cell::new(None);
-                let handler = State::new(
-                    Duplex::new(streams::Early, Bytes),
-                    streams::BidiCounts::new(dropped, &ingress, &polls, &error),
-                );
+                let handler = streams::Early(streams::BidiCounts::new(dropped, &ingress, &polls, &error));
                 let bank = Bank::try_new(config.connections.count(), config.limits)
                     .expect("gRPC readiness bank");
-                let recipe = Plan::new(handler, &bank, mode::Direct);
+                let recipe = Application::new(handler, &bank);
                 let plan = config.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
                 let layout = Needs::from_tree(&plan)
                     .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
@@ -144,7 +139,7 @@ fn late_ingress() {
                         let mut watch = listener::Watch::new();
                         let completed = {
                             let (watch, wait) = watch.split();
-                            let native = Settings::bind(plan, recipe, watch, &mut session.driver())
+                            let native = Settings::bind(plan, recipe, listener::handler::failures::Close, watch, &mut session.driver())
                                 .map_err(lending::Error::Build)?;
                             match session.admit(None) {
                                 Ok(session) => session.with_app(manifold::app::Host::new(native), |app| {
@@ -197,13 +192,10 @@ fn bidi_timer() {
                 let ingress = Cell::new(0);
                 let polls = Cell::new(0);
                 let error = Cell::new(None);
-                let handler = State::new(
-                    Duplex::new(streams::Wake, Bytes),
-                    streams::BidiCounts::new(dropped, &ingress, &polls, &error),
-                );
+                let handler = streams::Wake(streams::BidiCounts::new(dropped, &ingress, &polls, &error));
                 let bank = Bank::try_new(config.connections.count(), config.limits)
                     .expect("gRPC readiness bank");
-                let recipe = Plan::new(handler, &bank, mode::Direct);
+                let recipe = Application::new(handler, &bank);
                 let plan = config.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
                 let layout = Needs::from_tree(&plan)
                     .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
@@ -220,7 +212,7 @@ fn bidi_timer() {
                         let mut watch = listener::Watch::new();
                         let completed = {
                             let (watch, wait) = watch.split();
-                            let native = Settings::bind(plan, recipe, watch, &mut session.driver())
+                            let native = Settings::bind(plan, recipe, listener::handler::failures::Close, watch, &mut session.driver())
                                 .map_err(lending::Error::Build)?;
                             match session.admit(None) {
                                 Ok(session) => session.with_app(manifold::app::Host::new(native), |app| {

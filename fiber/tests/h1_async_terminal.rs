@@ -15,7 +15,7 @@ use common::{
 };
 use dope::{
     core::driver::life::{creation, domain as generation},
-    runtime::executor::session::Completion,
+    core::executor::session::Completion,
 };
 
 #[test]
@@ -146,7 +146,7 @@ fn observes_either_listener_on_one_driver() {
     use dope::manifold::network::listener::AcceptError;
     use dope::manifold::network::wire;
     use dope::manifold::network::wire::domain;
-    use dope::runtime::executor::session;
+    use dope::core::executor::session;
     use dope_fiber::{
         abi::{
             self,
@@ -212,7 +212,7 @@ fn observes_either_listener_on_one_driver() {
                             sark_h2::server::task::timers::Disabled,
                             sark_h2::server::task::service::Native::new(),
                         ).expect("H2 protocol and retention");
-                        let second_app = App::try_multiplexed::<wire::Identity, KeyTag<2>, _>(
+                        let second_app = App::try_h2::<wire::Identity, KeyTag<2>>(
                             second_brand, &state, sark_fiber::Config::new(1),
                             prepared.binding(session.driver().driver_ref()),
                         ).expect("H2 application");
@@ -239,7 +239,7 @@ fn observes_either_listener_on_one_driver() {
                             Once::new(Race::new(first_wait, second_wait)),
                         )
                     }));
-                    let result: dope::runtime::topology::lending::Result<'_, Infallible, _> =
+                    let result: dope::core::topology::lending::Result<'_, Infallible, _> =
                         completed.finish(&mut finish);
                     let result = result.as_ref().expect("combined session retirement");
                     let (observed, cause) = match result.as_ref().expect("drive") {

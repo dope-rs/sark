@@ -74,8 +74,8 @@ where
     A: Spec<'d>,
     W: wire::Spec + 'd,
     H: Http<'d, ID>,
-    Self: Application<'d, ID, Wire = W>,
-    F: Fault<'d, W, A::Failure, ID, <Self as Application<'d, ID>>::Build>,
+    Self: Application<'w, 'd, ID, Wire = W>,
+    F: Fault<'d, W, A::Failure, ID, <Self as Application<'w, 'd, ID>>::Build>,
 {
     fn open_failed(app: pin::Pin<&mut Self>, cause: open::Error<'w, W>) {
         app.project().fault.open(cause);
@@ -83,12 +83,12 @@ where
 
     fn wire_failed<'e>(
         app: pin::Pin<&mut Self>,
-        _: &mut <Self as Application<'d, ID>>::Conn,
+        _: &mut <Self as Application<'w, 'd, ID>>::Conn,
         conn: conn::Ctx<
             'e, 'w, 'd, ID, W,
-            <Self as Application<'d, ID>>::Egress,
-            <Self as Application<'d, ID>>::EgressTag,
-            <Self as Application<'d, ID>>::EgressMode,
+            <Self as Application<'w, 'd, ID>>::Egress,
+            <Self as Application<'w, 'd, ID>>::EgressTag,
+            <Self as Application<'w, 'd, ID>>::EgressMode,
         >,
         cause: terminal::Error<'w, W>,
     ) {

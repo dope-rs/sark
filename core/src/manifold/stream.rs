@@ -5,7 +5,7 @@ use core::{num::NonZero, ops::ControlFlow};
 use o3::buffer::segments;
 use sark_http::field;
 
-use crate::{life::session, manifold};
+use crate::manifold;
 
 /// Whether one semantic stream event owns the peer's end marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,11 +44,11 @@ pub trait Message: Copy {
 }
 
 /// Affine retained DATA ownership supplied by one carrier.
-pub trait Payload<C: session::Storage>: Sized {
+pub trait Payload<'d>: Sized {
     /// Admission owner released by `Drop` when its DATA bytes leave framing.
     type Permit;
 
-    fn into_parts(self) -> (segments::Chain<C>, Self::Permit);
+    fn into_parts(self) -> (segments::Source<'d>, Self::Permit);
 }
 
 /// Result of emitting one complete head or trailer field section.

@@ -80,7 +80,7 @@ impl<'d, ID: Identity> State<'d, ID> {
             '_,
             '_,
             'd,
-            Either<pool::Cursor, pair::Source<resident::Shared<'d>>>,
+            Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>,
             ID,
         >,
         done: &R,
@@ -130,7 +130,7 @@ impl<'d, ID: Identity> State<'d, ID> {
     pub(in crate::client::manifold) fn get_mut(
         &mut self,
         conn: conn::Id<'d, ID>,
-    ) -> Option<&mut session::Session<'d, resident::Shared<'d>>> {
+    ) -> Option<&mut session::Session<'d, 'd, resident::Shared<'d>>> {
         Some(&mut self.phase.get_mut(conn)?.session)
     }
 
@@ -168,7 +168,7 @@ impl<'d> Pending<'d> {
             '_,
             'd,
             (),
-            Either<pool::Cursor, pair::Source<resident::Shared<'d>>>,
+            Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>,
             ID,
         >,
     ) -> response::Settlement<Pending<'d>> {
@@ -216,7 +216,7 @@ impl<'life, 'd: 'life, ID: Identity>
             '_,
             'd,
             (),
-            Either<pool::Cursor, pair::Source<resident::Shared<'d>>>,
+            Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>,
             ID,
         >,
     ) -> response::Settlement<Self> {
@@ -231,7 +231,7 @@ impl<'life, 'd: 'life, ID: Identity>
             '_,
             'd,
             (),
-            Either<pool::Cursor, pair::Source<resident::Shared<'d>>>,
+            Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>,
             ID,
         >,
     ) -> response::Settlement<Self> {

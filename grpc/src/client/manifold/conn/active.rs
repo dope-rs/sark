@@ -23,7 +23,7 @@ pub(in crate::client::manifold) struct Active<'d, ID: Identity> {
     conn: conn::Id<'d, ID>,
     pub(in crate::client::manifold) ready: ready::Target<'d>,
     pub(in crate::client::manifold) session:
-        session::Session<'d, resident::Shared<'d>>,
+        session::Session<'d, 'd, resident::Shared<'d>>,
 }
 
 impl<'d, ID: Identity> Active<'d, ID> {

@@ -18,8 +18,9 @@ use dope::manifold::network::connection::pool::recv::input::Execution;
 use dope::manifold::network::connection::slot::types::CloseGate;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::scoped;
-use handler::{failures, retire, send};
-use o3::buffer::resident;
+use handler::failures;
+use dope::net::link::egress::data;
+use o3::buffer::{raw, segments};
 pub use report::Fault;
 pub(in crate::server) use report::response;
 use sark_core::{
@@ -37,7 +38,7 @@ use crate::{
             modes::Deadline,
             output::{
                 self,
-                flush::{self, End, Payload},
+                flush::{self, End},
             },
         },
     },
@@ -72,7 +73,7 @@ pub struct App<
     A: Spec<'d>,
     W: wire::Spec = wire::Identity,
     F = failures::Close,
-    B = resident::Shared<'d>,
+    B = segments::Source<'d>,
     H: Http<'d, ID> = (),
 > {
     #[pin]
@@ -145,14 +146,14 @@ impl<'d, ID: Identity, A: Spec<'d>, W: wire::Spec + 'd, F, B> App<'d, ID, A, W, 
         &mut self,
         state: &mut State<'d, ID, A>,
         conn: &mut Context<'_, 'w, 'd, ID, A, W, B>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         egress: schedule::Egress,
         source: Option<&mut Turn<'_, 'w, 'd, W>>,
     ) -> Result<drain::Progress, app::Error<A::Failure>>
     where
         'd: 'w,
         A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
-        B: Payload<'d>,
+        B: data::raw::Payload<'d>,
         F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
     {
         let owner = conn.id();
@@ -178,11 +179,12 @@ impl<'d, ID: Identity, A: Spec<'d>, W: wire::Spec + 'd, F, B> App<'d, ID, A, W, 
         &mut self,
         state: &mut State<'d, ID, A>,
         conn: &mut Context<'_, '_, 'd, ID, A, W, B>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         error: app::Error<A::Failure>,
     ) where
         A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
-        B: Payload<'d>,
+        B: data::raw::Payload<'d>,
+        segments::Source<'d>: raw::Convert<B>,
         F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
     {
         let code = <F as Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>>::failed(
@@ -204,13 +206,14 @@ impl<'d, ID: Identity, A: Spec<'d>, W: wire::Spec + 'd, F, B> App<'d, ID, A, W, 
         &mut self,
         state: &mut State<'d, ID, A>,
         conn: &mut Context<'_, 'w, 'd, ID, A, W, B>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         egress: schedule::Egress,
         mut source: Option<&mut Turn<'_, 'w, 'd, W>>,
     ) where
         'd: 'w,
         A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
-        B: Payload<'d>,
+        B: data::raw::Payload<'d>,
+        segments::Source<'d>: raw::Convert<B>,
         F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
         T: Deadline<'d, ID, A, W, F, B>,
     {
@@ -232,25 +235,24 @@ impl<'d, ID: Identity, A: Spec<'d>, W: wire::Spec + 'd, F, B> App<'d, ID, A, W, 
     }
 }
 
-impl<'d, ID: Identity, A, W, F, B> handler::Application<'d, ID> for App<'d, ID, A, W, F, B>
+impl<'w, 'd: 'w, ID: Identity, A, W, F, B> handler::Application<'w, 'd, ID> for App<'d, ID, A, W, F, B>
 where
     A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
     F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
     A::Timing: Deadline<'d, ID, A, W, F, B>,
-    B: Payload<'d> + 'd,
+    B: data::raw::Payload<'d> + 'd,
+    segments::Source<'d>: raw::Convert<B>,
     W: Execution + 'd,
-    receive::Scoped<true>: receive::Mode<W>,
 {
     type Conn = State<'d, ID, A>;
     type Build = runtime::Build<A::Build>;
     type Wire = W;
     type WireFailure = Self;
-    type Retirement = retire::Close;
     type Egress = B;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<A::Egress>;
     type Input = receive::Scoped<true>;
-    type Send = send::Run;
+    const NOTIFY: bool = true;
 
     fn is_gated(conn: &Self::Conn) -> bool {
         conn.carrier.status().input_blocked()
@@ -259,7 +261,7 @@ where
     fn is_blocked(
         self: pin::Pin<&Self>,
         state: &Self::Conn,
-        _: conn::Ref<'_, '_, 'd, ID, W>,
+        _: conn::Ref<'_, 'w, 'd, ID, W>,
     ) -> bool {
         !state.carrier.output().is_empty()
     }
@@ -271,8 +273,8 @@ where
     fn timeout<'e>(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut conn: conn::Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         <A::Timing as Deadline<'d, ID, A, W, F, B>>::timeout(self.get_mut(), state, &mut conn, driver)
     }
@@ -280,8 +282,8 @@ where
     fn drain<'e>(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut conn: conn::Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Drain {
         state.begin_drain();
         if let Err((cause, _)) = flush::finish(state, &mut conn, driver, None, &mut mode::Disabled) {
@@ -321,7 +323,7 @@ where
     fn close_gate(
         self: pin::Pin<&Self>,
         state: &Self::Conn,
-        conn: conn::Ref<'_, '_, 'd, ID, W>,
+        conn: conn::Ref<'_, 'w, 'd, ID, W>,
     ) -> CloseGate {
         if state.carrier.output().is_empty() || conn.is_terminal() {
             CloseGate::Immediate
@@ -333,8 +335,8 @@ where
     fn activate<'e>(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut conn: conn::Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        driver: &mut driver::Local<'d>,
     ) {
         self.get_mut().activate::<A::Timing>(
             state,
@@ -353,22 +355,12 @@ where
         let this = self.get_mut();
         this.app.close(&mut state.app, &mut state.carrier, owner);
     }
-}
 
-impl<'d, ID: Identity, A, W, F, B> send::Drive<'d, ID> for App<'d, ID, A, W, F, B>
-where
-    A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
-    F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
-    A::Timing: Deadline<'d, ID, A, W, F, B>,
-    B: Payload<'d> + 'd,
-    W: Execution + 'd,
-    receive::Scoped<true>: receive::Mode<W>,
-{
     fn send<'e>(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut conn: conn::Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        driver: &mut driver::Local<'d>,
     ) {
         self.get_mut().activate::<A::Timing>(
             state,
@@ -378,28 +370,21 @@ where
             None,
         );
     }
-}
 
-impl<'w, 'd: 'w, ID: Identity, A, W, F, B> handler::Scoped<'w, 'd, ID> for App<'d, ID, A, W, F, B>
-where
-    A: app::Application<'d, crate::conn::event::Ignore, conn::Id<'d, ID>>,
-    F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
-    A::Timing: Deadline<'d, ID, A, W, F, B>,
-    B: Payload<'d> + 'd,
-    W: Execution + 'd,
-    receive::Scoped<true>: receive::Mode<W>,
-{
     fn retention(&self) -> Budget {
         self.retention
     }
 
-    fn scoped_chunk<'s, 'e>(
+    fn receive<'s, 'e, I: o3::buffer::bytes::TryRetain>(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
         mut conn: conn::Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
         chunk: scoped::Input<'s, 'w, 'd, W>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<receive::Outcome, scoped::Pending<'s>> {
+        driver: &mut driver::Local<'d>,
+    ) -> Result<receive::Outcome, scoped::Pending<'s>>
+    where
+        'w: 's,
+    {
         let mut source = Turn::new(chunk);
         self.get_mut().activate::<A::Timing>(
             state,

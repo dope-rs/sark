@@ -3,13 +3,14 @@ use std::{iter, num::NonZero, ops::ControlFlow, task::Poll};
 use o3::{
     alloc,
     buffer::{resident, storage},
+    mem::slot,
 };
 
 use crate::{
     Error, Nesting,
     input::Taken,
     segment::{
-        Admitted, Cursor, Decode, Decoder, End, Outcome, Progress,
+        Admitted, Cursor, Decode, Decoder, End, Materialize, Outcome,
         input::{Input, Split},
     },
 };
@@ -52,9 +53,11 @@ pub fn release<T: Decode<C>, C: Copy>(values: &mut Vec<T>, budget: &mut usize) -
 
 impl<T: Decode> crate::parsing::Decode for Vec<T> {
     fn decode<'a>(input: storage::Shared) -> Result<Self, crate::parsing::Error<'a>> {
-        let mut decoder = Nested::<T>::with_input(Input::try_json(input)?, ());
+        let mut storage = std::mem::MaybeUninit::uninit();
+        let mut decoder = slot::Vacant::new(&mut storage)
+            .insert(Nested::<T>::with_input(Input::try_json(input)?, ()));
         loop {
-            match decoder.step(NonZero::<usize>::MAX) {
+            match Materialize::step(decoder, NonZero::<usize>::MAX) {
                 Outcome::Pending(next) => decoder = next,
                 Outcome::Ready(values) => return Ok(values),
                 Outcome::Failed(error) => return Err(error),
@@ -91,49 +94,6 @@ impl<'d, T: Decode<C>, C: Copy> Nested<'d, T, C> {
             values: Vec::new(),
             context,
             error: None,
-        }
-    }
-
-    pub fn release(&mut self, budget: &mut usize) -> Poll<()> {
-        self.error.get_or_insert(Ok(()));
-        let state = match &mut self.state {
-            State::Projecting(parts) => parts.release(budget),
-            State::Starting(input) => input.release(budget),
-            State::Decoding(worker) => worker.release(budget),
-            State::Leading
-            | State::Element { .. }
-            | State::Group { .. }
-            | State::Delimiter
-            | State::Trailing
-            | State::Release => Poll::Ready(()),
-        };
-        if state.is_pending() {
-            return Poll::Pending;
-        }
-        if release::<T, C>(&mut self.values, budget).is_pending() {
-            return Poll::Pending;
-        }
-        self.input.release(budget).0
-    }
-
-    pub fn step(mut self, budget: NonZero<usize>) -> Outcome<'d, Self, Vec<T>> {
-        if self.error.is_some() {
-            let mut left = budget.get();
-            if self.release(&mut left).is_pending() {
-                return Outcome::Pending(self);
-            }
-            if let Some(Err(error)) = self.error {
-                return Outcome::Failed(error);
-            }
-            return Outcome::Pending(self);
-        }
-        match self.try_step(budget) {
-            Ok(ControlFlow::Continue(())) => Outcome::Pending(self),
-            Ok(ControlFlow::Break(values)) => Outcome::Ready(values),
-            Err(error) => {
-                self.error = Some(Err(error));
-                Outcome::Pending(self)
-            }
         }
     }
 
@@ -200,16 +160,16 @@ impl<'d, T: Decode<C>, C: Copy> Nested<'d, T, C> {
                     let worker = Decoder::try_admitted(input, self.context)?;
                     self.state = State::Decoding(worker);
                 }
-                State::Decoding(worker) => match worker.poll(work) {
-                    Progress::NeedInput => return Err(Error::Invalid.into()),
-                    Progress::Pending => return Ok(ControlFlow::Continue(())),
-                    Progress::Ready(value) => {
+                State::Decoding(worker) => match worker.poll(work, ControlFlow::Break(())) {
+                    Poll::Ready(Ok(ControlFlow::Continue(never))) => match never {},
+                    Poll::Pending => return Ok(ControlFlow::Continue(())),
+                    Poll::Ready(Ok(ControlFlow::Break(((), value)))) => {
                         // SAFETY: Group reserved this slot; projection and decoding preserve it.
                         (unsafe { alloc::raw::Vacant::new(&mut self.values) }).insert(value);
                         self.state = State::Delimiter;
                         return Ok(ControlFlow::Continue(()));
                     }
-                    Progress::Failed(error) => return Err(error),
+                    Poll::Ready(Err(error)) => return Err(error),
                 },
                 State::Delimiter => {
                     if self.cursor.take_ws(input) == Taken::Yes {
@@ -243,5 +203,57 @@ impl<'d, T: Decode<C>, C: Copy> Nested<'d, T, C> {
             }
         }
         Ok(ControlFlow::Continue(()))
+    }
+}
+
+// SAFETY: only the supplied owner is returned; terminal output drops that exact state.
+unsafe impl<'d, T: Decode<C>, C: Copy> Materialize<'d, Vec<T>> for Nested<'d, T, C> {
+    fn release(&mut self, budget: &mut usize) -> Poll<()> {
+        self.error.get_or_insert(Ok(()));
+        let state = match &mut self.state {
+            State::Projecting(parts) => parts.release(budget),
+            State::Starting(input) => input.release(budget),
+            State::Decoding(worker) => worker.release(budget),
+            State::Leading
+            | State::Element { .. }
+            | State::Group { .. }
+            | State::Delimiter
+            | State::Trailing
+            | State::Release => Poll::Ready(()),
+        };
+        if state.is_pending() {
+            return Poll::Pending;
+        }
+        if release::<T, C>(&mut self.values, budget).is_pending() {
+            return Poll::Pending;
+        }
+        self.input.release(budget).0
+    }
+
+    fn step<'a>(
+        mut owner: slot::Occupied<'a, Self>, budget: NonZero<usize>,
+    ) -> Outcome<'d, slot::Occupied<'a, Self>, Vec<T>> {
+        let state = owner.get_mut();
+        if state.error.is_some() {
+            let mut left = budget.get();
+            if state.release(&mut left).is_pending() {
+                return Outcome::Pending(owner);
+            }
+            return match state.error.take() {
+                Some(Err(error)) => Outcome::Failed(error),
+                error => {
+                    state.error = error;
+                    Outcome::Pending(owner)
+                }
+            };
+        }
+        match state.try_step(budget) {
+            Ok(ControlFlow::Continue(())) => Outcome::Pending(owner),
+            Ok(ControlFlow::Break(values)) => Outcome::Ready(values),
+            Err(error) => {
+                state.error = Some(Err(error));
+                Outcome::Pending(owner)
+            }
+        }
     }
 }

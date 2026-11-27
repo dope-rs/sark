@@ -1,9 +1,8 @@
-use common::atomic::{Setup, content::{Echo, Head, retained}};
+use common::atomic::{Setup, content::{Echo, Head}};
 use dope_quic::wire::stream::Id;
-use o3::buffer::{hold, pool::Pool, resident, segments::{self, Shape}, storage};
+use o3::buffer::{hold, pool::Pool, resident, segments::Source, storage};
 use sark_core::{
-    body::admit::{Length, Plan, Retention},
-    decode::dispatch::Destination as _,
+    body::{Discarded, Policy},
     request,
 };
 use sark_h3::{
@@ -22,14 +21,12 @@ fn inspect(conn: &mut Connection<'_>, expected: &[u8], pointer: *const u8) -> Re
     loop {
         let write = conn.events().poll_write()?.expect("committed response DATA");
         let Some(body) = write.payload else { continue; };
-        assert!(matches!(&body, WritePayload::Shared(_) | WritePayload::Retained(_)));
         let bytes = match &body {
-            WritePayload::Shared(owner) => owner.as_ref(),
-            WritePayload::Retained(owner) => owner.as_slice(),
-            WritePayload::Owned(_) | WritePayload::Segmented(_) => &[],
+            WritePayload::Retained(owner) => owner.contiguous(),
+            WritePayload::Owned(_) => None,
         };
-        assert_eq!(bytes, expected);
-        assert_eq!(bytes.as_ptr(), pointer);
+        assert_eq!(bytes, Some(expected));
+        assert_eq!(bytes.map(<[u8]>::as_ptr), Some(pointer));
         return Ok(());
     }
 }
@@ -69,10 +66,10 @@ fn moves_request_provenance() -> Result<(), Error> {
     let mut conn = Setup::with_writes(3).try_build::<'static>().expect("H3 queue");
     let request = storage::Shared::try_copy(b"request-owner").expect("owner");
     let pointer = request.as_ref().as_ptr();
-    let request = Shape::from(resident::Shared::from(request));
+    let request = Source::from(resident::Shared::from(request));
     let expected = hold::Charge::from(&request);
     let charge = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
-        .dispatch::<Echo, bool>((), retained(request), &true)
+        .dispatch::<Echo, bool>((), request, &true)
         .expect("borrowed segment response");
     assert_eq!(charge, expected);
     inspect(&mut conn, b"request-owner", pointer)?;
@@ -84,10 +81,10 @@ fn commits_request_lineage() -> Result<(), Error> {
     let mut conn = Setup::with_writes(3).try_build::<'static>().expect("H3 queue");
     let request = storage::Shared::try_copy(b"same-owner").expect("owner");
     let pointer = request.as_ref().as_ptr();
-    let request = Shape::from(resident::Shared::from(request));
+    let request = Source::from(resident::Shared::from(request));
     let expected = hold::Charge::from(&request);
     let charge = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
-        .dispatch::<Echo, bool>((), retained(request), &false)
+        .dispatch::<Echo, bool>((), request, &false)
         .expect("whole request response");
     assert_eq!(charge, expected);
     inspect(&mut conn, b"same-owner", pointer)?;
@@ -97,17 +94,13 @@ fn commits_request_lineage() -> Result<(), Error> {
 #[test]
 fn sums_linked_segments() -> Result<(), Error> {
     let mut conn = Setup::with_writes(3).try_build::<'static>().expect("H3 queue");
-    let mut request = segments::Pool::try_new(segments::Plan { segments: 2, chains: 1 })
-        .expect("segment metadata")
-        .into_chain();
     let first = storage::Shared::try_copy(b"first").expect("first owner");
     let second = storage::Shared::try_copy(b"second").expect("second owner");
-    request.try_push(resident::Shared::from(first)).expect("first segment");
-    request.try_push(resident::Shared::from(second)).expect("second segment");
-    let request = request.into_shape();
+    let mut request = Source::from(resident::Shared::from(first));
+    request.try_append(Source::from(resident::Shared::from(second))).expect("second segment");
     let expected = hold::Charge::from(&request);
     let charge = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
-        .dispatch::<Echo, bool>((), retained(request), &false)
+        .dispatch::<Echo, bool>((), request, &false)
         .expect("whole segmented response");
     assert_eq!(charge, expected);
     assert_eq!(conn.retained(Id::ZERO)?, expected);
@@ -121,9 +114,9 @@ fn drops_rejected_lineage() {
     let mut lease = pool.acquire().expect("request slot");
     lease.try_append(b"same-owner").expect("body fits").commit();
     let request: storage::Shared = Bytes::new(lease.freeze()).into();
-    let request = Shape::from(resident::Shared::from(request));
+    let request = Source::from(resident::Shared::from(request));
     let result = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
-        .dispatch::<Echo, bool>((), retained(request), &false);
+        .dispatch::<Echo, bool>((), request, &false);
     assert!(matches!(
         result,
         Err(Err(Error::QueueRegular { queued: 0, additional: 2, limit: 1 }))
@@ -144,9 +137,7 @@ fn keeps_head_zero_copy() -> Result<(), Error> {
     let head = request::Head::<_>::from_path(head, 0..len, len, None).expect("head range");
     // This schema has no path or header fields; its raw owner is unchanged.
     let head = unsafe { request::raw::Parsed::<_, Head>::new(head, (), ()) };
-    let body = Plan::new(Retention::Discarded, 0, Length::Known(0))
-        .try_finish(0, 0, ())
-        .expect("empty body");
+    let body = Discarded::normalize((), 0).expect("empty body");
     Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other)
         .dispatch::<Head, ()>(head, body, &())
         .expect("head response");
@@ -168,10 +159,11 @@ fn copies_foreign_body() -> Result<(), Error> {
     loop {
         let write = conn.events().poll_write()?.expect("response DATA");
         let Some(body) = write.payload else { continue; };
-        assert!(matches!(&body, WritePayload::Shared(_)), "copied body");
-        if let WritePayload::Shared(owner) = body {
-            assert_eq!(owner.as_ref(), foreign);
-            assert_ne!(owner.as_ref().as_ptr(), foreign.as_ptr());
+        assert!(matches!(&body, WritePayload::Retained(_)), "copied body");
+        if let WritePayload::Retained(owner) = body {
+            let bytes = owner.contiguous();
+            assert_eq!(bytes, Some(foreign));
+            assert_ne!(bytes.map(<[u8]>::as_ptr), Some(foreign.as_ptr()));
         }
         break;
     }

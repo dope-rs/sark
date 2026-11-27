@@ -18,4 +18,4 @@ use sark_http::h1;
 pub const CONTINUE_100: fixed::Body = fixed::Body::new(h1::CONTINUE_100);
 
 /// Maximum non-adjacent payload ranges retained by one chunked request.
-pub const MAX_CHUNK_PAYLOAD_RANGES: usize = 1024;
+pub use sark_core::body::ingress::MAX_CHUNK_PAYLOAD_RANGES;

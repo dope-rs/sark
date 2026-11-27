@@ -1,7 +1,7 @@
 use dope_quic::wire::stream::{Direction, Id, Kind};
 use o3::{
     alloc,
-    buffer::{resident, segments},
+    buffer::segments::source::ContiguousPool,
     depot::map::{self, flat},
 };
 use sark_core::manifold::stream::Boundary;
@@ -57,7 +57,7 @@ pub(in crate::conn) struct Entry<'d> {
     state: State,
 }
 
-const _: () = assert!(size_of::<Entry<'static>>() == 12 * size_of::<usize>());
+const _: () = assert!(size_of::<Entry<'static>>() == size_of::<Recv<'static>>() + 5 * size_of::<usize>());
 
 /// A receive identity whose originating request becomes visible with its output.
 pub(in crate::conn) enum Outgoing<'a, 'd> {
@@ -156,8 +156,8 @@ impl<'d> Table<'d> {
 
     pub(in crate::conn::io::ingress) fn receive(
         &mut self,
+        pool: &ContiguousPool<'d>,
         id: Id,
-        pool: &segments::Pool<resident::Shared<'d>>,
         supplied: Option<event::Token>,
     ) -> Result<&mut Recv<'d>, conn::Error> {
         let dir = direction(id)?;
@@ -223,8 +223,8 @@ impl<'d> Table<'d> {
 
     pub(in crate::conn) fn outgoing(
         &mut self,
+        pool: &ContiguousPool<'d>,
         target: stream::Target,
-        pool: &segments::Pool<resident::Shared<'d>>,
         method: Option<Method>,
     ) -> Result<Option<Outgoing<'_, 'd>>, conn::Error> {
         let Some(method) = method else {

@@ -2,22 +2,20 @@ use std::ops;
 
 use o3::buffer::{
     resident, segments, storage,
-    write::{consume, consume::Consume as _},
+    write::consume,
 };
 
 use crate::{Source as _, conn};
 
 pub(in crate::conn) struct Buf<'d> {
-    chunks: segments::Chain<resident::Shared<'d>>,
+    chunks: segments::source::Prepared<'d>,
 }
 
 impl<'d> Buf<'d> {
     pub(in crate::conn) fn try_new(
-        pool: &segments::Pool<resident::Shared<'d>>,
+        pool: &segments::source::ContiguousPool<'d>,
     ) -> Result<Self, conn::Error> {
-        Ok(Self {
-            chunks: pool.try_chain().map_err(conn::Error::Retain)?,
-        })
+        Ok(Self { chunks: pool.try_partition().map_err(conn::Error::Retain)? })
     }
 
     pub(in crate::conn) fn is_empty(&self) -> bool {
@@ -25,7 +23,7 @@ impl<'d> Buf<'d> {
     }
 
     pub(in crate::conn) fn front(&self) -> Option<&[u8]> {
-        self.chunks.segments().next().map(AsRef::as_ref)
+        self.chunks.segments().next()
     }
 
     pub(in crate::conn) fn copy(&self, output: &mut [u8]) -> Result<(), conn::Error> {
@@ -70,8 +68,12 @@ impl<'d> Buf<'d> {
         source: resident::Shared<'d>,
     ) -> Result<(), conn::Error> {
         match self.chunks.try_push(source) {
-            Ok(_) => Ok(()),
-            Err(rejected) => Err(conn::Error::SegmentPush(rejected.discard())),
+            Ok(()) => Ok(()),
+            Err(rejected) => {
+                let (source, error) = rejected.into_parts();
+                drop(source);
+                Err(conn::Error::SegmentPush(error))
+            }
         }
     }
 
@@ -82,7 +84,7 @@ impl<'d> Buf<'d> {
     pub(in crate::conn) fn take_payload(
         &mut self,
         range: ops::Range<usize>,
-    ) -> Result<segments::Shape<resident::Shared<'d>>, conn::Error> {
+    ) -> Result<segments::source::Sequence<'d>, conn::Error> {
         let stored = self.chunks.len();
         if range.start > range.end || range.end > stored {
             return Err(conn::Error::ReceiveRange {
@@ -92,14 +94,12 @@ impl<'d> Buf<'d> {
                 available: stored,
             });
         }
-        let mut payload = self
-            .chunks
-            .try_take(range.end)
+        let mut payload = self.chunks.try_take(range.end)
             .map_err(conn::Error::SegmentTake)?;
         payload
             .try_consume(range.start)
             .map_err(conn::Error::Consume)?;
-        Ok(segments::Shape::from(payload))
+        Ok(payload)
     }
 
     pub(in crate::conn) fn clear(&mut self) {
@@ -107,18 +107,7 @@ impl<'d> Buf<'d> {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct Chunks<'a, 'd> {
-    chunks: segments::Iter<'a, resident::Shared<'d>>,
-}
-
-impl<'a, 'd: 'a> Iterator for Chunks<'a, 'd> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.chunks.next().map(AsRef::as_ref)
-    }
-}
+pub(crate) type Chunks<'a, 'd> = segments::source::Contiguous<'a, 'd>;
 
 impl<'d> crate::Source for Buf<'d> {
     type Chunks<'a>
@@ -131,8 +120,6 @@ impl<'d> crate::Source for Buf<'d> {
     }
 
     fn chunks(&self) -> Self::Chunks<'_> {
-        Chunks {
-            chunks: self.chunks.segments(),
-        }
+        self.chunks.segments()
     }
 }

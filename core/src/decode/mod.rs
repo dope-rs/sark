@@ -1,6 +1,5 @@
 //! Request decoding plans and response encoding contracts.
 use core::convert::Infallible;
-use std::ops::ControlFlow;
 
 use o3::buffer::{
     pool,
@@ -22,14 +21,11 @@ use sark_http::{
     payload::response::status::Code,
 };
 
-use crate::{decode::state::admit, route};
+use crate::route;
 use sark_http::request as header;
 
 
-pub mod dispatch;
-pub mod exec;
-pub mod request;
-pub mod state;
+pub mod incoming;
 
 /// Terminal semantic failure while preparing a request head.
 #[derive(PartialEq, Eq)]
@@ -63,12 +59,7 @@ impl<C> HeadError<C> {
 }
 
 pub trait Decode<'d> {
-    type Prepared: request::Prepared<'d>;
-    type Guarded<F: state::Set>: state::body::Flow<F>;
-    type Head: request::Head<'d,
-            Prepared = Self::Prepared,
-            Start: request::Selection<Routed = Self::Guarded<state::Routed>>,
-        >;
+    type Head;
     type Plan: rules::Policy;
     type Cause;
     type Error<'req>;
@@ -77,14 +68,6 @@ pub trait Decode<'d> {
     type Egress: bound::Bound;
 
     fn reject<'req>(error: Self::Error<'req>) -> route::Reject;
-
-    fn defer_guarded<G: admit::Payload>(
-        request: Self::Guarded<state::Routed>,
-    ) -> Self::Guarded<G>;
-
-    fn finish_guarded<F: admit::End>(
-        request: Self::Guarded<F>,
-    ) -> Result<Self::Guarded<F>, Self::Guarded<F>>;
 
     /// Routes an admitted request while retaining every decoded field.
     fn try_full(
@@ -97,11 +80,6 @@ pub trait Decode<'d> {
         head: RetainedHead<<Self::Plan as section::Policy>::Block, Selected<Self::Plan>>,
     ) -> Result<Self::Head, HeadError<Self::Cause>>;
 
-    fn try_dispatch<D: dispatch::Destination<'d>>(
-        &self,
-        ready: state::Ready<'d, Self::Prepared>,
-        destination: D,
-    ) -> Result<D::Output, D::Failure>;
 }
 
 /// Routes a native raw head while preserving its compile-time storage prefix.
@@ -112,24 +90,3 @@ pub trait Full<'d>: Decode<'d> {
     ) -> Result<Self::Head, HeadError<Self::Cause>>;
 }
 
-/// Decoder capability implemented only by applications with guarded routes.
-pub trait Guarded<'d>: Decode<'d> {
-    fn try_admit<E, F, G>(
-        &self,
-        request: request::Guarded<Self::Guarded<F>>,
-        encoder: E,
-    ) -> Admission<'d, Self, E, F, G>
-    where
-        E: dispatch::Destination<'d>,
-        F: admit::Bodies,
-        G: admit::Resolve<F>;
-}
-
-#[doc(hidden)]
-pub type Admission<'d, D, E, F, G> = ControlFlow<
-    <G as admit::Resolve<F>>::Stopped<request::admit::Encoded<'d, E>>,
-    <<<D as Decode<'d>>::Prepared as request::Prepared<'d>>::Family as state::Family<
-        'd,
-        <D as Decode<'d>>::Prepared,
-    >>::State<G>,
->;

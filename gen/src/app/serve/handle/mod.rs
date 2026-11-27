@@ -57,7 +57,6 @@ pub(super) fn build<'source, 'spec>(
         &context.plan.entries,
         context.plan.duplex.connect(),
     );
-    let core = crate::macros::tokens::local("core");
     let body = task::body::build(paths, &context);
     let decode = decode::Decode::build(
         paths,
@@ -65,8 +64,6 @@ pub(super) fn build<'source, 'spec>(
         &dispatch.methods,
         &head,
         &context.plan.entries,
-        quote::quote!(self.#core),
-        &body.family,
         &context.plan.spec.state_generics.lifetime("env"),
     );
     let (app, direct, queued) =

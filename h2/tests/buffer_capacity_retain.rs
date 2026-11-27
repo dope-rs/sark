@@ -8,7 +8,7 @@ use o3::{
     base::cell::region,
     buffer::{
         self,
-        hold::{self, scope},
+        hold,
         pool::Pool,
         resident, storage,
     },
@@ -196,7 +196,7 @@ fn scoped_copy_retries() {
         let mut consumed = 0;
         let error = server
             .ingress()
-            .borrow_scope(&scope::Input::new(&owner, &budget), &mut consumed)
+            .borrow_scope(&owner, &budget, &mut consumed)
             .expect_err("final copy exceeds occupied budget");
         assert!(!error.is_pressure());
         let cause = match error {
@@ -226,7 +226,7 @@ fn scoped_copy_retries() {
 
         server
             .ingress()
-            .borrow_scope(&scope::Input::new(&owner, &budget), &mut consumed)
+            .borrow_scope(&owner, &budget, &mut consumed)
             .expect("retry with the same source and restored reservations");
         assert_eq!(consumed, wire.len());
         drop(owner);

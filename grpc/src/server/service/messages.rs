@@ -3,23 +3,21 @@
 use std::{iter, mem};
 
 use o3::{
-    buffer,
-    buffer::storage,
     depot::{arena::linked, queue::pool},
 };
 
 use crate::{details, message};
 
-pub struct Messages<'a, C: buffer::raw::Segment = storage::Shared> {
-    lane: pool::Lane<'a, message::Frame<C>>,
+pub struct Messages<'a, 'd> {
+    lane: pool::Lane<'a, message::Frame<'d>>,
 }
 
-impl<'a, C: buffer::raw::Segment> Messages<'a, C> {
-    pub(in crate::server) fn new(lane: pool::Lane<'a, message::Frame<C>>) -> Self {
+impl<'a, 'd> Messages<'a, 'd> {
+    pub fn new(lane: pool::Lane<'a, message::Frame<'d>>) -> Self {
         Self { lane }
     }
 
-    pub(in crate::server) fn into_frame(mut self) -> Result<message::Frame<C>, crate::Status> {
+    pub(in crate::server) fn into_frame(mut self) -> Result<message::Frame<'d>, crate::Status> {
         self.check_one()?;
         Ok(self
             .lane
@@ -27,7 +25,7 @@ impl<'a, C: buffer::raw::Segment> Messages<'a, C> {
             .ok_or(details::Buffered::Cardinality { actual: 0 })?)
     }
 
-    pub fn try_one(self) -> Result<&'a message::Frame<C>, crate::Status> {
+    pub fn try_one(self) -> Result<&'a message::Frame<'d>, crate::Status> {
         self.check_one()?;
         Ok(pool::View::from(self.lane)
             .front()
@@ -50,36 +48,36 @@ impl<'a, C: buffer::raw::Segment> Messages<'a, C> {
         self.lane.is_empty()
     }
 
-    pub fn iter(&self) -> Iter<'_, C> {
+    pub fn iter(&self) -> Iter<'_, 'd> {
         Iter::new(pool::View::from(&self.lane))
     }
 }
 
-impl<'a, C: buffer::raw::Segment> IntoIterator for &'a Messages<'_, C> {
-    type Item = &'a message::Frame<C>;
-    type IntoIter = Iter<'a, C>;
+impl<'a, 'd> IntoIterator for &'a Messages<'_, 'd> {
+    type Item = &'a message::Frame<'d>;
+    type IntoIter = Iter<'a, 'd>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
-impl<'a, C: buffer::raw::Segment> IntoIterator for Messages<'a, C> {
-    type Item = &'a message::Frame<C>;
-    type IntoIter = Iter<'a, C>;
+impl<'a, 'd> IntoIterator for Messages<'a, 'd> {
+    type Item = &'a message::Frame<'d>;
+    type IntoIter = Iter<'a, 'd>;
 
     fn into_iter(self) -> Self::IntoIter {
         Iter::new(pool::View::from(self.lane))
     }
 }
 
-pub struct Iter<'a, C: buffer::raw::Segment = storage::Shared> {
-    cursor: linked::Iter<'a, message::Frame<C>>,
+pub struct Iter<'a, 'd> {
+    cursor: linked::Iter<'a, message::Frame<'d>>,
     remaining: usize,
 }
 
-impl<'a, C: buffer::raw::Segment> Iter<'a, C> {
-    fn new(view: pool::View<'a, message::Frame<C>>) -> Self {
+impl<'a, 'd> Iter<'a, 'd> {
+    fn new(view: pool::View<'a, message::Frame<'d>>) -> Self {
         Self {
             cursor: view.iter(),
             remaining: view.len(),
@@ -87,8 +85,8 @@ impl<'a, C: buffer::raw::Segment> Iter<'a, C> {
     }
 }
 
-impl<'a, C: buffer::raw::Segment> Iterator for Iter<'a, C> {
-    type Item = &'a message::Frame<C>;
+impl<'a, 'd: 'a> Iterator for Iter<'a, 'd> {
+    type Item = &'a message::Frame<'d>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let message = self.cursor.next()?;
@@ -101,9 +99,9 @@ impl<'a, C: buffer::raw::Segment> Iterator for Iter<'a, C> {
     }
 }
 
-impl<C: buffer::raw::Segment> iter::FusedIterator for Iter<'_, C> {}
+impl iter::FusedIterator for Iter<'_, '_> {}
 
 const _: () = {
-    assert!(mem::size_of::<Messages<'_>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Iter<'_>>() == 3 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Messages<'_, '_>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Iter<'_, '_>>() == 3 * mem::size_of::<usize>());
 };

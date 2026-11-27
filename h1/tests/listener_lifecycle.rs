@@ -9,7 +9,6 @@ use common::{
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::io::socket::{Backlog, option};
-use dope::manifold::app::Host;
 use dope::manifold::app::env::Bundle;
 use dope::manifold::network::listener::{Listener, config};
 use dope::manifold::network::wire::{Identity, domain};
@@ -92,10 +91,8 @@ fn check_listener(early: bool, flights: usize, input: &[u8], peers: u8) {
             facts: &facts,
             close_early: early,
         }, &watch, &mut session.driver()).expect("listener build");
-            let result = session.with_quiesce(&mut done, Host::new(native), GUARD, |mut app| {
-                            let addr = app.inspect(Host::manifold, |server| {
-                                Listener::local_addr(server.get_ref())
-                            });
+            let result = session.with_quiesce(&mut done, native, GUARD, |mut app| {
+                            let addr = Listener::local_addr(app.inspect().get_ref());
                             for closed in 1..=peers {
                                 Peer::at(addr)
                                     .with(
@@ -221,10 +218,8 @@ fn switch_moves_tail_once() {
                 sent: sent.clone(), moved: moved.clone(), closed: closed.clone(),
                 raw: &raw, owner: &owner,
             }, &watch, &mut session.driver()).expect("listener build");
-            let result = session.with_quiesce(&mut done, Host::new(native), GUARD, |mut app| {
-                            let addr = app.inspect(Host::manifold, |server| {
-                                Listener::local_addr(server.get_ref())
-                            });
+            let result = session.with_quiesce(&mut done, native, GUARD, |mut app| {
+                            let addr = Listener::local_addr(app.inspect().get_ref());
                             let socket = Peer::at(addr).try_connect().expect("handoff peer");
                             socket.read_wait(Some(GUARD)).expect("read deadline");
                             socket.write_wait(Some(GUARD)).expect("write deadline");

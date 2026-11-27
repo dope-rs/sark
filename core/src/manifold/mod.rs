@@ -1,7 +1,6 @@
-use o3::base::Either;
 use core::mem;
 
-use o3::buffer::{Residency, resident, segments};
+use o3::buffer::{segments, storage};
 use sark_http::{
     payload,
     payload::response::{declared, dispatch},
@@ -17,37 +16,13 @@ pub mod stream;
 pub mod task;
 
 #[doc(hidden)]
-pub enum Bytes<'d> {
-    Owned(Vec<u8>),
-    Retained(resident::Shared<'d>),
+pub enum Content<'d, S = core::convert::Infallible> {
+    Owned(storage::NonEmpty<Vec<u8>>),
+    Retained(segments::Source<'d>),
     Frozen(payload::compress::Frozen),
     Fixed(payload::fixed::Body<'d>),
+    Stream(S),
 }
-
-impl AsRef<[u8]> for Bytes<'_> {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Owned(bytes) => bytes,
-            Self::Retained(bytes) => bytes.as_ref(),
-            Self::Frozen(bytes) => bytes.as_ref(),
-            Self::Fixed(bytes) => bytes.as_slice(),
-        }
-    }
-}
-
-impl Residency for Bytes<'_> {
-    fn resident(&self) -> usize {
-        match self {
-            Self::Owned(bytes) => bytes.capacity(),
-            Self::Retained(bytes) => bytes.resident(),
-            Self::Frozen(bytes) => bytes.resident(),
-            Self::Fixed(_) => 0,
-        }
-    }
-}
-
-#[doc(hidden)]
-pub type Content<'d> = Either<Bytes<'d>, segments::Chain<resident::Shared<'d>>>;
 
 pub struct EmptyState;
 

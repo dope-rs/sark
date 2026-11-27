@@ -2,10 +2,9 @@ use std::convert::Infallible;
 
 use o3::mem::slot;
 use sark_http::{
-    payload::response::dispatch::{self, Never, Transaction},
-    request::Id,
+    payload::response::dispatch::{Never, Transaction},
 };
-use crate::{life, route::Reject};
+use crate::life;
 
 pub trait Completion<'d>: Sized {
     fn consume<W: Transaction<'d, 'd, Stream = Never>>(
@@ -21,21 +20,6 @@ impl<'d> Completion<'d> for Infallible {
     ) -> (W::Done, life::Outcome) {
         match self {}
     }
-}
-
-/// Consumes one queued response into its protocol and stream destinations.
-pub trait Destination<'d>: Sized {
-    type Done;
-
-    fn consume<'s, D, V, E>(
-        self,
-        id: Id<'d>,
-        value: Result<V, E>,
-        stream: slot::Vacant<'s, V::Stream>,
-    ) -> (Self::Done, Option<slot::Occupied<'s, V::Stream>>)
-    where
-        V: dispatch::Response<'d, 'd, D>,
-        E: Into<Reject>;
 }
 
 /// The actual destination of a fixed or streaming response.

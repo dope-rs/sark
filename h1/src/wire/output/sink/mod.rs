@@ -21,7 +21,7 @@ impl<'a, C: Compression> Mode<'a, C> {
             route::Mode::Plain => Self::Plain,
             route::Mode::Gzip if !OPTIONAL => Self::Plain,
             route::Mode::Gzip | route::Mode::RequiredGzip if !coding.gzip() => Self::Plain,
-            route::Mode::Gzip => Self::Compress { gzip, required: !coding.identity() },
+            route::Mode::Gzip => Self::Compress { gzip, required: false },
             route::Mode::RequiredGzip => Self::Compress { gzip, required: true },
         }
     }

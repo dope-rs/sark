@@ -1,14 +1,18 @@
+use std::convert::Infallible;
+use sark_grpc::server::runtime::{
+    run::{Business, Start},
+    state::{Store, active, storage::raw::Lazy},
+};
+use sark_h2::server::app;
 use std::{cell::Cell, time::Duration};
 
-use o3::buffer;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code, Status, message, metadata,
     protocol::request,
     server::service::{
         self,
-        handler::{self, Handler},
-        reply::{Reply, Write},
+        handler,
         timers,
     },
 };
@@ -29,104 +33,109 @@ pub struct Facts {
     pub error: Cell<Option<timers::Error>>,
 }
 
-#[derive(Default)]
-pub struct State<'a>(Option<&'a Facts>);
+pub struct State<'a>(&'a Facts);
 
 impl Drop for State<'_> {
     fn drop(&mut self) {
-        if let Some(facts) = self.0 {
-            facts.drops.set(facts.drops.get() + 1);
-        }
+        self.0.drops.set(self.0.drops.get() + 1);
     }
 }
 
 pub struct Direct<'a>(pub &'a Facts);
 
-impl<'a> Handler for Direct<'a> {
-    type Call = State<'a>;
-    type Timer = timers::Off;
-
-    fn start<W: Write>(
+impl<'a> Direct<'a> {
+    fn begin<'r, 'd>(
         &mut self,
-        _: &mut (),
-        _: &mut service::Stream,
-        head: &request::Head,
-        reply: &mut Reply<'_, W>,
-    ) -> handler::Start<Self::Call> {
+        head: request::Head,
+        mut start: Start<'_, 'r, '_, 'd, State<'a>>,
+        production: handler::Production,
+    ) {
         self.0.starts.set(self.0.starts.get() + 1);
         if head.path() == b"/deadline/queued" {
-            reply.push_message(vec![7; 4]);
-            reply.finish_with(Status::ok());
+            start.response().push_message(vec![7; 4]);
+            start.response().finish_with(Status::ok());
         }
-        handler::Start::live(State(Some(self.0)))
+        start.finish(State(self.0), None, production);
+    }
+}
+
+impl<'r, 'd, 'a, O> Business<'r, 'd, O> for Direct<'a> {
+    type Call = State<'a>;
+    type Timer = timers::Off;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = false;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
+
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        self.begin(head, start, handler::Production::Idle);
     }
 
-    fn message<S: buffer::raw::Segment, W: Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut Self::Call,
-        _: &mut service::Stream,
-        _: message::Frame<S>,
-        _: &mut Reply<'_, W>,
+    fn frame(
+        &mut self, _: &mut Self::Call, _: message::Frame<'d>,
+        _: &mut service::Response<'_>,
     ) {
         self.0.messages.set(self.0.messages.get() + 1);
     }
 
-    fn trailers<W: Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut Self::Call,
-        _: &mut service::Stream,
-        _: metadata::Decoded,
-        reply: &mut Reply<'_, W>,
+    fn trailers(
+        &mut self, _: &mut Self::Call, _: metadata::Decoded,
+        reply: &mut service::Response<'_>,
     ) {
         reply.finish_with(Status::ok());
     }
 
-    fn request<S: buffer::raw::Segment, W: Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut Self::Call,
-        _: service::Request<'_, S>,
-        response: &mut service::Response<'_, W>,
-    ) -> handler::RequestState {
+    fn request(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>, _: active::Entry<'r>,
+        _: &mut Self::Call, _: service::Request<'_, 'd>, response: &mut service::Response<'_>,
+    ) -> handler::Production {
         response.finish_with(Status::from_code(Code::Internal));
-        handler::RequestState::Complete
+        handler::Production::Idle
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }
 
 pub struct Deferred<'a>(pub Direct<'a>);
 
-impl<'a> Handler for Deferred<'a> {
+impl<'r, 'd, 'a, O> Business<'r, 'd, O> for Deferred<'a> {
     type Call = State<'a>;
     type Timer = timers::On;
+    type Storage = Lazy<Store<'r, 'd, Self::Call, Self::Timer>>;
+    type Request = handler::Production;
+    type Completion = Infallible;
+    const BUFFERED: bool = false;
+    const TASKS: bool = false;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn start<W: Write>(
-        &mut self,
-        context: &mut (),
-        stream: &mut service::Stream,
-        head: &request::Head,
-        reply: &mut Reply<'_, W>,
-    ) -> handler::Start<Self::Call> {
-        self.0.start(context, stream, head, reply).producing()
+    fn start(
+        &mut self, _: &mut app::Turn<'_, '_, 'd, O>,
+        head: request::Head, start: Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        self.0.begin(head, start, handler::Production::Ready);
     }
 
-    fn request<S: buffer::raw::Segment, W: Write>(
-        &mut self,
-        context: &mut (),
-        call: &mut Self::Call,
-        request: service::Request<'_, S>,
-        response: &mut service::Response<'_, W>,
-    ) -> handler::RequestState {
-        self.0.request(context, call, request, response)
+    fn request(
+        &mut self, turn: &mut app::Turn<'_, '_, 'd, O>, entry: active::Entry<'r>,
+        call: &mut Self::Call, request: service::Request<'_, 'd>,
+        response: &mut service::Response<'_>,
+    ) -> handler::Production {
+        <Direct<'a> as Business<'r, 'd, O>>::request(
+            &mut self.0, turn, entry, call, request, response,
+        )
     }
 
-    fn output<W: Write>(
-        &mut self,
-        _: &mut (),
-        _: &mut Self::Call,
-        output: &mut timers::Output<'_, '_, '_, Self::Timer>,
-        _: &mut Reply<'_, W>,
+    fn produce(
+        &mut self, _: &mut Self::Call,
+        output: &mut timers::Output<'_, 'r, 'd, Self::Timer>,
+        _: &mut service::Response<'_>,
     ) -> handler::OutputState {
         let facts = self.0.0;
         facts.outputs.set(facts.outputs.get() + 1);
@@ -134,6 +143,10 @@ impl<'a> Handler for Deferred<'a> {
             facts.error.set(Some(error));
         }
         handler::OutputState::Pending
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
     }
 }
 
@@ -178,7 +191,9 @@ pub fn try_replies(peer: &mut Peer, ids: &[Id]) -> Result<Vec<Response>, Failure
                         .zip(&mut replies)
                         .find(|(id, _)| **id == stream.id())
                     {
-                        data.for_each(|bytes| reply.body.extend_from_slice(bytes));
+                        for bytes in data.segments() {
+                            reply.body.extend_from_slice(bytes);
+                        }
                     }
                 }
                 Event::Headers {

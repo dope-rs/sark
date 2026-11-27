@@ -1,3 +1,4 @@
+use std::{ops::ControlFlow, task::Poll};
 use std::{ num::NonZero};
 
 use dope_core::driver::{Binding, schedule::ready::task::owner::Capacity, settings};
@@ -206,12 +207,13 @@ fn segmented_nested_decodes() {
     let mut turns = 0;
     let decoded = loop {
         turns += 1;
-        let progress = decoder.poll(NonZero::<usize>::MIN.saturating_add(10));
-        assert!(!matches!(progress, segment::Progress::NeedInput));
+        let progress = decoder.poll(NonZero::<usize>::MIN.saturating_add(10), ControlFlow::Break(()));
+
         match progress {
-            segment::Progress::Ready(decoded) => break Ok(decoded),
-            segment::Progress::Pending | segment::Progress::NeedInput => {}
-            segment::Progress::Failed(error) => break Err(error),
+            Poll::Ready(Ok(ControlFlow::Break(((), decoded)))) => break Ok(decoded),
+            Poll::Pending => {}
+            Poll::Ready(Ok(ControlFlow::Continue(never))) => match never {},
+            Poll::Ready(Err(error)) => break Err(error),
         }
     }
     .expect("segmented nested decode must succeed");
@@ -238,19 +240,21 @@ fn request_fields_share_id() {
             let ids = Seq::new(binding.sequence());
             let id = ids.try_next().expect("request id");
             let owner = Shared::try_copy(&encoded).expect("input owner");
-            let mut decoder =
-                segment::Decoder::<CatalogScoped<'_>, _>::try_feed(id).expect("request decoder");
-            assert!(decoder.try_push(owner.into()).is_ok(), "input owner");
-            decoder.close();
+            let mut output = std::mem::MaybeUninit::uninit();
+            let mut decoder = segment::Decoder::<CatalogScoped<'_>, _>::try_feed(
+                id, o3::mem::slot::Vacant::new(&mut output),
+            ).expect("request decoder");
+            assert!(decoder.get_mut().try_push(owner.into()).is_ok(), "input owner");
+            let mut decoder = segment::Decoder::<CatalogScoped<'_>, _>::close(decoder);
             let request = loop {
                 let (progress, activity) =
-                    Tracker::activity(|| decoder.poll(NonZero::<usize>::MIN));
+                    Tracker::activity(|| decoder.get_mut().poll(NonZero::<usize>::MIN, ControlFlow::Break(())));
                 match progress {
-                    segment::Progress::Ready(request) => {
+                    Poll::Ready(Ok(ControlFlow::Break(((), request)))) => {
                         assert_eq!(activity.allocations, 0);
                         break Some(request);
                     }
-                    segment::Progress::Pending => {}
+                    Poll::Pending => {}
                     _ => break None,
                 }
             }
@@ -313,12 +317,13 @@ fn nested_budget_borrows() {
     let mut turns = 0usize;
     let mut decoded = loop {
         turns += 1;
-        let progress = decoder.poll(NonZero::<usize>::MIN);
-        assert!(!matches!(progress, segment::Progress::NeedInput));
+        let progress = decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(()));
+
         match progress {
-            segment::Progress::Ready(decoded) => break Ok(decoded),
-            segment::Progress::Pending | segment::Progress::NeedInput => {}
-            segment::Progress::Failed(error) => break Err(error),
+            Poll::Ready(Ok(ControlFlow::Break(((), decoded)))) => break Ok(decoded),
+            Poll::Pending => {}
+            Poll::Ready(Ok(ControlFlow::Continue(never))) => match never {},
+            Poll::Ready(Err(error)) => break Err(error),
         }
     }
     .expect("segmented nested decode must succeed");

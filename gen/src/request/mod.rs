@@ -43,7 +43,6 @@ pub(super) fn build(
     let headers = format_ident!("{}Headers", name);
     let raw_head = format_ident!("{}HeadersRaw", name);
     let params = format_ident!("{}Params", name);
-    let builder = format_ident!("{}TaskBuilder", name);
     let mut body = Plan::from_attrs(&st.attrs)?;
     let json = body.scope(&name);
     let module = format_ident!(
@@ -322,7 +321,6 @@ pub(super) fn build(
         quote! {
             fn empty_task<'d>() -> ::core::option::Option<Self::Ready<'d>> {
                 if ::core::mem::needs_drop::<Self::Ready<'d>>()
-                    || ::core::mem::needs_drop::<Self::TaskBuilder<'d>>()
                 {
                     return ::core::option::Option::None;
                 }
@@ -395,7 +393,6 @@ pub(super) fn build(
     let task = task::Task {
         names: task::Names {
             request: &name,
-            builder: &builder,
             params: &own_path,
             headers: &own_head,
         },
@@ -403,81 +400,39 @@ pub(super) fn build(
         params: &expand,
         head: &owned,
         fields: &own_init,
-        vis: &vis,
-        length: body.length.is_some(),
     };
-    let (task_decl, task_def, own, reject) = match task.build(paths, source) {
-        Some(task::Output {
-            declaration,
-            definition,
+    let (own, reject) = match task.build(paths, source) {
+        Some(task::Output { own, reject }) => (
+            quote! {
+                impl #ns_core::route::Own for #name<'static> {
+                    type Ready<'d> = #name<'d>;
+                    type Input<'d> = #ns_core::manifold::task::request::Input<'d, Self>;
+
+                    fn buffered<'d>(
+                        head: <Self::Head as #ns_core::request::raw::Projection<Self>>::Data<
+                            #ns_http::o3::buffer::storage::Shared
+                        >,
+                        id: #ns_http::request::Id<'d>,
+                        body: #ns_core::body::Body<'d, Self::Codec<'d>>,
+                    ) -> Self::Input<'d> {
+                        #ns_core::manifold::task::request::Input::Buffered { head, id, body }
+                    }
+
+                    #empty
+                    #own
+                }
+
+                impl<'d> ::core::convert::From<#name<'d>>
+                    for #ns_core::manifold::task::request::Input<'d, #name<'static>>
+                {
+                    fn from(request: #name<'d>) -> Self {
+                        Self::Ready { request }
+                    }
+                }
+            },
             reject,
-            ty,
-            start,
-        }) => {
-            imports.push(builder);
-            (
-                declaration,
-                definition,
-                quote! {
-                    impl #ns_core::route::Own for #name<'static> {
-                        type Ready<'d> = #name<'d>;
-                        type Input<'d> = #ns_core::manifold::task::request::Input<'d, Self>;
-                        type TaskBuilder<'d> = #ty;
-                        type Mode = #ns_core::route::Streaming;
-                        type Receiver<'d> = #ns_core::body::stream::Stream<
-                            #ns_core::body::flow::Construction<'d, Self::TaskBuilder<'d>>
-                        >;
-
-                        fn buffered<'d>(
-                            head: <Self::Head as #ns_core::request::raw::Projection<Self>>::Data<
-                                #ns_http::o3::buffer::storage::Shared
-                            >,
-                            id: #ns_http::request::Id<'d>,
-                            body: #ns_core::body::Body<
-                                #ns_http::o3::buffer::segments::Shape<
-                                    #ns_http::o3::buffer::resident::Shared<'d>
-                                >
-                            >,
-                        ) -> Self::Input<'d> {
-                            #ns_core::manifold::task::request::Input::Buffered { head, id, body }
-                        }
-
-                        fn start_receive<'d>(
-                            head: <Self::Head as #ns_core::request::raw::Projection<Self>>::Data<
-                                #ns_http::o3::buffer::storage::Shared
-                            >,
-                            id: #ns_http::request::Id<'d>,
-                            open: #ns_core::body::admit::Track<#ns_core::body::admit::Open>,
-                        ) -> ::core::result::Result<
-                            Self::Receiver<'d>, <Self as #ns_core::route::Own>::Error<'d>,
-                        > {
-                            let build = <Self as #ns_core::route::Own>::start_stream(head, id)?;
-                            ::core::result::Result::Ok(#ns_core::body::stream::Stream::new(
-                                open, #ns_core::body::flow::Construction::new(build),
-                            ))
-                        }
-
-                        #empty
-                        #start
-                    }
-
-                    impl<'d> ::core::convert::From<#name<'d>>
-                        for #ns_core::manifold::task::request::Input<'d, #name<'static>>
-                    {
-                        fn from(request: #name<'d>) -> Self {
-                            Self::Ready { request }
-                        }
-                    }
-                },
-                reject,
-            )
-        }
-        None => (
-            proc_macro2::TokenStream::new(),
-            proc_macro2::TokenStream::new(),
-            proc_macro2::TokenStream::new(),
-            quote!(match #v_err {}),
         ),
+        None => (proc_macro2::TokenStream::new(), quote!(match #v_err {})),
     };
     Ok(quote! {
         #( #admitted )*
@@ -485,7 +440,6 @@ pub(super) fn build(
         #st
         #headdecl
         #paramdecl
-        #task_decl
         #slot_decl
         #id_def
 
@@ -494,7 +448,6 @@ pub(super) fn build(
 
         #headcode
         #paramsrc
-        #task_def
         #slot_def
         #qimpl
 

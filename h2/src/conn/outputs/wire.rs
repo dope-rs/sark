@@ -2,7 +2,6 @@ use o3::buffer::{
     pool, storage,
     write::{self, SpareExt as _, consume},
 };
-use sark_core::manifold::stream::Boundary;
 
 use crate::{
     frame,
@@ -31,7 +30,7 @@ impl Wire {
             length: max.take(max.into_usize()),
             kind: numbers::Type::Headers,
             flags: numbers::Flags(
-                u8::from(matches!(target.boundary(), Boundary::End)) * numbers::Flags::END_STREAM,
+                u8::from(target.marked()) * numbers::Flags::END_STREAM,
             ),
             stream_id: target.key().id(),
         }

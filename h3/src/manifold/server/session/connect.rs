@@ -1,12 +1,11 @@
 use conn::scope;
 use dope::core::driver::schedule::clock;
 use dope_quic::{conn, conn::id, errors::Code, stream, wire::stream::Id};
-use o3::buffer::resident;
 use requests::duplex;
 use sark_core::{
     duplex::{input, machine},
     life::{self, exchange, owners::Projection},
-    manifold::{stream::Boundary, task::app},
+    manifold::stream::Boundary,
 };
 use sark_http::{
     field::Response,
@@ -44,7 +43,7 @@ pub(in crate::manifold::server) fn poll<'d, D, P, const ID: u8, O, R, const RECO
     work: duplex::work::Work<'_, 'd, D>,
     h3: &mut manifold::Session<'d, P>,
     sink: &mut O,
-    quic: &mut scope::Access<'_, ID, R, RECONCILE, resident::Shared<'d>>,
+    quic: &mut scope::Access<'_, 'd, ID, R, RECONCILE>,
     handle: id::Handle<id::Driver<'d>, ID>,
 ) -> duplex::Next<Done>
 where
@@ -107,7 +106,10 @@ where
                                 charge,
                                 owner::Change::StagingAcquired(cause::Acquire::StreamChunk),
                             ));
-                            machine::Transaction::Committed { receipt: (), after: permit.commit() }
+                            machine::Transaction::Committed {
+                                receipt: (),
+                                after: permit.commit(),
+                            }
                         }
                         Err((error, rest)) => {
                             if h3.h3().queues.is_pressure(&error) {
@@ -119,7 +121,10 @@ where
                     }
                 }
                 machine::Payload::Vacant(permit) => match end {
-                    machine::End::Open => machine::Transaction::Committed { receipt: (), after: permit.commit() },
+                    machine::End::Open => machine::Transaction::Committed {
+                        receipt: (),
+                        after: permit.commit(),
+                    },
                     machine::End::FinishOutput | machine::End::FinishSession => {
                         match h3.h3_mut().reply().finish(target) {
                             Ok(charge) => {
@@ -128,7 +133,10 @@ where
                                     charge,
                                     owner::Change::StagingAcquired(cause::Acquire::StreamChunk),
                                 ));
-                                machine::Transaction::Committed { receipt: (), after: permit.commit() }
+                                machine::Transaction::Committed {
+                                    receipt: (),
+                                    after: permit.commit(),
+                                }
                             }
                             Err(error) if h3.h3().queues.is_pressure(&error) => permit.blocked(()),
                             Err(error) => machine::Transaction::Rejected(permit.reject(error)),
@@ -204,13 +212,13 @@ where
 
 pub(in crate::manifold::server) fn finish<'d, A, L, E, const ID: u8, O, R, const RECONCILE: bool>(
     done: Done,
-    state: &mut server::Session<'d, A, L, E, O::Retention>,
+    state: &mut server::Session<'d, A, ID, L, E, O::Retention>,
     sink: &mut O,
-    quic: &mut scope::Access<'_, ID, R, RECONCILE, resident::Shared<'d>>,
+    quic: &mut scope::Access<'_, 'd, ID, R, RECONCILE>,
     handle: id::Handle<id::Driver<'d>, ID>,
     now: clock::Moment<'d>,
 ) where
-    A: app::Runtime<'d>,
+    A: server::Application<'d, ID>,
     L: rotation::Policy<'d>,
     E: State<'d>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>

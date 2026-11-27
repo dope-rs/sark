@@ -1,9 +1,5 @@
-/// Direct request execution.
-pub mod direct;
 /// Driver-local task execution.
 pub(in crate::server) mod executor;
-/// Server dispatch contracts.
-pub mod policy;
 /// Connection service execution.
 pub mod run;
 /// Scoped task scheduling contracts.
@@ -15,7 +11,8 @@ pub mod stream;
 /// Unary task execution.
 pub mod unary;
 
-pub(in crate::server) type Connection<'d, E> = sark_h2::conn::machine::Connection<
+pub type Connection<'d, E> = sark_h2::conn::machine::Connection<
+    'd,
     sark_h2::ServerRole,
     crate::protocol::section::Plan,
     o3::buffer::resident::Shared<'d>,

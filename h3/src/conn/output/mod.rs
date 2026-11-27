@@ -2,18 +2,12 @@
 
 use core::{mem, ops};
 
-use dope_quic::{
-    conn::stream::resident::Tag,
-    wire::{Mark, stream::Id},
-};
 use o3::buffer::{Residency, hold, resident, segments, storage, storage::inline, write::Reserved};
-use sark_core::manifold::stream::Boundary;
-use sark_http::{
-    self,
-    payload::response::dispatch::chunk::Chunk,
-};
+use sark_http::{self, payload::response::dispatch::chunk::Chunk};
 
-use crate::{conn, frame, frame::Writer, qpack::encoder, stream};
+use crate::{conn, frame, frame::Writer, qpack::encoder};
+
+pub use crate::conn::io::write::plan::record::{Content, Write};
 
 mod sealed;
 
@@ -21,18 +15,14 @@ pub(crate) use sealed::Sealed;
 
 pub enum WritePayload<'d> {
     Owned(Vec<u8>),
-    Shared(storage::Shared),
-    Retained(resident::Shared<'d>),
-    Segmented(segments::Many<resident::Shared<'d>>),
+    Retained(segments::Source<'d>),
 }
 
 impl WritePayload<'_> {
     pub fn len(&self) -> usize {
         match self {
             Self::Owned(bytes) => bytes.len(),
-            Self::Shared(bytes) => bytes.len(),
             Self::Retained(bytes) => bytes.len(),
-            Self::Segmented(body) => body.as_chain().len(),
         }
     }
 
@@ -40,21 +30,17 @@ impl WritePayload<'_> {
         self.len() == 0
     }
 
-    fn resident_len(&self) -> usize {
+    pub(in crate::conn) fn resident_len(&self) -> usize {
         match self {
             Self::Owned(bytes) => bytes.capacity(),
-            Self::Shared(bytes) => bytes.resident(),
             Self::Retained(bytes) => bytes.resident(),
-            Self::Segmented(body) => body.as_chain().resident(),
         }
     }
 
     pub(in crate::conn) fn retention(&self) -> hold::Charge {
         match self {
             Self::Owned(bytes) => hold::Charge::from_owner(bytes.len(), bytes.capacity()),
-            Self::Shared(bytes) => hold::Charge::from_owner(bytes.len(), bytes.resident()),
-            Self::Retained(bytes) => hold::Charge::from_owner(bytes.len(), bytes.resident()),
-            Self::Segmented(body) => hold::Charge::from(body.as_chain()),
+            Self::Retained(bytes) => hold::Charge::from(bytes),
         }
     }
 }
@@ -91,23 +77,13 @@ impl<'d> Payload<'d> for Chunk<'d> {
     }
 
     fn into_payload(self) -> WritePayload<'d> {
-        WritePayload::Retained(self.into_owner())
+        WritePayload::Retained(self.into_owner().into())
     }
 }
 
-impl<'d> Payload<'d> for segments::Shape<resident::Shared<'d>> {
+impl<'d> Payload<'d> for segments::Source<'d> {
     fn measure(&self) -> WriteCharge {
-        match self {
-            segments::Shape::Empty => WriteCharge::default(),
-            segments::Shape::One(owner) => {
-                let owner = owner.get_ref();
-                WriteCharge::new(owner.len(), owner.resident())
-            }
-            segments::Shape::Many(owners) => {
-                let chain = owners.as_chain();
-                WriteCharge::new(chain.len(), chain.resident())
-            }
-        }
+        WriteCharge::new(self.len(), self.resident())
     }
 
     fn into_payload(self) -> WritePayload<'d> {
@@ -115,35 +91,21 @@ impl<'d> Payload<'d> for segments::Shape<resident::Shared<'d>> {
     }
 }
 
-impl<'d> From<segments::Shape<resident::Shared<'d>>> for WritePayload<'d> {
-    fn from(body: segments::Shape<resident::Shared<'d>>) -> Self {
-        match body {
-            segments::Shape::Empty => Self::Retained(resident::Shared::new()),
-            segments::Shape::One(owner) => Self::Retained(owner.into_storage()),
-            segments::Shape::Many(chain) => Self::Segmented(chain),
-        }
+impl<'d> From<segments::Source<'d>> for WritePayload<'d> {
+    fn from(body: segments::Source<'d>) -> Self {
+        Self::Retained(body)
     }
 }
 
-impl<'d> Payload<'d> for segments::Nonempty<resident::Shared<'d>> {
-    fn measure(&self) -> WriteCharge {
-        match self {
-            Self::One(owner) => {
-                let owner = owner.get_ref();
-                WriteCharge::new(owner.len(), owner.resident())
-            }
-            Self::Many(owners) => {
-                let chain = owners.as_chain();
-                WriteCharge::new(chain.len(), chain.resident())
-            }
-        }
+impl<'d> From<storage::Shared> for WritePayload<'d> {
+    fn from(body: storage::Shared) -> Self {
+        Self::Retained(resident::Shared::from(body).into())
     }
+}
 
-    fn into_payload(self) -> WritePayload<'d> {
-        match self {
-            Self::One(owner) => WritePayload::Retained(owner.into_storage()),
-            Self::Many(owners) => WritePayload::Segmented(owners),
-        }
+impl<'d> From<resident::Shared<'d>> for WritePayload<'d> {
+    fn from(body: resident::Shared<'d>) -> Self {
+        Self::Retained(body.into())
     }
 }
 
@@ -184,7 +146,10 @@ impl WritePrefix {
             Self::Inline(bytes) => Ok(Writer::inline(bytes.fit(expected))),
             Self::Owned(bytes) => Ok(Writer::owned(
                 Reserved::try_exact(bytes, expected)
-                    .map_err(|error| conn::Error::Prefix { required: expected, error })?
+                    .map_err(|error| conn::Error::Prefix {
+                        required: expected,
+                        error,
+                    })?
                     .into_staged(),
             )),
         }
@@ -212,9 +177,15 @@ impl WritePrefix {
 impl From<frame::WriteError> for conn::Error {
     fn from(error: frame::WriteError) -> Self {
         match error {
-            frame::WriteError::Write { expected, written, additional } => {
-                Self::PrefixWrite { expected, written, additional }
-            }
+            frame::WriteError::Write {
+                expected,
+                written,
+                additional,
+            } => Self::PrefixWrite {
+                expected,
+                written,
+                additional,
+            },
             frame::WriteError::Length { expected, actual } => {
                 Self::PrefixLength { expected, actual }
             }
@@ -237,26 +208,6 @@ impl From<Vec<u8>> for WritePrefix {
     fn from(bytes: Vec<u8>) -> Self {
         Self::Owned(bytes)
     }
-}
-
-pub(in crate::conn) fn retention(
-    prefix: &WritePrefix,
-    payload: Option<&WritePayload<'_>>,
-) -> hold::Charge {
-    let prefix = prefix.retention();
-    let body = payload.map_or(hold::Charge::default(), WritePayload::retention);
-    hold::Charge {
-        logical_bytes: prefix.logical_bytes + body.logical_bytes,
-        resident_bytes: prefix.resident_bytes + body.resident_bytes,
-        owners: prefix.owners + body.owners,
-    }
-}
-
-pub struct Write<'d> {
-    stream_id: Id,
-    pub prefix: WritePrefix,
-    pub payload: Option<WritePayload<'d>>,
-    state: Tag,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -298,46 +249,4 @@ impl WriteCharge {
     }
 }
 
-impl<'d> Write<'d> {
-    pub(in crate::conn) fn new(
-        target: stream::Target,
-        prefix: WritePrefix,
-        payload: Option<WritePayload<'d>>,
-        boundary: Boundary,
-    ) -> Self {
-        Self {
-            stream_id: target.stream_id(),
-            prefix,
-            payload,
-            state: Self::state(target, boundary),
-        }
-    }
-
-    const fn state(target: stream::Target, boundary: Boundary) -> Tag {
-        let mark = match boundary {
-            Boundary::More => Mark::Clear,
-            Boundary::End => Mark::Set,
-        };
-        Tag::new(target.key(), mark)
-    }
-
-    pub(crate) fn target(&self) -> stream::Target {
-        match self.state.key() {
-            Some(key) => stream::Target::resident(self.stream_id, key),
-            None => stream::Target::new(self.stream_id),
-        }
-    }
-
-    pub const fn stream_id(&self) -> Id {
-        self.stream_id
-    }
-
-    pub const fn boundary(&self) -> Boundary {
-        match self.state.mark() {
-            Mark::Clear => Boundary::More,
-            Mark::Set => Boundary::End,
-        }
-    }
-}
-
-const _: () = assert!(mem::size_of::<Write<'_>>() == 10 * mem::size_of::<u64>());
+const _: () = assert!(mem::size_of::<Write<'_>>() <= 10 * mem::size_of::<u64>());

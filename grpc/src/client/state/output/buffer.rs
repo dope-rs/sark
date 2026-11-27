@@ -24,9 +24,9 @@ mod raw {
     use crate::{Reason, client::state::output::{Pending, RequestBody}, message};
 
     impl RequestBody for Buffer<'_, '_> {
-        fn try_send<C: session::Storage>(
+        fn try_send<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>>(
             &mut self,
-            conn: &mut crate::client::state::Connection<C>,
+            conn: &mut crate::client::state::Connection<'d, C>,
             key: stream::Key,
             header: &[u8; message::HEADER_LEN],
             boundary: Boundary,

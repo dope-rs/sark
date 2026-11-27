@@ -1,6 +1,6 @@
 use dope_quic::{stream::send, wire::stream::Id};
 use o3::{
-    buffer::{hold, resident},
+    buffer::hold,
     depot::queue::{group, ring},
 };
 use sark_core::manifold::stream::Boundary;
@@ -37,8 +37,8 @@ impl<'d> Stage<'d> for output::WritePrefix {
         self.charge()
     }
 
-    fn into_write(self, target: stream::Target) -> plan::Record<'d> {
-        plan::Record::single(target, self, Boundary::More)
+    fn into_write(self, target: stream::Target) -> output::Write<'d> {
+        output::Write::single(target, self, Boundary::More)
     }
 }
 
@@ -51,8 +51,8 @@ impl<'d> Stage<'d> for ring::Front<'_, ring::Fifo<(output::WritePrefix, u64)>> {
         self.get().0.charge()
     }
 
-    fn into_write(self, target: stream::Target) -> plan::Record<'d> {
-        plan::Record::single(target, self.remove().0, Boundary::More)
+    fn into_write(self, target: stream::Target) -> output::Write<'d> {
+        output::Write::single(target, self.remove().0, Boundary::More)
     }
 }
 
@@ -80,7 +80,7 @@ pub(crate) struct Queues<'d, S, B> {
     pub(in crate::conn) events: Events<'d, S, B>,
     // Exact queued cancellation count; token-based discard preserves these events.
     pub(in crate::conn) cancellations: usize,
-    pub(in crate::conn) writes: group::Ledger<plan::Record<'d>, 2>,
+    pub(in crate::conn) writes: group::Ledger<output::Write<'d>, 2>,
     pub(in crate::conn) regular_write_limit: usize,
     pub(in crate::conn) write_budget: budget::WriteBudget,
 }
@@ -91,58 +91,92 @@ pub(crate) enum Gate {
     Held,
 }
 
-#[must_use = "dropping the front preserves the queued write"]
+#[must_use = "the front retains its write until consumed"]
 pub(crate) struct Front<'q, 'd> {
-    source: Source<'q, 'd>,
+    source: Source<'q, 'd, false>,
     class: budget::WriteClass,
     budget: &'q mut budget::WriteBudget,
 }
 
-enum Source<'q, 'd> {
-    Queued(group::Front<'q, plan::Record<'d>, 2>),
+pub(crate) enum Source<'q, 'd, const OWNED: bool> {
+    Queued(group::Front<'q, output::Write<'d>, 2, OWNED>),
     DecoderFeedback {
-        write: plan::Record<'d>,
+        bytes: o3::buffer::storage::inline::Bytes,
+        target: stream::Target,
         wire: &'q mut State,
     },
 }
 
-impl<'q, 'd> Front<'q, 'd> {
-    fn record(&self) -> &plan::Record<'d> {
-        match &self.source {
-            Source::Queued(front) => front.get(),
-            Source::DecoderFeedback { write, .. } => write,
+impl<const OWNED: bool> Source<'_, '_, OWNED> {
+    pub(crate) fn target(&self) -> stream::Target {
+        match self {
+            Self::Queued(front) => front.get().target(),
+            Self::DecoderFeedback { target, .. } => *target,
         }
-    }
-
-    pub(crate) fn get(&self) -> &output::Write<'d> {
-        self.record().get()
     }
 
     pub(crate) fn retained(&self) -> hold::Charge {
-        self.record().retained()
-    }
-
-    pub(crate) const fn completion(&self) -> Completion {
-        match self.source {
-            Source::Queued(_) => Completion::Queued,
-            Source::DecoderFeedback { .. } => Completion::Feedback,
+        match self {
+            Self::Queued(front) => front.get().retained(),
+            Self::DecoderFeedback { .. } => hold::Charge::default(),
         }
     }
 
-    fn into_record(self) -> plan::Record<'d> {
-        let charge = self.record().charge();
-        self.budget.release(self.class, charge);
+    pub(crate) const fn completion(&self) -> Completion {
+        match self {
+            Self::Queued(_) => Completion::Queued,
+            Self::DecoderFeedback { .. } => Completion::Feedback,
+        }
+    }
+}
+
+impl<'q, 'd> Front<'q, 'd> {
+    pub(crate) fn target(&self) -> stream::Target {
+        self.source.target()
+    }
+
+    pub(crate) fn retained(&self) -> hold::Charge {
+        self.source.retained()
+    }
+
+    pub(crate) const fn completion(&self) -> Completion {
+        self.source.completion()
+    }
+
+    fn into_owning(self) -> Source<'q, 'd, true> {
         match self.source {
-            Source::Queued(front) => front.remove(),
-            Source::DecoderFeedback { write, wire } => {
+            Source::Queued(front) => {
+                let charge = front.get().charge();
+                let source = Source::Queued(front.unlink());
+                self.budget.release(self.class, charge);
+                source
+            }
+            Source::DecoderFeedback {
+                bytes,
+                target,
+                wire,
+            } => {
+                self.budget.release(
+                    budget::WriteClass::Critical,
+                    output::WriteCharge::new(bytes.len(), 0),
+                );
                 wire.clear();
-                write
+                Source::DecoderFeedback {
+                    bytes,
+                    target,
+                    wire,
+                }
             }
         }
     }
 
     pub(crate) fn into_output(self) -> output::Write<'d> {
-        self.into_record().into_output()
+        match self.into_owning() {
+            Source::Queued(front) => front.remove(),
+            Source::DecoderFeedback { bytes, target, .. } => {
+                output::Write::single(target, output::WritePrefix::Inline(bytes), Boundary::More)
+            }
+        }
     }
 }
 
@@ -233,11 +267,8 @@ impl<'d, S, B> Queues<'d, S, B> {
             let bytes = wire.bytes();
             return Some(Front {
                 source: Source::DecoderFeedback {
-                    write: plan::Record::single(
-                        target,
-                        output::WritePrefix::Inline(bytes),
-                        Boundary::More,
-                    ),
+                    bytes,
+                    target,
                     wire,
                 },
                 class: budget::WriteClass::Critical,
@@ -295,13 +326,64 @@ impl<'d, S, B> Queues<'d, S, B> {
 
 const _: () = assert!(core::mem::size_of::<Completion>() == 1);
 
-// SAFETY: the original batch stays owned and unchanged until admission consumes it.
-unsafe impl<'d> send::raw::Batch<resident::Shared<'d>> for Front<'_, 'd> {
-    fn demand(&self) -> Result<send::Demand, send::Overflow> {
-        self.record().demand()
-    }
+mod raw {
+    use super::*;
+    use o3::{
+        buffer::storage::inline,
+        depot::{arena::linked::slots, capacity},
+        mem::slot,
+    };
+    use std::{
+        convert::Infallible,
+        mem::{ManuallyDrop, MaybeUninit},
+        ptr,
+    };
 
-    fn into_parts(self) -> send::Parts<resident::Shared<'d>> {
-        self.into_record().into_parts()
+    // SAFETY: the private Plan or inline owner proves these exact counts.
+    // The original source remains unchanged through admission and publication.
+    unsafe impl<'q, 'd> send::raw::Batch<'d> for Front<'q, 'd> {
+        type Admitted = Source<'q, 'd, true>;
+        type Error = Infallible;
+
+        fn demand(&self) -> Result<(usize, usize, usize, capacity::Count), Infallible> {
+            match &self.source {
+                Source::Queued(front) => Ok(front.get().demand()),
+                Source::DecoderFeedback { bytes, .. } => {
+                    <inline::Bytes as send::raw::Batch<'d>>::demand(bytes)
+                }
+            }
+        }
+
+        fn admit(self) -> Self::Admitted {
+            self.into_owning()
+        }
+
+        unsafe fn publish(
+            owner: Self::Admitted,
+            nodes: slots::Reserve<send::Buffer<'d>, slots::Bound<'_, send::Buffer<'d>>>,
+        ) -> send::Boundary {
+            match owner {
+                Source::Queued(front) => {
+                    let mut front = ManuallyDrop::new(front);
+                    let boundary = {
+                        // SAFETY: this owning front retains the initialized Write.
+                        // The original value's fields are consumed exactly once below.
+                        let value = unsafe {
+                            slot::Vacant::new(
+                                &mut *ptr::from_mut(front.get_mut())
+                                    .cast::<MaybeUninit<output::Write<'d>>>(),
+                            )
+                            .assume_init()
+                        };
+                        unsafe { output::Write::publish(value, nodes) }
+                    };
+                    ManuallyDrop::into_inner(front).forget();
+                    boundary
+                }
+                Source::DecoderFeedback { bytes, .. } => unsafe {
+                    <inline::Bytes as send::raw::Batch<'d>>::publish(bytes, nodes)
+                },
+            }
+        }
     }
 }

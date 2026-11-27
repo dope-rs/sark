@@ -1,4 +1,3 @@
-use o3::buffer;
 use prost::bytes::Buf as _;
 use sark_grpc::{Codec, Status, encode, message};
 
@@ -6,7 +5,7 @@ use sark_grpc::{Codec, Status, encode, message};
 pub struct Bytes;
 
 impl Bytes {
-    fn read<C: buffer::raw::Segment>(input: message::View<'_, C>) -> Vec<u8> {
+    fn read(input: &message::Frame<'_>) -> Vec<u8> {
         let mut cursor = input.cursor();
         let mut bytes = Vec::with_capacity(cursor.remaining());
         while cursor.remaining() != 0 {
@@ -21,11 +20,8 @@ impl Bytes {
 
 impl Codec for Bytes {
     type Encode = Vec<u8>;
-    type Decode<'a, C: buffer::raw::Segment>
-        = Vec<u8>
-    where
-        C: 'a;
-    type Owned<C: buffer::raw::Segment> = Vec<u8>;
+    type Decode<'a, 'd> = Vec<u8> where 'd: 'a;
+    type Owned<'d> = Vec<u8>;
 
     fn encode<S: encode::Sink>(
         &mut self,
@@ -35,18 +31,18 @@ impl Codec for Bytes {
         sink.try_slices([message.as_slice()])
     }
 
-    fn decode<'a, C: buffer::raw::Segment + 'a>(
+    fn decode<'a, 'd: 'a>(
         &mut self,
-        input: message::View<'a, C>,
-    ) -> Result<Self::Decode<'a, C>, Status> {
+        input: &'a message::Frame<'d>,
+    ) -> Result<Self::Decode<'a, 'd>, Status> {
         Ok(Self::read(input))
     }
 
-    fn decode_frame<C: buffer::raw::Segment>(
+    fn decode_frame<'d>(
         &mut self,
-        frame: message::Frame<C>,
-    ) -> Result<Self::Owned<C>, Status> {
-        Ok(Self::read(frame.view()))
+        frame: message::Frame<'d>,
+    ) -> Result<Self::Owned<'d>, Status> {
+        Ok(Self::read(&frame))
     }
 }
 

@@ -127,7 +127,9 @@ fn mismatch(actual: &[u8], want: &[u8]) -> Option<(usize, Option<u8>, Option<u8>
 const _: () = assert!(core::mem::size_of::<Admission>() <= 48);
 
 impl sark_http::h1::head::Admission for Admission {
-    type Input<'a> = &'a sark_http::h1::head::line::Request<'a>;
+    type Input<'a> = &'a sark_http::h1::head::line::Request<
+        'a, &'a sark_http::h1::head::line::Parts,
+    >;
     type Admitted = ([u8; 28], Option<Span>, Option<Span>);
     type Error = Error;
 

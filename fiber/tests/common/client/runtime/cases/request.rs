@@ -2,7 +2,7 @@ use std::{convert::Infallible, net::SocketAddr};
 
 use dope::{
     core::driver::schedule::clock, manifold::client::attempt::queue::mailbox,
-    runtime::executor::drive,
+    core::executor::drive,
 };
 use dope_fiber::{BlockOn as _, task::time::sleep};
 use o3::alloc;
@@ -14,7 +14,7 @@ use sark_client::{self as client, config, dynamic::channel};
 use sark_http::method::Method;
 
 use crate::common::client::{
-    assert_shutdown,
+    Shutdown,
     runtime::{self, WaitError, cases::Flavor, origins, pools},
 };
 
@@ -108,7 +108,7 @@ impl<'a> Request<'a> {
                             .map_err(Failure::widen);
                         Ok::<R, Step>(check(outcome))
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     terminal,
                 )
                 .map_err(Error::Fixed)?
@@ -125,7 +125,7 @@ impl<'a> Request<'a> {
                             .map_err(Step::Drive)?;
                         Ok::<R, Step>(check(outcome))
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     terminal,
                 )
                 .map_err(Error::Dynamic)?
@@ -168,7 +168,7 @@ impl<'a> Request<'a> {
                             .map_err(Failure::widen);
                         Ok::<R, Step>(check(outcome))
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     terminal,
                 )
                 .map_err(Error::Fixed)?
@@ -187,7 +187,7 @@ impl<'a> Request<'a> {
                             .map_err(Step::Drive)?;
                         Ok::<R, Step>(check(outcome))
                     },
-                    assert_shutdown,
+                    &mut Shutdown,
                     terminal,
                 )
                 .map_err(Error::Dynamic)?

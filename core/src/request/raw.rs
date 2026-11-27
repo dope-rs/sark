@@ -1,6 +1,6 @@
 use std::ops;
 
-use o3::buffer::{bytes::scope, resident, segments::Shape, storage};
+use o3::buffer::{bytes::scope, storage};
 use sark_http::{
     field::metadata::{packed, section::storage::{Bytes, Scope}},
     request,
@@ -360,7 +360,7 @@ impl<F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Head<storage::Shared, 
 }
 
 impl<'d, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Parts<'d, F>, R> {
-    pub fn with_body(self, body: body::Body<Shape<resident::Shared<'d>>>) -> Parsed<Retained<'d, F>, R> {
+    pub fn with_body(self, body: body::Body<'d>) -> Parsed<Retained<'d, F>, R> {
         Parsed {
             owner: Retained {
                 parts: self.owner,
@@ -373,7 +373,7 @@ impl<'d, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Parts<'d, F>, R> {
 }
 
 impl<'d, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Retained<'d, F>, R> {
-    pub fn into_parts(self) -> (Parsed<Parts<'d, F>, R>, body::Body<Shape<resident::Shared<'d>>>) {
+    pub fn into_parts(self) -> (Parsed<Parts<'d, F>, R>, body::Body<'d>) {
         let (parts, body) = self.owner.into_parts();
         (
             Parsed {

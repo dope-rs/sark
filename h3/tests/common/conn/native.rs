@@ -1,4 +1,4 @@
-use dope::{core::driver::schedule::clock, runtime::control};
+use dope::{core::driver::schedule::clock, core::control};
 use dope_quic::{
     conn::{id, stream::resident::Key},
     errors::Code,

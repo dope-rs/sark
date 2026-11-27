@@ -3,16 +3,15 @@ use core::task::Poll;
 use o3::{
     buffer,
     buffer::storage,
-    depot::{arena::linked::slots, capacity},
+    depot::{arena::linked::slots, capacity, raw::Project as _},
 };
-use sark_core::{manifold, manifold::schedule};
+use sark_core::manifold::{self, schedule};
 
 use crate::{
     Reason, details, message, metadata,
     server::{
         call::credits,
         egress::{self, pending},
-        service::reply::{Write, proof::Proof},
     },
 };
 
@@ -49,12 +48,6 @@ impl<const N: usize> Source<'_, N> {
     }
 }
 
-struct Message<'a> {
-    payload: storage::Shared,
-    slot: slots::Vacant<storage::Shared, slots::Bound<'a, storage::Shared>>,
-    credit: credits::Update<'a>,
-}
-
 enum Output<'a> {
     Exhausted,
     Ready {
@@ -69,8 +62,10 @@ enum Position<'a> {
     Complete(&'a mut pending::Pending),
 }
 
-pub(in crate::server) struct Draft<'a, K: manifold::raw::Key> {
-    key: K,
+pub struct Response<'a> {
+    metadata: metadata::Metadata,
+    trailers: metadata::Metadata,
+    status: Result<Option<crate::Status>, crate::Status>,
     position: Position<'a>,
     output: Output<'a>,
     message_limit: capacity::Count,
@@ -78,43 +73,33 @@ pub(in crate::server) struct Draft<'a, K: manifold::raw::Key> {
     ready: bool,
 }
 
-pub(in crate::server) struct Prepared<'a, K: manifold::raw::Key> {
-    key: K,
-    change: Change<'a>,
-    message: Option<Message<'a>>,
-    work: Option<schedule::WorkClass>,
-}
-
-enum Change<'a> {
-    None,
-    Open {
-        slot: &'a mut Option<pending::Pending>,
-        pending: pending::Pending,
-    },
-    Trailer {
-        pending: &'a mut pending::Pending,
-        trailer: pending::Trailer,
-    },
-}
-
 #[repr(u8)]
-pub(in crate::server) enum Lifecycle {
+pub enum Lifecycle {
     Keep,
     Open,
 }
 
-pub(in crate::server) enum PushError {
+enum PushError {
     Full,
     Credit(details::Credit),
     Status(crate::Status),
 }
 
-impl<'a, K: manifold::raw::Key> Draft<'a, K> {
-    pub(in crate::server) fn try_new(
+struct Encode<'a, 'store>(&'a mut Response<'store>);
+
+impl<'a> Response<'a> {
+    /// # Safety
+    /// Key is live or reserved in this connection's unchanged output row extent.
+    pub(in crate::server) unsafe fn new<'s, const COMPLETE: bool, K: manifold::raw::Key>(
+        mut place: o3::mem::slot::Vacant<'s, Self>,
         store: &'a mut egress::Store,
         key: K,
-    ) -> Result<Self, crate::Status> {
-        let lane = store.lanes.try_bind_mut(key.slot())?;
+    ) -> o3::mem::slot::Occupied<'s, Self>
+    where
+        'a: 's,
+    {
+        // SAFETY: the caller retains this store's admitted row index.
+        let lane = unsafe { (&mut store.lanes).project(key.slot()) };
         let ready = !lane.is_empty();
         let (slot, state) = lane.reserve();
         let position = match &mut state.pending {
@@ -125,27 +110,126 @@ impl<'a, K: manifold::raw::Key> Draft<'a, K> {
                     Position::Open(pending)
                 }
             }
-            vacant @ None if !ready => Position::Vacant(vacant),
-            None => return Err(Self::invalid(Reason::IngressAccounting)),
+            vacant @ None => Position::Vacant(vacant),
         };
-        Ok(Self {
-            key,
-            position,
-            output: match slot {
-                None => Output::Exhausted,
-                Some(slot) => Output::Ready {
-                    slot,
-                    staged: credits::Staged::new(&mut store.credits, &mut state.charge),
-                },
+        let output = match slot {
+            None => Output::Exhausted,
+            Some(slot) => Output::Ready {
+                slot,
+                staged: credits::Staged::new(&mut store.credits, &mut state.charge),
             },
-            message_limit: store.message_limit,
-            wire_limit: store.wire_limit,
-            ready,
-        })
+        };
+        let target = place.get_mut().as_mut_ptr();
+        // SAFETY: the original vacancy owns this aligned Self destination.
+        unsafe {
+            std::ptr::addr_of_mut!((*target).metadata).write(metadata::Metadata::new());
+            std::ptr::addr_of_mut!((*target).trailers).write(metadata::Metadata::new());
+            std::ptr::addr_of_mut!((*target).status).write(Ok(if COMPLETE {
+                Some(crate::Status::ok())
+            } else {
+                None
+            }));
+            std::ptr::addr_of_mut!((*target).position).write(position);
+            std::ptr::addr_of_mut!((*target).output).write(output);
+            std::ptr::addr_of_mut!((*target).message_limit).write(store.message_limit);
+            std::ptr::addr_of_mut!((*target).wire_limit).write(store.wire_limit);
+            std::ptr::addr_of_mut!((*target).ready).write(ready);
+            place.assume_init()
+        }
     }
 
     fn invalid(reason: Reason) -> crate::Status {
         crate::Status::new(crate::Code::Internal, reason)
+    }
+
+    pub fn metadata_mut(&mut self) -> &mut metadata::Metadata {
+        &mut self.metadata
+    }
+
+    pub fn trailers_mut(&mut self) -> &mut metadata::Metadata {
+        &mut self.trailers
+    }
+
+    pub fn finish_with(&mut self, status: crate::Status) {
+        if let Ok(current) = &mut self.status {
+            *current = Some(status);
+        }
+    }
+
+    pub fn finish_empty(&mut self, status: crate::Status) {
+        self.finish_with(if status.code() == crate::Code::Ok {
+            crate::Status::new(crate::Code::Internal, crate::Reason::UnaryResponse)
+        } else {
+            status
+        });
+    }
+
+    pub fn is_finished(&self) -> bool {
+        !matches!(self.status, Ok(None))
+    }
+
+    pub(in crate::server) fn is_failed(&self) -> bool {
+        self.status.is_err()
+    }
+
+    fn fail(&mut self, status: crate::Status) {
+        self.clear();
+        self.status = Err(status);
+    }
+
+    pub fn push_message(&mut self, payload: Vec<u8>) {
+        if self.status.is_ok()
+            && let Err(error) = self.push_with(Source::<0>::Vector(payload))
+        {
+            self.fail(error.into_status());
+        }
+    }
+
+    pub fn push(&mut self, payload: storage::Shared) {
+        if self.status.is_ok()
+            && let Err(error) = self.push_with(Source::<0>::Retained(payload))
+        {
+            self.fail(error.into_status());
+        }
+    }
+
+    pub fn push_encoded<C: crate::Codec>(&mut self, codec: &mut C, message: &C::Encode) {
+        if self.status.is_ok()
+            && let Err(error) = self.encode(codec, message)
+        {
+            self.fail(error.into_status());
+        }
+    }
+
+    pub fn try_encode<C: crate::Codec>(
+        &mut self,
+        codec: &mut C,
+        message: &C::Encode,
+    ) -> Result<Poll<()>, crate::Status> {
+        if self.status.is_err() {
+            return Err(Self::invalid(Reason::ReplyFailed));
+        }
+        match self.encode(codec, message) {
+            Ok(()) => Ok(Poll::Ready(())),
+            Err(PushError::Full | PushError::Credit(details::Credit::Limit { .. })) => {
+                Ok(Poll::Pending)
+            }
+            Err(error) => Err(error.into_status()),
+        }
+    }
+
+    fn encode<C: crate::Codec>(
+        &mut self,
+        codec: &mut C,
+        item: &C::Encode,
+    ) -> Result<(), PushError> {
+        let empty = self.is_empty();
+        codec.encode(item, Encode(self)).map_err(|status| {
+            if empty {
+                self.clear();
+            }
+            PushError::Status(status)
+        })?
     }
 
     fn framed_len(
@@ -165,25 +249,7 @@ impl<'a, K: manifold::raw::Key> Draft<'a, K> {
         Ok(len + message::HEADER_LEN)
     }
 
-    pub(in crate::server) fn push(&mut self, payload: storage::Shared) -> Result<(), PushError> {
-        self.push_with(Source::<0>::Retained(payload))
-    }
-
-    pub(in crate::server) fn push_encoded<C: crate::Codec>(
-        &mut self,
-        codec: &mut C,
-        item: &C::Encode,
-    ) -> Result<(), PushError> {
-        let empty = self.is_empty();
-        codec.encode(item, &mut *self).map_err(|status| {
-            if empty {
-                self.clear();
-            }
-            PushError::Status(status)
-        })?
-    }
-
-    fn push_with<const N: usize>(&mut self, source: Source<'_, N>) -> Result<(), PushError> {
+    fn reserve(&mut self, len: usize) -> Result<credits::Admission<'_>, PushError> {
         let Self {
             output,
             position,
@@ -200,7 +266,7 @@ impl<'a, K: manifold::raw::Key> Draft<'a, K> {
                 Some(staged)
             }
         };
-        let bytes = Self::framed_len(position, *limit, source.len())?;
+        let bytes = Self::framed_len(position, *limit, len)?;
         if bytes > *wire {
             return Err(PushError::Status(crate::Status::credit(
                 Reason::PendingResponseCapacity,
@@ -211,166 +277,45 @@ impl<'a, K: manifold::raw::Key> Draft<'a, K> {
                 },
             )));
         }
-        let admit = staged
+        staged
             .ok_or(PushError::Full)?
             .try_grow(bytes, *wire, *wire)
-            .map_err(PushError::Credit)?;
+            .map_err(PushError::Credit)
+    }
+
+    fn push_with<const N: usize>(&mut self, source: Source<'_, N>) -> Result<(), PushError> {
+        let admit = self.reserve(source.len())?;
         let payload = source.try_build().map_err(PushError::Status)?;
         admit.write(payload);
         Ok(())
     }
 
-    pub(in crate::server) fn prepare(
-        self,
-        metadata: metadata::Metadata,
-        trailers: metadata::Metadata,
-        status: Option<crate::Status>,
-        life: Lifecycle,
-    ) -> Result<Prepared<'a, K>, crate::Status> {
-        let Self {
-            key,
-            position,
-            output,
-            ready,
-            ..
-        } = self;
-        if status.is_none() && !trailers.is_empty() {
-            return Err(Self::invalid(Reason::TrailingMetadata));
-        }
-        let trailer = status
-            .map(|status| pending::Trailer::new(status, trailers))
-            .transpose()?;
-        let message = match output {
-            Output::Exhausted => None,
-            Output::Ready { slot, staged } => staged.finish().map(|(payload, credit)| Message {
-                payload,
-                slot,
-                credit,
-            }),
-        };
-        let altered = message.is_some()
-            || trailer.is_some()
-            || matches!(life, Lifecycle::Open)
-            || !metadata.is_empty();
-        let (change, work) = match position {
-            Position::Vacant(slot) if altered => {
-                let mut pending = pending::Pending::new(metadata);
-                pending.trailer = trailer;
-                (
-                    Change::Open { slot, pending },
-                    Some(schedule::WorkClass::Control),
-                )
-            }
-            Position::Vacant(_) => (Change::None, None),
-            Position::Complete(_) if altered => return Err(Self::invalid(Reason::OutputComplete)),
-            Position::Complete(pending) => (Change::None, pending.work(ready)),
-            Position::Open(pending) => {
-                if !metadata.is_empty() {
-                    return Err(Self::invalid(Reason::MetadataCommitted));
-                }
-                let work = pending.work(ready).or_else(|| {
-                    if message.is_some() {
-                        Some(schedule::WorkClass::Data)
-                    } else if trailer.is_some() {
-                        Some(schedule::WorkClass::Control)
-                    } else {
-                        None
-                    }
-                });
-                let change = match trailer {
-                    Some(trailer) => Change::Trailer { pending, trailer },
-                    None => Change::None,
-                };
-                (change, work)
-            }
-        };
-        Ok(Prepared {
-            key,
-            change,
-            message,
-            work,
-        })
-    }
-}
-
-impl<K: manifold::raw::Key> crate::encode::Sink for &mut Draft<'_, K> {
-    type Output = Result<(), PushError>;
-
-    fn try_write<const N: usize>(
-        self,
-        source: Option<buffer::raw::Slices<'_, N>>,
-    ) -> Result<Self::Output, crate::Status> {
-        Ok(self.push_with(Source::Slices(source)))
-    }
-}
-
-impl<K: manifold::raw::Key> Prepared<'_, K> {
-    pub(super) fn key(&self) -> K {
-        self.key
-    }
-    pub(in crate::server) fn work(&self) -> Option<schedule::WorkClass> {
-        self.work
-    }
-    pub(in crate::server) fn apply(self) {
-        match self.change {
-            Change::None => {}
-            Change::Open { slot, pending } => {
-                *slot = Some(pending);
-            }
-            Change::Trailer { pending, trailer } => pending.trailer = Some(trailer),
-        }
-        if let Some(Message {
-            payload,
-            slot,
-            credit,
-        }) = self.message
-        {
-            slot.append(payload);
-            credit.commit();
-        }
-    }
-}
-
-impl<K: manifold::raw::Key> Proof for Draft<'_, K> {}
-
-impl<'a, K: manifold::raw::Key> Write for Draft<'a, K> {
-    fn push_message(&mut self, payload: Vec<u8>) -> Result<(), crate::Status> {
-        self.push_with(Source::<0>::Vector(payload))
-            .map_err(PushError::into_status)
+    fn push_prost<M: prost::Message>(&mut self, message: &M) -> Result<(), PushError> {
+        let len = crate::encode::length(message).map_err(PushError::Status)?;
+        let admit = self.reserve(len as usize)?;
+        let payload = crate::encode::owned(message, len).map_err(PushError::Status)?;
+        admit.write(payload);
+        Ok(())
     }
 
-    fn push(&mut self, payload: storage::Shared) -> Result<(), crate::Status> {
-        Draft::push(self, payload).map_err(PushError::into_status)
-    }
-    fn encode<C: crate::Codec>(
-        &mut self,
-        codec: &mut C,
-        message: &C::Encode,
-    ) -> Result<(), crate::Status> {
-        Draft::push_encoded(self, codec, message).map_err(PushError::into_status)
-    }
-    fn try_encode<C: crate::Codec>(
-        &mut self,
-        codec: &mut C,
-        message: &C::Encode,
-    ) -> Result<Poll<()>, crate::Status> {
-        match Draft::push_encoded(self, codec, message) {
-            Ok(()) => Ok(Poll::Ready(())),
-            Err(PushError::Full | PushError::Credit(details::Credit::Limit { .. })) => {
-                Ok(Poll::Pending)
-            }
-            Err(error) => Err(error.into_status()),
-        }
-    }
     fn clear(&mut self) {
         if let Output::Ready { staged, .. } = &mut self.output {
             staged.clear();
         }
     }
-    fn len(&self) -> usize {
+
+    pub fn len(&self) -> usize {
         usize::from(matches!(&self.output, Output::Ready { staged, .. } if !staged.is_empty()))
     }
-    fn poll_ready(&self) -> Result<Poll<()>, crate::Status> {
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn poll_ready(&self) -> Result<Poll<()>, crate::Status> {
+        if self.status.is_err() {
+            return Err(Self::invalid(Reason::ReplyFailed));
+        }
         if !self.is_empty() {
             return Err(Self::invalid(Reason::ResponsePerTurn));
         }
@@ -385,6 +330,96 @@ impl<'a, K: manifold::raw::Key> Write for Draft<'a, K> {
                 }
             }
         }
+    }
+
+    pub(in crate::server) fn commit(
+        place: o3::mem::slot::Occupied<'_, Self>,
+        life: Lifecycle,
+    ) -> Result<Option<schedule::WorkClass>, crate::Status> {
+        let mut place = place.into_uninit();
+        let source = place.get_mut().as_mut_ptr();
+        // SAFETY: into_uninit preserves the initialized fields and consumes
+        // the whole-value destructor. Each owned field is moved or dropped once.
+        let metadata = unsafe { std::ptr::addr_of!((*source).metadata).read() };
+        let trailers = unsafe { std::ptr::addr_of!((*source).trailers).read() };
+        let position = unsafe { std::ptr::addr_of!((*source).position).read() };
+        let output = unsafe { std::ptr::addr_of!((*source).output).read() };
+        let ready = unsafe { std::ptr::addr_of!((*source).ready).read() };
+        let open = matches!(life, Lifecycle::Open);
+        // SAFETY: the status field is still initialized and exclusively owned here.
+        let status = match (life, unsafe {
+            &mut *std::ptr::addr_of_mut!((*source).status)
+        }) {
+            (Lifecycle::Open, Err(status)) => return Err(unsafe { std::ptr::read(status) }),
+            (Lifecycle::Open, Ok(status)) => {
+                unsafe { std::ptr::drop_in_place(status) };
+                None
+            }
+            (_, Ok(None)) => None,
+            (_, Ok(Some(status)) | Err(status)) => Some(unsafe { std::ptr::read(status) }),
+        };
+        if status.is_none() && !trailers.is_empty() {
+            return Err(Self::invalid(Reason::TrailingMetadata));
+        }
+        let trailer = status
+            .map(|status| pending::Trailer::new(status, trailers))
+            .transpose()?;
+        let message = match output {
+            Output::Exhausted => None,
+            Output::Ready { slot, staged } => staged
+                .finish()
+                .map(|(payload, credit)| (slot, payload, credit)),
+        };
+        let altered = message.is_some() || trailer.is_some() || open || !metadata.is_empty();
+        let work = match position {
+            Position::Vacant(slot) if altered => {
+                let mut pending = pending::Pending::new(metadata);
+                pending.trailer = trailer;
+                *slot = Some(pending);
+                Some(schedule::WorkClass::Control)
+            }
+            Position::Vacant(_) => None,
+            Position::Complete(_) if altered => return Err(Self::invalid(Reason::OutputComplete)),
+            Position::Complete(pending) => pending.work(ready),
+            Position::Open(pending) => {
+                if !metadata.is_empty() {
+                    return Err(Self::invalid(Reason::MetadataCommitted));
+                }
+                let work = pending.work(ready).or_else(|| {
+                    if message.is_some() {
+                        Some(schedule::WorkClass::Data)
+                    } else if trailer.is_some() {
+                        Some(schedule::WorkClass::Control)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(trailer) = trailer {
+                    pending.trailer = Some(trailer);
+                }
+                work
+            }
+        };
+        if let Some((slot, payload, credit)) = message {
+            slot.append(payload);
+            credit.commit();
+        }
+        Ok(work)
+    }
+}
+
+impl crate::encode::Sink for Encode<'_, '_> {
+    type Output = Result<(), PushError>;
+
+    fn try_write<const N: usize>(
+        self,
+        source: Option<buffer::raw::Slices<'_, N>>,
+    ) -> Result<Self::Output, crate::Status> {
+        Ok(self.0.push_with(Source::Slices(source)))
+    }
+
+    fn try_prost<M: prost::Message>(self, message: &M) -> Result<Self::Output, crate::Status> {
+        Ok(self.0.push_prost(message))
     }
 }
 

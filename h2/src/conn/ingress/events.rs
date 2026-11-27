@@ -1,7 +1,6 @@
 use std::num::NonZero;
 
-use o3::{alloc, buffer::storage, depot::queue::ring};
-use sark_core::life::session;
+use o3::{alloc, depot::queue::ring};
 
 use crate::{
     conn::{self, event},
@@ -9,22 +8,22 @@ use crate::{
     stream,
 };
 
-type Queue<S, B, C, E> = ring::Fifo<event::Event<S, B, C, E>>;
-pub(crate) type Vacant<'a, S, B, C, E> = ring::Vacant<'a, Queue<S, B, C, E>>;
+type Queue<'d, S, B, E> = ring::Fifo<event::Event<'d, S, B, E>>;
+pub(crate) type Vacant<'a, 'd, S, B, E> = ring::Vacant<'a, Queue<'d, S, B, E>>;
 
 pub(crate) struct Events<
+    'd,
     S,
     B,
-    C: session::Storage = storage::Shared,
     E: event::Evidence = event::Retirement,
 > {
-    pub(in crate::conn) queue: Queue<S, B, C, E>,
+    pub(in crate::conn) queue: Queue<'d, S, B, E>,
 }
 
-impl<S, B, C: session::Storage, E: event::Evidence> Events<S, B, C, E> {
+impl<'d, S, B, E: event::Evidence> Events<'d, S, B, E> {
     pub(crate) fn try_new(
         capacity: NonZero<u32>,
-        first: Option<event::Event<S, B, C, E>>,
+        first: Option<event::Event<'d, S, B, E>>,
     ) -> Result<Self, alloc::Error> {
         let queue = ring::Fifo::try_with(capacity, first)?;
         Ok(Self { queue })
@@ -54,12 +53,12 @@ impl<S, B, C: session::Storage, E: event::Evidence> Events<S, B, C, E> {
         }
     }
 
-    pub(crate) fn push(&mut self, event: event::Event<S, B, C, E>) -> Result<(), conn::Error> {
+    pub(crate) fn push(&mut self, event: event::Event<'d, S, B, E>) -> Result<(), conn::Error> {
         self.vacant()?.push_back(event);
         Ok(())
     }
 
-    pub(crate) fn vacant(&mut self) -> Result<Vacant<'_, S, B, C, E>, conn::Error> {
+    pub(crate) fn vacant(&mut self) -> Result<Vacant<'_, 'd, S, B, E>, conn::Error> {
         let full = self.full();
         self.queue.vacant().ok_or(full)
     }
@@ -81,13 +80,13 @@ impl<S, B, C: session::Storage, E: event::Evidence> Events<S, B, C, E> {
 }
 
 /// An admitted terminal notification retained until stream cleanup commits.
-pub(crate) struct Reset<'a, S, B, C: session::Storage, E: event::Evidence> {
-    vacant: Vacant<'a, S, B, C, E>,
+pub(crate) struct Reset<'a, 'd, S, B, E: event::Evidence> {
+    vacant: Vacant<'a, 'd, S, B, E>,
     validation: Option<event::Rejected>,
 }
 
-impl<'a, S, B, C: session::Storage, E: event::Evidence> Reset<'a, S, B, C, E> {
-    pub(crate) fn new(vacant: Vacant<'a, S, B, C, E>, check: Option<event::Rejected>) -> Self {
+impl<'a, 'd, S, B, E: event::Evidence> Reset<'a, 'd, S, B, E> {
+    pub(crate) fn new(vacant: Vacant<'a, 'd, S, B, E>, check: Option<event::Rejected>) -> Self {
         Self {
             vacant,
             validation: check,

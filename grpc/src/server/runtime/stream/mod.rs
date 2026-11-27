@@ -1,322 +1,214 @@
 //! Streaming tasks over one exact driver-domain scheduler.
-use dope::{
-    core::driver::{self, route::KeyTag, schedule::app::Work},
-    manifold::network::listener::conn::Id,
-};
-use dope_fiber::task::storage::set;
-use o3::buffer::resident;
-use runtime::{
-    executor, policy,
-    schedule::{self, start, wake},
-    state::active,
-};
-use sark_core::manifold::server::drain::Progress;
-use sark_h2::server::app;
-use stream::Route as _;
-
 use crate::{
-    message, metadata,
+    message,
     protocol::request,
     server::{
-        call::{Handler, Opened},
-        runtime,
+        runtime::{
+            executor, run,
+            state::{self, active},
+        },
         service::{
             self,
-            reply::{Reply, Write},
-            task::stream::{self, exchange},
+            handler::{OutputState, Production},
+            task::stream::{self, Handler, Route as _},
             timers,
         },
     },
 };
+use dope::{core::driver::route::KeyTag, manifold::network::listener::conn::Id};
+use dope_fiber::{context::wake::RootWaker, task::storage::set};
+use sark_h2::server::app;
+use std::convert::Infallible;
 
 mod domain;
-
-/// Route domain for streaming server tasks.
 pub use domain::Domain;
 
-type Fiber<'life, 'd, H> = stream::Fiber<
+type Fiber<'r, 'life, 'd, H> = stream::Fiber<
+    'r,
     'd,
-    <H as stream::Handler>::Task<'life, 'd>,
-    <H as stream::Handler>::Request<'d>,
-    <H as stream::Handler>::Response,
-    <H as stream::Handler>::Codec,
+    <H as Handler>::Task<'life, 'd>,
+    <H as Handler>::Request<'d>,
+    <H as Handler>::Response,
+    <H as Handler>::Codec,
 >;
+type Call<'s, 'd> = Option<set::Id<'s, 'd, Domain>>;
 
-/// Fixed-capacity streaming execution over one exact driver-domain scheduler.
-pub struct Policy<'brand, 's, 'r, 'life, 'd: 'life, H>
-where
-    H: stream::Handler + 'life,
-{
-    tasks: executor::Tasks<'brand, 's, 'd, Domain, Fiber<'life, 'd, H>, active::Entry<'r>>,
+pub struct Work<'brand, 's, 'r, 'life, 'd: 'life, H: Handler + 'life> {
+    tasks: executor::Tasks<'brand, 's, 'd, Domain, Fiber<'r, 'life, 'd, H>>,
     user: &'life H,
 }
 
-impl<'brand, 's, 'r, 'life, 'd: 'life, H> Policy<'brand, 's, 'r, 'life, 'd, H>
-where
-    H: stream::Handler + 'life,
-{
+impl<'brand, 's, 'r, 'life, 'd: 'life, H: Handler + 'life> Work<'brand, 's, 'r, 'life, 'd, H> {
     pub(in crate::server) const fn new(
         user: &'life H,
-        tasks: executor::Tasks<'brand, 's, 'd, Domain, Fiber<'life, 'd, H>, active::Entry<'r>>,
+        tasks: executor::Tasks<'brand, 's, 'd, Domain, Fiber<'r, 'life, 'd, H>>,
     ) -> Self {
         Self { tasks, user }
     }
-
-    fn signal(entry: active::Entry<'r>, events: exchange::Events) {
-        match events {
-            exchange::Events::None => {}
-            exchange::Events::Input => entry.app(),
-            exchange::Events::Output => entry.output(),
-            exchange::Events::Both => {
-                entry.app();
-                entry.output();
-            }
-        }
-    }
 }
 
-impl<'brand, 's, 'r, 'life, 'd: 'life, H> policy::Dispatch<'d, Id<'d, KeyTag<0>>>
-    for Policy<'brand, 's, 'r, 'life, 'd, H>
-where
-    H: stream::Handler + 'life,
+impl<'brand, 's, 'r, 'life, 'd: 'life, H: Handler + 'life> run::Business<'r, 'd, Id<'d, KeyTag<0>>>
+    for Work<'brand, 's, 'r, 'life, 'd, H>
 {
-    type Call = ();
-    type State = Option<set::Id<'brand, 'd, Domain>>;
-    type Storage<T> = T;
-    type Target = active::Entry<'r>;
+    type Call = Call<'brand, 'd>;
     type Timer = timers::Off;
-    type Completion = std::convert::Infallible;
-
-    const TASKS: bool = true;
+    type Storage = state::Store<'r, 'd, Self::Call, Self::Timer>;
+    type Request = Production;
+    type Completion = Infallible;
     const BUFFERED: bool = false;
+    const TASKS: bool = true;
+    const COMPLETION: Option<Infallible> = None;
 
-    fn completion() -> Option<Self::Completion> { None }
-
-    fn publish<W: Write>(
+    fn start(
         &mut self,
-        permission: Self::Completion,
-        _: Id<'d, KeyTag<0>>,
-        _: active::Entry<'r>,
-        _: &mut Handler<(), Self::State>,
-        _: &mut service::Response<'_, W>,
-    ) -> service::handler::RequestState {
-        match permission {}
-    }
-
-    fn start<W: Write>(
-        &mut self,
-        turn: &mut app::Turn<'_, '_, '_, 'd, Id<'d, KeyTag<0>>>,
-        target: active::Entry<'r>,
-        stream: &mut service::Stream,
+        turn: &mut app::Turn<'_, '_, 'd, Id<'d, KeyTag<0>>>,
         head: request::Head,
-        reply: &mut Reply<'_, W>,
-    ) -> Opened<Handler<(), Self::State>> {
+        mut start: run::Start<'_, 'r, '_, 'd, Self::Call>,
+    ) {
+        let entry = start.entry();
         let owner = turn.owner();
         let parent = turn.wake();
         let work = turn.work();
         let driver = turn.driver();
         let input = stream::Request {
-            stream_id: stream.stream_id(),
+            stream_id: entry.key().id(),
             head,
         };
         let (codec, route) = match self.user.codec(&input) {
             Ok(start) => start,
             Err(status) => {
-                reply.finish_with(status);
-                return Opened::live(Handler::new((), None));
+                start.response().finish_with(status);
+                start.finish(None, None, Production::Idle);
+                return;
             }
         };
         let shape = route.shape();
         let timer = driver.driver_ref().timer();
         let call = self.user.stream(input, route);
-        *reply.metadata_mut() = call.metadata;
-        let fiber = stream::Fiber::new(call.task, codec, shape, timer);
-        let task = match executor::start_with(
-            &mut self.tasks,
-            fiber,
-            owner,
-            target,
-            schedule::Context {
-                parent,
-                work,
-                driver,
-            },
-            |entry, fiber, _| Self::signal(entry, fiber.exchange().take_events()),
-        ) {
-            Ok(start::Start::Ready(never)) => match never {},
-            Ok(start::Start::Pending(task)) => task,
+        *start.response().metadata_mut() = call.metadata;
+        let fiber = stream::Fiber::new(call.task, codec, shape, timer, entry);
+        let task = match self.tasks.try_insert(fiber, RootWaker::from(parent), owner) {
+            Ok(task) => task,
             Err(error) => {
-                reply.finish_with(error.into());
-                return Opened::live(Handler::new((), None));
-            }
-        };
-        Opened::producing(Handler::new((), Some(task)))
-    }
-
-    fn message<W: Write>(
-        &mut self,
-        _: Id<'d, KeyTag<0>>,
-        _: active::Entry<'r>,
-        state: &mut Handler<(), Self::State>,
-        _: &mut service::Stream,
-        frame: message::Frame<resident::Shared<'d>>,
-        reply: &mut Reply<'_, W>,
-    ) -> policy::Rearm {
-        let (_, state) = state.split();
-        let Some(task) = state.as_ref() else {
-            reply.finish_with(crate::Status::from_code(crate::Code::Internal));
-            return policy::Rearm::Stop;
-        };
-        let result = self
-            .tasks
-            .access(task, |fiber| fiber.exchange().push(frame));
-        let Some(result) = result else {
-            reply.finish_with(crate::Status::from_code(crate::Code::Internal));
-            return policy::Rearm::Stop;
-        };
-        match result {
-            Ok(()) => {}
-            Err(exchange::PushError::Decode(status)) => {
-                reply.finish_with(status);
-                return policy::Rearm::Stop;
-            }
-            Err(exchange::PushError::Busy) => {
-                reply.finish_with(crate::Status::from_code(crate::Code::Internal));
-                return policy::Rearm::Stop;
-            }
-            Err(exchange::PushError::Cardinality) => {
-                reply.finish_with(crate::Status::from_code(crate::Code::InvalidArgument));
-                return policy::Rearm::Stop;
-            }
-        }
-        if let Err(wake::Error::Inactive) = self.tasks.try_wake(task) {
-            reply.finish_with(crate::Status::from_code(crate::Code::Cancelled));
-        }
-        policy::Rearm::Stop
-    }
-
-    fn trailers<W: Write>(
-        &mut self,
-        _: Id<'d, KeyTag<0>>,
-        _: active::Entry<'r>,
-        state: &mut Handler<(), Self::State>,
-        _: &mut service::Stream,
-        tail: metadata::Decoded,
-        reply: &mut Reply<'_, W>,
-    ) {
-        let (_, state) = state.split();
-        let Some(task) = state.as_ref() else {
-            reply.finish_with(crate::Status::from_code(crate::Code::Internal));
-            return;
-        };
-        let result = self
-            .tasks
-            .access(task, |fiber| fiber.exchange().close(tail));
-        let Some(result) = result else {
-            reply.finish_with(crate::Status::from_code(crate::Code::Internal));
-            return;
-        };
-        match result {
-            Ok(()) => {}
-            Err(exchange::CloseError::Closed | exchange::CloseError::Empty) => {
-                reply.finish_with(crate::Status::from_code(crate::Code::InvalidArgument));
+                start.response().finish_with(error.into());
+                start.finish(None, None, Production::Idle);
                 return;
             }
-        }
-        if let Err(wake::Error::Inactive) = self.tasks.try_wake(task) {
-            reply.finish_with(crate::Status::from_code(crate::Code::Cancelled));
-        }
+        };
+        let _ = self.tasks.poll(owner, work, driver);
+        start.finish(Some(task), None, Production::Ready);
     }
 
-    fn output<W: Write>(
+    fn request(
         &mut self,
-        _: Id<'d, KeyTag<0>>,
+        _: &mut app::Turn<'_, '_, 'd, Id<'d, KeyTag<0>>>,
         _: active::Entry<'r>,
-        state: &mut Handler<(), Self::State>,
-        _: &mut timers::Output<'_, '_, '_, timers::Off>,
-        reply: &mut Reply<'_, W>,
-    ) -> policy::Output {
-        let (_, state) = state.split();
-        let Some(task) = state.as_ref() else {
-            reply.finish_with(crate::Status::from_code(crate::Code::Internal));
-            return policy::Output::Complete;
+        _: &mut Self::Call,
+        input: service::Request<'_, 'd>,
+        reply: &mut service::Response<'_>,
+    ) -> Production {
+        reply.finish_with(crate::Status::from_code(crate::Code::Internal));
+        drop(input);
+        Production::Idle
+    }
+
+    fn frame(
+        &mut self,
+        call: &mut Self::Call,
+        frame: message::Frame<'d>,
+        reply: &mut service::Response<'_>,
+    ) {
+        let access = match call.as_ref() {
+            Some(task) => self.tasks.access(task),
+            None => None,
         };
-        let ready = match reply.poll_ready() {
-            Ok(ready) => ready,
-            Err(status) => {
-                reply.finish_with(status);
-                return policy::Output::Complete;
-            }
-        };
-        let output = self
-            .tasks
-            .access(task, |fiber| fiber.exchange().drive(ready, reply));
-        let Some(output) = output else {
-            reply.finish_with(crate::Status::from_code(crate::Code::Internal));
-            return policy::Output::Complete;
-        };
-        match output {
-            exchange::Output::Produced => match self.tasks.try_wake(task) {
-                Ok(()) => policy::Output::Produced,
-                Err(error) => policy::Output::Wake(error),
+        match access {
+            Some((fiber, wake)) => match fiber.exchange().push(frame) {
+                Ok(()) => wake.wake(),
+                Err(status) => reply.finish_with(status),
             },
-            exchange::Output::Blocked => policy::Output::Blocked,
-            exchange::Output::Pending => policy::Output::Pending,
-            exchange::Output::Excess | exchange::Output::Missing => {
+            None => {
                 reply.finish_with(crate::Status::from_code(crate::Code::Internal));
-                policy::Output::Complete
-            }
-            exchange::Output::Error(status) => {
-                reply.finish_with(status);
-                policy::Output::Complete
-            }
-            exchange::Output::Finish(finish) => {
-                *reply.trailers_mut() = finish.trailers;
-                reply.finish_with(finish.status);
-                policy::Output::Complete
+                drop(frame);
             }
         }
     }
 
-    fn request<W: Write>(
+    fn trailers(
         &mut self,
-        _: &mut app::Turn<'_, '_, '_, 'd, Id<'d, KeyTag<0>>>,
-        _: active::Entry<'r>,
-        _: &mut Handler<(), Self::State>,
-        _: service::Request<'_, resident::Shared<'d>>,
-        output: &mut service::Response<'_, W>,
-    ) -> policy::RequestState {
-        output.finish_with(crate::Status::from_code(crate::Code::Internal));
-        policy::RequestState::Complete
+        call: &mut Self::Call,
+        trailers: crate::metadata::Decoded,
+        reply: &mut service::Response<'_>,
+    ) {
+        let access = match call.as_ref() {
+            Some(task) => self.tasks.access(task),
+            None => None,
+        };
+        match access {
+            Some((fiber, wake)) => match fiber.exchange().close(trailers) {
+                Ok(()) => wake.wake(),
+                Err(status) => reply.finish_with(status),
+            },
+            None => {
+                reply.finish_with(crate::Status::from_code(crate::Code::Internal));
+                drop(trailers);
+            }
+        }
+    }
+
+    fn produce(
+        &mut self,
+        call: &mut Self::Call,
+        _: &mut timers::Output<'_, 'r, 'd, timers::Off>,
+        reply: &mut service::Response<'_>,
+    ) -> OutputState {
+        match call.as_ref() {
+            None => {
+                reply.finish_with(crate::Status::from_code(crate::Code::Internal));
+                OutputState::Complete
+            }
+            Some(task) => match reply.poll_ready() {
+                Err(status) => {
+                    reply.finish_with(status);
+                    OutputState::Complete
+                }
+                Ok(ready) => match self.tasks.access(task) {
+                    None => {
+                        reply.finish_with(crate::Status::from_code(crate::Code::Internal));
+                        OutputState::Complete
+                    }
+                    Some((fiber, wake)) => {
+                        let phase = fiber.exchange().drive(ready, reply);
+                        if matches!(phase, OutputState::Produced) {
+                            wake.wake();
+                        }
+                        phase
+                    }
+                },
+            },
+        }
+    }
+
+    fn completed(&mut self, proof: Infallible, _: &mut Self::Call, _: &mut service::Response<'_>) {
+        match proof {}
+    }
+
+    fn cancel(&mut self, call: &mut Self::Call) {
+        if let Some(task) = call.take() {
+            self.tasks.discard(task);
+        }
     }
 
     fn has_tasks(&self, owner: Id<'d, KeyTag<0>>) -> bool {
         self.tasks.has_work_for(owner)
     }
 
-    fn drive_tasks(
+    fn poll_tasks(
         &mut self,
-        owner: Id<'d, KeyTag<0>>,
-        work: Work<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Progress {
-        executor::drive_with(&mut self.tasks, owner, work, driver, |entry, fiber, _| {
-            Self::signal(entry, fiber.exchange().take_events());
-        })
-    }
-
-    fn wake_tasks(&mut self) {
-        self.tasks.wake_next();
-    }
-
-    fn cancel(
-        &mut self,
-        _: Id<'d, KeyTag<0>>,
-        _: active::Entry<'r>,
-        state: &mut Handler<(), Self::State>,
-    ) {
-        if let Some(task) = state.split().1.take() {
-            self.tasks.discard(task);
-        }
+        turn: &mut app::Turn<'_, '_, 'd, Id<'d, KeyTag<0>>>,
+    ) -> run::drain::Progress {
+        let owner = turn.owner();
+        let work = turn.work();
+        executor::drive(&mut self.tasks, owner, work, turn.driver())
     }
 }

@@ -10,7 +10,6 @@ use o3::{
 };
 
 use crate::body::{
-    buffered,
     credit::{Amount, Loan, Origin},
 };
 
@@ -99,10 +98,6 @@ impl<O: Origin> Ledger<'_, O> {
         unsafe { value.bind(Stored::new()) }
     }
 
-    pub(in crate::body) fn origin(&self) -> O {
-        self.origin
-    }
-
     pub(in crate::body) fn amount(&mut self) -> &mut Amount {
         self.retained
     }
@@ -137,12 +132,23 @@ impl<'a, T, O: Origin> Loan<&'a mut T, O> {
 }
 
 impl<'a, T, O: Origin> Loan<slot::Occupied<'a, T>, O> {
+    pub fn get(&self) -> &T { &self.value }
+
+    pub fn reborrow(&mut self) -> Loan<&mut T, O> {
+        Loan { value: self.value.get_mut(), origin: self.origin }
+    }
+
+    pub fn into_uninit(self) -> Loan<slot::Vacant<'a, T>, O> {
+        Loan { value: self.value.into_uninit(), origin: self.origin }
+    }
+
     pub fn as_mut_ptr(&mut self) -> NonNull<T> {
         NonNull::from(self.value.get_mut())
     }
 
     /// # Safety
-    /// This is the same selected sole field; all other live fields are already consumed.
+    /// The issuing root retains every other live field until it is consumed or
+    /// recombined with this exact selected field. No parent destructor remains active.
     pub unsafe fn project<U>(self, pointer: NonNull<U>) -> Loan<slot::Occupied<'a, U>, O> {
         let Loan { value, origin } = self;
         mem::forget(value.into_uninit());
@@ -151,6 +157,15 @@ impl<'a, T, O: Origin> Loan<slot::Occupied<'a, T>, O> {
                 slot::Vacant::new(&mut *pointer.as_ptr().cast::<MaybeUninit<U>>()).assume_init()
             },
             origin,
+        }
+    }
+}
+
+impl<'a, T, O: Origin> Loan<&'a mut MaybeUninit<T>, O> {
+    pub fn into_vacant(self) -> Loan<slot::Vacant<'a, T>, O> {
+        Loan {
+            value: slot::Vacant::new(self.value),
+            origin: self.origin,
         }
     }
 }
@@ -173,7 +188,7 @@ const _: () = {
     assert!(size_of::<Account>() == size_of::<Amount>());
     assert!(size_of::<Ledger<'static, region::Identity<'static>>>() == size_of::<&mut Amount>());
     assert!(
-        size_of::<Loan<&'static mut buffered::State<()>, region::Identity<'static>>>()
-            == size_of::<&mut buffered::State<()>>()
+        size_of::<Loan<&'static mut (), region::Identity<'static>>>()
+            == size_of::<&mut ()>()
     );
 };

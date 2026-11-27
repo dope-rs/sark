@@ -38,7 +38,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, U: send::Upload<'d>, D: crate::Cod
             return task::Poll::Pending;
         };
         let wake = context.as_ref().completion();
-        let mut driver = context.as_mut().driver();
+        let driver = context.as_mut().driver();
         let result = match this.stream.as_mut() {
             Some(stream) => handle::poll_sender(
                 owner.port, &wake, this.slot,

@@ -1,23 +1,14 @@
-use core::{num::NonZero, ptr};
+use core::num::NonZero;
 
-use o3::buffer::{raw, write::Slice};
-use sark_http::payload::response::declared;
+use o3::buffer::write::Slice;
 
-use crate::{
-    route::PolicyOf,
-    server::date::Clock,
-    wire::{head::Connection, response::Context},
-    Input,
-};
+use crate::{wire::head::Connection, Input};
 
 /// # Safety
-/// The first declared response occupies `checkpoint..` in `out`.
-/// `head`, `response` and `R::POLICY` describe that same response.
+/// The complete first declared response occupies `checkpoint..` in `out`.
 /// `input[..consumed]` is its nonempty admitted request, disjoint from output.
-pub unsafe fn repeat<R: PolicyOf, V>(
-    clock: &Clock,
-    response: Context,
-    head: &declared::Head<V>,
+pub unsafe fn repeat(
+    connection: Connection,
     input: &Input<'_>,
     consumed: usize,
     rest: &mut Input<'_>,
@@ -26,52 +17,28 @@ pub unsafe fn repeat<R: PolicyOf, V>(
     minimum: usize,
     checkpoint: usize,
 ) {
-    if !matches!(response.connection(), Connection::KeepAlive) {
+    if !matches!(connection, Connection::KeepAlive) {
         return;
     }
     // SAFETY: this exact prefix was admitted before its response completed.
     let prefix = unsafe {
         core::slice::from_raw_parts(input.as_slice().as_ptr(), consumed)
     };
-    let width = out.len() - checkpoint;
+    // SAFETY: the successful complete response includes its nonempty HTTP version.
+    let width = unsafe { NonZero::new_unchecked(out.len() - checkpoint) };
     let mut room = out.remaining();
     let mut repeated = 0u32;
     let mut incoming = rest.as_slice();
-    while repeated < *remaining && room >= minimum && room >= width {
+    while repeated < *remaining && room >= minimum && room >= width.get() {
         let Some(next) = incoming.strip_prefix(prefix) else { break; };
         repeated += 1;
-        room -= width;
+        room -= width.get();
         incoming = next;
     }
     let Some(count) = NonZero::new(repeated) else { return; };
-    let date = clock.load();
-    let (_, prefix, body) = head.parts();
-    let parts = super::Headers {
-        value: &date,
-        dated: R::POLICY.date,
-        server: R::POLICY.server,
-        response,
-    }.declared(prefix, body);
-    let total = width * count.get() as usize;
-    // SAFETY: the bounded scan admitted total bytes in this unchanged suffix.
-    let (len, spare) = unsafe { out.spare_parts() };
-    let target = spare.as_mut_ptr().cast::<u8>();
-    let mut offset = 0;
-    for part in parts {
-        if !part.is_empty() {
-            // SAFETY: parts retain the first response width and disjoint sources.
-            unsafe { raw::copy_slices([part], target.add(offset)) };
-        }
-        offset += part.len();
-    }
-    let mut written = offset;
-    while written < total {
-        let count = written.min(total - written);
-        // SAFETY: initialized prefix and unwritten suffix are disjoint.
-        unsafe { ptr::copy_nonoverlapping(target, target.add(written), count) };
-        written += count;
-    }
-    *len += total;
+    let total = width.get() * count.get() as usize;
+    // SAFETY: the first wire is initialized and this bounded scan admitted total.
+    unsafe { out.repeat(width, total) };
     rest.consume_max(consumed * count.get() as usize);
     *remaining -= count.get();
 }

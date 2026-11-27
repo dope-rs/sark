@@ -1,9 +1,9 @@
 use dope_test::alloc::Tracker;
 use o3::{
     alloc,
-    buffer::{resident, segments::{Shape, assembly}},
+    buffer::{resident, segments::{Source, assembly}},
 };
-use sark_core::body::{Contiguous, Policy as _};
+use sark_core::body::{Codec as _, Contiguous};
 use sark_h1::wire::Failure;
 use sark_http::h1::codec::canned;
 
@@ -14,9 +14,9 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn keeps_cause_and_owner() {
     let first = b"z".as_slice();
     let second = b"x".as_slice();
-    let mut state = Contiguous::store((), Shape::from(resident::Shared::from(first)));
-    let source = Shape::from(resident::Shared::from(second));
-    let failure = Tracker::fail_after(0, || Contiguous::append(&mut state, source))
+    let mut state = Source::from(resident::Shared::from(first));
+    let source = Source::from(resident::Shared::from(second));
+    let failure = Tracker::fail_after(0, || Contiguous::push(&mut state, &mut (), source))
         .err()
         .expect("second owner needs metadata");
     let (source, error) = failure.into_parts();

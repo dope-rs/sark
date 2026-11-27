@@ -1,0 +1,18 @@
+syntax = "proto3";
+package generated;
+
+message Record {
+  int32 number = 1;
+  bytes data = 2;
+}
+
+service Check {
+  rpc Unary(Record) returns (Record);
+  rpc Upload(stream Record) returns (Record);
+  rpc Watch(Record) returns (stream Record);
+  rpc Chat(stream Record) returns (stream Record);
+}
+
+service UnaryOnly {
+  rpc Unary(Record) returns (Record);
+}

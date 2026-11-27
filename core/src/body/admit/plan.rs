@@ -1,5 +1,5 @@
 use o3::mem::Rejected;
-use sark_http::request::body::Source;
+use o3::buffer::segments::Source;
 
 use crate::{body, body::admit, manifold::stream::Boundary};
 
@@ -69,7 +69,10 @@ impl Plan {
     pub fn try_start(&self, limit: usize, boundary: Boundary) -> Result<admit::Start, body::Error> {
         let track = self.try_open(limit)?;
         Ok(match boundary {
-            Boundary::End => admit::Start::Finished(track.try_complete()?),
+            Boundary::End => {
+                track.try_complete()?;
+                admit::Start::Finished(admit::Empty(()))
+            }
             Boundary::More => admit::Start::Open(track),
         })
     }
@@ -83,14 +86,12 @@ impl Plan {
         self.try_open(limit)?.try_admit(len)
     }
 
-    pub fn try_finish<'d, S>(
+    pub fn try_finish<'d>(
         &self,
         limit: usize,
         len: usize,
-        source: S,
-    ) -> Result<body::Body<S>, admit::Error<S>>
-    where
-        S: Source<'d>,
+        source: Source<'d>,
+    ) -> Result<body::Body<'d>, admit::Error<Source<'d>>>
     {
         let track = match self.try_admit(limit, len) {
             Ok(track) => track,

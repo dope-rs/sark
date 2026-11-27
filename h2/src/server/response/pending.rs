@@ -1,6 +1,4 @@
-use core::mem;
-
-use o3::buffer::{Residency as _, hold, resident, segments::Shape, write::consume::Consume as _};
+use o3::buffer::{hold, resident, segments::Source};
 use sark_core::{
     life::{self, mode, owners},
     manifold::{schedule, stream::Boundary},
@@ -11,16 +9,13 @@ use sark_http::{
 };
 
 use crate::{
-    conn::{self, event, machine, machine::streams, outputs::payloads},
+    conn::{self, event, machine, machine::streams},
     server::response::raw::Inline,
     stream,
 };
 
 enum State<'d> {
-    Retained {
-        current: resident::Shared<'d>,
-        segments: Shape<resident::Shared<'d>>,
-    },
+    Retained(Source<'d>),
     Inline(Inline),
 }
 
@@ -28,11 +23,7 @@ impl<'d> State<'d> {
     fn send<F, E, K, M>(
         pending: &mut Option<Self>,
         conn: &mut machine::Connection<
-            crate::ServerRole,
-            F,
-            resident::Shared<'d>,
-            rules::RejectPush,
-            E,
+            'd, crate::ServerRole, F, resident::Shared<'d>, rules::RejectPush, E,
         >,
         stream: stream::Key,
         end: Boundary,
@@ -44,162 +35,42 @@ impl<'d> State<'d> {
         K: Copy,
         M: life::Mode<K, stream::Key>,
     {
-        let Some(state) = pending.as_mut() else {
-            return Ok(None);
-        };
-        let (boundary, before) = match state {
-            Self::Retained { current, segments } => {
-                let before = if M::ENABLED {
-                    hold::Charge::from_owner(current.len(), current.resident())
-                } else {
-                    hold::Charge::default()
-                };
-                let boundary = if segments.is_empty() {
-                    end
-                } else {
-                    Boundary::More
-                };
-                let cap = payloads::Ledger::<resident::Shared<'d>>::MAX_MATERIALIZED_TAIL;
-                if current.len() > cap || segments.len() > cap - current.len() {
-                    let (outcome, body) = match conn.streams().retained().try_to(
-                        stream,
-                        mem::take(current),
-                        boundary,
-                        streams::Limit::QUANTUM,
-                    ) {
-                        Ok(result) => result,
-                        Err((error, returned)) => {
-                            *current = returned;
-                            return Err(error);
-                        }
-                    };
-                    Self::retained(owner, stream, before, &body, outcome);
-                    *current = match body {
-                        Some(body) => body,
-                        None => match segments.pop_front() {
-                            Some(body) => body,
-                            None => {
-                                *pending = None;
-                                return Ok(Some(outcome));
-                            }
-                        },
-                    };
-                    return Ok(Some(outcome));
-                }
-                (boundary, before)
+        let Some(state) = pending.as_mut() else { return Ok(None); };
+        let (outcome, empty) = match state {
+            Self::Retained(body) => {
+                let outcome = conn.streams().try_source::<true, _, _>(
+                    stream, body, end, streams::Limit::QUANTUM, owner,
+                )?;
+                (outcome, body.is_empty())
             }
             Self::Inline(body) => {
-                let before = if M::ENABLED {
-                    hold::Charge::from_commit(body.len(), 0, 0)
-                } else {
-                    hold::Charge::default()
+                let outcome = conn.streams().try_to(
+                    stream, body.as_slice(), &[], end, streams::Limit::QUANTUM,
+                )?;
+                let empty = match outcome {
+                    conn::DataOutcome::Sent(written) => {
+                        body.advance(written.get());
+                        if M::ENABLED {
+                            owner.apply(owner::Effect::new(
+                                stream,
+                                hold::Charge::from_commit(written.get(), 0, 0),
+                                owner::Change::StagingReleased(cause::Staging::Buffered),
+                            ));
+                            owner.copied(stream, evidence::Copy {
+                                read: written.get(), written: written.get(),
+                                cause: evidence::Cause::Framed,
+                            });
+                        }
+                        body.len() == 0
+                    }
+                    conn::DataOutcome::Ended => true,
+                    conn::DataOutcome::Blocked(_) => false,
                 };
-                (end, before)
+                (outcome, empty)
             }
         };
-        let bytes = match &*state {
-            Self::Retained { current, .. } => current.as_ref(),
-            Self::Inline(body) => body.as_slice(),
-        };
-        let outcome =
-            conn.streams()
-                .try_to(stream, bytes, &[], boundary, streams::Limit::QUANTUM)?;
-        let more = match state {
-            Self::Retained { current, .. } => match outcome {
-                conn::DataOutcome::Sent(written) => {
-                    current.consume_max(written.get());
-                    !current.is_empty()
-                }
-                conn::DataOutcome::Ended => {
-                    *current = resident::Shared::new();
-                    false
-                }
-                conn::DataOutcome::Blocked(_) => true,
-            },
-            Self::Inline(body) => match outcome {
-                conn::DataOutcome::Sent(written) => {
-                    body.advance(written.get());
-                    body.len() != 0
-                }
-                conn::DataOutcome::Ended => false,
-                conn::DataOutcome::Blocked(_) => true,
-            },
-        };
-        Self::buffered(owner, stream, before, more, outcome);
-        if !more {
-            if let Self::Retained { current, segments } = state
-                && let Some(next) = segments.pop_front()
-            {
-                *current = next;
-            } else {
-                *pending = None;
-            }
-        }
+        if empty { *pending = None; }
         Ok(Some(outcome))
-    }
-
-    fn buffered<K, M>(
-        owner: &mut owners::Sink<'_, K, M>,
-        stream: stream::Key,
-        before: hold::Charge,
-        more: bool,
-        outcome: conn::DataOutcome,
-    ) where
-        K: Copy,
-        M: life::Mode<K, stream::Key>,
-    {
-        let conn::DataOutcome::Sent(written) = outcome else {
-            return;
-        };
-        if !M::ENABLED {
-            return;
-        }
-        let written = written.get();
-        let freed = if before.is_empty() {
-            hold::Charge::default()
-        } else if more {
-            hold::Charge::from_commit(written, 0, 0)
-        } else {
-            before
-        };
-        if !freed.is_empty() {
-            owner.apply(owner::Effect::new(
-                stream,
-                freed,
-                owner::Change::StagingReleased(cause::Staging::Buffered),
-            ));
-        }
-        owner.copied(
-            stream,
-            evidence::Copy {
-                read: written,
-                written,
-                cause: evidence::Cause::Framed,
-            },
-        );
-    }
-
-    fn retained<K, M>(
-        owner: &mut owners::Sink<'_, K, M>,
-        stream: stream::Key,
-        before: hold::Charge,
-        body: &Option<resident::Shared<'d>>,
-        outcome: conn::DataOutcome,
-    ) where
-        K: Copy,
-        M: life::Mode<K, stream::Key>,
-    {
-        if M::ENABLED
-            && matches!(outcome, conn::DataOutcome::Sent(_))
-            && body.is_some()
-            && before.resident_bytes != 0
-        {
-            owner.apply(owner::Effect::new(
-                stream,
-                hold::Charge::from_split(before.resident_bytes),
-                owner::Change::StagingAcquired(cause::Acquire::Split),
-            ));
-        }
     }
 }
 
@@ -219,21 +90,12 @@ impl<'d> Pending<'d> {
         }
     }
 
-    pub(super) fn new(mut segments: Shape<resident::Shared<'d>>) -> Self {
-        let state = match segments.pop_front() {
-            Some(current) => Some(State::Retained { current, segments }),
-            None => None,
-        };
-        Self { state }
+    pub(super) fn new(body: Source<'d>) -> Self {
+        Self { state: (!body.is_empty()).then_some(State::Retained(body)) }
     }
 
     pub(in crate::server) fn single(body: resident::Shared<'d>) -> Self {
-        let state = if body.is_empty() {
-            None
-        } else {
-            Some(State::Retained { current: body, segments: Shape::Empty })
-        };
-        Self { state }
+        Self::new(Source::from(body))
     }
 
     pub(in crate::server) fn is_empty(&self) -> bool {
@@ -242,7 +104,7 @@ impl<'d> Pending<'d> {
 
     pub(in crate::server) fn len(&self) -> usize {
         match &self.state {
-            Some(State::Retained { current, segments }) => current.len() + segments.len(),
+            Some(State::Retained(body)) => body.len(),
             Some(State::Inline(body)) => body.len(),
             None => 0,
         }
@@ -251,15 +113,7 @@ impl<'d> Pending<'d> {
     #[doc(hidden)]
     pub fn retention(&self) -> hold::Charge {
         match &self.state {
-            Some(State::Retained { current, segments }) => {
-                let current = hold::Charge::from_owner(current.len(), current.resident());
-                let tail = hold::Charge::from(segments);
-                hold::Charge::from_commit(
-                    current.logical_bytes.wrapping_add(tail.logical_bytes),
-                    current.resident_bytes.wrapping_add(tail.resident_bytes),
-                    current.owners.wrapping_add(tail.owners),
-                )
-            }
+            Some(State::Retained(body)) => hold::Charge::from(body),
             Some(State::Inline(body)) => hold::Charge::from_commit(body.len(), 0, 0),
             None => hold::Charge::default(),
         }
@@ -269,7 +123,7 @@ impl<'d> Pending<'d> {
     pub fn turn<F: rules::Policy, E: event::Evidence>(
         &mut self,
         conn: &mut machine::Connection<
-            crate::ServerRole,
+            'd, crate::ServerRole,
             F,
             resident::Shared<'d>,
             rules::RejectPush,
@@ -286,7 +140,7 @@ impl<'d> Pending<'d> {
     pub fn turn_seen<F, E, K, M>(
         &mut self,
         conn: &mut machine::Connection<
-            crate::ServerRole,
+            'd, crate::ServerRole,
             F,
             resident::Shared<'d>,
             rules::RejectPush,
@@ -321,19 +175,19 @@ impl<'d> Pending<'d> {
     pub(in crate::server) fn content(
         body: sark_core::manifold::Content<'d>,
     ) -> Result<Self, sark_http::payload::owned::Error> {
-        use o3::base::Either;
-        use sark_core::manifold::Bytes;
+        use sark_core::manifold::Content;
         Ok(match body {
-            Either::Left(Bytes::Owned(mut body)) => {
+            Content::Owned(body) => {
+                let mut body = body.into_storage();
                 let body = o3::buffer::storage::Shared::try_from(&mut body)
                     .map_err(o3::buffer::storage::AllocError::Exhausted)
                     .map_err(sark_http::payload::owned::Error::Storage)?;
                 Self::single(body.into())
             }
-            Either::Left(Bytes::Retained(body)) => Self::single(body),
-            Either::Left(Bytes::Frozen(body)) => Self::single(body.into_shared().into()),
-            Either::Left(Bytes::Fixed(body)) => Self::single(resident::Shared::from(body.as_slice())),
-            Either::Right(body) => Self::new(body.into()),
+            Content::Retained(body) => Self::new(body),
+            Content::Frozen(body) => Self::single(body.into_shared().into()),
+            Content::Fixed(body) => Self::single(resident::Shared::from(body.as_slice())),
+            Content::Stream(never) => match never {},
         })
     }
 }

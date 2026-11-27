@@ -11,14 +11,14 @@ use dope_quic::{
     errors, stream,
     wire::stream::{Direction, Id},
 };
-use o3::{buffer::{resident, segments::Shape}, depot::arena::hash::errors::Create};
+use o3::{buffer::segments::source::Sequence, depot::arena::hash::errors::Create};
 use requests::{
     entries,
     exchange::{Reset, Stop},
 };
 use sark_core::{
     life::{self, Observer as _, exchange},
-    manifold::{stream::Section, task::app::Runtime},
+    manifold::stream::Section,
 };
 use sark_http::field::metadata::{
     block,
@@ -111,18 +111,17 @@ pub(in crate::manifold::server) struct Item<
     const ID: u8,
     const RECONCILE: bool,
 > where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
+    R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
     O::Retention: dope_quic::stream::release::Mode,
     L: rotation::Policy<'d>,
     E: State<'d>,
     B: stream::Recv,
 {
-    pub(in crate::manifold::server) state: &'a mut server::Session<'d, R, L, E, O::Retention>,
+    pub(in crate::manifold::server) state: &'a mut server::Session<'d, R, ID, L, E, O::Retention>,
     pub(in crate::manifold::server) app: pin::Pin<&'a mut R>,
     pub(in crate::manifold::server) life: &'a mut O,
-    pub(in crate::manifold::server) conn:
-        &'a mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+    pub(in crate::manifold::server) conn: &'a mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
     pub(in crate::manifold::server) handle: id::Handle<id::Driver<'d>, ID>,
     pub(in crate::manifold::server) now: clock::Moment<'d>,
 }
@@ -130,7 +129,7 @@ pub(in crate::manifold::server) struct Item<
 impl<'a, 'scope, 'd, R, O, L, E, B, const ID: u8, const RECONCILE: bool>
     Item<'a, 'scope, 'd, R, O, L, E, B, ID, RECONCILE>
 where
-    R: Runtime<'d, Target = server::Handle<'d, ID>>,
+    R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     O::Retention: dope_quic::stream::release::Mode,
@@ -139,10 +138,10 @@ where
     B: stream::Recv,
 {
     pub(in crate::manifold::server) const fn new(
-        state: &'a mut server::Session<'d, R, L, E, O::Retention>,
+        state: &'a mut server::Session<'d, R, ID, L, E, O::Retention>,
         app: pin::Pin<&'a mut R>,
         life: &'a mut O,
-        conn: &'a mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+        conn: &'a mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
         handle: id::Handle<id::Driver<'d>, ID>,
         now: clock::Moment<'d>,
     ) -> Self {
@@ -317,7 +316,7 @@ where
         dispatch::accept(self, id, message, head, section)
     }
 
-    fn data(mut self, resident: Presence<'scope>, message: event::Message, data: Shape<resident::Shared<'d>>)
+    fn data(mut self, resident: Presence<'scope>, message: event::Message, data: Sequence<'d>)
     where
         B: stream::Retain<'d>,
     {
@@ -359,9 +358,7 @@ where
         let span = exchange::Id::new(self.handle, stream);
         match task {
             Some(task) => {
-                task.cancel::<true, _, _>(
-                    &mut self.state.h3, self.app.as_mut(), self.life, span,
-                );
+                task.cancel::<true, _, _>(&mut self.state.h3, self.app.as_mut(), self.life, span);
             }
             None => {
                 let proof = self.life.body(span);
@@ -440,7 +437,10 @@ where
                 match stop {
                     Stop::Task(task) => {
                         task.cancel::<false, _, _>(
-                            &mut self.state.h3, self.app.as_mut(), self.life, span,
+                            &mut self.state.h3,
+                            self.app.as_mut(),
+                            self.life,
+                            span,
                         );
                     }
                     Stop::Exchange(bytes) => {
@@ -538,7 +538,7 @@ where
     }
 
     fn stop_stream(
-        conn: &mut scope::Access<'scope, ID, B, RECONCILE, resident::Shared<'d>>,
+        conn: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
         resident: Handle<'scope>,
         stream: Id,
     ) {

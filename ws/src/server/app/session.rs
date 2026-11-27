@@ -1,4 +1,4 @@
-use o3::buffer::{resident, segments::Shape, write::Slice};
+use o3::buffer::{resident, segments::Source, write::Slice};
 use sark_core::duplex::{self, Action};
 
 use crate::server::{ConnState, Phase, WS_MAX_ACC, WS_MAX_FRAME, output::Output};
@@ -67,7 +67,7 @@ impl<H: Sink> Session<H> {
 impl<'d, H: Sink> duplex::Session<'d> for Session<H> {
     fn receive(
         &mut self,
-        input: Shape<resident::Shared<'d>>,
+        input: Source<'d>,
         output: Slice<'_, &mut usize>,
         scratch: &mut Vec<u8>,
     ) -> Action<'d> {

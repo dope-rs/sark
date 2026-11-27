@@ -4,8 +4,8 @@ use dope::core::{Backend, Errno, driver};
 use dope::core::dope_sys::thread::Thread as _;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::app::Work;
-use dope::core::io::socket;
-use dope::manifold::app::dispatch::identity;
+use dope::core::io::{socket, transfer};
+use dope::manifold::network::connection::identity;
 use dope::manifold::client::{app, attempt, close, conn, open, port};
 use dope::manifold::client::app::admit::Registered;
 use dope::manifold::client::app::connect::Full;
@@ -13,9 +13,9 @@ use dope::manifold::client::app::failure::Observed;
 use dope::manifold::client::app::request;
 use dope::manifold::client::session::app::drain::Ready;
 use dope::manifold::client::session::{codec, policy, response, turns};
-use dope::manifold::client::session::codec::{mode, staging, storage};
+use dope::manifold::client::session::codec::{staging, storage};
 use dope::manifold::client::session::codec::staging::Buffered;
-use dope::manifold::client::session::protocol::{Spec, Stored};
+use dope::manifold::client::session::protocol::Spec;
 use dope::manifold::service::bindings;
 use dope::manifold::network::connection::egress;
 use o3::{
@@ -54,15 +54,6 @@ pub(super) enum Phase {
 
 pub struct State {
     pub(super) phase: Phase,
-}
-
-fn more<'id, 'input, 'd, R: buffer::Cursor, T>(
-    input: &codec::Input<'id, 'input, 'd, R>,
-) -> codec::Parse<'id, T> {
-    match input.need_more(None) {
-        Some(need) => codec::Parse::More(need),
-        None => codec::Parse::CapacityExhausted,
-    }
 }
 
 impl Default for State {
@@ -159,20 +150,6 @@ impl Codec {
     }
 }
 
-impl codec::Codec for Codec {
-    type Head<'input, 'd, R: buffer::Cursor>
-        = ()
-    where
-        R: 'input,
-        'd: 'input;
-    type Error = Fault;
-    type Staging = Buffered;
-
-    fn staging(&self) -> Result<resident::staging::Plan, resident::staging::Error> {
-        Ok(self.staging)
-    }
-}
-
 /// The exact append-only source and its retained opening progress.
 pub struct Storage<S> {
     source: S,
@@ -214,7 +191,13 @@ impl Open {
     }
 }
 
-impl codec::Stateful for Codec {
+impl codec::Codec for Codec {
+    type Staging = Buffered;
+
+    fn staging(&self) -> Result<resident::staging::Plan, resident::staging::Error> {
+        Ok(self.staging)
+    }
+
     type State<'d> = State;
     type Storage<S> = Storage<S>;
 
@@ -279,7 +262,7 @@ impl<H, M, ID: Identity> Logic<H, M, ID> {
         reply: inbound::Reply<'_>,
         ctx: &mut turns::Context<'_, 'd, Connection, Shared, ID>,
     ) -> Result<(), client::Error> {
-        let mut parts = ctx.parts();
+        let parts = ctx.parts();
         let conn = parts.conn_id;
         if reply.opcode() == 0x8 && port.shared.is_closing(conn) {
             return Ok(());
@@ -351,52 +334,49 @@ impl<H, M, ID: Identity> Logic<H, M, ID> {
         M::open(&mut self.handler, port, &mut parts);
     }
 
-    fn frame<'id, 'input, 'd, S>(
+    fn frame<'d, S>(
         &mut self,
         port: &Port<'d, ID>,
-        input: codec::Input<'id, 'input, 'd, S>,
+        source: &mut S,
+        limit: staging::Limit,
         parser: &mut State,
         progress: &mut Progress,
         ctx: &mut turns::Context<'_, 'd, Connection, Shared, ID>,
-    ) -> Result<codec::Parse<'id, response::Direct>, response::Direct>
+    ) -> codec::Step<response::Direct>
     where
-        S: buffer::Cursor + hold::raw::Retain<'d>,
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
         M: Event<'d, H, ID>,
     {
         let inbound = match &mut parser.phase {
             Phase::Active(inbound) => inbound,
-            Phase::Connecting | Phase::Closed => return Ok(more(&input)),
+            Phase::Connecting | Phase::Closed => return codec::Step::wait(source, limit, None),
         };
-        let bytes = input.as_slice();
+        let bytes = source.as_ref();
         let frame = match inbound.decode(bytes, port.codec.config.max_frame_payload.get()) {
             Ok(inbound::Decode::Ready(frame)) => frame,
             Ok(inbound::Decode::NeedMore) => {
-                return Ok(match inbound.required() {
-                    Some(target) => match input.need_to(target) {
-                        Some(need) => codec::Parse::More(need),
-                        None => codec::Parse::CapacityExhausted,
-                    },
-                    None => more(&input),
-                });
+                return codec::Step::wait(source, limit, inbound.required());
             }
             Err(error) => {
-                return Err(Self::reject(port, progress, parser, Fault::Frame(error), ctx));
+                return codec::Step::rejected(Self::reject(port, progress, parser, Fault::Frame(error), ctx));
             }
         };
-        let consumed = match input.try_consumed(frame.frame_len()) {
+        let consumed = match buffer::Input::from(source)
+            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, frame.frame_len())
+        {
             Ok(consumed) => consumed,
             Err(error) => {
-                return Err(Self::reject(port, progress, parser, Fault::Input(error), ctx));
+                return codec::Step::rejected(Self::reject(port, progress, parser, Fault::Input(error), ctx));
             }
         };
         let range = frame.range();
         // SAFETY: decode admitted this complete frame within the same unchanged
         // bytes borrow, so its private payload range remains in bounds.
-        let payload = unsafe { bytes.get_unchecked(range) };
+        let payload = unsafe { consumed.as_slice().get_unchecked(range) };
         let prepared = match frame.prepare(payload) {
             Ok(prepared) => prepared,
             Err(error) => {
-                return Err(Self::reject(port, progress, parser, Fault::Frame(error), ctx));
+                return codec::Step::rejected(Self::reject(port, progress, parser, Fault::Frame(error), ctx));
             }
         };
         match prepared {
@@ -421,10 +401,7 @@ impl<H, M, ID: Identity> Logic<H, M, ID> {
             inbound::Prepared::Required(need) => {
                 let sent = Self::reply(port, need.reply(), ctx);
                 if matches!(&sent, Err(client::Error::Admission(_))) {
-                    return Ok(codec::Parse::Item {
-                        head: response::Direct::RetryInput,
-                        consumed,
-                    });
+                    return codec::Step::item(consumed, response::Direct::RetryInput);
                 }
                 let event = need.commit();
                 if let Err(error) = sent {
@@ -456,7 +433,7 @@ impl<H, M, ID: Identity> Logic<H, M, ID> {
                 }
             }
         }
-        Ok(codec::Parse::Item { head: response::Direct::Committed, consumed })
+        codec::Step::item(consumed, response::Direct::Committed)
     }
     fn handshake<'d>(
         &mut self,
@@ -476,14 +453,13 @@ impl<H, M, ID: Identity> Logic<H, M, ID> {
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity, H, M>
+impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
     Spec<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
 {
     type Codec = Codec;
     type Connect = Full;
     type ConnState = Connection;
     type Failure = Observed;
-    type Mode = mode::Stored;
     type Receipt = ();
     type Requests = request::Enabled;
     type Response = response::Immediate;
@@ -492,17 +468,13 @@ impl<'life, 'd: 'life, ID: Identity, H, M>
     fn codec<'a>(owner: &'a Owner<'life, 'd, H, M, ID>) -> &'a Self::Codec {
         &owner.root().codec
     }
-}
 
-impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
-    Stored<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
-{
     fn decode<S>(
         owner: &mut Owner<'life, 'd, H, M, ID>,
         _: conn::Id<'d, ID>,
         storage: &mut Storage<S>,
         parser: &mut State,
-        budget: &resident::Budget<'d>,
+        _: &resident::Budget<'d>,
         limit: staging::Limit,
         ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> codec::Step<response::Direct>
@@ -537,7 +509,7 @@ impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
                     }
                     let Some(head) = open.head.parts() else {
                         storage.progress = Progress::Connecting(open);
-                        return codec::Input::wait(&storage.source, budget, limit, None);
+                        return codec::Step::wait(&storage.source, limit, None);
                     };
                     let head = match head.admit() {
                         Ok(head) => head,
@@ -568,9 +540,9 @@ impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
             }
             Some(Progress::Failed(error)) => Err(error),
             None | Some(Progress::Active) => {
-                return codec::Input::commit(&mut storage.source, budget, limit, |input| {
-                    logic.frame(port, input, parser, &mut storage.progress, ctx)
-                });
+                return logic.frame(
+                    port, &mut storage.source, limit, parser, &mut storage.progress, ctx,
+                );
             }
         };
         let (wire, accept) = match ready {
@@ -581,27 +553,25 @@ impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
                 ));
             }
         };
-        let step = codec::Input::commit(&mut storage.source, budget, limit, |input| {
-            let consumed = match input.try_consumed(wire) {
-                Ok(consumed) => consumed,
-                Err(error) => {
-                    return Err(Self::reject(
-                        port, &mut storage.progress, parser, Fault::Input(error), ctx,
-                    ));
-                }
-            };
-            logic.opened(port, accept, ctx);
-            Ok(codec::Parse::Item { head: response::Direct::Committed, consumed })
-        });
-        if step.has_consumed() {
-            parser.phase = Phase::Active(inbound::Inbound::new(
-                port.codec.config.max_message_size.get(),
-            ));
-        }
+        let consumed = match buffer::Input::from(&mut storage.source)
+            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, wire)
+        {
+            Ok(consumed) => consumed,
+            Err(error) => {
+                return codec::Step::rejected(Self::reject(
+                    port, &mut storage.progress, parser, Fault::Input(error), ctx,
+                ));
+            }
+        };
+        logic.opened(port, accept, ctx);
+        let step = codec::Step::item(consumed, response::Direct::Committed);
+        parser.phase = Phase::Active(inbound::Inbound::new(
+            port.codec.config.max_message_size.get(),
+        ));
         step
     }
 
-    fn finish<S>(
+    fn decode_eof<S>(
         owner: &mut Owner<'life, 'd, H, M, ID>,
         input: &mut (Storage<S>, State),
         _: &resident::Budget<'d>,
@@ -632,7 +602,7 @@ impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
         }
     }
 }
-impl<'life, 'd: 'life, ID: Identity, H, M>
+impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
     admit::Register<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
 {
     fn register(
@@ -746,14 +716,14 @@ impl<'life, 'd: 'life, ID: Identity + 'life, H, M: Event<'d, H, ID>>
         port.shared.wake_waiter();
         port.shared.wake();
         let closed = client::Closed {
-            reason: state.take_reason(reason),
+            reason: state.take_reason(*reason),
             transmit,
         };
         M::close(&mut logic.handler, closed, region);
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity + 'life, H, M>
+impl<'life, 'd: 'life, ID: Identity + 'life, H, M: Event<'d, H, ID>>
     policy::Output<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
 {
     fn flush<'w, W: dope::manifold::network::wire::Spec + 'w>(
@@ -784,7 +754,7 @@ impl<'life, 'd: 'life, ID: Identity + 'life, H, M>
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity, H, M>
+impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
     policy::Requests<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
 {
     fn drain(
@@ -804,7 +774,7 @@ impl<'life, 'd: 'life, ID: Identity, H, M>
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity, H, M>
+impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
     policy::Scheduling<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
 {
     fn park<'turn>(
@@ -824,27 +794,27 @@ impl<'life, 'd: 'life, ID: Identity, H, M>
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity, H, M>
+impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
     policy::Failed<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
 {
     fn failed(
         owner: &mut Owner<'life, 'd, H, M, ID>,
         _: attempt::Completion<'_, 'd, ID>,
         _: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         owner.root().shared.wake();
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity, H, M>
+impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
     policy::Exhausted<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
 {
     fn exhaust(
         owner: &mut Owner<'life, 'd, H, M, ID>,
         _: attempt::Completion<'_, 'd, ID>,
         cause: open::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         owner.root().shared.exhaust(cause);
     }

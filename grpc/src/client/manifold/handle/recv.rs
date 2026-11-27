@@ -28,7 +28,7 @@ where
         let (this, mut context) = call.into_parts();
         let this = this.get_mut();
         let wake = context.as_ref().completion();
-        let mut driver = context.as_mut().driver();
+        let driver = context.as_mut().driver();
         let token = driver.state_token();
         let Some(cap) = this.cap.as_deref_mut() else {
             return task::Poll::Pending;

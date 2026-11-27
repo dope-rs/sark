@@ -1,5 +1,5 @@
-use dope::{core::driver::route::Identity, manifold::network::listener::conn};
-use o3::depot::{map::direct, queue::indexed::slab};
+use std::marker::PhantomData;
+use o3::depot::map::direct;
 
 use crate::stream;
 
@@ -9,23 +9,29 @@ mod vacant;
 
 pub(in crate::server::task) use error::Error;
 pub(in crate::server::task) use table::Table;
-pub(in crate::server::task) use vacant::Vacant;
+pub use vacant::Vacant;
 
-pub(in crate::server) enum Tag {}
+pub(in crate::server::task) type Index<T> = direct::Table<stream::Key, T>;
 
-/// Per-connection stream-to-task reverse index.
-pub(in crate::server::task) type Index = direct::Table<stream::Key, slab::Handle<Tag>>;
-
-pub(in crate::server::task) struct Record<'d, ID: Identity, T> {
-    pub(in crate::server::task) connection: conn::Id<'d, ID>,
-    pub(in crate::server::task) stream: stream::Key,
-    pub(in crate::server::task) task: T,
-    /// No TaskPollReady has been reported for this admission.
-    pub(in crate::server::task) unreported: bool,
+pub struct Entry<'a, T> {
+    index: direct::Occupied<'a, stream::Key, T>,
+    remaining: &'a mut u32,
 }
 
-impl<ID: Identity, T> Record<'_, ID, T> {
-    fn into_parts(self) -> (stream::Key, T, bool) {
-        (self.stream, self.task, self.unreported)
+impl<T> Entry<'_, T> {
+    pub fn task(&self) -> &T { self.index.get() }
+
+    pub fn discard(self) {
+        self.index.discard();
+        *self.remaining += 1;
     }
+}
+
+pub struct Removed<'a, T> {
+    task: T,
+    borrow: PhantomData<&'a mut Table>,
+}
+
+impl<T> Removed<'_, T> {
+    pub fn task(&self) -> &T { &self.task }
 }

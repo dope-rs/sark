@@ -2,7 +2,7 @@ use core::{mem, ops::ControlFlow};
 
 use dynamic::{hash, mode, plan};
 use o3::buffer::{pool, write::consume};
-use sark_core::{life::session, manifold::stream::Boundary};
+use sark_core::manifold::stream::Boundary;
 use sark_http::{
     self, field,
     payload::{compress::dynamic, response},
@@ -215,9 +215,9 @@ impl Encoder {
         self.state.restore(encoded.commit.discard());
     }
 
-    pub(crate) fn try_commit<C: session::Storage, T>(
+    pub(crate) fn try_commit<T>(
         &mut self,
-        outbound: &mut outputs::Outbound<C>,
+        outbound: &mut outputs::Outbound<'_>,
         encoded: Encoded<T>,
     ) -> Result<ControlFlow<(Encoded<T>, outputs::Full), T>, conn::Error> {
         let stream = encoded.stream();
@@ -271,9 +271,9 @@ impl Encoder {
         Ok(ControlFlow::Break((encoded, full)))
     }
 
-    pub(crate) fn encode<S: field::Source, C: session::Storage>(
+    pub(crate) fn encode<S: field::Source>(
         &mut self,
-        outbound: &mut outputs::Outbound<C>,
+        outbound: &mut outputs::Outbound<'_>,
         stream: stream::Key,
         source: S,
         boundary: Boundary,
@@ -283,7 +283,7 @@ impl Encoder {
         let encoded = self.prepare(
             source,
             peer,
-            stream::raw::Marked::new(stream, boundary),
+            stream::raw::Marked::new(stream, matches!(boundary, Boundary::End)),
             (),
             Some(&mut method),
         )?;

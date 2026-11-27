@@ -8,7 +8,7 @@ use o3::buffer::{
 #[repr(u8)]
 enum Target<'a> {
     Inline { used: u8, output: inline::Append<'a> },
-    Owned(write::Staged<'a, usize>),
+    Owned(write::Staged<&'a mut Vec<u8>, usize>),
 }
 
 impl Target<'_> {
@@ -56,7 +56,7 @@ impl<'a> Writer<'a> {
         Self { target: Target::Inline { used: 0, output }, failed: None }
     }
 
-    pub(crate) fn owned(output: write::Staged<'a, usize>) -> Self {
+    pub(crate) fn owned(output: write::Staged<&'a mut Vec<u8>, usize>) -> Self {
         Self { target: Target::Owned(output), failed: None }
     }
 

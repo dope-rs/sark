@@ -27,7 +27,7 @@ pub(in crate::server) trait State<'d> {
     fn protocol(
         &mut self,
     ) -> &mut machine::Connection<
-        ServerRole,
+        'd, ServerRole,
         Self::Fields,
         resident::Shared<'d>,
         rules::RejectPush,

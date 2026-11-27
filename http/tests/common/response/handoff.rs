@@ -13,7 +13,7 @@ impl settings::Profile for Tasks {
 }
 
 impl Tasks {
-    pub fn with_ids(driver: driver::Context<'_, '_>, run: impl for<'d> FnOnce(request::Seq<'d>)) {
+    pub fn with_ids(driver: &driver::Local<'_>, run: impl for<'d> FnOnce(request::Seq<'d>)) {
         let owners = owner::Capacity::new(NonZero::<u32>::MIN);
         let binding = driver::Binding::new(driver.driver_ref().timer(), owners);
         run(request::Seq::new(binding.sequence()));

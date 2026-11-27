@@ -1,6 +1,6 @@
 use o3::{
     alloc,
-    buffer::{segments, storage},
+    buffer::segments,
 };
 use sark_core::life::session;
 use sark_h2::{conn, stream};
@@ -16,26 +16,22 @@ use crate::{
     },
 };
 
-pub(in crate::client) struct Assembler<C = storage::Shared>
-where
-    C: session::Storage,
+pub(in crate::client) struct Assembler<'d>
 {
-    pub(super) segments: segments::Pool<C>,
-    pub(super) claims: claims::Claims<C>,
+    pub(super) segments: segments::source::Pool<'d>,
+    pub(super) claims: claims::Claims<'d>,
     pub(super) budget: budget::Budget,
-    pub(super) pending: Option<turn::Pending<C>>,
+    pub(super) pending: Option<turn::Pending<'d>>,
     pub(super) fault: Fault,
     pub(in crate::client) closed: bool,
 }
 
-impl<C> Assembler<C>
-where
-    C: session::Storage,
+impl<'d> Assembler<'d>
 {
     pub(in crate::client) fn try_new(limits: config::Limits) -> Result<Self, alloc::Error> {
         let input = limits.input();
         Ok(Self {
-            segments: segments::Pool::try_new(segments::Plan {
+            segments: segments::source::Pool::try_new(segments::Plan {
                 segments: input.segments(),
                 chains: input.segments() / 2,
             })?,
@@ -56,7 +52,7 @@ where
     pub(in crate::client) fn poll_unary(
         &mut self,
         key: UnaryKey,
-    ) -> Result<receive::Progress<Result<UnaryResult<C>, crate::Status>>, crate::Status> {
+    ) -> Result<receive::Progress<Result<UnaryResult<'d>, crate::Status>>, crate::Status> {
         let delivery = match self.claims.poll_unary(key)? {
             receive::Progress::Ready(delivery) => delivery,
             receive::Progress::Pending(index) => return Ok(receive::Progress::Pending(index)),
@@ -91,7 +87,7 @@ where
     pub(in crate::client) fn poll_stream(
         &mut self,
         key: StreamKey,
-    ) -> Result<receive::Progress<Result<Response<C>, crate::Status>>, crate::Status> {
+    ) -> Result<receive::Progress<Result<Response<'d>, crate::Status>>, crate::Status> {
         let delivery = match self.claims.poll_stream(key)? {
             receive::Progress::Ready(delivery) => delivery,
             receive::Progress::Pending(index) => return Ok(receive::Progress::Pending(index)),
@@ -114,7 +110,7 @@ where
         }
     }
 
-    pub(super) fn cancel_reply(&mut self, response: calls::Response<C>) -> Cancel {
+    pub(super) fn cancel_reply(&mut self, response: calls::Response<'d>) -> Cancel {
         let calls::Response {
             target, message, ..
         } = response;
@@ -128,7 +124,7 @@ where
 
     pub(in crate::client) fn cancel<R: policies::Policy>(
         &mut self,
-        response: Option<calls::Response<C>>,
+        response: Option<calls::Response<'d>>,
         policy: &R,
     ) -> Option<calls::Target> {
         let response = response?;
@@ -142,7 +138,7 @@ where
     pub(super) fn push_unary<R: policies::Policy>(
         &mut self,
         key: UnaryKey,
-        value: Result<UnaryResult<C>, crate::Status>,
+        value: Result<UnaryResult<'d>, crate::Status>,
         charge: Option<budget::Charge>,
         policy: &R,
     ) -> Result<(), crate::Status> {
@@ -157,7 +153,7 @@ where
     pub(super) fn push_event<R: policies::Policy>(
         &mut self,
         key: StreamKey,
-        value: Result<Response<C>, crate::Status>,
+        value: Result<Response<'d>, crate::Status>,
         charge: Option<budget::Charge>,
         policy: &R,
     ) -> Result<(), crate::Status> {
@@ -198,10 +194,10 @@ where
         }
     }
 
-    pub(in crate::client) fn refill<R: policies::Policy>(
+    pub(in crate::client) fn refill<C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>, R: policies::Policy>(
         &mut self,
-        conn: &mut crate::client::state::Connection<C>,
-        calls: &mut calls::Store<C>,
+        conn: &mut crate::client::state::Connection<'d, C>,
+        calls: &mut calls::Store<'d>,
         policy: &R,
     ) {
         if self.fault.has_error() {
@@ -221,10 +217,10 @@ where
         }
     }
 
-    pub(in crate::client) fn drive<R: policies::Policy>(
+    pub(in crate::client) fn drive<C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>, R: policies::Policy>(
         &mut self,
-        conn: &mut crate::client::state::Connection<C>,
-        calls: &mut calls::Store<C>,
+        conn: &mut crate::client::state::Connection<'d, C>,
+        calls: &mut calls::Store<'d>,
         result: Result<(), conn::Error>,
         policy: &R,
     ) -> Result<(), crate::Status> {

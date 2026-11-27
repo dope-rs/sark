@@ -1,3 +1,4 @@
+use std::{ops::ControlFlow, task::Poll};
 use std::num::NonZero;
 pub mod common;
 
@@ -8,7 +9,7 @@ use common::{
 use sark_json::{
     Error,
     parsing::{self, Request},
-    segment::{Decoder, Progress},
+    segment::{Decoder},
 };
 
 #[test]
@@ -20,9 +21,9 @@ fn raw_value_spans() {
         let mut decoder =
             Decoder::<General>::new(input.try_segments().expect("segments")).expect("decoder");
         let value = loop {
-            match decoder.poll(NonZero::<usize>::MIN) {
-                Progress::Pending => {}
-                Progress::Ready(value) => break Some(value),
+            match decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())) {
+                Poll::Pending => {}
+                Poll::Ready(Ok(ControlFlow::Break(((), value)))) => break Some(value),
                 _ => break None,
             }
         }
@@ -41,9 +42,9 @@ fn validate_ignored_values() {
         let mut decoder =
             Decoder::<Selective>::new(input.try_segments().expect("segments")).expect("decoder");
         let error = loop {
-            match decoder.poll(NonZero::<usize>::MIN) {
-                Progress::Pending => {}
-                Progress::Failed(error) => break Some(error),
+            match decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())) {
+                Poll::Pending => {}
+                Poll::Ready(Err(error)) => break Some(error),
                 _ => break None,
             }
         }
@@ -60,9 +61,9 @@ fn unicode_segments() {
         Decoder::<decode::Strings>::new(decode::UNICODE.try_segments().expect("segments"))
             .expect("decoder");
     let value = loop {
-        match decoder.poll(NonZero::<usize>::MIN) {
-            Progress::Pending => {}
-            Progress::Ready(value) => break Some(value),
+        match decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())) {
+            Poll::Pending => {}
+            Poll::Ready(Ok(ControlFlow::Break(((), value)))) => break Some(value),
             _ => break None,
         }
     }

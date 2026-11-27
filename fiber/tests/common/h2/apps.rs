@@ -17,7 +17,7 @@ use sark_http::{
 };
 
 use crate::common::h2::{facts::*, *};
-use crate::common::route::body::Chunks;
+use crate::common::chunks::Chunks;
 
 #[sark_json::json(ordered)]
 pub struct Item {
@@ -365,7 +365,7 @@ pub fn duplex_echo(request: DuplexReq, state: &State) -> DuplexEcho {
 
 sark_fiber::define_task_route! {
     pub H2TaskApp: State => {
-        POST "/decimal" => request(query) crate::common::route::body::decimal,
+        POST "/decimal" => request(query) crate::common::decimal::decimal,
         POST "/nested" => async(capacity = 8, body = json) nested,
         POST "/segmented" => segmented,
         POST "/large" => async(capacity = 8, body = json) large,
@@ -377,7 +377,7 @@ sark_fiber::define_task_route! {
         POST "/blocked" => async(capacity = 2, body = discarded) blocked,
         POST "/parked" => async(capacity = 8, body = discarded) repark,
         POST "/users/:user_id/teams/:team_id/retained-header" => request(path, header, query) async(capacity = 8, body = discarded) retained_header,
-        GET "/pipeline" => crate::common::route::skip::Full,
+        GET "/pipeline" => crate::common::full::Full,
         POST "/tree0" => async(capacity = 1, body = discarded) quick,
         POST "/tree1" => async(capacity = 1, body = discarded) quick,
         POST "/tree2" => async(capacity = 1, body = discarded) quick,

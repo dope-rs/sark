@@ -1,4 +1,4 @@
-use common::client::assert_shutdown;
+use common::client::Shutdown;
 use common::client::runtime::peer;
 pub mod common;
 
@@ -51,7 +51,7 @@ fn shape_and_ceiling() {
                 )
                 .expect("measure fixed responses")
             },
-            assert_shutdown,
+            &mut Shutdown,
             |cause| panic!("{cause:?}"),
         )
         .expect("fixed shutdown");
@@ -71,7 +71,7 @@ fn shape_and_ceiling() {
                     )
                     .expect("measure on-demand responses")
                 },
-                assert_shutdown,
+                &mut Shutdown,
                 |cause| panic!("{cause:?}"),
             )
             .expect("on-demand shutdown");
@@ -140,8 +140,8 @@ fn retained_keeps_backing() {
                         result.ok().expect("retained successful value")
                     };
                     let backing = [
-                        scoped.body().segment(0).expect("first segment").as_ptr(),
-                        scoped.body().segment(1).expect("second segment").as_ptr(),
+                        scoped.body().segments().nth(0).expect("first segment").as_ptr(),
+                        scoped.body().segments().nth(1).expect("second segment").as_ptr(),
                     ];
                     check_scope(
                         app.app
@@ -170,7 +170,7 @@ fn retained_keeps_backing() {
                     );
                     retained
                 },
-                assert_shutdown,
+                &mut Shutdown,
                 |cause| panic!("{cause:?}"),
             )
             .expect("fixed shutdown");
@@ -240,7 +240,7 @@ fn failures_keep_provenance() {
                 assert!(parts.contains(Part::Body));
                 assert!(bytes >= BODY_LEN);
             },
-            assert_shutdown,
+            &mut Shutdown,
             |cause| panic!("{cause:?}"),
         )
         .expect("fixed shutdown");
@@ -250,7 +250,7 @@ fn failures_keep_provenance() {
 fn check_scope(response: reply::Scoped<'_, '_>) {
     assert_eq!(response.status(), status::Code::OK);
     assert_eq!(response.body().len(), BODY_LEN);
-    assert_eq!(response.body().segments().len(), 2);
+    assert_eq!(response.body().count().into_raw(), 2);
     assert_eq!(
         response.trailers().expect("trailers").get("x-checksum"),
         Some(b"42".as_slice())
@@ -264,7 +264,7 @@ fn check_keep(response: reply::Retained) {
         Some(b"fixture".as_slice())
     );
     assert_eq!(response.body().len(), BODY_LEN);
-    assert_eq!(response.body().segments().len(), 2);
+    assert_eq!(response.body().count().into_raw(), 2);
     assert!(response.body().contiguous().is_none());
     assert!(
         response
@@ -349,7 +349,7 @@ fn detached_small_shapes_keep_unique_fields() {
                 Some(b"kept".as_slice()),
             );
             assert_eq!(response.body().contiguous(), Some(body));
-            assert_eq!(response.body().segments().len(), usize::from(!body.is_empty()));
+            assert_eq!(response.body().count().into_raw(), u32::from(!body.is_empty()));
         });
     }
 }

@@ -2,11 +2,10 @@ use std::time::Duration;
 
 use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::{segments, storage};
-use sark_core::{request::raw, route::{Own, Schema}};
 use sark_fiber::request::BodyLen;
 use sark_http::{
     payload::response::{Body as _, status},
-    request::{self, Bytes, body},
+    request::{Bytes, body},
 };
 
 use crate::common::retained::{Failure, State};
@@ -26,26 +25,6 @@ pub struct WholeReq {
     pub offset: usize,
     #[raw_body]
     pub payload: Shared,
-}
-
-impl<'d> WholeReq<'d> {
-    pub fn try_builder(id: request::Id<'d>) -> Result<
-        WholeReqTaskBuilder<'d>, <WholeReq<'static> as Own>::Error<'d>,
-    > {
-        let head = <<WholeReq<'static> as Schema>::Head as raw::Read<WholeReq<'static>>>
-            ::read::<storage::Shared>(Default::default());
-        WholeReq::start_stream(head, id)
-    }
-}
-
-impl<'d> SegmentedReq<'d> {
-    pub fn try_builder(id: request::Id<'d>) -> Result<
-        SegmentedReqTaskBuilder<'d>, <SegmentedReq<'static> as Own>::Error<'d>,
-    > {
-        let head = <<SegmentedReq<'static> as Schema>::Head as raw::Read<SegmentedReq<'static>>>
-            ::read::<storage::Shared>(Default::default());
-        SegmentedReq::start_stream(head, id)
-    }
 }
 
 #[sark_json::json(ordered)]

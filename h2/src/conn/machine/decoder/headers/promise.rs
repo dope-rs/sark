@@ -30,17 +30,17 @@ impl Promise {
         }
     }
 
-    pub(super) fn commit<R, F, C, E>(
+    pub(super) fn commit<'d, R, F, C, E>(
         self,
         assoc: registry::Association,
-        outbound: &mut outputs::Outbound<C>,
+        outbound: &mut outputs::Outbound<'d>,
         state: &mut state::State<R>,
-        prepared: header::Prepared<'_, F, C, E>,
+        prepared: header::Prepared<'_, 'd, F, C, E>,
     ) -> Result<(), conn::Error>
     where
         R: crate::Role,
         F: rules::Policy,
-        C: session::Storage,
+        C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
         E: event::Evidence,
     {
         let state::State {
@@ -121,14 +121,15 @@ impl Promise {
     }
 
     pub(in crate::conn::machine::decoder) fn handle<
+        'd,
         R: crate::Role,
         F: rules::Policy,
-        C: session::Storage,
+        C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
         A: rules::Push,
         E: event::Evidence,
     >(
         self,
-        decoder: &mut decoder::Decoder<'_, R, F, C, A, E>,
+        decoder: &mut decoder::Decoder<'_, 'd, R, F, C, A, E>,
         chain: frame::Block,
         start: usize,
         len: usize,

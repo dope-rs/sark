@@ -43,7 +43,10 @@ pub struct Success;
 
 impl dispatch::Success for Success {
     const STATUS: Code = Code::CREATED;
-    const FIELDS: Group<'static> = headers::STATIC;
+    const FIELDS: Group<'static> = field::literal!(Group::try_new(
+        headers::STATIC,
+        b"content-type: text/plain\r\nx-static:  yes\r\n",
+    ));
 }
 
 #[derive(Debug)]

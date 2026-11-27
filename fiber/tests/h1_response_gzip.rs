@@ -51,7 +51,7 @@ fn frames_compressed() {
             let end = reply.windows(4).position(|part| part == b"\r\n\r\n").expect("response head") + 4;
             let head = std::str::from_utf8(&reply[..end]).expect("response fields");
             let body = &reply[end..];
-            assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+            assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{request}\n{head}");
             if status == 200 {
                 let declared = head.lines().find_map(|line| {
                     line.strip_prefix("Content-Length: ").map(|len| len.parse::<usize>().expect("length"))
@@ -103,7 +103,7 @@ fn frames_compressed() {
         Error::NotAcceptable(Coding::GzipOnly),
         Error::Encoding { actual: 2 },
         Error::NotAcceptable(Coding::Refused),
-        Error::Size(exact::Overflow { current: usize::MAX, added: NonZero::MIN }),
+        Error::Size(exact::Overflow { current: usize::MAX, added: NonZero::<usize>::MIN }),
         Error::Wire(response::Error::PlanOverflow { current: 145, added: usize::MAX }),
         Error::Informational(Code::EARLY_HINTS),
     ].map(|cause| format!("{:?}", Failure::Output(cause)));

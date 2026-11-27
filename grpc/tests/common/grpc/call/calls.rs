@@ -221,13 +221,13 @@ impl Settings {
     }
 }
 
-pub struct Response<'a> {
-    server: &'a mut Connection<ServerRole>,
+pub struct Response<'a, 'd> {
+    server: &'a mut Connection<'d, ServerRole>,
     stream: Id,
 }
 
-impl<'a> Response<'a> {
-    pub const fn new(server: &'a mut Connection<ServerRole>, stream: Id) -> Self {
+impl<'a, 'd> Response<'a, 'd> {
+    pub const fn new(server: &'a mut Connection<'d, ServerRole>, stream: Id) -> Self {
         Self { server, stream }
     }
 
@@ -342,7 +342,7 @@ impl<'a> Response<'a> {
     }
 
     pub fn try_overlap(
-        server: &mut Connection<ServerRole>,
+        server: &mut Connection<'d, ServerRole>,
         [first, second]: [Id; 2],
     ) -> Result<(), Error> {
         Response::new(server, first).try_header()?;

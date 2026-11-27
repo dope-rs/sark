@@ -1,18 +1,16 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use crate::{runtime::paths::Paths, types::Generics};
+use crate::{app::spec::Entry, runtime::paths::Paths, types::Generics};
 
-pub(super) fn line_type(
-    paths: &Paths,
-    request: &TokenStream,
-    line_required: bool,
-) -> TokenStream {
+pub(super) fn line_type(paths: &Paths, request: &TokenStream, entry: &Entry) -> TokenStream {
     let core = &paths.core;
     let h1 = &paths.h1;
     let http = &paths.http;
-    if line_required {
+    if entry.upgrade || !entry.guards.is_empty() {
         quote!(#h1::wire::head::Source)
+    } else if !entry.request.query {
+        quote!(#http::h1::head::line::Parts)
     } else {
         quote!(
             <<#request as #core::route::Schema>::Query
@@ -24,11 +22,7 @@ pub(super) fn line_type(
     }
 }
 
-pub(super) fn projection(
-    paths: &Paths,
-    request: &TokenStream,
-    upgrade: bool,
-) -> TokenStream {
+pub(super) fn projection(paths: &Paths, request: &TokenStream, upgrade: bool) -> TokenStream {
     let core = &paths.core;
     if upgrade {
         quote!(#core::request::raw::Wire)
@@ -87,9 +81,31 @@ pub(super) fn fresh(
         <#request as #http::request::Fields>::Error,
         <#admission_ty as #http::h1::head::Admission>::Error
     >);
-    let [input, line, raw, admission, canonical, flags, cursor, source, token, end, error] =
-        names.locals(["input", "line", "raw", "admission", "canonical", "flags",
-            "cursor", "source", "token", "end", "error"]);
+    let [
+        input,
+        line,
+        raw,
+        admission,
+        canonical,
+        flags,
+        cursor,
+        source,
+        token,
+        end,
+        error,
+    ] = names.locals([
+        "input",
+        "line",
+        "raw",
+        "admission",
+        "canonical",
+        "flags",
+        "cursor",
+        "source",
+        "token",
+        "end",
+        "error",
+    ]);
     let [capacity, method] = names.locals(["capacity", "method"]);
     quote! {
         let mut #raw = <#request as #http::request::Fields>::RawHeaders::default();
@@ -114,11 +130,10 @@ pub(super) fn fresh(
                     ::core::option::Option::Some(capacity) => capacity,
                     ::core::option::Option::None => ::core::num::NonZero::<usize>::MIN,
                 };
-                let #source = match #storage::capture(#line, #capacity) {
+                let #source = match #storage::capture(#line, #capacity).map_err(#head_error::from) {
                     ::core::result::Result::Ok(source) => source,
-                    ::core::result::Result::Err(cause) => {
+                    ::core::result::Result::Err(#error) => {
                         ::core::mem::drop(#admission);
-                        let #error = #head_error::from(cause);
                         #failed
                     }
                 };
@@ -142,13 +157,28 @@ pub(super) fn fresh(
     }
 }
 
-pub(super) fn initialize(
-    names: &Generics,
-    header: &TokenStream,
-) -> TokenStream {
-    let [source, token, raw, admission, canonical, flags, cursor, params, method] =
-        names.locals(["source", "token", "raw", "admission", "canonical", "flags",
-            "cursor", "params", "method"]);
+pub(super) fn initialize(names: &Generics, header: &TokenStream) -> TokenStream {
+    let [
+        source,
+        token,
+        raw,
+        admission,
+        canonical,
+        flags,
+        cursor,
+        params,
+        method,
+    ] = names.locals([
+        "source",
+        "token",
+        "raw",
+        "admission",
+        "canonical",
+        "flags",
+        "cursor",
+        "params",
+        "method",
+    ]);
     quote!(#header {
         source: #source, token: #token, raw: #raw, admission: #admission,
         canonical: #canonical, flags: #flags, cursor: #cursor,
@@ -157,17 +187,71 @@ pub(super) fn initialize(
 }
 
 pub(super) fn after_line(
+    paths: &Paths,
     names: &Generics,
+    header_type: &TokenStream,
+    request_type: &TokenStream,
     storage: &TokenStream,
     admission_ty: &TokenStream,
     failed: TokenStream,
     ready: TokenStream,
 ) -> TokenStream {
-    let [source, params, header, error] = names.locals(["source", "params", "header", "error"]);
+    let http = &paths.http;
+    let h1 = &paths.h1;
+    let head_error = quote!(#http::h1::head::Error::<
+        <#request_type as #http::request::Fields>::Error,
+        <#admission_ty as #http::h1::head::Admission>::Error
+    >);
+    let [
+        source,
+        params,
+        header,
+        line,
+        length,
+        method,
+        cursor,
+        error,
+        cause,
+    ] = names.locals([
+        "source",
+        "params",
+        "header",
+        "line",
+        "head_length",
+        "method",
+        "cursor",
+        "error",
+        "cause",
+    ]);
+    let ty = ty(paths, header_type, request_type, storage, admission_ty);
     quote! {
-        let #header = match #storage::try_header::<#admission_ty>(#source, #params) {
-            Ok(header) => header,
-            Err(#error) => { #failed }
+        let #length = #source.as_ref().len();
+        if #length > <#admission_ty as #http::h1::head::Admission>::MAX_BYTES
+            .min(#http::h1::head::MAX_BYTES)
+        {
+            drop(#source);
+            let #error = #head_error::Length { len: #length };
+            #failed
+        }
+        let #method = #h1::wire::head::method(&#line);
+        let #cursor = match #http::h1::field::Cursor::after(&#line, 128) {
+            Ok(cursor) => cursor,
+            Err(#cause) => {
+                drop(#source);
+                let #error = #head_error::Syntax(#cause);
+                #failed
+            }
+        };
+        let mut #header: #ty = #header_type {
+            source: <#storage::Source as ::core::convert::From<#h1::wire::head::Source>>::from(#source),
+            token: ::core::default::Default::default(),
+            raw: ::core::default::Default::default(),
+            admission: ::core::default::Default::default(),
+            canonical: ::core::default::Default::default(),
+            flags: ::core::default::Default::default(),
+            cursor: #cursor,
+            params: #params,
+            method: #method,
         };
         #ready
     }
@@ -175,6 +259,7 @@ pub(super) fn after_line(
 
 pub(super) fn resume(
     names: &Generics,
+    receiver: TokenStream,
     storage: &TokenStream,
     admission_ty: &TokenStream,
     negotiate: &TokenStream,
@@ -187,7 +272,7 @@ pub(super) fn resume(
     quote! {
         let #base = #header.cursor.next();
         match #storage::resume::<#admission_ty, { #negotiate }>(
-            #header, #input.as_slice(), #base,
+            #receiver, #input.as_slice(), #base,
         ) {
             Err(#error) => { #failed }
             Ok(None) => { #more }
@@ -200,9 +285,25 @@ pub(super) fn resume(
 }
 
 pub(super) fn take_fields(names: &Generics, header_ty: &TokenStream) -> TokenStream {
-    let [header, source, token, raw, admission, canonical, params, method] =
-        names.locals(["header", "source", "token", "raw", "admission", "canonical",
-            "params", "method"]);
+    let [
+        header,
+        source,
+        token,
+        raw,
+        admission,
+        canonical,
+        params,
+        method,
+    ] = names.locals([
+        "header",
+        "source",
+        "token",
+        "raw",
+        "admission",
+        "canonical",
+        "params",
+        "method",
+    ]);
     quote! {
         let #header_ty {
             source: #source, token: #token, raw: mut #raw,
@@ -229,16 +330,43 @@ pub(super) fn finish(
         <#request as #http::request::Fields>::Error,
         <#admission_ty as #http::h1::head::Admission>::Error
     >);
-    let [parts, canonical, method, admission, admitted, layout, head_connection, response, body,
-        expectation, end, error, head_framing, head_len] =
-        names.locals(["parts", "canonical", "method", "admission", "admitted",
-            "layout", "head_connection", "response", "body", "expectation", "end", "error", "head_framing", "head_len"]);
+    let [
+        parts,
+        canonical,
+        method,
+        admission,
+        admitted,
+        layout,
+        head_connection,
+        response,
+        body,
+        expectation,
+        end,
+        error,
+        head_framing,
+        head_len,
+    ] = names.locals([
+        "parts",
+        "canonical",
+        "method",
+        "admission",
+        "admitted",
+        "layout",
+        "head_connection",
+        "response",
+        "body",
+        "expectation",
+        "end",
+        "error",
+        "head_framing",
+        "head_len",
+    ]);
     quote! {
         let #parts = #metadata;
         let (#head_framing, #layout) = match #h1::wire::head::admit::<
             <#request as #http::request::Fields>::Error,
             <#admission_ty as #http::h1::head::Admission>::Error,
-        >(&#parts, &#canonical, #method) {
+        >(#parts, &#canonical, #method) {
             Ok(value) => value,
             Err(#error) => { #failed }
         };
@@ -251,12 +379,9 @@ pub(super) fn finish(
         let #expectation = #head_framing.expectation();
         let #admitted = match <#admission_ty as #http::h1::head::Admission>::finish(
             #admission, #admission_input, &#canonical, #body
-        ) {
+        ).map_err(#head_error::Admission) {
             ::core::result::Result::Ok(value) => value,
-            ::core::result::Result::Err(cause) => {
-                let #error = #head_error::Admission(cause);
-                #failed
-            }
+            ::core::result::Result::Err(#error) => { #failed }
         };
         let #response = #h1::wire::response::Context::new(#method, #parts.version())
             .with_connection(#head_connection)
@@ -299,7 +424,6 @@ pub(super) fn query(
         )
     }
 }
-
 
 pub(super) fn line_owner(paths: &Paths) -> TokenStream {
     let core = &paths.core;
@@ -375,26 +499,6 @@ pub(super) fn line_resume(
     }
 }
 
-pub(super) fn line_complete(
-    paths: &Paths,
-    names: &Generics,
-    methods: &TokenStream,
-    failed: TokenStream,
-    ready: TokenStream,
-) -> TokenStream {
-    let h1 = &paths.h1;
-    let [input, source, fragment, error] =
-        names.locals(["input", "source", "fragment", "error"]);
-    quote! {
-        let #source = match #h1::wire::head::parse(#source, #methods) {
-            Ok(source) => source,
-            Err(#error) => { #failed }
-        };
-        #input.consume_max(#fragment.len());
-        #ready
-    }
-}
-
 pub(super) fn line_prefixed(
     paths: &Paths,
     names: &Generics,
@@ -404,15 +508,28 @@ pub(super) fn line_prefixed(
 ) -> TokenStream {
     let h1 = &paths.h1;
     let http = &paths.http;
-    let [prefix, prefix_bytes, source, capacity, fragment, error] =
-        names.locals(["prefix", "prefix_bytes", "source", "capacity", "fragment", "error"]);
+    let [prefix, prefix_bytes, source, capacity, fragment, error] = names.locals([
+        "prefix",
+        "prefix_bytes",
+        "source",
+        "capacity",
+        "fragment",
+        "error",
+    ]);
     let owner = line_owner(paths);
     let fragment_code = line_fragment(paths, names, quote!(#prefix_bytes), failed.clone());
     let owned_failed = quote! {
         ::core::mem::drop(#source);
         #failed
     };
-    let extend = line_extend(paths, names, quote!(&mut #source), owned_failed, more, complete);
+    let extend = line_extend(
+        paths,
+        names,
+        quote!(&mut #source),
+        owned_failed,
+        more,
+        complete,
+    );
     quote! {
         let #prefix_bytes = #prefix.as_ref();
         if #http::h1::head::line::Request::try_partial(#prefix_bytes).is_err() {
@@ -441,7 +558,6 @@ pub(super) fn line_prefixed(
     }
 }
 
-
 pub(super) fn cold_type(paths: &Paths, name: &TokenStream) -> TokenStream {
     let core = &paths.core;
     let h1 = &paths.h1;
@@ -464,11 +580,10 @@ pub(super) fn cold_start(
     failed: TokenStream,
     ready: TokenStream,
 ) -> TokenStream {
-    let [line, header, error] = names.locals(["line", "header", "error"]);
+    let [header, error] = names.locals(["header", "error"]);
     let ty = cold_type(paths, name);
     quote! {
-        let #line = #line_value;
-        let mut #header: #ty = match #name::try_cold(&#line) {
+        let mut #header: #ty = match #name::try_cold(&#line_value) {
             Ok(header) => header,
             Err(#error) => { #release_line #failed }
         };
@@ -484,9 +599,12 @@ pub(super) fn cold_fields(
     failed: TokenStream,
     complete: TokenStream,
 ) -> TokenStream {
-    let [input, header, end, error] =
-        names.locals(["input", "header", "end", "error"]);
-    let base = if fresh { quote!(0usize) } else { quote!(#header.cursor.next()) };
+    let [input, header, end, error] = names.locals(["input", "header", "end", "error"]);
+    let base = if fresh {
+        quote!(0usize)
+    } else {
+        quote!(#header.cursor.next())
+    };
     quote! {
         match #header.read(#input.as_slice(), #base) {
             Err(#error) => { #failed }
@@ -535,22 +653,20 @@ pub(super) fn line_arm(
     paths: &Paths,
     names: &Generics,
     state: &super::plan::State,
-    methods: &TokenStream,
     failed: TokenStream,
-    routed: TokenStream,
 ) -> TokenStream {
-    let [input, rest, source] = names.locals(["input", "rest", "source"]);
+    let [input, rest, source, fragment] = names.locals(["input", "rest", "source", "fragment"]);
     let state_name = &state.name;
     let project = state.value(paths, names, &line_owner(paths), &source);
     let release = super::plan::State::drop(names, &source);
     let take = super::plan::State::take(names, &source);
-    let ready = line_complete(paths, names, methods, failed.clone(), routed);
     let more = pause(paths, names);
     let read = line_resume(
-        paths, names,
+        paths,
+        names,
         quote! { #release #failed },
         more,
-        quote! { #take #ready },
+        quote! { #take (#source, #fragment.len()) },
     );
     quote! {
         #state_name::Line { .. } => {
@@ -565,28 +681,27 @@ pub(super) fn prefix_arm(
     paths: &Paths,
     names: &Generics,
     state: &super::plan::State,
-    methods: &TokenStream,
     failed: TokenStream,
-    routed: TokenStream,
 ) -> TokenStream {
-    let [input, rest, request, prefix, source] =
-        names.locals(["input", "rest", "request", "prefix", "source"]);
+    let [input, rest, request, prefix, source, fragment] =
+        names.locals(["input", "rest", "request", "prefix", "source", "fragment"]);
     let state_name = &state.name;
-    let ready = line_complete(paths, names, methods, failed.clone(), routed);
     let failed = quote! {
         *#request = #state_name::Empty;
         #failed
     };
     let pause = pause(paths, names);
     let read = line_prefixed(
-        paths, names, failed,
+        paths,
+        names,
+        failed,
         quote! {
             *#request = #state_name::Line { source: #source };
             #pause
         },
         quote! {
             *#request = #state_name::Empty;
-            #ready
+            (#source, #fragment.len())
         },
     );
     quote! {
@@ -616,7 +731,11 @@ pub(super) fn stored_head(
     let fields = take_fields(names, &state.header);
     let input = names.local("input");
     let read = resume(
-        names, storage, admission, negotiate,
+        names,
+        quote!(#header),
+        storage,
+        admission,
+        negotiate,
         pause(paths, names),
         quote! { #release #failed },
         quote! {
@@ -660,24 +779,34 @@ pub(super) fn enter_head(
     names: &Generics,
     state: &super::plan::State,
     index: usize,
-    request_type: &TokenStream,
     storage: &TokenStream,
     admission: &TokenStream,
     negotiate: &TokenStream,
     failed: TokenStream,
     complete: TokenStream,
 ) -> TokenStream {
-    let request = names.local("request");
+    let [request, header, input] = names.locals(["request", "header", "input"]);
     let state_name = &state.name;
     let variant = super::plan::State::head(index);
-    let header = names.local("header");
-    let read = stored_head(
-        paths, names, state, request_type, storage, admission, negotiate, failed, complete,
-    );
-    quote! {
-        *#request = #state_name::#variant { header: #header };
-        #read
-    }
+    let fields = take_fields(names, &state.header);
+    let pause = pause(paths, names);
+    resume(
+        names,
+        quote!(&mut #header),
+        storage,
+        admission,
+        negotiate,
+        quote! {
+            *#request = #state_name::#variant { header: #header };
+            #pause
+        },
+        quote! { drop(#header); #failed },
+        quote! {
+            #fields
+            let #input = *#input;
+            #complete
+        },
+    )
 }
 
 pub(super) fn cold_arm(
@@ -694,7 +823,9 @@ pub(super) fn cold_arm(
     let take = super::plan::State::take(names, &header);
     let fields = take_fields(names, &state.header);
     let read = cold_fields(
-        names, false, pause(paths, names),
+        names,
+        false,
+        pause(paths, names),
         quote! { #release #failed },
         quote! { #take #fields #complete },
     );
@@ -707,17 +838,15 @@ pub(super) fn cold_arm(
     }
 }
 
-pub(super) fn rejection(
-    paths: &Paths,
-    names: &Generics,
-    upgrade: bool,
-) -> TokenStream {
+pub(super) fn rejection(paths: &Paths, names: &Generics, upgrade: bool) -> TokenStream {
     let h1 = &paths.h1;
     let http = &paths.http;
     let [error, cause] = names.locals(["error", "cause"]);
     let admission = if upgrade {
         quote!(#h1::wire::parsing::Rejection::Failed(#h1::wire::Failure::Upgrade(#cause)))
-    } else { quote!(match #cause {}) };
+    } else {
+        quote!(match #cause {})
+    };
     quote!(match #error {
         #http::h1::head::Error::Storage(#cause) =>
             #h1::wire::parsing::Rejection::Failed(

@@ -1,3 +1,8 @@
+use std::{ops::ControlFlow, task::Poll};
+use std::mem::MaybeUninit;
+use o3::mem::slot;
+use sark_json::segment::Materialize;
+
 use std::num::NonZero;
 pub mod common;
 
@@ -6,7 +11,7 @@ use common::{
     segment::{self, COPIED},
 };
 use o3::buffer::{resident, storage};
-use sark_json::segment::{Decoder, Outcome, Progress, frames::Frames};
+use sark_json::segment::{Decoder, Outcome, frames::Frames};
 
 #[test]
 fn scoped_field_budget() {
@@ -14,13 +19,13 @@ fn scoped_field_budget() {
     for budget in [1, 7, 8, 9] {
         let budget = NonZero::new(budget).expect("budget");
         let mut decoder =
-            Decoder::<Message>::from_scoped(vec![resident::Shared::from(bytes.as_slice())])
+            Decoder::<Message>::new(vec![resident::Shared::from(bytes.as_slice())])
                 .expect("decoder");
         for _ in 0..(bytes.len() + COPIED.len() - 1) / budget.get() {
-            assert!(matches!(decoder.poll(budget), Progress::Pending));
+            assert!(matches!(decoder.poll(budget, ControlFlow::Break(())), Poll::Pending));
         }
-        let value = match decoder.poll(NonZero::<usize>::MAX) {
-            Progress::Ready(value) => Some(value),
+        let value = match decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())) {
+            Poll::Ready(Ok(ControlFlow::Break(((), value)))) => Some(value),
             _ => None,
         }
         .expect("decode");
@@ -33,16 +38,16 @@ fn scoped_array_budget() {
     let bytes = segment::ARRAY.concat();
     for budget in [1, 7, 8, 9] {
         let budget = NonZero::new(budget).expect("budget");
-        let mut frames =
-            Frames::from_scoped(vec![resident::Shared::from(bytes.as_slice())]).expect("frames");
+        let mut frames_storage = MaybeUninit::uninit();
+        let mut frames = slot::Vacant::new(&mut frames_storage).insert(Frames::from_scoped(vec![resident::Shared::from(bytes.as_slice())]).expect("frames"));
         for _ in 0..(bytes.len() + COPIED.len() - 1) / budget.get() {
-            frames = match frames.step(budget) {
+            frames = match Materialize::step(frames, budget) {
                 Outcome::Pending(next) => Some(next),
                 _ => None,
             }
             .expect("budget");
         }
-        let values = match frames.step(NonZero::<usize>::MAX) {
+        let values = match Materialize::step(frames, NonZero::<usize>::MAX) {
             Outcome::Ready(values) => Some(values),
             _ => None,
         }
@@ -65,22 +70,23 @@ fn escaped_replay_budget() {
             NonZero::<usize>::MIN,
         ),
     ] {
-        let mut frames = Frames::from_scoped(
+        let mut frames_storage = MaybeUninit::uninit();
+        let mut frames = slot::Vacant::new(&mut frames_storage).insert(Frames::from_scoped(
             bytes
                 .chunks(chunk.get())
                 .map(resident::Shared::from)
                 .collect(),
         )
-        .expect("frames");
+        .expect("frames"));
         let charged = bytes.len() + bytes.len() - 4 + bytes.len().div_ceil(chunk.get());
         for _ in 0..(charged - 1) / budget.get() {
-            frames = match frames.step(budget) {
+            frames = match Materialize::step(frames, budget) {
                 Outcome::Pending(next) => Some(next),
                 _ => None,
             }
             .expect("budget");
         }
-        let values = match frames.step(budget) {
+        let values = match Materialize::step(frames, budget) {
             Outcome::Ready(values) => Some(values),
             _ => None,
         }
@@ -94,9 +100,10 @@ fn retains_array_view() {
     for budget in [NonZero::<usize>::MIN, NonZero::<usize>::MAX] {
         let owner = storage::Shared::try_copy(&segment::ARRAY.concat()).expect("owner");
         let expected = owner.as_ptr().wrapping_add(2);
-        let mut frames = Frames::from_scoped(vec![resident::Shared::from(owner)]).expect("frames");
+        let mut frames_storage = MaybeUninit::uninit();
+        let mut frames = slot::Vacant::new(&mut frames_storage).insert(Frames::from_scoped(vec![resident::Shared::from(owner)]).expect("frames"));
         let values = loop {
-            match frames.step(budget) {
+            match Materialize::step(frames, budget) {
                 Outcome::Pending(next) => frames = next,
                 Outcome::Ready(values) => break Ok(values),
                 Outcome::Failed(error) => break Err(error),

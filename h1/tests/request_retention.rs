@@ -55,7 +55,7 @@ fn retains_fragmented_head() {
     let mut input = HEAD[..split].to_vec();
     let request = common::head::parsed(&input, u8::MAX);
     let (source, usage) = Tracker::activity(|| {
-        <Wire as Storage<Request, line::Parts>>::capture(request, NonZero::<usize>::MIN)
+        <Wire as Storage<Request, line::Parts>>::capture(&request, NonZero::<usize>::MIN)
             .expect("partial head source")
     });
     assert!(usage.allocated_bytes <= split + 64);

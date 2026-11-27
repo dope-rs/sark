@@ -1,14 +1,12 @@
 pub mod common;
 
-use std::ops::ControlFlow;
-
 use common::requests::Plan as _;
 use dope_test::alloc::Tracker;
-use o3::buffer::{hold::ranges, resident, segments::Shape, storage};
+use o3::buffer::{hold::ranges, resident, segments::Source, storage};
 use sark_core::body::{self, Policy as _, admit, admit::Retention};
 use sark_http::{
     payload::owned,
-    request::body::{Error, Ref},
+    request::body::Ref,
 };
 
 #[global_allocator]
@@ -34,12 +32,8 @@ fn segments_keep_owners() {
     let ranges = [(1, 3), (5, 8)];
     let ranges = ranges::Set::try_new(input.as_slice(), &ranges, 5).expect("range admission");
     let source = Ref::from_ranges(&ranges);
-    let body = Retention::Retained.plan(5).try_finish(5, 5, source).expect("body admission");
-    let (result, allocations) = Tracker::count(|| body::Segmented::complete((), body));
-    let view = match result.expect("segmented projection") {
-        ControlFlow::Continue(view) => view,
-        ControlFlow::Break(never) => match never {},
-    };
+    let (result, allocations) = Tracker::count(|| body::Segmented::fresh(source, (), 5));
+    let view = result.expect("segmented projection").continue_value().expect("borrowed body");
     assert_eq!(allocations, 0);
     assert!(view.segments().eq([b"ab".as_slice(), b"cde".as_slice()]));
     assert_eq!(view.len(), 5);
@@ -48,33 +42,24 @@ fn segments_keep_owners() {
 
 #[test]
 fn contiguous_coalesces() {
-    let first = resident::Shared::from(b"ab".as_slice());
-    let second = resident::Shared::from(b"cde".as_slice());
-    let mut source = Shape::from(first);
-    source.try_append(Shape::from(second)).expect("two segments");
+    let first = b"ab".as_slice();
+    let second = b"cde".as_slice();
+    let mut source = Source::from(resident::Shared::from(first));
+    source.try_append(Source::from(resident::Shared::from(second))).expect("two segments");
     let body = Retention::Retained.plan(5).try_finish(5, 5, source).expect("body admission");
-    let failure = Tracker::fail_after(0, || body::Contiguous::complete((), body))
+    let failure = Tracker::fail_after(0, || body::Contiguous::normalize(body.into_source(), 5))
         .err().expect("coalescing must reject the exhausted allocation");
-    let (body, error) = failure.into_parts();
-    assert!(matches!(
-        error,
-        Error::Owned(owned::Error::Storage(storage::AllocError::Exhausted(_)))
-    ));
-    let owner = match body::Contiguous::complete((), body).expect("contiguous projection") {
-        ControlFlow::Break(owner) => owner,
-        ControlFlow::Continue(never) => match never {},
-    };
-    assert_eq!(owner.as_slice(), b"abcde");
+    let (source, error) = failure.into_parts();
+    assert!(matches!(error, storage::AllocError::Exhausted(_)));
+    assert!(source.segments().map(<[u8]>::as_ptr)
+        .eq([first.as_ptr(), second.as_ptr()]));
+    let owner = body::Contiguous::normalize(source, 5).expect("contiguous projection");
+    assert_eq!(owner.as_ref(), b"abcde");
 }
 
 #[test]
 fn discarded_keeps_len() {
-    let body = Retention::Discarded.plan(5).try_finish(5, 5, ()).expect("discarded admission");
-    assert_eq!(body.len(), 5);
-    let len = match body::Discarded::complete((), body).expect("discarded projection") {
-        ControlFlow::Continue(len) => len,
-        ControlFlow::Break(never) => match never {},
-    };
+    let len = body::Discarded::normalize((), 5).expect("discarded projection");
     let view = Ref::from(len);
     assert_eq!(view.len(), 5);
     assert!(view.count().is_empty());
@@ -87,42 +72,37 @@ fn discarded_keeps_len() {
 fn retained_moves_storage() {
     let owner = storage::Shared::try_copy(b"retained").expect("storage allocation");
     let pointer = owner.as_ptr();
-    let source = Shape::from(resident::Shared::from(owner));
+    let source = Source::from(resident::Shared::from(owner));
     let body = Retention::Retained.plan(8).try_finish(8, 8, source).expect("retained admission");
-    let (result, count) = Tracker::count(|| body::Contiguous::complete((), body));
+    let (result, count) = Tracker::count(|| body::Contiguous::normalize(body.into_source(), 8));
     assert_eq!(count, 0);
-    let owner = match result.expect("retained projection") {
-        ControlFlow::Break(owner) => owner,
-        ControlFlow::Continue(never) => match never {},
-    };
-    assert_eq!(owner.as_slice().as_ptr(), pointer);
-    assert_eq!(owner.len(), 8);
+    let owner = result.expect("retained projection");
+    assert_eq!(owner.as_ref().as_ptr(), pointer);
+    assert_eq!(owner.as_ref().len(), 8);
 }
 
 #[test]
-fn rejection_keeps_owner() {
+fn fresh_failure_keeps_borrow() {
     let input = Vec::from(b"_ab__cde_");
     let ranges = [(1, 3), (5, 8)];
     let ranges = ranges::Set::try_new(input.as_slice(), &ranges, 5).expect("range admission");
     let source = Ref::from_ranges(&ranges);
-    let body = Retention::Retained.plan(5).try_finish(5, 5, source).expect("body admission");
-    let failure = body::Contiguous::complete((), body)
-        .err().expect("borrowed projection rejection");
-    let (body, error) = failure.into_parts();
-    assert!(
-        matches!(error, Error::Borrowed { len: 5, count } if count.into_raw() == 2),
-        "exact borrowed rejection",
-    );
-    let source = body.into_source();
+    let failure = Tracker::fail_after(0, || body::Contiguous::fresh(source, (), 5))
+        .err().expect("borrowed normalization allocation");
+    assert!(matches!(failure, owned::Error::Storage(storage::AllocError::Exhausted(_))));
     assert_eq!(source.len(), 5);
     assert_eq!(source.segments().next(), Some(b"ab".as_slice()));
+    assert_eq!(source.segment(0).map(<[u8]>::as_ptr), Some(input[1..].as_ptr()));
+    let owner = body::Contiguous::fresh(source, (), 5)
+        .expect("fresh normalization").break_value().expect("copied ranges");
+    assert_eq!(owner.as_ref(), b"abcde");
 }
 
 #[test]
 fn admission_returns_source() {
     let source = storage::Shared::try_copy(b"four").expect("body owner");
     let pointer = source.as_ptr();
-    let source = Shape::from(resident::Shared::from(source));
+    let source = Source::from(resident::Shared::from(source));
     let (result, allocs) = Tracker::count(|| Retention::Retained.plan(3).try_finish(3, 4, source));
     assert_eq!(allocs, 0);
     let failure = result.expect_err("declared length rejection");
@@ -142,7 +122,7 @@ fn admission_returns_source() {
 fn completion_keeps_source() {
     let source = storage::Shared::try_copy(b"four").expect("body owner");
     let pointer = source.as_ptr();
-    let source = Shape::from(resident::Shared::from(source));
+    let source = Source::from(resident::Shared::from(source));
     let (result, allocs) = Tracker::count(|| Retention::Retained.plan(5).try_finish(5, 5, source));
     assert_eq!(allocs, 0);
     let failure = result.expect_err("retained length rejection");

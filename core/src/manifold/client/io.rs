@@ -4,11 +4,9 @@ use o3::{
     mem::{self, Return, lease},
 };
 
-use crate::life::session;
-
 /// Bytes removed from protocol staging by one committed write.
 #[must_use = "the returned write owns bytes removed from its session"]
-pub enum Output<C: session::Storage> {
+pub enum Output<C> {
     Buffered(usize),
     Split { prefix_len: usize, body: C },
 }

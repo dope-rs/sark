@@ -1,7 +1,6 @@
 use core::{marker, mem};
 
-use o3::buffer::hold;
-use sark_core::{life::session, manifold::schedule};
+use sark_core::manifold::schedule;
 
 use crate::{
     Endpoint,
@@ -61,10 +60,10 @@ impl<R: crate::Role> State<R> {
         self.flush_resets(&mut tail);
     }
 
-    pub(in crate::conn::machine) fn finish_write<C: session::Storage, E: event::Receipt<C>>(
+    pub(in crate::conn::machine) fn finish_write<'d, E: event::Receipt>(
         &mut self,
-        write: payloads::Write<C>,
-    ) -> event::Write<E, C> {
+        write: payloads::Write<'d>,
+    ) -> event::Write<'d, E> {
         use payloads::Write;
 
         match write {
@@ -132,13 +131,12 @@ impl<R: crate::Role> State<R> {
     }
 
     /// Drains a subset of the ledger's admitted byte totals and bounded record count.
-    pub(in crate::conn::machine) fn retire_write<C, E>(
+    pub(in crate::conn::machine) fn retire_write<'d, E>(
         &mut self,
-        egress: &mut outputs::Egress<C>,
+        egress: &mut outputs::Egress<'d>,
         id: stream::Id,
     ) -> Option<E::Retired>
     where
-        C: session::Storage,
         E: event::Evidence,
     {
         if let Some(key) = egress.headers.pending()
@@ -146,53 +144,30 @@ impl<R: crate::Role> State<R> {
         {
             egress.headers.discard(key);
         }
-        let mut retired: Option<event::Retirement> = None;
-        egress.outbound.payloads.drain(id, |payload, resident| {
-            let payloads::Shared::Data(data) = payload else {
-                return;
-            };
-            if E::OBSERVED {
-                let body_len = data.body.as_ref().map_or(0, |body| body.as_ref().len());
-                let released = hold::Charge::from_owner(body_len, resident);
-                let charge = match &retired {
-                    Some(event::Retirement { charge: total, .. }) => hold::Charge::from_commit(
-                        total.logical_bytes.wrapping_add(released.logical_bytes),
-                        total.resident_bytes.wrapping_add(released.resident_bytes),
-                        total.owners.wrapping_add(released.owners),
-                    ),
-                    None => released,
-                };
-                retired = Some(event::Retirement {
-                    stream_id: data.credit.stream(),
-                    charge,
-                });
-            }
-            self.cancel_flow(data.credit);
-        });
-        retired.and_then(E::project)
+        egress.outbound.payloads.retire::<R, E>(id, self)
     }
 
     /// Closes an active stream after its wire reset has committed.
-    pub(in crate::conn::machine) fn retire<C: session::Storage, E: event::Evidence>(
+    pub(in crate::conn::machine) fn retire<'d, E: event::Evidence>(
         &mut self,
-        egress: &mut outputs::Egress<C>,
+        egress: &mut outputs::Egress<'d>,
         key: stream::Key,
     ) -> Option<E::Retired> {
-        let retired = self.retire_write::<C, E>(egress, key.id());
+        let retired = self.retire_write::<E>(egress, key.id());
         self.active_streams
             .remove_key(key, self.lifecycle.keeps_events());
         retired
     }
 
     /// Finishes a reset already committed through the original registry entry.
-    pub(in crate::conn::machine) fn finish_reset<S, B, C: session::Storage, E: event::Evidence>(
+    pub(in crate::conn::machine) fn finish_reset<'d, S, B, E: event::Evidence>(
         &mut self,
-        egress: &mut outputs::Egress<C>,
+        egress: &mut outputs::Egress<'d>,
         key: stream::Key,
         error: numbers::ErrorCode,
-        notify: Option<events::Reset<'_, S, B, C, E>>,
+        notify: Option<events::Reset<'_, 'd, S, B, E>>,
     ) -> Result<(), conn::Error> {
-        let retired = self.retire_write::<C, E>(egress, key.id());
+        let retired = self.retire_write::<E>(egress, key.id());
         let outbound = &mut egress.outbound;
         self.flush_resets(outbound);
         if let Some(notify) = notify {

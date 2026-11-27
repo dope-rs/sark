@@ -2,17 +2,20 @@ pub mod common;
 
 use std::{cell::Cell, num::NonZero, pin::pin, task::Poll};
 
-use dope::core::driver::route::{Epoch, indices::SlotIndex};
+use dope::core::driver::{
+    route::{Epoch, indices::SlotIndex},
+    schedule::app::step,
+};
 use dope_fiber::{
     abi::Task,
-    context::Context,
+    context::{Context, raw::Live},
     task::storage::{
-        fixed::schedule::{self, Pool},
+        fixed::schedule::{self, Storage},
         scope,
     },
 };
 use dope_test::alloc::Tracker;
-use o3::buffer::{resident, segments::{self, Shape}, storage};
+use o3::buffer::{resident, segments::Source, storage};
 use sark_core::{body, manifold::task::request::Input, route::{Own, Schema}};
 use sark_fiber::{
     driver::{Binding, route::KeyTag, schedule::ready::task::owner, settings},
@@ -23,7 +26,7 @@ use sark_http::{payload::response::status::Code, request::Seq};
 use crate::common::route::glue::{
     empty::{
         self, __SarkHandlerBuiltX6275696C74, __SarkHandlerPlainX706C61696E,
-        __SarkHandlerTrackedX747261636B6564, DROPS, Head,
+        __SarkHandlerTrackedX747261636B6564, DROPS,
     },
     storage::Domain,
 };
@@ -100,16 +103,16 @@ fn discard_keeps_pipeline() -> Result<(), Error> {
 
 #[test]
 fn first_poll_drops_request() {
-    type Tasks<'d, F> = Pool<'d, F, Domain, ()>;
+    type Tasks<'d, F> = Storage<'d, F, Domain, (), Domain>;
     with_scope(settings::Config::default(), |scope| {
-        let (_, mut driver, mut control) = scope.split();
+        let (_, driver, mut control) = scope.split();
         let core = driver.driver_ref();
         let timer = core.timer();
         let binding = Binding::new(timer, owner::Capacity::new(NonZero::<u32>::MIN));
         let ids = Seq::new(binding.sequence());
         let calls = (Cell::new(0),);
         DROPS.set(0);
-        assert!(Head::empty_task().is_none());
+        assert!(empty::Tracked::empty_task().is_none());
         assert_eq!(DROPS.get(), 0);
         let target = core
             .ready()
@@ -119,16 +122,19 @@ fn first_poll_drops_request() {
                     .dispatch(),
             )
             .expect("ready slot");
-        let mut tasks =
-            pin!(Tasks::try_new(o3::depot::capacity::Count::new(1)).expect("fixed storage"));
+        let mut tasks = pin!(Tasks::try_owned(
+            o3::depot::capacity::Count::new(1), binding.owners(),
+        ).expect("fixed storage"));
+        let task_owner = owner::Owner::<Domain>::from(Domain);
+        assert!(tasks.as_ref().owners().register(task_owner).is_ok());
         // Retain earlier outputs while the next request reuses the only task slot.
         let completed = scope::Scope::with(tasks.as_mut(), |mut tasks| {
             [0, 1].map(|len| {
                 calls.0.set(0);
                 DROPS.set(0);
-                let body = empty::body(
+                let body = empty::body::<<empty::Tracked as Own>::Codec<'_>>(
                     <empty::Tracked as Schema>::BODY_RETENTION,
-                    Tracked::MAX_BODY, len, Shape::Empty,
+                    Tracked::MAX_BODY, len, Source::EMPTY,
                 );
                 let input = empty::Tracked::buffered(
                     (), ids.try_next().expect("unpolled identity"), body,
@@ -137,27 +143,43 @@ fn first_poll_drops_request() {
                 drop(Tracked::invoke_task((input, &calls, timer)));
                 assert_eq!(calls.0.get(), 0);
                 assert_eq!(DROPS.get(), 0);
-                let body = empty::body(
+                let body = empty::body::<<empty::Tracked as Own>::Codec<'_>>(
                     <empty::Tracked as Schema>::BODY_RETENTION,
-                    Tracked::MAX_BODY, len, Shape::Empty,
+                    Tracked::MAX_BODY, len, Source::EMPTY,
                 );
                 let input = empty::Tracked::buffered(
                     (), ids.try_next().expect("polled identity"), body,
                 );
                 let _ = tasks
-                    .try_admit((), target.target().into())
+                    .try_admit(task_owner, target.target().into())
+                    .ok()
                     .expect("fixed quota released before output")
                     .insert((Tracked::invoke_task((input, &calls, timer)), ()));
                 assert_eq!(calls.0.get(), 0);
                 assert_eq!(DROPS.get(), 0);
                 let turn = control.begin();
                 let schedule::result::Selection::Ready(selected) =
-                    tasks.as_mut().select(turn.turn().app())
+                    tasks.as_mut().select(owner::Scope::Any, turn.turn().app())
                 else {
                     panic!("fixed task ready");
                 };
-                let schedule::result::Outcome::Complete { output, .. } =
-                    selected.drive(&mut driver)
+                let (mut state, context, permit) = selected.into_parts(driver.context());
+                let (output, requeue, receipt) = {
+                    let mut context = pin!(context);
+                    let (admit, receipt) = context.as_mut().admitted(permit);
+                    // SAFETY: Ready discards this same selected slot before another poll.
+                    let output = unsafe { Live::new(state.parts_mut().0.value()) }.admitted(admit);
+                    let requeue = context.as_ref().get_ref().take_requeue();
+                    (output, requeue, receipt)
+                };
+                let state = state.into_parts().0;
+                match &output {
+                    Poll::Ready(_) => state.discard(),
+                    Poll::Pending if requeue => drop(state.enqueue()),
+                    Poll::Pending => drop(state.idle()),
+                }
+                receipt.settle(step::Flow::Batch);
+                let Poll::Ready(output) = output
                 else {
                     panic!("fixed task complete");
                 };
@@ -183,11 +205,8 @@ fn first_poll_drops_request() {
             let owner = resident::Shared::from(
                 storage::Shared::try_copy(&bytes).expect("body storage"),
             );
-            let source = match segments::Item::new(owner) {
-                std::ops::ControlFlow::Continue(item) => Shape::One(item),
-                std::ops::ControlFlow::Break(_) => Shape::Empty,
-            };
-            let body = empty::body(
+            let source = Source::from(owner);
+            let body = empty::body::<<common::route::chunked::apps::JsonReq as Own>::Codec<'_>>(
                 <common::route::chunked::apps::JsonReq as Schema>::BODY_RETENTION,
                 Built::MAX_BODY, bytes.len(), source,
             );
@@ -198,14 +217,12 @@ fn first_poll_drops_request() {
             for poll in 1..=polls {
                 let ready = poll == polls;
                 let turn = control.begin();
-                let output = turn.turn().app().share::<1, _>(|share| {
-                    Context::with_target(
-                        target.target(),
-                        share.work(),
-                        driver.reborrow(),
-                        |context| context.poll(task.as_mut()),
-                    )
-                });
+                let output = {
+                    let work = turn.turn().app();
+                    let _share = work.share::<1>();
+                    let mut context = pin!(Context::new(target.target(), work, driver.context()));
+                    context.as_mut().poll(task.as_mut())
+                };
                 let status = output.map(|output| {
                     output
                         .map(|reply| reply.status)

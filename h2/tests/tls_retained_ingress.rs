@@ -25,10 +25,10 @@ use dope::manifold::network::listener::config;
 use dope::manifold::timing;
 use dope::net::tcp;
 use dope::manifold::network::wire::domain;
-use dope::runtime::executor;
-use dope::runtime::executor::{Build as _, session};
+use dope::core::executor;
+use dope::core::executor::{Build as _, session};
 use dope::runtime::random::HashState;
-use dope::runtime::topology::lending;
+use dope::core::topology::lending;
 use dope_test::{harness::server::Pair, reclaim::Reports};
 use dope_tls::{
     config::raw::Identity,

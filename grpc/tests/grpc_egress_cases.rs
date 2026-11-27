@@ -1,9 +1,13 @@
 use dope::{
     core::driver::{life::{creation::Attempt, domain::Teardown}, route::KeyTag, settings::{self, claim::Needs}},
     manifold::{self, network::listener},
-    runtime::{executor::{self, Build as _}, topology::lending},
+    core::{executor::{self, Build as _}, topology::lending},
 };
 pub mod common;
+
+use sark_grpc::server::runtime::run::Application;
+
+use common::grpc::settings::Error as ServeError;
 
 use std::{
     cell::Cell,
@@ -13,7 +17,7 @@ use std::{
 
 use dope::{
     core::driver::route::{FrameworkTag, Tag, kind},
-    runtime::executor::session,
+    core::executor::session,
 };
 use dope_test::{
     harness::{
@@ -26,17 +30,14 @@ use sark_core::manifold::stream::Section;
 use sark_grpc::{
     Code, Status,
     server::{
-        Bank, Plan,
+        Bank,
         config::{Limits, Output},
-        mode,
-        service::handler::output::Streaming,
     },
 };
 
 use crate::common::{
     codec::Bytes,
     grpc::{
-        State,
         call::egress::{capacity::Waiters, failure, reply::Reply, streams},
         settings::Settings,
     },
@@ -57,13 +58,10 @@ fn backpressure() {
                 let drops = LocalGate::new();
                 let dropped = drops.handle();
                 let mut requests = streams::Observed::new(Vec::new());
-                let handler = State::new(
-                    Streaming::new(streams::Backpressure(&requests), Bytes),
-                    dropped,
-                );
+                let handler = streams::Backpressure(&requests, dropped);
                 let bank = Bank::try_new(config.connections.count(), config.limits)
                     .expect("gRPC readiness bank");
-                let recipe = Plan::new(handler, &bank, mode::Direct);
+                let recipe = Application::new(handler, &bank);
                 let plan = config.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
                 let layout = Needs::from_tree(&plan)
                     .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
@@ -80,7 +78,7 @@ fn backpressure() {
                         let mut watch = listener::Watch::new();
                         let completed = {
                             let (watch, wait) = watch.split();
-                            let native = Settings::bind(plan, recipe, watch, &mut session.driver())
+                            let native = Settings::bind(plan, recipe, listener::handler::failures::Close, watch, &mut session.driver())
                                 .map_err(lending::Error::Build)?;
                             match session.admit(None) {
                                 Ok(session) => session.with_app(manifold::app::Host::new(native), |app| {
@@ -151,18 +149,22 @@ fn status() {
         .run(
             move |context, listener| {
                 let mut requests = Cell::new(Vec::new());
-                let handler = State::new(Streaming::new(streams::Failure(&requests), Bytes), ());
-                let retired = config
-                    .try_serve_on(handler, context, listener,
-                        |cause| panic!("{cause:?}"),
-                    )
+                let handler = streams::Failure(&requests);
+                let bank = Bank::try_new(config.connections.count(), config.limits)
+                    .map_err(ServeError::Bank)?;
+                let retired = config.try_serve_on(
+                    Application::new(handler, &bank),
+                    context,
+                    listener,
+                    |cause| panic!("{cause:?}"),
+                )
                     .expect("gRPC readiness bank");
                 assert!(
                     retired.is_empty(),
                     "unexpected server retirement: {retired:?}"
                 );
                 assert_eq!(requests.get_mut().as_slice(), &[b"request".to_vec()]);
-                Ok::<(), Infallible>(())
+                Ok::<(), ServeError>(())
             },
             |address| {
                 let reply = Reply::try_exchange(address, b"/proof/Status", &[b"request"], true)
@@ -189,20 +191,21 @@ fn encode_rollback() {
     pair.run(
         move |context, listener| {
             let codes = Cell::new([None; 2]);
-            let retired = settings
-                .try_serve_on(
-                    failure::Encoded(&codes),
-                    context,
-                    listener,
-                    |cause| panic!("{cause:?}"),
-                )
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)
+                .map_err(ServeError::Bank)?;
+            let retired = settings.try_serve_on(
+                Application::new(failure::Encoded(&codes), &bank),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
                 .expect("server bank");
             assert!(
                 retired.is_empty(),
                 "unexpected server retirement: {retired:?}"
             );
             assert_eq!(codes.get(), [Some(Code::DataLoss); 2]);
-            Ok::<_, Infallible>(())
+            Ok::<_, ServeError>(())
         },
         |address| {
             let mut waiters = Waiters::try_pair(address).expect("paired codec requests");
@@ -234,13 +237,10 @@ fn stream_timer() {
                 let polls = Cell::new(0);
                 let error = Cell::new(None);
                 let mut requests = Cell::new(Vec::new());
-                let handler = State::new(
-                    Streaming::new(streams::Timed(&requests), Bytes),
-                    streams::Counts::new(dropped, &polls, &error),
-                );
+                let handler = streams::Timed(&requests, streams::Counts::new(dropped, &polls, &error));
                 let bank = Bank::try_new(config.connections.count(), config.limits)
                     .expect("gRPC readiness bank");
-                let recipe = Plan::new(handler, &bank, mode::Direct);
+                let recipe = Application::new(handler, &bank);
                 let plan = config.h2::<KeyTag<0>>().expect("H2 plan").with_bound(listener);
                 let layout = Needs::from_tree(&plan)
                     .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
@@ -257,7 +257,7 @@ fn stream_timer() {
                         let mut watch = listener::Watch::new();
                         let completed = {
                             let (watch, wait) = watch.split();
-                            let native = Settings::bind(plan, recipe, watch, &mut session.driver())
+                            let native = Settings::bind(plan, recipe, listener::handler::failures::Close, watch, &mut session.driver())
                                 .map_err(lending::Error::Build)?;
                             match session.admit(None) {
                                 Ok(session) => session.with_app(manifold::app::Host::new(native), |app| {

@@ -20,13 +20,13 @@ pub enum Failure {
     Ingress(Status),
 }
 
-pub struct Pair {
+pub struct Pair<'d> {
     limits: Limits,
     carrier: client::Plan<section::Plan>,
-    server: Connection<ServerRole>,
+    server: Connection<'d, ServerRole>,
 }
 
-impl Pair {
+impl<'d> Pair<'d> {
     pub fn try_flow() -> Result<Self, Failure> {
         let limits = Limits::default()
             .try_calls(2)
@@ -55,8 +55,8 @@ impl Pair {
     pub fn try_run<R>(
         self,
         run: impl for<'scope> FnOnce(
-            Session<'scope>,
-            Connection<ServerRole>,
+            Session<'scope, 'd>,
+            Connection<'d, ServerRole>,
         ) -> R,
     ) -> Result<R, Failure> {
         Session::<o3::buffer::storage::Shared>::with_limits(self.carrier, self.limits, |mut client| {

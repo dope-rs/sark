@@ -9,12 +9,11 @@ use crate::server::{
     },
     task::Carrier,
 };
-mod drive;
-mod handoffs;
+pub(super) mod drive;
+pub(super) mod handoffs;
 mod header;
 mod inputs;
-pub(in crate::server::task) mod retire;
-mod turn;
+pub(super) mod turn;
 use std::{marker, pin};
 
 use dope::core::driver;
@@ -29,17 +28,14 @@ use dope::manifold::network::connection::pool::recv::input::Execution;
 use dope::manifold::network::connection::slot::types::CloseGate;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::scoped;
-pub(in crate::server::task) use drive::{Drive, reset_output};
-use handler::send;
-use o3::{buffer::resident, depot::capacity, mem::{quota, slot}};
+pub(in crate::server::task) use drive::Drive;
+use o3::{depot::capacity, mem::{quota, slot}};
 use sark_core::{
-    decode::request,
     duplex,
     life::owners,
     manifold::{
         schedule,
         server::drain,
-        task::app::Runtime,
     },
 };
 
@@ -59,30 +55,28 @@ use crate::{
     },
 };
 
-impl<'d, ID: Identity, R, M, D> crate::server::runtime::app::Http<'d, ID>
+impl<'d, ID: Identity + 'd, R, M, D> crate::server::runtime::app::Http<'d, ID>
     for (R, M, D)
 where
-    R: Runtime<'d>,
-    <R::Head as request::Head<'d>>::Start: works::Family,
+    R: crate::server::task::Application<'d, ID>,
     D: timers::Policy<'d>,
 {
     type Router = R;
-    type Tasks = registry::Table<'d, ID, R::Task>;
+    type Tasks = registry::Table;
     type Limits = server::Config;
-    type Execution = <<R::Head as request::Head<'d>>::Start as works::Family>::Graph;
+    type Execution = R::Work;
     type Mode = M;
     type Deadlines = D;
-    type State = State<'d, R, D>;
+    type State = State<'d, ID, R, D>;
     type Evidence = crate::conn::event::Retirement;
 }
 
-impl<'d, ID: Identity + 'd, R, W, M, D, P, A> crate::server::runtime::app::App<'d, ID, A, W, P, resident::Shared<'d>, (R, M, D)>
+impl<'d, ID: Identity + 'd, R, W, M, D, P, A> crate::server::runtime::app::App<'d, ID, A, W, P, o3::buffer::segments::Source<'d>, (R, M, D)>
 where
-    R: Runtime<'d, Target = Target<'d, ID>>,
+    R: crate::server::task::Application<'d, ID>,
     A: service::Select<'d, R>,
     W: wire::Spec + 'd,
     D: timers::Policy<'d>,
-    <R::Head as request::Head<'d>>::Start: works::Family,
 {
     pub(in crate::server) fn try_task(
         router: R,
@@ -101,7 +95,7 @@ where
         let Some(quota) = quota.nonzero() else {
             return Err(Failure::ZeroTaskCapacity);
         };
-        let tasks = registry::Table::try_new(quota).map_err(Failure::Tasks)?;
+        let tasks = registry::Table::new(quota);
         Ok(Self {
             router,
             tasks,
@@ -120,8 +114,8 @@ where
 
     fn flush_transport<C: output::State<'d>>(
         state: &mut C,
-        conn: &mut Ctx<'_, '_, 'd, ID, W, resident::Shared<'d>, M::Tag, exec::Guaranteed<A::Egress>>,
-        driver: &mut driver::Context<'_, 'd>,
+        conn: &mut Ctx<'_, '_, 'd, ID, W, o3::buffer::segments::Source<'d>, M::Tag, exec::Guaranteed<A::Egress>>,
+        driver: &mut driver::Local<'d>,
         error: Option<numbers::ErrorCode>,
         mode: &mut M,
         fault: &mut P,
@@ -141,8 +135,8 @@ where
 
     fn finish_transport<C: output::State<'d>>(
         state: &mut C,
-        conn: &mut Ctx<'_, '_, 'd, ID, W, resident::Shared<'d>, M::Tag, exec::Guaranteed<A::Egress>>,
-        driver: &mut driver::Context<'_, 'd>,
+        conn: &mut Ctx<'_, '_, 'd, ID, W, o3::buffer::segments::Source<'d>, M::Tag, exec::Guaranteed<A::Egress>>,
+        driver: &mut driver::Local<'d>,
         error: semantic::Error<A::Failure>,
         mode: &mut M,
         fault: &mut P,
@@ -163,8 +157,8 @@ where
 
     fn arm_transport<C: output::State<'d>>(
         state: &mut C,
-        conn: &mut Ctx<'_, '_, 'd, ID, W, resident::Shared<'d>, M::Tag, exec::Guaranteed<A::Egress>>,
-        driver: &mut driver::Context<'_, 'd>,
+        conn: &mut Ctx<'_, '_, 'd, ID, W, o3::buffer::segments::Source<'d>, M::Tag, exec::Guaranteed<A::Egress>>,
+        driver: &mut driver::Local<'d>,
         arm: Result<(), deadline::Error>,
         mode: &mut M,
         fault: &mut P,
@@ -209,186 +203,26 @@ where
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, R, W, M, D, P, S, A> handler::Scoped<'w, 'd, ID>
-    for crate::server::runtime::app::App<'d, ID, A, W, P, resident::Shared<'d>, (R, M, D)>
+
+impl<'w, 'd: 'w, ID: Identity + 'd, R, W, M, D, P, A> handler::Application<'w, 'd, ID>
+    for crate::server::runtime::app::App<'d, ID, A, W, P, o3::buffer::segments::Source<'d>, (R, M, D)>
 where
-    R: Runtime<'d, Target = Target<'d, ID>>,
+    R: crate::server::task::Application<'d, ID>,
     A: service::Select<'d, R> + semantic::Timed<'d, crate::conn::event::Retirement, Id<'d, ID>>,
-    R::Head: request::Head<'d, Start = S>,
     W: Execution + 'd,
-    receive::Scoped<true>: receive::Mode<W>,
     M: Transport<'d, ID>,
     D: timers::Policy<'d>,
     P: Fault<'d, W, A::Failure, ID, task::Build<A::Build>>,
-    S: Schedule<'d, R>,
-{
-    fn retention(&self) -> Budget {
-        self.retention
-    }
-
-    fn scoped_chunk<'s, 'e>(
-        self: pin::Pin<&mut Self>,
-        app_state: &mut Self::Conn,
-        mut conn: Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        chunk: scoped::Input<'s, 'w, 'd, W>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<receive::Outcome, scoped::Pending<'s>> {
-        let id = conn.id();
-        let parent = conn.wake_target();
-        let work = conn.work();
-        let mut this = self.project();
-        let limits = *this.limits;
-        let mut source = input::Turn::<W>::new(chunk);
-        let now = driver.driver_ref().clock().now();
-        let (mut result, pending, change, fault) = {
-            let state = &mut *app_state;
-            let mut mode =
-                state::Projection::new(this.mode, &mut state.http.deadlines, now, this.deadlines);
-            let book = &mut state.http.book;
-            let connection = &mut state.carrier;
-            let index = &mut state.http.task_index;
-            let expiry = expiry::apply(
-                mode.poll_due(),
-                this.router.as_mut(),
-                this.tasks,
-                id,
-                index,
-                book,
-                connection,
-                &mut mode,
-            );
-            let result = 'events: {
-                match expiry {
-                    Deadline::Ready => {}
-                    Deadline::Critical => {
-                        break 'events Err(semantic::Error::Connection(conn::Error::CriticalDeadline));
-                    }
-                    Deadline::Expired | Deadline::Wake => break 'events Ok(expiry),
-                }
-                let mut run = drive::Drive {
-                    router: this.router.as_mut(),
-                    tasks: this.tasks,
-                    conn: id,
-                    parent,
-                    index,
-                    state: book,
-                    limits,
-                    mode: &mut mode,
-                };
-                let result = {
-                    let turn = semantic::Turn::new(id, work, parent, driver);
-                    input::Read {
-                        app: &mut *this.app,
-                        state: &mut state.app,
-                        connection,
-                        http: &mut run,
-                        turn,
-                        egress: schedule::Egress::Unchanged,
-                        report: &mut *this.fault,
-                    }.read(&mut source)
-                };
-                if source.is_failed() {
-                    return source.settle();
-                }
-                run.mode.observe_head(connection);
-                let progress = match result {
-                    Ok(progress) => progress,
-                    Err(error)
-                        if error.connection().is_some_and(conn::Error::is_pressure)
-                            && connection.ingress().is_blocked()
-                            && run.can_resume(connection) =>
-                    {
-                        drain::Progress::default()
-                    }
-                    Err(error) => break 'events Err(error),
-                };
-                let scope = owner::Scope::Exact(owner::Owner::from(id));
-                if progress.is_exhausted() {
-                    parent.wake();
-                } else if Runtime::has_work(run.router.as_ref(), scope)
-                    && run
-                        .reborrow()
-                        .batch::<A, _>(connection, work, driver, this.fault)
-                        .is_exhausted()
-                {
-                    parent.wake();
-                }
-                book::wakes::<ID, R, A>(run.state, connection, parent, &mut state.app);
-                Ok(expiry)
-            };
-            let (change, fault) = mode.finish();
-            let pending = S::is_ready(book, connection);
-            (result, pending, change, fault)
-        };
-        if let (Err(error), None) = (&result, &fault)
-            && input::pending(app_state, &mut conn, error)
-        {
-            result = Ok(Deadline::Ready);
-        }
-        let arm = if (A::ENABLED && result.is_ok())
-            || (!A::ENABLED && matches!(change, timers::Change::Changed))
-        {
-            let deadline = Self::deadline(this.deadlines, &mut *app_state, Some(this.app));
-            Some(state::try_sync(deadline, &mut conn))
-        } else {
-            None
-        };
-        if let Some(fault) = fault {
-            result = Err(semantic::Error::Connection(conn::Error::Deadline(fault)));
-        }
-        if matches!(&result, Ok(Deadline::Wake)) {
-            parent.wake();
-        }
-        if pending {
-            parent.wake();
-        }
-        let scope = owner::Scope::Exact(owner::Owner::from(id));
-        Runtime::wake(this.router.as_mut(), scope);
-        if let Some(arm) = arm
-            && matches!(
-                Self::arm_transport(app_state, &mut conn, driver, arm, this.mode, this.fault),
-                Sync::Finished
-            )
-        {
-            return Ok(receive::Outcome::Continue);
-        }
-        if result.is_err() {
-            source.discard();
-        }
-        if result.is_ok() {
-            let state = &mut *app_state;
-            state.finish_drain(A::activity(&state.app));
-        }
-        match result {
-            Ok(_) => Self::flush_transport(app_state, &mut conn, driver, None, this.mode, this.fault),
-            Err(error) => Self::finish_transport(app_state, &mut conn, driver, error, this.mode, this.fault),
-        }
-        source.settle()
-    }
-}
-
-impl<'d, ID: Identity + 'd, R, W, M, D, P, A> handler::Application<'d, ID>
-    for crate::server::runtime::app::App<'d, ID, A, W, P, resident::Shared<'d>, (R, M, D)>
-where
-    R: Runtime<'d, Target = Target<'d, ID>>,
-    A: service::Select<'d, R> + semantic::Timed<'d, crate::conn::event::Retirement, Id<'d, ID>>,
-    W: Execution + 'd,
-    receive::Scoped<true>: receive::Mode<W>,
-    M: Transport<'d, ID>,
-    D: timers::Policy<'d>,
-    P: Fault<'d, W, A::Failure, ID, task::Build<A::Build>>,
-    <R::Head as request::Head<'d>>::Start: Schedule<'d, R>,
 {
     type Conn = Carrier<'d, ID, R, M, D, A>;
     type Build = task::Build<A::Build>;
     type Wire = W;
     type WireFailure = Self;
-    type Retirement = task::Retire;
-    type Egress = resident::Shared<'d>;
+    type Egress = o3::buffer::segments::Source<'d>;
     type EgressTag = M::Tag;
     type EgressMode = exec::Guaranteed<A::Egress>;
     type Input = receive::Scoped<true>;
-    type Send = send::Run;
+    const NOTIFY: bool = true;
 
     fn released(
         self: pin::Pin<&mut Self>,
@@ -413,7 +247,7 @@ where
     fn is_blocked(
         self: pin::Pin<&Self>,
         app_state: &Self::Conn,
-        _: Ref<'_, '_, 'd, ID, W>,
+        _: Ref<'_, 'w, 'd, ID, W>,
     ) -> bool {
         !app_state.carrier.output().is_empty()
     }
@@ -433,8 +267,8 @@ where
     fn timeout<'e>(
         self: pin::Pin<&mut Self>,
         app_state: &mut Self::Conn,
-        mut conn: Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         let mut this = self.project();
         let service = this.app;
@@ -531,8 +365,8 @@ where
     fn drain<'e>(
         self: pin::Pin<&mut Self>,
         app_state: &mut Self::Conn,
-        mut conn: Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Drain {
         let this = self.project();
         let done = {
@@ -597,7 +431,7 @@ where
     fn close_gate(
         self: pin::Pin<&Self>,
         app_state: &Self::Conn,
-        conn: Ref<'_, '_, 'd, ID, W>,
+        conn: Ref<'_, 'w, 'd, ID, W>,
     ) -> CloseGate {
         if app_state.carrier.output().is_empty() || conn.is_terminal() {
             CloseGate::Immediate
@@ -609,12 +443,12 @@ where
     fn accept<'e>(
         self: pin::Pin<&mut Self>,
         _: &mut Self::Conn,
-        conn: Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        conn: Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
     ) -> receive::Outcome {
         let this = self.project();
         let id = conn.id();
         let owner = owner::Owner::from(id);
-        if let Err(cause) = Runtime::register(this.router.as_ref(), owner) {
+        if let Err(cause) = R::register(this.router.as_ref(), owner) {
             life::Mode::diagnostic(this.mode, &cause);
             return receive::Outcome::Failed(receive::Failure::Contract);
         }
@@ -625,8 +459,8 @@ where
     fn activate<'e>(
         self: pin::Pin<&mut Self>,
         app_state: &mut Self::Conn,
-        mut conn: Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        driver: &mut driver::Local<'d>,
     ) {
         let this = self.project();
         let mut router = this.router;
@@ -641,7 +475,7 @@ where
         let parent = conn.wake_target();
         let work = conn.work();
         let scope = owner::Scope::Exact(owner::Owner::from(id));
-        let task = Runtime::has_work(router.as_ref(), scope);
+        let task = R::has_work(router.as_ref(), scope);
         let now = driver.driver_ref().clock().now();
         let (mut result, expiry, change, timer_fault) = {
             let state = &mut *app_state;
@@ -685,24 +519,24 @@ where
                     drive,
                     connection,
                     work,
-                    driver.reborrow(),
+                    &mut *driver,
                     ready,
                     service,
                     &mut state.app,
                     fault,
                 );
-                <R::Head as request::Head<'d>>::Start::admit::<ID, _, W, _, _>(exec, &mut work)
+                R::Work::admit::<_, W, _, _>(exec, &mut work)
             } else {
                 quota::Admission::Empty
             };
             let result = match next {
                 quota::Admission::Item(Ok(turn::Outcome::Account)) => {
-                    <R::Head as request::Head<'d>>::Start::account(exec);
-                    Runtime::wake(router.as_mut(), scope);
+                    <R::Work as Schedule<'d, ID, R>>::account(exec);
+                    R::wake(router.as_mut(), scope);
                     Ok(())
                 }
                 quota::Admission::Item(Ok(turn::Outcome::Wake)) => {
-                    Runtime::wake(router.as_mut(), scope);
+                    R::wake(router.as_mut(), scope);
                     Ok(())
                 }
                 quota::Admission::Item(Ok(turn::Outcome::Idle))
@@ -715,7 +549,7 @@ where
                 book::wakes::<ID, R, A>(book, connection, parent, &mut state.app);
             }
             let (change, error) = mode.finish();
-            if <R::Head as request::Head<'d>>::Start::is_ready(book, connection) {
+            if <R::Work as Schedule<'d, ID, R>>::is_ready(book, connection) {
                 parent.wake();
             }
             (result, expiry, change, error)
@@ -782,10 +616,10 @@ where
                 let Some(stream) = index.key_at(at) else {
                     continue;
                 };
-                let Some((stream, task, unreported)) = this.tasks.take_stream(index, stream) else {
+                let Some(task) = this.tasks.take_stream(index, stream) else {
                     continue;
                 };
-                Runtime::cancel(this.router.as_mut(), task);
+                let unreported = R::cancel(this.router.as_mut(), task);
                 if unreported {
                     this.mode
                         .observe(life::Event::TaskCancelled(identify(id, stream)));
@@ -796,29 +630,178 @@ where
             }
             index.clear();
         }
-        if let Err(cause) = Runtime::try_retire(this.router.as_ref(), owner::Owner::from(id)) {
+        if let Err(cause) = R::try_retire(this.router.as_ref(), owner::Owner::from(id)) {
             life::Mode::diagnostic(this.mode, &cause);
         }
         state.http.book.close::<_, R, _, _>(&mut state.carrier, id, this.mode);
     }
-}
 
-impl<'d, ID: Identity + 'd, R, W, M, D, P, A> send::Drive<'d, ID> for crate::server::runtime::app::App<'d, ID, A, W, P, resident::Shared<'d>, (R, M, D)>
-where
-    R: Runtime<'d, Target = Target<'d, ID>>,
-    A: service::Select<'d, R> + semantic::Timed<'d, crate::conn::event::Retirement, Id<'d, ID>>,
-    W: Execution + 'd,
-    receive::Scoped<true>: receive::Mode<W>,
-    M: Transport<'d, ID>,
-    D: timers::Policy<'d>,
-    P: Fault<'d, W, A::Failure, ID, task::Build<A::Build>>,
-    <R::Head as request::Head<'d>>::Start: Schedule<'d, R>,
-{
+    fn retention(&self) -> Budget {
+        self.retention
+    }
+
+    fn receive<'s, 'e, I: o3::buffer::bytes::TryRetain>(
+        self: pin::Pin<&mut Self>,
+        app_state: &mut Self::Conn,
+        mut conn: Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        chunk: scoped::Input<'s, 'w, 'd, W>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<receive::Outcome, scoped::Pending<'s>>
+    where
+        'w: 's,
+    {
+        let id = conn.id();
+        let parent = conn.wake_target();
+        let work = conn.work();
+        let mut this = self.project();
+        let limits = *this.limits;
+        let mut source = input::Turn::<W>::new(chunk);
+        let now = driver.driver_ref().clock().now();
+        let (mut result, pending, change, fault) = {
+            let state = &mut *app_state;
+            let mut mode =
+                state::Projection::new(this.mode, &mut state.http.deadlines, now, this.deadlines);
+            let book = &mut state.http.book;
+            let connection = &mut state.carrier;
+            let index = &mut state.http.task_index;
+            let expiry = expiry::apply(
+                mode.poll_due(),
+                this.router.as_mut(),
+                this.tasks,
+                id,
+                index,
+                book,
+                connection,
+                &mut mode,
+            );
+            let result = 'events: {
+                match expiry {
+                    Deadline::Ready => {}
+                    Deadline::Critical => {
+                        break 'events Err(semantic::Error::Connection(conn::Error::CriticalDeadline));
+                    }
+                    Deadline::Expired | Deadline::Wake => break 'events Ok(expiry),
+                }
+                let mut run = drive::Drive {
+                    router: this.router.as_mut(),
+                    tasks: this.tasks,
+                    conn: id,
+                    parent,
+                    index,
+                    state: book,
+                    limits,
+                    mode: &mut mode,
+                };
+                let result = {
+                    let turn = semantic::Turn::new(id, work, parent, driver);
+                    input::Read {
+                        app: &mut *this.app,
+                        state: &mut state.app,
+                        connection,
+                        http: &mut run,
+                        turn,
+                        egress: schedule::Egress::Unchanged,
+                        report: &mut *this.fault,
+                    }.read(&mut source)
+                };
+                if source.is_failed() {
+                    return source.settle();
+                }
+                run.mode.observe_head(connection);
+                let progress = match result {
+                    Ok(progress) => progress,
+                    Err(error)
+                        if error.connection().is_some_and(conn::Error::is_pressure)
+                            && connection.ingress().is_blocked()
+                            && run.can_resume(connection) =>
+                    {
+                        drain::Progress::default()
+                    }
+                    Err(error) => break 'events Err(error),
+                };
+                let scope = owner::Scope::Exact(owner::Owner::from(id));
+                if progress.is_exhausted() {
+                    parent.wake();
+                } else if R::has_work(run.router.as_ref(), scope)
+                    && run
+                        .reborrow()
+                        .batch::<A, _>(connection, work, driver, this.fault)
+                        .is_exhausted()
+                {
+                    parent.wake();
+                }
+                book::wakes::<ID, R, A>(run.state, connection, parent, &mut state.app);
+                Ok(expiry)
+            };
+            let (change, fault) = mode.finish();
+            let pending = <R::Work as Schedule<'d, ID, R>>::is_ready(book, connection);
+            (result, pending, change, fault)
+        };
+        if let (Err(error), None) = (&result, &fault)
+            && input::pending(app_state, &mut conn, error)
+        {
+            result = Ok(Deadline::Ready);
+        }
+        let arm = if (A::ENABLED && result.is_ok())
+            || (!A::ENABLED && matches!(change, timers::Change::Changed))
+        {
+            let deadline = Self::deadline(this.deadlines, &mut *app_state, Some(this.app));
+            Some(state::try_sync(deadline, &mut conn))
+        } else {
+            None
+        };
+        if let Some(fault) = fault {
+            result = Err(semantic::Error::Connection(conn::Error::Deadline(fault)));
+        }
+        if matches!(&result, Ok(Deadline::Wake)) {
+            parent.wake();
+        }
+        if pending {
+            parent.wake();
+        }
+        let scope = owner::Scope::Exact(owner::Owner::from(id));
+        R::wake(this.router.as_mut(), scope);
+        if let Some(arm) = arm
+            && matches!(
+                Self::arm_transport(app_state, &mut conn, driver, arm, this.mode, this.fault),
+                Sync::Finished
+            )
+        {
+            return Ok(receive::Outcome::Continue);
+        }
+        if result.is_err() {
+            source.discard();
+        }
+        if result.is_ok() {
+            let state = &mut *app_state;
+            state.finish_drain(A::activity(&state.app));
+        }
+        match result {
+            Ok(_) => Self::flush_transport(app_state, &mut conn, driver, None, this.mode, this.fault),
+            Err(error) => Self::finish_transport(app_state, &mut conn, driver, error, this.mode, this.fault),
+        }
+        source.settle()
+    }
+
+    fn retired(
+        self: pin::Pin<&mut Self>,
+        state: &mut Carrier<'d, ID, R, M, D, A>,
+        conn: dope::manifold::network::listener::conn::Retired<'_, 'd, ID>,
+    ) {
+        let this = self.project();
+        let id = conn.id();
+        let Some(observer) = life::Mode::observer(this.mode) else { return; };
+        let count = state.http.task_index.len();
+        let empty = state.http.task_index.is_empty();
+        sark_core::life::Observer::audit(observer, id, state.http.book.audit(&state.carrier, count, empty));
+        sark_core::life::Observer::observe(observer, life::Event::SessionClosed(id));
+    }
+
     fn send<'e>(
         self: pin::Pin<&mut Self>,
         app_state: &mut Self::Conn,
-        mut conn: Ctx<'e, '_, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: Ctx<'e, 'w, 'd, ID, W, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        driver: &mut driver::Local<'d>,
     ) {
         let limits = self.as_ref().get_ref().limits;
         let mut this = self.project();
@@ -828,7 +811,7 @@ where
         let parent = conn.wake_target();
         let work = conn.work();
         let scope = owner::Scope::Exact(owner::Owner::from(id));
-        let tasks = Runtime::has_work(this.router.as_ref(), scope);
+        let tasks = R::has_work(this.router.as_ref(), scope);
         let now = driver.driver_ref().clock().now();
         let result = 'egress: {
             let state = &mut *app_state;
@@ -880,7 +863,7 @@ where
                         parent.wake();
                     }
                 }
-                let local = <R::Head as request::Head<'d>>::Start::has_local(run.state, connection);
+                let local = <R::Work as Schedule<'d, ID, R>>::has_local(run.state, connection);
                 let egress = if A::ENABLED {
                     schedule::Egress::Unchanged
                 } else {
@@ -912,7 +895,7 @@ where
                 };
             }
             book::wakes::<ID, R, A>(run.state, connection, parent, &mut state.app);
-            let local = <R::Head as request::Head<'d>>::Start::has_local(run.state, connection);
+            let local = <R::Work as Schedule<'d, ID, R>>::has_local(run.state, connection);
             let active = connection.ingress().has_event() || connection.ingress().is_blocked()
                 || run.state.responses.has_runnable();
             let wake = local || input || active;
@@ -963,7 +946,7 @@ where
             return;
         }
         if tasks {
-            Runtime::wake(this.router.as_mut(), scope);
+            R::wake(this.router.as_mut(), scope);
         }
         if wake || matches!(due, Deadline::Wake) {
             parent.wake();

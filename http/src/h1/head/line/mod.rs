@@ -2,7 +2,7 @@ mod cursor;
 pub mod error;
 mod owned;
 mod version;
-use std::num::NonZero;
+use std::{borrow::Borrow, num::NonZero};
 
 pub(in crate::h1::head) use cursor::Cursor;
 use o3::buffer::{bytes::window::Snapshot, storage};
@@ -24,9 +24,9 @@ pub(in crate::h1::head) enum Progress<T> {
 }
 
 #[derive(Clone, Copy)]
-pub struct Request<'a> {
+pub struct Request<'a, P = Parts> {
     source: &'a [u8],
-    parts: owned::Parts,
+    parts: P,
 }
 
 #[derive(Clone, Copy)]
@@ -150,9 +150,13 @@ fn parse_known(bytes: &[u8], methods: u8) -> Option<(usize, method::Known)> {
     }
 }
 
-impl<'a> Request<'a> {
-    pub(crate) const fn source(self) -> &'a [u8] {
+impl<'a, P: Borrow<Parts>> Request<'a, P> {
+    pub(crate) const fn source(&self) -> &'a [u8] {
         self.source
+    }
+
+    pub fn as_ref(&self) -> Request<'a, &Parts> {
+        Request { source: self.source, parts: self.parts.borrow() }
     }
 
     pub fn method(&self) -> &'a [u8] {
@@ -164,7 +168,7 @@ impl<'a> Request<'a> {
     }
 
     fn parts(&self) -> (&'a [u8], &'a [u8]) {
-        let target = self.parts.target;
+        let target = self.parts.borrow().target;
         // SAFETY: Request's private constructors admit a nonempty method, its
         // space, the target, and the following version in this exact source.
         // Owned retains these parts only with its unchanged Source prefix;
@@ -177,32 +181,32 @@ impl<'a> Request<'a> {
         }
     }
 
-    pub const fn metadata(&self) -> Parts {
-        self.parts
+    pub fn metadata(&self) -> &Parts {
+        self.parts.borrow()
     }
 
-    pub const fn target_span(&self) -> span::Span {
-        self.parts.target
+    pub fn target_span(&self) -> span::Span {
+        self.parts.borrow().target
     }
 
-    pub const fn version(&self) -> Version {
-        self.parts.version
+    pub fn version(&self) -> Version {
+        self.parts.borrow().version
     }
 
-    pub const fn end(&self) -> usize {
-        self.parts.target.end() + 11
+    pub fn end(&self) -> usize {
+        self.parts.borrow().target.end() + 11
     }
 
-    pub const fn matched(&self) -> Option<method::Known> {
-        self.parts.matched
+    pub fn matched(&self) -> Option<method::Known> {
+        self.parts.borrow().matched
     }
 
-    pub const fn plan(&self) -> target::Target {
-        self.parts.plan
+    pub fn plan(&self) -> target::Target {
+        self.parts.borrow().plan
     }
 
     pub fn path(&self) -> Option<&'a [u8]> {
-        self.parts.plan.route_path(self.source)
+        self.parts.borrow().plan.route_path(self.source)
     }
 
     pub fn query(&self) -> Option<crate::request::query::Entries<'a, true>> {
@@ -210,7 +214,7 @@ impl<'a> Request<'a> {
     }
 
     pub fn authority(&self) -> Option<&'a [u8]> {
-        self.parts
+        self.parts.borrow()
             .plan
             .authority()
             .and_then(|span| span.get(self.source))
@@ -225,7 +229,7 @@ impl<'a> Request<'a> {
         // and CRLF through end() in this exact immutable source.
         let line = unsafe { self.source.get_unchecked(..self.end()) };
         let source = Snapshot::try_copy(line, capacity)?;
-        Ok(Owned { source, parts: self.parts })
+        Ok(Owned { source, parts: *self.metadata() })
     }
 
     pub fn try_snapshot<const MAX: usize>(
@@ -235,7 +239,7 @@ impl<'a> Request<'a> {
         let source = Snapshot::try_copy(self.source, capacity)?;
         Ok(Owned {
             source,
-            parts: self.parts,
+            parts: *self.metadata(),
         })
     }
 }

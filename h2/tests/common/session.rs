@@ -12,10 +12,10 @@ use dope::manifold::network::{listener, wire};
 use dope::manifold::network::listener::handler;
 use dope::manifold::timing;
 use dope::manifold::network::wire::domain;
-use dope::runtime::executor;
-use dope::runtime::executor::session::Completion;
+use dope::core::executor;
+use dope::core::executor::session::Completion;
 use dope::runtime::random::HashState;
-use dope::runtime::topology::lending;
+use dope::core::topology::lending;
 use dope_test::reclaim;
 use sark_h2::server::{runtime::{self, app::App}, service::{self, Handler}, sync};
 
@@ -29,8 +29,7 @@ pub trait Serve: Handler + Sized {
     ) -> Result<reclaim::Reports<1>, errors::Claim>
     where
         for<'d> App<'d, KeyTag<ROUTE>, sync::Route<service::Route<Self>>>:
-            handler::Application<'d, KeyTag<ROUTE>, Wire = wire::Identity>
-                + handler::Runtime<'d, 'd, KeyTag<ROUTE>>,
+            handler::Application<'d, 'd, KeyTag<ROUTE>, Wire = wire::Identity>,
     {
         let plan = plan.with_bound(listener);
         let layout = Needs::from_tree(&plan)?

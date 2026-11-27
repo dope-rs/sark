@@ -4,7 +4,7 @@ use dope::{
     core::driver::{route::Identity, schedule::clock::timer},
     manifold::client::{port, session},
 };
-use o3::buffer::{pool, resident, segments};
+use o3::buffer::{pool, segments};
 use reply::decode::Decoder;
 use crate::reply;
 use crate::protocol::codec::Codec;
@@ -31,6 +31,6 @@ pub(crate) struct Protocol<
     pub(crate) ingress: ingress::Plan<ingress::Local>,
     pub(crate) transport: net::Transport<'d, ID, Tag, E, F>,
     pub(crate) requests: request::Request,
-    pub(crate) response_segments: segments::Pool<resident::Shared<'d>>,
+    pub(crate) response_segments: segments::source::ContiguousPool<'d>,
     pub(crate) timer: timer::Timer<'d>,
 }

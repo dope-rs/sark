@@ -5,7 +5,7 @@ use dope::core::driver;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::app;
 use dope::core::driver::schedule::ready::wake;
-use dope::manifold::app::{Host, creation, env};
+use dope::manifold::app::{creation, env};
 use dope::manifold::client::{conn, port, session};
 use dope::manifold::client::session::codec::staging;
 use dope::manifold::client::session::ingress;
@@ -13,16 +13,15 @@ use dope::manifold::network::client::Pool;
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::service;
 use dope::manifold::service::{bindings, health, sync};
-use dope::manifold::service::bindings::endpoint;
 use dope::net;
 use dope::manifold::network::connection::egress::pair;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::domain;
-use dope::runtime::client;
+use dope::core::client;
 use dope::runtime::random::HashState;
 use o3::{
     base::cell::region,
-    buffer::{pool, resident},
+    buffer::pool,
     depot::queue::resident::Fixed,
 };
 use sark_h2::stream;
@@ -214,7 +213,7 @@ impl<'d, ID: Identity> Shared<'d, ID> {
 pub struct Port<'d, ID: Identity = KeyTag<0>> {
     pub(in crate::client::manifold) ingress: ingress::Plan<ingress::Local>,
     pub(in crate::client::manifold) io:
-        port::Port<'d, Either<pool::Cursor, pair::Source<resident::Shared<'d>>>, ID>,
+        port::Port<'d, Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>, ID>,
     pub(in crate::client::manifold) shared: Shared<'d, ID>,
 }
 
@@ -226,12 +225,12 @@ impl<'d, ID: Identity + 'd> Port<'d, ID> {
         set: service::Snapshot<service::Endpoint<
             <E::Transport as net::Transport>::Addr, <E::Transport as net::Transport>::Addr,
         >>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<Host<Pool<
+        driver: &mut driver::Local<'d>,
+    ) -> Result<Pool<
         'd, 'd, ID, { u32::MAX as usize },
         bindings::Bound<'life, 'd, Self, Driver, ID, { u32::MAX as usize }>,
         sync::Preserve, <E::Transport as net::Transport>::Addr, E,
-    >>, creation::Error>
+    >, creation::Error>
     where
         E: env::Spec<Wire = wire::Identity>,
         E::Transport: net::Transport<Addr: Eq>,
@@ -241,28 +240,22 @@ impl<'d, ID: Identity + 'd> Port<'d, ID> {
         let hash = HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
         plan.bind(domain::Local::new(wire::Identity), hash)
             .prepare::<_, _, sync::Preserve, _, E, 16>(setup, set, driver)
-            .map(Host::new)
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity + 'life>
-    endpoint::Provider<'life, 'd, ID, { u32::MAX as usize }> for Port<'d, ID>
-{
-    type Client<'app, P: ?Sized + 'app>
-        = Handle<'app, 'life, 'd, P, ID>
+impl<'life, 'd: 'life, ID: Identity + 'life> client::Provider<'d> for &'life Port<'d, ID> {
+    type Client<'app> = Handle<'app, 'life, 'd, Self, ID>
     where
-        'life: 'app,
+        Self: 'app,
         'd: 'app;
 
-    fn provide<'app, P: ?Sized + 'app>(
-        &'life self,
-        bound: client::Bound<'app, 'd, P>,
-    ) -> Self::Client<'app, P>
+    fn provide<'app>(context: client::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
     where
-        'life: 'app,
+        Self: 'app,
         'd: 'app,
     {
-        Handle::new(self, bound)
+        let (source, bound) = context.into_parts();
+        Handle::new(*source.get_ref(), bound)
     }
 }
 

@@ -25,8 +25,7 @@ pub trait Bind<'w, 'd: 'w, ID: Identity>: Sized {
     type Input;
     type Egress: data::raw::Payload<'d> + 'd;
     type Error;
-    type Application<'c, D>: handler::Application<'d, ID, Wire = Self::Wire, Input = Self::Input, Egress = Self::Egress>
-        + handler::Runtime<'w, 'd, ID>
+    type Application<'c, D>: handler::Application<'w, 'd, ID, Wire = Self::Wire, Input = Self::Input, Egress = Self::Egress>
         + duplex::Application<'d>
     where
         'd: 'c,

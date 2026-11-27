@@ -2,8 +2,8 @@ use std::convert::Infallible;
 
 use dope::{
     core::driver::{life::domain, schedule::clock, settings::errors},
+    core::topology::lending,
     manifold::app::creation,
-    runtime::topology::lending,
 };
 use dope_test::fibers;
 use sark_client::{config, dynamic::channel};
@@ -24,10 +24,10 @@ impl From<Infallible> for Failure {
     }
 }
 
-fn finish<'report, R, Q>(
+fn finish<'report, R, Q, X: std::fmt::Debug>(
     result: Result<
-        lending::Result<'report, Failure, R>,
-        domain::Error<'_, Infallible, lending::Result<'report, Failure, R>, Q>,
+        lending::Result<'report, Failure, R, X>,
+        domain::Error<'_, Infallible, lending::Result<'report, Failure, R, X>, Q>,
     >,
     terminal: fn(&dyn std::fmt::Debug) -> !,
 ) -> R {

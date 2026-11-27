@@ -1,11 +1,11 @@
-use o3::buffer::{resident, segments::Shape};
 use book::input;
 use dope_quic::{conn::id, stream, wire::stream::Id};
+use o3::buffer::segments::source::Sequence;
 use requests::book;
 use sark_core::{
     deadline::timeline,
     life::{self, exchange},
-    manifold::{stream::Boundary, task::app},
+    manifold::stream::Boundary,
 };
 
 use crate::{
@@ -21,10 +21,10 @@ use crate::{
 pub(in crate::manifold::server) fn push<'d, A, L, E, const ID: u8, O, R, const RECONCILE: bool>(
     item: Item<'_, '_, 'd, A, O, L, E, R, ID, RECONCILE>,
     id: requests::Id,
-    data: Shape<resident::Shared<'d>>,
+    data: Sequence<'d>,
     boundary: Boundary,
 ) where
-    A: app::Runtime<'d, Target = server::Handle<'d, ID>>,
+    A: server::Application<'d, ID>,
     L: rotation::Policy<'d>,
     E: State<'d>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
@@ -44,8 +44,15 @@ pub(in crate::manifold::server) fn push<'d, A, L, E, const ID: u8, O, R, const R
     let bytes = data.len();
     let progress = bytes != 0;
     let span = exchange::Id::new(handle, id.stream_id());
-    let proof = life.body(span);
-    let (released, done) = match state.requests.push(id, data, boundary, proof) {
+    let native = server::Head {
+        h3: &mut state.h3,
+        deadline: &mut state.deadline,
+        life,
+        conn: quic,
+        handle,
+        now,
+    };
+    let (released, done) = match state.requests.push(id, data, boundary, native) {
         input::Push::Consumed => (
             state.h3.ingress().consumed(quic, id.stream_id(), bytes),
             boundary,
@@ -56,6 +63,7 @@ pub(in crate::manifold::server) fn push<'d, A, L, E, const ID: u8, O, R, const R
             Boundary::More,
         ),
         input::Push::Queued => (Ok(()), Boundary::More),
+        input::Push::Handled => return,
         input::Push::Inactive {
             phase: Phase::Stopped,
             ..
@@ -85,7 +93,7 @@ pub(in crate::manifold::server) fn push<'d, A, L, E, const ID: u8, O, R, const R
             return;
         }
         input::Push::Failed(error) => {
-            let code = server::input_error_code::<A>(error);
+            let code = server::request_error_code(error);
             state.reject(life, quic, handle, id, code, now);
             return;
         }

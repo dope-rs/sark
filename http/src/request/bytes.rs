@@ -4,7 +4,7 @@ use o3::{
     buffer::{
         bytes::scope,
         resident,
-        segments::Shape,
+        segments::Source,
         storage::{self, range},
     },
     mem::Rejected,
@@ -88,7 +88,7 @@ impl<'d> response::Body<'d> for Bytes<'d> {
         slot: &handoff::Slot<'req, 'd, H, O>,
     ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
         let Self { owner, id } = self;
-        Ok(slot.request(id, Shape::from(owner)))
+        Ok(slot.request(id, Source::from(owner)))
     }
 }
 

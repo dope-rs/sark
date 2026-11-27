@@ -1,46 +1,55 @@
-use o3::buffer::{resident, segments::Shape};
-use sark_core::manifold::task::app;
-use sark_core::{
-    body::credit,
-    manifold::stream::Boundary,
-};
+use dope_quic::{conn::id, stream, wire::stream::Id};
+use o3::buffer::segments::source::Sequence;
+use sark_core::{life, manifold::stream::Boundary};
 
 use crate::manifold::{
     Phase,
     requests::{self, book::Book},
+    server,
 };
 
-pub(in crate::manifold) enum Error<E> {
-    Request(requests::Error),
-    Build(E),
-}
-
-pub(in crate::manifold) enum Push<E> {
+pub(in crate::manifold) enum Push {
     Consumed,
     Building,
     Queued,
+    Handled,
     Rejected(requests::Error),
     Inactive { phase: Phase },
-    Failed(Error<E>),
+    Failed(requests::Error),
 }
 
-impl<'d, A: app::Runtime<'d>, M: dope_quic::stream::release::Mode> Book<'d, A, M> {
-    pub(in crate::manifold) fn push<E: credit::Evidence>(
+impl<'d, A: crate::manifold::server::Application<'d, ID>, M: stream::release::Mode, const ID: u8>
+    Book<'d, A, M, ID>
+{
+    pub(in crate::manifold) fn push<'scope, O, D, B, const RECONCILE: bool>(
         &mut self,
         id: requests::Id,
-        data: Shape<resident::Shared<'d>>,
+        data: Sequence<'d>,
         boundary: Boundary,
-        proof: E,
-    ) -> Push<A::PushError> {
+        native: server::Head<'_, 'scope, 'd, A::Plan, O, D, B, ID, RECONCILE>,
+    ) -> Push
+    where
+        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>
+            + server::failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+        D: server::deadline::state::State<'d>,
+        B: stream::Recv,
+    {
         let request = self.limits.request();
-        let conn = self.limits.connection();
+        let connection = self.limits.connection();
         let feed = match self.entries.identify(id) {
             Ok(feed) => feed,
             Err(error) => return Push::Rejected(error),
         };
         self.body_credit.scope(|mut ledger| {
             // SAFETY: the slot and its issuing account are exclusively borrowed from this book.
-            unsafe { ledger.bind(feed) }.push(&mut ledger, proof, data, boundary, request, conn)
+            unsafe { ledger.bind(feed) }.push(
+                &mut ledger,
+                native,
+                data,
+                boundary,
+                request,
+                connection,
+            )
         })
     }
 }

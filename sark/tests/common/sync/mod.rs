@@ -125,8 +125,8 @@ pub struct NamedPath {
     pub user_id: storage::Shared,
 }
 
-#[sark::handler(pub)]
-pub(crate) fn item(request: ItemRequest, state: &State) -> EchoResponse<'req> {
+#[sark::handler]
+pub fn item(request: ItemRequest, state: &State) -> EchoResponse<'req> {
     state.request_head.set(request.id.as_ptr().addr());
     EchoResponse {
         status: Code::OK,
@@ -134,8 +134,8 @@ pub(crate) fn item(request: ItemRequest, state: &State) -> EchoResponse<'req> {
     }
 }
 
-#[sark::handler(pub)]
-pub(crate) fn named_path(request: NamedPath, state: &State) -> EchoResponse<'req> {
+#[sark::handler]
+pub fn named_path(request: NamedPath, state: &State) -> EchoResponse<'req> {
     state
         .invalid_path
         .set(state.invalid_path.get() || request.team_id != b"alpha" || request.user_id != b"beta");
@@ -158,8 +158,8 @@ pub struct EchoResponse<'req> {
     pub body: &'req [u8],
 }
 
-#[sark::handler(pub)]
-pub(crate) fn echo(request: EchoRequest, state: &State) -> EchoResponse<'req> {
+#[sark::handler]
+pub fn echo(request: EchoRequest, state: &State) -> EchoResponse<'req> {
     state.request_body.set(request.payload.as_ptr().addr());
     EchoResponse {
         status: Code::OK,
@@ -175,8 +175,8 @@ pub struct Headers<'req, 'd> {
     pub value: Value<&'req [u8]>,
 }
 
-#[sark::handler(pub)]
-pub(crate) fn large_head(
+#[sark::handler]
+pub fn large_head(
     request: EchoRequest,
     state: &State,
 ) -> Result<Headers<'req, 'd>, Fixed<'d>> {
@@ -194,8 +194,8 @@ pub struct Large {
     pub body: storage::Shared,
 }
 
-#[sark::handler(pub)]
-pub(crate) fn large(state: &State) -> Result<Large, Static<'d, [Entry<'req>; 0]>> {
+#[sark::handler]
+pub fn large(state: &State) -> Result<Large, Static<'d, [Entry<'req>; 0]>> {
     state.dispatches.set(state.dispatches.get() + 1);
     match state.large_body.try_clone() {
         Ok(body) => Ok(Large {
@@ -231,8 +231,8 @@ pub struct Fixed<'d> {
     pub body: fixed::Body<'d>,
 }
 
-#[sark::handler(pub)]
-pub(crate) fn static_only() -> Fixed<'d> {
+#[sark::handler]
+pub fn static_only() -> Fixed<'d> {
     Fixed {
         status: Code::OK,
         body: fixed::Body::new(b"static-only"),
@@ -291,8 +291,8 @@ pub struct Occupied<'req, 'd> {
     pub value: Value<&'req [u8]>,
 }
 
-#[sark::handler(pub)]
-pub(crate) fn occupy(
+#[sark::handler]
+pub fn occupy(
     request: EchoRequest,
     state: &DeniedState,
 ) -> Result<Occupied<'req, 'd>, Fixed<'d>> {
@@ -319,8 +319,8 @@ fn value<'req, 'd>(
     })
 }
 
-#[sark::handler(pub)]
-pub(crate) fn guarded(state: &DeniedState) -> Fixed<'d> {
+#[sark::handler]
+pub fn guarded(state: &DeniedState) -> Fixed<'d> {
     state.dispatches.set(state.dispatches.get() + 1);
     Fixed {
         status: Code::OK,

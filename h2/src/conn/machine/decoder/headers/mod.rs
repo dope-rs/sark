@@ -39,27 +39,27 @@ enum Opening<'s, 'h, R: crate::Role> {
 ///
 /// Not `Copy`: the terminal arms must *move* the payload out of the admission flow so the
 /// store borrow it holds ends before the removal mutates that same store.
-enum Outcome<'a, P: rules::Policy, C: session::Storage, E: event::Evidence> {
+enum Outcome<'a, 'd, P: rules::Policy, E: event::Evidence> {
     Done,
     Reset(
         stream::Key,
         numbers::ErrorCode,
-        Option<header::Reset<'a, P, C, E>>,
+        Option<header::Reset<'a, 'd, P, E>>,
     ),
 }
 
-fn complete<'a, R, F, C, E>(
+fn complete<'a, 'd, R, F, C, E>(
     key: stream::Key,
     record: &mut registry::Active,
-    prepared: header::Prepared<'a, F, C, E>,
+    prepared: header::Prepared<'a, 'd, F, C, E>,
     boundary: Boundary,
     section: Section,
     queued: bool,
-) -> Result<store::Action<Outcome<'a, F, C, E>>, conn::Error>
+) -> Result<store::Action<Outcome<'a, 'd, F, E>>, conn::Error>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     E: event::Evidence,
 {
     let interim = matches!(prepared.response(), Some(block::Response::Informational));
@@ -135,23 +135,23 @@ where
     })
 }
 
-impl<R, F, C, A, E> decoder::Decoder<'_, R, F, C, A, E>
+impl<'d, R, F, C, A, E> decoder::Decoder<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage,
+    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
     A: rules::Push,
     E: event::Evidence,
 {
     fn prepare<'a>(
-        input: &'a mut header::Input<'_, '_, C>,
-        events: &'a mut events::Events<Selected<F>, F::Block, C, E>,
+        input: &'a mut header::Input<'_, '_, 'd, C>,
+        events: &'a mut events::Events<'d, Selected<F>, F::Block, E>,
         headers: &mut headers::Blocks<F>,
         start: usize,
         len: usize,
         total: usize,
         section: Section,
-    ) -> Result<header::Prepared<'a, F, C, E>, conn::Error> {
+    ) -> Result<header::Prepared<'a, 'd, F, C, E>, conn::Error> {
         headers.prepare::<C, A, E>(
             input,
             events,

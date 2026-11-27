@@ -1,3 +1,4 @@
+use sark_core::body::ingress;
 use core::mem;
 
 use o3::{
@@ -15,12 +16,11 @@ use sark_core::{
 use sark_http::{
     h1::{chunk, codec::canned},
     payload::fixed::Body,
-    request::body::Error,
 };
 
 use crate::wire::{
     InputError,
-    body::{chunked, fixed, ingress},
+    body::chunked,
     output,
 };
 
@@ -30,11 +30,10 @@ pub enum Failure {
     PayloadTooLarge,
     Admission(body::Error),
     Assembly(assembly::Error),
-    Projection(Error),
     Bind(request::BindError),
     Route(route::Reject),
     Upgrade(sark_ws::upgrade::Error),
-    Fixed(fixed::Error),
+    Fixed(ingress::Error),
     Chunk(chunked::Decode),
     View(retain::Error),
     Ingress(ingress::Error),
@@ -44,16 +43,6 @@ pub enum Failure {
 }
 
 impl Failure {
-
-    pub fn task_flow<'d, B: body::Build<'d>>(error: body::flow::Error<B::StepError>) -> Body<'d> {
-        match error {
-            body::flow::Error::LengthMismatch => canned::BAD_REQUEST,
-            body::flow::Error::Credit(error) => Self::task_credit(error),
-            body::flow::Error::Build(error) => Self::Route(B::reject(error)).body(),
-            body::flow::Error::Release { .. } => canned::INTERNAL_SERVER_ERROR,
-        }
-    }
-
     pub fn task_credit<'d>(error: body::credit::Error) -> Body<'d> {
         match error {
             body::credit::Error::ByteLimit { .. }
@@ -69,7 +58,6 @@ impl Failure {
         match error {
             body::Error::TooLarge { .. } | body::Error::Overflow { .. } => canned::PAYLOAD_TOO_LARGE,
             body::Error::LengthMismatch { .. }
-            | body::Error::InputIncomplete
             | body::Error::InputFinished
             | body::Error::SegmentMismatch => canned::BAD_REQUEST,
             body::Error::Credit(error) => Self::task_credit(error),
@@ -89,24 +77,16 @@ impl Failure {
             Self::Route(route::Reject::Unavailable) => canned::SERVICE_UNAVAILABLE,
             Self::Upgrade(_) => Body::new(sark_ws::server::Response::REJECTION),
             Self::PayloadTooLarge => canned::PAYLOAD_TOO_LARGE,
-            Self::Projection(error) => match error {
-                Error::Borrowed { .. } | Error::Retention { .. } => canned::INTERNAL_SERVER_ERROR,
-                Error::Owned(_) => canned::SERVICE_UNAVAILABLE,
-            },
             Self::Admission(error) => match error {
                 body::Error::TooLarge { .. } | body::Error::Overflow { .. } => {
                     canned::PAYLOAD_TOO_LARGE
                 }
                 body::Error::LengthMismatch { .. }
-                | body::Error::InputIncomplete
                 | body::Error::InputFinished
                 | body::Error::SegmentMismatch
                 | body::Error::Credit(_) => canned::BAD_REQUEST,
             },
-            Self::Fixed(error) => match error {
-                fixed::Error::Bad => canned::BAD_REQUEST,
-                fixed::Error::Ingress(error) => Self::ingress(error),
-            },
+            Self::Fixed(error) => Self::ingress(error),
             Self::Chunk(error) => Self::chunk(error),
             Self::Assembly(error) => Self::assembly(error),
             Self::View(error) => Self::view(error),
@@ -171,10 +151,9 @@ impl Failure {
 
     fn view<'d>(error: &retain::Error) -> Body<'d> {
         match error {
-            retain::Error::Metadata(_) | retain::Error::Retain { .. } => {
+            retain::Error::Metadata(_) | retain::Error::Retain(_) => {
                 canned::SERVICE_UNAVAILABLE
             }
-            retain::Error::Resident { .. } => canned::PAYLOAD_TOO_LARGE,
         }
     }
 
@@ -184,8 +163,7 @@ impl Failure {
             ingress::Error::Storage(_)
             | ingress::Error::Assembly(_)
             | ingress::Error::Metadata(_)
-            | ingress::Error::Retain { .. }
-            | ingress::Error::Resident { .. }
+            | ingress::Error::Retain(_)
             | ingress::Error::Reserve(_) => canned::SERVICE_UNAVAILABLE,
         }
     }
