@@ -1,7 +1,7 @@
 use sark_http::{
     field::{
         Indexing, head,
-        metadata::{block, map::record, section::rules},
+        metadata::{block, map::record},
     },
     payload::response::status,
 };
@@ -34,7 +34,7 @@ pub(super) enum Field {
 }
 
 impl Seal {
-    pub(super) fn field(
+    pub(super) fn field<C: block::Initial>(
         &mut self,
         name: record::Span<'_>,
         value: record::Span<'_>,
@@ -43,19 +43,19 @@ impl Seal {
         if self.has_fault() || (self.is_info() && !name.starts_with(b":")) {
             return Ok(Field::Ignore);
         }
-        if self.kind() == rules::Kind::Request && name.is_equal(b"grpc-timeout") {
+        if C::REQUEST && self.kind() == block::Kind::Initial && name.is_equal(b"grpc-timeout") {
             if self.observe(seal::Flag::Timeout) == seal::Observation::Duplicate {
                 return Err(timeout::Error::Duplicate);
             }
             self.set_timeout(timeout::Value::parse(value)?);
             return Ok(Field::Copy);
         }
-        let field = self.classify(name, block::Name::from_span(name).head());
-        self.validate(field, value, indexing);
+        let field = self.classify::<C>(name, block::Name::from_span(name).head());
+        self.validate::<C>(field, value, indexing);
         Ok(field)
     }
 
-    fn classify(&mut self, name: record::Span<'_>, known: head::Name) -> Field {
+    fn classify<C: block::Initial>(&mut self, name: record::Span<'_>, known: head::Name) -> Field {
         let (field, flag) = match known {
             head::Name::Method => (Field::Method, Some(seal::Flag::Method)),
             head::Name::Scheme => (Field::Scheme, None),
@@ -111,16 +111,13 @@ impl Seal {
         };
         let allowed = match field {
             Field::Method | Field::Scheme | Field::Path | Field::Authority | Field::Te => {
-                self.kind() == rules::Kind::Request
+                C::REQUEST && self.kind() == block::Kind::Initial
             }
-            Field::HttpStatus => self.kind() == rules::Kind::Response,
-            Field::ContentType | Field::Encoding => {
-                matches!(self.kind(), rules::Kind::Request | rules::Kind::Response)
+            Field::HttpStatus => !C::REQUEST && self.kind() == block::Kind::Initial,
+            Field::ContentType | Field::Encoding => self.kind() == block::Kind::Initial,
+            Field::GrpcStatus | Field::Message | Field::Details => {
+                !C::REQUEST && matches!(self.kind(), block::Kind::Initial | block::Kind::Trailers)
             }
-            Field::GrpcStatus | Field::Message | Field::Details => matches!(
-                self.kind(),
-                rules::Kind::Response | rules::Kind::ResponseTrailers
-            ),
             Field::Ignore | Field::Copy | Field::Text | Field::Binary => true,
         };
         if !allowed {
@@ -138,7 +135,12 @@ impl Seal {
         }
     }
 
-    fn validate(&mut self, field: Field, value: record::Span<'_>, indexing: Indexing) {
+    fn validate<C: block::Initial>(
+        &mut self,
+        field: Field,
+        value: record::Span<'_>,
+        indexing: Indexing,
+    ) {
         let valid = match field {
             Field::Method => value.is_equal(b"POST"),
             Field::Scheme => value.is_equal(b"http") || value.is_equal(b"https"),
@@ -182,10 +184,13 @@ impl Seal {
                 Field::Path => Fault::Path,
                 Field::HttpStatus => Fault::HttpStatus,
                 Field::ContentType => Fault::ContentType,
-                Field::Encoding => match self.kind() {
-                    rules::Kind::Request => Fault::RequestEncoding,
-                    _ => Fault::ResponseEncoding,
-                },
+                Field::Encoding => {
+                    if C::REQUEST {
+                        Fault::RequestEncoding
+                    } else {
+                        Fault::ResponseEncoding
+                    }
+                }
                 Field::Te => Fault::Te,
                 Field::GrpcStatus => Fault::GrpcStatus,
                 Field::Scheme | Field::Text | Field::Binary => Fault::Metadata,
@@ -213,25 +218,25 @@ impl Seal {
         }
     }
 
-    pub(super) fn require(&mut self) {
+    pub(super) fn require<C: block::Initial>(&mut self) {
         let required = match self.kind() {
-            rules::Kind::Request => [
+            block::Kind::Initial if C::REQUEST => [
                 (seal::Flag::Method, Fault::Method),
                 (seal::Flag::Path, Fault::Path),
                 (seal::Flag::ContentType, Fault::ContentType),
                 (seal::Flag::Te, Fault::Te),
             ]
             .as_slice(),
-            rules::Kind::Response if self.is_non_ok() => {
+            block::Kind::Initial if self.is_non_ok() => {
                 [(seal::Flag::HttpStatus, Fault::HttpStatus)].as_slice()
             }
-            rules::Kind::Response => [
+            block::Kind::Initial => [
                 (seal::Flag::HttpStatus, Fault::HttpStatus),
                 (seal::Flag::ContentType, Fault::ContentType),
             ]
             .as_slice(),
-            rules::Kind::ResponseTrailers | rules::Kind::RequestTrailers => [].as_slice(),
-            rules::Kind::PushPromise => {
+            block::Kind::Trailers => [].as_slice(),
+            block::Kind::PushPromise => {
                 self.fault(Fault::Metadata);
                 [].as_slice()
             }

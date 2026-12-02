@@ -1,46 +1,62 @@
+use dope::core::driver::{route::Identity, schedule::ready::wake::table};
+use dope::core::executor::task::{Fiber, context};
 use std::task;
-
-use dope::core::driver::schedule::ready::wake::table;
-use dope_fiber::{abi, context};
 
 use crate::client::{
     manifold::{error, handle},
-    receive::{self, Event as _},
+    receive,
 };
 
 #[pin_project::pin_project]
-pub(super) struct Recv<'a, 'life: 'a, 'd: 'life, C, D>
-where
-    C: handle::Completion<'life, 'd>,
-{
-    pub(super) cap: Option<&'a mut C>,
+pub(super) struct Recv<
+    'a,
+    'app,
+    'life,
+    'd: 'app,
+    P: ?Sized + 'app,
+    const SEND: bool,
+    ID: Identity,
+    D,
+> {
+    pub(super) cap: Option<&'a mut handle::Call<'app, 'life, 'd, P, receive::StreamKey, SEND, ID>>,
     pub(super) codec: D,
     pub(super) slot: table::Registration<'life, 'd>,
 }
 
-impl<'life, 'd: 'life, C, D: crate::Codec> abi::Fiber<'d> for Recv<'_, 'life, 'd, C, D>
-where
-    C: handle::Completion<'life, 'd>,
+impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, const SEND: bool, ID: Identity, D: crate::Codec>
+    Fiber<'d> for Recv<'_, 'app, 'life, 'd, P, SEND, ID, D>
 {
-    type Output = Result<<C::Output as receive::Event>::Decoded<D>, error::Error>;
+    type Output =
+        Result<handle::Delivery<'app, 'd, P, receive::Decoded<D::Owned<'d>>>, error::Error>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, mut context) = call.into_parts();
+        let (this, context) = call.into_parts();
         let this = this.get_mut();
-        let wake = context.as_ref().completion();
-        let driver = context.as_mut().driver();
+        let wake = context.completion();
+        let driver = context.driver();
         let token = driver.state_token();
         let Some(cap) = this.cap.as_deref_mut() else {
             return task::Poll::Pending;
         };
-        let result = match cap.poll(token, &mut this.slot, &wake) {
-            Ok(Some(event)) => task::Poll::Ready(
-                event
-                    .into_decoded(&mut this.codec)
-                    .map_err(error::Error::Protocol),
-            ),
-            Ok(None) => task::Poll::Pending,
-            Err(error) => task::Poll::Ready(Err(error)),
+        let result = match cap.call {
+            Some((_, key)) => match cap.poll_receive(token, key, Some((&mut this.slot, &wake)), ())
+            {
+                task::Poll::Ready(Ok(event)) => task::Poll::Ready(
+                    event
+                        .into_decoded(&mut this.codec)
+                        .map_err(error::Error::Protocol),
+                ),
+                task::Poll::Pending => task::Poll::Pending,
+                task::Poll::Ready(Err(error)) => task::Poll::Ready(Err(error)),
+            },
+            None => task::Poll::Ready(Err(error::Error::Protocol(crate::Status::new(
+                crate::Code::Internal,
+                if SEND {
+                    crate::Reason::BidiConsumed
+                } else {
+                    crate::Reason::ResponseCancelled
+                },
+            )))),
         };
         if result.is_ready() {
             this.slot.clear();

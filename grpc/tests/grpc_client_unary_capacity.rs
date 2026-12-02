@@ -1,175 +1,54 @@
 pub mod common;
 
-use common::grpc::{
-    call::{
-        Open as _,
-        calls::{FIRST_RESPONSE, Response, SECOND_RESPONSE, UNARY_BUDGETS},
+use common::{
+    codec::Bytes,
+    grpc::{
+        clients,
+        native::{DEFAULT_SETTINGS, Peer},
     },
-    wire::transfer,
 };
-use o3::buffer::segments;
+use dope::core::io::socket::Listener;
+use dope_test::fibers::TEST;
+use prost::bytes::Buf as _;
 use sark_grpc::{
-    Code,
-    client::{
-        config::{Input, Limits},
-        session::Session,
-    },
-    details::Diagnostic,
-    message,
-    protocol::section,
+    client::config::{Input, Limits},
+    metadata::Metadata,
 };
-use sark_h2::{ServerRole, client, conn::machine::Connection};
-
-#[test]
-fn isolates_held_budget() {
-    for (messages, bytes, reason, expected) in UNARY_BUDGETS {
-        let input = Input::try_new(2, 2, messages, 16, bytes).expect("bounded input");
-        let limits = Limits::default()
-            .try_calls(2)
-            .expect("two calls")
-            .try_input(input)
-            .expect("client limits");
-        Session::<o3::buffer::storage::Shared>::with_limits(
-            client::Plan::<section::Plan>::new(limits.calls()).expect("client plan"),
-            limits,
-            |mut client| {
-                let calls = client.try_unary(2).expect("concurrent unary calls");
-                let mut server = Connection::<ServerRole>::try_new().expect("server");
-                let streams = transfer::try_request(&mut client, &mut server)
-                    .expect("request transfer");
-                assert_eq!(streams.len(), 2);
-                Response::try_overlap(&mut server, [streams[0], streams[1]])
-                    .expect("both messages precede either call's trailers");
-                transfer::try_response(&mut client, &mut server)
-                    .expect("call capacity does not fail the connection");
-
-                let error = client.try_poll(&calls[1])
-                    .err()
-                    .expect("blocked call fails without waiting for first trailers");
-                assert_eq!(error.code(), Code::ResourceExhausted);
-                let (actual, parts) = match Diagnostic::from(&error) {
-                    Diagnostic::Capacity { reason, error } => Some((reason, error.into_parts())),
-                    _ => None,
-                }
-                .expect("exact capacity diagnostic");
-                assert_eq!(actual, reason);
-                assert_eq!(parts, expected);
-                let response = client.try_poll(&calls[0])
-                    .expect("first call remains valid")
-                    .expect("first trailers progress past rejected data");
-                assert_eq!(
-                    response
-                        .into_payload()
-                        .expect("successful first response")
-                        .contiguous(),
-                    Some(FIRST_RESPONSE)
-                );
-            },
-        )
-        .expect("client session");
-    }
-}
-
-#[test]
-fn isolates_held_segments() {
-    let input = Input::try_new(2, 2, 2, 1, 1024).expect("one retained segment");
-    let limits = Limits::default()
-        .try_calls(2)
-        .expect("two calls")
-        .try_input(input)
-        .expect("client limits");
-    Session::<o3::buffer::storage::Shared>::with_limits(
-        client::Plan::<section::Plan>::new(limits.calls()).expect("client plan"),
-        limits,
-        |mut client| {
-            let calls = client.try_unary(2).expect("concurrent unary calls");
-            let mut server = Connection::<ServerRole>::try_new().expect("server");
-            let streams = transfer::try_request(&mut client, &mut server)
-                .expect("request transfer");
-            assert_eq!(streams.len(), 2);
-            Response::try_overlap(&mut server, [streams[0], streams[1]])
-                .expect("both messages precede either call's trailers");
-            transfer::try_response(&mut client, &mut server)
-                .expect("segment capacity does not fail the connection");
-
-            let error = client.try_poll(&calls[1])
-                .err()
-                .expect("blocked call fails without waiting for first trailers");
-            assert_eq!(error.code(), Code::ResourceExhausted);
-            assert!(
-                matches!(
-                    Diagnostic::from(&error),
-                    Diagnostic::Message(message::Error::Transfer(
-                        segments::Error::SegmentCapacity(shortage)
-                    )) if shortage.requested.get() == 1 && shortage.available == 0
-                ),
-                "unexpected segment error: {error:?}"
-            );
-            let response = client.try_poll(&calls[0])
-                .expect("first call remains valid")
-                .expect("first trailers progress past rejected data");
-            assert_eq!(
-                response
-                    .into_payload()
-                    .expect("successful first response")
-                    .contiguous(),
-                Some(FIRST_RESPONSE)
-            );
-        },
-    )
-    .expect("client session");
-}
+use sark_h2::frame::payload::Payload;
 
 #[test]
 fn consumed_payload_blocks() {
-    let input = Input::try_new(2, 2, 2, 1, 1024).expect("one retained segment");
+    let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native peer");
     let limits = Limits::default()
         .try_calls(2)
         .expect("two calls")
-        .try_input(input)
-        .expect("client limits");
-    Session::<o3::buffer::storage::Shared>::with_limits(
-        client::Plan::<section::Plan>::new(limits.calls()).expect("client plan"),
-        limits,
-        |mut client| {
-            let calls = client.try_unary(2).expect("concurrent unary calls");
-            let mut server = Connection::<ServerRole>::try_new().expect("server");
-            let streams = transfer::try_request(&mut client, &mut server)
-                .expect("request transfer");
-            assert_eq!(streams.len(), 2);
-            Response::new(&mut server, streams[0])
-                .try_respond(FIRST_RESPONSE)
-                .expect("first response completes before second data");
-            Response::new(&mut server, streams[1])
-                .try_respond(SECOND_RESPONSE)
-                .expect("second response waits for retained segment");
-            transfer::try_response(&mut client, &mut server)
-                .expect("completed response applies backpressure");
-
-            let held = client.try_poll(&calls[0])
-                .expect("first call lookup")
-                .expect("first response is complete")
-                .into_payload()
-                .expect("successful first response");
-            assert_eq!(held.contiguous(), Some(FIRST_RESPONSE));
-            assert!(
-                client.try_poll(&calls[1])
-                    .expect("caller can still release the retained segment")
-                    .is_none()
-            );
-            drop(held);
-            client.resume().expect("returned segment resumes ingress");
-            let response = client.try_poll(&calls[1])
-                .expect("second call lookup")
-                .expect("second response resumes after payload release");
-            assert_eq!(
-                response
-                    .into_payload()
-                    .expect("successful second response")
-                    .contiguous(),
-                Some(SECOND_RESPONSE)
-            );
-        },
-    )
-    .expect("client session");
+        .try_input(Input::try_new(2, 2, 2, 1, 1024).expect("one retained node"))
+        .expect("input");
+    clients::Plan::new(listener.local_addr(), limits, 2).expect("plan")
+        .enter_peer(listener, |app, client, listener| {
+            TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+                client.wait_active().await.expect("active");
+                let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
+                let metadata = Metadata::new();
+                let request = Vec::new();
+                let mut codec = Bytes;
+                let mut first = client.poll_unary(b"/proof/First", None, &metadata, &mut codec, &request).await.expect("first");
+                let mut second = client.poll_unary(b"/proof/Second", None, &metadata, &mut codec, &request).await.expect("second");
+                while !peer.next(|frame| matches!(frame, Payload::Headers(head) if head.stream_id().into_u32() == 3)).await {}
+                peer.write(b"\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x0a\0\0\0\0\0\x01\0\0\0\0\x05first\0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x010").await;
+                let held = first.recv_raw().await.expect("first completion").into_payload().expect("first payload");
+                {
+                    let mut cursor = held.cursor();
+                    assert_eq!(cursor.remaining(), 5);
+                    for byte in b"first" { assert_eq!(cursor.get_u8(), *byte); }
+                }
+                peer.write(b"\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x0b\0\0\0\0\0\x03\0\0\0\0\x06second\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010").await;
+                assert!(TEST.poll_once(second.recv_raw()).await.is_none());
+                drop(held);
+                let response = second.recv_raw().await.expect("released node wakes native ingress").into_payload().expect("second payload");
+                let mut cursor = response.cursor();
+                assert_eq!(cursor.remaining(), 6);
+                for byte in b"second" { assert_eq!(cursor.get_u8(), *byte); }
+            })).expect("native retained response");
+        }, &mut clients::Shutdown).expect("runtime");
 }

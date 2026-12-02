@@ -2,7 +2,7 @@ use core::{num::NonZero, ops, ptr};
 
 use sark_http::field::{
     base64::{self, Decoder, Encoded},
-    metadata::{map::record, packed::prefix::Prefix},
+    metadata::{block, map::record, packed::prefix::Prefix},
     scan::Match,
     text::percent::decoder,
 };
@@ -49,7 +49,11 @@ struct Current<'a, 'lease> {
     name_len: NameLen,
 }
 
-pub(super) fn field(fold: &mut Fold<'_>, seal: &mut Seal, limit: usize) -> Result<(), Failure> {
+pub(super) fn field<C: block::Initial>(
+    fold: &mut Fold<'_>,
+    seal: &mut Seal,
+    limit: usize,
+) -> Result<(), Failure> {
     let bytes = fold.lease.as_slice();
     // SAFETY: the sole caller's fields loop admits read < limit == lease.len().
     // Field dispatch preserves that extent until finish truncates the lease.
@@ -71,7 +75,7 @@ pub(super) fn field(fold: &mut Fold<'_>, seal: &mut Seal, limit: usize) -> Resul
         name_len,
     };
     let kind = seal
-        .field(
+        .field::<C>(
             record::Span::from_slice(field.name()),
             record::Span::from_slice(field.value()),
             prefix.indexing(),

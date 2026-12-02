@@ -1,6 +1,6 @@
 use core::{marker, slice, time::Duration};
 
-use sark_http::{field::Indexing, payload::response::status};
+use sark_http::payload::response::status;
 
 use crate::protocol::{
     request::{Head, timeout},
@@ -94,33 +94,6 @@ impl<'a> View<'a, Trailers> {
         Self {
             owner: trailers.owner(),
             kind: marker::PhantomData,
-        }
-    }
-
-    pub(super) fn indexing(self) -> Indexing {
-        // SAFETY: Seal writes this Indexing discriminant into Valid's immutable prefix.
-        unsafe { self.owner.bytes().as_ptr().cast::<Indexing>().read() }
-    }
-
-    pub(super) fn indexing_at(&self, field: seal::Field) -> Indexing {
-        let name_len = match field {
-            seal::Field::First => b"grpc-message".len(),
-            seal::Field::Second => b"grpc-status-details-bin".len(),
-        };
-        let (start, _) = self.span(field);
-        if start == u32::MAX as usize {
-            return Indexing::Allowed;
-        }
-        // SAFETY: response spans capture only these fixed names. Their admitted
-        // packed prefix ends immediately before the name and retains its flag.
-        unsafe {
-            self.owner
-                .bytes()
-                .as_ptr()
-                .add(start)
-                .sub(name_len + 1)
-                .cast::<Indexing>()
-                .read()
         }
     }
 }

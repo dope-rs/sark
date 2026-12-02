@@ -1,6 +1,6 @@
 use std::ops;
 
-use dope::{core::driver::schedule::ready, core::client};
+use dope::{core::client, core::driver::schedule::ready};
 
 use crate::{client::receive, message};
 
@@ -45,43 +45,43 @@ impl<P: ?Sized, T> ops::Deref for Delivery<'_, '_, P, T> {
     }
 }
 
-impl<'app, 'd: 'app, P: ?Sized + 'app>
-    Delivery<'app, 'd, P, receive::UnaryResult<'d>>
-{
+impl<'app, 'd: 'app, P: ?Sized + 'app> Delivery<'app, 'd, P, receive::UnaryResult<'d>> {
     pub fn into_payload(
-        self,
-    ) -> Result<Delivery<'app, 'd, P, o3::buffer::segments::Source<'d>>, crate::Status> {
-        let value = self.value.into_payload()?;
-        Ok(Delivery { value, fence: self.fence })
+        mut self,
+    ) -> Result<Delivery<'app, 'd, P, crate::message::Frame<'d>>, crate::Status> {
+        let value = self.value.take_payload()?;
+        Ok(Delivery {
+            value,
+            fence: self.fence,
+        })
     }
 }
 
-impl<'app, 'd: 'app, P: ?Sized + 'app> receive::Unary
-    for Delivery<'app, 'd, P, receive::UnaryResult<'d>>
-{
-    type Decoded<D: crate::Codec> = Delivery<'app, 'd, P, D::Owned<'d>>;
-
-    fn into_decoded<D: crate::Codec>(
+impl<'app, 'd: 'app, P: ?Sized + 'app> Delivery<'app, 'd, P, receive::UnaryResult<'d>> {
+    pub fn into_decoded<D: crate::Codec>(
         self,
         codec: &mut D,
-    ) -> Result<Self::Decoded<D>, crate::Status> {
-        let value = receive::Unary::into_decoded(self.value, codec)?;
-        Ok(Delivery { value, fence: self.fence })
+    ) -> Result<Delivery<'app, 'd, P, D::Owned<'d>>, crate::Status> {
+        let value = self.value.into_decoded(codec)?;
+        Ok(Delivery {
+            value,
+            fence: self.fence,
+        })
     }
 }
 
-impl<'app, 'd: 'app, P: ?Sized + 'app> receive::Event
-    for Delivery<'app, 'd, P, receive::Response<'d>>
+impl<'app, 'd: 'app, P: ?Sized + 'app>
+    Delivery<'app, 'd, P, receive::Decoded<crate::message::Frame<'d>>>
 {
-    type Decoded<D: crate::Codec> =
-        Delivery<'app, 'd, P, receive::Decoded<D::Owned<'d>>>;
-
-    fn into_decoded<D: crate::Codec>(
+    pub fn into_decoded<D: crate::Codec>(
         self,
         codec: &mut D,
-    ) -> Result<Self::Decoded<D>, crate::Status> {
-        let value = <_ as receive::Event>::into_decoded(self.value, codec)?;
-        Ok(Delivery { value, fence: self.fence })
+    ) -> Result<Delivery<'app, 'd, P, receive::Decoded<D::Owned<'d>>>, crate::Status> {
+        let value = self.value.into_decoded(codec)?;
+        Ok(Delivery {
+            value,
+            fence: self.fence,
+        })
     }
 }
 
@@ -93,32 +93,20 @@ const _: () = {
             == mem::size_of::<ready::Target<'static>>()
     );
     assert!(
-        mem::size_of::<Delivery<'static, 'static, str, message::Frame<'static>>>(
-        ) == mem::size_of::<(
-            message::Frame<'static>,
-            ready::Target<'static>
-        )>()
+        mem::size_of::<Delivery<'static, 'static, str, message::Frame<'static>>>()
+            == mem::size_of::<(message::Frame<'static>, ready::Target<'static>)>()
     );
     assert!(
-        mem::align_of::<Delivery<'static, 'static, str, message::Frame<'static>>>(
-        ) == mem::align_of::<(
-            message::Frame<'static>,
-            ready::Target<'static>
-        )>()
+        mem::align_of::<Delivery<'static, 'static, str, message::Frame<'static>>>()
+            == mem::align_of::<(message::Frame<'static>, ready::Target<'static>)>()
     );
     assert!(
-        mem::size_of::<
-            Option<Delivery<'static, 'static, str, message::Frame<'static>>>,
-        >() == mem::size_of::<
-            Delivery<'static, 'static, str, message::Frame<'static>>,
-        >()
+        mem::size_of::<Option<Delivery<'static, 'static, str, message::Frame<'static>>>>()
+            == mem::size_of::<Delivery<'static, 'static, str, message::Frame<'static>>>()
     );
     assert!(
         mem::size_of::<
-            Result<
-                Delivery<'static, 'static, str, message::Frame<'static>>,
-                crate::Status,
-            >,
+            Result<Delivery<'static, 'static, str, message::Frame<'static>>, crate::Status>,
         >() == mem::size_of::<Result<message::Frame<'static>, crate::Status>>()
     );
 };

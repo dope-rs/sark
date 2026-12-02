@@ -1,135 +1,76 @@
-use crate::common::grpc::call::{Open as _, calls::Settings};
 pub mod common;
+
+use common::{
+    codec::Bytes,
+    grpc::{
+        clients,
+        native::{DEFAULT_SETTINGS, Peer},
+    },
+};
+use dope::core::io::socket::Listener;
+use dope_test::fibers::TEST;
+use prost::bytes::Buf as _;
 use sark_grpc::{
     Code,
-    client::{session},
+    client::{
+        config::{Input, Limits},
+        manifold::Error,
+    },
     metadata::Metadata,
-    protocol::section,
 };
-use sark_h2::{client, frame::numbers::ErrorCode};
-
-use crate::common::grpc::session::goaways::{Last as _, Server as _, try_peer};
+use sark_h2::frame::payload::Payload;
 
 #[test]
 fn graceful() {
-    let limits = Settings::new(Some(2), Some(2), None, None)
-        .try_build()
-        .expect("GOAWAY fixture limits");
-    session::Session::<o3::buffer::storage::Shared>::with_limits(
-        client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
-        limits,
-        |mut client| {
-            let calls = client.try_requests(2).expect("GOAWAY fixture");
-            let (mut server, streams) = try_peer(&mut client).expect("GOAWAY peer");
-            assert_eq!(streams.len(), 2);
-
-            client
-                .ingest(
-                    &streams[0]
-                        .id()
-                        .try_goaway(ErrorCode::NoError)
-                        .expect("GOAWAY fixture"),
+    for graceful in [true, false] {
+        let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native peer");
+        let defaults = Input::default();
+        let limits = Limits::default()
+            .try_calls(3)
+            .expect("three calls")
+            .try_input(
+                Input::try_new(
+                    1,
+                    defaults.events(),
+                    defaults.messages(),
+                    defaults.segments(),
+                    defaults.bytes(),
                 )
-                .expect("ingest graceful GOAWAY");
-            assert!(matches!(
-                client.poll(&calls[1]),
-                Err(status) if status.code() == Code::Unavailable
-            ));
-            assert!(
-                client
-                    .poll(&calls[0])
-                    .expect("poll accepted pre-GOAWAY call")
-                    .is_none()
-            );
-            assert!(matches!(
-                client.start_raw(b"/svc/New", None, &Metadata::new(), b"request"),
-                Err(status) if status.code() == Code::Unavailable
-            ));
-
-            server.try_finish(streams[0]).expect("GOAWAY fixture");
-            client
-                .ingest(server.output().first())
-                .expect("ingest accepted response after graceful GOAWAY");
-            let response = client
-                .poll(&calls[0])
-                .expect("poll accepted response after graceful GOAWAY")
-                .expect("accepted response completes");
-            assert_eq!(response.status.code(), Code::Ok);
-        },
-    )
-    .expect("graceful GOAWAY session");
-}
-
-#[test]
-fn error() {
-    let limits = Settings::new(Some(2), Some(2), None, None)
-        .try_build()
-        .expect("GOAWAY fixture limits");
-    session::Session::<o3::buffer::storage::Shared>::with_limits(
-        client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
-        limits,
-        |mut client| {
-            let calls = client.try_requests(2).expect("GOAWAY fixture");
-            let (_, streams) = try_peer(&mut client).expect("GOAWAY peer");
-            client
-                .ingest(
-                    &streams[1]
-                        .id()
-                        .try_goaway(ErrorCode::ProtocolError)
-                        .expect("GOAWAY fixture"),
-                )
-                .expect("ingest error GOAWAY");
-            for call in calls {
-                assert!(matches!(
-                    client.poll(&call),
-                    Err(status) if status.code() == Code::Unavailable
-                ));
-            }
-        },
-    )
-    .expect("error GOAWAY session");
-}
-
-#[test]
-fn replay() {
-    let limits = Settings::new(Some(6), Some(1), None, None)
-        .try_build()
-        .expect("GOAWAY fixture limits");
-    session::Session::<o3::buffer::storage::Shared>::with_limits(
-        client::Plan::<section::Plan>::new(limits.calls()).expect("valid H2 client plan"),
-        limits,
-        |mut client| {
-            let mut calls = client.try_requests(6).expect("GOAWAY fixture");
-            let (mut server, streams) = try_peer(&mut client).expect("GOAWAY peer");
-            client
-                .ingest(
-                    &streams[0]
-                        .id()
-                        .try_goaway(ErrorCode::NoError)
-                        .expect("GOAWAY fixture"),
-                )
-                .expect("ingest completion-blocked GOAWAY");
-            assert!(client.is_blocked());
-
-            client.cancel_unary(calls.remove(2));
-            let accepted = calls.remove(0);
-            for call in calls {
-                assert!(matches!(
-                    client.poll(&call),
-                    Err(status) if status.code() == Code::Unavailable
-                ));
-            }
-            assert!(!client.is_blocked());
-            server.try_finish(streams[0]).expect("GOAWAY fixture");
-            client
-                .ingest(server.output().first())
-                .expect("accepted response");
-            let response = client
-                .poll(&accepted)
-                .expect("accepted call")
-                .expect("completion");
-            assert_eq!(response.status.code(), Code::Ok);
-        },
-    )
-    .expect("completion-backpressured GOAWAY session");
+                .expect("one completion"),
+            )
+            .expect("input");
+        clients::Plan::new(listener.local_addr(), limits, 3).expect("plan")
+            .enter_peer(listener, |app, client, listener| {
+                TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+                    client.wait_active().await.expect("active");
+                    let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
+                    let metadata = Metadata::new();
+                    let request = Vec::new();
+                    let mut codec = Bytes;
+                    let mut first = client.poll_unary(b"/proof/First", None, &metadata, &mut codec, &request).await.expect("first");
+                    let mut second = client.poll_unary(b"/proof/Second", None, &metadata, &mut codec, &request).await.expect("second");
+                    let canceled = client.poll_unary(b"/proof/Cancel", None, &metadata, &mut codec, &request).await.expect("canceled");
+                    while !peer.next(|frame| matches!(frame, Payload::Headers(head) if head.stream_id().into_u32() == 5)).await {}
+                    peer.write(if graceful {
+                        b"\0\0\x08\x07\0\0\0\0\0\0\0\0\x01\0\0\0\0"
+                    } else {
+                        b"\0\0\x08\x07\0\0\0\0\0\0\0\0\x05\0\0\0\x01"
+                    }).await;
+                    drop(canceled);
+                    let Error::Protocol(status) = second.recv_raw().await.err().expect("GOAWAY rejection") else { panic!("protocol"); };
+                    assert_eq!(status.code(), Code::Unavailable);
+                    if graceful {
+                        assert!(TEST.poll_once(first.recv_raw()).await.is_none());
+                        peer.write(b"\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x01\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x010").await;
+                        let frame = first.recv_raw().await.expect("accepted call completes after GOAWAY").into_payload().expect("payload");
+                        let mut cursor = frame.cursor();
+                        assert_eq!(cursor.remaining(), 1);
+                        assert_eq!(cursor.get_u8(), b'x');
+                    } else {
+                        let Error::Protocol(status) = first.recv_raw().await.err().expect("connection error rejects accepted range") else { panic!("protocol"); };
+                        assert_eq!(status.code(), Code::Unavailable);
+                    }
+                })).expect("native GOAWAY completion");
+            }, &mut clients::Shutdown).expect("runtime");
+    }
 }

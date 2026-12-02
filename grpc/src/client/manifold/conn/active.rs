@@ -8,13 +8,11 @@ use dope::{
         },
         random,
     },
-    manifold::client::{conn, session::response},
+    manifold::client::conn,
 };
-use o3::buffer::resident;
 
 use crate::client::{
-    call,
-    manifold::{channel::Shared, conn::{Pending, Progress}, error},
+    manifold::{channel::Shared, error},
     session,
     state::plan,
 };
@@ -22,8 +20,7 @@ use crate::client::{
 pub(in crate::client::manifold) struct Active<'d, ID: Identity> {
     conn: conn::Id<'d, ID>,
     pub(in crate::client::manifold) ready: ready::Target<'d>,
-    pub(in crate::client::manifold) session:
-        session::Session<'d, 'd, resident::Shared<'d>>,
+    pub(in crate::client::manifold) session: session::State<'d>,
 }
 
 impl<'d, ID: Identity> Active<'d, ID> {
@@ -41,7 +38,7 @@ impl<'d, ID: Identity> Active<'d, ID> {
         Ok(Self {
             conn,
             ready,
-            session: session::Session::try_plan(protocol, carrier)?,
+            session: session::State::try_plan(protocol, carrier)?,
         })
     }
 
@@ -54,64 +51,27 @@ impl<'d, ID: Identity> Active<'d, ID> {
     }
 
     pub(super) fn has_output(&self) -> bool {
-        self.session.outbound_len() != 0
+        self.session.connection.output().len() != 0
     }
 
     pub(super) fn owner_cap(&self) -> usize {
-        self.session.owner_cap()
+        self.session.egress.available()
     }
 
     pub(in crate::client::manifold) fn admit<T>(
         &self,
         shared: &Shared<'d, ID>,
-        result: call::Admission<T>,
+        result: task::Poll<Result<T, crate::Status>>,
     ) -> task::Poll<Result<T, error::Error>> {
         let result = match result {
-            call::Admission::Ready(value) => Ok(value),
-            call::Admission::Pending => return task::Poll::Pending,
-            call::Admission::Rejected(status) => Err(status.into()),
+            task::Poll::Ready(result) => result.map_err(error::Error::from),
+            task::Poll::Pending => return task::Poll::Pending,
         };
         self.wake();
         if shared.sender_waiters.has_waiters() {
-            shared.publish_capacity(self.owner_cap());
+            shared.publish(self.owner_cap());
         }
         task::Poll::Ready(result)
-    }
-
-    pub(super) fn resume<R: crate::client::receive::policies::Policy>(
-        &mut self,
-        pending: response::Item<Pending<'d>>,
-        done: &R,
-    ) -> Result<Progress<'d>, crate::Status> {
-        let output = self.has_output();
-        let mut owner = None;
-        let result = match pending.into_inner() {
-            Pending::Owner(input) => {
-                let mut source = Some(input).into_iter();
-                let result = self.session.ingest_many_on(&mut source, done);
-                owner = source.next();
-                result
-            }
-            Pending::Resume => self.session.resume_on(done),
-        };
-        if !output && self.has_output() {
-            self.wake();
-        }
-        result?;
-        let pending = match owner {
-            Some(owner) => Some(Pending::Owner(owner)),
-            None if self.session.is_blocked() => Some(Pending::Resume),
-            None => None,
-        };
-        Ok(match pending {
-            Some(pending) => Progress::Blocked(pending),
-            None if self.session.state.ingress.closed
-                && self.session.state.calls.responses().next().is_none() =>
-            {
-                Progress::Drained
-            }
-            None => Progress::Ready,
-        })
     }
 }
 

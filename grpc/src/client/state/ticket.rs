@@ -1,25 +1,20 @@
+use sark_h2::stream;
+
 use crate::{
     Status,
     client::{receive, state::calls},
 };
 
-pub(in crate::client) trait Ticket<'d>: Copy
-{
-    fn reserve(ingress: &mut receive::Assembler<'d>) -> Result<(Self, calls::Target), Status>;
-}
+pub(in crate::client) trait Ticket<'d, D = ()>: Copy {
+    type Output;
 
-impl<'d> Ticket<'d> for receive::UnaryKey
-{
-    fn reserve(ingress: &mut receive::Assembler<'d>) -> Result<(Self, calls::Target), Status> {
-        let key = ingress.claim_unary()?;
-        Ok((key, calls::Target::Unary(key)))
-    }
-}
+    fn reserve(ingress: &mut receive::Claims<'d>) -> Result<(Self, calls::Target), Status>;
 
-impl<'d> Ticket<'d> for receive::StreamKey
-{
-    fn reserve(ingress: &mut receive::Assembler<'d>) -> Result<(Self, calls::Target), Status> {
-        let key = ingress.claim_stream()?;
-        Ok((key, calls::Target::Streaming(key)))
-    }
+    fn take(
+        self,
+        ingress: &mut receive::Claims<'d>,
+        fault: &mut receive::Fault,
+        call: &mut Option<(stream::Key, Self)>,
+        decoder: D,
+    ) -> Result<receive::Progress<Result<Self::Output, Status>>, Status>;
 }

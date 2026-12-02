@@ -4,13 +4,13 @@ use dope::core::driver::{
     route::Identity,
     schedule::ready::wake::{queue, table},
 };
-use dope_fiber::{abi, context};
+use dope::core::executor::task::{Fiber, context};
 use o3::depot::queue::resident::Fixed;
 
 use crate::{
     client::{
         manifold::{channel::Handle, error, handle},
-        receive::{self, Unary as _},
+        receive,
     },
     metadata,
 };
@@ -25,7 +25,7 @@ enum Phase<'target, 'app, 'life, 'd: 'app, P: ?Sized + 'app, M, ID: Identity> {
         lease: queue::Registration<'life, 'd, Fixed<1>>,
     },
     Calling {
-        call: handle::Unary<'app, 'life, 'd, P, ID>,
+        call: handle::Call<'app, 'life, 'd, P, receive::UnaryKey, false, ID>,
         lease: table::Registration<'life, 'd>,
     },
 }
@@ -80,19 +80,18 @@ where
     }
 }
 
-impl<'target, 'app, 'life, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> abi::Fiber<'d>
+impl<'target, 'app, 'life, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> Fiber<'d>
     for Unary<'target, 'app, 'life, 'd, P, D, ID>
 where
     'd: 'app + 'target,
 {
-    type Output =
-        Result<handle::Delivery<'app, 'd, P, D::Owned<'d>>, error::Error>;
+    type Output = Result<handle::Delivery<'app, 'd, P, D::Owned<'d>>, error::Error>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, mut context) = call.into_parts();
+        let (this, context) = call.into_parts();
         let this = this.get_mut();
-        let wake = context.as_ref().completion();
-        let driver = context.as_mut().driver();
+        let wake = context.completion();
+        let driver = context.driver();
         let token = driver.state_token();
         loop {
             match &mut this.phase {
@@ -133,19 +132,11 @@ where
                     }
                 }
                 Phase::Calling { call, lease } => {
-                    let result = call.poll_with(token, &wake, lease);
+                    let result = call.poll_with(token, Some((lease, &wake)), &mut this.codec);
                     if result.is_ready() {
                         lease.clear();
                     }
-                    return match result {
-                        task::Poll::Ready(Ok(value)) => task::Poll::Ready(
-                            value
-                                .into_decoded(&mut this.codec)
-                                .map_err(error::Error::Protocol),
-                        ),
-                        task::Poll::Ready(Err(error)) => task::Poll::Ready(Err(error)),
-                        task::Poll::Pending => task::Poll::Pending,
-                    };
+                    return result;
                 }
             }
         }

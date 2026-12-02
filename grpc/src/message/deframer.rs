@@ -1,8 +1,14 @@
+use o3::buffer::storage::Shared;
 use std::mem;
 
-use o3::buffer::{segments::{source, Source}, storage::inline};
+use o3::buffer::{
+    resident,
+    segments,
+    storage::{NonEmpty, inline},
+};
+use sark_h2::conn::event;
 
-use crate::message::{Compression, DataChunk, Error, Frame, HEADER_LEN, Wire};
+use crate::message::{Compression, Error, Frame, HEADER_LEN, Wire};
 
 /// A complete header whose compression and length passed admission once.
 #[derive(Clone, Copy)]
@@ -50,7 +56,7 @@ impl Header {
 
 enum State<'d> {
     Header(inline::Bytes<HEADER_LEN>),
-    Body { header: Header, payload: Source<'d> },
+    Body { len: u32, frame: Frame<'d, Wire> },
     Failed(Failure),
 }
 
@@ -71,17 +77,20 @@ impl<'d> Deframer<'d> {
         matches!(&self.state, State::Header(header) if header.is_empty())
     }
 
-    pub(crate) fn payload(&self) -> Option<&Source<'d>> {
+    pub(crate) fn usage(&self) -> segments::Plan {
         match &self.state {
-            State::Body { payload, .. } => Some(payload),
-            State::Header(_) | State::Failed(_) => None,
+            State::Body { frame, .. } => frame.usage(),
+            State::Header(_) | State::Failed(_) => segments::Plan {
+                segments: 0,
+                chains: 0,
+            },
         }
     }
 
-    pub fn next<P>(
+    pub(crate) fn next(
         &mut self,
-        input: &mut DataChunk<'d, P>,
-        pool: &source::Pool<'d>,
+        input: &mut event::DataPayload<'d>,
+        pool: &segments::raw::Header<NonEmpty<Shared<resident::State<'d>>>>,
     ) -> Result<Option<Frame<'d, Wire>>, Error> {
         loop {
             match &mut self.state {
@@ -89,9 +98,7 @@ impl<'d> Deframer<'d> {
                     if input.is_empty() {
                         return Ok(None);
                     }
-                    let mut output = bytes.fit(input.len());
-                    input.try_copy(output.as_mut()).map_err(Error::Input)?;
-                    output.commit();
+                    input.copy_prefix(bytes);
                     let Some(bytes) = bytes.as_ref().first_chunk::<HEADER_LEN>() else {
                         return Ok(None);
                     };
@@ -102,29 +109,32 @@ impl<'d> Deframer<'d> {
                             return Err(failure.error(self.max_message_len));
                         }
                     };
-                    self.state = State::Body { header, payload: Source::EMPTY };
+                    self.state = State::Body {
+                        len: header.len,
+                        frame: Frame::empty(Wire {
+                            compression: header.compression,
+                        }),
+                    };
                 }
-                State::Body { header, payload } => {
-                    let remaining = header.len as usize - payload.len();
-                    let amount = remaining.min(input.len());
-                    if amount != 0 {
-                        input.try_move(amount, payload, pool).map_err(Error::Transfer)?;
-                    }
+                State::Body { len, frame } => {
+                    let remaining = *len as usize - frame.len();
+                    let amount = if remaining == 0 {
+                        0
+                    } else {
+                        frame
+                            .append(input, pool, remaining)
+                            .map_err(Error::Transfer)?
+                    };
                     if amount != remaining {
                         return Ok(None);
                     }
-                    let compression = header.compression;
-                    let payload = mem::replace(payload, Source::EMPTY);
+                    let state = frame.state;
+                    let frame = mem::replace(frame, Frame::empty(state));
                     self.state = State::Header(inline::Bytes::new());
-                    return Ok(Some(Frame { payload, state: Wire { compression } }));
+                    return Ok(Some(frame));
                 }
                 State::Failed(failure) => return Err(failure.error(self.max_message_len)),
             }
         }
     }
 }
-
-const _: () = assert!(
-    size_of::<Deframer<'static>>()
-        <= size_of::<(usize, Source<'static>, usize, Compression)>()
-);

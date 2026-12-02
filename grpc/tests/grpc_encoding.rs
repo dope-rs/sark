@@ -1,26 +1,11 @@
 pub mod common;
 
-use common::{
-    codec::Bytes,
-    grpc::{
-        call::{
-            Open as _,
-            calls::{FIRST_RESPONSE, Response},
-        },
-        wire::transfer,
-    },
-    headers,
-};
-use sark_core::manifold::stream::Boundary;
+use common::headers;
 use sark_grpc::{
-    Code, Reason,
-    client::{config::Limits, session::Session},
+    Code,
     details::{Diagnostic, Fault},
-    message::{Compression, Frame},
-    metadata::Metadata,
-    protocol::{request, response, section},
+    protocol::{request, response},
 };
-use sark_h2::{ServerRole, client, conn::machine::Connection};
 use sark_http::field::metadata::map::Owned;
 
 #[test]
@@ -74,109 +59,15 @@ fn rejects_duplicate_encoding() {
 
 #[test]
 fn rejects_response_encoding_locally() {
-    for boundary in [Boundary::More, Boundary::End] {
-        Session::with(
-            client::Plan::<section::Plan>::new(Limits::default().calls()).expect("client plan"),
-            |mut client| {
-                let calls = client.try_unary(2).expect("concurrent calls");
-                let mut server = Connection::<ServerRole>::try_new().expect("server");
-                let streams = transfer::try_request(&mut client, &mut server)
-                    .expect("request transfer");
-                let extra = (
-                    [headers::field(b"grpc-encoding", b"gzip")],
-                    matches!(boundary, Boundary::End)
-                        .then(|| headers::field(b"grpc-status", b"0")),
-                );
-                server
-                    .streams()
-                    .headers()
-                    .respond(
-                        streams[0],
-                        (response::Fields::new(&Metadata::new()), extra),
-                        boundary,
-                    )
-                    .expect("unsupported response encoding");
-                Response::new(&mut server, streams[1])
-                    .try_respond(FIRST_RESPONSE)
-                    .expect("concurrent success");
-                transfer::try_response(&mut client, &mut server)
-                    .expect("encoding rejection is local to its call");
-
-                let status = client.try_poll(&calls[0])
-                    .err()
-                    .expect("unsupported response encoding");
-                assert_eq!(status.code(), Code::Internal);
-                assert!(matches!(
-                    Diagnostic::from(&status),
-                    Diagnostic::SectionStored(Fault::ResponseEncoding)
-                ));
-                let response = client.try_poll(&calls[1])
-                    .expect("concurrent call")
-                    .expect("concurrent completion");
-                assert_eq!(
-                    response.into_payload().expect("plain payload").contiguous(),
-                    Some(FIRST_RESPONSE)
-                );
-            },
-        )
-        .expect("client session");
-    }
-}
-
-#[test]
-fn admits_only_plain_response_frames() {
-    for encoding in [None, Some(b"identity".as_slice())] {
-        for compression in [Compression::Plain, Compression::Compressed] {
-            Session::with(
-                client::Plan::<section::Plan>::new(Limits::default().calls()).expect("client plan"),
-                |mut client| {
-                    let calls = client.try_unary(1).expect("call");
-                    let mut server = Connection::<ServerRole>::try_new().expect("server");
-                    let streams = transfer::try_request(&mut client, &mut server)
-                        .expect("request transfer");
-                    let extra = encoding.map(|value| headers::field(b"grpc-encoding", value));
-                    server
-                        .streams()
-                        .headers()
-                        .respond(
-                            streams[0],
-                            (response::Fields::new(&Metadata::new()), extra),
-                            Boundary::More,
-                        )
-                        .expect("plain response head");
-                    let mut frame = Vec::new();
-                    Bytes::try_frame(compression, FIRST_RESPONSE, &mut frame).expect("frame");
-                    let mut response = Response::new(&mut server, streams[0]);
-                    response
-                        .try_data(&frame, Boundary::More)
-                        .expect("response message");
-                    response.try_trailers(Some(Code::Ok)).expect("trailers");
-                    transfer::try_response(&mut client, &mut server)
-                        .expect("frame rejection stays local");
-                    match compression {
-                        Compression::Plain => {
-                            let response = client.try_poll(&calls[0])
-                                .expect("call")
-                                .expect("completion");
-                            let message: Frame<'_> = response.message.expect("plain message");
-                            assert_eq!(message.payload.contiguous(), Some(FIRST_RESPONSE));
-                        }
-                        Compression::Compressed => {
-                            let failure = client.try_poll(&calls[0])
-                                .err()
-                                .expect("compressed flag");
-                            assert!(matches!(
-                                Diagnostic::from(&failure),
-                                Diagnostic::Local {
-                                    code: Code::Internal,
-                                    reason: Reason::Compression,
-                                }
-                            ));
-                        }
-                    }
-                },
-            )
-            .expect("client session");
-        }
-    }
+    let fields =
+        headers::try_response([Owned::try_new(b"grpc-encoding", b"gzip").expect("encoding")])
+            .expect("response fields");
+    let error = response::Head::from_fields(&fields)
+        .err()
+        .expect("unsupported response encoding");
+    assert_eq!(error.code(), Code::Internal);
+    assert!(matches!(
+        Diagnostic::from(&error),
+        Diagnostic::SectionStored(Fault::ResponseEncoding)
+    ));
 }

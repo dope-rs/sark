@@ -1,26 +1,18 @@
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
     time::Duration,
 };
 
-use dope::core::executor;
-use dope_test::fibers;
-use o3::alloc::VecExt;
 use sark_core::manifold::stream::Boundary;
-use sark_grpc::client::session;
 use sark_h2::{
-    ClientRole, ServerRole,
+    ClientRole,
     conn::{config, event, machine::Connection},
     frame::numbers::ErrorCode,
-    stream,
 };
-use sark_http::field::{self, Entry, Lower, Value};
+use sark_http::field::{self, Entry, Lower, Pseudo, Value};
 
-use crate::common::grpc::{
-    session::fairness::{Client as _, Fairness},
-    wire::{Failure, transfer},
-};
+use super::Failure;
 
 pub struct Peer<'d> {
     pub socket: TcpStream,
@@ -28,77 +20,7 @@ pub struct Peer<'d> {
     input: [u8; 4096],
 }
 
-pub struct Live<'a, A> {
-    socket: &'a TcpStream,
-    app: &'a mut A,
-}
-
-impl<'a, A> Live<'a, A> {
-    pub fn try_new(socket: &'a TcpStream, app: &'a mut A) -> io::Result<Self> {
-        socket.set_nonblocking(true)?;
-        Ok(Self { socket, app })
-    }
-}
-
-impl<'app, 'life, 'd, D, Report, Q> Read
-    for Live<'_, executor::session::App<'app, 'life, 'd, D, Report, Q>>
-where
-    D: executor::raw::App<'d>,
-    Report: dope::core::io::Report,
-    Q: executor::Startup,
-{
-    fn read(&mut self, input: &mut [u8]) -> io::Result<usize> {
-        let mut socket = self.socket;
-        fibers::TEST
-            .try_run(self.app, dope_fiber::fiber!('_ => async move {
-                loop {
-                    match socket.read(input) {
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            fibers::Yield::new().await;
-                        }
-                        result => return result,
-                    }
-                }
-            }))
-            .expect("drive server until peer read")
-    }
-}
-
 impl<'d> Peer<'d> {
-    pub fn try_server(
-        client: &mut session::Session<'_, 'd>,
-    ) -> Result<(Connection<'d, ServerRole>, Vec<stream::Key>), Failure> {
-        let mut server = Connection::<ServerRole>::try_new().map_err(Failure::Config)?;
-        let request = client.outbound();
-        let len = request.len();
-        server.ingress().ingest(request).map_err(Failure::Request)?;
-        client.drain(len).map_err(Failure::Drive)?;
-        let mut streams = Vec::new();
-        while let Some(event) = server.ingress().poll_event() {
-            if let event::Event::Headers { stream_id: id, .. } = event {
-                VecExt::try_reserve(&mut streams, 1).map_err(Failure::Reserve)?;
-                streams.push(id);
-            }
-        }
-        Ok((server, streams))
-    }
-
-    pub fn try_reset(
-        client: &mut session::Session<'_, 'd>,
-    ) -> Result<usize, Failure> {
-        let (mut server, streams) = Self::try_server(client)?;
-        let count = streams.len();
-        for stream in streams {
-            server
-                .streams()
-                .try_cancel(stream, ErrorCode::Cancel)
-                .map_err(sark_h2::conn::Error::InactiveStream)
-                .map_err(Failure::Protocol)?;
-        }
-        transfer::try_response(client, &mut server)?;
-        Ok(count)
-    }
-
     pub fn try_config(addr: SocketAddr, config: config::Config) -> Result<Self, Failure> {
         let socket =
             TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(Failure::Io)?;
@@ -158,7 +80,15 @@ impl<'d> Peer<'d> {
     }
 
     pub fn try_flush(&mut self) -> Result<(), Failure> {
-        self.client.try_flush(&self.socket).map_err(Failure::Io)
+        loop {
+            let bytes = self.client.output().first();
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let len = bytes.len();
+            self.socket.write_all(bytes).map_err(Failure::Io)?;
+            self.client.transfer().drain(len);
+        }
     }
 
     pub fn try_read(&mut self) -> Result<(), Failure> {
@@ -175,11 +105,23 @@ impl<'d> Peer<'d> {
             .map_err(Failure::Protocol)
     }
 
-    pub(in crate::common) fn try_headers(path: &[u8]) -> Result<impl field::Source, field::Error> {
-        const OWNER: &[Entry<'static>; 1] = &[Entry::new(
-            field::literal!(Lower::try_bytes(b"x-owner-request")),
-            field::literal!(Value::try_bytes(b"retained-through-response")),
-        )];
-        Ok((Fairness::try_headers(path)?, OWNER))
+    pub fn try_headers(path: &[u8]) -> Result<[Entry<'_>; 6], field::Error> {
+        Ok([
+            Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"POST"))),
+            Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"http"))),
+            Entry::pseudo(Pseudo::Path, Value::try_bytes(path)?),
+            Entry::pseudo(
+                Pseudo::Authority,
+                field::literal!(Value::try_bytes(b"localhost")),
+            ),
+            Entry::new(
+                field::literal!(Lower::try_bytes(b"content-type")),
+                field::literal!(Value::try_bytes(b"application/grpc+proto")),
+            ),
+            Entry::new(
+                field::literal!(Lower::try_bytes(b"te")),
+                field::literal!(Value::try_bytes(b"trailers")),
+            ),
+        ])
     }
 }

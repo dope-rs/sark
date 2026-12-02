@@ -170,6 +170,12 @@ impl Metadata {
     }
 }
 
+impl From<Decoded> for () {
+    fn from(value: Decoded) {
+        drop(value);
+    }
+}
+
 impl Decoded {
     pub const fn new() -> Self {
         Self { fields: None }

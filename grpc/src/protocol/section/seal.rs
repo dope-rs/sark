@@ -2,7 +2,7 @@ use core::ops;
 
 use o3::buffer::pool;
 use sark_http::{
-    field::{Indexing, metadata::section::rules},
+    field::{Indexing, metadata::block},
     payload::response::status,
 };
 
@@ -104,7 +104,7 @@ impl Error {
 }
 
 pub(super) struct Seal {
-    kind: rules::Kind,
+    kind: block::Kind,
     fault: Fault,
     code: Option<crate::Code>,
     http_status: Option<status::Code>,
@@ -115,7 +115,7 @@ pub(super) struct Seal {
 }
 
 impl Seal {
-    pub(super) const fn new(kind: rules::Kind) -> Self {
+    pub(super) const fn new(kind: block::Kind) -> Self {
         Self {
             kind,
             fault: Fault::None,
@@ -157,7 +157,7 @@ impl Seal {
         !matches!(self.fault, Fault::None)
     }
 
-    pub(super) const fn kind(&self) -> rules::Kind {
+    pub(super) const fn kind(&self) -> block::Kind {
         self.kind
     }
 

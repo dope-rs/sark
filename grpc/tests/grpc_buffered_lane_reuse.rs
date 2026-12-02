@@ -1,24 +1,29 @@
 pub mod common;
 
-use sark_grpc::server::{Bank, runtime::run::Application};
-
-use common::grpc::settings::Error as ServeError;
-
 use common::{
     codec::Bytes,
-    grpc::{call::egress::reply::Reply, session::buffered::Join, settings::Settings, wire::Peer},
+    grpc::{
+        call::egress::reply::Reply,
+        session::{StreamRequest, SumReply, SumRequest},
+        settings::Settings,
+        wire::Peer,
+    },
 };
+use std::ops::ControlFlow;
+
 use dope_test::harness::server::Pair;
+use prost::Message as _;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code,
     message::Compression,
-    metadata::Metadata,
-    protocol::request,
-    server::config::{Input, Limits},
+    server::{
+        Bank,
+        config::{Input, Limits},
+    },
 };
 use sark_h2::{
-    conn::{DataOutcome, config, event::Event},
+    conn::{config, event::Event},
     frame::{Ack, numbers::ErrorCode},
 };
 
@@ -32,29 +37,17 @@ fn cancel_and_reuse() {
     let settings = Settings::new(pair.addr(), limits);
     pair.run(
         move |context, listener| {
-            let bank = Bank::try_new(settings.connections.count(), settings.limits)
-                .map_err(ServeError::Bank)?;
-            let retired = settings.try_serve_on(
-                Application::new(Join, &bank),
-                context,
-                listener,
-                |cause| panic!("{cause:?}"),
-            )
-                .expect("server bank");
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
+            let retired = settings.try_serve_on(&bank, context, listener).expect("server");
             assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
-            Ok::<_, ServeError>(())
+            Ok::<_, o3::alloc::Error>(())
         },
         |address| {
             let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
-            let metadata = Metadata::new();
-            let headers = request::Fields::new(b"/input/all", None, &metadata)
-                .expect("buffered request");
-            let pending = peer
-                .client
-                .streams()
-                .headers()
-                .request_key(&headers, Boundary::More)
-                .expect("first lane");
+            let pending = peer.client.streams().headers().request_key(
+                Peer::try_headers(b"/benchmark.BenchmarkService/GetSum").expect("headers"),
+                Boundary::More,
+            ).expect("first lane");
             peer.client.control().ping(*b"admitted").expect("admission fence");
             peer.try_flush().expect("request headers");
             'admitted: loop {
@@ -65,47 +58,52 @@ fn cancel_and_reuse() {
                     }
                 }
             }
+
+            let sum = SumRequest { a: 1, b: 2 }.encode_to_vec();
             let mut partial = Vec::new();
-            Bytes::try_frame(Compression::Plain, b"old", &mut partial).expect("first message");
+            Bytes::try_frame(Compression::Plain, &sum, &mut partial).expect("first message");
             partial.extend_from_slice(&[0, 0]);
-            let sent = peer
-                .client
-                .streams()
-                .try_send(pending.id(), &partial, Boundary::More)
-                .expect("partial buffered request");
-            assert!(matches!(sent, DataOutcome::Sent(count) if count.get() == partial.len()));
+            assert!(matches!(
+                peer.client.streams().try_send(pending.id(), &partial, Boundary::More)
+                    .expect("partial buffered request"),
+                ControlFlow::Continue(count) if count == partial.len()
+            ));
             peer.try_flush().expect("partial request bytes");
 
-            let reply = Reply::try_reuse(&mut peer, b"/input/one", &[b"other"], true)
+            let reply = Reply::try_reuse(&mut peer, b"/benchmark.BenchmarkService/GetSum", &[&sum], true)
                 .expect("second lane");
             assert_eq!(reply.status().expect("status").code(), Code::Ok);
-            assert_eq!(reply.messages, [b"other".to_vec()]);
-            peer.client
-                .streams()
-                .try_cancel(pending, ErrorCode::Cancel)
+            assert_eq!(reply.messages, [SumReply { result: 3 }.encode_to_vec()]);
+            peer.client.streams().try_cancel(pending, ErrorCode::Cancel)
                 .expect("cancel buffered and partial input");
 
-            for (messages, code, expected) in [
-                ([b"new".as_slice(), b"tail".as_slice()].as_slice(), Code::Ok, b"newtail".as_slice()),
-                ([b"a".as_slice(), b"b".as_slice(), b"c".as_slice()].as_slice(), Code::ResourceExhausted, b"".as_slice()),
-                ([b"again".as_slice(), b"last".as_slice()].as_slice(), Code::Ok, b"againlast".as_slice()),
+            let stream = StreamRequest { a: 2, b: 3, count: 2 }.encode_to_vec();
+            let reply = Reply::try_reuse(
+                &mut peer, b"/benchmark.BenchmarkService/StreamSum", &[&stream], true,
+            ).expect("same connection reuse");
+            assert_eq!(reply.status().expect("status").code(), Code::Ok);
+            assert_eq!(reply.messages, [
+                SumReply { result: 5 }.encode_to_vec(),
+                SumReply { result: 6 }.encode_to_vec(),
+            ]);
+
+            for (messages, code) in [
+                (&[][..], Code::InvalidArgument),
+                (&[sum.as_slice(), sum.as_slice()][..], Code::InvalidArgument),
+                (&[sum.as_slice(), sum.as_slice(), sum.as_slice()][..], Code::ResourceExhausted),
+                (&[b"\x08\x80".as_slice()][..], Code::Internal),
             ] {
-                let reply = Reply::try_reuse(&mut peer, b"/input/all", messages, true)
-                    .expect("same connection reuse");
+                let reply = Reply::try_reuse(
+                    &mut peer, b"/benchmark.BenchmarkService/GetSum", messages, true,
+                ).expect("typed input failure");
                 assert_eq!(reply.status().expect("status").code(), code);
-                if code == Code::Ok {
-                    assert_eq!(reply.messages, [expected.to_vec()]);
-                } else {
-                    assert!(reply.messages.is_empty());
-                }
-            }
-            for messages in [&[][..], &[b"a".as_slice(), b"b".as_slice()][..]] {
-                let reply = Reply::try_reuse(&mut peer, b"/input/one", messages, true)
-                    .expect("single message admission");
-                assert_eq!(reply.status().expect("status").code(), Code::InvalidArgument);
                 assert!(reply.messages.is_empty());
             }
+            let reply = Reply::try_reuse(
+                &mut peer, b"/benchmark.BenchmarkService/GetSum", &[&sum], true,
+            ).expect("reclaimed input lanes");
+            assert_eq!(reply.status().expect("status").code(), Code::Ok);
+            assert_eq!(reply.messages, [SumReply { result: 3 }.encode_to_vec()]);
         },
-    )
-    .expect("buffered lane lifecycle");
+    ).expect("buffered lane lifecycle");
 }

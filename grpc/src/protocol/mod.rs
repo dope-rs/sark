@@ -5,4 +5,3 @@ pub mod request;
 pub mod response;
 #[doc(hidden)]
 pub mod section;
-pub mod trailer;

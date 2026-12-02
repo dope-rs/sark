@@ -1,4 +1,4 @@
-use client::receive::claims;
+use client::receive;
 use dope::core::driver::schedule::clock;
 use o3::{
     buffer::{pool, storage, write::consume},
@@ -6,10 +6,7 @@ use o3::{
 };
 use sark_core::{
     deadline,
-    manifold::{
-        client::event,
-        schedule,
-    },
+    manifold::{client::event, schedule},
 };
 use sark_h2::{conn, stream};
 use sark_http::{
@@ -23,7 +20,6 @@ use sark_http::{
 use crate::{
     Reason, client, details, message, metadata,
     protocol::section::{Trailers, seal},
-    server::{calls, runtime::schedule::start},
 };
 
 #[derive(Debug)]
@@ -44,26 +40,20 @@ pub(crate) enum Repr {
         reason: Reason,
         error: consume::Error,
     },
-    Credit {
-        reason: Reason,
-        error: details::Credit,
-    },
-    Call(calls::Reserve),
-    State(details::Mismatch),
-    Buffered(details::Buffered),
-    Chunks(details::Chunks),
     Budget(details::Budget),
-    Claim(claims::Error),
+    Claim(receive::Error),
     Section(seal::Error),
     Text(percent::Error),
     Fields(plain::Error),
     Pack(map::Error),
     Connection(conn::Error),
-    Settle { terminal: conn::Error, stream: stream::Key },
+    Settle {
+        terminal: conn::Error,
+        stream: stream::Key,
+    },
     Clock(clock::Range),
     DeadlineBook(heap::Error),
     Deadline(deadline::Error<stream::Key>),
-    Start(start::Error),
     Insert {
         cause: schedule::Insert<stream::Key, ()>,
         reset: Result<(), stream::Key>,

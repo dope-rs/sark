@@ -15,9 +15,9 @@ use crate::{
     protocol::section::{Owner, Plan, seal},
 };
 
-pub(crate) fn build<S: metadata::Metadata + ?Sized>(
+pub(crate) fn build<C: block::Initial, S: metadata::Metadata + ?Sized>(
     fields: &S,
-    kind: rules::Kind,
+    kind: block::Kind,
 ) -> Result<Owner, crate::Status> {
     let fields = fields.fields();
     let capacity = fields.clone().try_fold(seal::LEN, |capacity, field| {
@@ -25,18 +25,18 @@ pub(crate) fn build<S: metadata::Metadata + ?Sized>(
     })?;
     let lease = pool::Span::try_new(capacity)?;
     let mut writer = storage::Writer::<Owner>::try_new(lease)?;
-    let mut section = <fixed::Raw as decode::Sink<Plan>>::h2(kind, block::Connect::Disabled);
+    let mut section = fixed::Raw::<C>::h2(kind, block::Connect::Disabled);
     let mut scratch = storage::Scratch::default();
     for field in fields {
         let name = record::Span::from_slice(field.name);
         let value = block::Valued::from_span(record::Span::from_slice(field.value));
         rules::Validate::value(&mut section, value.validation());
-        let next = <fixed::Raw as complete::Sink<Plan>>::select(
+        let next = <fixed::Raw<C> as complete::Sink<Plan, C>>::select(
             &mut section,
             block::Named::from_span(name),
         );
         if let decode::Indexed::Buffered(rule) = next {
-            <fixed::Raw as complete::Sink<Plan>>::push::<rules::RejectPush>(
+            <fixed::Raw<C> as complete::Sink<Plan, C>>::push::<rules::RejectPush>(
                 &mut section,
                 &mut writer,
                 &mut scratch,
@@ -47,14 +47,15 @@ pub(crate) fn build<S: metadata::Metadata + ?Sized>(
             )?;
         }
     }
-    let ((), check) = section.finish();
-    if check != block::Validation::Valid {
-        return Err(crate::Status::new(
+    match <fixed::Raw<C> as complete::Sink<Plan, C>>::finish(section, writer, &mut scratch) {
+        Ok(decode::Final::Initial(head, _)) => Ok(head.into_parts().0),
+        Ok(decode::Final::Other(head, _)) => Ok(head.into_parts().0),
+        Ok(decode::Final::Rejected(_)) => Err(crate::Status::new(
             crate::Code::InvalidArgument,
             Reason::FieldSection,
-        ));
+        )),
+        Err(error) => match error {},
     }
-    Ok(<Owner as storage::Block>::from(writer.finish()))
 }
 
 fn add_capacity(capacity: usize, name: &[u8], vlen: usize) -> Result<usize, crate::Status> {

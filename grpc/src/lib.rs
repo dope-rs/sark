@@ -30,10 +30,7 @@ pub trait Codec {
         input: &'a message::Frame<'d>,
     ) -> Result<Self::Decode<'a, 'd>, Status>;
 
-    fn decode_frame<'d>(
-        &mut self,
-        frame: message::Frame<'d>,
-    ) -> Result<Self::Owned<'d>, Status>;
+    fn decode_frame<'d>(&mut self, frame: message::Frame<'d>) -> Result<Self::Owned<'d>, Status>;
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -100,7 +97,7 @@ impl Code {
         Self::from_u8(value)
     }
 
-    pub(crate) const fn as_field(&self) -> field::Value<&[u8]> {
+    pub(crate) const fn as_field(&self) -> field::Value<&'static [u8]> {
         use sark_http::field::Value;
 
         const VALUES: [Value<&[u8]>; 17] = [
@@ -138,7 +135,6 @@ pub enum Reason {
     Compression,
     DataUnknown,
     EventUnknown,
-    DetailsLength,
     HeaderCapacity,
     HeaderBounds,
     IngressAccounting,
@@ -167,7 +163,6 @@ pub enum Reason {
     UnaryResponse,
     LiveMessage,
     LiveMessages,
-    PendingRequestLarge,
     PendingRequests,
     ResponsePerTurn,
     StaleStream,

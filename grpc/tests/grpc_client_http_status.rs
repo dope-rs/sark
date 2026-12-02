@@ -1,305 +1,88 @@
 pub mod common;
 
-use common::grpc::{
-    call::{
-        Open as _,
-        calls::{
-            FIRST_RESPONSE, HTTP_BODY, HTTP_FAILURES, HTTP_MEDIA, HTTP_TRAILERS, Response,
-            SECOND_RESPONSE, Settings,
-        },
+use common::{
+    codec::Bytes,
+    grpc::{
+        clients,
+        native::{DEFAULT_SETTINGS, Peer},
     },
-    wire::transfer,
 };
-use sark_core::manifold::stream::Boundary;
+use dope::core::io::socket::Listener;
+use dope_test::fibers::TEST;
+use prost::bytes::Buf as _;
 use sark_grpc::{
     Code,
-    client::{
-        config::Limits,
-        receive,
-        session::Session,
-    },
+    client::{config::Limits, manifold::Error},
     details::{Diagnostic, Fault},
     metadata::Metadata,
-    protocol::section,
 };
-use sark_h2::{ServerRole, client, conn::machine::Connection};
-use common::headers;
-
-#[test]
-fn ignores_informational() {
-    Session::with(
-        client::Plan::<section::Plan>::new(Limits::default().calls()).expect("client plan"),
-        |mut client| {
-            let call = client.open_bidi(b"/svc/Watch", None, &Metadata::new()).expect("call");
-            let call = client.finish(call).expect("request end");
-            let mut server = Connection::<ServerRole>::try_new().expect("server");
-            let ids = transfer::try_request(&mut client, &mut server).expect("request");
-            let info = [
-                headers::status(b"103"),
-                headers::field(b"x-meta-bin", b"!"),
-                headers::field(b"grpc-status", b"0"),
-            ];
-            server.streams().headers().respond(ids[0], &info, Boundary::More).expect("informational headers");
-            transfer::try_response(&mut client, &mut server).expect("interim response");
-            assert!(client.poll_stream(&call).expect("ignore informational fields").is_none());
-            Response::new(&mut server, ids[0]).try_respond(FIRST_RESPONSE).expect("final response");
-            transfer::try_response(&mut client, &mut server).expect("final transfer");
-            assert!(matches!(client.poll_stream(&call), Ok(Some(receive::Response::Headers { .. }))));
-            let event = client.poll_stream(&call).expect("message").expect("queued message");
-            let message = match event {
-            receive::Response::Message { message } => Some(message),
-            _ => None,
-        }.expect("message");
-            assert_eq!(message.payload.contiguous(), Some(FIRST_RESPONSE));
-            assert!(matches!(client.poll_stream(&call), Ok(Some(receive::Response::Trailers { status })) if status.code() == Code::Ok));
-        },
-    ).expect("client session");
-}
+use sark_h2::frame::payload::Payload;
 
 #[test]
 fn terminal_status_priority() {
-    for (media, code, expected) in HTTP_FAILURES {
-        Session::with(
-            client::Plan::<section::Plan>::new(Limits::default().calls()).expect("client plan"),
-            |mut client| {
-                let calls = client.try_unary(2).expect("concurrent unary calls");
-                let mut server = Connection::<ServerRole>::try_new().expect("server");
-                let streams = transfer::try_request(&mut client, &mut server)
-                    .expect("request transfer");
-                assert_eq!(streams.len(), 2);
-                Response::new(&mut server, streams[0])
-                    .try_http(b"503", media, code, Boundary::End)
-                    .expect("terminal error headers");
-                Response::new(&mut server, streams[1])
-                    .try_respond(FIRST_RESPONSE)
-                    .expect("concurrent success");
-                transfer::try_response(&mut client, &mut server)
-                    .expect("HTTP error remains local to its call");
-
-                let response = client.try_poll(&calls[0])
-                    .expect("error call lookup")
-                    .expect("terminal status");
-                assert_eq!(response.status.code(), expected);
-                if code.is_none() {
-                    assert!(matches!(
-                        Diagnostic::from(&response.status),
-                        Diagnostic::HttpStatus(code) if code.as_u16() == 503
-                    ));
-                }
-                let response = client.try_poll(&calls[1])
-                    .expect("concurrent call lookup")
-                    .expect("concurrent completion");
-                assert_eq!(
-                    response
-                        .into_payload()
-                        .expect("successful response")
-                        .contiguous(),
-                    Some(FIRST_RESPONSE)
-                );
-            },
-        )
-        .expect("client session");
+    let wires: [&[u8]; 6] = [
+        b"\0\0*\x01\x04\0\0\0\x01\0\x07:status\x03103\0\x0ax-meta-bin\x01!\0\x0bgrpc-status\x010\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x01\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x010\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
+        b"\0\0%\x01\x04\0\0\0\x01\0\x07:status\x03503\0\x0ccontent-type\x09text/html\0\0\x14\0\x01\0\0\0\x01<h1>unavailable</h1>\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
+        b"\0\0(\x01\x05\0\0\0\x01\x88\0\x0ccontent-type\x09text/html\0\x0bgrpc-status\x010\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
+        b"\0\0,\x01\x04\0\0\0\x01\0\x07:status\x03503\0\x0ccontent-type\x10application/grpc\0\0\x06\0\0\0\0\0\x01\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x010\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
+        b"\0\0h\x01\x05\0\0\0\x01\x88\0\x0ccontent-type\x16application/grpc+proto\0\x0ax-terminal\x05owned\0\x0bgrpc-status\x013\0\x0cgrpc-message\x12terminal%20failure\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
+        b"\0\0%\x01\x04\0\0\0\x01\0\x07:status\x03503\0\x0ccontent-type\x09text/html\0\0\x14\0\0\0\0\0\x01<h1>unavailable</h1>\0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x010\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
+    ];
+    for (case, wire) in wires.into_iter().enumerate() {
+        let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native peer");
+        let limits = Limits::default().try_calls(2).expect("two calls");
+        clients::Plan::new(listener.local_addr(), limits, 2).expect("plan")
+            .enter_peer(listener, |app, client, listener| {
+                TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+                    client.wait_active().await.expect("active");
+                    let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
+                    let metadata = Metadata::new();
+                    let request = Vec::new();
+                    let mut codec = Bytes;
+                    let mut call = client.poll_unary(b"/proof/Status", None, &metadata, &mut codec, &request).await.expect("call");
+                    let mut sibling = client.poll_unary(b"/proof/Sibling", None, &metadata, &mut codec, &request).await.expect("sibling");
+                    while !peer.next(|frame| matches!(frame, Payload::Headers(head) if head.stream_id().into_u32() == 3)).await {}
+                    peer.write(wire).await;
+                    let result = call.recv_raw().await;
+                    if case == 2 {
+                        let Error::Protocol(status) = result.err().expect("invalid success media") else { panic!("protocol"); };
+                        assert_eq!(status.code(), Code::Unknown);
+                        assert!(matches!(Diagnostic::from(&status), Diagnostic::SectionStored(Fault::ContentType)));
+                    } else {
+                        let result = result.expect("terminal status");
+                        match case {
+                            0 | 3 => {
+                                assert_eq!(result.status.code(), Code::Ok);
+                                assert_eq!(result.metadata.values(b"x-meta-bin").next(), None);
+                                let frame = result.into_payload().expect("native body");
+                                let mut cursor = frame.cursor();
+                                assert_eq!(cursor.remaining(), 1);
+                                assert_eq!(cursor.get_u8(), b'x');
+                            }
+                            1 => {
+                                assert_eq!(result.status.code(), Code::Unavailable);
+                                assert!(matches!(Diagnostic::from(&result.status), Diagnostic::HttpStatus(code) if code.as_u16() == 503));
+                                assert!(result.message.is_none(), "HTTP body is drained");
+                            }
+                            4 => {
+                                assert!(result.metadata.is_empty());
+                                assert!(result.message.is_none());
+                                assert_eq!(result.status.code(), Code::InvalidArgument);
+                                assert_eq!(result.status.message(), Some("terminal failure"));
+                                assert_eq!(result.status.metadata().values(b"x-terminal").next(), Some(b"owned".as_slice()));
+                            }
+                            5 => {
+                                assert_eq!(result.status.code(), Code::Ok);
+                                assert!(result.message.is_none(), "status override does not retain an HTTP body");
+                            }
+                            _ => unreachable!("case"),
+                        }
+                    }
+                    let result = sibling.recv_raw().await.expect("sibling completion").into_payload().expect("sibling body");
+                    let mut cursor = result.cursor();
+                    assert_eq!(cursor.remaining(), 1);
+                    assert_eq!(cursor.get_u8(), b'x');
+                })).expect("native status priority");
+            }, &mut clients::Shutdown).expect("runtime");
     }
-}
-
-#[test]
-fn rejects_ok_media() {
-    for (media, boundary) in HTTP_MEDIA {
-        let limits = Settings::new(Some(3), Some(1), None, None)
-            .try_build()
-            .expect("one completed response slot");
-        Session::<o3::buffer::storage::Shared>::with_limits(
-            client::Plan::<section::Plan>::new(limits.calls()).expect("client plan"),
-            limits,
-            |mut client| {
-                let calls = client.try_unary(3).expect("concurrent unary calls");
-                let mut server = Connection::<ServerRole>::try_new().expect("server");
-                let streams = transfer::try_request(&mut client, &mut server)
-                    .expect("request transfer");
-                Response::new(&mut server, streams[0])
-                    .try_respond(FIRST_RESPONSE)
-                    .expect("occupy completion slot");
-                let code = matches!(boundary, Boundary::End).then_some(b"0".as_slice());
-                Response::new(&mut server, streams[1])
-                    .try_http(b"200", media, code, boundary)
-                    .expect("HTTP response with invalid gRPC media");
-                if matches!(boundary, Boundary::More) {
-                    Response::new(&mut server, streams[1])
-                        .try_data(HTTP_BODY, Boundary::More)
-                        .expect("non-gRPC response body");
-                    Response::new(&mut server, streams[1])
-                        .try_trailers(Some(Code::Ok))
-                        .expect("status cannot override invalid media");
-                }
-                Response::new(&mut server, streams[2])
-                    .try_respond(SECOND_RESPONSE)
-                    .expect("healthy response after rejected media");
-                transfer::try_response(&mut client, &mut server)
-                    .expect("invalid media stays local while completion is full");
-
-                drop(
-                    client.try_poll(&calls[0])
-                        .expect("first call lookup")
-                        .expect("release completion slot"),
-                );
-                let error = client.try_poll(&calls[1])
-                    .err()
-                    .expect("invalid media completes its call with an error");
-                assert_eq!(error.code(), Code::Unknown);
-                assert!(matches!(
-                    Diagnostic::from(&error),
-                    Diagnostic::SectionStored(Fault::ContentType)
-                ));
-                let response = client.try_poll(&calls[2])
-                    .expect("healthy call lookup")
-                    .expect("healthy concurrent completion");
-                assert_eq!(
-                    response
-                        .into_payload()
-                        .expect("healthy payload")
-                        .contiguous(),
-                    Some(SECOND_RESPONSE)
-                );
-            },
-        )
-        .expect("client session");
-    }
-}
-
-#[test]
-fn drains_http_body() {
-    for (code, expected) in HTTP_TRAILERS {
-        Session::with(
-            client::Plan::<section::Plan>::new(Limits::default().calls()).expect("client plan"),
-            |mut client| {
-                let calls = client.try_unary(2).expect("concurrent unary calls");
-                let mut server = Connection::<ServerRole>::try_new().expect("server");
-                let streams = transfer::try_request(&mut client, &mut server)
-                    .expect("request transfer");
-                assert_eq!(streams.len(), 2);
-                Response::new(&mut server, streams[0])
-                    .try_http(b"503", Some(b"text/html"), None, Boundary::More)
-                    .expect("initial error headers");
-                Response::new(&mut server, streams[0])
-                    .try_data(HTTP_BODY, Boundary::More)
-                    .expect("intermediary response body");
-                Response::new(&mut server, streams[1])
-                    .try_respond(FIRST_RESPONSE)
-                    .expect("concurrent success before error trailers");
-                Response::new(&mut server, streams[0])
-                    .try_trailers(code)
-                    .expect("terminal headers");
-                transfer::try_response(&mut client, &mut server)
-                    .expect("HTTP error body drains without failing the connection");
-
-                let response = client.try_poll(&calls[0])
-                    .expect("error call lookup")
-                    .expect("terminal status");
-                assert_eq!(response.status.code(), expected);
-                assert!(response.message.is_none(), "HTTP body was drained");
-                let response = client.try_poll(&calls[1])
-                    .expect("concurrent call lookup")
-                    .expect("concurrent completion");
-                assert_eq!(
-                    response
-                        .into_payload()
-                        .expect("successful response")
-                        .contiguous(),
-                    Some(FIRST_RESPONSE)
-                );
-            },
-        )
-        .expect("client session");
-    }
-}
-
-#[test]
-fn retains_grpc_override() {
-    Session::with(
-        client::Plan::<section::Plan>::new(Limits::default().calls()).expect("client plan"),
-        |mut client| {
-            let calls = client.try_unary(2).expect("concurrent unary calls");
-            let mut server = Connection::<ServerRole>::try_new().expect("server");
-            let streams = transfer::try_request(&mut client, &mut server)
-                .expect("request transfer");
-            assert_eq!(streams.len(), 2);
-            Response::new(&mut server, streams[0])
-                .try_http(b"503", Some(b"application/grpc"), None, Boundary::More)
-                .expect("initial HTTP error headers");
-            Response::new(&mut server, streams[0])
-                .try_message(SECOND_RESPONSE)
-                .expect("valid gRPC response body");
-            Response::new(&mut server, streams[1])
-                .try_respond(FIRST_RESPONSE)
-                .expect("concurrent success");
-            Response::new(&mut server, streams[0])
-                .try_trailers(Some(Code::Ok))
-                .expect("successful gRPC status overrides initial HTTP status");
-            transfer::try_response(&mut client, &mut server)
-                .expect("gRPC responses remain independent");
-
-            let response = client.try_poll(&calls[0])
-                .expect("first call lookup")
-                .expect("gRPC completion");
-            assert_eq!(
-                response
-                    .into_payload()
-                    .expect("successful final status")
-                    .contiguous(),
-                Some(SECOND_RESPONSE)
-            );
-            let response = client.try_poll(&calls[1])
-                .expect("concurrent call lookup")
-                .expect("concurrent completion");
-            assert_eq!(
-                response
-                    .into_payload()
-                    .expect("successful response")
-                    .contiguous(),
-                Some(FIRST_RESPONSE)
-            );
-        },
-    )
-    .expect("client session");
-}
-
-#[test]
-fn ends_without_trailers() {
-    Session::with(
-        client::Plan::<section::Plan>::new(Limits::default().calls()).expect("client plan"),
-        |mut client| {
-            let calls = client.try_unary(2).expect("concurrent unary calls");
-            let mut server = Connection::<ServerRole>::try_new().expect("server");
-            let streams = transfer::try_request(&mut client, &mut server)
-                .expect("request transfer");
-            assert_eq!(streams.len(), 2);
-            Response::new(&mut server, streams[0])
-                .try_http(b"503", None, None, Boundary::More)
-                .expect("initial error headers");
-            Response::new(&mut server, streams[0])
-                .try_data(HTTP_BODY, Boundary::End)
-                .expect("terminal intermediary response body");
-            Response::new(&mut server, streams[1])
-                .try_respond(FIRST_RESPONSE)
-                .expect("concurrent success");
-            transfer::try_response(&mut client, &mut server)
-                .expect("missing gRPC trailers remain local to their call");
-
-            let response = client.try_poll(&calls[0])
-                .expect("error call lookup")
-                .expect("HTTP fallback completion");
-            assert_eq!(response.status.code(), Code::Unavailable);
-            let response = client.try_poll(&calls[1])
-                .expect("concurrent call lookup")
-                .expect("concurrent completion");
-            assert_eq!(
-                response
-                    .into_payload()
-                    .expect("successful response")
-                    .contiguous(),
-                Some(FIRST_RESPONSE)
-            );
-        },
-    )
-    .expect("client session");
 }

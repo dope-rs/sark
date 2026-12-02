@@ -1,35 +1,27 @@
 use std::mem;
 
-use client::receive::claims;
-use dope::core::driver::schedule::{clock, ready::task};
+use client::receive;
+use dope::core::driver::schedule::clock;
 use o3::{
     buffer::{pool, storage, write::consume},
     depot::{heap, queue::pool::Missing},
 };
 use sark_core::{
     deadline,
-    manifold::{
-        client::event,
-        schedule,
-        stream::Section,
-    },
+    manifold::{client::event, schedule, stream::Section},
 };
 use sark_h2::{conn, stream};
 use sark_http::{
     field::{
-        Indexing,
-        metadata::{Metadata, lower::plain, map, section::rules},
+        metadata::{Metadata, block, lower::plain, map},
         text::percent,
     },
     payload::response::status,
 };
 
 use crate::{
-    client,
-    details,
-    message, metadata,
+    client, details, message, metadata,
     protocol::section::{self, Owner, Terminal, Trailers, seal},
-    server::{calls, runtime::schedule::start},
 };
 
 pub(crate) mod repr;
@@ -61,13 +53,7 @@ impl Status {
         }
     }
 
-    pub(crate) const fn credit(reason: Reason, error: details::Credit) -> Self {
-        Self {
-            repr: Repr::Credit { reason, error },
-        }
-    }
-
-    pub(crate) const fn claim(error: claims::Error) -> Self {
+    pub(crate) const fn claim(error: receive::Error) -> Self {
         Self {
             repr: Repr::Claim(error),
         }
@@ -105,33 +91,15 @@ impl Status {
                     crate::Code::Internal
                 }
             },
-            Repr::Start(error) => match error {
-                start::Error::Full
-                | start::Error::Admission(task::Error::Capacity { .. })
-                | start::Error::Topology(task::Error::Capacity { .. }) => {
-                    crate::Code::ResourceExhausted
-                }
-                start::Error::Owner(_)
-                | start::Error::Admission(
-                    task::Error::WakeHopCeiling { .. } | task::Error::ParentStale,
-                )
-                | start::Error::Topology(
-                    task::Error::WakeHopCeiling { .. } | task::Error::ParentStale,
-                ) => crate::Code::Internal,
-            },
             Repr::Local { code, .. } => *code,
             Repr::Metadata(_) => crate::Code::Internal,
             Repr::Message(error) => error.code(),
             Repr::Decode(_) => crate::Code::Internal,
-            Repr::Connection(error) => {
-                match event::Classify::kind(error) {
-                    event::Error::Unavailable => crate::Code::Unavailable,
-                    event::Error::Blocked | event::Error::Capacity => {
-                        crate::Code::ResourceExhausted
-                    }
-                    event::Error::Protocol => crate::Code::Internal,
-                }
-            }
+            Repr::Connection(error) => match event::Classify::kind(error) {
+                event::Error::Unavailable => crate::Code::Unavailable,
+                event::Error::Blocked | event::Error::Capacity => crate::Code::ResourceExhausted,
+                event::Error::Protocol => crate::Code::Internal,
+            },
             Repr::Reset(reason) => match reason {
                 event::Reset::Cancelled => crate::Code::Cancelled,
                 event::Reset::Refused => crate::Code::Unavailable,
@@ -139,41 +107,28 @@ impl Status {
                 event::Reset::InadequateSecurity => crate::Code::PermissionDenied,
                 event::Reset::Internal | event::Reset::Other => crate::Code::Internal,
             },
-            Repr::Credit { error, .. } => match error {
-                details::Credit::Limit { .. } => crate::Code::ResourceExhausted,
-                details::Credit::Overflow { .. } | details::Credit::Underflow { .. } => {
-                    crate::Code::Internal
-                }
-            },
-            Repr::Call(error) => match error {
-                calls::Reserve::Capacity(_) => crate::Code::ResourceExhausted,
-                calls::Reserve::Occupied => crate::Code::Internal,
-            },
             Repr::Settle { .. }
-            | Repr::State(_)
             | Repr::Lane(_)
             | Repr::Clock(_)
             | Repr::DeadlineBook(_)
             | Repr::Deadline(_) => crate::Code::Internal,
-            Repr::Buffered(error) => error.code(),
-            Repr::Chunks(error) => error.code(),
             Repr::Budget(error) => match error {
                 details::Budget::Bytes { .. } | details::Budget::Messages { .. } => {
                     crate::Code::Internal
                 }
             },
             Repr::Claim(error) => match error {
-                claims::Error::UnaryCapacity(_)
-                | claims::Error::StreamCapacity(_)
-                | claims::Error::ReadyCapacity(_)
-                | claims::Error::EventCapacity(_) => crate::Code::ResourceExhausted,
-                claims::Error::Completion(_)
-                | claims::Error::Duplicate(_)
-                | claims::Error::Ready(_)
-                | claims::Error::Stream(_)
-                | claims::Error::Closed { .. }
-                | claims::Error::Event(_)
-                | claims::Error::Link(_) => crate::Code::Internal,
+                receive::Error::UnaryCapacity(_)
+                | receive::Error::StreamCapacity(_)
+                | receive::Error::ReadyCapacity(_)
+                | receive::Error::EventCapacity(_) => crate::Code::ResourceExhausted,
+                receive::Error::Completion(_)
+                | receive::Error::Duplicate(_)
+                | receive::Error::Ready(_)
+                | receive::Error::Stream(_)
+                | receive::Error::Closed { .. }
+                | receive::Error::Event(_)
+                | receive::Error::Link(_) => crate::Code::Internal,
             },
             Repr::Section(error) => error.code(),
             Repr::Text(percent::Error::Input { .. } | percent::Error::Escape { .. }) => {
@@ -185,12 +140,6 @@ impl Status {
             Repr::Pack(_) | Repr::Length { .. } => crate::Code::Internal,
             Repr::Wire(wire) => wire.code(),
         }
-    }
-
-    pub(crate) fn indexing(&self) -> [Indexing; 3] {
-        self.repr
-            .wire()
-            .map_or([Indexing::Allowed; 3], Trailers::indexing)
     }
 
     pub fn message(&self) -> Option<&str> {
@@ -208,7 +157,7 @@ impl Status {
     }
 
     pub fn from_fields<S: Metadata + ?Sized>(fields: &S) -> Result<Self, Self> {
-        let owner = section::build(fields, rules::Kind::ResponseTrailers)?;
+        let owner = section::build::<block::Response, _>(fields, block::Kind::Trailers)?;
         Self::from_owner(owner, Section::Trailing, None)
     }
 
@@ -230,22 +179,6 @@ impl From<status::Code> for Status {
     fn from(status: status::Code) -> Self {
         Self {
             repr: Repr::HttpStatus(status),
-        }
-    }
-}
-
-impl From<details::Buffered> for Status {
-    fn from(error: details::Buffered) -> Self {
-        Self {
-            repr: Repr::Buffered(error),
-        }
-    }
-}
-
-impl From<details::Chunks> for Status {
-    fn from(error: details::Chunks) -> Self {
-        Self {
-            repr: Repr::Chunks(error),
         }
     }
 }
@@ -354,7 +287,9 @@ impl From<map::Error> for Status {
 
 impl Status {
     pub(crate) fn settle(terminal: conn::Error, stream: stream::Key) -> Self {
-        Self { repr: Repr::Settle { terminal, stream } }
+        Self {
+            repr: Repr::Settle { terminal, stream },
+        }
     }
 }
 
@@ -390,14 +325,6 @@ impl From<deadline::Error<stream::Key>> for Status {
     }
 }
 
-impl From<start::Error> for Status {
-    fn from(error: start::Error) -> Self {
-        Self {
-            repr: Repr::Start(error),
-        }
-    }
-}
-
 impl Status {
     pub(crate) fn insert(
         cause: schedule::Insert<stream::Key, ()>,
@@ -409,22 +336,4 @@ impl Status {
     }
 }
 
-const _: () = assert!(
-    mem::size_of::<Status>() <= mem::size_of::<(conn::Error, stream::Key, u8)>()
-);
-
-impl From<details::Mismatch> for Status {
-    fn from(error: details::Mismatch) -> Self {
-        Self {
-            repr: Repr::State(error),
-        }
-    }
-}
-
-impl From<calls::Reserve> for Status {
-    fn from(error: calls::Reserve) -> Self {
-        Self {
-            repr: Repr::Call(error),
-        }
-    }
-}
+const _: () = assert!(mem::size_of::<Status>() <= mem::size_of::<(conn::Error, stream::Key, u8)>());

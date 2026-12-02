@@ -23,27 +23,35 @@ pub fn status(value: &[u8]) -> field::Entry<'_> {
 pub fn collect(source: impl field::Source) -> map::Fields {
     struct Capture(map::Fields);
 
-    impl<'field> field::Sink<'field> for Capture {
-        fn entry(&mut self, entry: field::Entry<'field>) {
+    impl<'field> field::Sink<'field> for &mut Capture {
+        type Error = std::convert::Infallible;
+
+        fn entry(self, entry: field::Entry<'field>) -> Result<Self, Self::Error> {
             self.0.push_entry(entry.as_record()).expect("field");
+            Ok(self)
         }
 
         fn encoded_with<E: field::Encode>(
-            &mut self,
+            self,
             name: field::Lower<&'field [u8]>,
             value: E,
             indexing: Indexing,
-        ) {
-            let mut writer = self.0
+        ) -> Result<Self, Self::Error> {
+            let mut writer = self
+                .0
                 .try_entry(name.get(), value.encoded_len(), indexing)
                 .expect("field capacity");
             value.try_write(&mut writer).expect("encoded field");
             writer.commit().expect("complete field");
+            Ok(self)
         }
     }
 
     let mut capture = Capture(map::Fields::new());
-    source.emit(&mut capture);
+    match source.emit(&mut capture) {
+        Ok(_) => {}
+        Err(error) => match error {},
+    }
     capture.0
 }
 

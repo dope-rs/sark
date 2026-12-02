@@ -1,20 +1,14 @@
-use std::{cell::Cell, pin::Pin, task::Poll};
+use std::{cell::Cell, task::Poll};
 
 use dope::core::driver::route::KeyTag;
-use dope::core::driver::schedule::clock::timer::Timer;
-use dope::manifold::network::listener::conn;
+use dope::core::executor::task::context::wake::RootWaker;
+use dope::core::executor::task::{self as abi, context};
+use dope::core::io::transfer::Length as _;
 use dope::manifold::network::connection::pool::send;
+use dope::manifold::network::listener::conn;
 use dope::manifold::network::wire::{Identity, terminal};
-use dope_fiber::{abi, context, net::server};
-use o3::buffer::{Source as _, write::consume::Consume as _};
-use sark_grpc::{
-    Code, Status,
-    encode::Prost,
-    server::service::{
-        handler::modes,
-        task::{stream, unary},
-    },
-};
+use dope_fiber::net::server;
+use o3::buffer::write::consume::Consume as _;
 use sark_h2::{
     conn::CLIENT_PREFACE,
     frame::{Ack, controls::Settings, numbers::ParseError, payload::Payload},
@@ -24,9 +18,7 @@ pub const ZERO_WINDOW: &[u8] = &[
     0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0,
 ];
 
-pub const DEFAULT_SETTINGS: &[u8] = &[
-    0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0,
-];
+pub const DEFAULT_SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0];
 
 pub const CANCELLATION_RESPONSES: &[u8] = b"\
 \0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\
@@ -140,194 +132,6 @@ impl<'scope, 'w: 'scope, 'd: 'w> Peer<'scope, 'w, 'd> {
     }
 }
 
-#[derive(Default)]
-pub struct Facts {
-    pub polls: Cell<usize>,
-    pub messages: Cell<usize>,
-    pub closed: Cell<bool>,
-    pub drops: Cell<usize>,
-    pub shape: Option<stream::Shape>,
-}
-
-pub struct Handler<'a>(pub &'a Facts);
-
-pub struct Task<'a> {
-    facts: &'a Facts,
-    yielded: bool,
-}
-
-impl unary::Handler for Handler<'_> {
-    type Request<'d> = ();
-    type Response = ();
-    type Codec = Prost<()>;
-    type Task<'life, 'd>
-        = Task<'life>
-    where
-        'd: 'life,
-        Self: 'life;
-
-    fn unary<'life, 'd>(&'life self, _: Timer<'d>, _: modes::Request<()>) -> Self::Task<'life, 'd>
-    where
-        'd: 'life,
-    {
-        self.0.messages.set(self.0.messages.get() + 1);
-        Task {
-            facts: self.0,
-            yielded: false,
-        }
-    }
-}
-
-impl<'d> abi::Fiber<'d> for Task<'_> {
-    type Output = modes::Response<()>;
-
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (task, context) = call.into_parts();
-        let task = task.get_mut();
-        task.facts.polls.set(task.facts.polls.get() + 1);
-        if task.yielded {
-            Poll::Ready(modes::Response::new(()))
-        } else {
-            task.yielded = true;
-            context.as_ref().completion().wake();
-            Poll::Pending
-        }
-    }
-}
-
-impl stream::Route for Handler<'_> {
-    fn shape(&self) -> stream::Shape {
-        self.0.shape.unwrap_or(stream::Shape::Bidi)
-    }
-}
-
-impl stream::Handler for Handler<'_> {
-    type Request<'d> = ();
-    type Response = ();
-    type Codec = Prost<()>;
-    type Route = Self;
-    type Task<'life, 'd>
-        = Task<'life>
-    where
-        'd: 'life,
-        Self: 'life;
-
-    fn codec(&self, _: &stream::Request) -> Result<(Self::Codec, Self::Route), Status> {
-        Ok((Prost::new(), Self(self.0)))
-    }
-
-    fn stream<'life, 'd>(
-        &'life self,
-        _: stream::Request,
-        _: Self::Route,
-    ) -> stream::Call<Self::Task<'life, 'd>>
-    where
-        'd: 'life,
-    {
-        stream::Call::new(Task {
-            facts: self.0,
-            yielded: false,
-        })
-    }
-}
-
-impl<'d> stream::Work<'d, (), (), Prost<()>> for Task<'_> {
-    fn poll(
-        self: Pin<&mut Self>,
-        mut context: stream::Context<'_, 'd, (), (), Prost<()>>,
-        _: context::Admission<'_, '_, 'd>,
-    ) -> Poll<stream::Finish> {
-        let facts = self.facts;
-        facts.polls.set(facts.polls.get() + 1);
-        match context.poll_receive() {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(stream::Input::Message(())) => {
-                facts.messages.set(facts.messages.get() + 1);
-                match context.try_send(()) {
-                    Ok(()) => Poll::Pending,
-                    Err(()) => Poll::Ready(stream::Finish {
-                        status: Status::from_code(Code::Internal),
-                        ..stream::Finish::ok()
-                    }),
-                }
-            }
-            Poll::Ready(stream::Input::Closed(_)) => {
-                facts.closed.set(true);
-                Poll::Ready(stream::Finish::ok())
-            }
-        }
-    }
-}
-
-impl Drop for Task<'_> {
-    fn drop(&mut self) {
-        self.facts.drops.set(self.facts.drops.get() + 1);
-    }
-}
-
-#[derive(Default)]
-pub struct DueFacts {
-    pub polls: [Cell<usize>; 2],
-    pub drops: [Cell<usize>; 2],
-    pub overlap: Cell<bool>,
-}
-
-pub struct DueHandler<'a>(pub &'a DueFacts);
-
-pub struct DueTask<'a> {
-    facts: &'a DueFacts,
-    index: usize,
-}
-
-impl unary::Handler for DueHandler<'_> {
-    type Request<'d> = ();
-    type Response = ();
-    type Codec = Prost<()>;
-    type Task<'life, 'd>
-        = DueTask<'life>
-    where
-        'd: 'life,
-        Self: 'life;
-
-    fn unary<'life, 'd>(
-        &'life self,
-        _: Timer<'d>,
-        request: modes::Request<()>,
-    ) -> Self::Task<'life, 'd>
-    where
-        'd: 'life,
-    {
-        DueTask {
-            facts: self.0,
-            index: usize::from(request.head.path() == b"/deadline/live"),
-        }
-    }
-}
-
-impl<'d> abi::Fiber<'d> for DueTask<'_> {
-    type Output = modes::Response<()>;
-
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (task, context) = call.into_parts();
-        let task = task.get_mut();
-        task.facts.polls[task.index].set(task.facts.polls[task.index].get() + 1);
-        if task.index == 1 {
-            if task.facts.drops[0].get() == 1 {
-                return Poll::Ready(modes::Response::new(()));
-            }
-            task.facts.overlap.set(true);
-        }
-        context.as_ref().completion().wake();
-        Poll::Pending
-    }
-}
-
-impl Drop for DueTask<'_> {
-    fn drop(&mut self) {
-        self.facts.drops[self.index].set(self.facts.drops[self.index].get() + 1);
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub enum Sender {
     Unary,
@@ -335,26 +139,25 @@ pub enum Sender {
     Borrowed,
 }
 
-/// Cancels the first notified sender before polling its admission again.
 #[pin_project::pin_project]
-pub struct CancelSender<F, S> {
+pub struct CancelSender<'a, 'd, F> {
     #[pin]
     wait: Option<abi::Task<F>>,
     cancel: bool,
-    start: Option<S>,
+    start: Option<(&'a Cell<usize>, RootWaker<'d>)>,
 }
 
-impl<F, S> CancelSender<F, S> {
-    pub fn new(wait: F, cancel: bool, start: S) -> Self {
+impl<'a, 'd, F> CancelSender<'a, 'd, F> {
+    pub fn new(wait: F, cancel: bool, count: &'a Cell<usize>, root: RootWaker<'d>) -> Self {
         Self {
             wait: Some(abi::Task::new(wait)),
             cancel,
-            start: Some(start),
+            start: Some((count, root)),
         }
     }
 }
 
-impl<'d, F, S: FnOnce(), T> abi::Fiber<'d> for CancelSender<F, S>
+impl<'d, F, T> abi::Fiber<'d> for CancelSender<'_, 'd, F>
 where
     F: abi::Fiber<'d, Output = Result<T, sark_grpc::client::manifold::Error>>,
 {
@@ -375,18 +178,21 @@ where
             Poll::Ready(output) => {
                 assert!(
                     this.start.is_none(),
-                    "sender must first wait for an output owner: {:?}",
-                    output.as_ref().err(),
+                    "sender must first wait: {:?}",
+                    output.as_ref().err()
                 );
                 Poll::Ready(Some(output))
             }
             Poll::Pending => {
-                // A budget yield does not prove that the inner sender registered.
                 if this.start.is_some()
-                    && let context::Continue::Permit(_) = context.as_ref().try_continue()
-                    && let Some(start) = this.start.take()
+                    && let context::Continue::Permit(_) = context.try_continue()
+                    && let Some((waiting, root)) = this.start.take()
                 {
-                    start();
+                    let count = waiting.get() + 1;
+                    waiting.set(count);
+                    if count == 2 {
+                        root.wake();
+                    }
                 }
                 Poll::Pending
             }

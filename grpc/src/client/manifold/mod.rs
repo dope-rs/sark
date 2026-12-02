@@ -6,7 +6,7 @@ pub mod conn;
 mod driver;
 mod error;
 pub mod handle;
-mod ops;
+pub mod ops;
 pub mod settings;
 
 pub use driver::Driver;

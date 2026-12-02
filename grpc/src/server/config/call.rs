@@ -1,1 +1,1 @@
-pub(in crate::server) struct Call;
+pub struct Call;

@@ -1,47 +1,35 @@
-use o3::base::Either;
 use dope::core::driver::schedule::ready::wake::table;
-use std::{mem, ops};
+use o3::base::Either;
+use o3::buffer::storage::Shared;
+use std::{convert::Infallible, mem, ops};
 
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::ready;
-use dope::core::random;
+use dope::core::{driver, random};
 use dope::manifold::client::app::request;
+use dope::manifold::client::session::response::flow;
 use dope::manifold::client::{close, conn};
-use dope::manifold::client::session::{response, turns};
-use dope::manifold::client::session::response::work;
-use dope::manifold::service::bindings::endpoint;
 use dope::manifold::network::connection::egress::pair;
-use o3::buffer::{pool, resident};
+use o3::buffer::{pool, resident, segments};
 
-use crate::{
-    client::{
-        config, io,
-        manifold::{Driver, channel::{self, Port}, driver::MAX_CONNECTIONS, error, settings},
-        session,
-        state::plan,
-    },
+use crate::client::{
+    config, io,
+    manifold::{channel::Port, error, settings},
+    session,
+    state::plan,
 };
 
 mod active;
 mod phase;
 
-use phase::Phase;
+pub(in crate::client::manifold) use active::Active;
+pub(in crate::client::manifold) use phase::Phase;
 
 #[doc(hidden)]
 pub enum Pending<'d> {
-    Owner(resident::Shared<'d>),
+    Owner(Shared<resident::State<'d>>),
     Resume,
 }
-
-pub(in crate::client::manifold) enum Progress<'d> {
-    Blocked(Pending<'d>),
-    Ready,
-    Drained,
-}
-
-const _: () = assert!(
-    mem::size_of::<Progress<'static>>() <= mem::size_of::<(Option<Pending<'static>>, bool)>()
-);
 
 pub(in crate::client::manifold) struct State<'d, ID: Identity> {
     protocol: plan::Plan,
@@ -74,16 +62,16 @@ impl<'d, ID: Identity> State<'d, ID> {
         self.phase.connect(lifetime, ready, self.protocol, seed)
     }
 
-    pub(in crate::client::manifold) fn drain<R: crate::client::receive::policies::Policy>(
+    pub(in crate::client::manifold) fn drain(
         &mut self,
         requests: &mut request::Requests<
             '_,
             '_,
             'd,
-            Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>,
+            Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>,
             ID,
         >,
-        done: &R,
+        waiters: &table::Table<'d>,
     ) {
         let conn = requests.connection();
         let Some(active) = self.phase.get_mut(conn) else {
@@ -93,7 +81,7 @@ impl<'d, ID: Identity> State<'d, ID> {
             let Some(prefix) = self.prefixes.cursor() else {
                 return;
             };
-            match active.session.flush(prefix, requests, done) {
+            match active.session.flush(prefix, requests, waiters) {
                 Ok(io::Flush::Written) => {}
                 Ok(io::Flush::Exhausted) => {
                     active.ready.wake();
@@ -130,20 +118,8 @@ impl<'d, ID: Identity> State<'d, ID> {
     pub(in crate::client::manifold) fn get_mut(
         &mut self,
         conn: conn::Id<'d, ID>,
-    ) -> Option<&mut session::Session<'d, 'd, resident::Shared<'d>>> {
+    ) -> Option<&mut session::State<'d>> {
         Some(&mut self.phase.get_mut(conn)?.session)
-    }
-
-    pub(in crate::client::manifold) fn resume<R: crate::client::receive::policies::Policy>(
-        &mut self,
-        conn: conn::Id<'d, ID>,
-        pending: response::Item<Pending<'d>>,
-        done: &R,
-    ) -> Result<Progress<'d>, crate::Status> {
-        let Some(active) = self.phase.get_mut(conn) else {
-            return Ok(Progress::Ready);
-        };
-        active.resume(pending, done)
     }
 }
 
@@ -162,84 +138,64 @@ impl<'d, ID: Identity> ops::DerefMut for State<'d, ID> {
 }
 impl<'d> Pending<'d> {
     pub(in crate::client::manifold) fn resume<ID: Identity>(
-        item: response::Item<Self>,
+        pending: &mut flow::Pending<Self>,
         port: &Port<'d, ID>,
-        context: &mut turns::Context<
-            '_,
-            'd,
-            (),
-            Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>,
-            ID,
-        >,
-    ) -> response::Settlement<Pending<'d>> {
-        let conn = context.conn_id;
-        let mut parts = context.parts();
-        table::Table::with_source(
-            channel::raw::Source { shared: &port.shared, token: parts.driver.state_token() },
-            |state, scope, sink| {
-                let done = (scope, sink);
-                port.shared.drain(state, &done);
-                let result = state.resume(conn, item, &done);
-                let next = match result {
-                    Ok(Progress::Blocked(pending)) => response::Settlement::Blocked(pending),
-                    Ok(Progress::Ready) => response::Settlement::Ready,
-                    Ok(Progress::Drained) => {
-                        parts
-                            .close
-                            .request(close::Directive::reconnect(close::Reason::Remote));
-                        response::Settlement::Ready
+        conn: conn::Id<'d, ID>,
+        close: &impl close::Request,
+        driver: &mut driver::Local<'d>,
+    ) {
+        let shared = &port.shared;
+        let state = driver.state_token().borrow_mut(&shared.state);
+        port.shared.drain(state);
+        let item = match pending {
+            flow::Pending::Ready(item) | flow::Pending::Blocked(item) => item,
+            _ => return,
+        };
+        if let Some(active) = state.phase.get_mut(conn) {
+            let output = active.has_output();
+            let result = match item {
+                Self::Owner(_) => active
+                    .session
+                    .ingest(item, &shared.completion_waiters),
+                Self::Resume => active.session.resume(&shared.completion_waiters),
+            };
+            if !output && active.has_output() {
+                active.wake();
+            }
+            match result {
+                Ok(()) => {
+                    if matches!(item, Self::Owner(_)) || active.session.ingress.pending.is_some() {
+                        pending.block();
+                    } else if active.session.ingress.closed
+                        && active.session.calls.responses().next().is_none()
+                    {
+                        *pending = flow::Pending::default();
+                        close.request(close::Directive::reconnect(close::Reason::Remote));
+                    } else {
+                        *pending = flow::Pending::default();
                     }
-                    Err(status) => {
-                        state.fail(conn, error::Error::Protocol(status));
-                        parts
-                            .close
-                            .request(close::Directive::reconnect(close::Reason::Protocol));
-                        response::Settlement::Ready
-                    }
-                };
-                port.shared.wake();
-                port.shared.wake_space(state);
-                next
-            },
-        )
+                }
+                Err(status) => {
+                    *pending = flow::Pending::default();
+                    state.fail(conn, error::Error::Protocol(status));
+                    close.request(close::Directive::reconnect(close::Reason::Protocol));
+                }
+            }
+        } else {
+            *pending = flow::Pending::default();
+        }
+        port.shared.wake();
+        port.shared.wake_space(state);
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity>
-    response::Action<'life, 'd, Port<'d, ID>, Driver, ID, MAX_CONNECTIONS> for Pending<'d>
-{
-    fn commit<'send, A: work::Admission>(
-        item: response::Committed<Self>,
-        owner: &mut endpoint::State<'life, 'd, Port<'d, ID>, Driver, ID, MAX_CONNECTIONS>,
-        _: &mut A,
-        context: &mut turns::Context<
-            '_,
-            'd,
-            (),
-            Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>,
-            ID,
-        >,
-    ) -> response::Settlement<Self> {
-        Self::resume(item.into_item(), owner.root(), context)
-    }
+impl<'d> Iterator for Pending<'d> {
+    type Item = Shared<resident::State<'d>>;
 
-    fn settle<'send, A: work::Admission>(
-        item: response::Item<Self>,
-        owner: &mut endpoint::State<'life, 'd, Port<'d, ID>, Driver, ID, MAX_CONNECTIONS>,
-        work: &mut A,
-        context: &mut turns::Context<
-            '_,
-            'd,
-            (),
-            Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>,
-            ID,
-        >,
-    ) -> response::Settlement<Self> {
-        let port = owner.root();
-        if work.admit() {
-            Self::resume(item, port, context)
-        } else {
-            response::Settlement::Yield(item.into_inner())
+    fn next(&mut self) -> Option<Self::Item> {
+        match mem::replace(self, Self::Resume) {
+            Self::Owner(owner) => Some(owner),
+            Self::Resume => None,
         }
     }
 }
