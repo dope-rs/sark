@@ -26,12 +26,20 @@ pub use step::Step;
 use crate::{conn, stream};
 
 /// One checked stream retained together with its exclusive connection loan.
-pub struct Stream<'a, 'd, P: rules::Policy = rules::RetainRaw, A: rules::Push = rules::RejectPush> {
-    conn: &'a mut conn::Connection<'d, P, A>,
+pub struct Stream<
+    'a,
+    'd,
+    P: rules::Policy = rules::RetainRaw,
+    A: rules::Push = rules::RejectPush,
+    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+> {
+    conn: &'a mut conn::Connection<'d, P, A, H>,
     target: stream::Target,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push> Stream<'a, 'd, P, A> {
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
+    Stream<'a, 'd, P, A, H>
+{
     pub const fn stream_id(&self) -> Id {
         self.target.stream_id()
     }

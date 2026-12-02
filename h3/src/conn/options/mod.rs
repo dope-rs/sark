@@ -2,7 +2,7 @@
 
 use std::{alloc::LayoutError, num::TryFromIntError};
 
-use o3::depot::{capacity, map};
+use o3::depot::{capacity, map, queue::group};
 use sark_http::field::metadata::block;
 
 mod error;
@@ -153,8 +153,8 @@ pub enum Arithmetic {
 pub enum Bound {
     Wire,
     Depot(capacity::Error),
+    Group(group::capacity::Error<2>),
     Map(map::Capacity),
-    Tagged { requested: usize },
     Layout(LayoutError),
     Integer(TryFromIntError),
 }

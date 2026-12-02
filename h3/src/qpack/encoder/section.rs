@@ -18,7 +18,6 @@ pub(crate) struct Section<'a, C = ()> {
     dynamic: Option<Dynamic<'a>>,
     section: buffer::Cache<'a>,
     output: encoder::Output,
-    status: Status,
     encoding: strings::Encoding,
     identity: C,
 }
@@ -123,11 +122,6 @@ struct Dynamic<'a> {
 const _: () =
     assert!(core::mem::size_of::<Option<Dynamic<'_>>>() == core::mem::size_of::<Dynamic<'_>>());
 
-enum Status {
-    Open,
-    Failed(encoder::Error),
-}
-
 impl<'a, C: Capture> Section<'a, C> {
     pub(super) fn new(
         target: &'a mut encoder::State,
@@ -158,31 +152,33 @@ impl<'a, C: Capture> Section<'a, C> {
             dynamic,
             section,
             output,
-            status: Status::Open,
             encoding: target.encoding,
             identity,
         })
     }
 
-    pub(super) fn finish(self) -> Result<encoder::Prepared<'a, C>, encoder::Error> {
+    pub(super) fn discard(self) {
         let Self {
             dynamic,
             mut section,
             output,
-            status,
+            identity: _identity,
+            ..
+        } = self;
+        if let Some(dynamic) = dynamic {
+            dynamic.delta.rollback();
+        }
+        section.recycle(output.into_vec());
+    }
+
+    pub(super) fn finish(self) -> encoder::Prepared<'a, C> {
+        let Self {
+            dynamic,
+            section,
+            output,
             identity,
             ..
         } = self;
-        match status {
-            Status::Failed(error) => {
-                if let Some(dynamic) = dynamic {
-                    dynamic.delta.rollback();
-                }
-                section.recycle(output.into_vec());
-                return Err(error);
-            }
-            Status::Open => {}
-        }
         let (encoded, required, base, tracking, delta) = match dynamic {
             Some(Dynamic { delta, permit }) => {
                 let required = permit.required();
@@ -198,7 +194,7 @@ impl<'a, C: Capture> Section<'a, C> {
             }
             None => (0, 0, 0, None, None),
         };
-        Ok(encoder::Prepared {
+        encoder::Prepared {
             section: qpack::Section::new(encoded, required, base, output.into_vec()),
             identity,
             commit: encoder::Commit {
@@ -206,7 +202,7 @@ impl<'a, C: Capture> Section<'a, C> {
                 section,
                 delta,
             },
-        })
+        }
     }
 
     fn try_encode(&mut self, field: Entry<'_>) -> Result<(), encoder::Error> {
@@ -243,28 +239,22 @@ impl<'a, C: Capture> Section<'a, C> {
     }
 }
 
-impl<'field, C: Capture> field::Sink<'field> for Section<'_, C> {
-    fn entry(&mut self, field: field::Entry<'field>) {
-        if matches!(&self.status, Status::Failed(_)) {
-            return;
-        }
-        if let Err(error) = self.try_encode(field.as_record()) {
-            self.status = Status::Failed(error);
-        }
+impl<'field, C: Capture> field::Sink<'field> for &mut Section<'_, C> {
+    type Error = encoder::Error;
+
+    fn entry(self, field: field::Entry<'field>) -> Result<Self, Self::Error> {
+        self.try_encode(field.as_record())?;
+        Ok(self)
     }
 
     fn encoded_with<E: field::Encode>(
-        &mut self,
+        self,
         name: field::Lower<&'field [u8]>,
         encoded: E,
         indexing: field::Indexing,
-    ) {
-        if matches!(&self.status, Status::Failed(_)) {
-            return;
-        }
-        if let Err(error) = self.generated(name.get(), encoded, indexing) {
-            self.status = Status::Failed(error);
-        }
+    ) -> Result<Self, Self::Error> {
+        Section::generated(self, name.get(), encoded, indexing)?;
+        Ok(self)
     }
 }
 

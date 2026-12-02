@@ -78,7 +78,7 @@ fn reuses_retained_owners() {
         })
         .expect("server config");
         let mut server =
-            Connection::<ServerRole, rules::RetainRaw, resident::Shared<'_>>::from_plan(plan)
+            Connection::<ServerRole, rules::RetainRaw, Shared<resident::State<'_>>>::from_plan(plan)
                 .expect("server");
         server.ingress().try_bind(budget).expect("bind authority");
         server
@@ -103,7 +103,7 @@ fn reuses_retained_owners() {
             lease.try_append(&record).expect("record fits").commit();
             server
                 .ingress()
-                .ingest_owned(resident::Shared::from(lease.freeze().into_shared()))
+                .ingest_owned(Shared::<resident::State<'_>>::from(lease.freeze().into_shared()))
                 .expect("record ingress");
             while let Some(event) = server.ingress().poll_event() {
                 if let Event::Data { data, boundary, .. } = event {
@@ -130,7 +130,7 @@ fn reuses_retained_owners() {
         lease.try_append(&end).expect("frame fits").commit();
         server
             .ingress()
-            .ingest_owned(resident::Shared::from(lease.freeze().into_shared()))
+            .ingest_owned(Shared::<resident::State<'_>>::from(lease.freeze().into_shared()))
             .expect("END_STREAM ingress");
         assert!(
             matches!(server.ingress().poll_event(), Some(Event::Data { data, boundary: Boundary::End, .. }) if data.is_empty())
@@ -195,7 +195,9 @@ fn preserves_owners() {
     assert_eq!(data.contiguous(), None);
     assert!((data.count()) == (segments::Count::TWO));
     let mut joined = Vec::new();
-    data.for_each(|segment| joined.extend_from_slice(segment));
+    for segment in data.chunks() {
+        joined.extend_from_slice(segment);
+    }
     assert_eq!(joined, b"retained-payload");
 }
 
@@ -233,8 +235,8 @@ fn retains_live_events() {
         .expect("retained event must be DATA");
         assert!((data.count()) == (count));
         assert!(
-            data.segments()
-                .flat_map(|part| part.as_ref().iter())
+            data.chunks()
+                .flatten()
                 .eq(b"abcde".iter())
         );
     }
@@ -281,8 +283,8 @@ fn resumes_frame() {
         .expect("first event must be DATA");
         assert!((data.count()) == (segments::Count::new(5)));
         assert!(
-            data.segments()
-                .flat_map(|part| part.as_ref().iter())
+            data.chunks()
+                .flatten()
                 .eq(b"abcde".iter())
         );
     }
@@ -299,8 +301,8 @@ fn resumes_frame() {
     .expect("resumed event must be DATA");
     assert!((data.count()) == (segments::Count::new(5)));
     assert!(
-        data.segments()
-            .flat_map(|part| part.as_ref().iter())
+        data.chunks()
+            .flatten()
             .eq(b"abcde".iter())
     );
 }
@@ -332,8 +334,8 @@ fn retains_fragments() {
         .expect("retained fragment event must be DATA");
         assert!((data.count()) == (segments::Count::new(5)));
         assert!(
-            data.segments()
-                .flat_map(|part| part.as_ref().iter())
+            data.chunks()
+                .flatten()
                 .eq(b"abcde".iter())
         );
     }

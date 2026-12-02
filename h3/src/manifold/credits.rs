@@ -3,7 +3,7 @@
 use std::num::NonZero;
 
 use dope_quic::{
-    conn::stream::recv::{self, credit},
+    conn::{scope, stream::recv::credit},
     stream,
     wire::stream::Id,
 };
@@ -32,17 +32,11 @@ impl Ledger {
         })
     }
 
-    pub(super) fn try_hold<
-        'scope,
-        'd,
-        const ID: u8,
-        B: stream::Recv,
-        const RECONCILE: bool,
-    >(
+    pub(super) fn try_hold<'scope, 'd, const ID: u8, B: stream::Recv>(
         &mut self,
         id: Id,
         credit: credit::Credit<'scope>,
-        recv: &mut recv::Receive<'_, 'scope, 'd, ID, B, RECONCILE>,
+        recv: &mut scope::Access<'scope, 'd, ID, B>,
     ) -> Result<(), Credit> {
         let hash = id.number();
         match self.entries.try_entry(hash, |entry| entry.stream_id == id) {
@@ -52,7 +46,7 @@ impl Ledger {
                     credit: credit.release_conn(recv).detach(recv),
                 });
             }
-            Some(flat::Entry::Occupied(entry)) => {
+            Some(map::Entry::Occupied(entry)) => {
                 let entry = entry.into_mut();
                 let held = entry.credit.len();
                 match entry.credit.try_admit(credit, recv) {
@@ -66,7 +60,7 @@ impl Ledger {
                     }
                 }
             }
-            Some(flat::Entry::Vacant(entry)) => {
+            Some(map::Entry::Vacant(entry)) => {
                 let credit = credit.release_conn(recv).detach(recv);
                 entry.insert(Entry {
                     stream_id: id,

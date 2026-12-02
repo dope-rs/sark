@@ -1,109 +1,85 @@
 use core::mem;
 
-use sark_http::field::metadata::section::{rules, storage};
+use sark_http::field::metadata::{
+    hpack::decode,
+    section::{rules, storage},
+};
 
-use crate::{conn, conn::ingress::headers::Active, hpack::decode};
+use crate::{conn, conn::ingress::headers::Active};
 
-pub(super) enum Mode<P: rules::Policy> {
+pub(super) enum Mode<P: rules::Policy, K: crate::Role> {
     Idle(decode::Decoder, storage::Scratch),
-    Active(Active<P>),
+    Active(Active<P, K>),
     Failed,
 }
 
-pub(super) struct State<P: rules::Policy> {
-    mode: Mode<P>,
-}
-
-impl<P: rules::Policy> State<P> {
-    pub(super) fn new(decoder: decode::Decoder) -> Self {
-        Self {
-            mode: Mode::Idle(decoder, storage::Scratch::default()),
+impl<P: rules::Policy, K: crate::Role> Mode<P, K> {
+    pub(super) fn active(&self) -> Option<&Active<P, K>> {
+        match self {
+            Self::Active(active) => Some(active),
+            Self::Idle(_, _) | Self::Failed => None,
         }
     }
 
-    pub(super) fn active(&self) -> Option<&Active<P>> {
-        match &self.mode {
-            Mode::Active(active) => Some(active),
-            Mode::Idle(_, _) | Mode::Failed => None,
-        }
-    }
-
-    pub(super) fn try_active(&self) -> Result<&Active<P>, conn::Error> {
-        match &self.mode {
-            Mode::Active(active) => Ok(active),
-            Mode::Idle(_, _) => Err(conn::Error::HeaderState(conn::HeaderState {
+    pub(super) fn try_active(&self) -> Result<&Active<P, K>, conn::Error> {
+        match self {
+            Self::Active(active) => Ok(active),
+            Self::Idle(_, _) => Err(conn::Error::HeaderState(conn::HeaderState {
                 expected: conn::HeaderPhase::Active,
                 actual: conn::HeaderPhase::Idle,
             })),
-            Mode::Failed => Err(conn::Error::HeaderState(conn::HeaderState {
+            Self::Failed => Err(conn::Error::HeaderState(conn::HeaderState {
                 expected: conn::HeaderPhase::Active,
                 actual: conn::HeaderPhase::Failed,
             })),
         }
     }
 
-    pub(super) fn try_mut(&mut self) -> Result<&mut Active<P>, conn::Error> {
-        match &mut self.mode {
-            Mode::Active(active) => Ok(active),
-            Mode::Idle(_, _) => Err(conn::Error::HeaderState(conn::HeaderState {
+    pub(super) fn try_mut(&mut self) -> Result<&mut Active<P, K>, conn::Error> {
+        match self {
+            Self::Active(active) => Ok(active),
+            Self::Idle(_, _) => Err(conn::Error::HeaderState(conn::HeaderState {
                 expected: conn::HeaderPhase::Active,
                 actual: conn::HeaderPhase::Idle,
             })),
-            Mode::Failed => Err(conn::Error::HeaderState(conn::HeaderState {
+            Self::Failed => Err(conn::Error::HeaderState(conn::HeaderState {
                 expected: conn::HeaderPhase::Active,
                 actual: conn::HeaderPhase::Failed,
             })),
         }
     }
 
-    /// Both maps leave self.mode at Failed while change owns the extracted payload.
-    pub(super) fn map_idle<R>(
-        &mut self,
-        change: impl FnOnce(decode::Decoder, storage::Scratch) -> (Mode<P>, Result<R, conn::Error>),
-    ) -> Result<R, conn::Error> {
-        let (mode, result) = match mem::replace(&mut self.mode, Mode::Failed) {
-            Mode::Idle(decoder, scratch) => change(decoder, scratch),
-            Mode::Active(active) => (
-                Mode::Active(active),
+    pub(super) fn take_idle(&mut self) -> Result<(decode::Decoder, storage::Scratch), conn::Error> {
+        match mem::replace(self, Self::Failed) {
+            Self::Idle(decoder, scratch) => Ok((decoder, scratch)),
+            Self::Active(active) => {
+                *self = Self::Active(active);
                 Err(conn::Error::HeaderState(conn::HeaderState {
                     expected: conn::HeaderPhase::Idle,
                     actual: conn::HeaderPhase::Active,
-                })),
-            ),
-            Mode::Failed => (
-                Mode::Failed,
-                Err(conn::Error::HeaderState(conn::HeaderState {
-                    expected: conn::HeaderPhase::Idle,
-                    actual: conn::HeaderPhase::Failed,
-                })),
-            ),
-        };
-        mem::forget(mem::replace(&mut self.mode, mode));
-        result
+                }))
+            }
+            Self::Failed => Err(conn::Error::HeaderState(conn::HeaderState {
+                expected: conn::HeaderPhase::Idle,
+                actual: conn::HeaderPhase::Failed,
+            })),
+        }
     }
 
-    pub(super) fn map_active<R>(
-        &mut self,
-        change: impl FnOnce(Active<P>) -> (Mode<P>, Result<R, conn::Error>),
-    ) -> Result<R, conn::Error> {
-        let (mode, result) = match mem::replace(&mut self.mode, Mode::Failed) {
-            Mode::Active(active) => change(active),
-            Mode::Idle(decoder, scratch) => (
-                Mode::Idle(decoder, scratch),
+    pub(super) fn take_active(&mut self) -> Result<Active<P, K>, conn::Error> {
+        match mem::replace(self, Self::Failed) {
+            Self::Active(active) => Ok(active),
+            Self::Idle(decoder, scratch) => {
+                *self = Self::Idle(decoder, scratch);
                 Err(conn::Error::HeaderState(conn::HeaderState {
                     expected: conn::HeaderPhase::Active,
                     actual: conn::HeaderPhase::Idle,
-                })),
-            ),
-            Mode::Failed => (
-                Mode::Failed,
-                Err(conn::Error::HeaderState(conn::HeaderState {
-                    expected: conn::HeaderPhase::Active,
-                    actual: conn::HeaderPhase::Failed,
-                })),
-            ),
-        };
-        mem::forget(mem::replace(&mut self.mode, mode));
-        result
+                }))
+            }
+            Self::Failed => Err(conn::Error::HeaderState(conn::HeaderState {
+                expected: conn::HeaderPhase::Active,
+                actual: conn::HeaderPhase::Failed,
+            })),
+        }
     }
 }

@@ -36,7 +36,7 @@ fn scoped_ack_pressure() {
         })
         .expect("server config");
         let mut server =
-            Connection::<ServerRole, rules::RetainRaw, resident::Shared<'_>>::from_plan(plan)
+            Connection::<ServerRole, rules::RetainRaw, storage::Shared<resident::State<'_>>>::from_plan(plan)
                 .expect("server");
         server.ingress().try_bind(budget).expect("bind receive");
         Session::new(&mut server).try_prime().expect("preface");
@@ -93,7 +93,7 @@ fn scoped_ack_pressure() {
             .expect("retry HEADERS");
         assert_eq!(consumed, wire.len() - 9);
         assert!(
-            matches!(server.ingress().poll_event(), Some(Event::Headers { stream_id, .. }) if stream_id.id() == stream)
+            matches!(server.ingress().poll_event(), Some(Event::Head { stream_id, .. }) if stream_id.id() == stream)
         );
         assert!(server.ingress().poll_event().is_none());
         drop(owner);

@@ -1,4 +1,4 @@
-use std::{mem, ops};
+use std::mem;
 
 use dope::core::{Errno, random};
 use o3::{
@@ -6,7 +6,7 @@ use o3::{
     alloc::VecExt as _,
     buffer::{
         storage::inline,
-        write::{Reserved, Sink},
+        write::{self, Reserved, Sink, Staged},
     },
     depot::map::compact,
 };
@@ -39,7 +39,7 @@ pub(super) use state::Tracking;
 
 pub struct Encoder {
     state: State,
-    pending: Wire,
+    pending: frame::Prefix,
 }
 
 /// An encoded field section and the exact QPACK state delta it depends on.
@@ -68,7 +68,7 @@ impl Encoder {
     pub fn new() -> Self {
         Self {
             state: State::new(Tracking::Disabled),
-            pending: Wire::new(),
+            pending: frame::Prefix::Inline(inline::Bytes::new()),
         }
     }
 
@@ -89,7 +89,7 @@ impl Encoder {
                     .map_err(BuildError::Allocation)?,
                 ledger: ledger::Ledger::try_new(sections).map_err(BuildError::Allocation)?,
             }),
-            pending: Wire::from(&capacity),
+            pending: frame::Prefix::Inline(capacity.pack()),
         })
     }
 
@@ -101,8 +101,11 @@ impl Encoder {
         self.state.set_blocked(blocked);
     }
 
-    pub fn take_wire(&mut self) -> Wire {
-        mem::replace(&mut self.pending, Wire::new())
+    pub fn take_wire(&mut self) -> frame::Prefix {
+        mem::replace(
+            &mut self.pending,
+            frame::Prefix::Inline(inline::Bytes::new()),
+        )
     }
 
     /// Applies decoder feedback. Cancellation releases current references;
@@ -206,8 +209,13 @@ impl<'a, C> Prepared<'a, C> {
         C: section::Capture,
     {
         let mut section = Section::new(encoder, stream, identity)?;
-        source.emit(&mut section);
-        section.finish()
+        match source.emit(&mut section) {
+            Ok(_) => Ok(section.finish()),
+            Err(error) => {
+                section.discard();
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn into_parts(self) -> (qpack::Section, Commit<'a>, C) {
@@ -216,7 +224,7 @@ impl<'a, C> Prepared<'a, C> {
 }
 
 impl<'a> Prepared<'a> {
-    fn commit(self, pending: &mut Wire) -> Result<Encoding<'a>, Error> {
+    fn commit(self, pending: &mut frame::Prefix) -> Result<Encoding<'a>, Error> {
         let Self {
             section, commit, ..
         } = self;
@@ -281,12 +289,6 @@ impl<'a> Commit<'a> {
         self.delta.as_ref().map_or(0, Journal::base)
     }
 
-    pub(crate) fn encode_wire(&self, out: &mut frame::Writer<'_>) {
-        if let Some(delta) = &self.delta {
-            delta.encode(out);
-        }
-    }
-
     pub(crate) fn recycle(&mut self, lines: Vec<u8>) {
         self.section.recycle(lines);
     }
@@ -301,13 +303,40 @@ impl<'a> Commit<'a> {
         self.apply(false);
     }
 
-    fn try_keep(&self, pending: &mut Wire) -> Result<(), Error> {
+    fn try_keep(&self, pending: &mut frame::Prefix) -> Result<(), Error> {
         let Some(delta) = &self.delta else {
             return Ok(());
         };
-        let mut writer = pending.try_reserve(delta.wire_len())?;
-        delta.encode(&mut writer);
-        writer.finish().map_err(Error::from)
+        let expected = delta.wire_len();
+        if let frame::Prefix::Inline(bytes) = &*pending
+            && expected > bytes.available()
+        {
+            let required = expected
+                .checked_add(bytes.len())
+                .ok_or(alloc::Error::Overflow)?;
+            let mut owned = Vec::try_new(required)?;
+            owned.extend_from_slice(bytes.as_ref());
+            *pending = frame::Prefix::Owned(owned);
+        }
+        match pending {
+            frame::Prefix::Inline(bytes) => {
+                let mut output = bytes.fit(expected);
+                let mut writer = write::raw::Slice::new(output.as_mut());
+                delta
+                    .encode(&mut writer)
+                    .map_err(|error| Error::wire(expected, error))?;
+                writer.try_complete().map_err(Error::length)?;
+                output.commit();
+            }
+            frame::Prefix::Owned(bytes) => {
+                let mut writer = Staged::try_grow(bytes, expected)?;
+                delta
+                    .encode(&mut writer)
+                    .map_err(|error| Error::wire(expected, error))?;
+                writer.try_complete().map_err(Error::length)?.commit();
+            }
+        }
+        Ok(())
     }
 
     fn apply(mut self, published: bool) -> buffer::Cache<'a> {
@@ -332,58 +361,15 @@ impl<'a> Commit<'a> {
     }
 }
 
-/// Move-only QPACK encoder-stream bytes with allocation-free inline storage.
-#[must_use = "QPACK encoder-stream bytes must precede dependent field sections"]
-pub struct Wire {
-    storage: Storage,
-}
-
-enum Storage {
-    Inline(inline::Bytes),
-    Owned(Vec<u8>),
-}
-
-impl Wire {
-    pub(crate) const fn new() -> Self {
-        Self {
-            storage: Storage::Inline(inline::Bytes::new()),
-        }
+impl frame::Wire for Commit<'_> {
+    fn encoded_len(&self) -> usize {
+        self.wire_len()
     }
 
-    fn from(capacity: &Capacity) -> Self {
-        Self {
-            storage: Storage::Inline(capacity.pack()),
-        }
-    }
-
-    /// One room comparison admits the inline owner; otherwise the wire reowns to grow.
-    fn try_reserve(&mut self, extra: usize) -> Result<frame::Writer<'_>, Error> {
-        if let Storage::Inline(bytes) = &self.storage
-            && extra > bytes.available()
-        {
-            let required = extra
-                .checked_add(bytes.len())
-                .ok_or(alloc::Error::Overflow)?;
-            let mut owned = Vec::try_new(required)?;
-            owned.extend_from_slice(bytes.as_ref());
-            self.storage = Storage::Owned(owned);
-        }
-        match &mut self.storage {
-            Storage::Inline(bytes) => Ok(frame::Writer::inline(bytes.fit(extra))),
-            Storage::Owned(bytes) => Ok(frame::Writer::owned(Reserved::try_grow(bytes, extra)?.into_staged())),
+    fn encode<W: o3::buffer::write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
+        match &self.delta {
+            Some(delta) => delta.encode(out),
+            None => Ok(()),
         }
     }
 }
-
-impl ops::Deref for Wire {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        match &self.storage {
-            Storage::Inline(bytes) => bytes.as_ref(),
-            Storage::Owned(bytes) => bytes,
-        }
-    }
-}
-
-const _: () = assert!(core::mem::size_of::<Wire>() <= 4 * core::mem::size_of::<usize>());

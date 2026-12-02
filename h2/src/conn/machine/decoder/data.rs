@@ -1,13 +1,10 @@
+use o3::buffer::storage::Shared;
 use conn::{
     event,
     ingress::{events, input},
     outputs, registry,
 };
-use o3::buffer::{
-    self,
-    hold,
-    resident,
-};
+use o3::buffer::{self, resident};
 use sark_core::{
     life::session,
     manifold::stream::{Boundary, Section},
@@ -30,7 +27,7 @@ pub(in crate::conn::machine) struct Data<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -41,11 +38,13 @@ impl<'d, 'a, R, F, C, A, E> Data<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub(in crate::conn::machine) fn new(conn: &'a mut machine::Connection<'d, R, F, C, A, E>) -> Self {
+    pub(in crate::conn::machine) fn new(
+        conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
+    ) -> Self {
         Self { conn }
     }
 
@@ -112,10 +111,7 @@ where
                 return Err(conn::Error::Protocol(conn::Protocol::Idle(id)));
             }
             Lookup::Class(registry::Past::Closed) => {
-                let retired = self
-                    .conn
-                    .state
-                    .retire_write::<E>(&mut self.conn.egress, id);
+                let retired = self.conn.state.retire_write::<E>(&mut self.conn.egress, id);
                 if let Some(write) = retired {
                     self.conn
                         .ingress
@@ -148,14 +144,14 @@ where
     }
 }
 
-impl<'d, R, F, A, E> Data<'_, 'd, R, F, resident::Shared<'d>, A, E>
+impl<'d, R, F, A, E> Data<'_, 'd, R, F, Shared<resident::State<'d>>, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub(in crate::conn::machine) fn apply_scoped<S: buffer::Cursor + hold::raw::Retain<'d>>(
+    pub(in crate::conn::machine) fn apply_scoped<S: buffer::hold::raw::Retain<'d>>(
         &mut self,
         header: layout::Header,
         source: &S,
@@ -170,7 +166,7 @@ where
             ..
         } = &mut *self.conn;
         let mut input = ingress.input.borrowed(source, budget, offset, consumed)?;
-        apply::<R, F, resident::Shared<'d>, E, _>(
+        apply::<R, F, Shared<resident::State<'d>>, E, _>(
             header,
             &mut input,
             &mut ingress.events,
@@ -183,14 +179,14 @@ where
 fn apply<'d, R, F, C, E, I>(
     header: layout::Header,
     input: &mut I,
-    events: &mut events::Events<'d, Selected<F>, F::Block, E>,
+    events: &mut events::Events<'d, R, Selected<F>, F::Block, E>,
     egress: &mut outputs::Egress<'d>,
     state: &mut state::State<R>,
 ) -> Result<(), conn::Error>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     E: event::Evidence,
     I: input::Source<'d, C>,
 {
@@ -326,7 +322,7 @@ where
     record.state = next;
     record.remaining = remaining;
     if matches!(boundary, Boundary::End) && life.keeps_events() {
-        record.queue_end();
+        unsafe { record.queue_end() };
     }
     data.frame.commit();
     data.event.push_back(event::Event::Data {

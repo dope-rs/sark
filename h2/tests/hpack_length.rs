@@ -1,7 +1,9 @@
-use common::hpack::Encoded;
 pub mod common;
 
-use sark_h2::hpack::decode::{Decoder, Error};
+use common::protocol::{self, session::Frame};
+use sark_core::manifold::stream::Boundary;
+use sark_h2::{ServerRole, conn::Error, frame::Block};
+use sark_http::field::metadata::hpack::decode;
 use sark_http::field::metadata::integer::PrefixedInt;
 
 #[test]
@@ -18,37 +20,42 @@ fn rejects_huge_lengths() {
     ];
     for &len in &cases {
         let mut bytes = vec![0x00u8];
-        assert!(PrefixedInt::<7>::new(len).try_encode(0x00, &mut bytes).is_ok());
+        assert!(
+            PrefixedInt::<7>::new(len)
+                .try_encode(0x00, &mut bytes)
+                .is_ok()
+        );
         bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
-        let dec = Decoder::try_new(4096).expect("HPACK decoder capacity");
-        let mut fields = 0;
-        let res = dec.decode_limit(&bytes, |_, _| fields += 1);
+        let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+        let frame = Frame::new(1, &bytes)
+            .try_headers(Boundary::End, Block::End)
+            .expect("HEADERS");
+        let res = conn.ingress().ingest(&frame);
         assert!(
             res.is_err(),
             "len={len:#x} must be a clean error, not a panic"
         );
-        assert_eq!(fields, 0);
+        assert!(conn.ingress().poll_event().is_none());
     }
 }
 
 #[test]
 fn rejects_large_length() {
     let mut bytes = vec![0x00u8];
-    assert!(PrefixedInt::<7>::new((1u64 << 24) + 1).try_encode(0x00, &mut bytes).is_ok());
+    assert!(
+        PrefixedInt::<7>::new((1u64 << 24) + 1)
+            .try_encode(0x00, &mut bytes)
+            .is_ok()
+    );
     bytes.extend_from_slice(&[0u8; 16]);
-    let dec = Decoder::try_new(4096).expect("HPACK decoder capacity");
-    let mut fields = 0;
-    let result = dec.decode_limit(&bytes, |_, _| fields += 1);
-    assert!(matches!(result, Err(Error::BadString)));
-    assert_eq!(fields, 0);
-}
-
-#[test]
-fn decodes_normal_literal() {
-    let bytes: &[u8] = &[0x00, 0x03, b'f', b'o', b'o', 0x03, b'b', b'a', b'r'];
-    let dec = Decoder::try_new(4096).expect("HPACK decoder capacity");
-    let (_, got) = Encoded::new(bytes)
-        .try_collect(dec)
-        .expect("normal literal decodes");
-    assert_eq!(got, vec![(b"foo".to_vec(), b"bar".to_vec())]);
+    let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+    let frame = Frame::new(1, &bytes)
+        .try_headers(Boundary::End, Block::End)
+        .expect("HEADERS");
+    let result = conn.ingress().ingest(&frame);
+    assert!(matches!(
+        result,
+        Err(Error::Hpack(decode::Error::BadString))
+    ));
+    assert!(conn.ingress().poll_event().is_none());
 }

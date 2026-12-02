@@ -1,12 +1,13 @@
 use book::input;
 use dope_quic::{conn::id, stream, wire::stream::Id};
-use o3::buffer::segments::source::Sequence;
+use o3::buffer::segments;
 use requests::book;
 use sark_core::{
     deadline::timeline,
     life::{self, exchange},
     manifold::stream::Boundary,
 };
+use std::convert::Infallible;
 
 use crate::{
     frame,
@@ -18,10 +19,10 @@ use crate::{
     },
 };
 
-pub(in crate::manifold::server) fn push<'d, A, L, E, const ID: u8, O, R, const RECONCILE: bool>(
-    item: Item<'_, '_, 'd, A, O, L, E, R, ID, RECONCILE>,
+pub(in crate::manifold::server) fn push<'d, A, L, E, const ID: u8, O, R>(
+    item: Item<'_, '_, 'd, A, O, L, E, R, ID>,
     id: requests::Id,
-    data: Sequence<'d>,
+    data: Option<segments::raw::Data<'d, (), Infallible>>,
     boundary: Boundary,
 ) where
     A: server::Application<'d, ID>,
@@ -41,7 +42,7 @@ pub(in crate::manifold::server) fn push<'d, A, L, E, const ID: u8, O, R, const R
         now,
     } = item;
     let app = app.into_ref().get_ref();
-    let bytes = data.len();
+    let bytes = data.as_ref().map_or(0, |data| data.len().get());
     let progress = bytes != 0;
     let span = exchange::Id::new(handle, id.stream_id());
     let native = server::Head {

@@ -1,5 +1,6 @@
 //! Typed transport ownership boundary.
 
+use o3::buffer::storage::Shared;
 use std::num::NonZero;
 
 use dope_quic::wire::stream::Id;
@@ -47,7 +48,7 @@ impl Handoff {
 pub enum Receive<'d, C> {
     Pending,
     Segment {
-        bytes: resident::Shared<'d>,
+        bytes: Shared<resident::State<'d>>,
         boundary: Boundary,
         credit: C,
     },
@@ -79,18 +80,20 @@ pub struct Pump<
     R: Recv<'d>,
     P: rules::Policy = rules::RetainRaw,
     A: rules::Push = rules::RejectPush,
+    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
 > {
     recv: &'a mut R,
-    conn: &'a mut conn::Connection<'d, P, A>,
+    conn: &'a mut conn::Connection<'d, P, A, H>,
 }
 
-impl<'a, 'd, R, P, A> Pump<'a, 'd, R, P, A>
+impl<'a, 'd, R, P, A, H> Pump<'a, 'd, R, P, A, H>
 where
     R: Recv<'d>,
     P: rules::Policy,
     A: rules::Push,
+    H: sark_http::field::metadata::block::Initial,
 {
-    pub const fn new(recv: &'a mut R, conn: &'a mut conn::Connection<'d, P, A>) -> Self {
+    pub const fn new(recv: &'a mut R, conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { recv, conn }
     }
 

@@ -1,5 +1,6 @@
 use std::{cell, marker, mem, net, num::NonZero};
 
+use crate::{Error, OriginError, connect};
 use dope::core::driver::{
     route::{Identity, KeyTag},
     schedule::ready::wake::{self, queue},
@@ -8,7 +9,6 @@ use o3::{
     alloc::{self, StrExt as _, array},
     depot::{self, capacity, queue::resident::Fixed},
 };
-use crate::{Error, OriginError, connect};
 use sark_http::uri::{self, target};
 
 use crate::{
@@ -51,8 +51,12 @@ pub struct Key<'r, ID: Identity> {
 }
 
 impl<ID: Identity> Key<'_, ID> {
-    pub(crate) fn index(self) -> Index<ID> { self.entry.index }
-    pub(super) fn address(self) -> net::SocketAddr { self.entry.address }
+    pub(crate) fn index(self) -> Index<ID> {
+        self.entry.index
+    }
+    pub(crate) fn address(self) -> net::SocketAddr {
+        self.entry.address
+    }
 }
 
 impl<'d, ID: Identity> PoolTag<'d, ID> for Index<ID> {
@@ -74,9 +78,12 @@ impl<'d, ID: Identity> PoolTag<'d, ID> for Index<ID> {
         wake: &wake::Waker<'d>,
     ) -> Result<(), queue::Error> {
         // SAFETY: registration admitted this index against this exact queue.
-        queue::Queue::try_keep(unsafe {
-            depot::raw::Proof::<_, capacity::Physical>::new((queue, self.get()))
-        }, entry, wake).map_err(Into::into)
+        queue::Queue::try_keep(
+            unsafe { depot::raw::Proof::<_, capacity::Physical>::new((queue, self.get())) },
+            entry,
+            wake,
+        )
+        .map_err(Into::into)
     }
 }
 
@@ -84,7 +91,10 @@ const _: () = {
     assert!(usize::BITS >= u32::BITS);
     assert!(MAX_AUTHORITY_LEN <= u16::MAX as usize);
     assert!(mem::size_of::<Key<'static, KeyTag<0>>>() == mem::size_of::<&Registered<KeyTag<0>>>());
-    assert!(mem::size_of::<Option<Key<'static, KeyTag<0>>>>() == mem::size_of::<Key<'static, KeyTag<0>>>());
+    assert!(
+        mem::size_of::<Option<Key<'static, KeyTag<0>>>>()
+            == mem::size_of::<Key<'static, KeyTag<0>>>()
+    );
 };
 
 /// Owned authority retaining its admitted host boundary through ASCII normalization.
@@ -184,8 +194,8 @@ enum Probe<'a, ID: Identity> {
 }
 
 pub(crate) struct Registry<ID: Identity> {
-    entries: array::Block<cell::UnsafeCell<mem::MaybeUninit<Registered<ID>>>, NonZero<usize>>,
-    buckets: array::Block<cell::Cell<Option<Index<ID>>>, NonZero<usize>>,
+    entries: array::raw::Block<cell::UnsafeCell<mem::MaybeUninit<Registered<ID>>>, NonZero<usize>>,
+    buckets: array::raw::Block<cell::Cell<Option<Index<ID>>>, NonZero<usize>>,
     base: cell::Cell<Option<Index<ID>>>,
     initialized: cell::Cell<usize>,
 }
@@ -199,12 +209,13 @@ pub enum BuildError {
 impl<ID: Identity> Registry<ID> {
     pub(super) fn try_new(capacity: NonZero<u32>) -> Result<Self, BuildError> {
         let len = NonZero::<usize>::MIN.saturating_add(capacity.get() as usize - 1);
-        let entries = array::Block::try_new(len, ())
+        let entries = array::raw::Block::try_new(len, ())
             .map_err(BuildError::Allocation)?
             .repeat_with(|| cell::UnsafeCell::new(mem::MaybeUninit::uninit()));
-        let count = len.checked_next_power_of_two()
+        let count = len
+            .checked_next_power_of_two()
             .ok_or(BuildError::BucketCapacity { capacity })?;
-        let buckets = array::Block::try_new(count, ())
+        let buckets = array::raw::Block::try_new(count, ())
             .map_err(BuildError::Allocation)?
             .repeat_with(|| cell::Cell::new(None));
         Ok(Self {
@@ -224,18 +235,23 @@ impl<ID: Identity> Registry<ID> {
         let is_base = request.is_base();
         if is_base && let Some(index) = self.base.get() {
             let key = self.key(index);
-            let encoded = requests.encode_for(key.entry.origin.authority(), request, headers, true)
+            let encoded = requests
+                .encode_for(key.entry.origin.authority(), request, headers, true)
                 .map_err(|error| error.generalize().widen())?;
             return Ok((key, encoded));
         }
-        let uri = if is_base { requests.origin() } else { request.origin() };
+        let uri = if is_base {
+            requests.origin()
+        } else {
+            request.origin()
+        };
         let parsed = Origin::parse(uri).map_err(Error::Origin)?;
         let hash = hash(&parsed);
         let (key, encoded) = match self.probe(hash, &parsed) {
             Probe::Found(key) => {
-                let encoded = requests.encode_for(
-                    key.entry.origin.authority(), request, headers, is_base,
-                ).map_err(|error| error.generalize().widen())?;
+                let encoded = requests
+                    .encode_for(key.entry.origin.authority(), request, headers, is_base)
+                    .map_err(|error| error.generalize().widen())?;
                 (key, encoded)
             }
             Probe::Missing(bucket) => {
@@ -243,25 +259,34 @@ impl<ID: Identity> Registry<ID> {
                 let Some(entry) = self.entries.get(index) else {
                     return Err(Error::Origin(OriginError::Capacity));
                 };
-                let origin = parsed.try_own()
-                    .map_err(OriginError::Allocation).map_err(Error::Origin)?;
-                let encoded = requests.encode_for(
-                    origin.authority(), request, headers, is_base,
-                ).map_err(|error| error.generalize().widen())?;
-                let address = origin.address()
-                    .map_err(connect::Error::Resolve).map_err(Error::Connect)?;
+                let origin = parsed
+                    .try_own()
+                    .map_err(OriginError::Allocation)
+                    .map_err(Error::Origin)?;
+                let encoded = requests
+                    .encode_for(origin.authority(), request, headers, is_base)
+                    .map_err(|error| error.generalize().widen())?;
+                let address = origin
+                    .address()
+                    .map_err(connect::Error::Resolve)
+                    .map_err(Error::Connect)?;
                 let index = Index {
                     value: NonZero::<u32>::MIN.saturating_add(index as u32),
                     driver: marker::PhantomData,
                 };
                 // SAFETY: this is the uninitialized end of the same bounded prefix.
-                let entry = unsafe { dynamic::raw::initialize(entry, Registered {
-                    hash,
-                    index,
-                    next: bucket.get(),
-                    origin,
-                    address,
-                }) };
+                let entry = unsafe {
+                    dynamic::raw::initialize(
+                        entry,
+                        Registered {
+                            hash,
+                            index,
+                            next: bucket.get(),
+                            origin,
+                            address,
+                        },
+                    )
+                };
                 bucket.set(Some(index));
                 self.initialized.set(index.get() + 1);
                 (Key { entry }, encoded)

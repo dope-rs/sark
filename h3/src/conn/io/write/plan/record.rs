@@ -1,21 +1,21 @@
+use dope_quic::stream::send::Buffer;
 use dope_quic::{
     conn::stream::resident::Tag,
     wire::{Mark, stream::Id, varint::VarInt},
 };
 use o3::{buffer::hold, depot::capacity};
-use output::WritePayload;
 use sark_core::manifold::stream::Boundary;
 
 use crate::{conn::output, stream};
 
 pub enum Content<'d> {
     Wire {
-        prefix: output::WritePrefix,
+        prefix: crate::frame::Prefix,
         payload: Option<Vec<u8>>,
     },
     Data {
         length: VarInt,
-        payload: WritePayload<'d>,
+        payload: Option<Buffer<'d>>,
     },
 }
 
@@ -38,14 +38,17 @@ impl Content<'_> {
             }
             Self::Data { length, payload } => output::WriteCharge::new(
                 1 + usize::from(length.encoded_len()) + length.get() as usize,
-                payload.resident_len(),
+                payload.as_ref().map_or(0, Buffer::resident),
             ),
         }
     }
 
     pub(in crate::conn) fn retained(&self) -> hold::Charge {
         match self {
-            Self::Data { payload, .. } => payload.retention(),
+            Self::Data { payload, .. } => match payload {
+                Some(payload) => hold::Charge::from(payload),
+                None => hold::Charge::default(),
+            },
             Self::Wire { prefix, payload } => {
                 let prefix = prefix.retention();
                 let body = match payload {
@@ -79,9 +82,9 @@ impl<'d> Write<'d> {
         }
     }
 
-    pub(in crate::conn::io::write) fn single(
+    pub(in crate::conn) fn single(
         target: stream::Target,
-        prefix: output::WritePrefix,
+        prefix: crate::frame::Prefix,
         boundary: Boundary,
     ) -> Self {
         Self::new(
@@ -116,7 +119,7 @@ impl<'d> Write<'d> {
         self.content.charge()
     }
 
-    pub(in crate::conn) fn retained(&self) -> hold::Charge {
+    pub(crate) fn retained(&self) -> hold::Charge {
         self.content.retained()
     }
 
@@ -141,14 +144,11 @@ impl<'d> Write<'d> {
                 )
             }
             Content::Data { length, payload } => {
-                let (resident, segments, second) = if length.get() == 0 {
-                    (0, 0, 0)
-                } else {
-                    let segments = match payload {
-                        WritePayload::Owned(_) => 1,
-                        WritePayload::Retained(source) => source.count().into_raw() as usize,
-                    };
-                    (payload.resident_len(), segments, 1)
+                let (resident, segments, second) = match payload {
+                    Some(payload) if length.get() != 0 => {
+                        (payload.resident(), payload.segments(), 1)
+                    }
+                    Some(_) | None => (0, 0, 0),
                 };
                 (
                     1 + usize::from(length.encoded_len()) + length.get() as usize,
@@ -166,7 +166,7 @@ mod raw {
     use dope_quic::stream::send;
     use o3::{
         buffer::storage::inline,
-        depot::{arena::linked::slots, raw::Proof},
+        depot::{arena::linked, raw::Proof},
         mem::slot,
     };
     use std::{mem::ManuallyDrop, ptr};
@@ -174,7 +174,7 @@ mod raw {
     unsafe fn owned<'d>(
         bytes: &mut Vec<u8>,
         nodes: &mut ManuallyDrop<
-            slots::Reserve<send::Buffer<'d>, slots::Bound<'_, send::Buffer<'d>>>,
+            linked::raw::Reserve<send::Buffer<'d>, linked::raw::Bound<'_, send::Buffer<'d>>>,
         >,
     ) {
         // SAFETY: the original uninitialized source consumes this field once.
@@ -183,7 +183,10 @@ mod raw {
             if bytes.is_empty() {
                 ptr::drop_in_place(bytes);
             } else {
-                slots::Reserve::append(Proof::new(nodes), send::Buffer::Owned(ptr::read(bytes)));
+                linked::raw::Reserve::append(
+                    Proof::new(nodes),
+                    send::Buffer::Owned(ptr::read(bytes)),
+                );
             }
         }
     }
@@ -193,7 +196,7 @@ mod raw {
         /// This original initialized Write owns the exact debited nonempty fields.
         pub(in crate::conn::io::write) unsafe fn publish(
             owner: slot::Occupied<'_, Self>,
-            nodes: slots::Reserve<send::Buffer<'d>, slots::Bound<'_, send::Buffer<'d>>>,
+            nodes: linked::raw::Reserve<send::Buffer<'d>, linked::raw::Bound<'_, send::Buffer<'d>>>,
         ) -> send::Boundary {
             let boundary = match owner.boundary() {
                 Boundary::More => send::Boundary::More,
@@ -208,15 +211,15 @@ mod raw {
                 match &mut *ptr::addr_of_mut!((*value).content) {
                     Content::Wire { prefix, payload } => {
                         match prefix {
-                            output::WritePrefix::Inline(bytes) => {
+                            crate::frame::Prefix::Inline(bytes) => {
                                 if !bytes.is_empty() {
-                                    slots::Reserve::append(
+                                    linked::raw::Reserve::append(
                                         Proof::new(&mut nodes),
                                         send::Buffer::Inline(ptr::read(bytes)),
                                     );
                                 }
                             }
-                            output::WritePrefix::Owned(bytes) => owned(bytes, &mut nodes),
+                            crate::frame::Prefix::Owned(bytes) => owned(bytes, &mut nodes),
                         }
                         if let Some(bytes) = payload {
                             owned(bytes, &mut nodes);
@@ -228,21 +231,18 @@ mod raw {
                         let fill = inline::Fill::new(&mut prefix);
                         let (fill, _) = fill.write::<1, 23>(b"\0".into());
                         let (_, _) = fill.write::<8, 15>((&packed).into());
-                        slots::Reserve::append(
+                        linked::raw::Reserve::append(
                             Proof::new(&mut nodes),
                             send::Buffer::Inline(prefix),
                         );
-                        match payload {
-                            WritePayload::Owned(bytes) => owned(bytes, &mut nodes),
-                            WritePayload::Retained(source) => {
-                                if length.get() == 0 {
-                                    ptr::drop_in_place(source);
-                                } else {
-                                    slots::Reserve::append(
-                                        Proof::new(&mut nodes),
-                                        send::Buffer::Retained(ptr::read(source)),
-                                    );
-                                }
+                        if let Some(payload) = payload {
+                            if length.get() == 0 {
+                                ptr::drop_in_place(payload);
+                            } else {
+                                linked::raw::Reserve::append(
+                                    Proof::new(&mut nodes),
+                                    ptr::read(payload),
+                                );
                             }
                         }
                     }

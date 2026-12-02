@@ -1,5 +1,9 @@
 use std::{convert::Infallible, mem, ptr::NonNull};
 
+use crate::{
+    capacity as client_capacity, conn,
+    conn::{Cause, Error},
+};
 use dope::core::Errno;
 use dope::core::driver::schedule::app;
 use dope::manifold::client::close;
@@ -10,15 +14,14 @@ use dope_fiber::reply::{self, usage::Footprint};
 use o3::{
     alloc,
     base::cell::region,
-    depot::{arena::pool::{self, shared}, capacity},
+    depot::{
+        arena::pool::{self, shared},
+        capacity,
+    },
     mem::raw::Owner,
 };
-use crate::{capacity as client_capacity, conn, conn::{Cause, Error}};
 
-use crate::{
-    config,
-    exchange::net,
-};
+use crate::{config, exchange::net};
 
 pub(crate) mod raw;
 
@@ -28,7 +31,7 @@ pub struct Never;
 pub enum Retain {}
 
 #[doc(hidden)]
-pub type Stored<E> = Owner<pool::Counted<E>>;
+pub type Stored<E> = Owner<pool::raw::Counted<E>>;
 
 #[doc(hidden)]
 pub trait Class: config::Guard {
@@ -43,7 +46,8 @@ impl Class for Never {
 
 impl Class for Retain {
     fn capacity(live: usize, retained: usize) -> Result<capacity::Count, config::Error> {
-        let total = live.checked_add(retained)
+        let total = live
+            .checked_add(retained)
             .ok_or(config::Error::FailureReports { live, retained })?;
         capacity::Count::try_from(total).map_err(config::Error::FailureReportCapacity)
     }
@@ -72,7 +76,11 @@ pub enum Failure<E> {
 
 fn native<D>(receive: Option<Errno>, transmit: Option<Transmit>) -> Option<Error<D>> {
     match transmit {
-        Some(error) => Some(Error::Transmit { error, receive, wire: None }),
+        Some(error) => Some(Error::Transmit {
+            error,
+            receive,
+            wire: None,
+        }),
         None => receive.map(Error::receive),
     }
 }
@@ -80,7 +88,9 @@ fn native<D>(receive: Option<Errno>, transmit: Option<Transmit>) -> Option<Error
 #[doc(hidden)]
 pub trait Policy<E>: config::Guard {
     type Stored: conn::Detail;
-    type Detail<'a>: conn::Detail + 'a where E: 'a;
+    type Detail<'a>: conn::Detail + 'a
+    where
+        E: 'a;
     type Pool;
     type State<'d>;
 
@@ -105,19 +115,18 @@ pub trait Policy<E>: config::Guard {
     fn retire<'d, D: Footprint, C, K>(
         state: &Self::State<'d>,
         token: &mut region::Token<region::Identity<'d>>,
-        lane: reply::Lane<'_, 'd, D, C, K>,
+        lane: reply::Lane<'_, 'd, D, D::Amount, C, K>,
         work: app::Work<'_, 'd>,
         reason: close::Reason,
     ) -> reply::Progress
     where
         C: for<'a> From<&'a Error<Self::Stored>> + for<'a> From<&'a client_capacity::Error>;
-    fn clear<'d>(
-        state: &Self::State<'d>,
-        token: &mut region::Token<region::Identity<'d>>,
-    );
+    fn clear<'d>(state: &Self::State<'d>, token: &mut region::Token<region::Identity<'d>>);
     /// # Safety
     /// The original pool owns this edge and remains alive throughout 'a.
-    unsafe fn scoped<'a>(value: Self::Stored) -> Self::Detail<'a> where E: 'a;
+    unsafe fn scoped<'a>(value: Self::Stored) -> Self::Detail<'a>
+    where
+        E: 'a;
 }
 
 trait Impossible {
@@ -125,18 +134,22 @@ trait Impossible {
 }
 
 impl Impossible for Infallible {
-    fn eliminate<T>(self) -> T { match self {} }
+    fn eliminate<T>(self) -> T {
+        match self {}
+    }
 }
 
 impl<'d, W: wire::Spec<TerminalFailure = failure::Never> + 'd> Impossible
     for terminal::Error<'d, W>
 {
-    fn eliminate<T>(self) -> T { match *self.causes().0 {} }
+    fn eliminate<T>(self) -> T {
+        match *self.causes().0 {}
+    }
 }
 
 fn retire<'d, D: Footprint, E: conn::Detail, C, K>(
     cause: Option<&Error<E>>,
-    lane: reply::Lane<'_, 'd, D, C, K>,
+    lane: reply::Lane<'_, 'd, D, D::Amount, C, K>,
     work: app::Work<'_, 'd>,
     token: &mut region::Token<region::Identity<'d>>,
     reason: close::Reason,
@@ -155,12 +168,16 @@ where
 
 impl<E: Impossible> Policy<E> for Never {
     type Stored = Infallible;
-    type Detail<'a> = Infallible where E: 'a;
+    type Detail<'a>
+        = Infallible
+    where
+        E: 'a;
     type Pool = Self;
-    type State<'d> =
-        region::Value<region::Identity<'d>, (Option<Errno>, Option<Transmit>)>;
+    type State<'d> = region::Value<region::Identity<'d>, (Option<Errno>, Option<Transmit>)>;
 
-    fn try_pool(_: capacity::Count) -> Result<Self::Pool, alloc::Error> { Ok(Self) }
+    fn try_pool(_: capacity::Count) -> Result<Self::Pool, alloc::Error> {
+        Ok(Self)
+    }
 
     fn vacant<'d>(token: &region::Token<region::Identity<'d>>) -> Self::State<'d> {
         token.bind((None, None))
@@ -196,15 +213,19 @@ impl<E: Impossible> Policy<E> for Never {
         let (receive, transmit) = token.borrow_mut(state);
         match cause {
             Failure::Wire(cause) => cause.eliminate(),
-            Failure::Receive(errno) => { receive.get_or_insert(errno); }
-            Failure::Transmit(failure) => { transmit.get_or_insert(failure); }
+            Failure::Receive(errno) => {
+                receive.get_or_insert(errno);
+            }
+            Failure::Transmit(failure) => {
+                transmit.get_or_insert(failure);
+            }
         }
     }
 
     fn retire<'d, D: Footprint, C, K>(
         state: &Self::State<'d>,
         token: &mut region::Token<region::Identity<'d>>,
-        lane: reply::Lane<'_, 'd, D, C, K>,
+        lane: reply::Lane<'_, 'd, D, D::Amount, C, K>,
         work: app::Work<'_, 'd>,
         reason: close::Reason,
     ) -> reply::Progress
@@ -220,14 +241,14 @@ impl<E: Impossible> Policy<E> for Never {
         progress
     }
 
-    fn clear<'d>(
-        state: &Self::State<'d>,
-        token: &mut region::Token<region::Identity<'d>>,
-    ) {
+    fn clear<'d>(state: &Self::State<'d>, token: &mut region::Token<region::Identity<'d>>) {
         *token.borrow_mut(state) = (None, None);
     }
 
-    unsafe fn scoped<'a>(value: Self::Stored) -> Self::Detail<'a> where E: 'a {
+    unsafe fn scoped<'a>(value: Self::Stored) -> Self::Detail<'a>
+    where
+        E: 'a,
+    {
         match value {}
     }
 }
@@ -235,7 +256,7 @@ impl<E: Impossible> Policy<E> for Never {
 enum Record<E> {
     Vacant,
     Armed {
-        slot: NonNull<pool::Entry<shared::Resident<E>>>,
+        slot: NonNull<pool::raw::Entry<shared::Resident<E>>>,
         receive: Option<Errno>,
         transmit: Option<Transmit>,
     },
@@ -253,12 +274,15 @@ impl<E> Drop for State<'_, E> {
 
 impl<E> Policy<E> for Retain {
     type Stored = Stored<E>;
-    type Detail<'a> = Cause<'a, E> where E: 'a;
-    type Pool = shared::Store<E>;
+    type Detail<'a>
+        = Cause<'a, E>
+    where
+        E: 'a;
+    type Pool = pool::recycle::Store<shared::Resident<E>>;
     type State<'d> = State<'d, E>;
 
     fn try_pool(capacity: capacity::Count) -> Result<Self::Pool, alloc::Error> {
-        shared::Store::try_new(capacity)
+        pool::recycle::Store::try_new(capacity)
     }
 
     fn vacant<'d>(token: &region::Token<region::Identity<'d>>) -> Self::State<'d> {
@@ -298,7 +322,11 @@ impl<E> Policy<E> for Retain {
         let report = token.borrow_mut(&state.0);
         match mem::replace(report, Record::Vacant) {
             Record::Vacant => Disarm::Vacant,
-            Record::Armed { slot, receive, transmit } => {
+            Record::Armed {
+                slot,
+                receive,
+                transmit,
+            } => {
                 raw::release_slot(slot);
                 match native(receive, transmit) {
                     Some(error) => {
@@ -325,15 +353,44 @@ impl<E> Policy<E> for Retain {
             (Record::Vacant, Failure::Wire(_)) => Record::Vacant,
             (Record::Vacant, Failure::Receive(errno)) => Record::Detailed(Error::receive(errno)),
             (Record::Vacant, Failure::Transmit(error)) => Record::Detailed(Error::transmit(error)),
-            (Record::Armed { slot, mut receive, transmit }, Failure::Receive(errno)) => {
+            (
+                Record::Armed {
+                    slot,
+                    mut receive,
+                    transmit,
+                },
+                Failure::Receive(errno),
+            ) => {
                 receive.get_or_insert(errno);
-                Record::Armed { slot, receive, transmit }
+                Record::Armed {
+                    slot,
+                    receive,
+                    transmit,
+                }
             }
-            (Record::Armed { slot, receive, mut transmit }, Failure::Transmit(error)) => {
+            (
+                Record::Armed {
+                    slot,
+                    receive,
+                    mut transmit,
+                },
+                Failure::Transmit(error),
+            ) => {
                 transmit.get_or_insert(error);
-                Record::Armed { slot, receive, transmit }
+                Record::Armed {
+                    slot,
+                    receive,
+                    transmit,
+                }
             }
-            (Record::Armed { slot, receive, transmit }, Failure::Wire(cause)) => {
+            (
+                Record::Armed {
+                    slot,
+                    receive,
+                    transmit,
+                },
+                Failure::Wire(cause),
+            ) => {
                 let cause = raw::commit(slot, cause);
                 let error = match receive {
                     Some(errno) => Error::wire_receive(cause, errno),
@@ -345,10 +402,12 @@ impl<E> Policy<E> for Retain {
                 };
                 Record::Detailed(error)
             }
-            (Record::Detailed(error), Failure::Receive(errno)) =>
-                Record::Detailed(error.with_receive(errno)),
-            (Record::Detailed(error), Failure::Transmit(transmit)) =>
-                Record::Detailed(error.with_transmit(transmit)),
+            (Record::Detailed(error), Failure::Receive(errno)) => {
+                Record::Detailed(error.with_receive(errno))
+            }
+            (Record::Detailed(error), Failure::Transmit(transmit)) => {
+                Record::Detailed(error.with_transmit(transmit))
+            }
             (detailed @ Record::Detailed(_), Failure::Wire(_)) => detailed,
         };
     }
@@ -356,7 +415,7 @@ impl<E> Policy<E> for Retain {
     fn retire<'d, D: Footprint, C, K>(
         state: &Self::State<'d>,
         token: &mut region::Token<region::Identity<'d>>,
-        lane: reply::Lane<'_, 'd, D, C, K>,
+        lane: reply::Lane<'_, 'd, D, D::Amount, C, K>,
         work: app::Work<'_, 'd>,
         reason: close::Reason,
     ) -> reply::Progress
@@ -365,9 +424,18 @@ impl<E> Policy<E> for Retain {
     {
         let record = mem::replace(token.borrow_mut(&state.0), Record::Vacant);
         let progress = match &record {
-            Record::Detailed(error) => retire::<D, Self::Stored, C, K>(Some(error), lane, work, token, reason),
-            Record::Armed { receive, transmit, .. } =>
-                retire::<D, Self::Stored, C, K>(native::<Self::Stored>(*receive, *transmit).as_ref(), lane, work, token, reason),
+            Record::Detailed(error) => {
+                retire::<D, Self::Stored, C, K>(Some(error), lane, work, token, reason)
+            }
+            Record::Armed {
+                receive, transmit, ..
+            } => retire::<D, Self::Stored, C, K>(
+                native::<Self::Stored>(*receive, *transmit).as_ref(),
+                lane,
+                work,
+                token,
+                reason,
+            ),
             Record::Vacant => retire::<D, Self::Stored, C, K>(None, lane, work, token, reason),
         };
         if matches!(progress, reply::Progress::Pending(_)) {
@@ -378,14 +446,14 @@ impl<E> Policy<E> for Retain {
         progress
     }
 
-    fn clear<'d>(
-        state: &Self::State<'d>,
-        token: &mut region::Token<region::Identity<'d>>,
-    ) {
+    fn clear<'d>(state: &Self::State<'d>, token: &mut region::Token<region::Identity<'d>>) {
         raw::release(mem::replace(token.borrow_mut(&state.0), Record::Vacant));
     }
 
-    unsafe fn scoped<'a>(value: Self::Stored) -> Self::Detail<'a> where E: 'a {
+    unsafe fn scoped<'a>(value: Self::Stored) -> Self::Detail<'a>
+    where
+        E: 'a,
+    {
         unsafe { raw::scoped(value) }
     }
 }

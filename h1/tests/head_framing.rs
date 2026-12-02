@@ -34,34 +34,35 @@ fn setters_and_owner() {
         &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
         &input, line.version(),
     ).ok().flatten().is_none());
-    let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+    let source = <Wire as Storage<Request, line::Parts>>::capture(
         &line, NonZero::new(input.len()).expect("nonempty line"),
     ).expect("owned fields");
+    let mut header = head::captured(source, cursor, admission, canonical, flags);
     let values = SETS.take();
     assert_eq!(values.as_slice(), [b"once"]);
     SETS.set(values);
     input.fill(b'!');
     for byte in b"fragmented" {
-        assert!(head::resume::<Request, head::Admission, false>(
-            &mut source, &mut cursor, &mut raw, &mut admission, &mut canonical, &mut flags,
-            slice::from_ref(byte),
+        let base = header.cursor.next();
+        assert!(<Wire as Storage<Request, line::Parts>>::resume::<head::Admission, false>(
+            &mut header, slice::from_ref(byte), base,
         ).ok().flatten().is_none());
     }
-    let end = head::resume::<Request, head::Admission, false>(
-        &mut source, &mut cursor, &mut raw, &mut admission, &mut canonical, &mut flags,
-        b"\r\n\r\n",
+    let base = header.cursor.next();
+    let end = <Wire as Storage<Request, line::Parts>>::resume::<head::Admission, false>(
+        &mut header, b"\r\n\r\n", base,
     ).ok().flatten().expect("head end");
-    assert_eq!(end.wire_len().get() as usize, source.as_ref().len());
-    let body = canonical.admit_target(
-        source.request().plan(), source.request().version(), target::Policy::Require,
+    assert_eq!(end.wire_len().get() as usize, header.source.as_ref().len());
+    let body = header.canonical.admit_target(
+        header.source.request().plan(), header.source.request().version(), target::Policy::Require,
     ).expect("target").body();
-    let admitted = admission.finish((), &canonical, body).expect("admitted fields");
+    let admitted = header.admission.finish((), &header.canonical, body).expect("admitted fields");
     assert_eq!((admitted.fields, admitted.finishes), (3, 1));
     assert_eq!(
-        admitted.other.expect("field span").get(source.as_ref()),
+        admitted.other.expect("field span").get(header.source.as_ref()),
         Some(b"fragmented".as_slice()),
     );
-    assert!(source.as_ref().starts_with(
+    assert!(header.source.as_ref().starts_with(
         b"GET / HTTP/1.1\r\nHost: local\r\nX-Count: once\r\n",
     ));
     assert_eq!(SETS.take().as_slice(), [b"once"]);
@@ -81,12 +82,13 @@ fn captured_list_members() {
             &wire[..split], line.version(),
         ).ok().expect("fields");
         if result.is_none() {
-            let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+            let source = <Wire as Storage<Request, line::Parts>>::capture(
                 &line, NonZero::new(split).expect("nonempty prefix"),
             ).expect("owned prefix");
-            assert!(head::resume::<Request, (), false>(
-                &mut source, &mut cursor, &mut raw, &mut admission,
-                &mut canonical, &mut flags, &wire[split..],
+            let mut header = head::captured(source, cursor, admission, canonical, flags);
+            let base = header.cursor.next();
+            assert!(<Wire as Storage<Request, line::Parts>>::resume::<(), false>(
+                &mut header, &wire[split..], base,
             ).ok().flatten().is_some());
         }
         assert_eq!(SETS.take().as_slice(), [b",gzip,"]);
@@ -105,13 +107,14 @@ fn bad_field_rejects() {
         &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
         bytes, line.version(),
     ).ok().flatten().is_none());
-    let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+    let source = <Wire as Storage<Request, line::Parts>>::capture(
         &line, NonZero::new(bytes.len()).expect("nonempty prefix"),
     ).expect("owned prefix");
+    let mut header = head::captured(source, cursor, admission, canonical, flags);
+    let base = header.cursor.next();
     assert!(matches!(
-        head::resume::<Request, (), false>(
-            &mut source, &mut cursor, &mut raw, &mut admission,
-            &mut canonical, &mut flags, b"invalid\r\n",
+        <Wire as Storage<Request, line::Parts>>::resume::<(), false>(
+            &mut header, b"invalid\r\n", base,
         ),
         Err(Error::Field { cause: ContentLength(IntError::InvalidByte), .. })
     ));
@@ -145,13 +148,17 @@ fn upgrade_errors_follow_canonical_field_admission() {
             );
             let result = match result {
                 Ok(None) => {
-                    let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+                    let source = <Wire as Storage<Request, line::Parts>>::capture(
                         &line, NonZero::new(split).expect("nonempty prefix"),
                     ).expect("owned prefix");
-                    head::resume::<Request, Upgrade, false>(
-                        &mut source, &mut cursor, &mut raw, &mut admission,
-                        &mut canonical, &mut flags, &wire[split..],
-                    )
+                    let mut header = head::captured(source, cursor, admission, canonical, flags);
+                    let base = header.cursor.next();
+                    let result = <Wire as Storage<Request, line::Parts>>::resume::<Upgrade, false>(
+                        &mut header, &wire[split..], base,
+                    );
+                    admission = header.admission;
+                    canonical = header.canonical;
+                    result
                 }
                 result => result,
             };
@@ -196,13 +203,15 @@ fn transfer_coding_admission() {
                 &wire[..split], line.version(),
             ).ok().expect("valid coding");
             if result.is_none() {
-                let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+                let source = <Wire as Storage<Request, line::Parts>>::capture(
                     &line, NonZero::new(split).expect("nonempty prefix"),
                 ).expect("owned prefix");
-                assert!(head::resume::<Request, (), false>(
-                    &mut source, &mut cursor, &mut raw, &mut admission,
-                    &mut canonical, &mut flags, &wire[split..],
+                let mut header = head::captured(source, cursor, admission, canonical, flags);
+                let base = header.cursor.next();
+                assert!(<Wire as Storage<Request, line::Parts>>::resume::<(), false>(
+                    &mut header, &wire[split..], base,
                 ).ok().flatten().is_some());
+                canonical = header.canonical;
             }
             assert_eq!(!canonical.message.has_other_transfer_coding(), supported);
         }
@@ -223,14 +232,15 @@ fn http10_ignores_upgrade() {
             &wire[..split], line.version(),
         ).ok().expect("HTTP/1.0 fields");
         if result.is_none() {
-            let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+            let source = <Wire as Storage<Request, line::Parts>>::capture(
                 &line, NonZero::new(split).expect("nonempty prefix"),
             ).expect("owned prefix");
-            assert!(head::resume::<Request, (), false>(
-                &mut source, &mut cursor, &mut raw, &mut admission,
-                &mut canonical, &mut flags, &wire[split..],
+            let mut header = head::captured(source, cursor, admission, canonical, flags);
+            let base = header.cursor.next();
+            assert!(<Wire as Storage<Request, line::Parts>>::resume::<(), false>(
+                &mut header, &wire[split..], base,
             ).ok().flatten().is_some());
-            assert_eq!(source.request().version(), Version::Ten);
+            assert_eq!(header.source.request().version(), Version::Ten);
         }
         assert_eq!(SETS.take().as_slice(), [b"web socket"]);
     }
@@ -244,13 +254,14 @@ fn http10_ignores_upgrade() {
         &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
         bytes, line.version(),
     ).ok().flatten().is_none());
-    let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+    let source = <Wire as Storage<Request, line::Parts>>::capture(
         &line, NonZero::new(bytes.len()).expect("nonempty prefix"),
     ).expect("owned prefix");
+    let mut header = head::captured(source, cursor, admission, canonical, flags);
+    let base = header.cursor.next();
     assert!(matches!(
-        head::resume::<Request, (), false>(
-            &mut source, &mut cursor, &mut raw, &mut admission,
-            &mut canonical, &mut flags, b"\0socket\r\n\r\n",
+        <Wire as Storage<Request, line::Parts>>::resume::<(), false>(
+            &mut header, b"\0socket\r\n\r\n", base,
         ),
         Err(Error::Syntax(syntax::Error::Value { actual: 0, .. }))
     ));
@@ -274,12 +285,13 @@ fn whole_and_split() {
                 );
                 let result = match result {
                     Ok(None) => {
-                        let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+                        let source = <Wire as Storage<Request, line::Parts>>::capture(
                             &line, NonZero::new(split).expect("nonempty prefix"),
                         ).expect("owned prefix");
-                        head::resume::<Request, (), false>(
-                            &mut source, &mut cursor, &mut raw, &mut admission,
-                            &mut canonical, &mut flags, &bytes[split..],
+                        let mut header = head::captured(source, cursor, admission, canonical, flags);
+                        let base = header.cursor.next();
+                        <Wire as Storage<Request, line::Parts>>::resume::<(), false>(
+                            &mut header, &bytes[split..], base,
                         )
                     }
                     result => result,
@@ -313,14 +325,15 @@ fn split_head_excludes_following_bytes() {
             &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
             first, line.version(),
         ).ok().flatten().is_none());
-        let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+        let source = <Wire as Storage<Request, line::Parts>>::capture(
             &line, NonZero::new(first.len()).expect("nonempty prefix"),
         ).expect("owned prefix");
-        assert!(head::resume::<Request, (), false>(
-            &mut source, &mut cursor, &mut raw, &mut admission,
-            &mut canonical, &mut flags, next,
+        let mut header = head::captured(source, cursor, admission, canonical, flags);
+        let base = header.cursor.next();
+        assert!(<Wire as Storage<Request, line::Parts>>::resume::<(), false>(
+            &mut header, next, base,
         ).ok().flatten().is_some());
-        assert_eq!(source.as_ref(), OWNED_HEAD);
+        assert_eq!(header.source.as_ref(), OWNED_HEAD);
         assert_eq!(SETS.take().as_slice(), [b"once"]);
     }
 }
@@ -340,22 +353,22 @@ fn split_header_storage_precedes_fields() {
             &mut raw, &mut admission, &mut canonical, &mut flags, &mut cursor,
             bytes, line.version(),
         ).ok().flatten().is_none());
-        let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+        let source = <Wire as Storage<Request, line::Parts>>::capture(
             &line, NonZero::new(bytes.len()).expect("nonempty prefix"),
         ).expect("owned prefix");
+        let mut header = head::captured(source, cursor, admission, canonical, flags);
+        let base = header.cursor.next();
         if fail {
             suffix[2] = b' ';
-            let outcome = Tracker::fail_after(0, || head::resume::<Request, (), false>(
-                &mut source, &mut cursor, &mut raw, &mut admission,
-                &mut canonical, &mut flags, &suffix,
+            let outcome = Tracker::fail_after(0, || <Wire as Storage<Request, line::Parts>>::resume::<(), false>(
+                &mut header, &suffix, base,
             ));
             assert!(matches!(outcome, Err(Error::Storage(
                 o3::buffer::storage::AllocError::Exhausted(_)
             ))));
         } else {
-            let (outcome, growth) = Tracker::count(|| head::resume::<Request, (), false>(
-                &mut source, &mut cursor, &mut raw, &mut admission,
-                &mut canonical, &mut flags, &suffix,
+            let (outcome, growth) = Tracker::count(|| <Wire as Storage<Request, line::Parts>>::resume::<(), false>(
+                &mut header, &suffix, base,
             ));
             assert!(matches!(outcome, Ok(Some(_))));
             assert_eq!(growth, 1);
@@ -401,17 +414,20 @@ fn route_bound_precedes_retention() {
             assert_eq!(allocations, 0);
             let result = match result {
                 Ok(None) => {
-                    let mut source = <Wire as Storage<Request, line::Parts>>::capture(
+                    let source = <Wire as Storage<Request, line::Parts>>::capture(
                         &line, NonZero::new(split).expect("nonempty prefix"),
                     ).expect("owned prefix");
+                    let mut header = head::captured(source, cursor, admission, canonical, flags);
+                    let base = header.cursor.next();
                     let measurement = Tracker::begin();
-                    let result = head::resume::<Request, head::Admission, false>(
-                        &mut source, &mut cursor, &mut raw, &mut admission,
-                        &mut canonical, &mut flags, &wire[split..],
+                    let result = <Wire as Storage<Request, line::Parts>>::resume::<head::Admission, false>(
+                        &mut header, &wire[split..], base,
                     );
                     let allocation = measurement.finish();
+                    admission = header.admission;
+                    canonical = header.canonical;
                     if extra == 0 {
-                        assert_eq!(source.as_ref(), &wire[..LIMIT]);
+                        assert_eq!(header.source.as_ref(), &wire[..LIMIT]);
                     } else {
                         assert!(allocation.allocated_bytes < 2 * LIMIT + 256, "{allocation:?}");
                     }

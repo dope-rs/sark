@@ -27,15 +27,19 @@ impl Authority {
 }
 
 impl field::Source for Authority {
-    fn emit<'field>(&'field self, sink: &mut impl field::Sink<'field>) {
+    fn emit<'field, Out: field::Sink<'field>>(
+        &'field self,
+        mut sink: Out,
+    ) -> Result<Out, Out::Error> {
         for entry in [
             literal!(entry(b":method", b"GET")),
             literal!(entry(b":scheme", b"https")),
             literal!(entry(b":path", b"/asset")),
             literal!(entry(b":authority", b"example.test")),
         ] {
-            sink.entry(entry);
+            sink = sink.entry(entry)?;
         }
+        Ok(sink)
     }
 }
 

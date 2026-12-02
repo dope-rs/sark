@@ -2,11 +2,7 @@ use common::{
     hpack::Fields,
     protocol::{self, rules::Request, session::Frame},
 };
-use sark_h2::{
-    ServerRole,
-    conn::event::Event,
-    stream::Id,
-};
+use sark_h2::{ServerRole, conn::event::Event, stream::Id};
 pub mod common;
 
 use sark_core::manifold::stream::Boundary;
@@ -42,7 +38,7 @@ fn continues_after_failure() {
         .expect("valid request HEADERS frame fits ingress");
     let ev = conn.ingress().poll_event().expect("good Headers");
     let id = match ev {
-        Event::Headers { stream_id: id, .. } => Some(id),
+        Event::Head { stream_id: id, .. } => Some(id),
         _ => None,
     }
     .expect("good request must emit Headers");
@@ -91,7 +87,7 @@ fn keeps_dynamic_updates() {
         .poll_event()
         .expect("dynamic-table request must emit Headers")
     {
-        Event::Headers {
+        Event::Head {
             stream_id: id,
             head,
             ..

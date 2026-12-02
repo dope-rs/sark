@@ -8,7 +8,7 @@ use sark_http::field::metadata::{
     strings,
 };
 
-use crate::{frame, qpack::decoder::Error, sources};
+use crate::{qpack::decoder::Error, sources};
 
 mod sink;
 
@@ -18,7 +18,7 @@ enum LiteralBytes<'a, S: sources::Source + ?Sized + 'a> {
     Cursor(sources::Span<'a, S::Chunks<'a>>),
 }
 
-pub(super) struct Literal<'a, S: sources::Source + ?Sized + 'a = [u8]> {
+pub(crate) struct Literal<'a, S: sources::Source + ?Sized + 'a = [u8]> {
     bytes: LiteralBytes<'a, S>,
     encoding: strings::Encoding,
 }
@@ -78,25 +78,24 @@ impl<'a> Raw<'a> {
         }
     }
 
-    pub(super) fn encode<const BITS: u8>(self, prefix: u8, out: &mut frame::Writer<'_>)
+    pub(super) fn encode<const BITS: u8, W: write::Sink>(
+        self,
+        prefix: u8,
+        out: &mut W,
+    ) -> Result<(), W::Error>
     where
         integer::PrefixedInt<BITS>: Prefix,
     {
         let length = integer::PrefixedInt::<BITS>::new(self.encoded_len() as u64);
         match self {
             Self::Huffman(measured) => {
-                length.encode(
-                    prefix | <integer::PrefixedInt<BITS> as Prefix>::HUFFMAN_BIT,
-                    out,
-                );
-                match measured.try_encode(out) {
-                    Ok(()) => {}
-                    Err(never) => match never {},
-                }
+                let prefix = prefix | <integer::PrefixedInt<BITS> as Prefix>::HUFFMAN_BIT;
+                length.try_encode(prefix, out)?;
+                measured.try_encode(out)
             }
             Self::Plain(bytes) => {
-                length.encode(prefix, out);
-                out.extend([bytes]);
+                length.try_encode(prefix, out)?;
+                out.write_slice(bytes)
             }
         }
     }
@@ -280,7 +279,7 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
     }
 }
 
-pub(super) trait Prefix: integer::Width {
+pub(crate) trait Prefix: integer::Width {
     const HUFFMAN_BIT: u8;
 }
 

@@ -3,7 +3,7 @@ use dope_quic::wire::stream::Id;
 use dope_test::alloc::Tracker;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
-    conn::{self, Connection, event::Role, io::Send, output::WritePayload},
+    conn::{self, Connection, event::io::Send, output::Content},
     frame::ErrorCode,
     qpack::{
         decoder,
@@ -11,6 +11,7 @@ use sark_h3::{
     },
 };
 use sark_http::field::literal;
+use sark_http::field::metadata::block;
 
 use crate::common::field::entry;
 pub mod common;
@@ -235,7 +236,7 @@ fn large_delta_adds_owner() {
 fn field_paths_are_packed() {
     let large = vec![b'x'; 64 * 1024];
     let mut sender =
-        Connection::with_role(Role::Server).expect("fixed QPACK test contract must hold");
+        Connection::<_, _, block::Plan>::new().expect("fixed QPACK test contract must hold");
     Send::new(&mut sender)
         .headers(
             Id::ZERO,
@@ -262,7 +263,7 @@ fn field_paths_are_packed() {
     );
     assert!(matches!(
         sender.events().poll_write(),
-        Ok(Some(write)) if matches!(write.payload, Some(WritePayload::Owned(_)))
+        Ok(Some(write)) if matches!(write.content, Content::Wire { payload: Some(_), .. })
     ));
     let (_, (allocs, _)) = Tracker::usage(|| {
         assert!(
@@ -472,7 +473,7 @@ fn retains_literal_heads() {
             (b"alpha".as_slice(), b"bravo".as_slice()),
             (b"charlie".as_slice(), b"delta".as_slice()),
         ];
-        let mut conn = Connection::with_role(Role::Server).expect("request connection");
+        let mut conn = Connection::<_, _, block::Plan>::new().expect("request connection");
         let mut encoder = Encoder::new();
         encoder.set_encoding(encoding);
         let mut retained = Vec::new();
@@ -581,16 +582,13 @@ fn split_literal_capacity() {
         .expect("literal value")
         + 5;
     for (limit, written, additional, maximum) in [(38, 3, 4, 6), (48, 5, 5, 9)] {
-        let mut conn = Connection::with_config(
-            Role::Server,
-            Config {
-                ingress: Ingress {
-                    field_section_bytes: limit,
-                    ..Ingress::default()
-                },
-                ..Config::default()
+        let mut conn = Connection::<_, _, block::Plan>::with_config(Config {
+            ingress: Ingress {
+                field_section_bytes: limit,
+                ..Ingress::default()
             },
-        )
+            ..Config::default()
+        })
         .expect("bounded connection");
         for bytes in [&wire[..name], &wire[name..value]] {
             Receive::new(&mut conn)

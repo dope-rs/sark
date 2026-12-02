@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use sark_http::field::metadata::block;
 
 use sark_h3::conn::Error;
 use sark_http::field::literal;
@@ -17,7 +18,7 @@ use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection,
-        event::{Event, Role},
+        event::Event,
         io::Receive,
         options::{Config, Decode, Qpack},
     },
@@ -161,7 +162,11 @@ fn cancel_reuses_slot() {
     );
 
     let mut stale = Vec::new();
-    assert!(Instruction::StreamCancellation { stream_id: 0 }.try_encode(&mut stale).is_ok());
+    assert!(
+        Instruction::StreamCancellation { stream_id: 0 }
+            .try_encode(&mut stale)
+            .is_ok()
+    );
     assert_eq!(
         encoder.ingest(&stale),
         Ok(stale.len()),
@@ -171,7 +176,7 @@ fn cancel_reuses_slot() {
 
 #[test]
 fn cancel_after_request_fin_is_delivered() {
-    let mut conn = Connection::with_role(Role::Server).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     let request = Authority.try_headers().expect("request HEADERS");
     Receive::new(&mut conn)
         .borrowed(Id::ZERO, &request, Boundary::End)
@@ -179,7 +184,11 @@ fn cancel_after_request_fin_is_delivered() {
     while next_event(&mut conn).expect("request").is_some() {}
 
     let mut feedback = vec![STREAM_TYPE_QPACK_DECODER.get() as u8];
-    assert!(Instruction::StreamCancellation { stream_id: 0 }.try_encode(&mut feedback).is_ok());
+    assert!(
+        Instruction::StreamCancellation { stream_id: 0 }
+            .try_encode(&mut feedback)
+            .is_ok()
+    );
     Receive::new(&mut conn)
         .borrowed(
             Id::new(2).expect("decoder stream"),
@@ -253,19 +262,16 @@ fn reject_rolls_back() {
 
 #[test]
 fn error_preserves_budget() {
-    let mut receiver = Connection::with_config(
-        Role::Server,
-        Config {
-            qpack: Qpack {
-                decoder: Decode {
-                    table_bytes: 128,
-                    ..Decode::default()
-                },
-                ..Qpack::default()
+    let mut receiver = Connection::<_, _, block::Plan>::with_config(Config {
+        qpack: Qpack {
+            decoder: Decode {
+                table_bytes: 128,
+                ..Decode::default()
             },
-            ..Config::default()
+            ..Qpack::default()
         },
-    )
+        ..Config::default()
+    })
     .expect("fixed QPACK test contract must hold");
     let mut input = Vec::new();
     STREAM_TYPE_QPACK_ENCODER

@@ -9,50 +9,61 @@ use crate::server::{
     runtime::app::Fault,
     state::Transitions,
     task::{
-        Application, Book, Build,
-        app::{
-            turn::{Outcome, Turn},
-        },
-        service, works,
+        Build, Requests, TaskCases, Worker,
+        app::turn::{Outcome, Turn},
+        works,
     },
 };
 
-pub trait Schedule<'d, ID: Identity + 'd, R: Application<'d, ID>>: Default
-{
-    fn admit<Q, W, A, P>(
+pub trait Schedule<'d, ID: Identity + 'd, R: Worker<'d, ID>>: Default {
+    fn admit<Q, W, A, P, G>(
         graph: &mut Self,
-        turn: &mut Turn<'_, '_, 'd, ID, R, Q, W, A, P>,
+        turn: &mut Turn<'_, '_, 'd, ID, R, Q, W, A, P, G>,
     ) -> quota::Admission<Result<Outcome, semantic::Error<A::Failure>>>
     where
+        R: TaskCases<'d, ID>,
         Q: Transitions<conn::Id<'d, ID>>,
         W: wire::Spec,
-        A: service::Select<'d, R>
-            + semantic::Application<'d, crate::conn::event::Retirement, conn::Id<'d, ID>>,
+        A: semantic::Select<'d, R, G>,
         P: Fault<'d, W, A::Failure, ID, Build<A::Build>>;
 
     fn account(graph: &mut Self);
 
-    fn has_local<F: rules::Policy>(state: &mut Book<'d, ID, R>,
-        connection: &mut crate::conn::machine::Connection<'d, crate::ServerRole, F, o3::buffer::resident::Shared<'d>>) -> bool;
+    fn has_local<F: rules::Policy>(
+        state: &mut Requests<'d, R, 9>,
+        connection: &mut crate::conn::machine::Connection<
+            'd,
+            crate::ServerRole,
+            F,
+            o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>,
+        >,
+    ) -> bool;
 
-    fn is_ready<F: rules::Policy>(state: &mut Book<'d, ID, R>,
-        connection: &mut crate::conn::machine::Connection<'d, crate::ServerRole, F, o3::buffer::resident::Shared<'d>>) -> bool {
-        Self::has_local(state, connection) || connection.ingress().has_event() || state.responses.has_runnable()
+    fn is_ready<F: rules::Policy>(
+        state: &mut Requests<'d, R, 9>,
+        connection: &mut crate::conn::machine::Connection<
+            'd,
+            crate::ServerRole,
+            F,
+            o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>,
+        >,
+    ) -> bool {
+        Self::has_local(state, connection)
+            || connection.ingress().has_event()
+            || state.requests.has_runnable()
     }
 }
 
-impl<'d, ID: Identity + 'd, R: Application<'d, ID>> Schedule<'d, ID, R>
-    for works::PlainGraph
-{
-    fn admit<Q, W, A, P>(
+impl<'d, ID: Identity + 'd, R: Worker<'d, ID>> Schedule<'d, ID, R> for works::PlainGraph {
+    fn admit<Q, W, A, P, G>(
         graph: &mut Self,
-        turn: &mut Turn<'_, '_, 'd, ID, R, Q, W, A, P>,
+        turn: &mut Turn<'_, '_, 'd, ID, R, Q, W, A, P, G>,
     ) -> quota::Admission<Result<Outcome, semantic::Error<A::Failure>>>
     where
+        R: TaskCases<'d, ID>,
         Q: Transitions<conn::Id<'d, ID>>,
         W: wire::Spec,
-        A: service::Select<'d, R>
-            + semantic::Application<'d, crate::conn::event::Retirement, conn::Id<'d, ID>>,
+        A: semantic::Select<'d, R, G>,
         P: Fault<'d, W, A::Failure, ID, Build<A::Build>>,
     {
         let mut scan = *graph;
@@ -83,25 +94,30 @@ impl<'d, ID: Identity + 'd, R: Application<'d, ID>> Schedule<'d, ID, R>
     }
 
     fn has_local<F: rules::Policy>(
-        state: &mut Book<'d, ID, R>,
-        _: &mut crate::conn::machine::Connection<'d, crate::ServerRole, F, o3::buffer::resident::Shared<'d>>,
+        state: &mut Requests<'d, R, 9>,
+        _: &mut crate::conn::machine::Connection<
+            'd,
+            crate::ServerRole,
+            F,
+            o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>,
+        >,
     ) -> bool {
-        !state.build_ready.is_empty()
+        !state
+            .requests
+            .is_vacant(o3::depot::array::Index::<9>::at::<7>())
     }
 }
 
-impl<'d, ID: Identity + 'd, R: Application<'d, ID>> Schedule<'d, ID, R>
-    for works::GuardedGraph
-{
-    fn admit<Q, W, A, P>(
+impl<'d, ID: Identity + 'd, R: Worker<'d, ID>> Schedule<'d, ID, R> for works::GuardedGraph {
+    fn admit<Q, W, A, P, G>(
         graph: &mut Self,
-        turn: &mut Turn<'_, '_, 'd, ID, R, Q, W, A, P>,
+        turn: &mut Turn<'_, '_, 'd, ID, R, Q, W, A, P, G>,
     ) -> quota::Admission<Result<Outcome, semantic::Error<A::Failure>>>
     where
+        R: TaskCases<'d, ID>,
         Q: Transitions<conn::Id<'d, ID>>,
         W: wire::Spec,
-        A: service::Select<'d, R>
-            + semantic::Application<'d, crate::conn::event::Retirement, conn::Id<'d, ID>>,
+        A: semantic::Select<'d, R, G>,
         P: Fault<'d, W, A::Failure, ID, Build<A::Build>>,
     {
         let mut scan = *graph;
@@ -132,8 +148,18 @@ impl<'d, ID: Identity + 'd, R: Application<'d, ID>> Schedule<'d, ID, R>
         graph.account(works::Guarded::Egress);
     }
 
-    fn has_local<F: rules::Policy>(state: &mut Book<'d, ID, R>,
-        connection: &mut crate::conn::machine::Connection<'d, crate::ServerRole, F, o3::buffer::resident::Shared<'d>>) -> bool {
-        state.can_admit(connection) || !state.build_ready.is_empty()
+    fn has_local<F: rules::Policy>(
+        state: &mut Requests<'d, R, 9>,
+        connection: &mut crate::conn::machine::Connection<
+            'd,
+            crate::ServerRole,
+            F,
+            o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>,
+        >,
+    ) -> bool {
+        state.can_admit(connection)
+            || !state
+                .requests
+                .is_vacant(o3::depot::array::Index::<9>::at::<7>())
     }
 }

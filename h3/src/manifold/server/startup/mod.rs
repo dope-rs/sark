@@ -4,7 +4,6 @@ use dope_quic::runtime::endpoint;
 
 use crate::manifold::server::ConfigError;
 
-pub mod embedded;
 mod plan;
 pub(super) mod setup;
 

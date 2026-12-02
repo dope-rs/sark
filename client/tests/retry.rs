@@ -1,6 +1,5 @@
 use std::num::NonZero;
 
-use dope::core::driver::{ settings::claim::Needs};
 use sark_client::{RequestError, protocol};
 use sark_http::method::Method;
 
@@ -14,7 +13,7 @@ use dope::manifold::client::attempt;
 use dope::manifold::client::close::LocalOrigin;
 use dope::manifold::network::connection::event;
 use dope::manifold::network::connection::pool::change::opening::Exhaustion;
-use dope_fiber::task::time::budget;
+use dope::core::executor::task::time::budget;
 use dope_test::alloc::Tracker;
 use sark_client::{
     Error, Failure, Safety, conn, connect,
@@ -34,10 +33,10 @@ fn attempt_failures_final() {
     };
     for cause in [
         attempt::ConnectFault::RuntimeShutdown,
-        attempt::ConnectFault::Attempt(attempt::AttemptError::Lookup(observed)),
+        attempt::ConnectFault::Attempt(observed),
         attempt::ConnectFault::Cleanup {
             cause: event::ConnectError::Connect(Errno::NO_BUFFER_SPACE),
-            error: attempt::AttemptError::Lookup(observed),
+            error: observed,
         },
     ] {
         let (failure, counts) = Tracker::measure(|| {
@@ -52,12 +51,12 @@ fn attempt_failures_final() {
         assert_eq!(counts, [0; 4]);
         match failure.cause() {
             Error::Connect(connect::Error::Attempt(attempt::ConnectFault::RuntimeShutdown)) => {}
-            Error::Connect(connect::Error::Attempt(attempt::ConnectFault::Attempt(
-                attempt::AttemptError::Lookup(actual),
-            ))) => assert!((*actual) == (observed)),
+            Error::Connect(connect::Error::Attempt(attempt::ConnectFault::Attempt(actual))) => {
+                assert!((*actual) == (observed))
+            }
             Error::Connect(connect::Error::Attempt(attempt::ConnectFault::Cleanup {
                 cause: event::ConnectError::Connect(errno),
-                error: attempt::AttemptError::Lookup(actual),
+                error: actual,
             })) => {
                 assert_eq!(*errno, Errno::NO_BUFFER_SPACE);
                 assert!((*actual) == (observed));
@@ -394,78 +393,28 @@ fn state_accumulates_safety() {
 
 #[test]
 fn mailbox_preserves_cause() {
-    use std::{convert::Infallible, net::SocketAddr};
+    use std::convert::Infallible;
 
-    use common::Mailbox;
-    use dope::{
-        core::{driver::life::creation::Attempt, io::socket::option},
-        manifold::{client::attempt, timing::Throughput},
-        core::executor::Executor,
-    };
-    use o3::depot::capacity;
+    use dope::manifold::client::attempt::queue::mailbox;
+    use o3::depot::arena::slab::Vacancy;
 
-    let plan = Mailbox::<()>::new(capacity::Count::new(1));
-    let config = Needs::from_tree(&plan)
-        .and_then(|needs| needs.resolve::<Throughput>())
-        .expect("mailbox requirements");
-    let mut retired = Vec::new();
-    let mut create = Attempt::new();
-    Executor::new(&mut create, config)
-        .ok()
-        .expect("test executor")
-        .with_plan(plan)
-        .run(|executor| {
-            executor
-                .try_create(
-                    |session| {
-                        use attempt::queue::mailbox;
-
-                        let domain = session.storage();
-                        let peer = SocketAddr::from(([127, 0, 0, 1], 0));
-                        let first = domain.try_reserve().expect("first attempt reservation");
-                        let first =
-                            first.start(0, attempt::StreamTarget::new(peer, option::Set::EMPTY));
-                        let receipt = first.receipt();
-                        assert!(matches!(first.cancel(), mailbox::Cancellation::Pending));
-                        let current = domain
-                            .try_reserve()
-                            .expect("replacement attempt reservation");
-                        let current =
-                            current.start(1, attempt::StreamTarget::new(peer, option::Set::EMPTY));
-                        let (cause, ()) = (domain.try_settle(&receipt, ()))
-                            .err()
-                            .expect("late completion cannot settle the replacement");
-                        for method in [Method::GET, Method::POST] {
-                            let (failure, cost) = Tracker::usage(|| {
-                                Failure::<Infallible, _>::new(
-                                    Error::Connect(connect::Error::Mailbox(cause)),
-                                    Safety::BeforeSubmit,
-                                )
-                                .generalize::<Errno>()
-                            });
-                            assert_eq!(cost, (0, 0));
-                            let retry = State::new(aggressive(), &method);
-                            let retry =
-                                retry.retry_after(&failure).err().expect("terminal failure");
-                            let (error, safety) = retry.finish(failure).into_parts();
-                            assert!(safety == Safety::BeforeSubmit);
-                            match error {
-                                Error::Connect(connect::Error::Mailbox(observed)) => {
-                                    assert!((observed) == (cause));
-                                }
-                                _ => panic!("mailbox failure must reach the caller intact"),
-                            }
-                        }
-                        assert!(matches!(current.cancel(), mailbox::Cancellation::Pending));
-                    },
-                    |event| retired.push(event),
-                )
-                .as_ref()
-                .map_err(|error| error.cause().map_storage(|rejected| &rejected.cause))
-                .expect("mailbox storage generation and finalization");
+    let cause: mailbox::Error<'_> = mailbox::Error::Queue(Vacancy::Full);
+    for method in [Method::GET, Method::POST] {
+        let (failure, cost) = Tracker::usage(|| {
+            Failure::<Infallible, _>::new(
+                Error::Connect(connect::Error::Mailbox(cause)),
+                Safety::BeforeSubmit,
+            )
+            .generalize::<Errno>()
         });
-    assert!(
-        retired.is_empty(),
-        "unexpected mailbox retirement: {retired:?}"
-    );
+        assert_eq!(cost, (0, 0));
+        let retry = State::new(aggressive(), &method);
+        let retry = retry.retry_after(&failure).err().expect("terminal failure");
+        let (error, safety) = retry.finish(failure).into_parts();
+        assert!(safety == Safety::BeforeSubmit);
+        assert!(matches!(
+            error,
+            Error::Connect(connect::Error::Mailbox(observed)) if observed == cause
+        ));
+    }
 }

@@ -34,11 +34,18 @@ fn reply_precedes_eof() {
                             failed: &|error| failure.set(Some(error)),
                         },
                     };
-                    let (config, app, layout) = server::try_new(Echo::config(bound.local_addr()), sink)?;
+                    let (config, app, layout) =
+                        server::try_new(Echo::config(bound.local_addr()), sink)?;
                     server::run(
-                        config, app, bound, layout, context,
-                        |app, wait| { app.drive_until(wait).expect("server drive"); },
-                        |_| {},
+                        config,
+                        app,
+                        bound,
+                        layout,
+                        context,
+                        |app, wait| {
+                            app.drive_until(wait).expect("server drive");
+                        },
+                        &mut (),
                     );
                     assert_eq!(calls.get(), 1);
                     let failure = failure.take();

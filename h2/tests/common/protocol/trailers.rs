@@ -16,7 +16,7 @@ pub const REQUEST: [Entry<'static>; 4] = [
 
 pub const FIELDS: [Entry<'static>; 1] = [Entry::new(b"x-discard-sync", b"retained")];
 
-pub fn try_server() -> Result<Connection<ServerRole>, config::Error> {
+pub fn try_server() -> Result<Connection<'static, ServerRole>, config::Error> {
     Connection::with_config(Config {
         stream_capacity: 4,
         event_capacity: 2,

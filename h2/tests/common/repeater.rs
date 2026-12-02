@@ -1,5 +1,10 @@
+use o3::buffer::segments;
+use sark_core::manifold::{Invoke, Route};
+use sark_http::payload::response::dispatch;
+use std::convert::Infallible;
+
 use o3::{buffer::storage, mem::rc};
-use sark_h2::server::service::{Handler, Request};
+use sark_h2::server::service::Request;
 use sark_http::{
     o3::buffer::resident::bound,
     payload::{
@@ -18,19 +23,31 @@ impl Repeater {
     }
 }
 
-impl Handler for Repeater {
-    type Egress<'d> = bound::Unbounded;
-    type Output<'req, 'd>
+impl Route<Self> for Repeater {
+    type Request = Request<'static>;
+    type Kind = dispatch::Sync;
+    type Stream<'d> = dispatch::Never;
+    type Bound<'d> = bound::Max<bound::Unbounded, bound::AtMost<0>>;
+}
+
+impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
+    for Repeater
+{
+    type Response<'req>
         = Result<Fixed<[Entry<'req>; 1], storage::Shared>, Static<'d, [Entry<'req>; 0]>>
     where
-        Self: 'req,
-        'd: 'req;
+        'd: 'req,
+        Self: 'req;
 
-    fn handle<'req, 'd>(&'req self, _: Request<'req, 'd>) -> Self::Output<'req, 'd>
+    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+        _: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+        state: &'state Self,
+    ) -> Self::Response<'req>
     where
+        'state: 'req,
         'd: 'req,
     {
-        match self.try_reply() {
+        match state.try_reply() {
             Ok(reply) => Ok(reply),
             Err(rc::Error::Exhausted) => {
                 Err(Static::new(Code::SERVICE_UNAVAILABLE, [], Body::new(b"")))

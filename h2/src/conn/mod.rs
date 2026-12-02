@@ -1,4 +1,4 @@
-use core::{mem, num::NonZero};
+use core::mem;
 
 use dope::core::Errno;
 use o3::{alloc, depot::capacity};
@@ -108,7 +108,10 @@ pub struct Message(crate::stream::raw::Marked);
 
 impl Message {
     pub(crate) fn new(key: Key, boundary: stream::Boundary) -> Self {
-        Self(crate::stream::raw::Marked::new(key, matches!(boundary, stream::Boundary::End)))
+        Self(crate::stream::raw::Marked::new(
+            key,
+            matches!(boundary, stream::Boundary::End),
+        ))
     }
 }
 
@@ -120,7 +123,11 @@ impl stream::Message for Message {
     }
 
     fn boundary(self) -> stream::Boundary {
-        if self.0.marked() { stream::Boundary::End } else { stream::Boundary::More }
+        if self.0.marked() {
+            stream::Boundary::End
+        } else {
+            stream::Boundary::More
+        }
     }
 }
 
@@ -142,30 +149,10 @@ impl schedule::Block for DataBlock {
     }
 }
 
-/// Result of one atomic outbound DATA attempt.
-/// A blocked result changes no credit, state, or queue ownership.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[must_use]
-pub enum DataOutcome {
-    Sent(NonZero<usize>),
-    Ended,
-    Blocked(DataBlock),
-}
-
-impl DataOutcome {
-    pub(crate) fn sent(written: usize) -> Self {
-        match NonZero::<usize>::new(written) {
-            Some(written) => Self::Sent(written),
-            None => Self::Ended,
-        }
-    }
-}
-
 /// Response-wide upper bound for body bytes materialized into the fixed H2
 /// ring instead of retaining one final-link owner record.
 #[doc(hidden)]
-pub const MAX_MATERIALIZED_RESPONSE_TAIL: usize =
-    payloads::Ledger::<'_>::MAX_MATERIALIZED_TAIL;
+pub const MAX_MATERIALIZED_RESPONSE_TAIL: usize = payloads::Ledger::<'_>::MAX_MATERIALIZED_TAIL;
 
 pub use sark_http::preface::CLIENT_PREFACE;
 /// Connection security bound for peer-initiated stream resets.
@@ -181,5 +168,4 @@ const _: () = {
     assert!(mem::size_of::<HeaderState>() == 2);
     assert!(mem::size_of::<Protocol>() <= 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Association>() <= 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<DataOutcome>() == 2 * mem::size_of::<usize>());
 };

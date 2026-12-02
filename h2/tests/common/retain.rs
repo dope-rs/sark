@@ -1,15 +1,16 @@
 use o3::buffer::storage::Shared;
 use sark_h2::{
     ServerRole,
-    conn::{self, DataOutcome, config, machine::Connection},
+    conn::{self, config, machine::Connection},
     stream::Id,
 };
+use std::ops::ControlFlow;
 
 #[derive(Debug)]
 pub enum Error {
     Config(config::Error),
     Connection(conn::Error),
-    Data(DataOutcome),
+    Data(ControlFlow<conn::DataBlock, usize>),
     Payload,
 }
 
@@ -51,7 +52,7 @@ pub trait Ingress {
     fn try_chunks(&mut self, frame: &[u8; 14]) -> Result<(), conn::Error>;
 }
 
-impl Ingress for Connection<ServerRole> {
+impl Ingress for Connection<'_, ServerRole> {
     fn try_owned(&mut self, bytes: &[u8]) -> Result<(), conn::Error> {
         self.ingress().ingest_owned(Shared::try_copy(bytes)?)
     }

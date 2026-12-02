@@ -3,12 +3,12 @@ use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection, Error,
-        event::Role,
         io::{Receive, Step},
     },
     frame,
     qpack::decoder,
 };
+use sark_http::field::metadata::block;
 
 #[test]
 fn rejects_split_overflow() {
@@ -19,7 +19,7 @@ fn rejects_split_overflow() {
     frame::Payload::encode(frame::TYPE_HEADERS, &encoded, &mut wire).expect("headers frame");
     let prefix = wire.len() - encoded.len();
     for split in 0..=encoded.len() {
-        let mut conn = Connection::with_role(Role::Server).expect("server connection");
+        let mut conn = Connection::<_, _, block::Plan>::new().expect("server connection");
         let cut = prefix + split;
         let first = Receive::new(&mut conn).owned(Id::ZERO, wire[..cut].to_vec(), Boundary::More);
         let received = if cut != wire.len() {

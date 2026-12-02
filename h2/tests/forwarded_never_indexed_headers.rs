@@ -30,13 +30,10 @@ fn forwards_never_indexed() {
         .ingress()
         .poll_event()
         .and_then(|event| match event {
-            Event::Headers { head, .. } => Some(head),
+            Event::Head { head, .. } => Some(head),
             _ => None,
         })
-        .expect("retained request fields")
-        .try_request()
-        .ok()
-        .expect("validated request fields");
+        .expect("retained request fields");
     drop(source);
 
     let mut forward = Connection::<ClientRole>::try_new().expect("forwarding connection");
@@ -60,7 +57,7 @@ fn forwards_never_indexed() {
         .ingress()
         .poll_event()
         .and_then(|event| match event {
-            Event::Headers { head, .. } => Some(head),
+            Event::Head { head, .. } => Some(head),
             _ => None,
         })
         .expect("forwarded request fields");

@@ -1,3 +1,4 @@
+use o3::buffer::storage::Shared;
 use std::ops::ControlFlow;
 
 use dope::manifold::app::receive;
@@ -45,7 +46,7 @@ impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Turn<'s, 'w, 'd, W> {
             'd,
             crate::ServerRole,
             F,
-            resident::Shared<'d>,
+            Shared<resident::State<'d>>,
             rules::RejectPush,
             E,
         >,

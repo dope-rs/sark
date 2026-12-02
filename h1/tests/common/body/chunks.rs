@@ -1,7 +1,7 @@
 use std::num::NonZero;
 
 use dope::{core::io::transfer, net::link::egress::data};
-use o3::buffer::{self, bytes::bounded::Overflow};
+use o3::{base::num::bounded, buffer::{self, bytes}};
 use sark_h1::server::payload::Frame;
 
 pub const FRAMING: &[(&[u8], &[u8])] = &[
@@ -28,6 +28,6 @@ pub fn collect(frame: &Frame<'_>, cap: NonZero<usize>) -> Vec<u8> {
     wire
 }
 
-pub fn try_position(bytes: usize) -> Result<data::Offset, Overflow> {
+pub fn try_position(bytes: usize) -> Result<data::Offset, bounded::Overflow<{ bytes::bounded::MAX as u32 }>> {
     Ok(data::Offset::from_len(transfer::Len::try_new(bytes)?))
 }

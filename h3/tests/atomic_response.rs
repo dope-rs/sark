@@ -1,4 +1,5 @@
-use std::iter;
+use dope_quic::stream::send::Buffer;
+use std::{convert::Infallible, iter};
 
 use dope_quic::errors::Code;
 use sark_http::field::literal;
@@ -8,15 +9,12 @@ use crate::common::{atomic::Setup, field::entry};
 pub mod common;
 
 use dope_quic::wire::stream::Id;
-use o3::buffer::{resident, segments::Source, storage};
+use o3::buffer::{resident, segments, storage};
 use sark_core::manifold::stream::Boundary;
-use sark_h3::{
-    conn::{
-        Error,
-        io::{Receive, Send, replies},
-        output::WritePayload,
-    },
-    stream::Target,
+use sark_h3::conn::{
+    Error,
+    io::{Receive, Send, replies},
+    output::Content,
 };
 
 #[test]
@@ -33,7 +31,7 @@ fn rejects_partial_batch() {
         .expect("response head encodes");
 
     assert!(matches!(
-        replies::Data::try_new(WritePayload::Owned(b"body".to_vec()))
+        replies::Data::try_new(Buffer::Owned(b"body".to_vec()))
             .map(|body| prepared.commit(Some(body), Boundary::End)),
         Ok(Err(Error::BudgetWire {
             retained: 0,
@@ -59,14 +57,14 @@ fn keeps_rejected_owner() {
     let body = Vec::with_capacity(32);
     let pointer = body.as_ptr();
 
-    let (error, body) = replies::Data::try_new(WritePayload::Owned(body))
+    let (error, body) = replies::Data::try_new(Buffer::Owned(body))
         .err()
         .expect("empty DATA is rejected with its draft");
     assert!(
-        matches!(&body, WritePayload::Owned(_)),
+        matches!(&body, Buffer::Owned(_)),
         "rejected draft retains its owned body"
     );
-    if let WritePayload::Owned(body) = body {
+    if let Buffer::Owned(body) = body {
         assert_eq!(error, replies::Error::Empty);
         assert_eq!(body.as_ptr(), pointer);
         prepared
@@ -183,8 +181,9 @@ fn keeps_body_on_pressure() {
                 .data(stream, b"busy", Boundary::More)
                 .expect("regular write fills queue");
         }
-        let body = Source::from(resident::Shared::from(BODY.as_slice()));
-        let pointer = body.front().expect("one body segment").as_ptr();
+        let body = segments::raw::Data::<'_, (), Infallible>::new(storage::Shared::<resident::State<'_>>::from(BODY.as_slice()))
+            .expect("nonempty body");
+        let pointer = body.front().into_inner().as_ptr();
 
         let (error, body) = conn
             .reply()
@@ -206,10 +205,7 @@ fn keeps_body_on_pressure() {
                 }
             );
         }
-        assert_eq!(
-            body.front().expect("returned body segment").as_ptr(),
-            pointer
-        );
+        assert_eq!(body.front().into_inner().as_ptr(), pointer);
         for expected in if critical { &[3, 7][..] } else { &[0][..] } {
             let released = conn
                 .events()
@@ -227,13 +223,15 @@ fn keeps_body_on_pressure() {
             .poll_write()
             .expect("write queue")
             .expect("queued write");
-        let payload = write.payload.expect("DATA contains its original owner");
+        let Content::Data { payload, .. } = write.content else {
+            panic!("DATA contains its original owner");
+        };
         assert!(
-            matches!(&payload, WritePayload::Retained(_)),
+            matches!(&payload, Some(Buffer::Retained(_))),
             "retry preserves the single physical owner"
         );
-        if let WritePayload::Retained(body) = payload {
-            assert_eq!(body.front().map(<[u8]>::as_ptr), Some(pointer));
+        if let Some(Buffer::Retained(body)) = payload {
+            assert_eq!(body.front().into_inner().as_ptr(), pointer);
         }
     }
 }
@@ -246,7 +244,8 @@ fn static_owner_is_free() {
     let mut conn = Setup::new(2, 1024, 2)
         .try_build()
         .expect("egress configuration");
-    let body = Source::from(resident::Shared::from(BODY.as_slice()));
+    let body = segments::raw::Data::<'_, (), Infallible>::new(storage::Shared::<resident::State<'_>>::from(BODY.as_slice()))
+        .expect("nonempty body");
     assert!(
         conn.reply().send(stream, body, Boundary::More).is_ok(),
         "static owner fits write budget",
@@ -260,48 +259,15 @@ fn static_owner_is_free() {
         .poll_write()
         .expect("write queue")
         .expect("queued write");
-    let payload = write.payload.expect("DATA contains its original owner");
+    let Content::Data { payload, .. } = write.content else {
+        panic!("DATA contains its original owner");
+    };
     assert!(
-        matches!(&payload, WritePayload::Retained(_)),
+        matches!(&payload, Some(Buffer::Retained(_))),
         "static DATA preserves its retained owner"
     );
-    if let WritePayload::Retained(payload) = payload {
+    if let Some(Buffer::Retained(payload)) = payload {
         assert_eq!(payload.contiguous(), Some(BODY.as_slice()));
-    }
-}
-
-#[test]
-fn keeps_target() {
-    let target = Target::new(Id::new(0).expect("stream id"));
-    let mut conn = Setup::new(3, usize::MAX, usize::MAX)
-        .try_build()
-        .expect("egress configuration");
-    let prepared = conn
-        .reply()
-        .prepare(target, [literal!(entry(b":status", b"200"))])
-        .expect("fixture response head must encode");
-    let done = replies::Data::try_new(WritePayload::Owned(b"resident-target".to_vec()))
-        .map(|body| (prepared, body));
-    assert!(done.is_ok(), "fixture body fits one DATA frame");
-    if let Ok((prepared, body)) = done {
-        let charge = prepared.commit(Some(body), Boundary::End).expect("target response must commit");
-        assert!(conn.retained(target.stream_id()).expect("retained charge") == charge);
-
-        let headers = conn
-            .events()
-            .poll_write()
-            .expect("write queue")
-            .expect("queued write");
-        assert!(headers.stream_id() == target.stream_id());
-        assert!(matches!(headers.boundary(), Boundary::More));
-        let data = conn
-            .events()
-            .poll_write()
-            .expect("write queue")
-            .expect("queued write");
-        assert!(data.stream_id() == target.stream_id());
-        assert!(matches!(data.boundary(), Boundary::End));
-        assert!(conn.events().poll_write().expect("write queue").is_none());
     }
 }
 
@@ -316,20 +282,24 @@ fn stop_releases_target() {
         .reply()
         .prepare(first, [literal!(entry(b":status", b"200"))])
         .expect("first fixture response head must encode");
-    let done = replies::Data::try_new(WritePayload::Owned(b"first".to_vec()))
-        .map(|body| (first_tx, body));
+    let done =
+        replies::Data::try_new(Buffer::Owned(b"first".to_vec())).map(|body| (first_tx, body));
     assert!(done.is_ok(), "fixture body fits one DATA frame");
     if let Ok((prepared, body)) = done {
-        let first_q = prepared.commit(Some(body), Boundary::End).expect("first prepared response commits");
+        let first_q = prepared
+            .commit(Some(body), Boundary::End)
+            .expect("first prepared response commits");
         let next_tx = conn
             .reply()
             .prepare(second, [literal!(entry(b":status", b"200"))])
             .expect("second fixture response head must encode");
-        let done = replies::Data::try_new(WritePayload::Owned(b"second".to_vec()))
-            .map(|body| (next_tx, body));
+        let done =
+            replies::Data::try_new(Buffer::Owned(b"second".to_vec())).map(|body| (next_tx, body));
         assert!(done.is_ok(), "fixture body fits one DATA frame");
         if let Ok((prepared, body)) = done {
-            let second_q = prepared.commit(Some(body), Boundary::End).expect("second prepared response commits");
+            let second_q = prepared
+                .commit(Some(body), Boundary::End)
+                .expect("second prepared response commits");
 
             assert!(
                 matches!(

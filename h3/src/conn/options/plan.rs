@@ -8,7 +8,7 @@ use o3::{
     depot::{
         capacity::Count,
         map,
-        queue::{group, group::capacity, ring},
+        queue::{group, ring},
     },
 };
 use sark_http::{
@@ -41,7 +41,6 @@ pub(super) struct Protocol {
 pub(super) struct Streams {
     pub(super) table: map::Plan,
     pub(super) ready: map::Plan,
-    pub(super) wait: capacity::Count<2>,
 }
 
 #[derive(Clone)]
@@ -53,7 +52,7 @@ pub(super) struct Ingress {
 
 #[derive(Clone)]
 pub(super) struct Egress {
-    pub(super) write_capacity: capacity::Count<2>,
+    pub(super) write_capacity: group::capacity::Count<2>,
     pub(super) wire_bytes: usize,
     pub(super) resident_bytes: usize,
 }
@@ -81,19 +80,17 @@ impl Config {
     pub fn new(options: options::Config) -> Result<Self, options::Error> {
         use std::alloc::Layout;
 
-        fn validate_write(value: usize) -> Result<capacity::Count<2>, options::Error> {
-            let count = capacity::Count::try_from(value).map_err(|error| {
-                let value = error.requested();
-                let error = match error {
-                    capacity::Error::Domain(error) => options::Bound::Depot(error),
-                    capacity::Error::Tagged { requested: value } => {
-                        options::Bound::Tagged { requested: value }
-                    }
-                };
+        fn validate_write(value: usize) -> Result<group::capacity::Count<2>, options::Error> {
+            let count = group::capacity::Count::try_from(value).map_err(|error| {
                 options::Error::Capacity {
                     resource: options::Resource::Write,
                     requested: value,
-                    error,
+                    error: match error {
+                        group::capacity::Error::Domain(error) => options::Bound::Depot(error),
+                        error @ group::capacity::Error::Tagged { .. } => {
+                            options::Bound::Group(error)
+                        }
+                    },
                 }
             })?;
             Layout::array::<output::Write<'_>>(value).map_err(|error| {
@@ -203,16 +200,6 @@ impl Config {
             requested: error.requested(),
             error: options::Bound::Depot(error),
         })?;
-        let wait = capacity::Count::try_from(slots).map_err(|error| options::Error::Capacity {
-            resource: options::Resource::ReadyStream,
-            requested: error.requested(),
-            error: match error {
-                capacity::Error::Domain(error) => options::Bound::Depot(error),
-                capacity::Error::Tagged { requested: value } => {
-                    options::Bound::Tagged { requested: value }
-                }
-            },
-        })?;
         Layout::array::<Id>(slots).map_err(|error| options::Error::Capacity {
             resource: options::Resource::ReadyStream,
             requested: slots,
@@ -296,7 +283,7 @@ impl Config {
                 settings,
                 max_frame_bytes: protocol.max_frame_bytes,
             },
-            streams: Streams { table, ready, wait },
+            streams: Streams { table, ready },
             ingress: Ingress {
                 event_capacity: events,
                 retained_bytes: ingress.retained_bytes,
@@ -337,27 +324,25 @@ impl Config {
         self.qpack.tables.footprint()
     }
 
-    pub fn build<'d, P, A>(
-        self,
-        role: event::Role,
-    ) -> Result<conn::Connection<'d, P, A>, options::Error>
+    pub fn build<'d, P, A, H>(self) -> Result<conn::Connection<'d, P, A, H>, options::Error>
     where
         P: rules::Policy,
         A: rules::Push,
+        H: sark_http::field::metadata::block::Initial,
     {
         let seed = random::Seed::acquire().map_err(options::Error::Entropy)?;
-        self.build_seeded(role, hash::Seed::new(&seed))
+        self.build_seeded(hash::Seed::new(&seed))
     }
 
     /// Builds from an owning driver's already acquired entropy.
-    pub fn build_seeded<'d, P, A>(
+    pub fn build_seeded<'d, P, A, H>(
         self,
-        role: event::Role,
         seed: hash::Seed,
-    ) -> Result<conn::Connection<'d, P, A>, options::Error>
+    ) -> Result<conn::Connection<'d, P, A, H>, options::Error>
     where
         P: rules::Policy,
         A: rules::Push,
+        H: sark_http::field::metadata::block::Initial,
     {
         let Self {
             protocol,
@@ -375,53 +360,60 @@ impl Config {
                     capacity,
                     error,
                 })?;
+        let qpack_state = conn::QpackState {
+            qpack_encoder: encoder::State::try_plan(
+                qpack.tables.encoder(),
+                qpack.encoder_sections,
+                seed,
+            )?,
+            pending_encoder: None,
+            qpack_decoder: decoder::Decoder::try_plans(
+                qpack.max_field_section_bytes,
+                qpack.tables.decoder(),
+                field_pool,
+            )?,
+            feedback: State::new(),
+            blocked,
+        };
+        let session = conn::SessionState::new(
+            streams.table,
+            if H::REQUEST {
+                egress.resident_bytes
+            } else {
+                ingress.retained_bytes
+            },
+        );
+        let waiters = wait::Table::try_new(streams.ready)?;
+        let receive_credits = ring::Fifo::try_new(qpack.receive_credit_capacity)?;
+        let events = ring::Fifo::try_new(ingress.event_capacity)?;
+        let writes =
+            group::Ledger::try_new(egress.write_capacity).map_err(options::Error::Queue)?;
+        let segments = segments::raw::Header::try_new(segments::Plan {
+            segments: ingress.segment_capacity,
+            chains: ingress.segment_capacity / 2,
+        })?;
         Ok(conn::Connection {
             settings: conn::Settings {
-                role,
                 local_settings: protocol.settings,
                 peer_settings: None,
                 max_frame_size: protocol.max_frame_bytes,
             },
-            qpack: conn::QpackState {
-                qpack_encoder: encoder::State::try_plan(
-                    qpack.tables.encoder(),
-                    qpack.encoder_sections,
-                    seed,
-                )?,
-                pending_encoder: None,
-                qpack_decoder: decoder::Decoder::try_plans(
-                    qpack.max_field_section_bytes,
-                    qpack.tables.decoder(),
-                    field_pool,
-                )?,
-                feedback: State::new(),
-                blocked,
-            },
-            session: conn::SessionState::new(
-                streams.table,
-                match role {
-                    event::Role::Client => ingress.retained_bytes,
-                    event::Role::Server => egress.resident_bytes,
-                },
-            ),
+            qpack: qpack_state,
+            session,
             streams: table,
-            queues: write::Queues {
-                waiters: wait::Table::try_new(streams.wait)?,
-                receive_credits: ring::Fifo::try_new(qpack.receive_credit_capacity)?,
-                events: ring::Fifo::try_new(ingress.event_capacity)?,
+            ingress: conn::IngressState {
+                waiters,
+                receive_credits,
+                events,
                 cancellations: 0,
-                writes: group::Ledger::try_new(egress.write_capacity)
-                    .map_err(options::Error::Queue)?,
+                budget: conn::ByteBudget::new(ingress.retained_bytes),
+                segments,
+                data_credit: conn::CreditMode::Open,
+            },
+            queues: write::Queues {
+                writes,
                 regular_write_limit: write::regular_limit(egress.write_capacity.get(), 64),
                 write_budget: budget::WriteBudget::new(egress.wire_bytes, egress.resident_bytes),
-            },
-            ingress: conn::IngressState {
-                budget: conn::ByteBudget::new(ingress.retained_bytes),
-                segments: segments::source::ContiguousPool::try_new(segments::Plan {
-                    segments: ingress.segment_capacity,
-                    chains: ingress.segment_capacity / 2,
-                })?,
-                data_credit: conn::CreditMode::Open,
             },
             validation: marker::PhantomData,
         })

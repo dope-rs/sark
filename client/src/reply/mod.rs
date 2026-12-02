@@ -1,17 +1,16 @@
-use o3::buffer::{resident, segments::source::Copies, storage};
+use std::convert::Infallible;
+
+use o3::buffer::{
+    raw::Chunks,
+    resident,
+    segments,
+    storage,
+};
 use sark_http::{h1::head::response::Coding, payload::response::status};
 
 use crate::protocol::response;
 
-pub mod assembly;
-pub mod body;
 pub mod decode;
-pub mod detach;
-mod plan;
-
-use detach::{Error, Part};
-use plan::Mode;
-
 /// A filtered borrowed view over retained incoming response fields.
 pub struct Headers<'a, S: AsRef<[u8]>> {
     fields: &'a response::Fields<S>,
@@ -38,132 +37,137 @@ impl<'a, S: AsRef<[u8]>> Headers<'a, S> {
 pub struct Scoped<'a, 'd> {
     status: status::Code,
     coding: Option<Coding>,
-    pub(crate) headers: response::Fields<resident::Shared<'d>>,
-    trailers: Option<response::Fields<resident::Shared<'d>>>,
-    body: body::Scoped<'a, 'd>,
+    pub(crate) headers: response::Fields<storage::Shared<resident::State<'d>>>,
+    trailers: Option<response::Fields<storage::Shared<resident::State<'d>>>>,
+    root: &'a segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
+    key: segments::raw::Key,
 }
 
-impl<'a, 'd> Scoped<'a, 'd> {
-    pub const fn status(&self) -> status::Code {
-        self.status
-    }
+mod raw {
+    use super::*;
+    use crate::protocol::{self, sequence};
 
-    pub fn headers(&self) -> Headers<'_, resident::Shared<'d>> {
-        Headers {
-            fields: &self.headers,
-            omitted: self.coding.is_none(),
+    impl<'a, 'd> Scoped<'a, 'd> {
+        pub const fn status(&self) -> status::Code {
+            self.status
         }
-    }
 
-    pub const fn trailers(&self) -> Option<&response::Fields<resident::Shared<'d>>> {
-        self.trailers.as_ref()
-    }
-
-    pub const fn body(&self) -> &body::Scoped<'a, 'd> {
-        &self.body
-    }
-
-    /// Transfers the body owner and releases the unused response fields.
-    pub fn into_body(self) -> body::Scoped<'a, 'd> {
-        self.body
-    }
-
-    /// Detaches every owner while preserving body segment boundaries.
-    /// This allocates at most one metadata block and one shared byte block.
-    /// Each original nonempty segment keeps its extent in the reserved pool.
-    pub fn try_retain(mut self) -> Result<Retained, Error> {
-        let (bytes, parts) = plan::prepare(&mut self, Mode::Detach)?;
-        let target = self
-            .body
-            .try_detach()
-            .map_err(|(segments, cause)| Error::Metadata { segments, cause })?;
-        let mut copies =
-            Copies::try_new(bytes).map_err(|cause| Error::storage(parts, bytes, cause))?;
-        let headers = self.headers.try_retain(&mut copies, Part::Headers)?;
-        let body = target.finish(&mut copies).map_err(Error::body)?;
-        drop(self.body);
-        let trailers = match self.trailers {
-            Some(fields) => Some(fields.try_retain(&mut copies, Part::Trailers)?),
-            None => None,
-        };
-        Ok(Response {
-            status: self.status,
-            headers,
-            trailers,
-            body,
-            omitted: self.coding.is_none(),
-        })
-    }
-
-    /// Detaches the response and joins a fragmented body in one shared block.
-    ///
-    /// All required byte copies share at most one allocation.
-    pub fn try_flatten(mut self) -> Result<Contiguous, Error> {
-        let mode = if self.body.contiguous().is_some() {
-            Mode::Detach
-        } else {
-            Mode::Copy
-        };
-        let (bytes, parts) = plan::prepare(&mut self, mode)?;
-        let mut copies =
-            Copies::try_new(bytes).map_err(|cause| Error::storage(parts, bytes, cause))?;
-        let headers = self.headers.try_retain(&mut copies, Part::Headers)?;
-        let body = if mode == Mode::Copy {
-            copies
-                .flatten(&mut self.body)
-                .map_err(|cause| Error::copy(Part::Body, cause))?
-        } else {
-            match self.body.pop() {
-                Some(owner) => copies
-                    .try_retain(owner.into_storage())
-                    .map_err(|cause| Error::copy(Part::Body, cause))?,
-                None => storage::Shared::new(),
+        pub fn headers(&self) -> Headers<'_, storage::Shared<resident::State<'d>>> {
+            Headers {
+                fields: &self.headers,
+                omitted: self.coding.is_none(),
             }
-        };
-        drop(self.body);
-        let trailers = match self.trailers {
-            Some(fields) => Some(fields.try_retain(&mut copies, Part::Trailers)?),
-            None => None,
-        };
-        Ok(Response {
-            status: self.status,
-            headers,
-            trailers,
-            body,
-            omitted: self.coding.is_none(),
-        })
-    }
-}
+        }
 
-pub type Retained = Response<body::Retained>;
-pub type Contiguous = Response<storage::Shared>;
+        pub const fn trailers(&self) -> Option<&response::Fields<storage::Shared<resident::State<'d>>>> {
+            self.trailers.as_ref()
+        }
 
-/// Detached response fields paired with their concrete body owner.
-pub struct Response<B> {
-    status: status::Code,
-    headers: response::Fields<storage::Shared>,
-    trailers: Option<response::Fields<storage::Shared>>,
-    body: B,
-    omitted: bool,
-}
+        pub fn count(&self) -> segments::Count {
+            // SAFETY: this response owns this root's key for its complete lifetime.
+            unsafe { self.root.count(&self.key) }
+        }
 
-impl<B> Response<B> {
-    pub const fn status(&self) -> status::Code {
-        self.status
-    }
-
-    pub fn headers(&self) -> Headers<'_, storage::Shared> {
-        Headers {
-            fields: &self.headers,
-            omitted: self.omitted,
+        pub fn contiguous(&self) -> Option<&[u8]> {
+            // SAFETY: the key's nodes stay borrowed for the returned byte loan.
+            unsafe { self.root.contiguous(&self.key) }
         }
     }
 
-    pub const fn trailers(&self) -> Option<&response::Fields<storage::Shared>> {
-        self.trailers.as_ref()
+    impl Drop for Scoped<'_, '_> {
+        fn drop(&mut self) {
+            // SAFETY: this response solely owns every node named by its root's key.
+            unsafe { self.key.clear(self.root) };
+        }
     }
 
-    pub const fn body(&self) -> &B {
-        &self.body
+    // SAFETY: both operations borrow the same sole key and its exact initialized bytes.
+    unsafe impl<'d> Chunks for Scoped<'_, 'd> {
+        type Cursor<'data>
+            = segments::raw::Cursor<'data, 'd, Infallible>
+        where
+            Self: 'data;
+
+        fn len(&self) -> usize {
+            unsafe { self.root.len(&self.key) }
+        }
+
+        fn chunks(&self) -> Self::Cursor<'_> {
+            unsafe { segments::raw::Cursor::from_key(self.root, &self.key) }
+        }
+    }
+
+    impl<'a, 'd> Scoped<'a, 'd> {
+        pub(crate) fn try_head(
+            pool: &'a segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
+            event: response::Event<'d>,
+        ) -> Result<Option<Self>, crate::Error> {
+            use response::Event;
+
+            match event {
+                Event::Informational(_) => Ok(None),
+                Event::Head(head) => {
+                    let (status, coding, headers) = head.into_parts();
+                    Ok(Some(Self {
+                        status,
+                        coding: Some(coding),
+                        headers,
+                        trailers: None,
+                        root: pool,
+                        key: segments::raw::Key::EMPTY,
+                    }))
+                }
+                Event::Data(_) => Err(sequence(sequence::Phase::Head, sequence::Event::Data)),
+                Event::Trailers(_) => {
+                    Err(sequence(sequence::Phase::Head, sequence::Event::Trailers))
+                }
+            }
+        }
+
+        pub(crate) fn missing_head() -> crate::Error {
+            sequence(sequence::Phase::Head, sequence::Event::End)
+        }
+
+        pub(crate) fn accept(&mut self, event: response::Event<'d>) -> Result<(), crate::Error> {
+            use response::Event;
+
+            match event {
+                Event::Informational(_) => Err(self.sequence(sequence::Event::Informational)),
+                Event::Head(_) => Err(self.sequence(sequence::Event::Head)),
+                Event::Data(data) if self.trailers.is_none() => {
+                    let owner = match storage::NonEmpty::try_new(data.into_owner()) {
+                        Ok(owner) => owner,
+                        Err(_) => return Ok(()),
+                    };
+                    // SAFETY: this response exclusively owns the key issued from this root.
+                    unsafe { self.key.try_insert(self.root, owner) }.map_err(|rejected| {
+                        crate::Error::Capacity(crate::capacity::Error::ResponseSegments(
+                            rejected.discard(),
+                        ))
+                    })
+                }
+                Event::Data(_) => Err(self.sequence(sequence::Event::Data)),
+                Event::Trailers(trailers) if self.trailers.is_none() => {
+                    self.trailers = Some(trailers);
+                    Ok(())
+                }
+                Event::Trailers(_) => Err(self.sequence(sequence::Event::Trailers)),
+            }
+        }
+
+        fn sequence(&self, event: sequence::Event) -> crate::Error {
+            let phase = if self.trailers.is_none() {
+                sequence::Phase::Body
+            } else {
+                sequence::Phase::Trailers
+            };
+            sequence(phase, event)
+        }
+    }
+
+    fn sequence(phase: sequence::Phase, event: sequence::Event) -> crate::Error {
+        crate::Error::Protocol(protocol::Error::Sequence(sequence::Error::new(
+            phase, event,
+        )))
     }
 }

@@ -4,18 +4,23 @@ use dope::core::driver::route::Identity;
 use net::pools::entries::Bound;
 use o3::{
     base::cell::region,
-    depot::{self, capacity::Physical, queue::{
-        indexed::lanes::{entry, runtime::shared},
-        tagged,
-    }},
+    depot::{
+        self,
+        capacity::Physical,
+        queue::{
+            indexed::lanes::{entry, runtime},
+            links, tagged,
+        },
+    },
 };
 
 use crate::{dynamic::origin, exchange::net};
 
-type Head<'q, 'd> = shared::Head<'q, 'd, (), num::NonZero<u32>, num::NonZero<u32>>;
-
 pub(crate) struct Tagged<'d, ID: Identity> {
-    queue: shared::Fifo<'d, (), num::NonZero<u32>, num::NonZero<u32>>,
+    queue: region::Value<
+        region::Identity<'d>,
+        runtime::Fifo<(), num::NonZero<u32>, num::NonZero<u32>>,
+    >,
     route: PhantomData<fn(ID) -> ID>,
 }
 
@@ -27,23 +32,13 @@ impl<'d, ID: Identity> Tagged<'d, ID> {
     ) -> Result<Self, tagged::Error<num::NonZero<u32>, num::NonZero<u32>>> {
         let capacity = plan.pool.capacity();
         Ok(Self {
-            queue: shared::Fifo::try_from(capacity, tags, token)?,
+            queue: token.bind(runtime::Fifo::try_from(capacity, tags)?),
             route: PhantomData,
         })
     }
-
-    fn lane(&self, index: origin::Index<ID>) -> Head<'_, 'd> {
-        // SAFETY: the same Port constructs this queue and registry with one origin extent.
-        shared::Head::from_source(unsafe {
-            depot::raw::Proof::<_, Physical>::new((&self.queue, index.get()))
-        })
-    }
-
 }
 
-impl<'d, ID: Identity> net::ReadyQueue<'d, ID, origin::Index<ID>>
-    for Tagged<'d, ID>
-{
+impl<'d, ID: Identity> net::ReadyQueue<'d, ID, origin::Index<ID>> for Tagged<'d, ID> {
     /// The bound directory entry owns its generation and fixed origin tag.
     /// This queue stores only membership, removed before the slot is reusable.
     fn push_back<S>(
@@ -51,10 +46,23 @@ impl<'d, ID: Identity> net::ReadyQueue<'d, ID, origin::Index<ID>>
         token: &mut region::Token<region::Identity<'d>>,
         bound: &Bound<'_, 'd, ID, origin::Index<ID>, S>,
     ) -> Result<(), entry::Error<num::NonZero<u32>>> {
-        let head = self.lane(bound.tag());
-        let mut lane = head.borrow(token);
-        if let Some(vacant) = lane.entry(bound.connection().index().into_usize())? {
-            vacant.insert::<false>(());
+        let queue = token.borrow_mut(&self.queue);
+        // SAFETY: the same Port constructs this queue and registry with one origin extent.
+        let source =
+            unsafe { depot::raw::Proof::<_, Physical>::new((&*queue, bound.tag().get())) };
+        let endpoint = runtime::Fifo::endpoint_of(source);
+        let index = bound.connection().index().into_usize();
+        let Some(node) = queue.nodes().get(index) else {
+            return Err(entry::Error {
+                index,
+                capacity: queue.capacity(),
+            });
+        };
+        // SAFETY: this node is within the same admitted u32 allocation.
+        let index = unsafe { <links::Index as depot::raw::Word>::from_offset(index) };
+        if !node.hook.is_linked(index) {
+            // SAFETY: the token lends this root, admitted endpoint and detached node.
+            unsafe { node.hook.push::<false, _>(queue, endpoint, index) };
         }
         Ok(())
     }
@@ -64,7 +72,17 @@ impl<'d, ID: Identity> net::ReadyQueue<'d, ID, origin::Index<ID>>
         token: &mut region::Token<region::Identity<'d>>,
         bound: &Bound<'_, 'd, ID, origin::Index<ID>, S>,
     ) {
-        self.lane(bound.tag()).take(token, bound.connection().index().into_usize(), ());
+        let queue = token.borrow_mut(&self.queue);
+        let index = bound.connection().index().into_usize();
+        let Some(node) = queue.nodes().get(index) else {
+            return;
+        };
+        // SAFETY: this node is within the same admitted u32 allocation.
+        let index = unsafe { <links::Index as depot::raw::Word>::from_offset(index) };
+        if node.hook.is_linked(index) {
+            // SAFETY: the token retains the original linked node and all its neighbors.
+            unsafe { node.hook.unlink(queue, index) };
+        }
     }
 
     fn pop_front(
@@ -72,10 +90,17 @@ impl<'d, ID: Identity> net::ReadyQueue<'d, ID, origin::Index<ID>>
         token: &mut region::Token<region::Identity<'d>>,
         tag: origin::Index<ID>,
     ) -> Option<usize> {
-        self.lane(tag)
-            .borrow(token)
-            .pop_entry()
-            .map(|(index, ())| index)
+        let queue = token.borrow_mut(&self.queue);
+        // SAFETY: the same Port constructs this queue and registry with one origin extent.
+        let endpoint = runtime::Fifo::endpoint_of(unsafe {
+            depot::raw::Proof::<_, Physical>::new((&*queue, tag.get()))
+        });
+        // SAFETY: this unchanged root retains the same admitted lane.
+        let head = runtime::Fifo::head_from(unsafe {
+            depot::raw::Proof::<_, Physical>::new((&*queue, tag.get()))
+        });
+        // SAFETY: the token exclusively lends this root and its admitted original head.
+        unsafe { tagged::raw::Head::pop_front(head, queue, endpoint) }.map(|index| index.get())
     }
 
     fn front(
@@ -83,9 +108,9 @@ impl<'d, ID: Identity> net::ReadyQueue<'d, ID, origin::Index<ID>>
         token: &mut region::Token<region::Identity<'d>>,
         tag: origin::Index<ID>,
     ) -> Option<usize> {
-        self.lane(tag)
-            .borrow(token)
-            .front()
-            .map(|entry| entry.key().get())
+        let queue = token.borrow_mut(&self.queue);
+        // SAFETY: the same Port constructs this queue and registry with one origin extent.
+        let source = unsafe { depot::raw::Proof::<_, Physical>::new((&*queue, tag.get())) };
+        runtime::Fifo::head_from(source).first().map(|index| index.get())
     }
 }

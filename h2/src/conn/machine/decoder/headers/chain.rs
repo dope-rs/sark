@@ -37,7 +37,7 @@ impl<'d, R, F, C, A, E> decoder::Decoder<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -220,19 +220,12 @@ where
                 }
                 headers::Kind::Headers {
                     boundary,
-                    section,
                     action: headers::Action::Deliver,
+                    ..
                 } => {
                     let ready = blocks.resume::<C, A, E>(input, events, range, total)?;
                     let result = active.visit(past, stream, ready, |key, record, ready| {
-                        complete::<R, _, _, _>(
-                            key,
-                            record,
-                            ready,
-                            boundary,
-                            section,
-                            life.keeps_events(),
-                        )
+                        complete::<R, _, _, _>(key, record, ready, boundary, life.keeps_events())
                     })?;
                     match result {
                         Ok(Outcome::Done) => Ok(()),

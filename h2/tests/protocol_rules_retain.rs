@@ -8,8 +8,8 @@ use common::{
     },
     protocol::{
         Session,
-        rules::{Retained, Wire},
-        session::Frame,
+        rules::Retained,
+        session::{Frame, Wire},
     },
 };
 use sark_h2::{conn::event::Event, frame::payload::Continuation, stream::Id};
@@ -63,8 +63,8 @@ fn survives_table_churn() {
         )
         .expect("first HEADERS frame fits ingress");
     let event = conn.ingress().poll_event().expect("first retained head");
-    let Event::Headers { head, .. } = event else {
-        assert!(matches!(event, Event::Headers { .. }));
+    let Event::Head { head, .. } = event else {
+        assert!(matches!(event, Event::Head { .. }));
         return;
     };
 
@@ -92,7 +92,7 @@ fn survives_table_churn() {
             .expect("churn HEADERS frame fits ingress");
         assert!(matches!(
             conn.ingress().poll_event(),
-            Some(Event::Headers { .. })
+            Some(Event::Head { .. })
         ));
     }
 
@@ -145,12 +145,12 @@ fn keeps_connect_authority() {
         )
         .expect("CONNECT HEADERS frame fits ingress");
     let event = conn.ingress().poll_event();
-    let Some(Event::Headers { head, .. }) = event else {
-        assert!(matches!(event, Some(Event::Headers { .. })));
+    let Some(Event::Head { head, .. }) = event else {
+        assert!(matches!(event, Some(Event::Head { .. })));
         return;
     };
     let (headers, _, control) = head.into_parts();
-    assert!((control.map(block::Plan::form)) == (Some(block::Form::Connect)));
+    assert!((control.form()) == (block::Form::Connect));
     assert_eq!(
         headers.as_bytes().len(),
         Tag::PREFIX_LEN + b"origin.example:443".len()
@@ -204,8 +204,8 @@ fn survives_direct_splits() {
             .ingress()
             .poll_event()
             .expect("completed continuation emits headers");
-        let Event::Headers { head, .. } = event else {
-            assert!(matches!(event, Event::Headers { .. }));
+        let Event::Head { head, .. } = event else {
+            assert!(matches!(event, Event::Head { .. }));
             return;
         };
         let (headers, _, _) = head.into_parts();
@@ -275,8 +275,8 @@ fn survives_indexed_splits() {
             .ingress()
             .poll_event()
             .expect("completed indexed continuation emits headers");
-        let Event::Headers { head, .. } = event else {
-            assert!(matches!(event, Event::Headers { .. }));
+        let Event::Head { head, .. } = event else {
+            assert!(matches!(event, Event::Head { .. }));
             return;
         };
         let (headers, _, _) = head.into_parts();
@@ -302,7 +302,7 @@ fn survives_indexed_splits() {
                 .expect("table-churn HEADERS frame fits ingress");
             assert!(matches!(
                 conn.ingress().poll_event(),
-                Some(Event::Headers { .. })
+                Some(Event::Head { .. })
             ));
         }
 
@@ -335,7 +335,7 @@ fn retains_split_integer() {
         .expect("warm table");
     assert!(matches!(
         conn.ingress().poll_event(),
-        Some(Event::Headers { .. })
+        Some(Event::Head { .. })
     ));
 
     for (stream, chunk) in [(3, indexed.len()), (5, indexed.len() - 1)] {
@@ -346,7 +346,7 @@ fn retains_split_integer() {
             conn.ingress().ingest(&wire).expect("complete integer");
         }
         let head = match conn.ingress().poll_event().expect("retained head") {
-            Event::Headers { head, .. } => Some(head),
+            Event::Head { head, .. } => Some(head),
             _ => None,
         }
         .expect("retained headers");

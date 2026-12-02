@@ -1,10 +1,10 @@
 use std::num::NonZero;
 
-use sark_h2::{conn::event::Event, frame::numbers::ErrorCode, hpack::decode::limit::Admission};
-use sark_http::field::metadata::block::Validation;
+use sark_h2::{conn::event::Event, frame::numbers::ErrorCode};
+use sark_http::field::metadata::{block::Validation, hpack::decode::limit::Admission};
 pub mod common;
 
-use sark_core::manifold::stream::{Boundary, Section};
+use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole, ServerRole,
     conn::{Error, config::Config, machine::Connection},
@@ -109,10 +109,9 @@ fn headers_resume_once() {
         .resume()
         .expect("resume the fragmented header block");
     assert!(
-        matches!(server.ingress().poll_event(), Some(Event::Headers {
+        matches!(server.ingress().poll_event(), Some(Event::Trailers {
             stream_id: actual,
             boundary: Boundary::End,
-            section: Section::Trailing,
             ..
         }) if actual == id)
     );

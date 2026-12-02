@@ -1,11 +1,12 @@
+use o3::buffer::resident::bound;
+use sark_h2::server::service::Route;
+
 pub mod common;
 
 use std::{cell::Cell, convert::Infallible, num::NonZero, time::Duration};
 
-use common::{headers::Generated, recipe::Lexical, session::Serve as _};
-use dope::{
-    manifold::network::listener::handler,
-};
+use common::{headers::Generated, recipe::Lexical, session::try_serve};
+use dope::manifold::network::listener::handler;
 use dope_test::harness::{peer::Peer, server::Pair};
 use o3::base::time::Positive;
 use sark_core::manifold::stream::Boundary;
@@ -29,11 +30,18 @@ fn reset_completes_drain() {
                         Positive::from_millis::<250>(),
                         Positive::from_secs::<10>(),
                     ));
-                let reports = Lexical(&calls).try_serve(
-                    plan, source, listener,
+                let reports = try_serve(
+                    Route::<_, bound::Unbounded>::new(Lexical(&calls)),
+                    plan,
+                    source,
+                    listener,
                     |cause| panic!("{cause:?}"),
-                ).expect("H2 resources");
-                assert!(reports.events().expect("H2 retirement").is_empty(), "{reports:?}");
+                )
+                .expect("H2 resources");
+                assert!(
+                    reports.events().expect("H2 retirement").is_empty(),
+                    "{reports:?}"
+                );
                 assert_eq!(calls.get(), 0);
                 Ok::<_, Infallible>(())
             },

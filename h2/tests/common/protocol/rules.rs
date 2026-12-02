@@ -4,12 +4,7 @@ use o3::{alloc, buffer::storage::Shared};
 use sark_h2::{
     Role,
     conn::{config, config::Config, machine::Connection},
-    frame::{
-        self,
-        controls::RstStream,
-        layout::Header,
-        numbers::{ErrorCode, ParseError, Type},
-    },
+    frame::{self, numbers::ParseError},
     stream::Id,
 };
 use sark_http::field::metadata::{
@@ -26,43 +21,6 @@ use crate::common::{
     hpack,
     protocol::{ReplyError, Session},
 };
-
-pub const INVALID_PATH: &[u8] = b"x";
-
-pub const INVALID_REQUESTS: &[&[Entry<'static>]] = {
-    let [method, scheme, path, authority] = hpack::GET;
-    &[
-        &[method, scheme, path, Entry::new(b":foo", b"bar")],
-        &[method, scheme, path, Entry::new(b":status", b"200")],
-        &[method, scheme, Entry::new(b"content-type", b"text/plain"), path],
-        &[method, scheme, path, authority, Entry::new(b"connection", b"keep-alive")],
-        &[method, scheme, path, authority, Entry::new(b"keep-alive", b"timeout=5")],
-        &[method, scheme, path, authority, Entry::new(b"transfer-encoding", b"chunked")],
-        &[method, scheme, path, authority, Entry::new(b"te", b"gzip")],
-        &[
-            method,
-            Entry::new(b":scheme", b"https"),
-            Entry::new(b":authority", b"example.test"),
-            Entry::new(b":path", INVALID_PATH),
-        ],
-        &[method, scheme, path, authority, Entry::new(b"Host", b"x")],
-        &[method, scheme, Entry::new(b":path", b""), authority],
-        &[method, Entry::new(b":method", b"POST"), scheme, path, authority],
-    ]
-};
-
-pub const INVALID_RESPONSES: &[&[Entry<'static>]] = &[
-    &[Entry::new(b"content-type", b"text/plain")],
-    &[
-        Entry::new(b":status", b"200"),
-        Entry::new(b"Content-Type", b"text/plain"),
-    ],
-    &[
-        Entry::new(b":status", b"200"),
-        Entry::new(b":method", b"GET"),
-    ],
-    &[Entry::new(b":status", b"200"), Entry::new(b":foo", b"bar")],
-];
 
 #[derive(Debug)]
 pub enum Build {
@@ -239,39 +197,12 @@ impl Settings {
     }
     pub fn try_connect<R: Role, A: Push>(
         self,
-    ) -> Result<Connection<R, rules::RetainRaw, Shared, A>, ReplyError> {
+    ) -> Result<Connection<'static, R, rules::RetainRaw, Shared, A>, ReplyError> {
         let mut conn = Connection::<R>::try_push::<A>(self.config).map_err(ReplyError::Config)?;
         Session::new(&mut conn)
             .try_prime()
             .map_err(ReplyError::Protocol)?;
         Ok(conn)
-    }
-}
-
-pub struct Wire<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> Wire<'a> {
-    pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
-    }
-    pub fn try_reset(self) -> Result<Option<(Id, ErrorCode)>, ParseError> {
-        let mut out = self.bytes;
-        while !out.is_empty() {
-            let header = Header::parse(out)?;
-            let total = frame::HEADER_LEN + header.length.into_usize();
-            let (wire, tail) = out.split_at_checked(total).ok_or(ParseError::Need {
-                actual: out.len(),
-                required: total,
-            })?;
-            if header.kind == Type::RstStream {
-                let reset = RstStream::parse(header, &wire[frame::HEADER_LEN..])?;
-                return Ok(Some((reset.stream_id(), reset.error())));
-            }
-            out = tail;
-        }
-        Ok(None)
     }
 }
 

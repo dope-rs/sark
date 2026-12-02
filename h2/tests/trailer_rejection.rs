@@ -40,7 +40,7 @@ fn rejects_complete() {
         .expect("initial request");
     {
         let held = conn.ingress().poll_event().expect("request event");
-        assert!(matches!(&held, Event::Headers { .. }));
+        assert!(matches!(&held, Event::Head { .. }));
 
         let block = Fields::new(&trailers::FIELDS)
             .try_with(&mut enc)
@@ -93,7 +93,7 @@ fn rejects_complete() {
         .ingest(&next)
         .expect("HPACK state remains synchronized");
     assert!(
-        matches!(conn.ingress().poll_event(), Some(Event::Headers { stream_id: id, .. }) if id == Id::new(3).expect("next stream"))
+        matches!(conn.ingress().poll_event(), Some(Event::Head { stream_id: id, .. }) if id == Id::new(3).expect("next stream"))
     );
 }
 
@@ -113,7 +113,7 @@ fn rejects_fragments() {
         )
         .expect("initial request");
     let held = conn.ingress().poll_event().expect("request event");
-    assert!(matches!(&held, Event::Headers { .. }));
+    assert!(matches!(&held, Event::Head { .. }));
 
     let block = Fields::new(&trailers::FIELDS)
         .try_with(&mut enc)

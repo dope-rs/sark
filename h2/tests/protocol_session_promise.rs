@@ -91,7 +91,13 @@ fn rejects_push_on_tunnel() {
             let id = conn
                 .streams()
                 .headers()
-                .request(common::response::CONNECT, Boundary::More)
+                .request(
+                    [
+                        field::literal!(entry(b":method", b"CONNECT")),
+                        field::literal!(entry(b":authority", b"localhost:443")),
+                    ],
+                    Boundary::More,
+                )
                 .expect("CONNECT request");
             conn.transfer().drain(usize::MAX);
             if let Some(status) = status {
@@ -107,7 +113,7 @@ fn rejects_push_on_tunnel() {
                     .expect("CONNECT response");
                 assert!(matches!(
                     conn.ingress().poll_event(),
-                    Some(Event::Headers { .. })
+                    Some(Event::Head { .. })
                 ));
             }
             let split = if fragmented {
@@ -357,7 +363,7 @@ fn accepts_empty_head_push() {
         .expect("HEAD response ingress");
     assert!(matches!(
         conn.ingress().poll_event(),
-        Some(Event::Headers { stream_id, boundary: Boundary::End, .. })
+        Some(Event::Head { stream_id, boundary: Boundary::End, .. })
             if stream_id == Id::new(2).expect("fixture domain")
     ));
 }

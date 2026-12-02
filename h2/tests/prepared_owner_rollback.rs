@@ -1,5 +1,6 @@
 use sark_core::manifold::client::io::{self, Reject};
-use sark_h2::conn::machine::Connection;
+use sark_h2::conn::machine::{Connection, streams::Writer};
+use std::ops::ControlFlow;
 
 #[test]
 fn prepared_owner_rollback() {
@@ -11,7 +12,9 @@ fn prepared_owner_rollback() {
     let mut client = Connection::<ClientRole>::try_new().expect("H2 client allocation");
     client.transfer().drain(usize::MAX);
     let stream = client
-        .streams().headers().request_key(
+        .streams()
+        .headers()
+        .request_key(
             [
                 Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"POST"))),
                 Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"http"))),
@@ -28,11 +31,10 @@ fn prepared_owner_rollback() {
         )
         .expect("request headers");
     let expected = vec![b'y'; 4096];
-    let body = storage::Shared::try_copy(&expected).expect("retained payload");
-    let sent = client
-        .streams().retained().try_parts(stream, b"head!", &body, 0, Boundary::End)
+    let mut body = storage::Shared::try_copy(&expected).expect("retained payload");
+    let sent = Writer::try_parts(&mut client, stream, b"head!", &mut body, 0, Boundary::End)
         .expect("retained protobuf request");
-    assert!(matches!(sent, sark_h2::conn::DataOutcome::Sent(n) if n.get() == expected.len() + 5));
+    assert!(matches!(sent, ControlFlow::Continue(n) if n == expected.len() + 5));
 
     let before = client.output().len();
     for width in [1, 64 * 1024] {
@@ -59,7 +61,10 @@ fn prepared_owner_rollback() {
 
     let mut first = [0];
     assert!(
-        matches!(client.transfer().take_plain(&mut first), Ok(sark_h2::conn::event::Write::Buffered(1))),
+        matches!(
+            client.transfer().take_plain(&mut first),
+            Ok(sark_h2::conn::event::Write::Buffered(1))
+        ),
         "one byte of header progress"
     );
     assert_eq!(client.output().len(), before - 1);
@@ -68,7 +73,8 @@ fn prepared_owner_rollback() {
     let cursors = pool::Pool::try_new(1, 1).expect("one short prefix slot");
     let prefix = cursors.cursor().expect("the prefix is available");
     let rejected = client
-        .transfer().prepare(prefix)
+        .transfer()
+        .prepare(prefix)
         .err()
         .expect("one byte cannot hold a DATA header");
     assert!(matches!(
@@ -95,11 +101,19 @@ fn prepared_owner_rollback() {
     let mut prefix = [0; 64 * 1024];
     let write = client.transfer().take_plain(&mut prefix);
     assert!(
-        matches!(write, Ok(sark_h2::conn::event::Write::Owned { .. } | sark_h2::conn::event::Write::Split { .. })),
+        matches!(
+            write,
+            Ok(sark_h2::conn::event::Write::Owned { .. }
+                | sark_h2::conn::event::Write::Split { .. })
+        ),
         "the retained request remains queued"
     );
-    if let Ok(sark_h2::conn::event::Write::Owned { body, .. } | sark_h2::conn::event::Write::Split { body, .. }) = write {
-        assert_eq!(body.as_slice(), expected);
+    if let Ok(
+        sark_h2::conn::event::Write::Owned { body, .. }
+        | sark_h2::conn::event::Write::Split { body, .. },
+    ) = write
+    {
+        assert_eq!(body.contiguous(), Some(expected.as_slice()));
     }
     assert_eq!(client.output().len(), 0);
 }

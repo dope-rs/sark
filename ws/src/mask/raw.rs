@@ -22,12 +22,15 @@ unsafe impl buffer::raw::Initializer for &Init<'_> {
         self.source.len()
     }
 
-    unsafe fn initialize(self, target: *mut MaybeUninit<u8>) {
+    unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
         // SAFETY: admission supplies the full writable destination; the source
         // remains borrowed and the copy kernel never reads destination bytes.
         unsafe {
-            self.key
-                .copy_to::<false>(target.cast(), self.source.as_ptr(), self.source.len())
+            self.key.copy_to::<false>(
+                target.as_mut_ptr().cast(),
+                self.source.as_ptr(),
+                self.source.len(),
+            )
         };
     }
 }

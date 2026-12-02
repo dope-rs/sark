@@ -1,6 +1,13 @@
 use sark_http::field::{self, metadata::map::record::Entry};
 
-use crate::common::{headers::GET, response::HEAD};
+use crate::common::headers::{GET, entry};
+
+const HEAD: [field::Entry<'static>; 4] = [
+    field::literal!(entry(b":method", b"HEAD")),
+    GET[1],
+    GET[2],
+    GET[3],
+];
 
 pub const BODY: &[u8] = b"body";
 

@@ -2,7 +2,7 @@ use std::{cell::Cell, slice};
 
 use o3::{
     alloc,
-    buffer::{pool, storage, storage::Shared},
+    buffer::{storage, storage::Shared},
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
@@ -24,13 +24,8 @@ use sark_http::{
     field::{
         base64,
         metadata::{
-            block, lower,
-            map::record::{Entry, Span},
-            packed::prefix,
-            section::{
-                rules::{self, Policy, Push},
-                state::decode::{Final, Indexed, Session},
-            },
+            map::record::Entry,
+            section::rules::{Policy, Push},
         },
     },
     payload::response::headers,
@@ -77,46 +72,6 @@ pub(crate) const fn entry<'a>(
     Ok(field::Entry::pseudo(pseudo, value))
 }
 
-pub fn try_head(lengths: &[&[u8]]) -> Result<Final<rules::RetainRaw>, Build> {
-    let fields: [(&[u8], &[u8]); 4] = [
-        (b":method", b"GET"),
-        (b":scheme", b"http"),
-        (b":authority", b"x"),
-        (b":path", b"/"),
-    ];
-    let fields = fields.into_iter().chain(
-        lengths
-            .iter()
-            .map(|value| (b"content-length".as_slice(), *value)),
-    );
-    let capacity = fields
-        .clone()
-        .map(|(name, value)| prefix::Prefix::LEN + name.len() + value.len())
-        .sum();
-    let lease = pool::Span::try_new(capacity).map_err(Build::Pool)?;
-    let mut decoder = Session::<rules::RetainRaw>::try_new(
-        lease,
-        rules::Kind::Request,
-        block::Connect::Disabled,
-        Default::default(),
-    )
-    .map_err(|(_, error)| Build::Decode(error))?;
-    for (name, value) in fields {
-        let name = block::Named::from_slice(name);
-        let value = block::Valued::from_span(Span::from_slice(value));
-        let indexed = decoder.indexed(Some(name)).map_err(Build::Decode)?;
-        match indexed {
-            Indexed::Skip => {
-                decoder.validate(value.validation());
-            }
-            Indexed::Buffered(()) => decoder
-                .field::<rules::RejectPush>(name, value, field::Indexing::Allowed)
-                .map_err(Build::Decode)?,
-        }
-    }
-    decoder.finish().1.map_err(Build::Decode)
-}
-
 pub struct Generated<'a>(pub &'a [u8]);
 
 pub struct Counted<'a, S> {
@@ -125,22 +80,28 @@ pub struct Counted<'a, S> {
 }
 
 impl<S: field::Source> field::Source for Counted<'_, S> {
-    fn emit<'field>(&'field self, fields: &mut impl field::Sink<'field>) {
+    fn emit<'field, Out: field::Sink<'field>>(
+        &'field self,
+        fields: Out,
+    ) -> Result<Out, Out::Error> {
         self.calls.set(self.calls.get().saturating_add(1));
-        self.source.emit(fields);
+        self.source.emit(fields)
     }
 }
 
 impl field::Source for Generated<'_> {
-    fn emit<'field>(&'field self, fields: &mut impl field::Sink<'field>) {
-        fields.entry(field::literal!(entry(b":method", b"GET")));
-        fields.entry(field::literal!(entry(b":scheme", b"http")));
-        fields.entry(field::literal!(entry(b":authority", b"x")));
-        fields.entry(field::literal!(entry(b":path", b"/")));
+    fn emit<'field, Out: field::Sink<'field>>(
+        &'field self,
+        fields: Out,
+    ) -> Result<Out, Out::Error> {
+        let fields = fields.entry(field::literal!(entry(b":method", b"GET")))?;
+        let fields = fields.entry(field::literal!(entry(b":scheme", b"http")))?;
+        let fields = fields.entry(field::literal!(entry(b":authority", b"x")))?;
+        let fields = fields.entry(field::literal!(entry(b":path", b"/")))?;
         fields.generated(
             field::literal!(field::Lower::try_bytes(b"x-generated")),
             base64::Encoder::new(self.0),
-        );
+        )
     }
 }
 
@@ -270,19 +231,19 @@ impl Frames {
 
 use sark_http::field::metadata::section::state::Selected;
 
-pub struct Response<'a, P: Policy> {
-    conn: &'a mut Connection<ServerRole, P>,
+pub struct Response<'a, 'd, P: Policy> {
+    conn: &'a mut Connection<'d, ServerRole, P>,
 }
 
-impl<'a, P: Policy> Response<'a, P> {
-    pub fn new(conn: &'a mut Connection<ServerRole, P>) -> Self {
+impl<'a, 'd, P: Policy> Response<'a, 'd, P> {
+    pub fn new(conn: &'a mut Connection<'d, ServerRole, P>) -> Self {
         Self { conn }
     }
 
-    pub fn try_finish(self) -> Result<(), Consume<Selected<P>, P::Block>> {
+    pub fn try_finish(self) -> Result<(), Consume<'d, Selected<P>, P::Block>> {
         let conn = self.conn;
         let id = match conn.ingress().poll_event() {
-            Some(Event::Headers { stream_id: id, .. }) => id,
+            Some(Event::Head { stream_id: id, .. }) => id,
             event => return Err(Consume::Event(event)),
         };
         conn.streams()
@@ -299,15 +260,13 @@ impl<'a, P: Policy> Response<'a, P> {
 }
 
 #[derive(Debug)]
-pub enum Consume<S, B> {
-    Event(Option<Event<S, B>>),
+pub enum Consume<'d, S, B> {
+    Event(Option<Event<'d, ServerRole, S, B>>),
     Response(Error),
 }
 
 #[derive(Debug)]
 pub enum Build {
-    Pool(pool::CreateError),
-    Decode(lower::Error),
     Encoder(capacity::Error),
     Table(encode::Error),
     Encode(alloc::Error),

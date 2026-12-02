@@ -1,22 +1,21 @@
 use std::{convert::Infallible, marker};
 
+use crate::{capacity, conn};
 use dope::{
     core::driver::{self, route::Identity, schedule::app},
     manifold::client::{
         close,
-        conn::Id,
+        conn::{Id, Retired},
         deadline, port,
-        session::{Input, turns},
+        session::Input,
     },
     manifold::network::connection::egress,
 };
-use dope_fiber::reply::{self, Registration, order::Depth, recv::attach};
-use o3::{alloc, base::cell::region, buffer::pool};
-use crate::{capacity, conn};
+use dope_fiber::reply::{self, order::Depth, recv::attach};
+use o3::{alloc, base::cell::region, buffer::pool, depot::arena::slab};
 
 use crate::{
     config::report,
-    session::{Connector, route::Route},
     exchange::{
         net::{
             self, ReadyQueue as _,
@@ -24,15 +23,11 @@ use crate::{
         },
         request, reuse,
     },
+    session::{Connector, route::Route},
 };
 
-pub(crate) struct Pool<
-    'd,
-    ID: Identity,
-    Tag,
-    E = Infallible,
-    F = report::Never,
-> where
+pub(crate) struct Pool<'d, ID: Identity, Tag, E = Infallible, F = report::Never>
+where
     Tag: net::PoolTag<'d, ID>,
     F: report::Policy<E>,
 {
@@ -40,6 +35,7 @@ pub(crate) struct Pool<
     pub(crate) responses: reply::Arena<
         'd,
         net::Outcome<'d, F::Stored>,
+        reply::usage::Usage,
         net::Outcome<'d, F::Stored>,
         request::Kind,
     >,
@@ -159,7 +155,7 @@ where
         bound: &Bound<'_, 'd, ID, Tag, F::State<'d>>,
     ) -> Option<Tag> {
         let reply = self.lane(bound.position());
-        if matches!(reply.registration(), Registration::Full) {
+        if matches!(reply.registration(token), Err(slab::Vacancy::Full)) {
             return None;
         }
         self.directory.schedule(token, bound)
@@ -219,9 +215,7 @@ where
         let entry = bound.entry;
         if matches!(entry.state.get(), State::Ready(..) | State::Receiving(..)) {
             entry.state.set(State::Closing(bound.position(), bound.tag));
-            self
-                .lane(bound.position())
-                .deactivate(token);
+            self.lane(bound.position()).deactivate(token);
             entry.admission.set(reuse::Admission::Sealed);
             self.directory.ready.remove(token, &bound);
         }
@@ -272,10 +266,10 @@ where
     /// before another generation can be admitted to this slot.
     pub(crate) fn finish_close<'s, P, O>(
         source: &Connector<'s, ID, P, O>,
-        drained: turns::Drained<'d, ID, Connector<'s, ID, P, O>>,
+        drained: Retired<'d, ID, Connector<'s, ID, P, O>>,
         token: &mut region::Token<region::Identity<'d>>,
     ) where
-        P: Route<'d, ID, Tag = Tag, Error = E, Failure = F>,
+        P: Route<'s, 'd, ID, Tag = Tag, Error = E, Failure = F>,
     {
         let pool = &source.root.protocol().transport.pool;
         let id = drained.connection();
@@ -334,27 +328,28 @@ where
                 reuse::Claim::Unavailable => continue,
             }
             let reply = self.lane(bound.position());
-            let state = reply.registration();
-            if state == Registration::IdentityExhausted {
-                return net::Acquire::Reply(attach::Error::IdentityExhausted);
+            match reply.registration(driver.region_token()) {
+                Err(slab::Vacancy::IdentityExhausted) => {
+                    return net::Acquire::Reply(attach::Error::IdentityExhausted);
+                }
+                Err(slab::Vacancy::Full) => continue,
+                Ok(available) => drop(available),
             }
-            if state == Registration::Available {
-                match unsafe { F::arm(&self.reports, &entry.report, driver.region_token()) } {
-                    report::Arm::Ready => {
-                        return net::Acquire::Ready(bound);
-                    }
-                    report::Arm::Failed(error) => return net::Acquire::Failed(error),
-                    report::Arm::Exhausted => {
-                        blocked = true;
-                        if self
-                            .directory
-                            .schedule(driver.region_token(), &bound)
-                            .is_none()
-                        {
-                            self.expire(driver.region_token(), bound, io);
-                        } else {
-                            first.get_or_insert(index);
-                        }
+            match unsafe { F::arm(&self.reports, &entry.report, driver.region_token()) } {
+                report::Arm::Ready => {
+                    return net::Acquire::Ready(bound);
+                }
+                report::Arm::Failed(error) => return net::Acquire::Failed(error),
+                report::Arm::Exhausted => {
+                    blocked = true;
+                    if self
+                        .directory
+                        .schedule(driver.region_token(), &bound)
+                        .is_none()
+                    {
+                        self.expire(driver.region_token(), bound, io);
+                    } else {
+                        first.get_or_insert(index);
                     }
                 }
             }
@@ -418,6 +413,7 @@ where
         replies: reply::Arena<
             'd,
             net::Outcome<'d, F::Stored>,
+            reply::usage::Usage,
             net::Outcome<'d, F::Stored>,
             request::Kind,
         >,

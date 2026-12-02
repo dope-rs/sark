@@ -8,8 +8,8 @@ use dope::core::io::socket::option::Switch;
 use dope::manifold::app::env;
 use dope::manifold::network::listener;
 use dope::manifold::network::listener::{config, handler};
+use dope::manifold::network::wire::Spec;
 use dope::manifold::timing;
-use dope::manifold::network::connection::pool::recv::input;
 use dope::net::tcp;
 use sark_core::life::session;
 
@@ -65,7 +65,7 @@ where
         self
     }
 
-    pub(in crate::server) fn into_install<'w, 'd, W: input::Execution, R>(
+    pub(in crate::server) fn into_install<'w, 'd, W: Spec, R>(
         self,
         bound: Option<socket::Listener>,
         wire: R,

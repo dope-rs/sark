@@ -1,7 +1,11 @@
 use dope_quic::wire::stream::Id;
 use o3::{
     alloc,
-    depot::queue::{group::capacity, indexed::slab, tagged},
+    depot::{
+        arena::slab::key,
+        map,
+        queue::{indexed::slab, tagged},
+    },
 };
 
 use crate::conn::{
@@ -13,10 +17,10 @@ use crate::conn::{
     },
 };
 
-type Entries = slab::Slab<Id, (), { u32::MAX }, tagged::Hook, 2, capacity::Count<2>>;
+type Entries = slab::Slab<Id, (), { u32::MAX }, tagged::raw::Hook, 2, map::Plan>;
 
 pub(in crate::conn) struct Member {
-    key: slab::Handle,
+    key: key::Handle<(), { u32::MAX }, true>,
 }
 
 pub(in crate::conn) struct Table {
@@ -24,7 +28,7 @@ pub(in crate::conn) struct Table {
 }
 
 impl Table {
-    pub(in crate::conn) fn try_new(capacity: capacity::Count<2>) -> Result<Self, alloc::Error> {
+    pub(in crate::conn) fn try_new(capacity: map::Plan) -> Result<Self, alloc::Error> {
         Ok(Self {
             entries: Entries::try_from(capacity)?,
         })
@@ -103,7 +107,7 @@ impl Table {
                 requested: lane,
             });
         }
-        let capacity = self.entries.capacity().get();
+        let capacity = self.entries.capacity().capacity().get();
         let vacant = self
             .entries
             .vacant()

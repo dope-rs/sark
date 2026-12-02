@@ -11,8 +11,8 @@ unsafe impl Initializer for &Frame<'_> {
         self.plan.wire_len
     }
 
-    unsafe fn initialize(self, target: *mut MaybeUninit<u8>) {
-        let dst = target.cast::<u8>();
+    unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
+        let dst = target.as_mut_ptr().cast::<u8>();
         let head = usize::from(self.plan.head);
         let len = self.plan.payload_len;
         let first = if self.plan.fin {
@@ -44,7 +44,7 @@ unsafe impl Initializer for &Frame<'_> {
                     payload.cast::<[u8; 4]>().write_unaligned(mask);
                     crate::mask::Key::new(mask)
                         .initializer(self.payload)
-                        .initialize(payload.add(4).cast());
+                        .initialize(std::slice::from_raw_parts_mut(payload.add(4).cast(), len));
                 }
                 None => ptr::copy_nonoverlapping(self.payload.as_ptr(), payload, len),
             }
@@ -57,7 +57,12 @@ impl Writer<'_, '_> {
         let len = self.frame.plan.wire_len;
         // SAFETY: bind retains this exact exclusive destination with room for
         // the immutable frame; initialize writes only its admitted prefix.
-        unsafe { self.frame.initialize(self.dst.as_mut_ptr().cast()) };
+        unsafe {
+            self.frame.initialize(std::slice::from_raw_parts_mut(
+                self.dst.as_mut_ptr().cast(),
+                len,
+            ))
+        };
         len
     }
 }

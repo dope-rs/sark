@@ -1,9 +1,9 @@
-use std::num::NonZero;
+use std::ops::ControlFlow;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole,
-    conn::{self, config::Config, machine::Connection},
+    conn::{config::Config, machine::Connection},
     frame::{
         HEADER_LEN,
         layout::Header,
@@ -29,7 +29,7 @@ fn emits_one_frame() {
     let written = conn
         .streams()
         .try_parts(stream, b"header", b"payload", Boundary::End);
-    assert!(matches!(written, Ok(conn::DataOutcome::Sent(bytes)) if bytes.get() == 13));
+    assert!(matches!(written, Ok(ControlFlow::Continue(13))));
 
     let out = conn.output().first();
     let header = Header::parse(out).expect("encoded frame header");
@@ -81,10 +81,7 @@ fn keeps_admitted_prefix() {
             .streams()
             .try_parts(stream, first, second, Boundary::End)
             .expect("bounded DATA");
-        assert_eq!(
-            outcome,
-            NonZero::new(expected.len()).map_or(conn::DataOutcome::Ended, conn::DataOutcome::Sent)
-        );
+        assert_eq!(outcome, ControlFlow::Continue(expected.len()));
         conn.transfer().drain(68);
         let mut wire = [0; HEADER_LEN + 5];
         let written = conn.transfer().drain_into(&mut wire);

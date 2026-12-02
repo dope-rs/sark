@@ -1,6 +1,9 @@
 use std::{num::NonZero, ops::ControlFlow};
 
-use dope_quic::{stream::release, wire::varint};
+use dope_quic::{
+    stream::{release, send::Buffer},
+    wire::varint,
+};
 use o3::{buffer::hold, mem::slot};
 pub use outbound::Prepared;
 use output::Payload as _;
@@ -32,13 +35,11 @@ pub enum Error {
 /// A nonempty DATA frame with validated wire and retention charges.
 #[must_use = "validated DATA is invisible until committed"]
 pub struct Data<'d> {
-    pub(in crate::conn) plan: plan::Plan<output::WritePayload<'d>>,
+    pub(in crate::conn) plan: plan::Plan<Buffer<'d>>,
 }
 
 impl<'d> Data<'d> {
-    pub fn try_new(
-        body: output::WritePayload<'d>,
-    ) -> Result<Self, (Error, output::WritePayload<'d>)> {
+    pub fn try_new(body: Buffer<'d>) -> Result<Self, (Error, Buffer<'d>)> {
         let charge = body.measure();
         let Some(length) = NonZero::new(charge.wire_bytes) else {
             return Err((Error::Empty, body));
@@ -69,9 +70,13 @@ impl<'d> Pending<'d> {
         Self { fields, trailing }
     }
 
-    pub(crate) fn discard<P: rules::Policy, A: rules::Push>(
+    pub(crate) fn discard<
+        P: rules::Policy,
+        A: rules::Push,
+        H: sark_http::field::metadata::block::Initial,
+    >(
         owner: slot::Occupied<'_, Self>,
-        reply: Reply<'_, 'd, P, A>,
+        reply: Reply<'_, 'd, P, A, H>,
         target: stream::Target,
     ) {
         reply.discard_initial(target);
@@ -80,20 +85,32 @@ impl<'d> Pending<'d> {
 }
 
 mod raw {
-    use std::{mem::{self, MaybeUninit}, ptr};
     use super::*;
+    use std::{
+        mem::{self, MaybeUninit},
+        ptr,
+    };
 
     impl<'d> Pending<'d> {
-        pub(crate) fn send<'s, M: release::Mode, P: rules::Policy, A: rules::Push>(
+        pub(crate) fn send<
+            's,
+            M: release::Mode,
+            P: rules::Policy,
+            A: rules::Push,
+            H: sark_http::field::metadata::block::Initial,
+        >(
             owner: slot::Occupied<'s, Self>,
-            reply: Reply<'_, 'd, P, A>,
+            reply: Reply<'_, 'd, P, A, H>,
             target: stream::Target,
         ) -> Result<ControlFlow<slot::Occupied<'s, Self>, M::Projection>, conn::Error> {
             let conn = reply.conn;
             let stream = target.stream_id().get();
             let published = conn.qpack.published();
             let initial = conn.qpack.qpack_encoder.initial(stream);
-            if initial.as_ref().is_some_and(|head| !head.is_ready(published)) {
+            if initial
+                .as_ref()
+                .is_some_and(|head| !head.is_ready(published))
+            {
                 return Ok(ControlFlow::Break(owner));
             }
             let mut backing = owner.into_uninit();
@@ -101,25 +118,30 @@ mod raw {
             mem::forget(backing);
             // The original occupied value uniquely owns both entry fields.
             let fields = unsafe {
-                slot::Vacant::new(&mut *ptr::addr_of_mut!((*place).fields)
-                    .cast::<MaybeUninit<Entry<'d>>>()).assume_init()
+                slot::raw::Vacant::new(
+                    &mut *ptr::addr_of_mut!((*place).fields).cast::<MaybeUninit<Entry<'d>>>(),
+                )
+                .assume_init()
             };
             let attempt = match unsafe { &mut *ptr::addr_of_mut!((*place).trailing) } {
-                None => match write::Single::new(&mut conn.queues, target, fields) {
+                None => match write::Permit::new(&mut conn.queues, [(target, fields)]) {
                     Ok(permit) => Ok(permit.commit::<M>()),
                     Err(rejected) => {
-                        let ([fields], error) = rejected.into_parts();
+                        let ([(_, fields)], error) = rejected.into_parts();
                         mem::forget(fields.into_uninit());
                         Err(error)
                     }
                 },
                 Some(trailing) => {
                     let trailing = unsafe {
-                        slot::Vacant::new(&mut *ptr::from_mut(trailing)
-                            .cast::<MaybeUninit<Entry<'d>>>()).assume_init()
+                        slot::raw::Vacant::new(
+                            &mut *ptr::from_mut(trailing).cast::<MaybeUninit<Entry<'d>>>(),
+                        )
+                        .assume_init()
                     };
                     match write::Permit::new(
-                        &mut conn.queues, [(target, fields), (target, trailing)],
+                        &mut conn.queues,
+                        [(target, fields), (target, trailing)],
                     ) {
                         Ok(permit) => Ok(permit.commit::<M>()),
                         Err(rejected) => {
@@ -133,13 +155,15 @@ mod raw {
             };
             match attempt {
                 Ok(retained) => {
-                    if let Some(initial) = initial { initial.publish_initial(); }
+                    if let Some(initial) = initial {
+                        initial.publish_initial();
+                    }
                     Ok(ControlFlow::Continue(retained))
                 }
                 Err(error) => {
                     // Rejected admission returned every unchanged initialized field.
                     let owner = unsafe {
-                        slot::Vacant::new(&mut *place.cast::<MaybeUninit<Self>>()).assume_init()
+                        slot::raw::Vacant::new(&mut *place.cast::<MaybeUninit<Self>>()).assume_init()
                     };
                     if conn.queues.is_pressure(&error) {
                         Ok(ControlFlow::Break(owner))
@@ -180,9 +204,7 @@ impl<'d, T: output::Payload<'d>> write::Stage<'d> for (Plan<T>, Boundary) {
     }
 }
 
-impl<'d, T: output::Payload<'d>> write::Stage<'d>
-    for (slot::Occupied<'_, Plan<T>>, Boundary)
-{
+impl<'d, T: output::Payload<'d>> write::Stage<'d> for (slot::Occupied<'_, Plan<T>>, Boundary) {
     fn class(&self) -> budget::WriteClass {
         budget::WriteClass::Regular
     }
@@ -198,23 +220,34 @@ impl<'d, T: output::Payload<'d>> write::Stage<'d>
 
 /// Exclusive capability for one response admission transaction.
 #[repr(transparent)]
-pub struct Reply<'a, 'd, P: rules::Policy = rules::RetainRaw, A: rules::Push = rules::RejectPush> {
-    conn: &'a mut conn::Connection<'d, P, A>,
+pub struct Reply<
+    'a,
+    'd,
+    P: rules::Policy = rules::RetainRaw,
+    A: rules::Push = rules::RejectPush,
+    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+> {
+    conn: &'a mut conn::Connection<'d, P, A, H>,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push> Reply<'a, 'd, P, A> {
-    pub(in crate::conn) const fn new(conn: &'a mut conn::Connection<'d, P, A>) -> Self {
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
+    Reply<'a, 'd, P, A, H>
+{
+    pub(in crate::conn) const fn new(conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
 
     pub(crate) fn discard_initial(self, target: stream::Target) {
-        self.conn.qpack.qpack_encoder.discard_initial(target.stream_id().get());
+        self.conn
+            .qpack
+            .qpack_encoder
+            .discard_initial(target.stream_id().get());
     }
 
     pub fn finish(self, target: impl Into<stream::Target>) -> Result<hold::Charge, conn::Error> {
         let conn = self.conn;
         let target = target.into();
-        let prefix = output::WritePrefix::Inline(o3::buffer::storage::inline::Bytes::new());
+        let prefix = crate::frame::Prefix::Inline(o3::buffer::storage::inline::Bytes::new());
         let retained = prefix.retention();
         let entry = Entry::single(budget::WriteClass::Regular, prefix, Boundary::End);
         conn.queues.enqueue(target, entry)?;
@@ -240,15 +273,17 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Reply<'a, 'd, P, A> {
         owner: slot::Occupied<'s, Plan<Chunk<'d>>>,
     ) -> Result<M::Projection, (conn::Error, slot::Occupied<'s, Plan<Chunk<'d>>>)> {
         let conn = self.conn;
-        let ([(owner, _)], error) = match write::Single::new(
-            &mut conn.queues, target, (owner, Boundary::More),
-        ) {
-            Ok(permit) => return Ok(permit.commit::<M>()),
-            Err(rejected) => rejected.into_parts(),
-        };
+        let ([(_, (owner, _))], error) =
+            match write::Permit::new(&mut conn.queues, [(target, (owner, Boundary::More))]) {
+                Ok(permit) => return Ok(permit.commit::<M>()),
+                Err(rejected) => rejected.into_parts(),
+            };
         let error = if conn.queues.is_pressure(&error) {
-            conn.queues.write_budget.check_pending(owner.charge(), budget::WriteClass::Regular)
-                .err().unwrap_or(error)
+            conn.queues
+                .write_budget
+                .check_pending(owner.charge(), budget::WriteClass::Regular)
+                .err()
+                .unwrap_or(error)
         } else {
             error
         };
@@ -262,11 +297,11 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Reply<'a, 'd, P, A> {
         boundary: Boundary,
     ) -> Result<M::Projection, (conn::Error, Plan<T>)> {
         let conn = self.conn;
-        use write::Single;
-        let ([(plan, _)], error) = match Single::new(&mut conn.queues, target, (plan, boundary)) {
-            Ok(permit) => return Ok(permit.commit::<M>()),
-            Err(rejected) => rejected.into_parts(),
-        };
+        let ([(_, (plan, _))], error) =
+            match write::Permit::new(&mut conn.queues, [(target, (plan, boundary))]) {
+                Ok(permit) => return Ok(permit.commit::<M>()),
+                Err(rejected) => rejected.into_parts(),
+            };
         let error = if conn.queues.is_pressure(&error) {
             conn.queues
                 .write_budget
@@ -278,15 +313,36 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Reply<'a, 'd, P, A> {
         };
         Err((error, plan))
     }
+}
 
+impl<'a, 'd, P: rules::Policy, A: rules::Push>
+    Reply<'a, 'd, P, A, sark_http::field::metadata::block::Plan>
+{
     pub fn prepare<S: field::Source>(
         self,
         target: impl Into<stream::Target>,
         fields: S,
-    ) -> Result<Prepared<'a, 'd, P>, conn::Error> {
+    ) -> Result<Prepared<'a, 'd>, conn::Error> {
         let conn = self.conn;
         let target = target.into();
-        conn.stage(target, frame::TYPE_HEADERS, None, fields, Boundary::More)
+        let encoder_capacity =
+            o3::depot::capacity::Count::new((conn.qpack.qpack_encoder.maximum() / 32) as u32);
+        let (fields, _) = outbound::Section::frame(
+            target,
+            frame::TYPE_HEADERS,
+            None,
+            &mut conn.qpack.qpack_encoder,
+            conn.settings.peer_settings.as_ref(),
+            fields,
+            Boundary::More,
+        )?;
+        Ok(Prepared::new(
+            fields,
+            &mut conn.queues,
+            conn.session.qpack_encoder,
+            &mut conn.qpack.pending_encoder,
+            encoder_capacity,
+        ))
     }
 }
 

@@ -1,3 +1,4 @@
+use o3::buffer::storage::Shared;
 use common::{
     headers::{Frames, Response},
     protocol::Session,
@@ -41,7 +42,7 @@ fn writes_generated() {
         .expect("generated request frame");
     let headers = loop {
         let event = server.ingress().poll_event().expect("request event");
-        if let Event::Headers { head, .. } = event {
+        if let Event::Head { head, .. } = event {
             let (headers, _, _) = head.into_parts();
             break headers;
         }
@@ -100,7 +101,7 @@ fn atomic_has_no_alloc() {
             .get_mut()
             .try_budget(Config::default().inbound_capacity, token.proof())
             .expect("ingress capacity");
-        let mut conn = Connection::<ServerRole, rules::Discard, resident::Shared<'_>>::from_plan(
+        let mut conn = Connection::<ServerRole, rules::Discard, Shared<resident::State<'_>>>::from_plan(
             Validated::new(Config::default()).expect("default H2 configuration"),
         )
         .expect("shared server allocation");
@@ -114,10 +115,10 @@ fn atomic_has_no_alloc() {
             .try_split()
             .expect("header fixture construction");
         conn.ingress()
-            .ingest_owned(resident::Shared::from(first))
+            .ingest_owned(Shared::<resident::State<'_>>::from(first))
             .expect("first fragment");
         conn.ingress()
-            .ingest_owned(resident::Shared::from(second))
+            .ingest_owned(Shared::<resident::State<'_>>::from(second))
             .expect("second fragment");
         assert!(
             Session::new(&mut conn)
@@ -132,10 +133,10 @@ fn atomic_has_no_alloc() {
             .expect("header fixture construction");
         let (count, _) = Tracker::during(|| {
             conn.ingress()
-                .ingest_owned(resident::Shared::from(first))
+                .ingest_owned(Shared::<resident::State<'_>>::from(first))
                 .expect("first fragment");
             conn.ingress()
-                .ingest_owned(resident::Shared::from(second))
+                .ingest_owned(Shared::<resident::State<'_>>::from(second))
                 .expect("second fragment");
             assert!(
                 Session::new(&mut conn)

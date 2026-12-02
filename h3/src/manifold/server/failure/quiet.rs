@@ -1,6 +1,6 @@
 use std::{convert::Infallible, net};
 
-use dope_quic::runtime::mux::handler::hook::wire::packet;
+use dope_quic::errors::{self, detail::Diagnostic};
 use o3::buffer::hold::evidence;
 use sark_core::{
     body::credit,
@@ -20,8 +20,12 @@ impl<O> Quiet<O> {
 }
 
 impl<O: Packet> Packet for Quiet<O> {
-    fn packet(&mut self, from: net::SocketAddr, len: usize, error: packet::Failure<'_>) {
-        self.0.packet(from, len, error);
+    fn diagnostic(&mut self, from: net::SocketAddr, len: usize, error: &Diagnostic) {
+        self.0.diagnostic(from, len, error);
+    }
+
+    fn receive(&mut self, from: net::SocketAddr, len: usize, error: errors::Receive) {
+        self.0.receive(from, len, error);
     }
 }
 
@@ -49,14 +53,10 @@ impl<C: Copy, S: Copy, O> life::Mode<C, S> for Quiet<O> {
         _: usize,
         _: evidence::Off,
         _: evidence::Off,
-    ) {}
+    ) {
+    }
 
-    fn retained(
-        &mut self,
-        _: exchange::Id<C, S>,
-        _: evidence::Off,
-        _: sark_http::owner::Change,
-    ) {}
+    fn retained(&mut self, _: exchange::Id<C, S>, _: evidence::Off, _: sark_http::owner::Change) {}
 
     fn observer(&mut self) -> Option<&mut Self::Observer> {
         None

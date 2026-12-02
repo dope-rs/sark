@@ -211,7 +211,7 @@ fn reset_reuses_budget() {
         let mut bytes = Vec::new();
         TYPE_HEADERS.encode(&mut bytes).expect("varint");
         assert_eq!(bytes.len(), 1);
-        storage::Shared::try_from(&mut bytes).map(resident::Shared::from)
+        storage::Shared::try_from(&mut bytes).map(storage::Shared::<resident::State<'_>>::from)
     };
 
     let first = (partial()).expect("first partial header must retain its owner");

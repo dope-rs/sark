@@ -1,14 +1,8 @@
+use dope_quic::stream::send::Buffer;
 use dope_quic::wire::varint::VarInt;
-use o3::{
-    alloc,
-    buffer::{hold, segments::source::Sequence},
-};
+use o3::{alloc, buffer::hold};
 use sark_h3::{
-    conn::{
-        event::{Event, Identity},
-        output,
-        output::{Content, WritePayload, WritePrefix},
-    },
+    conn::{output, output::Content},
     frame::TYPE_DATA,
 };
 
@@ -25,18 +19,6 @@ impl Prefix for VarInt {
     }
 }
 
-pub trait Data<'d> {
-    fn into_data(self) -> Option<Sequence<'d>>;
-}
-impl<'d, S, B, I: Identity> Data<'d> for Option<Event<'d, S, B, I>> {
-    fn into_data(self) -> Option<Sequence<'d>> {
-        match self {
-            Some(Event::Data { data, .. }) => Some(data),
-            _ => None,
-        }
-    }
-}
-
 pub trait Write {
     fn into_bytes(self) -> Vec<u8>;
     fn charge(&self) -> Option<hold::Charge>;
@@ -46,21 +28,24 @@ impl Write for output::Write<'_> {
         let (mut bytes, payload) = match self.content {
             Content::Wire { prefix, payload } => (
                 match prefix {
-                    WritePrefix::Inline(prefix) => prefix.as_ref().to_vec(),
-                    WritePrefix::Owned(bytes) => bytes,
+                    sark_h3::frame::Prefix::Inline(prefix) => prefix.as_ref().to_vec(),
+                    sark_h3::frame::Prefix::Owned(bytes) => bytes,
                 },
-                payload.map(WritePayload::Owned),
+                payload.map(Buffer::Owned),
             ),
-            Content::Data { length, payload } => (
-                TYPE_DATA.try_prefix(length).expect("DATA prefix"),
-                Some(payload),
-            ),
+            Content::Data { length, payload } => {
+                (TYPE_DATA.try_prefix(length).expect("DATA prefix"), payload)
+            }
         };
         if let Some(payload) = payload {
             match payload {
-                WritePayload::Owned(payload) => bytes.extend_from_slice(&payload),
-                WritePayload::Retained(payload) => {
-                    for segment in payload.segments() {
+                Buffer::Inline(payload) => bytes.extend_from_slice(payload.as_ref()),
+                Buffer::Owned(payload) => bytes.extend_from_slice(&payload),
+                Buffer::Copied(payload) => bytes.extend_from_slice(payload.as_slice()),
+                Buffer::Allocated(payload) => bytes.extend_from_slice(payload.as_ref()),
+                Buffer::Complete(payload) => bytes.extend_from_slice(payload.as_ref()),
+                Buffer::Retained(payload) => {
+                    for segment in &payload {
                         bytes.extend_from_slice(segment);
                     }
                 }
@@ -77,19 +62,21 @@ impl Write for output::Write<'_> {
         let (prefix, payload) = match &self.content {
             Content::Wire { prefix, payload } => (
                 match prefix {
-                    WritePrefix::Inline(_) => hold::Charge::default(),
-                    WritePrefix::Owned(bytes) => owned(bytes),
+                    sark_h3::frame::Prefix::Inline(_) => hold::Charge::default(),
+                    sark_h3::frame::Prefix::Owned(bytes) => owned(bytes),
                 },
                 payload.as_ref(),
             ),
             Content::Data {
-                payload: WritePayload::Owned(bytes),
-                ..
-            } => (hold::Charge::default(), Some(bytes)),
-            Content::Data {
-                payload: WritePayload::Retained(_),
+                payload: Some(Buffer::Retained(_)),
                 ..
             } => return None,
+            Content::Data { payload, .. } => {
+                return Some(match payload {
+                    Some(payload) => hold::Charge::from(payload),
+                    None => hold::Charge::default(),
+                });
+            }
         };
         let body = payload.map_or(hold::Charge::default(), owned);
         Some(hold::Charge {

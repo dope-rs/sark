@@ -1,27 +1,26 @@
+use dope::core::executor::task::{Fiber, time::budget};
 use dope::{
-    core::driver::route::{Identity, KeyTag},
     core::client,
+    core::driver::route::{Identity, KeyTag},
 };
-use dope_fiber::abi;
 use sark_http::method::Method;
 
 pub mod channel;
 pub mod config;
-pub mod session;
 pub mod dynamic;
 pub(crate) mod exchange;
 pub mod process;
 pub mod request;
+pub mod session;
 mod stream;
 
 pub use stream::Stream;
 
-use std::{convert::Infallible, num};
+use std::convert::Infallible;
 
-use dope_fiber::{reply::recv::attach, task::time::budget};
-use o3::{alloc, depot::queue::tagged::lane};
+use dope_fiber::reply::recv::attach;
+use o3::alloc;
 use protocol::redirect;
-use reply::detach;
 use sark_http::{field, payload::compress::inflate, uri};
 
 mod failure;
@@ -41,7 +40,6 @@ pub use safety::Safety;
 #[repr(u8)]
 #[derive(Debug)]
 pub enum OriginError {
-    Lane(lane::Error<num::NonZero<u32>>),
     HttpsRequiresTls,
     UnsupportedScheme,
     MissingScheme,
@@ -77,7 +75,6 @@ pub enum Error<E = Infallible, M = Infallible> {
     Request(RequestError),
     Decompression(inflate::DecodeError),
     Reply(attach::Error),
-    Detach(detach::Error),
 }
 
 impl<E, M> Error<E, M> {
@@ -99,7 +96,6 @@ impl<E, M> Error<E, M> {
             Self::Request(error) => Error::Request(error),
             Self::Decompression(error) => Error::Decompression(error),
             Self::Reply(error) => Error::Reply(error),
-            Self::Detach(error) => Error::Detach(error),
         }
     }
 }
@@ -151,7 +147,7 @@ pub trait Request<'app, 'd: 'app, ID: Identity = KeyTag<0>> {
         path: &'r str,
         headers: &'r [(&'r str, &'r str)],
         body: &'r [u8],
-    ) -> impl abi::Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Self::Error>> + 'r;
+    ) -> impl Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Self::Error>> + 'r;
 }
 
 /// Requests that return the first decoded response without following redirects.
@@ -163,7 +159,7 @@ pub trait Once<'app, 'd: 'app, ID: Identity = KeyTag<0>>: Request<'app, 'd, ID> 
         path: &'r str,
         headers: &'r [(&'r str, &'r str)],
         body: &'r [u8],
-    ) -> impl abi::Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Self::Error>> + 'r;
+    ) -> impl Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Self::Error>> + 'r;
 }
 
 /// Readiness of an installed connector and its exact registration failure.
@@ -172,5 +168,5 @@ pub trait Ready<'d> {
 
     fn connections(&self) -> usize;
 
-    fn wait_active<'r>(&'r self) -> impl abi::Fiber<'d, Output = Result<(), Self::Error>> + 'r;
+    fn wait_active<'r>(&'r self) -> impl Fiber<'d, Output = Result<(), Self::Error>> + 'r;
 }

@@ -20,25 +20,6 @@ fn drains_gracefully() {
     assert!(conn.status().is_goaway());
     assert!(conn.status().is_draining());
     assert!(matches!(
-        conn.control().finish(Quiescence::Quiet),
-        Drain::Complete
-    ));
-    assert!(!conn.status().is_draining());
-    assert!(matches!(
-        conn.control().finish(Quiescence::Quiet),
-        Drain::Pending
-    ));
-}
-
-#[test]
-fn awaits_quiescence() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server carrier");
-    conn.transfer().drain(usize::MAX);
-    assert!(matches!(
-        conn.control().drain(Quiescence::Busy),
-        Drain::Pending
-    ));
-    assert!(matches!(
         conn.control().finish(Quiescence::Busy),
         Drain::Pending
     ));
@@ -47,7 +28,12 @@ fn awaits_quiescence() {
         conn.control().finish(Quiescence::Quiet),
         Drain::Complete
     ));
+    assert!(!conn.status().is_draining());
     assert!(conn.status().is_closing());
+    assert!(matches!(
+        conn.control().finish(Quiescence::Quiet),
+        Drain::Pending
+    ));
 }
 
 #[test]

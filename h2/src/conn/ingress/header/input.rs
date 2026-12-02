@@ -9,7 +9,12 @@ use crate::conn::{
 };
 
 /// Header bytes either remain in the queue or borrow the current receive turn.
-pub(crate) enum Input<'a, 'bytes, 'd, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>> {
+pub(crate) enum Input<
+    'a,
+    'bytes,
+    'd,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+> {
     Queued(&'a mut input::FrameInput<'d, C>),
     Borrowed {
         bytes: &'bytes [u8],
@@ -22,7 +27,9 @@ pub(crate) enum Bytes<'a, C> {
     Borrowed(&'a [u8]),
 }
 
-impl<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>> Input<'_, '_, 'd, C> {
+impl<'d, C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>>
+    Input<'_, '_, 'd, C>
+{
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Queued(input) => input.bytes.len(),
@@ -37,7 +44,7 @@ impl<'d, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Sh
             have: self.len(),
         };
         match self {
-            Self::Queued(input) => input.bytes.get(range).map(Bytes::Queued),
+            Self::Queued(input) => input.bytes.prefix(usize::MAX).get(range).map(Bytes::Queued),
             Self::Borrowed { bytes, .. } => bytes.get(range).map(Bytes::Borrowed),
         }
         .ok_or(error)

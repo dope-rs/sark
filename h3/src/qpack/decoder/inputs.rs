@@ -7,7 +7,7 @@ use crate::{
     sources,
 };
 
-pub(super) trait Input<'a> {
+pub(crate) trait Input<'a> {
     type Source: crate::Source + ?Sized + 'a;
 
     fn remaining(&self) -> usize;
@@ -20,7 +20,7 @@ pub(super) trait Input<'a> {
         integer::PrefixedInt<BITS>: literal::Prefix;
 }
 
-pub(super) enum Prepared<I> {
+pub(crate) enum Prepared<I> {
     Ready(DecodePlan<I>),
     Blocked(qpack::Reference),
 }
@@ -130,7 +130,7 @@ pub(crate) struct Segmented<'a, S: crate::Source + ?Sized> {
 }
 
 impl<'a, S: crate::Source + ?Sized> Segmented<'a, S> {
-    pub(super) fn new(source: &'a S) -> Self {
+    pub(crate) fn new(source: &'a S) -> Self {
         Self {
             cursor: source.cursor(),
             source: marker::PhantomData,

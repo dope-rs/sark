@@ -14,7 +14,7 @@ pub struct Setup {
 }
 
 impl Setup {
-    pub(in crate::manifold::server) fn try_new(config: Config) -> Result<Self, ConfigError> {
+    pub fn try_new(config: Config) -> Result<Self, ConfigError> {
         let protocol = plan::Config::new(config.protocol).map_err(ConfigError::Protocol)?;
         let slots = hash::Plan::try_from(protocol.stream_plan()).map_err(ConfigError::Requests)?;
         let chunks = capacity::Count::try_from(config.max_connection_body_chunks)

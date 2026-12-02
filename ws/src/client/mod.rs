@@ -1,14 +1,17 @@
 use std::{num, task};
 
 use dope::core::Errno;
+use dope::core::client;
 use dope::core::driver::route::{Identity, KeyTag};
+use dope::core::executor::task::{
+    Fiber, PollCall,
+    wait::{self, Waiter},
+};
 use dope::manifold::app::receive;
 use dope::manifold::client::{close, conn, deadline, open};
-use dope::manifold::network::connection::event;
 use dope::manifold::network::connection::egress::metadata::batch;
 use dope::manifold::network::connection::egress::reserve::exact;
-use dope::core::client;
-use dope_fiber::{abi, wait};
+use dope::manifold::network::connection::event;
 use o3::{
     alloc,
     base::cell::{local, region},
@@ -156,9 +159,9 @@ impl CloseReason {
     fn lifecycle(&self) -> close::Reason {
         match self {
             Self::RemoteClose { .. } => close::Reason::Remote,
-            Self::Decode(
-                Fault::Frame(crate::inbound::Fault::Allocation(_)),
-            ) => close::Reason::Local(close::LocalOrigin::ResourceFailure),
+            Self::Decode(Fault::Frame(crate::inbound::Fault::Allocation(_))) => {
+                close::Reason::Local(close::LocalOrigin::ResourceFailure)
+            }
             Self::Decode(_) | Self::Protocol => close::Reason::Protocol,
             Self::Io(_) => close::Reason::Transport,
             Self::Transport => close::Reason::Transport,
@@ -257,32 +260,20 @@ impl<B: ?Sized, ID: Identity> Clone for Handle<'_, '_, '_, B, ID> {
     }
 }
 
-impl<'app, 'life: 'app, 'd: 'life, B: ?Sized, ID: Identity>
-    Handle<'app, 'life, 'd, B, ID>
-{
+impl<'app, 'life: 'app, 'd: 'life, B: ?Sized, ID: Identity> Handle<'app, 'life, 'd, B, ID> {
     pub fn wait_active<'b>(
         &'b self,
-    ) -> impl abi::Fiber<'d, Output = Result<(), Active<wait::Error<'d>>>> + 'b {
-        use dope_fiber::task::done::Wait;
-        let handle = *self;
-        Wait::new(move |cx, waiter| {
-            let shared = &handle.port.shared;
-            match handle.port.active() {
-                Ok(true) => return task::Poll::Ready(Ok(())),
-                Err(cause) => return task::Poll::Ready(Err(Active::Exhausted(cause))),
-                Ok(false) => {}
-            }
-            if let Err(error) = shared.active_waiters.try_register(waiter, cx.as_ref()) {
-                return task::Poll::Ready(Err(Active::Wait(error)));
-            }
-            task::Poll::Pending
-        })
+    ) -> impl Fiber<'d, Output = Result<(), Active<wait::Error<'d>>>> + 'b {
+        WaitActive::<'b, 'd, ID> {
+            waiter: Waiter::new(),
+            port: self.port,
+        }
     }
 
     pub fn send_text<'b>(
         &'b self,
         data: &'b str,
-    ) -> impl abi::Fiber<'d, Output = Result<(), Error>> + 'b {
+    ) -> impl Fiber<'d, Output = Result<(), Error>> + 'b {
         self.port.send(0x1, data.as_bytes())
     }
 
@@ -297,14 +288,47 @@ impl<'app, 'life: 'app, 'd: 'life, B: ?Sized, ID: Identity>
     pub fn send_binary<'b>(
         &'b self,
         data: &'b [u8],
-    ) -> impl abi::Fiber<'d, Output = Result<(), Error>> + 'b {
+    ) -> impl Fiber<'d, Output = Result<(), Error>> + 'b {
         self.port.send(0x2, data)
     }
 
     pub fn close<'b>(
         &'b self,
         close: crate::inbound::Close<'b>,
-    ) -> impl abi::Fiber<'d, Output = Result<(), Error>> + 'b {
+    ) -> impl Fiber<'d, Output = Result<(), Error>> + 'b {
         self.port.close(close)
+    }
+}
+
+#[pin_project::pin_project]
+struct WaitActive<'life, 'd: 'life, ID: Identity> {
+    #[pin]
+    waiter: Waiter<'life, 'd>,
+    port: &'life channel::Port<'d, ID>,
+}
+
+impl<'life, 'd: 'life, ID: Identity> Fiber<'d> for WaitActive<'life, 'd, ID> {
+    type Output = Result<(), Active<wait::Error<'d>>>;
+
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+        let (this, context) = call.into_parts();
+        let this = this.project();
+        let port = *this.port;
+        let result = match port.active() {
+            Ok(true) => Ok(()),
+            Err(cause) => Err(Active::Exhausted(cause)),
+            Ok(false) => {
+                match port
+                    .shared
+                    .active_waiters
+                    .try_register(this.waiter.as_ref(), context)
+                {
+                    Ok(()) => return task::Poll::Pending,
+                    Err(cause) => Err(Active::Wait(cause)),
+                }
+            }
+        };
+        this.waiter.as_ref().unregister();
+        task::Poll::Ready(result)
     }
 }

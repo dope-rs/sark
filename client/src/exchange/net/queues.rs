@@ -7,9 +7,14 @@ use dope::core::driver::{
         queue::{Error, Queue, Registration},
     },
 };
-use o3::{alloc, base::cell::region, depot::queue};
+use o3::{
+    alloc::{self, array},
+    base::cell::region,
+    depot::{self, queue},
+};
 use queue::{
     indexed::lanes::{self, entry},
+    links,
     resident::Fixed,
     tagged,
 };
@@ -48,7 +53,14 @@ pub(crate) trait ReadyQueue<'d, ID: Identity, Tag: Copy> {
 }
 
 pub(crate) struct FixedReady<'d, ID: Identity> {
-    queue: region::Value<region::Identity<'d>, lanes::Fifo<(), 1, NonZero<u32>>>,
+    queue: region::Value<
+        region::Identity<'d>,
+        array::raw::Block<
+            lanes::Value<()>,
+            tagged::Domain<[links::raw::Chain; 1], NonZero<u32>>,
+            [links::raw::Chain; 1],
+        >,
+    >,
     route: PhantomData<fn(ID) -> ID>,
 }
 
@@ -58,15 +70,16 @@ impl<'d, ID: Identity> FixedReady<'d, ID> {
         token: &region::Token<region::Identity<'d>>,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
-            queue: token.bind(lanes::Fifo::try_from(capacity)?),
+            queue: token.bind(
+                tagged::Domain::<[links::raw::Chain; 1], _>::new(capacity).allocate::<()>()?,
+            ),
             route: PhantomData,
         })
     }
 
     pub(crate) fn has_ready(&self, token: &region::Token<region::Identity<'d>>) -> bool {
-        tagged::Endpoint::constant::<0>(token.borrow(&self.queue))
-            .front()
-            .is_some()
+        let [head] = depot::raw::TagStore::heads(token.borrow(&self.queue));
+        head.first().is_some()
     }
 }
 
@@ -79,8 +92,20 @@ impl<'d, ID: Identity> ReadyQueue<'d, ID, ()> for FixedReady<'d, ID> {
         bound: &Bound<'_, 'd, ID, (), S>,
     ) -> Result<(), entry::Error<NonZero<u32>>> {
         let queue = token.borrow_mut(&self.queue);
-        if let Some(vacant) = queue.entry::<0>(bound.connection().index().into_usize())? {
-            vacant.insert::<false>(()).commit();
+        let index = bound.connection().index().into_usize();
+        let Some(node) = queue.get(index) else {
+            return Err(entry::Error {
+                index,
+                capacity: queue.extent().capacity(),
+            });
+        };
+        // SAFETY: this node is within the same admitted u32 allocation.
+        let index = unsafe { <links::Index as depot::raw::Word>::from_offset(index) };
+        if !node.hook.is_linked(index) {
+            // SAFETY: the token exclusively lends this root and its detached node.
+            unsafe {
+                node.hook.push::<false, _>(queue, NonZero::<u32>::MAX, index)
+            };
         }
         Ok(())
     }
@@ -90,21 +115,34 @@ impl<'d, ID: Identity> ReadyQueue<'d, ID, ()> for FixedReady<'d, ID> {
         token: &mut region::Token<region::Identity<'d>>,
         bound: &Bound<'_, 'd, ID, (), S>,
     ) {
-        token
-            .borrow_mut(&self.queue)
-            .remove_if(bound.connection().index().into_usize(), |()| true);
+        let queue = token.borrow_mut(&self.queue);
+        let index = bound.connection().index().into_usize();
+        let Some(node) = queue.get(index) else {
+            return;
+        };
+        // SAFETY: this node is within the same admitted u32 allocation.
+        let index = unsafe { <links::Index as depot::raw::Word>::from_offset(index) };
+        if node.hook.is_linked(index) {
+            // SAFETY: the token retains the original linked node and all its neighbors.
+            unsafe { node.hook.unlink(queue, index) };
+        }
     }
 
-    fn pop_front(&self, token: &mut region::Token<region::Identity<'d>>, (): ()) -> Option<usize> {
-        tagged::Endpoint::constant::<0>(token.borrow_mut(&self.queue))
-            .pop_entry()
-            .map(|(index, ())| index)
+    fn pop_front(
+        &self,
+        token: &mut region::Token<region::Identity<'d>>,
+        (): (),
+    ) -> Option<usize> {
+        let queue = token.borrow_mut(&self.queue);
+        let [head] = depot::raw::TagStore::heads(queue);
+        // SAFETY: the token exclusively lends this root and its original single head.
+        unsafe { tagged::raw::Head::pop_front(head, queue, NonZero::<u32>::MAX) }
+            .map(|index| index.get())
     }
 
     fn front(&self, token: &mut region::Token<region::Identity<'d>>, (): ()) -> Option<usize> {
-        tagged::Endpoint::constant::<0>(token.borrow(&self.queue))
-            .front()
-            .map(|entry| entry.key().get())
+        let [head] = depot::raw::TagStore::heads(token.borrow(&self.queue));
+        head.first().map(|index| index.get())
     }
 }
 

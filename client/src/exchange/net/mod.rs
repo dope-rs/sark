@@ -1,5 +1,9 @@
 use std::{convert::Infallible, time};
 
+use crate::{
+    capacity,
+    conn::{self, Kind},
+};
 use dope::{
     core::driver::{self, route::Identity, schedule::ready::wake::queue, storage},
     manifold::{
@@ -16,14 +20,7 @@ use dope_fiber::reply::{self, layout};
 use o3::{
     base::cell::region,
     buffer::pool,
-    depot::{
-        capacity::Count,
-        queue::resident::Fixed,
-    },
-};
-use crate::{
-    capacity,
-    conn::{self, Kind},
+    depot::{capacity::Count, queue::resident::Fixed},
 };
 
 use crate::protocol::codec::output::Bound;
@@ -51,7 +48,7 @@ pub(crate) use queues::{PoolTag, ReadyQueue};
 pub(crate) use tagged::Tagged;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Open {
+pub enum Open {
     Transport(error::Open),
     Reply(reply::Error),
 }
@@ -140,13 +137,8 @@ impl Plan {
     }
 }
 
-pub(crate) struct Transport<
-    'd,
-    ID: Identity,
-    Tag = (),
-    E = Infallible,
-    F = report::Never,
-> where
+pub(crate) struct Transport<'d, ID: Identity, Tag = (), E = Infallible, F = report::Never>
+where
     Tag: PoolTag<'d, ID>,
     F: report::Policy<E>,
 {
@@ -155,8 +147,7 @@ pub(crate) struct Transport<
     idle_policy: reuse::Policy,
 }
 
-impl<'d, ID: Identity, Tag: PoolTag<'d, ID>, E, F>
-    Transport<'d, ID, Tag, E, F>
+impl<'d, ID: Identity, Tag: PoolTag<'d, ID>, E, F> Transport<'d, ID, Tag, E, F>
 where
     F: report::Policy<E>,
 {
@@ -174,10 +165,10 @@ where
         }
     }
 
-    pub(crate) fn try_activate(
+    pub(crate) fn try_activate<R>(
         &self,
         io: &port::Port<'d, pool::Cursor, ID>,
-        active: &Activation<'_, 'd, ID>,
+        active: &Activation<'_, 'd, ID, R>,
     ) -> Result<(), Open> {
         let position = self.pool.directory.try_activate(io, active)?;
         let response = self.pool.lane(position);
@@ -195,9 +186,7 @@ where
         driver: &mut driver::Local<'d>,
         id: Id<'d, ID>,
     ) -> Result<(), Open> {
-        let state = self
-            .idle_policy
-            .available(driver.driver_ref().clock());
+        let state = self.idle_policy.available(driver.driver_ref().clock());
         let token = driver.region_token();
         let reserve = self.pool.try_connect(id)?;
         self.pool.connect(reserve, token, (), state);
@@ -208,7 +197,8 @@ where
 }
 
 impl<'d, ID: Identity, Tag: PoolTag<'d, ID>, E, F> Transport<'d, ID, Tag, E, F>
-where F: report::Policy<E>
+where
+    F: report::Policy<E>,
 {
     pub(crate) fn new(
         pool: pools::Pool<'d, ID, Tag, E, F>,
@@ -225,14 +215,21 @@ where F: report::Policy<E>
 }
 
 impl<'d, ID: Identity, E, F> Transport<'d, ID, (), E, F>
-where F: report::Policy<E>
+where
+    F: report::Policy<E>,
 {
     pub(crate) fn try_new(
         plan: Plan,
         waiters: usize,
         reports: F::Pool,
         context: &storage::Context<'_, 'd>,
-        replies: reply::Arena<'d, Outcome<'d, F::Stored>, Outcome<'d, F::Stored>, request::Kind>,
+        replies: reply::Arena<
+            'd,
+            Outcome<'d, F::Stored>,
+            reply::usage::Usage,
+            Outcome<'d, F::Stored>,
+            request::Kind,
+        >,
     ) -> Result<Self, creation::Error> {
         let ready = queues::FixedReady::try_new(plan.pool.capacity(), context.region())
             .map_err(creation::Error::Allocation)?;

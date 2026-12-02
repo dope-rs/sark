@@ -1,7 +1,7 @@
 use dope::manifold::network::connection::egress;
 use o3::buffer::{
-    storage::{self, Shared},
-    write::Slice,
+    storage::{self, NonEmpty, Shared},
+    write::{self, consume::Consume as _},
 };
 
 use crate::{
@@ -11,11 +11,11 @@ use crate::{
 
 pub(super) struct Output<'a> {
     pub(super) response: Response<'a>,
-    pub(super) body: Option<storage::Shared>,
+    pub(super) body: Option<NonEmpty<Shared>>,
 }
 
 impl<'a> Output<'a> {
-    pub(super) fn new(buffer: Slice<'a, &'a mut usize>) -> Self {
+    pub(super) fn new(buffer: write::raw::Slice<'a, &'a mut usize>) -> Self {
         Self {
             response: Response::new(buffer),
             body: None,
@@ -42,8 +42,8 @@ impl<'a> Output<'a> {
         let mut owner = storage::Owned::try_with(required).map_err(Error::Allocate)?;
         let mut response = Response::owned(&mut owner);
         let result = Self::dispatch(user, message.commit(), &mut response);
-        if !owner.is_empty() {
-            self.body = Some(owner.freeze());
+        if let Ok(owner) = NonEmpty::try_new(owner) {
+            self.body = Some(owner.into());
         }
         result.map(Some)
     }
@@ -67,14 +67,14 @@ impl<'a> Output<'a> {
     }
 
     /// Completes the EOF transition before separating the output owners.
-    pub(super) fn into_parts<P>(self, state: &mut ConnState<P>) -> Option<Shared> {
+    pub(super) fn into_parts<P>(self, state: &mut ConnState<P>) -> Option<NonEmpty<Shared>> {
         if state.eof
             && !matches!(state.phase, Phase::Rejected(_))
             && (self.body.is_none() || (state.phase == Phase::Active && state.acc.is_empty()))
             && !state
                 .inbound
                 .required()
-                .is_some_and(|need| need <= state.acc.len())
+                .is_some_and(|need| need <= state.acc.remaining())
         {
             state.phase = Phase::Closed;
         }
@@ -88,7 +88,7 @@ mod raw {
     impl Output<'_> {
         pub(in crate::server) fn finish<H: Sink>(self, state: &mut ConnState, user: &H) -> bool {
             if let Some(owner) = self.into_parts(state) {
-                match egress::NonEmpty::try_new(owner) {
+                match egress::NonEmpty::try_new(owner.into_storage()) {
                     Ok(value) => {
                         // SAFETY: direct input requires empty pending; pump drained it first.
                         // Both private callers keep that field vacant through this output.

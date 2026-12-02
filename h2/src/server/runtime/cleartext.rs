@@ -6,19 +6,25 @@ use dope::core::driver::schedule::clock;
 use dope::core::random::Seed;
 use dope::manifold::app::receive;
 use dope::manifold::app::receive::limits::Budget;
-use dope::manifold::network::listener::{conn, handler};
 use dope::manifold::network::connection::slot::types::CloseGate;
+use dope::manifold::network::listener::{conn, handler};
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::scoped;
-use handler::Application;
 use dope::net::link::egress::data;
+use handler::Application;
 use sark_http::preface::{self, Prefix};
 
-use super::{Build, app::{App, State}};
-use crate::{conn::event::Ignore, server::app};
+use super::{
+    Build,
+    app::{App, State},
+};
+use crate::server::app;
 
 type Link<'a, 'w, 'd, ID, A> = conn::Ctx<
-    'a, 'w, 'd, ID,
+    'a,
+    'w,
+    'd,
+    ID,
     <A as Application<'w, 'd, ID>>::Wire,
     <A as Application<'w, 'd, ID>>::Egress,
     <A as Application<'w, 'd, ID>>::EgressTag,
@@ -46,12 +52,12 @@ pub struct Cleartext<H, T> {
     h2: T,
 }
 
-impl<'d, ID: Identity, A: app::Spec<'d>, F, B> App<'d, ID, A, wire::Identity, F, B> {
+impl<'d, ID: Identity, A: app::Spec<'d, G>, F, B, G> App<'d, ID, A, wire::Identity, F, B, (), G> {
     pub fn cleartext<'w, H: Http1<'w, 'd, ID>>(
         self,
         http: H,
         retention: Budget,
-    ) -> Cleartext<H, App<'d, ID, A, wire::Identity, F, H::Egress>>
+    ) -> Cleartext<H, App<'d, ID, A, wire::Identity, F, H::Egress, (), G>>
     where
         'd: 'w,
     {
@@ -81,24 +87,26 @@ pub enum Connection<H, T> {
     Http2(T),
 }
 
-impl<'w, 'd: 'w, ID: Identity, H, A, F, B, I: receive::Mode<wire::Identity>>
-    Application<'w, 'd, ID> for Cleartext<H, App<'d, ID, A, wire::Identity, F, B>>
+impl<'w, 'd: 'w, ID: Identity, H, A, F, B, I: receive::Mode<wire::Identity>, G>
+    Application<'w, 'd, ID> for Cleartext<H, App<'d, ID, A, wire::Identity, F, B, (), G>>
 where
     H: Http1<'w, 'd, ID, Wire = wire::Identity, Input = I, TransportTag = (), EgressTag = ()>,
-    A: app::Application<'d, Ignore, conn::Id<'d, ID>>,
+    A: app::Spec<'d, G>,
     B: data::raw::Payload<'d>,
-    App<'d, ID, A, wire::Identity, F, B>: Application<
-        'w, 'd, ID,
-        Wire = wire::Identity,
-        Input = receive::Scoped<true>,
-        Conn = State<'d, ID, A>,
-        Build = Build<A::Build>,
-        Egress = H::Egress,
-        EgressTag = (),
-        EgressMode = H::EgressMode,
-    >,
+    App<'d, ID, A, wire::Identity, F, B, (), G>: Application<
+            'w,
+            'd,
+            ID,
+            Wire = wire::Identity,
+            Input = receive::Scoped<true>,
+            Conn = State<'d, ID, A, (), G>,
+            Build = Build<A::Build>,
+            Egress = H::Egress,
+            EgressTag = (),
+            EgressMode = H::EgressMode,
+        >,
 {
-    type Conn = Connection<H::Conn, State<'d, ID, A>>;
+    type Conn = Connection<H::Conn, State<'d, ID, A, (), G>>;
     type Build = Infallible;
     type Wire = wire::Identity;
     type WireFailure = handler::failures::Close;
@@ -124,7 +132,11 @@ where
     fn is_gated(state: &Self::Conn) -> bool {
         match state {
             Connection::Http1(_) => I::APPLICATION_GATED,
-            Connection::Http2(state) => <App<'d, ID, A, wire::Identity, F, B> as Application<'w, 'd, ID>>::is_gated(state),
+            Connection::Http2(state) => {
+                <App<'d, ID, A, wire::Identity, F, B, (), G> as Application<'w, 'd, ID>>::is_gated(
+                    state,
+                )
+            }
             Connection::Preface(_) => false,
         }
     }
@@ -217,11 +229,7 @@ where
             self.project().http.discarded(state, conn, driver);
         }
     }
-    fn close(
-        self: Pin<&mut Self>,
-        state: &mut Self::Conn,
-        id: conn::Id<'d, ID>,
-    ) {
+    fn close(self: Pin<&mut Self>, state: &mut Self::Conn, id: conn::Id<'d, ID>) {
         match state {
             Connection::Http1(state) => self.project().http.close(state, id),
             Connection::Http2(state) => self.project().h2.close(state, id),
@@ -288,7 +296,8 @@ where
                     Ok((_, preface::Read::Pending(matched))) => {
                         *prefix = matched;
                         if !partial
-                            && let Err(cause) = conn.try_ensure_deadline(driver.driver_ref().clock().now())
+                            && let Err(cause) =
+                                conn.try_ensure_deadline(driver.driver_ref().clock().now())
                         {
                             conn.reject_deadline(cause);
                             return Ok(receive::Outcome::CloseAfter);
@@ -298,11 +307,15 @@ where
                                 rest.settle()?;
                                 Ok(receive::Outcome::Continue)
                             }
-                            Err(cause) => Ok(receive::Outcome::Failed(receive::Failure::Input(cause))),
+                            Err(cause) => {
+                                Ok(receive::Outcome::Failed(receive::Failure::Input(cause)))
+                            }
                         }
                     }
                     Ok((count, preface::Read::Complete(complete))) => {
-                        select_h2::<R, _, _, _, _, _>(this.h2, state, conn, complete, partial, head, count, driver)
+                        select_h2::<R, _, _, _, _, _, _>(
+                            this.h2, state, conn, complete, partial, head, count, driver,
+                        )
                     }
                     Err(mismatch) => {
                         let mut selected = H::prefixed(mismatch.into_parts().0);
@@ -317,10 +330,10 @@ where
 }
 
 #[inline(never)]
-fn select_h2<'s, 'w, 'd: 'w, R: o3::buffer::bytes::TryRetain, ID: Identity, H, A, F, B>(
-    app: Pin<&mut App<'d, ID, A, wire::Identity, F, B>>,
-    state: &mut Connection<H, State<'d, ID, A>>,
-    mut conn: Link<'_, 'w, 'd, ID, App<'d, ID, A, wire::Identity, F, B>>,
+fn select_h2<'s, 'w, 'd: 'w, R: o3::buffer::bytes::TryRetain, ID: Identity, H, A, F, B, G>(
+    app: Pin<&mut App<'d, ID, A, wire::Identity, F, B, (), G>>,
+    state: &mut Connection<H, State<'d, ID, A, (), G>>,
+    mut conn: Link<'_, 'w, 'd, ID, App<'d, ID, A, wire::Identity, F, B, (), G>>,
     complete: preface::Complete,
     partial: bool,
     head: scoped::Head<'s, 'w, 'd, wire::Identity>,
@@ -328,15 +341,17 @@ fn select_h2<'s, 'w, 'd: 'w, R: o3::buffer::bytes::TryRetain, ID: Identity, H, A
     driver: &mut driver::Local<'d>,
 ) -> Read<'s>
 where
-    A: app::Application<'d, Ignore, conn::Id<'d, ID>>,
+    A: app::Spec<'d, G>,
     B: data::raw::Payload<'d>,
-    App<'d, ID, A, wire::Identity, F, B>: Application<
-        'w, 'd, ID,
-        Wire = wire::Identity,
-        Input = receive::Scoped<true>,
-        Conn = State<'d, ID, A>,
-        Build = Build<A::Build>,
-    >,
+    App<'d, ID, A, wire::Identity, F, B, (), G>: Application<
+            'w,
+            'd,
+            ID,
+            Wire = wire::Identity,
+            Input = receive::Scoped<true>,
+            Conn = State<'d, ID, A, (), G>,
+            Build = Build<A::Build>,
+        >,
 {
     let mut selected =
         match app.connection_after_preface(driver.driver_ref().random_seed(), complete) {

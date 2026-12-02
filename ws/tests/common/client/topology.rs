@@ -1,28 +1,23 @@
-use std::{net, pin::Pin, time};
+use std::{net, time};
 
-use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, demands, errors};
+use dope::core::driver::{life::creation, route::KeyTag};
+use dope::core::executor::session;
 use dope::manifold::app::env;
-use dope::manifold::client::app::connect::Full;
-use dope::manifold::client::app::failure::Observed;
-use dope::manifold::client::app::request;
-use dope::manifold::client::session::Target;
-use dope::manifold::client::session::codec::staging;
-use dope::manifold::network::client::Connector;
-use dope::manifold::network::client::topology::plan;
-use dope::manifold::{service, timing};
-use dope::manifold::service::{bindings, discover, health, sync};
-use dope::net::tcp;
-use dope::manifold::network::wire;
-use dope::core::executor;
-use dope::core::executor::{drive, session};
-use dope_fiber::{BlockOn as _, abi, wait};
-use dope_test::{
-    fibers,
-    fibers::Wait,
-    harness::{GUARD, signals},
+use dope::manifold::client::app;
+use dope::manifold::client::session::{
+    self as protocol,
+    codec::{self, staging},
+    ingress,
 };
+use dope::manifold::network::client::Engine;
+use dope::manifold::network::client::topology::plan;
+use dope::manifold::network::wire;
+use dope::manifold::service::{bindings::failures, discover, health, sync};
+use dope::manifold::{service, timing};
+use dope::net::tcp;
+use dope_test::harness::GUARD;
 use o3::buffer::storage::Shared;
 use sark_ws::{client, client::channel};
 
@@ -38,13 +33,6 @@ const BACKOFF: (time::Duration, time::Duration) = (
 pub enum Error {
     Config(client::Error),
     Claim(errors::Claim),
-}
-
-/// Failure while waiting for a WebSocket connection.
-#[derive(Debug)]
-pub enum WaitError {
-    Drive(fibers::Run),
-    Deadline,
 }
 
 /// Fully specified WebSocket client test topology.
@@ -87,125 +75,98 @@ impl Plan {
         self
     }
 
-    pub fn enter<H, M, R>(
+    pub fn enter<H, M, R, Report: dope::core::io::Report>(
         self,
-        app: channel::App<H, M>,
-        run: impl for<'app, 'life, 'd> FnOnce(
-            Scope<'app, 'life, 'd, Connector<
-                'd, 'd, KeyTag<0>, MAX_CONNECTIONS,
-                bindings::Bound<'life, 'd, channel::Port<'d>, client::Logic<H, M>, KeyTag<0>, MAX_CONNECTIONS>,
-                discover::Watched<channel::Demand<'life, 'd, net::SocketAddr>>,
-                sync::Preserve, net::SocketAddr, (),
-            >>,
+        handler: H,
+        run: impl for<'app, 'env, 'life, 'd> FnOnce(
+            &mut session::App<
+                'app,
+                'env,
+                'd,
+                Engine<
+                    'd,
+                    'd,
+                    KeyTag<0>,
+                    client::Logic<'life, 'd, H, M>,
+                    sync::Preserve,
+                    net::SocketAddr,
+                    env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>,
+                    16,
+                    discover::Watched<channel::Demand<'life, 'd, net::SocketAddr>>,
+                    dope::manifold::client::side::Disabled,
+                    failures::Root,
+                >,
+                Report,
+            >,
         ) -> R,
-        policy: impl FnMut(dope::core::io::Reclaimed),
+        policy: &mut Report,
     ) -> Result<R, Error>
     where
-        for<'life, 'd> bindings::Bound<
-            'life, 'd, channel::Port<'d>, client::Logic<H, M>, KeyTag<0>, MAX_CONNECTIONS,
-        >: Target<'d, KeyTag<0>, MAX_CONNECTIONS,
-            Connect = Full, Failure = Observed, Requests = request::Enabled, Send = Shared,
-        > + plan::Staged<'d, KeyTag<0>, staging::Buffered>,
+        for<'life, 'd> client::Logic<'life, 'd, H, M>: protocol::Parser<
+                'd,
+                'd,
+                wire::Identity,
+                KeyTag<0>,
+                Codec: codec::Codec<Staging = staging::Buffered>,
+                Send = Shared,
+            > + app::Connected<'d, 'd, wire::Identity, KeyTag<0>>
+            + app::Requests<'d, 'd, wire::Identity, KeyTag<0>>
+            + app::Failed<'d, 'd, wire::Identity, KeyTag<0>>
+            + app::Exhausted<'d, 'd, wire::Identity, KeyTag<0>>
+            + Unpin,
     {
-        let Self { address, config, capacity, waiters, backoff, receive } = self;
+        let Self {
+            address,
+            config,
+            capacity,
+            waiters,
+            backoff,
+            receive,
+        } = self;
         let port = channel::Port::factory(config, capacity, waiters).map_err(Error::Config)?;
-        let connector = plan::Layout::<KeyTag<0>, MAX_CONNECTIONS>::new(capacity).map_err(Error::Claim)?;
+        let connector =
+            plan::Layout::<KeyTag<0>, MAX_CONNECTIONS>::new(capacity).map_err(Error::Claim)?;
         let layout = claim::Needs::from_tree(&(&port, &connector))
-            .and_then(|needs| needs.include(claim::Claim::new(settings::Routes::EMPTY).receive(receive)))
+            .and_then(|needs| {
+                needs.include(claim::Claim::new(settings::Routes::EMPTY).receive(receive))
+            })
             .and_then(|needs| needs.resolve::<timing::Balanced>())
             .map_err(Error::Claim)?;
-        Ok(dope_test::scope::Driver::new(layout).try_run(
+        let result = creation::try_run(
+            layout,
             port,
-            dope_test::scope::Run::new(|storage, mut session| {
+            (handler, run, address, backoff),
+            |(handler, run, address, backoff), storage, core| {
                 let port = storage.pinned().get_ref();
-                let hash = dope::runtime::random::HashState::new(&session.driver(), health::Domain::DEFAULT);
+                let hash =
+                    dope::runtime::random::HashState::new(&core.driver(), health::Domain::DEFAULT);
                 let set = service::Snapshot::from_one(
-                    service::Revision::new(1), service::Endpoint::new(address, address),
+                    service::Revision::new(1),
+                    service::Endpoint::new(address, address),
                 );
-                let plan = port.plan(backoff.0, backoff.1).expect("WebSocket connection plan");
-                let setup = app.bind(port);
-                let wire = wire::domain::Local::new(wire::Identity);
+                let plan = port
+                    .plan(backoff.0, backoff.1)
+                    .expect("WebSocket connection plan");
+                let logic = client::Logic::<_, M>::new(port, handler);
+                let wire = wire::Identity;
                 let pool = plan.bind(wire, hash)
-                    .watch::<_, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>, 16>(
-                        setup, set, port.demand(), &mut session.driver(),
+                    .watch::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>, 16>(
+                        ingress::Plan::none(), failures::Root, logic,
+                        set, port.demand(), &mut core.driver(),
                     ).expect("WebSocket connector");
-                let mut finish = session::Completion::new();
-                let result = session.with_quiesce(&mut finish, pool, GUARD, |mut app| {
-                    let handle = app.root_client();
-                    run(Scope { run: app, handle })
-                });
-                result.as_ref().map_err(session::Error::cause).expect("WebSocket session");
+                let result = core.with_quiesce(pool, GUARD, run);
+                result
+                    .as_ref()
+                    .map_err(session::Error::cause)
+                    .expect("WebSocket session");
                 result.ok().expect("checked WebSocket session")
-            }),
-            policy,
-            |result| {
-                match &result {
-                    Ok(_) => {}
-                    Err(dope_test::scope::Error::Create(error)) => {
-                        Err::<(), _>(error.kind()).expect("WebSocket driver creation");
-                    }
-                    Err(dope_test::scope::Error::Close(error)) => {
-                        Err::<(), _>(error.cause().map_storage(|rejected| &rejected.cause))
-                            .expect("WebSocket native retirement");
-                    }
-                }
-                result.ok().expect("checked WebSocket native retirement")
             },
-        ))
-    }
-}
-
-/// Active WebSocket client bound to one application lifetime.
-pub struct Scope<'app, 'life: 'app, 'd: 'life, D: executor::raw::App<'d>> {
-    run: session::App<'app, 'life, 'd, D>,
-    handle: client::Handle<'app, 'life, 'd, &'life channel::Port<'d>>,
-}
-
-impl<'app, 'life: 'app, 'd: 'life, D> Scope<'app, 'life, 'd, D>
-where
-    D: executor::raw::App<'d>,
-{
-    #[must_use]
-    pub const fn client(&self) -> client::Handle<'app, 'life, 'd, &'life channel::Port<'d>> {
-        self.handle
-    }
-
-    pub fn inspect<R>(&mut self, inspect: impl for<'a> FnOnce(Pin<&'a D>) -> R) -> R {
-        inspect(self.run.inspect())
-    }
-
-    pub fn drive<F>(&mut self, fiber: F) -> Result<F::Output, drive::Error>
-    where
-        F: abi::Fiber<'d>,
-    {
-        self.run.block_on(fiber)
-    }
-
-    /// Drives one fiber under the deterministic test watchdog.
-    pub fn drive_within<F>(&mut self, fiber: F) -> Result<Option<F::Output>, fibers::Run>
-    where
-        F: abi::Fiber<'d>,
-    {
-        self.run
-            .block_on(fibers::TEST.within(fiber))
-            .map_err(fibers::Run::Drive)?
-            .map_err(fibers::Run::Timer)
-    }
-
-    /// Waits until the peer's opening response is admitted.
-    pub fn wait(&mut self) -> Result<Result<(), client::Active<wait::Error<'d>>>, WaitError> {
-        let handle = self.handle;
-        self.drive_within(handle.wait_active())
-            .map_err(WaitError::Drive)?
-            .ok_or(WaitError::Deadline)
-    }
-
-    /// Drives until a causal test signal reaches the requested count.
-    pub fn try_until(
-        &mut self,
-        gate: &(impl signals::Progress + ?Sized),
-        want: u32,
-    ) -> Result<Wait, fibers::Run> {
-        fibers::TEST.try_wait(&mut self.run, gate, want)
+            policy,
+        );
+        result
+            .as_ref()
+            .map_err(creation::Error::cause)
+            .expect("WebSocket native retirement");
+        Ok(result.ok().expect("checked WebSocket native retirement"))
     }
 }

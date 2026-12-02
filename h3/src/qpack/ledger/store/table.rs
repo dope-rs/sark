@@ -132,7 +132,7 @@ impl<'a> Table<'a, store::Free> {
 
 impl Table<'_, store::Allocated> {
     fn commit(self, received: u64, active: Option<u32>) {
-        let occupied = ledger::raw::Heap::push(store::Insert {
+        let occupied = ledger::raw::push(store::Insert {
             owner: &mut self.ledger.store,
             section: self.input.section,
         });
@@ -169,7 +169,7 @@ impl Table<'_, ()> {
         let required = head.counts().required();
         let next = head.row().node(Node::Next);
         let head = frontier::Frontier::remove(head);
-        ledger::raw::Heap::remove(head.resident()).release();
+        ledger::raw::remove(head.resident()).release();
         let has_next = next < store::UNPUBLISHED;
         if has_next {
             // SAFETY: Found still retains the same stream row. The successor

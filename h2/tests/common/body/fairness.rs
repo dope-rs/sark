@@ -1,10 +1,15 @@
+use o3::buffer::segments;
+use sark_core::manifold::{Invoke, Route};
+use sark_http::payload::response::Body as _;
+use sark_http::payload::response::dispatch;
+use std::convert::Infallible;
+
 use std::cell::Cell;
 
-use sark_h2::server::service::{Handler, Request};
+use sark_h2::server::service::Request;
 use sark_http::{
     o3::buffer::resident::bound,
     payload::response::{Fixed, headers::Entry, status::Code},
-    request::body,
 };
 
 use crate::common::headers::TEXT;
@@ -23,35 +28,47 @@ pub struct Fairness<'a, F> {
     pub first: F,
 }
 
-impl<F: Fn()> Handler for Fairness<'_, F> {
-    type Egress<'d> = bound::Unbounded;
-    type Output<'req, 'd>
-        = Fixed<[Entry<'req>; 1], body::Ref<'req, 'd>>
-    where
-        Self: 'req,
-        'd: 'req;
+impl<F: Fn()> Route<Self> for Fairness<'_, F> {
+    type Request = Request<'static>;
+    type Kind = dispatch::Sync;
+    type Stream<'d> = dispatch::Never;
+    type Bound<'d> = bound::Unbounded;
+}
 
-    fn handle<'req, 'd>(&'req self, request: Request<'req, 'd>) -> Self::Output<'req, 'd>
+impl<'d, 'value, F: Fn()>
+    Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
+    for Fairness<'_, F>
+{
+    type Response<'req>
+        = Fixed<[Entry<'req>; 1], &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>
     where
         'd: 'req,
+        Self: 'req;
+
+    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+        request: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+        state: &'state Self,
+    ) -> Self::Response<'req>
+    where
+        'state: 'req,
+        'd: 'req,
     {
-        let body = request.body();
-        let pointer = body.as_slice().map(|bytes| bytes.as_ptr().addr());
+        let pointer = request.body.as_slice().map(|bytes| bytes.as_ptr().addr());
         if request.path() == Some(&b"/ingress-probe"[..]) {
-            self.trace.seen.set(Some(self.trace.flood.get()));
+            state.trace.seen.set(Some(state.trace.flood.get()));
         } else {
-            self.trace.flood.set(self.trace.flood.get() + 1);
-            if self.trace.flood.get() == 1 {
-                (self.first)();
+            state.trace.flood.set(state.trace.flood.get() + 1);
+            if state.trace.flood.get() == 1 {
+                (state.first)();
             }
         }
-        let response = Fixed::new(Code::OK, [TEXT], body);
+        let response = Fixed::new(Code::OK, [TEXT], request.body);
         let returned = response
             .body()
             .as_slice()
             .map(|bytes| bytes.as_ptr().addr());
-        if (pointer.is_none() || returned != pointer) && self.trace.mismatch.get().is_none() {
-            self.trace.mismatch.set(Some((pointer, returned)));
+        if (pointer.is_none() || returned != pointer) && state.trace.mismatch.get().is_none() {
+            state.trace.mismatch.set(Some((pointer, returned)));
         }
         response
     }

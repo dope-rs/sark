@@ -1,8 +1,5 @@
 use dope_quic::wire::stream::Id;
-use o3::depot::{
-    array::Index,
-    queue::{group::capacity, indexed::slab},
-};
+use o3::depot::{array::Index, map, queue::indexed::slab};
 
 mod table;
 
@@ -16,7 +13,7 @@ pub enum Lane {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
-    Slot(slab::Error<(), { u32::MAX }, capacity::Count<2>>),
+    Slot(slab::Error<(), { u32::MAX }, map::Plan>),
     Present {
         id: Id,
         queued: Lane,

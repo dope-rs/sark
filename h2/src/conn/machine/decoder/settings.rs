@@ -16,7 +16,7 @@ pub(super) fn apply<'d, R, F, C, A, E>(
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -49,7 +49,7 @@ where
     while offset < header.length.into_usize() {
         let (id, value) = read(&mut cursor, offset)?;
         if let Some(id) = id {
-            match R::ENDPOINT {
+            match crate::Endpoint::of::<R>() {
                 Endpoint::Client if id == numbers::SettingId::EnablePush && value != 0 => {
                     return Err(conn::Error::Setting { id, value });
                 }

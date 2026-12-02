@@ -13,6 +13,7 @@ use sark_h3::{
     link::Pump,
     qpack::encoder::Encoder,
 };
+use sark_http::field::metadata::block;
 use sark_http::field::{
     literal,
     metadata::{section::rules, strings::Encoding},
@@ -36,7 +37,7 @@ fn server_bidi_admission() {
     let mut config = options::Config::default();
     config.streams.capacity = 1;
     config.ingress.retained_bytes = headers.len();
-    let mut conn = Connection::with_config(Role::Client, config).expect("connection");
+    let mut conn = Connection::<_, _, block::Response>::with_config(config).expect("connection");
     let append = Receive::new(&mut conn).borrowed(
         Id::new(1).expect("server stream"),
         &headers,
@@ -92,7 +93,8 @@ fn push_id_retirement() {
         (Boundary::End, false),
         (Boundary::More, true),
     ] {
-        let mut conn = Connection::with_push::<Authority>(Role::Client).expect("connection");
+        let mut conn =
+            Connection::<_, _, block::Response>::with_push::<Authority>().expect("connection");
         conn.allow_push(Role::Client, VarInt::MAX)
             .expect("push grant");
         Receive::new(&mut conn)
@@ -216,7 +218,8 @@ fn repeated_push_promises() {
     let promise = VarInt::ZERO
         .try_promise(&Authority.try_request().expect("promised request"))
         .expect("promise");
-    let mut conn = Connection::with_push::<Authority>(Role::Client).expect("connection");
+    let mut conn =
+        Connection::<_, _, block::Response>::with_push::<Authority>().expect("connection");
     conn.allow_push(Role::Client, 0).expect("push grant");
     for raw in [0, 4] {
         Receive::new(&mut conn)
@@ -260,7 +263,8 @@ fn repeated_push_promises() {
 
 #[test]
 fn promise_fields_match() {
-    let mut conn = Connection::with_push::<Authority>(Role::Client).expect("connection");
+    let mut conn =
+        Connection::<_, _, block::Response>::with_push::<Authority>().expect("connection");
     conn.allow_push(Role::Client, 0).expect("push grant");
     for (raw, encoding, value) in [
         (0, Encoding::Plain, b"original".as_slice()),
@@ -311,7 +315,7 @@ fn promise_fields_match() {
 fn discarded_promise_match() {
     let mut conn: Connection<'_, rules::Discard, Authority> = plan::Config::new(Default::default())
         .expect("plan")
-        .build(Role::Client)
+        .build::<_, _, block::Response>()
         .expect("connection");
     conn.allow_push(Role::Client, 0).expect("push grant");
     for (raw, encoding, value) in [
@@ -379,7 +383,8 @@ fn stream_before_promise() {
     .expect("HEAD response headers");
     let id = Id::new(3).expect("push stream");
     for reset in [false, true] {
-        let mut conn = Connection::with_push::<Authority>(Role::Client).expect("connection");
+        let mut conn =
+            Connection::<_, _, block::Response>::with_push::<Authority>().expect("connection");
         conn.allow_push(Role::Client, 0).expect("push grant");
         Receive::new(&mut conn)
             .owned(

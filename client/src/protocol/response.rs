@@ -1,11 +1,10 @@
-use o3::buffer::{self, resident, segments::source::Copies, storage};
+use o3::buffer::storage::Shared;
+use o3::buffer::{self, resident};
 use sark_http::{
     field,
     h1::{field::Entry, head::response::Coding},
     payload::response::status,
 };
-
-use crate::reply::detach;
 
 /// One retained, syntactically admitted HTTP/1 field section.
 #[repr(transparent)]
@@ -34,30 +33,13 @@ pub(crate) fn find<'a>(mut bytes: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     None
 }
 
-impl<'d> Fields<resident::Shared<'d>> {
-    pub(in crate::protocol) const fn admit(owner: resident::Shared<'d>) -> Self {
+impl<'d> Fields<Shared<resident::State<'d>>> {
+    pub(in crate::protocol) const fn admit(owner: Shared<resident::State<'d>>) -> Self {
         Self { owner }
-    }
-
-    /// Transfers unique backing without changing this admitted field extent.
-    pub(crate) fn prepare(&mut self) -> Option<&resident::Shared<'d>> {
-        self.owner.prepare_owned()
-    }
-
-    pub(crate) fn try_retain(
-        self,
-        copies: &mut Copies,
-        part: detach::Part,
-    ) -> Result<Fields<storage::Shared>, detach::Error> {
-        Ok(Fields {
-            owner: copies
-                .try_retain(self.owner)
-                .map_err(|cause| detach::Error::copy(part, cause))?,
-        })
     }
 }
 
-impl buffer::Residency for Fields<resident::Shared<'_>> {
+impl buffer::Residency for Fields<Shared<resident::State<'_>>> {
     fn resident(&self) -> usize {
         self.owner.resident()
     }
@@ -68,14 +50,14 @@ impl buffer::Residency for Fields<resident::Shared<'_>> {
 pub struct Head<'d> {
     status: status::Code,
     coding: Coding,
-    fields: Fields<resident::Shared<'d>>,
+    fields: Fields<Shared<resident::State<'d>>>,
 }
 
 impl<'d> Head<'d> {
     pub(crate) const fn new(
         status: status::Code,
         coding: Coding,
-        fields: Fields<resident::Shared<'d>>,
+        fields: Fields<Shared<resident::State<'d>>>,
     ) -> Self {
         Self {
             status,
@@ -88,11 +70,11 @@ impl<'d> Head<'d> {
         self.status
     }
 
-    pub const fn headers(&self) -> &Fields<resident::Shared<'d>> {
+    pub const fn headers(&self) -> &Fields<Shared<resident::State<'d>>> {
         &self.fields
     }
 
-    pub(crate) fn into_parts(self) -> (status::Code, Coding, Fields<resident::Shared<'d>>) {
+    pub(crate) fn into_parts(self) -> (status::Code, Coding, Fields<Shared<resident::State<'d>>>) {
         (self.status, self.coding, self.fields)
     }
 }
@@ -101,16 +83,16 @@ impl<'d> Head<'d> {
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct Data<'d> {
-    owner: resident::Shared<'d>,
+    owner: Shared<resident::State<'d>>,
 }
 
 impl<'d> Data<'d> {
-    pub(crate) const fn from_owner(owner: resident::Shared<'d>) -> Self {
+    pub(crate) const fn from_owner(owner: Shared<resident::State<'d>>) -> Self {
         Self { owner }
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        self.owner.as_slice()
+        self.owner.as_ref()
     }
 
     pub fn len(&self) -> usize {
@@ -121,7 +103,7 @@ impl<'d> Data<'d> {
         self.owner.is_empty()
     }
 
-    pub(crate) fn into_owner(self) -> resident::Shared<'d> {
+    pub(crate) fn into_owner(self) -> Shared<resident::State<'d>> {
         self.owner
     }
 }
@@ -138,13 +120,13 @@ pub enum Event<'d> {
     Informational(Head<'d>),
     Head(Head<'d>),
     Data(Data<'d>),
-    Trailers(Fields<resident::Shared<'d>>),
+    Trailers(Fields<Shared<resident::State<'d>>>),
 }
 
 const _: () = assert!(
-    core::mem::size_of::<Fields<resident::Shared<'static>>>()
-        == core::mem::size_of::<resident::Shared<'static>>()
+    core::mem::size_of::<Fields<Shared<resident::State<'static>>>>()
+        == core::mem::size_of::<Shared<resident::State<'static>>>()
 );
 const _: () = assert!(
-    core::mem::size_of::<Data<'static>>() == core::mem::size_of::<resident::Shared<'static>>()
+    core::mem::size_of::<Data<'static>>() == core::mem::size_of::<Shared<resident::State<'static>>>()
 );

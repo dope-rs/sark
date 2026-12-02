@@ -1,4 +1,5 @@
 use crate::common::conn::bridge::{Pair, certificate};
+use sark_http::field::metadata::block;
 pub mod common;
 
 use dope::core::driver::schedule::clock;
@@ -22,7 +23,7 @@ fn closes_once() {
         rotation.try_open(&policy, now).expect("open");
         let age = rotation.deadline().expect("age deadline");
         let age_due = now.moment_at(age.into_raw());
-        let mut h3 = Session::with_role(Role::Server).expect("H3 session");
+        let mut h3 = Session::<_, block::Plan>::new().expect("H3 session");
         assert!(matches!(
             rotation.expire(&policy, &mut h3, age_due),
             Err(Failure::GoAway(sark_h3::conn::Error::ControlMissing))
@@ -68,7 +69,7 @@ fn drains_exhausted_ids() {
         let now = clock.now();
         rotation.try_open(&policy, now).expect("open");
         let due = now.moment_at(rotation.deadline().expect("age").into_raw());
-        let mut h3 = Session::with_role(Role::Server).expect("H3 session");
+        let mut h3 = Session::<_, block::Plan>::new().expect("H3 session");
         rotation
             .admit(Id::new((1 << 62) - 8).expect("penultimate request"))
             .expect("admit");

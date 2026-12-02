@@ -5,7 +5,10 @@ use dope::{
     manifold::network::datagram::RejectCause,
 };
 use dope_quic::{
-    conn::output::transmit, runtime::mux::handler::hook::wire::packet, rustls, wire::stream::Id,
+    conn::output::transmit,
+    errors::{self, detail::Diagnostic},
+    rustls,
+    wire::stream::Id,
 };
 use o3::{alloc, depot::heap};
 use sark_core::life::mode;
@@ -21,7 +24,8 @@ pub use quiet::Quiet;
 
 /// The application's final consumer for rejected UDP packets.
 pub trait Packet {
-    fn packet(&mut self, from: net::SocketAddr, len: usize, error: packet::Failure<'_>);
+    fn diagnostic(&mut self, from: net::SocketAddr, len: usize, error: &Diagnostic);
+    fn receive(&mut self, from: net::SocketAddr, len: usize, error: errors::Receive);
 }
 
 /// Failure to initialize one accepted HTTP/3 connection.
@@ -78,8 +82,12 @@ pub(in crate::manifold) fn response<C>(
 }
 
 impl<O: Packet> Packet for mode::Observed<O> {
-    fn packet(&mut self, from: net::SocketAddr, len: usize, error: packet::Failure<'_>) {
-        self.observer_mut().packet(from, len, error);
+    fn diagnostic(&mut self, from: net::SocketAddr, len: usize, error: &Diagnostic) {
+        self.observer_mut().diagnostic(from, len, error);
+    }
+
+    fn receive(&mut self, from: net::SocketAddr, len: usize, error: errors::Receive) {
+        self.observer_mut().receive(from, len, error);
     }
 }
 

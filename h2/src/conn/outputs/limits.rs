@@ -127,7 +127,7 @@ impl<R: crate::Role> Initial<R> {
     fn required(settings: config::Wire, target: flow::Target) -> usize {
         frame::HEADER_LEN
             + settings.len()
-            + match R::ENDPOINT {
+            + match crate::Endpoint::of::<R>() {
                 Endpoint::Client => conn::CLIENT_PREFACE.len(),
                 Endpoint::Server => 0,
             }

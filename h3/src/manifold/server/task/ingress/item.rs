@@ -1,8 +1,8 @@
-use std::pin;
+use std::{convert::Infallible, pin};
 
 use conn::{
     scope,
-    stream::{access::bindings, resident::Handle},
+    stream::resident::{self, Handle},
 };
 use dope::core::driver::schedule::clock;
 use dope_quic::{
@@ -11,14 +11,14 @@ use dope_quic::{
     errors, stream,
     wire::stream::{Direction, Id},
 };
-use o3::{buffer::segments::source::Sequence, depot::arena::hash::errors::Create};
+use o3::{buffer::segments, depot::arena::hash::errors::Create};
 use requests::{
     entries,
     exchange::{Reset, Stop},
 };
 use sark_core::{
     life::{self, Observer as _, exchange},
-    manifold::stream::Section,
+    manifold::stream::Boundary,
 };
 use sark_http::field::metadata::{
     block,
@@ -43,17 +43,12 @@ use crate::{
     },
 };
 
-enum Slot {
-    Bound(u32),
-    Vacant,
-}
-
 enum Presence<'scope> {
     None,
     Active {
         handle: Handle<'scope>,
         identity: requests::Identity,
-        slot: Slot,
+        slot: Option<u32>,
         finished: bool,
     },
     Other {
@@ -86,7 +81,7 @@ enum StopFailure<'scope> {
 }
 
 impl<'scope> Presence<'scope> {
-    fn active(handle: Handle<'scope>, slot: Slot, finished: bool) -> Self {
+    fn active(handle: Handle<'scope>, slot: Option<u32>, finished: bool) -> Self {
         let Some(identity) = requests::Identity::new(handle.local()) else {
             return Self::Other { handle };
         };
@@ -99,18 +94,8 @@ impl<'scope> Presence<'scope> {
     }
 }
 
-pub(in crate::manifold::server) struct Item<
-    'a,
-    'scope,
-    'd,
-    R,
-    O,
-    L,
-    E,
-    B,
-    const ID: u8,
-    const RECONCILE: bool,
-> where
+pub(in crate::manifold::server) struct Item<'a, 'scope, 'd, R, O, L, E, B, const ID: u8>
+where
     R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
     O::Retention: dope_quic::stream::release::Mode,
@@ -121,13 +106,12 @@ pub(in crate::manifold::server) struct Item<
     pub(in crate::manifold::server) state: &'a mut server::Session<'d, R, ID, L, E, O::Retention>,
     pub(in crate::manifold::server) app: pin::Pin<&'a mut R>,
     pub(in crate::manifold::server) life: &'a mut O,
-    pub(in crate::manifold::server) conn: &'a mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
+    pub(in crate::manifold::server) conn: &'a mut scope::Access<'scope, 'd, ID, B>,
     pub(in crate::manifold::server) handle: id::Handle<id::Driver<'d>, ID>,
     pub(in crate::manifold::server) now: clock::Moment<'d>,
 }
 
-impl<'a, 'scope, 'd, R, O, L, E, B, const ID: u8, const RECONCILE: bool>
-    Item<'a, 'scope, 'd, R, O, L, E, B, ID, RECONCILE>
+impl<'a, 'scope, 'd, R, O, L, E, B, const ID: u8> Item<'a, 'scope, 'd, R, O, L, E, B, ID>
 where
     R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
@@ -141,7 +125,7 @@ where
         state: &'a mut server::Session<'d, R, ID, L, E, O::Retention>,
         app: pin::Pin<&'a mut R>,
         life: &'a mut O,
-        conn: &'a mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
+        conn: &'a mut scope::Access<'scope, 'd, ID, B>,
         handle: id::Handle<id::Driver<'d>, ID>,
         now: clock::Moment<'d>,
     ) -> Self {
@@ -155,26 +139,18 @@ where
         }
     }
 
-    pub(in crate::manifold::server::task) fn step(self)
+    pub(in crate::manifold::server::task) fn step(mut self)
     where
         B: stream::Retain<'d>,
     {
-        if self.conn.view().lifecycle().is_closing() {
+        if self.conn.view().is_closing() {
             return;
         }
-        let step = match self
-            .state
-            .h3
-            .ingress()
-            .poll(self.conn, self.life, self.handle)
-        {
+        let result = self.state.h3.ingress().poll(self.conn);
+        let step = match result {
             Ok(step) => step,
             Err(error) => {
-                self.life.failure(failure::Event::Connection {
-                    conn: self.handle,
-                    error: &error,
-                });
-                manifold::close_connection_scoped(self.conn, error.code());
+                self.failed(error);
                 return;
             }
         };
@@ -207,7 +183,6 @@ where
         let code = frame::ErrorCode::Message;
         if let Err(error) = self
             .conn
-            .streams()
             .try_stop(resident, errors::Code::from_u16(code.wire_code()))
         {
             let error: manifold::Error = error.into();
@@ -218,93 +193,328 @@ where
         self.retire(id, life::Outcome::Rejected);
     }
 
-    fn run(mut self, item: manifold::Delivery<'scope, 'd, R::Plan>)
-    where
+    fn run(
+        mut self,
+        event: event::Event<
+            'd,
+            Selected<R::Plan>,
+            <R::Plan as section::Policy>::Block,
+            event::Token,
+            Id,
+            block::Plan,
+        >,
+    ) where
         B: stream::Retain<'d>,
     {
-        let error = 'dispatch: {
-            let manifold::Delivery { event, resident } = item;
-            let resident = match resident {
-                manifold::Resident::Active { handle, slot } => {
-                    Presence::active(handle, Slot::Bound(slot), false)
+        match event {
+            event::Event::Headers { message, head } => {
+                let handle = match manifold::flow::Ingress::<R::Plan, block::Plan>::identity(
+                    self.conn,
+                    message.stream_id(),
+                ) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        drop(head);
+                        self.failed(error);
+                        return;
+                    }
+                };
+                let resident = match self.selected(handle, message.boundary() == Boundary::End) {
+                    Ok(resident) => resident,
+                    Err(error) => {
+                        drop(head);
+                        self.selected_failure(error, message.boundary());
+                        return;
+                    }
+                };
+                self.headers(resident, message.boundary(), head);
+            }
+            event::Event::Trailers { message, head } => {
+                let handle = match manifold::flow::Ingress::<R::Plan, block::Plan>::identity(
+                    self.conn,
+                    message.stream_id(),
+                ) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        drop(head);
+                        self.failed(error);
+                        return;
+                    }
+                };
+                let resident = match self.selected(handle, message.boundary() == Boundary::End) {
+                    Ok(resident) => resident,
+                    Err(error) => {
+                        drop(head);
+                        self.selected_failure(error, message.boundary());
+                        return;
+                    }
+                };
+                self.finish(resident, message.boundary());
+                drop(head);
+            }
+            event::Event::Data { message, data } => {
+                let handle = match manifold::flow::Ingress::<R::Plan, block::Plan>::identity(
+                    self.conn,
+                    message.stream_id(),
+                ) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        drop(data);
+                        self.failed(error);
+                        return;
+                    }
+                };
+                let resident = match self.selected(handle, message.boundary() == Boundary::End) {
+                    Ok(resident) => resident,
+                    Err(error) => {
+                        drop(data);
+                        self.selected_failure(error, message.boundary());
+                        return;
+                    }
+                };
+                io::ingress::schedule::Credit::new(self.state.h3.h3_mut()).delivered(handle.id());
+                self.data(resident, message.boundary(), data);
+            }
+            event::Event::Finished { stream_id } => {
+                let handle = match manifold::flow::Ingress::<R::Plan, block::Plan>::identity(
+                    self.conn, stream_id,
+                ) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        self.failed(error);
+                        return;
+                    }
+                };
+                let resident = match self.selected(handle, true) {
+                    Ok(resident) => resident,
+                    Err(error) => {
+                        self.selected_failure(error, Boundary::End);
+                        return;
+                    }
+                };
+                let Some(resident) = self.terminal::<false>(resident) else {
+                    return;
+                };
+                self.finish(resident, Boundary::End);
+            }
+            event::Event::Reset {
+                stream_id,
+                origin,
+                released,
+                ..
+            } => {
+                let handle = match origin {
+                    event::Origin::Transport => {
+                        match manifold::flow::Ingress::<R::Plan, block::Plan>::identity(
+                            self.conn, stream_id,
+                        ) {
+                            Ok(handle) => handle,
+                            Err(error) => {
+                                self.failed(error);
+                                return;
+                            }
+                        }
+                    }
+                    event::Origin::Wire => {
+                        if Id::new(stream_id.raw()).is_none() {
+                            self.failed(
+                                crate::conn::Error::Identity {
+                                    raw: stream_id.raw(),
+                                }
+                                .into(),
+                            );
+                        }
+                        return;
+                    }
+                };
+                if let Err(error) =
+                    self.state
+                        .h3
+                        .ingress()
+                        .reconcile(self.conn, handle.id(), released, 0)
+                {
+                    self.failed(error);
+                    return;
                 }
-                manifold::Resident::Unbound(handle) => {
-                    Presence::active(handle, Slot::Vacant, false)
+                let resident = match self.selected(handle, true) {
+                    Ok(resident) => resident,
+                    Err(error) => {
+                        self.selected_failure(error, Boundary::End);
+                        return;
+                    }
+                };
+                let Some(resident) = self.terminal::<false>(resident) else {
+                    return;
+                };
+                if let Ok((_, id)) = self.resolve(&resident) {
+                    self.retire(id, life::Outcome::Cancelled);
                 }
-                manifold::Resident::Ending(handle) => {
-                    let slot = match self.conn.streams().binding().try_slot(handle) {
-                        Ok(Some(slot)) => Slot::Bound(slot),
-                        Ok(None) => Slot::Vacant,
-                        Err(fault) => {
-                            let error: manifold::Error = fault.into();
-                            break 'dispatch error.code();
+            }
+            event::Event::Rejected { stream_id, error } => {
+                let handle = match manifold::flow::Ingress::<R::Plan, block::Plan>::identity(
+                    self.conn, stream_id,
+                ) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        self.failed(error);
+                        return;
+                    }
+                };
+                let resident = match self.selected(handle, false) {
+                    Ok(resident) => resident,
+                    Err(error) => {
+                        self.selected_failure(error, Boundary::More);
+                        return;
+                    }
+                };
+                self.rejected(resident, error);
+            }
+            event::Event::Stopped {
+                stream_id, origin, ..
+            } => match origin {
+                event::Origin::Transport => {
+                    let handle = match manifold::flow::Ingress::<R::Plan, block::Plan>::identity(
+                        self.conn, stream_id,
+                    ) {
+                        Ok(handle) => handle,
+                        Err(error) => {
+                            self.failed(error);
+                            return;
                         }
                     };
-                    Presence::active(handle, slot, true)
+                    let resident = match self.selected(handle, false) {
+                        Ok(resident) => resident,
+                        Err(error) => {
+                            self.selected_failure(error, Boundary::More);
+                            return;
+                        }
+                    };
+                    let Some(resident) = self.terminal::<true>(resident) else {
+                        return;
+                    };
+                    self.stopped(resident, handle.id());
                 }
-                manifold::Resident::None => Presence::None,
-            };
-            if let Presence::Active {
-                handle,
-                slot: Slot::Vacant,
-                finished: true,
-                ..
-            }
-            | Presence::Other { handle } = &resident
-                && (matches!(
-                    &event,
-                    event::Event::Finished { .. } | event::Event::Reset { .. }
-                ) || matches!(&event, event::Event::Stopped { .. })
-                    && !io::ingress::schedule::Status::new(self.state.h3.h3())
-                        .retains(handle.local()))
-            {
-                if let Err(error) = self.conn.streams().binding().try_release(*handle) {
-                    let error: manifold::Error = error.into();
-                    break 'dispatch error.code();
+                event::Origin::Wire => {
+                    let Some(stream) = Id::new(stream_id.raw()) else {
+                        self.failed(
+                            crate::conn::Error::Identity {
+                                raw: stream_id.raw(),
+                            }
+                            .into(),
+                        );
+                        return;
+                    };
+                    self.stopped(Presence::None, stream);
                 }
-                return;
+            },
+            event::Event::QpackCancelled { stream_id } => {
+                let handle = match self.state.h3.ingress().cancel(
+                    self.conn,
+                    stream_id,
+                    self.life,
+                    self.handle,
+                ) {
+                    Ok(Some(handle)) => handle,
+                    Ok(None) => return,
+                    Err(error) => {
+                        self.failed(error);
+                        return;
+                    }
+                };
+                let resident = match self.selected(handle, false) {
+                    Ok(resident) => resident,
+                    Err(error) => {
+                        self.failed(error);
+                        return;
+                    }
+                };
+                let Some(resident) = self.terminal::<true>(resident) else {
+                    return;
+                };
+                self.stopped(resident, stream_id);
             }
-            match event {
-                event::Event::Headers {
-                    message,
-                    head,
-                    section,
-                } => return self.headers(resident, message, head, section),
-                event::Event::Data { message, data } => {
-                    io::ingress::schedule::Credit::new(self.state.h3.h3_mut())
-                        .delivered(message.stream_id());
-                    return self.data(resident, message, data);
+            event @ (event::Event::PushPromise { message, .. }
+            | event::Event::PushHeaders { message, .. }
+            | event::Event::PushTrailers { message, .. }
+            | event::Event::PushData { message, .. }) => {
+                let handle = match manifold::flow::Ingress::<R::Plan, block::Plan>::identity(
+                    self.conn,
+                    message.stream_id(),
+                ) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        drop(event);
+                        self.failed(error);
+                        return;
+                    }
+                };
+                if let Err(fault) = self.conn.try_slot(handle) {
+                    drop(event);
+                    self.selected_failure(fault.into(), message.boundary());
+                    return;
                 }
-                event::Event::Finished { .. } => return self.finish(resident),
-                event::Event::Reset { .. } => match self.resolve(&resident) {
-                    Ok((_, id)) => return self.retire(id, life::Outcome::Cancelled),
-                    Err(Resolve::NotRequest | Resolve::Unbound(_) | Resolve::Stale(..)) => return,
-                },
-                event::Event::Rejected { error, .. } => return self.rejected(resident, error),
-                event::Event::Stopped {
-                    stream_id: stream, ..
-                } => return self.stopped(resident, stream),
-                event::Event::CancelPush { .. } => frame::ErrorCode::Id,
-                event::Event::PushData { .. }
-                | event::Event::PushPromise { .. }
-                | event::Event::PushHeaders { .. } => frame::ErrorCode::FrameUnexpected,
-                event::Event::QpackCancelled { stream_id } => match stream_id {},
-                event::Event::Settings(_) | event::Event::GoAway { .. } => return,
+                drop(event);
+                manifold::close_connection_scoped(self.conn, frame::ErrorCode::FrameUnexpected);
             }
-        };
-        manifold::close_connection_scoped(self.conn, error);
+            event::Event::CancelPush { .. } => {
+                manifold::close_connection_scoped(self.conn, frame::ErrorCode::Id);
+            }
+            event::Event::Settings(_) | event::Event::GoAway { .. } => {}
+        }
+    }
+
+    fn failed(&mut self, error: manifold::Error) {
+        self.life.failure(failure::Event::Connection {
+            conn: self.handle,
+            error: &error,
+        });
+        manifold::close_connection_scoped(self.conn, error.code());
+    }
+
+    fn selected_failure(&mut self, error: manifold::Error, boundary: Boundary) {
+        match boundary {
+            Boundary::More => self.failed(error),
+            Boundary::End => manifold::close_connection_scoped(self.conn, error.code()),
+        }
+    }
+
+    fn selected(
+        &mut self,
+        handle: Handle<'scope>,
+        finished: bool,
+    ) -> Result<Presence<'scope>, manifold::Error> {
+        let slot = self.conn.try_slot(handle)?;
+        Ok(Presence::active(handle, slot, finished))
+    }
+
+    fn terminal<const STOPPED: bool>(
+        &mut self,
+        resident: Presence<'scope>,
+    ) -> Option<Presence<'scope>> {
+        if let Presence::Active {
+            handle,
+            slot: None,
+            finished: true,
+            ..
+        }
+        | Presence::Other { handle } = &resident
+            && (!STOPPED
+                || !io::ingress::schedule::Status::new(self.state.h3.h3()).retains(handle.local()))
+        {
+            if let Err(fault) = self.conn.try_release(*handle) {
+                let error: manifold::Error = fault.into();
+                manifold::close_connection_scoped(self.conn, error.code());
+            }
+            return None;
+        }
+        Some(resident)
     }
 
     fn headers(
         mut self,
         resident: Presence<'scope>,
-        message: event::Message,
-        head: RetainedHead<
-            <R::Plan as section::Policy>::Block,
-            Selected<R::Plan>,
-            Option<block::Plan>,
-        >,
-        section: Section,
+        boundary: sark_core::manifold::stream::Boundary,
+        head: RetainedHead<<R::Plan as section::Policy>::Block, Selected<R::Plan>, block::Plan>,
     ) {
         let id = match self.resolve(&resident) {
             Ok((_, id)) => id,
@@ -313,21 +523,25 @@ where
                 return;
             }
         };
-        dispatch::accept(self, id, message, head, section)
+        dispatch::accept(self, id, boundary, head)
     }
 
-    fn data(mut self, resident: Presence<'scope>, message: event::Message, data: Sequence<'d>)
-    where
+    fn data(
+        mut self,
+        resident: Presence<'scope>,
+        boundary: sark_core::manifold::stream::Boundary,
+        data: Option<segments::raw::Data<'d, (), Infallible>>,
+    ) where
         B: stream::Retain<'d>,
     {
         let error = match (self.resolve(&resident), data) {
-            (Ok((_, id)), data) => return input::push(self, id, data, message.boundary()),
+            (Ok((_, id)), data) => return input::push(self, id, data, boundary),
             (Err(error), _) => error,
         };
         self.reject(error);
     }
 
-    fn finish(mut self, resident: Presence<'scope>) {
+    fn finish(mut self, resident: Presence<'scope>, boundary: Boundary) {
         let id = match self.resolve(&resident) {
             Ok((_, id)) => id,
             Err(error) => {
@@ -335,56 +549,44 @@ where
                 return;
             }
         };
-        head::finish(
-            self.state,
-            self.app.into_ref().get_ref(),
-            self.life,
-            self.conn,
-            self.handle,
-            id,
-            self.now,
-        );
+        if matches!(boundary, Boundary::End) {
+            head::finish(
+                self.state,
+                self.app.into_ref().get_ref(),
+                self.life,
+                self.conn,
+                self.handle,
+                id,
+                self.now,
+            );
+        }
     }
 
     fn retire(mut self, id: requests::Id, outcome: life::Outcome) {
         let stream = id.stream_id();
-        let task = match self.state.requests.take_task(id) {
-            Ok(task) => task,
+        let span = exchange::Id::new(self.handle, stream);
+        match self
+            .state
+            .requests
+            .retire(id, &mut self.state.h3, self.app.as_mut(), self.life, span)
+        {
+            Ok(Reset::Cancelled) => {}
+            Ok(Reset::Missing) => {
+                if let Err(error) = finish::removed(
+                    &mut self.state.h3,
+                    &mut self.state.deadline,
+                    self.now,
+                    self.conn,
+                    id,
+                    false,
+                ) {
+                    manifold::close_connection_scoped(self.conn, error.code());
+                }
+                return;
+            }
             Err(error) => {
                 manifold::close_connection_scoped(self.conn, server::request_error_code(error));
                 return;
-            }
-        };
-        let span = exchange::Id::new(self.handle, stream);
-        match task {
-            Some(task) => {
-                task.cancel::<true, _, _>(&mut self.state.h3, self.app.as_mut(), self.life, span);
-            }
-            None => {
-                let proof = self.life.body(span);
-                match self.state.requests.reset(id, proof) {
-                    Ok(Reset::Cancelled) => {}
-                    Ok(Reset::Missing) => {
-                        if let Err(error) = finish::removed(
-                            &mut self.state.h3,
-                            &mut self.state.deadline,
-                            self.now,
-                            self.conn,
-                            id,
-                            false,
-                        ) {
-                            manifold::close_connection_scoped(self.conn, error.code());
-                        }
-                        return;
-                    }
-                    Err(error) => {
-                        manifold::close_connection_scoped(
-                            self.conn,
-                            server::request_error_code(error),
-                        );
-                        return;
-                    }
-                }
             }
         }
         let retired = finish::removed(
@@ -422,8 +624,15 @@ where
         match target {
             Target::Request { handle, id } => {
                 let span = exchange::Id::new(self.handle, stream);
-                let proof = self.life.body(span);
-                let stop = match self.state.requests.stop(id, proof) {
+                let stop = match self.state.requests.stop::<_, _, true>(
+                    id,
+                    &mut self.state.h3,
+                    self.app.as_mut(),
+                    self.life,
+                    self.conn,
+                    handle,
+                    span,
+                ) {
                     Ok(stop) => stop,
                     Err(error) => {
                         manifold::close_connection_scoped(
@@ -433,16 +642,8 @@ where
                         return;
                     }
                 };
-                Self::stop_stream(self.conn, handle, stream);
                 match stop {
-                    Stop::Task(task) => {
-                        task.cancel::<false, _, _>(
-                            &mut self.state.h3,
-                            self.app.as_mut(),
-                            self.life,
-                            span,
-                        );
-                    }
+                    Stop::Task => {}
                     Stop::Exchange(bytes) => {
                         if let Err(error) =
                             self.state.h3.ingress().release(self.conn, stream, bytes)
@@ -470,7 +671,7 @@ where
                     manifold::close_connection_scoped(self.conn, error.code());
                 }
             }
-            Target::Other(handle) => Self::stop_stream(self.conn, handle, stream),
+            Target::Other(handle) => entries::live::raw::stop_stream(self.conn, handle, stream),
             Target::Retired => {}
             Target::None => {
                 if matches!(stream.direction(), Direction::Bidi) {
@@ -493,11 +694,11 @@ where
                 slot,
                 ..
             } => match slot {
-                Slot::Bound(slot) => match self.state.requests.resolve(identity, slot, false) {
+                Some(slot) => match self.state.requests.entries.resolve(identity, slot, false) {
                     Some(id) => Ok(Target::Request { handle, id }),
                     None => self.stop_new(handle, identity),
                 },
-                Slot::Vacant => self.stop_new(handle, identity),
+                None => self.stop_new(handle, identity),
             },
         }
     }
@@ -509,7 +710,6 @@ where
     ) -> Result<Target<'scope>, StopFailure<'scope>> {
         if self
             .conn
-            .streams()
             .try_recv_eof(handle)
             .map_err(|error| StopFailure::Binding(error.into()))?
         {
@@ -519,37 +719,19 @@ where
                 .discard(self.conn, handle.id())
                 .map_err(StopFailure::Binding)?;
             self.conn
-                .streams()
-                .binding()
                 .try_release(handle)
                 .map_err(|error| StopFailure::Binding(error.into()))?;
             return Ok(Target::Retired);
         }
-        let id = match self.state.requests.insert_stopped(identity) {
+        let id = match self.state.requests.entries.insert(identity, entries::Entry::Stopped) {
             Ok(id) => id,
             Err(error) => return Err(StopFailure::Create { handle, error }),
         };
-        match self.conn.streams().binding().try_bind(handle, id.slot()) {
-            Ok(bindings::Bind::Added | bindings::Bind::Present) => {
+        match self.conn.try_bind(handle, id.slot()) {
+            Ok(resident::Bind::Added | resident::Bind::Present) => {
                 Ok(Target::Request { handle, id })
             }
             Err(fault) => Err(StopFailure::Binding(fault.into())),
-        }
-    }
-
-    fn stop_stream(
-        conn: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
-        resident: Handle<'scope>,
-        stream: Id,
-    ) {
-        if !matches!(stream.direction(), Direction::Bidi) {
-            return;
-        }
-        let code = frame::ErrorCode::RequestCancelled;
-        let app = errors::Code::from_u16(code.wire_code());
-        if let Err(error) = conn.streams().try_stop(resident, app) {
-            let error: manifold::Error = error.into();
-            manifold::close_connection_scoped(conn, error.code());
         }
     }
 
@@ -580,18 +762,19 @@ where
             Presence::Active {
                 handle,
                 identity,
-                slot: Slot::Bound(slot),
+                slot: Some(slot),
                 finished,
                 ..
             } => self
                 .state
                 .requests
+                .entries
                 .resolve(*identity, *slot, *finished)
                 .map(|id| (*handle, id))
                 .ok_or(Resolve::Stale(*identity, *slot)),
             Presence::Active {
                 identity,
-                slot: Slot::Vacant,
+                slot: None,
                 ..
             } => Err(Resolve::Unbound(*identity)),
             Presence::None | Presence::Other { .. } => Err(Resolve::NotRequest),

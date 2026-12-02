@@ -6,7 +6,7 @@ pub trait Framing {
     fn write(&self, out: &mut Writer<'_>) -> Result<(), Error>;
 }
 
-pub(in crate::wire) struct Length(pub(in crate::wire) usize);
+pub struct Length(pub usize);
 
 #[derive(Clone, Copy)]
 pub enum Empty {

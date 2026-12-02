@@ -1,12 +1,12 @@
-use std::{marker, pin};
+use std::marker;
 
+use crate::capacity;
 use dope::core::driver::{
     route::Identity,
     schedule::{app, ready::wake},
 };
-use dope_fiber::context;
-use o3::depot::queue::resident::{Fixed, fifo};
-use crate::capacity;
+use dope::core::executor::task::Context;
+use o3::depot::queue::resident::{self, Fixed};
 use wake::queue;
 
 use crate::exchange::net;
@@ -18,18 +18,19 @@ pub(crate) struct Waiters<'d, ID: Identity, Tag: net::PoolTag<'d, ID>> {
 }
 
 impl<'d, ID: Identity, Tag: net::PoolTag<'d, ID>> Waiters<'d, ID, Tag> {
-    pub(crate) fn new(
-        active: queue::Queue<'d, Tag::Lanes>,
-        connection: Tag::Connections,
-    ) -> Self {
-        Self { active, connection, tag: marker::PhantomData }
+    pub(crate) fn new(active: queue::Queue<'d, Tag::Lanes>, connection: Tag::Connections) -> Self {
+        Self {
+            active,
+            connection,
+            tag: marker::PhantomData,
+        }
     }
 
     pub(crate) fn register<'target>(
         &'target self,
         tag: Tag,
         entry: &mut queue::Registration<'target, 'd, Tag::Lanes>,
-        context: pin::Pin<&context::Context<'_, 'd>>,
+        context: &Context<'_, 'd>,
     ) -> Result<(), capacity::Error> {
         let wake = context.completion();
         tag.register(&self.active, entry, &wake)
@@ -95,11 +96,10 @@ impl<'d, ID: Identity> Waiters<'d, ID, ()> {
     pub(crate) fn register_io<'target>(
         &'target self,
         entry: &mut queue::Registration<'target, 'd, Fixed<1>>,
-        context: pin::Pin<&context::Context<'_, 'd>>,
-    ) -> Result<(), fifo::Reject> {
+        context: &Context<'_, 'd>,
+    ) -> Result<(), resident::Reject> {
         let [conn] = &self.connection;
         let wake = context.completion();
         conn.try_register::<0>(entry, &wake)
     }
 }
-

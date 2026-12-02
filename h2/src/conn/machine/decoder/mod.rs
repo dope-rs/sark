@@ -21,7 +21,7 @@ pub(super) struct Decoder<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -49,13 +49,13 @@ impl<'d, R, F, C, A, E> Decoder<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
     pub(super) fn push_event(
         &mut self,
-        event: event::Event<'d, Selected<F>, F::Block, E>,
+        event: event::Event<'d, R, Selected<F>, F::Block, E>,
     ) -> Result<(), conn::Error> {
         self.conn.ingress.events.push(event)
     }

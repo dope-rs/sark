@@ -1,3 +1,8 @@
+use o3::buffer::resident::bound;
+use o3::buffer::segments;
+use sark_core::manifold::{Invoke, Route};
+use std::convert::Infallible;
+
 use std::{
     cell::Cell,
     fmt,
@@ -9,30 +14,32 @@ use std::{
 };
 
 use dope::core::BranchError;
-use dope::core::driver::route::table::conn;
-use dope::core::driver::route::KeyTag;
-use dope::core::driver::{settings, storage};
-use dope::core::driver::settings::errors::Claim;
-use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::life::creation::Attempt;
 use dope::core::driver::life::domain::Teardown;
-use dope::core::io::{Reclaimed, socket};
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::route::table::conn;
+use dope::core::driver::settings::claim::Needs;
+use dope::core::driver::settings::errors::Claim;
+use dope::core::driver::{settings, storage};
+use dope::core::executor;
+use dope::core::executor::session::Completion;
+use dope::core::executor::{Build as _, session};
 use dope::core::io::socket::option;
+use dope::core::io::{Reclaimed, socket};
 use dope::core::platform::affinity::Cpu;
+use dope::core::topology::lending;
 use dope::manifold;
 use dope::manifold::app::env::quota;
-use dope::manifold::network::{listener, wire};
 use dope::manifold::network::listener::config;
+use dope::manifold::network::{listener, wire};
 use dope::net::tcp;
-use dope::manifold::network::wire::domain;
-use dope::core::executor;
 use dope::runtime::process;
-use dope::core::executor::{Build as _, session};
-use dope::core::executor::session::Completion;
-use dope::runtime::random::HashState;
-use dope::core::topology::lending;
 use dope::runtime::process::Context;
-use sark_h2::server::{Config, ConfigError, runtime, service::{self, Handler, Request, Route}};
+use dope::runtime::random::HashState;
+use sark_h2::server::{
+    Config, ConfigError, runtime,
+    service::{self, Request},
+};
 use sark_http::{
     field,
     payload::response::{SizedStatic, dispatch, headers, status::Code},
@@ -45,16 +52,28 @@ const FIELDS: &[headers::Entry<'static>; 1] = &[headers::Entry::new(
 
 struct Echo;
 
-impl Handler for Echo {
-    type Output<'req, 'd> = SizedStatic<'d, &'static [headers::Entry<'static>; 1], 19>
-    where
-        Self: 'req,
-        'd: 'req;
-    type Egress<'d> = <Self::Output<'d, 'd> as
-        dispatch::Response<'d, 'd, Route<Self>>>::Bound;
+impl Route<Self> for Echo {
+    type Request = Request<'static>;
+    type Kind = dispatch::Sync;
+    type Stream<'d> = dispatch::Never;
+    type Bound<'d> = bound::AtMost<0>;
+}
 
-    fn handle<'req, 'd>(&'req self, _: Request<'req, 'd>) -> Self::Output<'req, 'd>
+impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
+    for Echo
+{
+    type Response<'req>
+        = SizedStatic<'d, &'static [headers::Entry<'static>; 1], 19>
     where
+        'd: 'req,
+        Self: 'req;
+
+    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+        _: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+        _: &'state Self,
+    ) -> Self::Response<'req>
+    where
+        'state: 'req,
         'd: 'req,
     {
         SizedStatic::new(Code::OK, FIELDS, b"hello from sark-h2\n")
@@ -101,22 +120,29 @@ fn serve<'run>(
         }
     };
     let layout = Needs::from_tree(&plan)
-        .and_then(|needs| needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>()))
+        .and_then(|needs| {
+            needs.apply_to(settings::Config::for_profile::<manifold::timing::Throughput>())
+        })
         .map_err(|cause| Failure::First(Admission::Second(cause)))?;
-    let op = Run { plan, finish: &mut finish };
+    let op = Run {
+        plan,
+        finish: &mut finish,
+    };
     let mut attempt = Attempt::new();
     let mut teardown = Teardown::default();
     let generation = match context.try_build(&mut attempt, layout) {
         Ok(generation) => generation,
         Err(cause) => {
-            report(format_args!("echo_server: driver creation: {:?}", cause.kind()));
+            report(format_args!(
+                "echo_server: driver creation: {:?}",
+                cause.kind()
+            ));
             return Err(Failure::Second(Execution::First(output.take())));
         }
     };
-    let result = executor::enter(
-        generation, &mut teardown, (), op,
-        |reclaimed: Reclaimed| report(format_args!("reclaimed completion: {reclaimed:?}")),
-    );
+    let result = executor::enter(generation, &mut teardown, (), op, |reclaimed: Reclaimed| {
+        report(format_args!("reclaimed completion: {reclaimed:?}"))
+    });
     let done = match result {
         Ok(Ok(Ok(done))) => done,
         Ok(Ok(Err(cause))) => {
@@ -132,7 +158,10 @@ fn serve<'run>(
             return Err(Failure::Second(Execution::First(output.take())));
         }
         Err(cause) => {
-            report(format_args!("echo_server: native retirement: {:?}", cause.cause()));
+            report(format_args!(
+                "echo_server: native retirement: {:?}",
+                cause.cause()
+            ));
             return Err(Failure::Second(Execution::First(output.take())));
         }
     };
@@ -149,8 +178,10 @@ struct Run<'r> {
 
 impl<'r, Q: executor::Startup> executor::Op<(), Q> for Run<'r> {
     type Output = lending::Result<
-        'r, manifold::BuildError<sark_h2::conn::config::Error>,
-        Result<executor::Requested<Q>, listener::ExecutionError>, Q::Error,
+        'r,
+        manifold::BuildError<sark_h2::conn::config::Error>,
+        Result<executor::Requested<Q>, listener::ExecutionError>,
+        Q::Error,
     >;
 
     fn run<'i, 'life, 'p, 'd>(
@@ -159,21 +190,33 @@ impl<'r, Q: executor::Startup> executor::Op<(), Q> for Run<'r> {
         mut session: session::Session<'i, 'life, 'd, Q>,
     ) -> Self::Output
     where
-        'd: 'p, 'p: 'life, 'life: 'i, Self: 'd, Q: 'd,
+        'd: 'p,
+        'p: 'life,
+        'life: 'i,
+        Self: 'd,
+        Q: 'd,
     {
-        let (install, protocol) = self.plan.into_install(domain::Local::new(wire::Identity));
-        let route = service::Route::new(Echo);
+        let (install, protocol) = self.plan.into_install(wire::Identity);
+        let route = service::Route::<_, bound::AtMost<0>>::new(Echo);
         let app = runtime::app::App::<_, _, wire::Identity>::try_sync(
-            route, protocol, listener::handler::failures::Close,
-        ).map_err(manifold::BuildError::Factory).map_err(lending::Error::Build)?;
+            route,
+            protocol,
+            listener::handler::failures::Close,
+        )
+        .map_err(manifold::BuildError::Factory)
+        .map_err(lending::Error::Build)?;
         let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
-        let prepared = install.prepare(hash, &mut session.driver())
-            .map_err(manifold::BuildError::Create).map_err(lending::Error::Build)?;
+        let prepared = install
+            .prepare(hash, &mut session.driver())
+            .map_err(manifold::BuildError::Create)
+            .map_err(lending::Error::Build)?;
         let mut watch = listener::Watch::new();
         let completed = {
             let (watch, wait) = watch.split();
-            let native = prepared.build(app, watch, &mut session.driver())
-                .map_err(manifold::BuildError::Create).map_err(lending::Error::Build)?;
+            let native = prepared
+                .build(app, watch, &mut session.driver())
+                .map_err(manifold::BuildError::Create)
+                .map_err(lending::Error::Build)?;
             match session.admit(None) {
                 Ok(session) => session.drive_until(manifold::app::Host::new(native), wait),
                 Err(failed) => failed.complete(),
@@ -206,16 +249,14 @@ fn run() -> io::Result<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     };
-    let runtime =
-        match process::Process::pinned(cpus.take(1)) {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                write(format_args!("echo_server: process creation: {error:?}"))?;
-                return Ok(ExitCode::FAILURE);
-            }
-        };
-    let mut signal = std::mem::MaybeUninit::uninit();
-    match runtime.run(dope::core::o3::mem::slot::Vacant::new(&mut signal), [bind], serve) {
+    let runtime = match process::Process::pinned(cpus.take(1)) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            write(format_args!("echo_server: process creation: {error:?}"))?;
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    match runtime.run([bind], serve) {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(error) => {
             for fault in error.faults() {

@@ -1,4 +1,5 @@
 use sark_http::field::literal;
+use sark_http::field::metadata::block;
 
 use crate::common::{
     conn::{Connection as _, build::Fields as _, next_event},
@@ -21,7 +22,8 @@ fn isolates_malformed_requests() {
     let path = literal!(entry(b":path", b"/"));
     let bad_path = entry(b":path", validate::INVALID_PATH).expect("field bytes");
     let regular = literal!(entry(b"x-regular", b"1"));
-    let mut conn = Connection::try_validate(Connect::Disabled).expect("connection");
+    let mut conn =
+        Connection::<_, _, block::Plan>::try_validate(Connect::Disabled).expect("connection");
     for (stream, fields) in [
         (0, &[method, scheme, authority, bad_path][..]),
         (4, &[method, path][..]),
@@ -71,14 +73,15 @@ fn gates_connect_by_setting() {
     ]
     .try_headers()
     .expect("validation fields");
-    let mut conn = Connection::try_validate(Connect::Disabled).expect("validation connection");
+    let mut conn = Connection::<_, _, block::Plan>::try_validate(Connect::Disabled)
+        .expect("validation connection");
     Receive::new(&mut conn)
         .owned(Id::ZERO, standard, Boundary::More)
         .expect("standard CONNECT request must be admitted");
     let control = next_event(&mut conn)
         .expect("standard CONNECT event polling must succeed")
         .and_then(|event| match event {
-            Event::Headers { head, .. } => head.into_parts().2,
+            Event::Headers { head, .. } => Some(head.into_parts().2),
             _ => None,
         })
         .expect("standard CONNECT must produce headers with control metadata");
@@ -93,20 +96,22 @@ fn gates_connect_by_setting() {
     ]
     .try_headers()
     .expect("validation fields");
-    let mut disabled = Connection::try_validate(Connect::Disabled).expect("validation connection");
+    let mut disabled = Connection::<_, _, block::Plan>::try_validate(Connect::Disabled)
+        .expect("validation connection");
     Receive::new(&mut disabled)
         .owned(Id::ZERO, extended.clone(), Boundary::More)
         .expect("Extended CONNECT framing");
     validate::expect_malformed(&mut disabled, Id::ZERO);
 
-    let mut enabled = Connection::try_validate(Connect::Enabled).expect("validation connection");
+    let mut enabled = Connection::<_, _, block::Plan>::try_validate(Connect::Enabled)
+        .expect("validation connection");
     Receive::new(&mut enabled)
         .owned(Id::ZERO, extended, Boundary::More)
         .expect("enabled Extended CONNECT request must be admitted");
     let control = next_event(&mut enabled)
         .expect("Extended CONNECT event polling must succeed")
         .and_then(|event| match event {
-            Event::Headers { head, .. } => head.into_parts().2,
+            Event::Headers { head, .. } => Some(head.into_parts().2),
             _ => None,
         })
         .expect("Extended CONNECT must produce headers with control metadata");
@@ -119,7 +124,6 @@ fn sends_extended_connect_only_after_peer_opt_in() {
     use dope_quic::wire::varint::VarInt;
     use sark_h3::{
         conn::{
-            event::Role,
             io::Send,
             options::{Config, Protocol},
         },
@@ -139,16 +143,13 @@ fn sends_extended_connect_only_after_peer_opt_in() {
         literal!(entry(b":path", b"/chat")),
     ];
     for enabled in [None, Some(Connect::Disabled), Some(Connect::Enabled)] {
-        let mut conn = Connection::with_config(
-            Role::Client,
-            Config {
-                protocol: Protocol {
-                    extended_connect: Connect::Enabled,
-                    ..Protocol::default()
-                },
-                ..Config::default()
+        let mut conn = Connection::<_, _, block::Response>::with_config(Config {
+            protocol: Protocol {
+                extended_connect: Connect::Enabled,
+                ..Protocol::default()
             },
-        )
+            ..Config::default()
+        })
         .expect("client");
         if let Some(enabled) = enabled {
             let peer = Settings::new(VarInt::ZERO, None, VarInt::ZERO, enabled);

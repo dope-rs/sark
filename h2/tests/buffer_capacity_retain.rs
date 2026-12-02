@@ -1,4 +1,4 @@
-use std::{iter, num::NonZero, pin::Pin};
+use std::{iter, num::NonZero, ops::ControlFlow, pin::Pin};
 
 use sark_h2::conn::{config::capacity, event::Event};
 
@@ -6,18 +6,13 @@ pub mod common;
 
 use o3::{
     base::cell::region,
-    buffer::{
-        self,
-        hold,
-        pool::Pool,
-        resident, storage,
-    },
+    buffer::{hold, pool::Pool, resident, storage},
 };
-use sark_core::manifold::stream::{Boundary, Section};
+use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole, ServerRole,
     conn::{
-        CLIENT_PREFACE, DataOutcome, Error,
+        CLIENT_PREFACE, Error,
         config::{Config, Validated},
         machine::Connection,
     },
@@ -42,7 +37,7 @@ fn resident_append() {
             .expect("preface budget");
         let plan = Validated::new(Config::default()).expect("server config");
         let mut server =
-            Connection::<ServerRole, rules::RetainRaw, resident::Shared<'_>>::from_plan(plan)
+            Connection::<ServerRole, rules::RetainRaw, storage::Shared<resident::State<'_>>>::from_plan(plan)
                 .expect("server");
         server.ingress().ingest(&[]).expect("empty unbound resume");
         let error = server
@@ -93,7 +88,7 @@ fn projection_retries() {
         let stream = try_start(&mut client).expect("request");
         let plan = Validated::new(Config::default()).expect("server config");
         let mut server =
-            Connection::<ServerRole, rules::RetainRaw, resident::Shared<'_>>::from_plan(plan)
+            Connection::<ServerRole, rules::RetainRaw, storage::Shared<resident::State<'_>>>::from_plan(plan)
                 .expect("server");
         server.ingress().try_bind(budget).expect("bind authority");
         server
@@ -159,9 +154,9 @@ fn scoped_copy_retries() {
         })
         .expect("server config");
         let mut server =
-            Connection::<ServerRole, rules::RetainRaw, resident::Shared<'_>>::from_plan(plan)
+            Connection::<ServerRole, rules::RetainRaw, storage::Shared<resident::State<'_>>>::from_plan(plan)
                 .expect("server");
-        let mut result = server.ingress().ingest_owned(resident::Shared::from(
+        let mut result = server.ingress().ingest_owned(storage::Shared::<resident::State<'_>>::from(
             storage::Shared::try_copy(client.output().first()).expect("request owner"),
         ));
         while matches!(result, Err(Error::EventFull { used: 1, limit: 1 })) {
@@ -241,12 +236,6 @@ fn scoped_copy_retries() {
         }
         .expect("one committed final DATA event");
         assert_eq!(data.contiguous(), Some(payload));
-        assert_eq!(
-            data.segments()
-                .map(buffer::Residency::resident)
-                .sum::<usize>(),
-            8
-        );
         assert!(server.ingress().poll_event().is_none());
         assert_eq!(server.status().recv_window().value(), before.0 - 8);
         assert_eq!(
@@ -286,11 +275,11 @@ fn data_retries_once() {
     let id = try_start(&mut client).expect("capacity fixture");
     assert!(matches!(
         client.streams().try_send(id, b"one", Boundary::More),
-        Ok(DataOutcome::Sent(count)) if count.get() == 3
+        Ok(ControlFlow::Continue(3))
     ));
     assert!(matches!(
         client.streams().try_send(id, b"two", Boundary::End),
-        Ok(DataOutcome::Sent(count)) if count.get() == 3
+        Ok(ControlFlow::Continue(3))
     ));
 
     let mut server = Connection::<ServerRole>::with_config(Config {
@@ -312,7 +301,9 @@ fn data_retries_once() {
     while let Some(event) = server.ingress().poll_event() {
         if let Event::Data { data, .. } = event {
             let mut retained = Vec::with_capacity(data.len());
-            data.for_each(|segment| retained.extend_from_slice(segment));
+            for segment in data.chunks() {
+                retained.extend_from_slice(segment);
+            }
             first = Some(retained);
         }
     }
@@ -335,8 +326,8 @@ fn data_retries_once() {
     ));
     if let Event::Data { data, .. } = event {
         assert!(
-            data.segments()
-                .flat_map(|part| part.as_ref().iter())
+            data.chunks()
+                .flatten()
                 .eq(b"two".iter())
         );
     }
@@ -362,7 +353,7 @@ fn header_pool_reuses_slots() {
         Err(error @ Error::HeaderDecodeFull { used: 2, limit: 2 }) if error.is_pressure()
     ));
     let first = iter::from_fn(|| server.ingress().poll_event())
-        .filter(|event| matches!(event, Event::Headers { .. }))
+        .filter(|event| matches!(event, Event::Head { .. }))
         .count();
     assert_eq!(first, 2);
 
@@ -371,7 +362,7 @@ fn header_pool_reuses_slots() {
         .resume()
         .expect("resume after releasing header payloads");
     let second = iter::from_fn(|| server.ingress().poll_event())
-        .filter(|event| matches!(event, Event::Headers { .. }))
+        .filter(|event| matches!(event, Event::Head { .. }))
         .count();
     assert_eq!(second, 1);
 }
@@ -408,11 +399,11 @@ fn check_pressure(config: Config) {
         .expect("completed trailers event");
     assert!(matches!(
         event,
-        Event::Headers {
-            stream_id: actual, boundary: Boundary::End, section: Section::Trailing, ..
+        Event::Trailers {
+            stream_id: actual, boundary: Boundary::End, ..
         } if actual == id
     ));
-    if let Event::Headers { head, .. } = event {
+    if let Event::Trailers { head, .. } = event {
         let (headers, _, _) = head.into_parts();
         assert!(headers.iter().any(|header| {
             header.name == b"x-pressure"

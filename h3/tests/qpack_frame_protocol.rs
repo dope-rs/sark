@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use sark_http::field::metadata::block;
 
 use sark_http::field::literal;
 
@@ -17,7 +18,7 @@ use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection, Error,
-        event::{Event, Role},
+        event::Event,
         io::{Receive, Send},
         options,
         options::plan,
@@ -66,19 +67,16 @@ fn generated_failure() {
 
 #[test]
 fn peer_count_wrap() {
-    let mut sender = Connection::with_config(
-        Role::Server,
-        options::Config {
-            qpack: options::Qpack {
-                encoder: options::Encode {
-                    table_bytes: 256,
-                    ..Default::default()
-                },
+    let mut sender = Connection::<_, _, block::Plan>::with_config(options::Config {
+        qpack: options::Qpack {
+            encoder: options::Encode {
+                table_bytes: 256,
                 ..Default::default()
             },
             ..Default::default()
         },
-    )
+        ..Default::default()
+    })
     .expect("sender");
     Send::new(&mut sender)
         .headers(
@@ -229,19 +227,16 @@ fn never_index_forward() {
         .expect("value never-index field");
     assert_eq!(section.lines()[0] & 0x30, 0x30);
 
-    let mut conn = Connection::with_config(
-        Role::Client,
-        options::Config {
-            qpack: options::Qpack {
-                decoder: options::Decode {
-                    table_bytes: 256,
-                    blocked_streams: 1,
-                },
-                ..Default::default()
+    let mut conn = Connection::<_, _, block::Response>::with_config(options::Config {
+        qpack: options::Qpack {
+            decoder: options::Decode {
+                table_bytes: 256,
+                blocked_streams: 1,
             },
             ..Default::default()
         },
-    )
+        ..Default::default()
+    })
     .expect("connection");
     Send::new(&mut conn)
         .headers(Id::ZERO, Authority, Boundary::End)
@@ -286,10 +281,18 @@ fn cancel_without_refs() {
             .encode_for(0, [literal!(entry(b":status", b"200"))])
             .expect("static section");
         let mut cancel = Vec::new();
-        assert!(Instruction::StreamCancellation { stream_id: 0 }.try_encode(&mut cancel).is_ok());
+        assert!(
+            Instruction::StreamCancellation { stream_id: 0 }
+                .try_encode(&mut cancel)
+                .is_ok()
+        );
         assert_eq!(encoder.ingest(&cancel), Ok(cancel.len()));
         let mut ack = Vec::new();
-        assert!(Instruction::SectionAcknowledgment { stream_id: 0 }.try_encode(&mut ack).is_ok());
+        assert!(
+            Instruction::SectionAcknowledgment { stream_id: 0 }
+                .try_encode(&mut ack)
+                .is_ok()
+        );
         assert_eq!(
             encoder.ingest(&ack),
             Err(stream::Error::UnknownSection { stream_id: 0 })
@@ -299,19 +302,16 @@ fn cancel_without_refs() {
 
 #[test]
 fn initial_capacity_zero() {
-    let mut conn = Connection::with_config(
-        Role::Server,
-        options::Config {
-            qpack: options::Qpack {
-                decoder: options::Decode {
-                    table_bytes: 256,
-                    blocked_streams: 1,
-                },
-                ..Default::default()
+    let mut conn = Connection::<_, _, block::Plan>::with_config(options::Config {
+        qpack: options::Qpack {
+            decoder: options::Decode {
+                table_bytes: 256,
+                blocked_streams: 1,
             },
             ..Default::default()
         },
-    )
+        ..Default::default()
+    })
     .expect("connection");
     let error = Receive::new(&mut conn)
         .owned(
@@ -333,7 +333,7 @@ fn bounded_payload_error() {
     assert!(
         matches!(Payload::parse(b"\x07\x00", 256), Err(ParseError::PayloadInteger(error)) if error == short)
     );
-    let mut conn = Connection::with_role(Role::Server).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     Receive::new(&mut conn)
         .owned(
             Id::new(2).expect("control id"),
@@ -360,7 +360,7 @@ fn reserved_frames() {
             Payload::parse(&[kind, 0], 256),
             Err(ParseError::ReservedFrame { .. })
         ));
-        let mut conn = Connection::with_role(Role::Server).expect("connection");
+        let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
         let error = Receive::new(&mut conn)
             .owned(Id::ZERO, vec![kind, 0], Boundary::More)
             .and_then(|()| next_event(&mut conn).map(|_| ()))
@@ -379,10 +379,11 @@ fn discarded_value_grammar() {
         let block = encoding.bad_literal().expect("invalid literal fixture");
         let mut wire = Vec::new();
         Payload::encode(frame::TYPE_HEADERS, &block, &mut wire).expect("headers");
-        let mut conn: Connection<'_, rules::Discard> = plan::Config::new(Default::default())
-            .expect("plan")
-            .build(Role::Server)
-            .expect("connection");
+        let mut conn: Connection<'_, rules::Discard, rules::RejectPush, block::Plan> =
+            plan::Config::new(Default::default())
+                .expect("plan")
+                .build::<_, _, block::Plan>()
+                .expect("connection");
         Receive::new(&mut conn)
             .owned(Id::ZERO, wire, Boundary::More)
             .expect("literal field section");
@@ -393,19 +394,20 @@ fn discarded_value_grammar() {
 #[test]
 fn indexed_value_grammar() {
     let (code, block) = qpack::Instruction::bad_indexed().expect("invalid indexed fixture");
-    let mut conn: Connection<'_, rules::Discard> = plan::Config::new(options::Config {
-        qpack: options::Qpack {
-            decoder: options::Decode {
-                table_bytes: 256,
-                blocked_streams: 1,
+    let mut conn: Connection<'_, rules::Discard, rules::RejectPush, block::Plan> =
+        plan::Config::new(options::Config {
+            qpack: options::Qpack {
+                decoder: options::Decode {
+                    table_bytes: 256,
+                    blocked_streams: 1,
+                },
+                ..Default::default()
             },
             ..Default::default()
-        },
-        ..Default::default()
-    })
-    .expect("plan")
-    .build(Role::Server)
-    .expect("connection");
+        })
+        .expect("plan")
+        .build::<_, _, block::Plan>()
+        .expect("connection");
     Receive::new(&mut conn)
         .owned(Id::new(2).expect("encoder id"), code, Boundary::More)
         .expect("table input");

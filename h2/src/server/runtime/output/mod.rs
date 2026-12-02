@@ -1,3 +1,4 @@
+use o3::buffer::storage::Shared;
 use dope::manifold::network::listener::conn::write;
 use dope::manifold::network::listener::conn::write::error;
 use o3::buffer::{resident, write::consume};
@@ -9,7 +10,16 @@ use crate::{
     conn::{event, machine},
 };
 
-pub(in crate::server) mod flush;
+#[derive(Clone, Copy)]
+pub(crate) enum Progress {
+    Blocked,
+    Committed,
+}
+
+pub(crate) enum End {
+    Close,
+    Keep,
+}
 
 /// Exact output failure after rejected payload owners and receipts are released.
 #[derive(Debug)]
@@ -20,19 +30,20 @@ pub enum Failure {
     Mismatch(error::Cause),
 }
 
-pub(in crate::server) trait State<'d> {
+pub(crate) trait State<'d> {
     type Fields: rules::Policy;
     type Evidence: event::Evidence;
 
     fn protocol(
         &mut self,
     ) -> &mut machine::Connection<
-        'd, ServerRole,
+        'd,
+        ServerRole,
         Self::Fields,
-        resident::Shared<'d>,
+        Shared<resident::State<'d>>,
         rules::RejectPush,
         Self::Evidence,
     >;
 
-    fn settle(&mut self) -> flush::End;
+    fn settle(&mut self) -> End;
 }

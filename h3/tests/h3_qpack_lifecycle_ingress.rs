@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use sark_http::field::metadata::block;
 
 use dope_quic::errors::Code;
 use sark_h3::{conn::io::Resume, frame::TYPE_HEADERS};
@@ -20,12 +21,11 @@ use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection, Error,
-        event::{Event, Role},
+        event::Event,
         io::Receive,
         options::{Config, Decode, Egress, Qpack, Streams},
-        output::WritePrefix,
     },
-    frame::{STREAM_TYPE_QPACK_DECODER, STREAM_TYPE_QPACK_ENCODER},
+    frame::{Prefix, STREAM_TYPE_QPACK_DECODER, STREAM_TYPE_QPACK_ENCODER},
     link::{Handoff, Status},
     qpack::{encoder::Encoder, stream::Instruction},
 };
@@ -41,7 +41,7 @@ fn cancel_partial_headers() {
     assert!(section.is_dynamic());
     let mut wire = section.into_wire().try_frame(TYPE_HEADERS).expect("frame");
     wire.pop().expect("partial field section");
-    let mut receiver = Connection::try_limited().expect("connection");
+    let mut receiver = Connection::<_, _, block::Plan>::try_limited().expect("connection");
     receiver
         .control()
         .open_decoder(Id::new(3).expect("decoder"))
@@ -107,23 +107,20 @@ fn reset_unblocks_next() {
         .expect("fixed H3 QPACK scenario must succeed");
     assert!(blocked.is_dynamic());
 
-    let mut receiver = Connection::with_config(
-        Role::Server,
-        Config {
-            qpack: Qpack {
-                decoder: Decode {
-                    table_bytes: 256,
-                    blocked_streams: 1,
-                },
-                ..Qpack::default()
+    let mut receiver = Connection::<_, _, block::Plan>::with_config(Config {
+        qpack: Qpack {
+            decoder: Decode {
+                table_bytes: 256,
+                blocked_streams: 1,
             },
-            egress: Egress {
-                write_capacity: 2,
-                ..Egress::default()
-            },
-            ..Config::default()
+            ..Qpack::default()
         },
-    )
+        egress: Egress {
+            write_capacity: 2,
+            ..Egress::default()
+        },
+        ..Config::default()
+    })
     .expect("fixed H3 QPACK scenario must succeed");
     Receive::new(&mut receiver)
         .owned(
@@ -168,7 +165,13 @@ fn reset_unblocks_next() {
         .expect("fixed H3 QPACK scenario must succeed")
         .expect("QPACK decoder stream");
     assert!(output.stream_id() == Id::new(3).expect("stream id"));
-    assert!(matches!(&output.prefix, WritePrefix::Inline(_)));
+    assert!(matches!(
+        &output.content,
+        sark_h3::conn::output::Content::Wire {
+            prefix: Prefix::Inline(_),
+            ..
+        }
+    ));
     let wire = output.into_bytes();
     let mut prefix = Vec::new();
     STREAM_TYPE_QPACK_DECODER
@@ -220,7 +223,13 @@ fn reset_unblocks_next() {
         .poll_write()
         .expect("fixed H3 QPACK scenario must succeed")
         .expect("insert count increment");
-    assert!(matches!(&output.prefix, WritePrefix::Inline(_)));
+    assert!(matches!(
+        &output.content,
+        sark_h3::conn::output::Content::Wire {
+            prefix: Prefix::Inline(_),
+            ..
+        }
+    ));
     let feedback = output.into_bytes();
     assert_eq!(
         sender
@@ -270,23 +279,20 @@ fn reset_unblocks_next() {
 
 #[test]
 fn feedback_resumes_commit() {
-    let mut receiver = Connection::with_config(
-        Role::Client,
-        Config {
-            qpack: Qpack {
-                decoder: Decode {
-                    table_bytes: 128,
-                    ..Decode::default()
-                },
-                ..Qpack::default()
+    let mut receiver = Connection::<_, _, block::Response>::with_config(Config {
+        qpack: Qpack {
+            decoder: Decode {
+                table_bytes: 128,
+                ..Decode::default()
             },
-            egress: Egress {
-                wire_bytes: 2,
-                ..Egress::default()
-            },
-            ..Config::default()
+            ..Qpack::default()
         },
-    )
+        egress: Egress {
+            wire_bytes: 2,
+            ..Egress::default()
+        },
+        ..Config::default()
+    })
     .expect("fixed H3 QPACK scenario must succeed");
     receiver
         .control()
@@ -380,25 +386,22 @@ fn credit_waits_for_unblock() {
     let owner =
         (storage::Shared::try_from(&mut wire)).expect("fixed H3 QPACK scenario must succeed");
 
-    let mut receiver = Connection::with_config(
-        Role::Server,
-        Config {
-            streams: Streams { capacity: 1 },
-            qpack: Qpack {
-                decoder: Decode {
-                    table_bytes: 256,
-                    blocked_streams: 1,
-                },
-                ..Qpack::default()
+    let mut receiver = Connection::<_, _, block::Plan>::with_config(Config {
+        streams: Streams { capacity: 1 },
+        qpack: Qpack {
+            decoder: Decode {
+                table_bytes: 256,
+                blocked_streams: 1,
             },
-            ..Config::default()
+            ..Qpack::default()
         },
-    )
+        ..Config::default()
+    })
     .expect("fixed H3 QPACK scenario must succeed");
     assert!(matches!(
         Receive::new(&mut receiver).hold(
             Id::new(0).expect("stream id"),
-            resident::Shared::from(owner),
+            storage::Shared::<resident::State<'_>>::from(owner),
             Boundary::More,
         ),
         Handoff::Accepted(Ok(Status::Suspended))

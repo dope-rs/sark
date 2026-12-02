@@ -8,7 +8,10 @@ use dope::manifold::network::wire::{self, failure, open, terminal};
 
 use crate::{
     frame::numbers,
-    server::runtime::{app::{App, Http}, output},
+    server::runtime::{
+        app::{App, Http},
+        output,
+    },
 };
 
 pub(in crate::server) fn response<C: Copy, M, E: fmt::Debug>(
@@ -30,14 +33,22 @@ pub trait Fault<'d, W: wire::Spec, E, ID: Identity, B>:
     app::Diagnostic<E, conn::Id<'d, ID>>
 {
     fn open<'w>(&mut self, cause: open::Error<'w, W>)
-    where 'd: 'w,
-    { drop(cause); }
+    where
+        'd: 'w,
+    {
+        drop(cause);
+    }
 
     fn wire<'w>(&mut self, _: conn::Id<'d, ID>, cause: terminal::Error<'w, W>)
-    where 'd: 'w,
-    { drop(cause); }
+    where
+        'd: 'w,
+    {
+        drop(cause);
+    }
 
-    fn construction(&mut self, cause: B) { drop(cause); }
+    fn construction(&mut self, cause: B) {
+        drop(cause);
+    }
 
     fn output(&mut self, _: conn::Id<'d, ID>, _: output::Failure) {}
 
@@ -54,24 +65,24 @@ where
     W: wire::Spec<OpenFailure = failure::Never, TerminalFailure = failure::Never>,
 {
     fn open<'w>(&mut self, cause: open::Error<'w, W>)
-    where 'd: 'w,
+    where
+        'd: 'w,
     {
         cause.eliminate()
     }
 
     fn wire<'w>(&mut self, _: conn::Id<'d, ID>, cause: terminal::Error<'w, W>)
-    where 'd: 'w,
+    where
+        'd: 'w,
     {
         cause.eliminate()
     }
-
 }
 
-impl<'w, 'd: 'w, ID: Identity, A, W, F, B, H>
-    failures::Policy<'w, 'd, App<'d, ID, A, W, F, B, H>, ID>
-    for App<'d, ID, A, W, F, B, H>
+impl<'w, 'd: 'w, ID: Identity, A, W, F, B, H, G>
+    failures::Policy<'w, 'd, App<'d, ID, A, W, F, B, H, G>, ID> for App<'d, ID, A, W, F, B, H, G>
 where
-    A: Spec<'d>,
+    A: Spec<'d, G>,
     W: wire::Spec + 'd,
     H: Http<'d, ID>,
     Self: Application<'w, 'd, ID, Wire = W>,
@@ -85,7 +96,11 @@ where
         app: pin::Pin<&mut Self>,
         _: &mut <Self as Application<'w, 'd, ID>>::Conn,
         conn: conn::Ctx<
-            'e, 'w, 'd, ID, W,
+            'e,
+            'w,
+            'd,
+            ID,
+            W,
             <Self as Application<'w, 'd, ID>>::Egress,
             <Self as Application<'w, 'd, ID>>::EgressTag,
             <Self as Application<'w, 'd, ID>>::EgressMode,

@@ -1,7 +1,7 @@
 use o3::{
     alloc, depot,
     depot::{
-        arena::{slab, slab::entries},
+        arena::slab,
         index::Initialized,
         map,
         queue::{indexed::keyed, links},
@@ -57,12 +57,10 @@ impl Active {
     }
 
     #[inline]
-    pub(crate) fn queue_end(&mut self) {
-        self.peer = match self.peer {
-            store::Live::Trailing => store::Live::End,
-            store::Live::Duplex => store::Live::DuplexEnd,
-            _ => unreachable!("stream"),
-        };
+    /// # Safety
+    /// The same record has accepted its first END after initial-head completion.
+    pub(crate) unsafe fn queue_end(&mut self) {
+        unsafe { store::raw::queue_end(&mut self.peer) };
     }
 }
 
@@ -86,9 +84,9 @@ pub(crate) struct Pending<'a> {
 
 pub(crate) struct Registry<R: crate::Role> {
     pub(crate) store: store::Store<R>,
-    send_wakes: keyed::Fifo<stream::Key, store::Send>,
-    pending_reset: Option<stream::Key>,
-    reset_count: usize,
+    pub(in crate::conn) send_wakes: keyed::Fifo<stream::Key, store::Send>,
+    pub(in crate::conn) pending_reset: Option<stream::Key>,
+    pub(in crate::conn) reset_count: usize,
 }
 
 impl<R: crate::Role> Registry<R> {
@@ -189,7 +187,7 @@ impl<R: crate::Role> Registry<R> {
         proof: stream::Nonzero,
     ) -> Result<Association, conn::Association> {
         let id = proof.get();
-        match R::ENDPOINT {
+        match crate::Endpoint::of::<R>() {
             Endpoint::Server => {
                 return Err(conn::Association::Role {
                     stream: id,
@@ -235,12 +233,8 @@ const _: () = assert!(core::mem::size_of::<Association>() == 0);
 
 pub(super) struct Plane<'a, R: crate::Role>(&'a mut Registry<R>);
 
-pub(super) struct Wake<'a, P = ()> {
-    entry: slab::Occupied<
-        entries::Busy<'a, store::Record, { u32::MAX }, entries::Exclusive<false>, 1, P>,
-        (),
-        true,
-    >,
+pub(super) struct Wake<'a> {
+    entry: slab::Occupied<'a, store::Record>,
     fifo: &'a mut keyed::Fifo<stream::Key, store::Send>,
 }
 
@@ -260,11 +254,7 @@ impl<'a, R: crate::Role> Plane<'a, R> {
         else {
             return Ok(None);
         };
-        let entry = self
-            .0
-            .store
-            .streams
-            .try_entry_at(key.slot())
+        let entry = slab::Occupied::try_at(&mut self.0.store.streams, key.slot())
             .map_err(|cause| conn::Error::WakeSlot { key, cause })?;
         let actual = entry.get().key;
         if actual != key {
@@ -280,7 +270,7 @@ impl<'a, R: crate::Role> Plane<'a, R> {
     }
 
     fn at(self, index: u32) -> Option<Wake<'a>> {
-        let entry = self.0.store.streams.entry_at(index)?;
+        let entry = slab::Occupied::at(&mut self.0.store.streams, index)?;
         Some(Wake {
             entry,
             fifo: &mut self.0.send_wakes,
@@ -290,11 +280,7 @@ impl<'a, R: crate::Role> Plane<'a, R> {
 
 impl<'a> Wake<'a> {
     fn clear(
-        entry: slab::Occupied<
-            entries::Busy<'a, store::Record, { u32::MAX }, entries::Exclusive<false>, 1, ()>,
-            (),
-            true,
-        >,
+        entry: slab::Occupied<'a, store::Record>,
         fifo: &'a mut keyed::Fifo<stream::Key, store::Send>,
     ) -> keyed::Slot<Self, store::Send, false> {
         match keyed::Slot::try_new(Self { entry, fifo }) {
@@ -306,11 +292,7 @@ impl<'a> Wake<'a> {
 
 // SAFETY: the detached capability retains this exact initialized slab slot.
 unsafe impl<'a> depot::raw::KeyFinish<false, store::Send> for Wake<'a> {
-    type Output = slab::Occupied<
-        entries::Busy<'a, store::Record, { u32::MAX }, entries::Exclusive<false>, 1, ()>,
-        (),
-        true,
-    >;
+    type Output = slab::Occupied<'a, store::Record>;
 
     unsafe fn finish(self) -> Self::Output {
         self.entry
@@ -327,23 +309,26 @@ unsafe impl<R: crate::Role> depot::raw::KeySource<store::Send> for Plane<'_, R> 
 }
 
 unsafe impl<'a, R: crate::Role> depot::raw::KeyPlane<store::Send> for Plane<'a, R> {
-    type Slot = Wake<'a, store::Send>;
+    type Slot = Wake<'a>;
 
     fn select(
         live: depot::raw::Proof<(Self, links::Index), Initialized<store::Send>>,
     ) -> Self::Slot {
+        let (owner, index) = live.into_inner();
+        let root = owner.0;
         let live = unsafe {
-            live.map(|(owner, index)| {
-                ((&mut owner.0.store.streams, &mut owner.0.send_wakes), index)
-            })
+            depot::raw::Proof::<_, Initialized<store::Send>>::new((&mut root.store.streams, index))
         };
-        let (entry, fifo) = slab::Occupied::from_live(live);
-        Wake { entry, fifo }
+        let entry = slab::Occupied::from_live(live);
+        Wake {
+            entry,
+            fifo: &mut root.send_wakes,
+        }
     }
 }
 
 // SAFETY: Wake retains this root's exclusive slot guard and its sole eligible FIFO.
-unsafe impl<P> depot::raw::KeyOwner<store::Send> for Wake<'_, P> {
+unsafe impl depot::raw::KeyOwner<store::Send> for Wake<'_> {
     type Key = stream::Key;
     type Fifo = keyed::Fifo<stream::Key, store::Send>;
 
@@ -359,7 +344,9 @@ unsafe impl<P> depot::raw::KeyOwner<store::Send> for Wake<'_, P> {
     fn link(
         live: depot::raw::Proof<(&Self, links::Index), Initialized<store::Send>>,
     ) -> &keyed::Link<stream::Key, store::Send> {
-        let live = unsafe { live.map(|(owner, index)| (&owner.entry, index)) };
-        &slab::Occupied::project(live).1.send
+        let (owner, index) = live.into_inner();
+        let live =
+            unsafe { depot::raw::Proof::<_, Initialized<store::Send>>::new((&owner.entry, index)) };
+        &slab::Occupied::project(live).send
     }
 }

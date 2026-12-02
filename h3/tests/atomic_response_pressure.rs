@@ -2,6 +2,7 @@ use crate::common::{
     atomic::Setup,
     conn::bridge::{Pair, certificate},
 };
+use sark_http::field::metadata::block;
 
 pub mod common;
 
@@ -9,7 +10,7 @@ use dope_quic::{conn::stream::SendOutcome, errors::Code, stream::send, wire::str
 use o3::buffer::hold;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
-    conn::{Error, event::Role, io::Send, options},
+    conn::{Error, event::io::Send, options},
     link::Flush,
     manifold::Session,
 };
@@ -81,7 +82,7 @@ fn critical_bypasses_block() {
             SendOutcome::Accepted,
         ));
     });
-    let mut h3 = Session::with_role(Role::Client).expect("H3 session");
+    let mut h3 = Session::<_, block::Response>::new().expect("H3 session");
     let target = h3.egress().open(&mut quic).expect("request stream");
     h3.send()
         .bind(target)
@@ -131,17 +132,14 @@ fn blocked_keeps_owner() {
         ));
         id.id()
     });
-    let mut h3 = Session::with_config(
-        Role::Client,
-        options::Config {
-            egress: options::Egress {
-                write_capacity: 3,
-                wire_bytes: 7,
-                resident_bytes: usize::MAX,
-            },
-            ..options::Config::default()
+    let mut h3 = Session::<_, block::Response>::with_config(options::Config {
+        egress: options::Egress {
+            write_capacity: 3,
+            wire_bytes: 7,
+            resident_bytes: usize::MAX,
         },
-    )
+        ..options::Config::default()
+    })
     .expect("H3 staging budget");
     let target = h3.egress().open(&mut quic).expect("request stream");
     let id = target.stream_id();

@@ -45,8 +45,8 @@ pub use wire::Wire;
 pub struct NeverValue<'a>(pub field::Lower<&'a [u8]>, pub field::Value<&'a [u8]>);
 
 impl field::Source for NeverValue<'_> {
-    fn emit<'field>(&'field self, sink: &mut impl field::Sink<'field>) {
-        sink.encoded_with(self.0, self.1, field::Indexing::Never);
+    fn emit<'field, Out: field::Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        sink.encoded_with(self.0, self.1, field::Indexing::Never)
     }
 }
 

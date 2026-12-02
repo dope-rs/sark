@@ -1,10 +1,12 @@
+use dope_quic::stream::send::Buffer;
 use dope_quic::wire::stream::Id;
 use sark_h3::{
     conn::{
         io::replies,
-        output::{Content, Write, WritePayload},
+        output::{Content, Write},
     },
     frame::Header,
+    stream::Target,
 };
 use sark_http::field::literal;
 
@@ -43,7 +45,7 @@ fn empty_finishes_headers() {
 
 #[test]
 fn keeps_body_owner() {
-    let stream = Id::new(0).expect("stream id");
+    let target = Target::new(Id::ZERO);
     let mut conn = Setup::new(3, usize::MAX, usize::MAX)
         .try_build()
         .expect("egress configuration");
@@ -51,10 +53,10 @@ fn keeps_body_owner() {
     let pointer = body.as_ptr();
     let prepared = conn
         .reply()
-        .prepare(stream, [literal!(entry(b":status", b"200"))])
+        .prepare(target, [literal!(entry(b":status", b"200"))])
         .expect("fixture response head must encode");
 
-    let done = replies::Data::try_new(WritePayload::Owned(body)).map(|body| (prepared, body));
+    let done = replies::Data::try_new(Buffer::Owned(body)).map(|body| (prepared, body));
     assert!(done.is_ok(), "fixture body fits one DATA frame");
     if let Ok((prepared, body)) = done {
         let charge = prepared
@@ -63,23 +65,29 @@ fn keeps_body_owner() {
         assert_eq!(charge.logical_bytes, b"owner-preserved".len());
         assert_eq!(charge.resident_bytes, conn.resident_len());
         assert_eq!(charge.owners, 1);
+        assert_eq!(
+            conn.retained(target.stream_id()).expect("retained charge"),
+            charge
+        );
 
         let headers = frame(&mut conn, TYPE_HEADERS);
+        assert!(headers.stream_id() == target.stream_id());
         assert!(matches!(headers.boundary(), Boundary::More));
         let data = frame(&mut conn, TYPE_DATA);
+        assert!(data.stream_id() == target.stream_id());
         let boundary = data.boundary();
         assert!(
             matches!(
                 &data.content,
                 Content::Data {
-                    payload: WritePayload::Owned(_),
+                    payload: Some(Buffer::Owned(_)),
                     ..
                 }
             ),
             "response retains its owned body"
         );
         if let Content::Data {
-            payload: WritePayload::Owned(body),
+            payload: Some(Buffer::Owned(body)),
             ..
         } = data.content
         {

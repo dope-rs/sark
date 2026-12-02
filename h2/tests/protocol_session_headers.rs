@@ -12,7 +12,7 @@ pub mod common;
 
 use sark_core::manifold::{
     client::event::{self, Classify as _},
-    stream::{Boundary, Section},
+    stream::Boundary,
 };
 use sark_h2::{
     ClientRole, ServerRole,
@@ -94,10 +94,9 @@ fn accepts_promised() {
         }
         assert!(matches!(
             conn.ingress().poll_event(),
-            Some(Event::Headers {
+            Some(Event::Head {
                 stream_id,
                 boundary: Boundary::End,
-                section: Section::Initial,
                 ..
             }) if stream_id.id() == Id::FIRST_SERVER
         ));
@@ -133,20 +132,18 @@ fn headers_open_stream() {
         .ingress()
         .poll_event()
         .expect("scenario emits the expected event");
-    let (id, headers, end, section) = match ev {
-        Event::Headers {
+    let (id, headers, end) = match ev {
+        Event::Head {
             stream_id: id,
             head,
             boundary,
-            section,
             ..
-        } => Some((id, head.into_parts().0, boundary, section)),
+        } => Some((id, head.into_parts().0, boundary)),
         _ => None,
     }
     .expect("scenario must emit Headers");
     assert!((id) == (Id::new(1).expect("fixture domain")));
     assert!(matches!(end, Boundary::More));
-    assert!(matches!(section, Section::Initial));
     assert!(headers.iter().any(|h| h.name == b":method"));
     assert!(
         (conn
@@ -183,7 +180,14 @@ fn headers_close_remote() {
 fn continuation_assembles() {
     let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
 
-    let block = Fields::new(&GET).try_encode().expect("protocol fixture");
+    let fields = [
+        GET[0],
+        GET[1],
+        Entry::new(b":path", b"/asset?x=1"),
+        Entry::new(b":authority", b"example.test"),
+        Entry::new(b"host", b"example.test"),
+    ];
+    let block = Fields::new(&fields).try_encode().expect("protocol fixture");
     let split_a = &block[..2];
     let split_b = &block[2..4];
     let split_c = &block[4..];
@@ -215,17 +219,52 @@ fn continuation_assembles() {
         .ingress()
         .poll_event()
         .expect("scenario emits the expected event");
-    let (id, headers) = match ev {
-        Event::Headers {
+    let (id, head) = match ev {
+        Event::Head {
             stream_id: id,
             head,
             ..
-        } => Some((id, head.into_parts().0)),
+        } => Some((id, head)),
         _ => None,
     }
     .expect("scenario must emit Headers");
-    assert!((id) == (Id::new(1).expect("fixture domain")));
-    assert!(headers.iter().any(|h| h.name == b":method"));
+    assert_eq!(id, Id::FIRST_CLIENT);
+    assert!(head.fields().iter().any(|field| field.name == b":method"));
+    let bytes = head.fields().as_bytes().as_ptr();
+    let (mut path, mut path_len, mut pseudo, mut host) = (None, None, None, None);
+    for (field, range) in head.fields().ranges() {
+        match field.name {
+            b":path" => {
+                path_len = Some(
+                    field
+                        .value
+                        .iter()
+                        .position(|byte| *byte == b'?')
+                        .unwrap_or(field.value.len()),
+                );
+                path = Some(range);
+            }
+            b":authority" => pseudo = Some(range),
+            b"host" => host = Some(range),
+            _ => {}
+        }
+    }
+    // SAFETY: the original native RetainRaw head owns every range and its completed admission.
+    let bound =
+        unsafe { sark_http::request::raw::Bind::try_bind(head, path, path_len, pseudo, host) }
+            .expect("bound native head");
+    let (owner, layout) = bound.into_parts();
+    assert_eq!(owner.as_bytes().as_ptr(), bytes);
+    let layout = layout.require().expect("authority");
+    let bytes = owner.as_bytes();
+    assert_eq!(layout.target().get(bytes), Some(b"/asset?x=1".as_slice()));
+    assert_eq!(layout.authority_in(bytes), Some(b"example.test".as_slice()));
+    assert_eq!(layout.route_path(bytes), Some(b"/asset".as_slice()));
+    let route = layout.route().expect("route");
+    assert_eq!(
+        bytes.get(route.end() + 1..layout.target().end()),
+        Some(b"x=1".as_slice())
+    );
 }
 
 #[test]
@@ -288,7 +327,7 @@ fn fused_owners_match() {
             .poll_event()
             .expect("segmented header block must complete as Headers")
         {
-            Event::Headers { head, .. } => Some(head.into_parts().0),
+            Event::Head { head, .. } => Some(head.into_parts().0),
             _ => None,
         }
         .expect("segmented header block must complete as Headers");
@@ -340,7 +379,7 @@ fn all_hpack_splits() {
             .poll_event()
             .expect("each HPACK boundary must emit Headers")
         {
-            Event::Headers { head, .. } => Some(head.into_parts().0),
+            Event::Head { head, .. } => Some(head.into_parts().0),
             _ => None,
         }
         .expect("each HPACK boundary must emit Headers");
@@ -373,7 +412,7 @@ fn all_receive_splits() {
             .expect("protocol scenario precondition");
         assert!(matches!(
             conn.ingress().poll_event(),
-            Some(Event::Headers { .. })
+            Some(Event::Head { .. })
         ));
     }
 }

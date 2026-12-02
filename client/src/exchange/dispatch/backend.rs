@@ -1,27 +1,29 @@
-use std::{convert, ops::ControlFlow, pin, task::Poll};
+use std::convert;
 
-use dope::core::driver::schedule::clock::Check;
+use crate::{Error, RequestError, capacity, reply};
 use dope::core::driver;
 use dope::core::driver::route::Identity;
+use dope::core::driver::schedule::clock::Check;
 use dope::core::driver::schedule::clock::timer;
 use dope::core::driver::schedule::ready::wake::queue;
-use dope::manifold::client::attempt::queue::mailbox;
+use dope::core::executor::task::{self, context, time::budget};
+use dope::core::io::socket::option;
+use dope::manifold::client::attempt::{self, queue::mailbox};
 use dope::manifold::client::close;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::terminal;
-use dope_fiber::{abi, context, task::time::budget};
+use dope::net::tcp;
 use o3::{
-    buffer::segments,
-    depot::queue::resident::Fixed,
+    buffer::{resident, segments, storage},
+    depot::{arena::slab::Vacancy, queue::resident::Fixed},
 };
 use reply::decode::Decoder;
-use crate::{Error, RequestError, capacity, reply};
 
 use crate::{
     config::report,
-    dynamic::{self, dial, origin},
+    dynamic::{self, channel, origin},
     exchange::{
-        dispatch::{Admit, Prepared},
+        dispatch::Admit,
         net,
         request::{self, Encoded, Headers, Request},
         response::phases,
@@ -30,7 +32,7 @@ use crate::{
 };
 
 type PreparedFor<'app, 'd, B> = Result<
-    Prepared<<B as Backend<'app, 'd>>::Route>,
+    (<B as Backend<'app, 'd>>::Route, Encoded),
     Error<<B as Backend<'app, 'd>>::Cause, <B as Backend<'app, 'd>>::Mailbox>,
 >;
 type Admitted<'app, 'd, B> = Result<
@@ -48,13 +50,13 @@ pub(crate) trait Backend<'app, 'd>: Copy + Unpin {
     type Stream: phases::Events<'d, Error = Self::Cause> + Unpin;
     type Route: Unpin + 'app;
     type Lanes: 'app;
-    type Connecting: Unpin;
+    type Connecting: task::Fiber<'d> + Unpin;
 
     fn decoder(self) -> &'app Decoder<'d>;
 
     fn requests(self) -> &'app Request;
 
-    fn segments(self) -> &'app segments::source::ContiguousPool<'d>;
+    fn segments(self) -> &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>;
 
     fn timer(self) -> timer::Timer<'d>;
 
@@ -66,7 +68,7 @@ pub(crate) trait Backend<'app, 'd>: Copy + Unpin {
 
     fn admit(
         self,
-        prepared: Prepared<Self::Route>,
+        prepared: (Self::Route, Encoded),
         check: Check<'d, budget::Elapsed>,
         driver: &mut driver::Local<'d>,
     ) -> Admitted<'app, 'd, Self>;
@@ -75,28 +77,24 @@ pub(crate) trait Backend<'app, 'd>: Copy + Unpin {
         self,
         route: &Self::Route,
         entry: &mut queue::Registration<'app, 'd, Self::Lanes>,
-        context: pin::Pin<&context::Context<'_, 'd>>,
+        context: &context::Context<'_, 'd>,
     ) -> Result<(), capacity::Error>;
 
     fn cancel(self, entry: &mut queue::Registration<'app, 'd, Self::Lanes>);
 
+    fn cancel_connecting(self, connecting: Self::Connecting);
+
     fn connect(
         self,
-        connecting: Self::Connecting,
+        outcome: <Self::Connecting as task::Fiber<'d>>::Output,
+        encoded: Encoded,
         check: Check<'d, budget::Elapsed>,
-        admit: context::Admission<'_, '_, 'd>,
-    ) -> ControlFlow<Result<Self::Stream, Error<Self::Cause, Self::Mailbox>>, Self::Connecting>;
+        context: &mut context::Context<'_, 'd>,
+    ) -> Result<Self::Stream, Error<Self::Cause, Self::Mailbox>>;
 }
 
-impl<
-    'app,
-    'w: 'app,
-    'd: 'app,
-    B: ?Sized,
-    ID: Identity,
-    W: wire::Spec + 'w,
-    F: 'w,
-> Backend<'app, 'd> for Handle<'app, 'w, 'd, B, ID, W, F>
+impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w> Backend<'app, 'd>
+    for Handle<'app, 'w, 'd, B, ID, W, F>
 where
     F: report::Policy<terminal::Error<'w, W>>,
 {
@@ -115,8 +113,8 @@ where
         &self.port.protocol.requests
     }
 
-    fn segments(self) -> &'app segments::source::ContiguousPool<'d> {
-        &self.port.protocol.response_segments
+    fn segments(self) -> &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>> {
+        self.port.protocol.response_segments.get()
     }
 
     fn timer(self) -> timer::Timer<'d> {
@@ -137,12 +135,12 @@ where
             .requests
             .encode(request, headers)
             .map_err(Error::generalize)?;
-        Ok(Prepared::new((), encoded))
+        Ok(((), encoded))
     }
 
     fn admit(
         self,
-        prepared: Prepared<Self::Route>,
+        prepared: (Self::Route, Encoded),
         check: Check<'d, budget::Elapsed>,
         driver: &mut driver::Local<'d>,
     ) -> Admitted<'app, 'd, Self> {
@@ -156,22 +154,16 @@ where
             }
             return Ok(Admit::Wait(prepared));
         };
-        let ((), encoded) = prepared.into_parts();
-        crate::Stream::submit::<false, _, _, _>(
-            &protocol.io,
-            self.bound,
-            claim,
-            encoded,
-            check,
-        )
-        .map(Admit::Stream)
+        let ((), encoded) = prepared;
+        crate::Stream::submit::<false, _, _, _>(&protocol.io, self.bound, claim, encoded, check)
+            .map(Admit::Stream)
     }
 
     fn try_register(
         self,
         (): &Self::Route,
         entry: &mut queue::Registration<'app, 'd, Self::Lanes>,
-        context: pin::Pin<&context::Context<'_, 'd>>,
+        context: &context::Context<'_, 'd>,
     ) -> Result<(), capacity::Error> {
         self.port
             .protocol
@@ -182,15 +174,20 @@ where
 
     fn connect(
         self,
-        connecting: Self::Connecting,
+        outcome: <Self::Connecting as task::Fiber<'d>>::Output,
+        _: Encoded,
         _: Check<'d, budget::Elapsed>,
-        _: context::Admission<'_, '_, 'd>,
-    ) -> ControlFlow<Result<Self::Stream, Error<Self::Cause, Self::Mailbox>>, Self::Connecting> {
-        match connecting {}
+        _: &mut context::Context<'_, 'd>,
+    ) -> Result<Self::Stream, Error<Self::Cause, Self::Mailbox>> {
+        match outcome {}
     }
 
     fn cancel(self, entry: &mut queue::Registration<'app, 'd, Self::Lanes>) {
         self.port.protocol.transport.waiters.cancel(entry);
+    }
+
+    fn cancel_connecting(self, connecting: Self::Connecting) {
+        match connecting {}
     }
 }
 
@@ -202,7 +199,8 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity + 'd> Backend<'app, 'd>
     type Stream = crate::Stream<'app, 'd, B, ID>;
     type Route = origin::Key<'app, ID>;
     type Lanes = std::num::NonZero<usize>;
-    type Connecting = (abi::Task<dial::Dial<'app, 'd, ID>>, Encoded);
+    type Connecting =
+        mailbox::Lease<'app, 'd, tcp::Tcp, origin::Index<ID>, channel::Outcome<'d, ID>, ID>;
 
     fn decoder(self) -> &'app Decoder<'d> {
         &self.port.protocol.decode
@@ -212,8 +210,8 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity + 'd> Backend<'app, 'd>
         &self.port.protocol.requests
     }
 
-    fn segments(self) -> &'app segments::source::ContiguousPool<'d> {
-        &self.port.protocol.response_segments
+    fn segments(self) -> &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>> {
+        self.port.protocol.response_segments.get()
     }
 
     fn timer(self) -> timer::Timer<'d> {
@@ -225,20 +223,21 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity + 'd> Backend<'app, 'd>
         request: &request::Admitted<'_>,
         headers: Headers<'_>,
     ) -> PreparedFor<'app, 'd, Self> {
-        let (origin, encoded) = self.port.origins.encode(
-            &self.port.protocol.requests, request, headers,
-        )?;
-        Ok(Prepared::new(origin, encoded))
+        let (origin, encoded) =
+            self.port
+                .origins
+                .encode(&self.port.protocol.requests, request, headers)?;
+        Ok((origin, encoded))
     }
 
     fn admit(
         self,
-        prepared: Prepared<Self::Route>,
+        prepared: (Self::Route, Encoded),
         check: Check<'d, budget::Elapsed>,
         driver: &mut driver::Local<'d>,
     ) -> Admitted<'app, 'd, Self> {
         let protocol = &self.port.protocol;
-        let (origin, encoded) = prepared.into_parts();
+        let (origin, encoded) = prepared;
         if let Some(claim) =
             net::Claim::try_acquire(&protocol.transport, driver, origin.index(), &protocol.io)
                 .map_err(Error::widen)?
@@ -253,17 +252,28 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity + 'd> Backend<'app, 'd>
             .map(Admit::Stream)
             .map_err(Error::widen);
         }
-        match dial::Dial::try_start(self.port, origin).map_err(Error::Connect)? {
-            dial::Start::Ready(dial) => Ok(Admit::Dial((abi::Task::new(dial), encoded))),
-            dial::Start::Pending(origin) => Ok(Admit::Wait(Prepared::new(origin, encoded))),
-        }
+        let vacant = match self.port.pending.try_reserve() {
+            Ok(vacant) => vacant,
+            Err(mailbox::Error::Queue(Vacancy::Full)) => {
+                return Ok(Admit::Wait((origin, encoded)));
+            }
+            Err(error) => {
+                let error = crate::connect::Error::Mailbox(error);
+                return Err(Error::Connect(error));
+            }
+        };
+        let connecting = vacant.start(
+            origin.index(),
+            attempt::StreamTarget::new(&origin.address(), option::Set::EMPTY),
+        );
+        Ok(Admit::Dial(connecting, encoded))
     }
 
     fn try_register(
         self,
         route: &Self::Route,
         entry: &mut queue::Registration<'app, 'd, Self::Lanes>,
-        context: pin::Pin<&context::Context<'_, 'd>>,
+        context: &context::Context<'_, 'd>,
     ) -> Result<(), capacity::Error> {
         self.port
             .protocol
@@ -274,47 +284,55 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity + 'd> Backend<'app, 'd>
 
     fn connect(
         self,
-        (mut dial, encoded): Self::Connecting,
+        outcome: <Self::Connecting as task::Fiber<'d>>::Output,
+        encoded: Encoded,
         check: Check<'d, budget::Elapsed>,
-        admit: context::Admission<'_, '_, 'd>,
-    ) -> ControlFlow<Result<Self::Stream, Error<Self::Cause, Self::Mailbox>>, Self::Connecting> {
-        let (poll, mut context) = admit.poll(pin::Pin::new(&mut dial));
-        match poll {
-            Poll::Pending => ControlFlow::Continue((dial, encoded)),
-            Poll::Ready(Err(error)) => ControlFlow::Break(Err(Error::Connect(error))),
-            Poll::Ready(Ok((attempt, conn))) => {
-                let protocol = &self.port.protocol;
-                let result = match net::Claim::try_new(&protocol.transport, context.as_mut().driver(), conn) {
-                    Ok(claim) => crate::Stream::submit::<true, _, _, _>(
-                        &protocol.io,
-                        self.bound,
-                        claim,
-                        encoded,
-                        check,
-                    ),
-                    Err(error) => Err(error),
-                };
-                ControlFlow::Break(match result {
-                    Ok(stream) => {
-                        attempt.commit();
-                        Ok(stream)
-                    }
-                    Err(error) => {
-                        protocol.io.close(
-                            conn,
-                            close::Directive::reconnect(close::Reason::Local(
-                                close::LocalOrigin::ResourceFailure,
-                            )),
-                        );
-                        attempt.cancel();
-                        Err(error.widen())
-                    }
-                })
+        context: &mut context::Context<'_, 'd>,
+    ) -> Result<Self::Stream, Error<Self::Cause, Self::Mailbox>> {
+        let (outcome, attempt) = outcome;
+        let conn = match outcome {
+            channel::Outcome::Connected(conn) => conn,
+            channel::Outcome::Failed(error) => {
+                attempt.cancel();
+                return Err(Error::Connect(error.into()));
+            }
+        };
+        let protocol = &self.port.protocol;
+        let result = match net::Claim::try_new(&protocol.transport, context.driver(), conn) {
+            Ok(claim) => crate::Stream::submit::<true, _, _, _>(
+                &protocol.io,
+                self.bound,
+                claim,
+                encoded,
+                check,
+            ),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(stream) => {
+                attempt.commit();
+                Ok(stream)
+            }
+            Err(error) => {
+                protocol.io.close(
+                    conn,
+                    close::Directive::reconnect(close::Reason::Local(
+                        close::LocalOrigin::ResourceFailure,
+                    )),
+                );
+                attempt.cancel();
+                Err(error.widen())
             }
         }
     }
 
     fn cancel(self, entry: &mut queue::Registration<'app, 'd, Self::Lanes>) {
         self.port.protocol.transport.waiters.cancel(entry);
+    }
+
+    fn cancel_connecting(self, connecting: Self::Connecting) {
+        if let mailbox::Cancellation::Settled(outcome) = connecting.cancel() {
+            self.port.reclaim(outcome);
+        }
     }
 }

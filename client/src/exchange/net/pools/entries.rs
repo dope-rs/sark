@@ -103,8 +103,7 @@ pub(crate) struct Directory<'d, ID: Identity, Tag, S = ()>
 where
     Tag: net::PoolTag<'d, ID>,
 {
-    pub(super) entries:
-        array::Block<Entry<'d, ID, Tag, S>, NonZero<u32>>,
+    pub(super) entries: array::raw::Block<Entry<'d, ID, Tag, S>, NonZero<u32>>,
     pub(crate) ready: Tag::Ready,
     pub(super) live: cell::Cell<u32>,
     pub(super) failure: cell::Cell<Option<entry::Error<NonZero<u32>>>>,
@@ -120,7 +119,7 @@ impl<'d, ID: Identity, Tag: net::PoolTag<'d, ID>, S> Directory<'d, ID, Tag, S> {
         F: report::Policy<E, State<'d> = S>,
     {
         Ok(Self {
-            entries: array::Block::try_new(domain, ())?.repeat_with(|| Entry {
+            entries: array::raw::Block::try_new(domain, ())?.repeat_with(|| Entry {
                 admission: cell::Cell::new(reuse::Admission::Sealed),
                 state: cell::Cell::new(State::Vacant),
                 report: F::vacant(token),
@@ -131,10 +130,10 @@ impl<'d, ID: Identity, Tag: net::PoolTag<'d, ID>, S> Directory<'d, ID, Tag, S> {
         })
     }
 
-    pub(in crate::exchange::net) fn try_activate(
+    pub(in crate::exchange::net) fn try_activate<R>(
         &self,
         io: &port::Port<'d, pool::Cursor, ID>,
-        active: &conn::Activation<'_, 'd, ID>,
+        active: &conn::Activation<'_, 'd, ID, R>,
     ) -> Result<conn::Id<'d, ID>, net::Open> {
         let position = active.connection();
         let Some(entry) = self.entries.get(position.index().into_usize()) else {

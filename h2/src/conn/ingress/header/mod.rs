@@ -1,10 +1,9 @@
-use sark_http::field::metadata::block;
+use sark_http::field::metadata::{block, hpack::decode};
 
-use crate::{conn::event, hpack::decode::limit};
+use crate::conn::event;
 
 mod input;
 mod prepared;
-pub(in crate::conn::ingress) mod sink;
 
 pub(crate) use input::Input;
 pub(crate) use prepared::{Prepared, Reset};
@@ -18,12 +17,12 @@ pub(crate) enum Validation {
 
 impl Validation {
     pub(in crate::conn::ingress) fn new(
-        admit: limit::Admission,
+        admit: decode::Admission,
         sealed: block::Validation,
         finished: block::Validation,
     ) -> Self {
         match (admit, sealed, finished) {
-            (limit::Admission::Admitted, block::Validation::Valid, block::Validation::Valid) => {
+            (decode::Admission::Admitted, block::Validation::Valid, block::Validation::Valid) => {
                 Self::Valid
             }
             (admit, sealed, finished) => Self::Rejected(event::Rejected {
@@ -36,3 +35,10 @@ impl Validation {
 }
 
 const _: () = assert!(std::mem::size_of::<Validation>() == 4 * std::mem::size_of::<bool>());
+
+pub(crate) const fn kind(section: sark_core::manifold::stream::Section) -> block::Kind {
+    match section {
+        sark_core::manifold::stream::Section::Initial => block::Kind::Initial,
+        sark_core::manifold::stream::Section::Trailing => block::Kind::Trailers,
+    }
+}

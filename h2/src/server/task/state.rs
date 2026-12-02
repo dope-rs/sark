@@ -1,39 +1,42 @@
-use dope::{
-    core::driver::route::Identity,
-    manifold::network::listener::{conn::Id, handler},
-};
+use dope::{core::driver::route::Identity, manifold::network::listener::handler};
 use sark_core::manifold::schedule;
 
 use crate::{
     conn::event,
     server::{
         app,
-        runtime::{self, output::{self, flush::End}},
-        task::{Book, registry, service, timers},
+        runtime::{
+            self,
+            output::{self, End},
+        },
+        task::{Requests, registry, timers},
     },
 };
 
-pub struct State<'d, ID: Identity + 'd, R: crate::server::task::Application<'d, ID>, D: timers::Policy<'d>> {
-    pub(in crate::server::task) book: Book<'d, ID, R>,
+pub struct State<
+    'd,
+    ID: Identity + 'd,
+    R: crate::server::task::Worker<'d, ID>,
+    D: timers::Policy<'d>,
+> {
+    pub(in crate::server::task) book: Requests<'d, R, 9>,
     pub(in crate::server::task) task_index: registry::Index<R::Task>,
     pub(in crate::server::task) deadlines: D::State,
 }
 
-impl<'d, ID, R, M, D, A>
-    runtime::app::State<'d, ID, A, (R, M, D)>
+impl<'d, ID, R, M, D, A, G> runtime::app::State<'d, ID, A, (R, M, D), G>
 where
     ID: Identity + 'd,
-    R: crate::server::task::Application<'d, ID>,
+    R: crate::server::task::Worker<'d, ID>,
     D: timers::Policy<'d>,
-    A: service::Select<'d, R> + app::Application<'d, event::Retirement, Id<'d, ID>>,
+    A: app::Select<'d, R, G>,
 {
     pub(in crate::server::task) fn activity(
         &self,
         service: schedule::Quiescence,
     ) -> schedule::Quiescence {
         if self.http.task_index.is_empty()
-            && self.http.book.incoming.is_empty()
-            && self.http.book.responses.is_empty()
+            && self.http.book.requests.is_empty()
             && self.carrier.status().active_len() == 0
             && matches!(service, schedule::Quiescence::Quiet)
         {
@@ -58,18 +61,17 @@ where
     }
 }
 
-impl<'d, ID, R, M, D, A> output::State<'d>
-    for runtime::app::State<'d, ID, A, (R, M, D)>
+impl<'d, ID, R, M, D, A, G> output::State<'d> for runtime::app::State<'d, ID, A, (R, M, D), G>
 where
     ID: Identity + 'd,
-    R: crate::server::task::Application<'d, ID>,
+    R: crate::server::task::Worker<'d, ID>,
     D: timers::Policy<'d>,
-    A: service::Select<'d, R> + app::Application<'d, event::Retirement, Id<'d, ID>>,
+    A: app::Select<'d, R, G>,
 {
     type Fields = A::Fields;
     type Evidence = event::Retirement;
 
-    fn protocol(&mut self) -> &mut runtime::Connection<'d, A, event::Retirement> {
+    fn protocol(&mut self) -> &mut runtime::Connection<'d, A, event::Retirement, G> {
         &mut self.carrier
     }
 

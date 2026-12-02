@@ -48,7 +48,7 @@ pub trait State<'d> {
     fn expire<P: rules::Policy>(
         &mut self,
         policy: &Self::Policy,
-        h3: &mut manifold::Session<'_, P>,
+        h3: &mut manifold::Session<'_, P, sark_http::field::metadata::block::Plan>,
         now: clock::Moment<'d>,
     ) -> Result<Option<Expired>, Failure>;
 }
@@ -78,7 +78,7 @@ impl<'d> State<'d> for Inactive {
     fn expire<P: rules::Policy>(
         &mut self,
         _: &Self::Policy,
-        _: &mut manifold::Session<'_, P>,
+        _: &mut manifold::Session<'_, P, sark_http::field::metadata::block::Plan>,
         _: clock::Moment<'d>,
     ) -> Result<Option<Expired>, Failure> {
         Ok(None)
@@ -161,7 +161,7 @@ impl<'d> State<'d> for Drain<'d> {
     fn expire<P: rules::Policy>(
         &mut self,
         policy: &Self::Policy,
-        h3: &mut manifold::Session<'_, P>,
+        h3: &mut manifold::Session<'_, P, sark_http::field::metadata::block::Plan>,
         now: clock::Moment<'d>,
     ) -> Result<Option<Expired>, Failure> {
         match self.phase {

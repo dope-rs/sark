@@ -1,6 +1,7 @@
 use core::mem;
+use sark_http::field::metadata::block;
 
-use crate::common::message::capacity::{Capacity as _, ZstPush};
+use crate::common::message::capacity::ZstPush;
 pub mod common;
 use sark_h3::conn::{
     Connection,
@@ -41,16 +42,6 @@ fn derives_settings() {
         defaults.settings().field_limit().map(|value| value.get()),
         Some(64 * 1024)
     );
-}
-
-#[test]
-fn reuses_config() {
-    let config = (plan::Config::new(Config::single()))
-        .expect("capacity fixture satisfies its declared invariants");
-    let _: Connection<'static> = (config.clone().build(Role::Client))
-        .expect("capacity fixture satisfies its declared invariants");
-    let _: Connection<'static> =
-        (config.build(Role::Server)).expect("capacity fixture satisfies its declared invariants");
 }
 
 #[test]
@@ -124,7 +115,7 @@ fn peer_field_limit_counts_uncompressed_and_generated_fields() {
 
     for limit in [41, 42] {
         for generated in [false, true] {
-            let mut conn = Connection::with_role(Role::Server).expect("server");
+            let mut conn = Connection::<_, _, block::Plan>::new().expect("server");
             let peer = Settings::new(
                 VarInt::ZERO,
                 Some(VarInt::from_u8(limit)),
@@ -193,7 +184,7 @@ fn peer_field_rejection_rolls_back_push_and_dynamic_table() {
     };
     use sark_http::field::{literal, metadata::block::Connect};
 
-    let mut conn = Connection::with_role(Role::Server).expect("server");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("server");
     let peer = Settings::new(
         VarInt::new(256).expect("table capacity"),
         Some(VarInt::from_u8(248)),

@@ -68,7 +68,7 @@ impl Return for Prefix<'_, '_> {
 }
 
 impl<'d> Return for Body<'_, 'd> {
-    type Item = NonEmpty<pair::Source<segments::Source<'d>>>;
+    type Item = NonEmpty<pair::Source<segments::raw::Data<'d, (), core::convert::Infallible>>>;
 
     fn return_item(self, value: Self::Item) {
         self.write.return_item(value);

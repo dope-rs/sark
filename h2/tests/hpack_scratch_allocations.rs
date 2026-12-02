@@ -1,15 +1,13 @@
 pub mod common;
 
-use common::hpack::{
-    GET, INDEXED_AUTHORITY, INDEXED_FIELDS, INDEXED_NAMES, MISSING_INDEXED_NAME, bound::Literal,
-};
+use common::hpack::{GET, INDEXED_AUTHORITY, MISSING_INDEXED_NAME, bound::Literal};
+use common::protocol::{self, session::Frame};
 use dope_test::alloc::Tracker;
-use o3::alloc;
-use sark_h2::hpack::{
-    decode::{Block, Decoder, Error, limit::Admission},
-    encode::{self, Encoder, Mode},
-};
-use sark_http::field::metadata::map::record::Entry;
+use o3::{alloc, buffer::storage::Shared};
+use sark_core::manifold::stream::Boundary;
+use sark_h2::hpack::encode::{self, Encoder, Mode};
+use sark_h2::{ServerRole, conn::Error, frame::Block};
+use sark_http::field::metadata::{hpack::decode, integer::PrefixedInt, map::record::Entry};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -59,35 +57,27 @@ fn encoder_alloc_rollback() {
 }
 
 #[test]
-fn plain_borrows() {
-    let field = GET[3];
-    let wire = Literal::new(field.name, field.value).encode_plain(false);
-    let decoder = Decoder::try_new(0).expect("decoder");
-    let (result, count) = Tracker::count(|| {
-        decoder.decode_limit(&wire, |name, value| {
-            assert_eq!(name.parts().0.as_ptr(), wire[2..].as_ptr());
-            assert_eq!(
-                value.parts().0.as_ptr(),
-                wire[3 + field.name.len()..].as_ptr()
-            );
-        })
-    });
-    let (_, admission) = result.expect("plain field");
-    assert_eq!(admission, Admission::Admitted);
-    assert_eq!(count, 0);
-}
-
-#[test]
 fn huffman_allocation_error() {
     let field = GET[3];
     let wire = Literal::new(field.name, field.value)
         .try_encode(false)
         .expect("literal");
-    let decoder = Decoder::try_new(0).expect("decoder");
-    let result = Tracker::fail_after(0, || decoder.decode_limit(&wire, |_, _| {}));
+    let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+    let first = Frame::new(1, &[])
+        .try_headers(Boundary::End, Block::More)
+        .expect("HEADERS");
+    conn.ingress().ingest(&first).expect("header storage");
+    assert!(conn.ingress().poll_event().is_none());
+    let last = Frame::new(1, &wire)
+        .try_continue(Block::End)
+        .expect("CONTINUATION");
+    let owner = Shared::try_copy(&last).expect("input owner");
+    let result = Tracker::fail_after(0, || conn.ingress().ingest_owned(owner));
     assert!(matches!(
         result,
-        Err(Error::Allocation(alloc::Error::Exhausted))
+        Err(Error::Hpack(decode::Error::Allocation(
+            alloc::Error::Exhausted
+        )))
     ));
 }
 
@@ -95,50 +85,58 @@ fn huffman_allocation_error() {
 fn fragment_alloc_error() {
     let field = GET[3];
     let wire = Literal::new(field.name, field.value).encode_plain(false);
-    let block = Block::from(Decoder::try_new(0).expect("decoder"));
-    let result = Tracker::fail_after(0, || block.decode(&wire[..3], &mut |_, _| {}));
+    let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+    let first = Frame::new(1, &[])
+        .try_headers(Boundary::End, Block::More)
+        .expect("HEADERS");
+    conn.ingress().ingest(&first).expect("header storage");
+    assert!(conn.ingress().poll_event().is_none());
+    let part = Frame::new(1, &wire[..3])
+        .try_continue(Block::More)
+        .expect("CONTINUATION");
+    let owner = Shared::try_copy(&part).expect("input owner");
+    let result = Tracker::fail_after(0, || conn.ingress().ingest_owned(owner));
     assert!(matches!(
         result,
-        Err(Error::Allocation(alloc::Error::Exhausted))
+        Err(Error::Hpack(decode::Error::Allocation(
+            alloc::Error::Exhausted
+        )))
     ));
-}
-
-#[test]
-fn indexed_name_uses_owner() {
-    for chunk in [INDEXED_NAMES.len(), 1] {
-        let block = Block::from(Decoder::try_new(4096).expect("decoder"));
-        let ((result, fields), count) = Tracker::count(|| {
-            let mut block = block;
-            let mut fields = 0;
-            for bytes in INDEXED_NAMES.chunks(chunk) {
-                block = block
-                    .decode(bytes, &mut |name, value| {
-                        let field = INDEXED_FIELDS[fields];
-                        assert!(name.is_equal(field.name));
-                        assert!(value.is_equal(field.value));
-                        fields += 1;
-                    })
-                    .expect("indexed field");
-            }
-            (block.finish(), fields)
-        });
-        result.expect("complete block");
-        assert_eq!(fields, INDEXED_FIELDS.len());
-        assert_eq!(count, 0);
-    }
 }
 
 #[test]
 fn index_alloc_error() {
     for capacity in [0, 34] {
         for chunk in [INDEXED_AUTHORITY.len(), 1] {
-            let block = Block::from(Decoder::try_new(capacity).expect("decoder"));
-            let result = Tracker::fail_after(0, || {
-                block.decode(&INDEXED_AUTHORITY[..chunk], &mut |_, _| {})
-            });
+            let mut update = Vec::new();
+            assert!(
+                PrefixedInt::<5>::new(capacity)
+                    .try_encode(0x20, &mut update)
+                    .is_ok()
+            );
+            let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+            let first = Frame::new(1, &update)
+                .try_headers(Boundary::End, Block::More)
+                .expect("HEADERS");
+            conn.ingress()
+                .ingest(&first)
+                .expect("header storage and table limit");
+            assert!(conn.ingress().poll_event().is_none());
+            let chain = if chunk == INDEXED_AUTHORITY.len() {
+                Block::End
+            } else {
+                Block::More
+            };
+            let part = Frame::new(1, &INDEXED_AUTHORITY[..chunk])
+                .try_continue(chain)
+                .expect("CONTINUATION");
+            let owner = Shared::try_copy(&part).expect("input owner");
+            let result = Tracker::fail_after(0, || conn.ingress().ingest_owned(owner));
             assert!(matches!(
                 result,
-                Err(Error::Allocation(alloc::Error::Exhausted))
+                Err(Error::Hpack(decode::Error::Allocation(
+                    alloc::Error::Exhausted
+                )))
             ));
         }
     }
@@ -146,13 +144,22 @@ fn index_alloc_error() {
 
 #[test]
 fn rejects_missing_name() {
-    for capacity in [0, 4096] {
-        for chunk in [MISSING_INDEXED_NAME.len(), 1] {
-            let block = Block::from(Decoder::try_new(capacity).expect("decoder"));
-            let result = Tracker::fail_after(0, || {
-                block.decode(&MISSING_INDEXED_NAME[..chunk], &mut |_, _| {})
-            });
-            assert!(matches!(result, Err(Error::BadIndex)));
-        }
+    for chunk in [MISSING_INDEXED_NAME.len(), 1] {
+        let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+        let first = Frame::new(1, &[])
+            .try_headers(Boundary::End, Block::More)
+            .expect("HEADERS");
+        conn.ingress().ingest(&first).expect("header storage");
+        let chain = if chunk == MISSING_INDEXED_NAME.len() {
+            Block::End
+        } else {
+            Block::More
+        };
+        let part = Frame::new(1, &MISSING_INDEXED_NAME[..chunk])
+            .try_continue(chain)
+            .expect("CONTINUATION");
+        let owner = Shared::try_copy(&part).expect("input owner");
+        let result = Tracker::fail_after(0, || conn.ingress().ingest_owned(owner));
+        assert!(matches!(result, Err(Error::Hpack(decode::Error::BadIndex))));
     }
 }

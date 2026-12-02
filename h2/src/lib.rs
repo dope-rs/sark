@@ -1,6 +1,5 @@
 use o3::buffer::hold;
-use sark_core::manifold::stream::Section;
-use sark_http::field::metadata::section::rules;
+use sark_http::field::metadata::block;
 
 pub mod client;
 pub mod conn;
@@ -24,33 +23,21 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
-    pub(crate) const fn section(self, section: Section) -> rules::Kind {
-        match (self, section) {
-            (Self::Client, Section::Initial) => rules::Kind::Response,
-            (Self::Client, Section::Trailing) => rules::Kind::ResponseTrailers,
-            (Self::Server, Section::Initial) => rules::Kind::Request,
-            (Self::Server, Section::Trailing) => rules::Kind::RequestTrailers,
+    pub const fn of<R: Role>() -> Self {
+        if R::REQUEST {
+            Self::Server
+        } else {
+            Self::Client
         }
     }
 }
 
-pub trait Role: Copy + Default {
-    const ENDPOINT: Endpoint;
-}
+pub trait Role: block::Initial {}
 
-#[derive(Copy, Clone, Default)]
-pub struct ServerRole;
+impl Role for block::Plan {}
+impl Role for block::Response {}
 
-impl Role for ServerRole {
-    const ENDPOINT: Endpoint = Endpoint::Server;
-}
-
-#[derive(Copy, Clone, Default)]
-pub struct ClientRole;
-
-impl Role for ClientRole {
-    const ENDPOINT: Endpoint = Endpoint::Client;
-}
+pub use block::{Plan as ServerRole, Response as ClientRole};
 
 const _: () = {
     assert!(core::mem::size_of::<Endpoint>() == core::mem::size_of::<bool>());

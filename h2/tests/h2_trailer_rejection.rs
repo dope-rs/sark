@@ -1,10 +1,13 @@
+use o3::buffer::resident::bound;
+use sark_h2::server::service::Route;
+
 use std::io::Write;
 
 pub mod common;
 
 use std::{cell::Cell, convert::Infallible, time::Duration};
 
-use common::session::{Connect, Serve};
+use common::session::{Connect, try_serve};
 use dope_test::harness::server::Pair;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
@@ -33,15 +36,14 @@ fn rejects_split_trailers() {
     pair.check(
         move |context, listener| {
             let calls = Cell::new(0);
-            let reports = Echo(&calls)
-                .try_serve(
-                    Echo::try_plan(bind).expect("H2 server plan"),
-                    context,
-                    listener,
-                    common::recover,
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("H2 server resources");
+            let reports = try_serve(
+                Route::<_, bound::Unbounded>::new(Echo(&calls)),
+                Echo::try_plan(bind).expect("H2 server plan"),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
+            .expect("H2 server resources");
             assert_eq!(calls.get(), 1);
             assert!(
                 reports.events().expect("H2 retirement").is_empty(),

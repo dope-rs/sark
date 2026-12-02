@@ -5,7 +5,7 @@ use std::num::NonZero;
 use common::{
     capacity::Fragments,
     hpack::{FIRST_DYNAMIC, GET, LATE_RESIZE, OVERSIZED_INDEXED, bound::Literal},
-    protocol::{Session, rules::Wire},
+    protocol::{Session, session::Wire},
 };
 use dope_test::alloc::Tracker;
 use o3::buffer::storage::Shared;
@@ -18,10 +18,9 @@ use sark_h2::{
         machine::Connection,
     },
     frame::numbers::ErrorCode,
-    hpack::decode,
     stream::Id,
 };
-use sark_http::field::metadata::{integer::PrefixedInt, strings::Encoding};
+use sark_http::field::metadata::{hpack::decode, integer::PrefixedInt, strings::Encoding};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -32,7 +31,11 @@ fn refusal_avoids_scratch() {
         for encoding in [Encoding::Plain, Encoding::Huffman] {
             for capacity in [0, 64] {
                 let mut block = Vec::new();
-                assert!(PrefixedInt::<5>::new(capacity).try_encode(0x20, &mut block).is_ok());
+                assert!(
+                    PrefixedInt::<5>::new(capacity)
+                        .try_encode(0x20, &mut block)
+                        .is_ok()
+                );
                 block.extend(
                     Literal::new(field.name, field.value)
                         .try_with(true, encoding)
@@ -91,7 +94,11 @@ fn refusal_keeps_table() {
         (LATE_RESIZE, decode::Error::LateResize),
     ] {
         let mut block = Vec::new();
-        assert!(PrefixedInt::<5>::new(64).try_encode(0x20, &mut block).is_ok());
+        assert!(
+            PrefixedInt::<5>::new(64)
+                .try_encode(0x20, &mut block)
+                .is_ok()
+        );
         block.extend(Literal::new(GET[3].name, GET[3].value).encode_plain(true));
         block.extend_from_slice(FIRST_DYNAMIC);
         let field = OVERSIZED_INDEXED[1];
@@ -125,7 +132,11 @@ fn refusal_keeps_table() {
 #[test]
 fn refusal_checks_huffman() {
     let mut block = Vec::new();
-    assert!(PrefixedInt::<5>::new(64).try_encode(0x20, &mut block).is_ok());
+    assert!(
+        PrefixedInt::<5>::new(64)
+            .try_encode(0x20, &mut block)
+            .is_ok()
+    );
     let field = OVERSIZED_INDEXED[1];
     block.extend(
         Literal::new(field.name, field.value)

@@ -7,7 +7,7 @@ use sark_http::field::metadata::section::rules;
 
 use crate::{
     ClientRole, client,
-    conn::{self, event, machine, machine::Bound, outputs::payloads},
+    conn::{self, event, machine, outputs::payloads},
 };
 
 mod control;
@@ -44,10 +44,12 @@ const _: () = {
 };
 
 #[repr(transparent)]
-pub struct Flow<'a, 'd,
+pub struct Flow<
+    'a,
+    'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
@@ -55,10 +57,12 @@ pub struct Flow<'a, 'd,
 }
 
 #[repr(transparent)]
-pub struct Transfer<'a, 'd,
+pub struct Transfer<
+    'a,
+    'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
@@ -69,7 +73,7 @@ impl<'d, R, F, C, A, E> Flow<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -82,11 +86,13 @@ impl<'d, 'a, R, F, C, A, E> Transfer<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> + 'a,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>> + 'a,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub(in crate::conn::machine) fn new(conn: &'a mut machine::Connection<'d, R, F, C, A, E>) -> Self {
+    pub(in crate::conn::machine) fn new(
+        conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
+    ) -> Self {
         Self { conn }
     }
 
@@ -116,24 +122,15 @@ where
         if let Some(key) = self.conn.egress.headers.pending() {
             self.conn.egress.headers.discard(key);
         }
-        self.conn.egress.outbound.payloads.clear(&mut self.conn.state, connection, mode);
+        self.conn
+            .egress
+            .outbound
+            .payloads
+            .clear(&mut self.conn.state, connection, mode);
     }
 
     pub(crate) fn has_write(&mut self) -> bool {
         self.flush_resets() || self.conn.egress.outbound.len() != 0
-    }
-
-    pub(crate) fn bind_link<const PREFIX: usize>(
-        self,
-    ) -> Result<Option<Bound<'a, 'd, R, PREFIX>>, io::Error> {
-        let conn = self.conn;
-        let Some(write) = conn.egress.outbound.transfer().bind_link()? else {
-            return Ok(None);
-        };
-        Ok(Some(Bound {
-            state: &mut conn.state,
-            write,
-        }))
     }
 
     pub fn take_write(
@@ -181,7 +178,7 @@ where
 impl<'d, 'a, F, C> Transfer<'a, 'd, ClientRole, F, C>
 where
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> + 'a,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>> + 'a,
 {
     /// Borrows the exact client output head across final-link admission.
     pub fn prepare(mut self, prefix: pool::Cursor) -> Result<client::Prepared<'a, 'd>, io::Reject> {

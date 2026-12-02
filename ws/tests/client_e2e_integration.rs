@@ -9,19 +9,12 @@ use common::{
     client::topology,
     peer::Peer as _,
 };
-use dope::core::{
-    driver::{ settings},
-    io::Reclaimed,
-};
+use dope::core::{driver::settings, io::Reclaimed};
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress as _},
 };
-use sark_ws::{
-    client,
-    client::{channel, mode},
-    frame,
-};
+use sark_ws::{client, client::mode, frame};
 
 #[test]
 fn terminal_frames_keep_diagnostics() -> Result<(), common::client::Failure> {
@@ -40,25 +33,23 @@ fn terminal_frames_keep_diagnostics() -> Result<(), common::client::Failure> {
         };
         dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
             let result = (|| {
-            let seen = common::client::Probe::new(
-                address,
-                client::Config::new("localhost", "/").expect("configuration"),
-            )
-            .run(
-                common::client::Goal::Close,
-                |_| {},
-            )?;
-            assert!(seen.is_open());
-            assert!(matches!(
-                seen.close(),
-                Some(client::CloseReason::Decode(client::Fault::Frame(actual)))
-                    if *actual == expected
-            ));
-            Ok::<_, common::client::Failure>(())
-        })();
+                let seen = common::client::Probe::new(
+                    address,
+                    client::Config::new("localhost", "/").expect("configuration"),
+                )
+                .run(common::client::Goal::Close, &mut ())?;
+                assert!(seen.is_open());
+                assert!(matches!(
+                    seen.close(),
+                    Some(client::CloseReason::Decode(client::Fault::Frame(actual)))
+                        if *actual == expected
+                ));
+                Ok::<_, common::client::Failure>(())
+            })();
             (result, join.finish())
         })
-        .expect("peer").0?;
+        .expect("peer")
+        .0?;
     }
     Ok(())
 }
@@ -98,56 +89,59 @@ fn outbound_retains_layout() {
     };
     dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
         let result = (|| {
-        let opened = Gate::new();
-        let closed = Gate::new();
-        let messages = Gate::new();
-        let config = client::Config::new("localhost", "/");
-        let config = config.expect("WebSocket configuration");
-        let config = config.message(FRAGMENTS.len() * 2).outbound(126);
-        topology::Plan::new(address, config, 1, 1)
-            .enter(
-                        channel::App::<_, mode::Egress>::new(Closing {
-                            open: &|_| {},
-                            close: &|closed| {
-                                assert!(matches!(
-                                    closed,
-                                    client::Closed {
-                                        reason: client::CloseReason::RemoteClose { code: None, .. },
-                                        transmit: None,
-                                    }
-                                ))
-                            },
-                            opened: &opened,
-                            closed: &closed,
-                            messages: &messages,
-                        }),
-                        |mut app| {
-                            app.wait()
-                                .expect("WebSocket operation")
-                                .as_ref()
-                                .map_err(|cause| cause.cause())
-                                .expect("WebSocket wait");
-                            let handle = app.client();
-                            let driver = handle.try_driver().expect("first egress driver");
-                            let alias = handle;
-                            assert!(matches!(alias.try_driver(), Err(client::send::Claimed)));
-                            drop(driver);
-                            drop(alias.try_driver().expect("released egress driver"));
-                            for data in [FRAGMENTS.as_slice(), &[]] {
-                                app.drive(handle.send_binary(data))
-                                    .expect("send driver")
-                                    .expect("WebSocket operation");
-                            }
-                            assert!(
-                                app.try_until(&closed, 1).expect("close driver")
-                                    == dope_test::fibers::Wait::Reached
-                            );
+            let opened = Gate::new();
+            let closed = Gate::new();
+            let messages = Gate::new();
+            let config = client::Config::new("localhost", "/");
+            let config = config.expect("WebSocket configuration");
+            let config = config.message(FRAGMENTS.len() * 2).outbound(126);
+            topology::Plan::new(address, config, 1, 1)
+                .enter::<_, mode::Egress, _, _>(
+                    Closing {
+                        open: &|_| {},
+                        close: &|closed| {
+                            assert!(matches!(
+                                closed,
+                                client::Closed {
+                                    reason: client::CloseReason::RemoteClose { code: None, .. },
+                                    transmit: None,
+                                }
+                            ))
                         },
-                |_| {},
-            )
-            .expect("WebSocket operation");
-        assert_eq!(messages.hits(), 0);
-    })();
+                        opened: &opened,
+                        closed: &closed,
+                        messages: &messages,
+                    },
+                    |app| {
+                        let handle = app.root_client();
+                        dope_test::fibers::TEST
+                            .try_run(app, handle.wait_active())
+                            .expect("WebSocket operation")
+                            .as_ref()
+                            .map_err(|cause| cause.cause())
+                            .expect("WebSocket wait");
+                        let driver = handle.try_driver().expect("first egress driver");
+                        let alias = handle;
+                        assert!(matches!(alias.try_driver(), Err(client::send::Claimed)));
+                        drop(driver);
+                        drop(alias.try_driver().expect("released egress driver"));
+                        for data in [FRAGMENTS.as_slice(), &[]] {
+                            app.drive(handle.send_binary(data))
+                                .expect("send driver")
+                                .expect("WebSocket operation");
+                        }
+                        assert!(
+                            dope_test::fibers::TEST
+                                .try_wait(app, &closed, 1)
+                                .expect("close driver")
+                                == dope_test::fibers::Wait::Reached
+                        );
+                    },
+                    &mut (),
+                )
+                .expect("WebSocket operation");
+            assert_eq!(messages.hits(), 0);
+        })();
         (result, join.finish())
     })
     .expect("peer");
@@ -155,7 +149,7 @@ fn outbound_retains_layout() {
 
 #[test]
 fn controls_wait_capacity() {
-    let mut retired = Vec::new();
+    let mut retired = dope_test::reclaim::Events(Vec::new());
     {
         let bound = TcpListener::bind("127.0.0.1:0").expect("bind raw WebSocket peer");
         let addr = bound.local_addr().expect("raw peer address");
@@ -226,8 +220,8 @@ fn controls_wait_capacity() {
             let config = config.message(SATURATING_PAYLOAD).outbound(FRAME_PAYLOAD);
             topology::Plan::new(addr, config, 1, 1)
                 .with_backoff((Duration::from_millis(10), Duration::from_millis(100)))
-                .enter(
-                            channel::App::<_, mode::Egress>::new(Saturating {
+                .enter::<_, mode::Egress, _, _>(
+                            Saturating {
                                 ping: ping.clone(),
                                 close: close.clone(),
                                 reason: Rc::clone(&reason),
@@ -242,22 +236,22 @@ fn controls_wait_capacity() {
                                         assert_eq!(data, b"causal");
                                     }
                                 },
-                            }),
-                            |mut app| {
+                            },
+                            |app| {
                                 assert!(
-                                    app.try_until(&ping, 1).expect("signal driver")
+                                    dope_test::fibers::TEST.try_wait(app, &ping, 1).expect("signal driver")
                                         == dope_test::fibers::Wait::Reached,
                                     "WebSocket ping reply deadline"
                                 );
                                 assert!(
-                                    app.try_until(&close, 1).expect("signal driver")
+                                    dope_test::fibers::TEST.try_wait(app, &close, 1).expect("signal driver")
                                         == dope_test::fibers::Wait::Reached,
                                     "WebSocket close reply deadline"
                                 );
                                 assert_eq!(ping.hits(), 1);
                                 assert_eq!(close.hits(), 1);
                             },
-                    |event| retired.push(event),
+                    &mut retired,
                 )
                 .expect("WebSocket operation");
 
@@ -277,6 +271,7 @@ fn controls_wait_capacity() {
         })
         .expect("raw WebSocket peer");
     };
+    let retired = retired.0;
     assert!(
         retired
             .iter()
@@ -316,27 +311,27 @@ fn borrowed_handler_retires() {
         let result = (|| {
         let events = Trace::new();
         let closed = Gate::new();
-        let mut retired = Vec::new();
+        let mut retired = dope_test::reclaim::Events(Vec::new());
         let config = client::Config::new("localhost", "/");
         let config = config.expect("WebSocket configuration");
         let config = config.frame(4);
         topology::Plan::new(address, config, 1, 1)
             .with_receive(settings::Receive::fixed::<1024, { 64 * 1024 }>())
-            .enter(
-                        channel::App::<_, mode::Egress>::new(Borrowed {
+            .enter::<_, mode::Egress, _, _>(
+                        Borrowed {
                             events: &events,
                             closed: &closed,
                             message: &|message| {
                                 assert!(matches!(message, client::Message::Pong(b"loan")))
                             },
-                        }),
-                        |mut app| {
+                        },
+                        |app| {
                             assert!(
-                                app.try_until(&closed, 1).expect("borrowed close driver")
+                                dope_test::fibers::TEST.try_wait(app, &closed, 1).expect("borrowed close driver")
                                     == dope_test::fibers::Wait::Reached
                             );
                         },
-                |event| retired.push(event),
+                &mut retired,
             )
             .expect("WebSocket operation");
 
@@ -344,6 +339,7 @@ fn borrowed_handler_retires() {
             events.values().expect("borrowed observations").as_ref(),
             [Event::Opened, Event::Message, Event::Closed(client::Closed { reason: client::CloseReason::RemoteClose { code: Some(1000), reason }, transmit: None }), Event::Dropped] if reason.is_empty()
         ));
+        let retired = retired.0;
         assert!(
             retired
                 .iter()

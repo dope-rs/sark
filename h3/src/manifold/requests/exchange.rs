@@ -10,9 +10,8 @@ pub(in crate::manifold) enum Termination {
     Cancelled,
 }
 
-pub(in crate::manifold) enum Stop<T> {
+pub(in crate::manifold) enum Stop {
     Ignored,
     Exchange(usize),
-    Task(T),
+    Task,
 }
-

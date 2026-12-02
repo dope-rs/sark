@@ -4,18 +4,23 @@ use dope::core::driver::{
     self,
     schedule::{app, clock, ready},
 };
-use o3::{buffer::resident, depot::capacity};
+use o3::{
+    base::cell::region,
+    buffer::resident,
+    depot::{capacity, index::set},
+    mem::slot,
+};
 use resident::bound;
 use sark_http::field::metadata::section::rules;
 
 use sark_core::manifold::{
     schedule,
-    server::{self, drain, timing},
+    server::{drain, timing},
 };
 
 use crate::{
     conn::{self, event},
-    server::runtime::Connection,
+    server::runtime::{Connection, Drain, Read},
 };
 
 mod error;
@@ -107,131 +112,40 @@ impl<'a, 'work, 'd, O> Turn<'a, 'work, 'd, O> {
 }
 
 /// Header plan and resource layout known before a carrier is constructed.
-pub trait Spec<'d> {
+pub trait Spec<'d, R>: Sized {
     type Failure;
     type Fields: rules::Policy;
-    type Egress: bound::Bound;
-
-    fn layout(&self) -> Layout;
-}
-
-pub trait Response<O> {
-    fn response(&mut self, _: O, _: crate::stream::Key, _: &dyn std::fmt::Debug) {}
-}
-
-pub trait Diagnostic<E, O>: Response<O> {
-    fn diagnostic(&mut self, _: O, cause: Error<E>) { drop(cause); }
-}
-
-pub trait Exchange<'d, A, E, O>
-where
-    E: event::Evidence,
-    A: Application<'d, E, O>,
-{
-    const HTTP: bool;
-
-    fn next<'s, T, P: Response<O>>(
-        &mut self,
-        carrier: &mut Connection<'d, A, E>,
-        events: &mut drain::Events<'_, 'd>,
-        calls: Option<&'s mut schedule::Runtime<crate::stream::Key, T, conn::DataBlock>>,
-        report: &mut P,
-    ) -> Result<Option<(
-        server::Event<'d, Connection<'d, A, E>>,
-        Option<schedule::Occupied<'s, crate::stream::Key, T, conn::DataBlock>>,
-    )>, conn::Error>;
-
-    fn event<P: Response<O>>(
-        &mut self,
-        carrier: &mut Connection<'d, A, E>,
-        event: server::Event<'d, Connection<'d, A, E>>,
-        report: &mut P,
-    ) -> Result<(), conn::Error>;
-
-    fn claim(&mut self, key: crate::stream::Key);
-
-    fn retired(&mut self, write: E::Retired);
-
-    fn wake(&mut self, wake: schedule::Wake<crate::stream::Key>);
-
-}
-
-impl<'d, A, E, O> Exchange<'d, A, E, O> for ()
-where
-    E: event::Evidence,
-    A: Application<'d, E, O>,
-{
-    const HTTP: bool = false;
-
-    fn next<'s, T, P: Response<O>>(
-        &mut self,
-        carrier: &mut Connection<'d, A, E>,
-        events: &mut drain::Events<'_, 'd>,
-        calls: Option<&'s mut schedule::Runtime<crate::stream::Key, T, conn::DataBlock>>,
-        _: &mut P,
-    ) -> Result<Option<(
-        server::Event<'d, Connection<'d, A, E>>,
-        Option<schedule::Occupied<'s, crate::stream::Key, T, conn::DataBlock>>,
-    )>, conn::Error> {
-        use sark_core::manifold::stream::{Message as _, Section};
-        let Some(event) = events.next(carrier) else {
-            return Ok(None);
-        };
-        let key = match &event {
-            server::Event::Head { section: Section::Initial, .. } => None,
-            server::Event::Head { message, .. } | server::Event::Data { message, .. } => {
-                Some(message.key())
-            }
-            server::Event::Reset { stream, .. } => Some(*stream),
-            server::Event::Control | server::Event::Established | server::Event::Retired(_) => None,
-        };
-        let selected = match (key, calls) {
-            (Some(key), Some(calls)) => calls.entry(key),
-            _ => None,
-        };
-        Ok(Some((event, selected)))
-    }
-
-    fn event<P: Response<O>>(
-        &mut self,
-        _: &mut Connection<'d, A, E>,
-        _: server::Event<'d, Connection<'d, A, E>>,
-        _: &mut P,
-    ) -> Result<(), conn::Error> { Ok(()) }
-
-    fn claim(&mut self, _: crate::stream::Key) {}
-
-    fn retired(&mut self, _: E::Retired) {}
-
-    fn wake(&mut self, _: schedule::Wake<crate::stream::Key>) {}
-
-}
-
-pub trait Application<'d, E: event::Evidence, O>: Spec<'d, Egress: 'd> + Sized {
+    type Egress: bound::Bound + 'd;
     type State;
     type Timing;
     type Build;
 
+    fn layout(&self) -> Layout;
+
     fn state(&self, capacity: Capacity) -> Result<Self::State, Self::Build>;
 
-    fn reserve<'work>(work: app::Work<'work, 'd>) -> impl Sized + 'work {
+    fn accepts(head: &<Self::Fields as sark_http::field::metadata::section::Policy>::Block)
+    -> bool;
+
+    fn reserve<'work>(work: app::Work<'work, 'd>) -> app::Reservation<'work, 'd> {
         work.share::<2>()
     }
 
-    fn drive<H: Exchange<'d, Self, E, O>, P: Diagnostic<Self::Failure, O>>(
+    fn drive<'a, 'work, E, O, H, P>(
         &mut self,
         state: &mut Self::State,
-        carrier: &mut Connection<'d, Self, E>,
-        turn: &mut Turn<'_, '_, 'd, O>,
-        egress: schedule::Egress,
-        http: &mut H,
-        report: &mut P,
-    ) -> Result<drain::Progress, Error<Self::Failure>>;
+        read: &mut Read<'a, 'work, 'd, Self, E, O, H, P, R>,
+    ) -> Result<drain::Progress, Error<Self::Failure>>
+    where
+        E: event::Evidence,
+        O: Copy,
+        P: Diagnostic<Self::Failure, O>,
+        Read<'a, 'work, 'd, Self, E, O, H, P, R>: Drain<'d, App = Self, Router = R, Evidence = E>;
 
-    fn close(
+    fn close<E: event::Evidence, O: Copy>(
         &mut self,
         state: &mut Self::State,
-        carrier: &mut Connection<'d, Self, E>,
+        carrier: &mut Connection<'d, Self, E, R>,
         owner: O,
     );
 
@@ -242,6 +156,213 @@ pub trait Application<'d, E: event::Evidence, O>: Spec<'d, Egress: 'd> + Sized {
     fn activity(state: &Self::State) -> schedule::Quiescence;
 }
 
-pub trait Timed<'d, E: event::Evidence, O>: Application<'d, E, O, Timing = timing::On> {
+pub trait Response<O> {
+    fn response(&mut self, _: O, _: crate::stream::Key, _: &dyn std::fmt::Debug) {}
+}
+
+pub trait Diagnostic<E, O>: Response<O> {
+    fn diagnostic(&mut self, _: O, cause: Error<E>) {
+        drop(cause);
+    }
+}
+
+pub trait Select<'d, R, G>: Spec<'d, G> {
+    const ENABLED: bool;
+
+    fn begin<ID, M, P>(
+        router: std::pin::Pin<&mut R>,
+        head: sark_http::field::metadata::section::state::RetainedHead<
+            <Self::Fields as sark_http::field::metadata::section::Policy>::Block,
+            sark_http::field::metadata::section::state::Selected<Self::Fields>,
+        >,
+        book: &mut crate::server::task::Requests<'d, R, 9>,
+        tasks: &mut crate::server::task::TaskTable,
+        index: &mut crate::server::task::TaskIndex<R::Task>,
+        mode: &mut M,
+        limits: crate::server::Config,
+        turn: &mut Turn<'_, '_, 'd, dope::manifold::network::listener::conn::Id<'d, ID>>,
+        connection: &mut crate::conn::machine::Connection<
+            'd,
+            crate::ServerRole,
+            Self::Fields,
+            o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>,
+        >,
+        key: crate::stream::Key,
+        boundary: sark_core::manifold::stream::Boundary,
+        report: &mut P,
+    ) -> Result<core::ops::ControlFlow<crate::frame::numbers::ErrorCode>, crate::conn::Error>
+    where
+        ID: dope::core::driver::route::Identity + 'd,
+        R: crate::server::task::TaskCases<'d, ID>,
+        M: crate::server::task::Transitions<dope::manifold::network::listener::conn::Id<'d, ID>>,
+        P: Response<dope::manifold::network::listener::conn::Id<'d, ID>>;
+}
+
+pub type Slot<'id, 'a, C> = region::Value<region::Identity<'id>, slot::raw::Vacant<'a, C>>;
+pub type Ready<'id, 'a, I> =
+    region::Value<region::Identity<'id>, set::Entry<&'a set::State<I, usize, 3>, I, usize, 3>>;
+pub type Io<'id, 'a, I> = region::Value<region::Identity<'id>, &'a mut I>;
+pub type Begin<'id, 'a, 'row, C> = region::Value<
+    region::Identity<'id>,
+    slot::Occupied<'a, schedule::Vacant<'row, crate::stream::Key, C, conn::DataBlock, 7>>,
+>;
+
+/// # Safety
+/// Publish only the selected call and return completed call payloads initialized.
+pub unsafe trait Application<'d> {
+    /// # Safety
+    /// The vacancy and ready entry belong to this same selected call.
+    unsafe fn begin_call<'id>(
+        head: Self::CallHead,
+        limits: &Self::CallLimits,
+        call: Begin<'id, '_, '_, Self::Call>,
+        ready: Ready<'id, '_, Self::CallIndex>,
+        boundary: sark_core::manifold::stream::Boundary,
+    );
+
+    type Call;
+    type CallHead;
+    type CallIo;
+    type CallIndex;
+    type CallLimits;
+
+    /// # Safety
+    /// The slot contains completed Input from the same IO and ready row.
+    /// Consume Input once and initialize the slot before returning.
+    unsafe fn respond_call<'id>(
+        call: Slot<'id, '_, Self::Call>,
+        ready: Ready<'id, '_, Self::CallIndex>,
+        io: Io<'id, '_, Self::CallIo>,
+        limits: &Self::CallLimits,
+    );
+}
+
+pub trait Timed<'d, R>: Spec<'d, R, Timing = timing::On> {
     fn deadline(&self, state: &Self::State) -> Option<clock::Deadline<'d>>;
+}
+
+impl<'d, R> Spec<'d, R> for ()
+where
+    R: sark_core::manifold::task::app::Spec<'d>,
+{
+    type Failure = core::convert::Infallible;
+    type Fields = R::Plan;
+    type Egress = R::Egress;
+    type State = ();
+    type Timing = timing::On;
+    type Build = core::convert::Infallible;
+
+    fn layout(&self) -> Layout {
+        Layout::new(0, 0)
+    }
+
+    fn state(&self, _: Capacity) -> Result<(), Self::Build> {
+        Ok(())
+    }
+
+    fn accepts(_: &<Self::Fields as sark_http::field::metadata::section::Policy>::Block) -> bool {
+        false
+    }
+
+    fn drive<'a, 'work, E, O, H, P>(
+        &mut self,
+        _: &mut (),
+        read: &mut Read<'a, 'work, 'd, Self, E, O, H, P, R>,
+    ) -> Result<drain::Progress, Error<Self::Failure>>
+    where
+        E: event::Evidence,
+        O: Copy,
+        P: Diagnostic<Self::Failure, O>,
+        Read<'a, 'work, 'd, Self, E, O, H, P, R>: Drain<'d, App = Self, Router = R, Evidence = E>,
+    {
+        read.egress = schedule::Egress::Unchanged;
+        let mut events = drain::Events::new(read.turn.work());
+        loop {
+            match read.next(&mut events, ()).map_err(Error::Connection)? {
+                core::ops::ControlFlow::Break(()) => break,
+                core::ops::ControlFlow::Continue(event) => drop(event),
+            }
+        }
+        Ok(events.finish())
+    }
+
+    fn close<E: event::Evidence, O: Copy>(
+        &mut self,
+        _: &mut (),
+        _: &mut Connection<'d, Self, E, R>,
+        _: O,
+    ) {
+    }
+
+    fn wake(_: &mut (), _: schedule::Wake<crate::stream::Key>) -> bool {
+        false
+    }
+
+    fn released(_: &mut ()) {}
+
+    fn activity(_: &()) -> schedule::Quiescence {
+        schedule::Quiescence::Quiet
+    }
+}
+
+impl<'d, R> Select<'d, R, R> for ()
+where
+    R: sark_core::manifold::task::app::Spec<'d>,
+{
+    const ENABLED: bool = false;
+
+    fn begin<ID, M, P>(
+        router: std::pin::Pin<&mut R>,
+        head: sark_http::field::metadata::section::state::RetainedHead<
+            <Self::Fields as sark_http::field::metadata::section::Policy>::Block,
+            sark_http::field::metadata::section::state::Selected<Self::Fields>,
+        >,
+        book: &mut crate::server::task::Requests<'d, R, 9>,
+        tasks: &mut crate::server::task::TaskTable,
+        index: &mut crate::server::task::TaskIndex<R::Task>,
+        mode: &mut M,
+        limits: crate::server::Config,
+        turn: &mut Turn<'_, '_, 'd, dope::manifold::network::listener::conn::Id<'d, ID>>,
+        connection: &mut crate::conn::machine::Connection<
+            'd,
+            crate::ServerRole,
+            Self::Fields,
+            o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>,
+        >,
+        key: crate::stream::Key,
+        boundary: sark_core::manifold::stream::Boundary,
+        report: &mut P,
+    ) -> Result<core::ops::ControlFlow<crate::frame::numbers::ErrorCode>, crate::conn::Error>
+    where
+        ID: dope::core::driver::route::Identity + 'd,
+        R: crate::server::task::TaskCases<'d, ID>,
+        M: crate::server::task::Transitions<dope::manifold::network::listener::conn::Id<'d, ID>>,
+        P: Response<dope::manifold::network::listener::conn::Id<'d, ID>>,
+    {
+        R::begin(
+            router,
+            head,
+            book,
+            connection,
+            key,
+            boundary,
+            turn.owner(),
+            turn.wake(),
+            tasks,
+            index,
+            turn.work(),
+            limits,
+            mode,
+            report,
+        )
+    }
+}
+
+impl<'d, R> Timed<'d, R> for ()
+where
+    R: sark_core::manifold::task::app::Spec<'d>,
+{
+    fn deadline(&self, _: &()) -> Option<clock::Deadline<'d>> {
+        None
+    }
 }

@@ -1,5 +1,5 @@
+use core::{convert::Infallible, mem};
 use sark_core::body::ingress;
-use core::mem;
 
 use o3::{
     alloc,
@@ -9,20 +9,13 @@ use o3::{
     },
 };
 use ranges::retain;
-use sark_core::{
-    body,
-    request, route,
-};
+use sark_core::{body, request, route};
 use sark_http::{
     h1::{chunk, codec::canned},
     payload::fixed::Body,
 };
 
-use crate::wire::{
-    InputError,
-    body::chunked,
-    output,
-};
+use crate::wire::{InputError, body::chunked, output};
 
 #[derive(Debug)]
 pub enum Failure {
@@ -42,11 +35,36 @@ pub enum Failure {
     Pump(crate::pump::Reject),
 }
 
+impl From<Infallible> for Failure {
+    fn from(never: Infallible) -> Self {
+        match never {}
+    }
+}
+
+impl From<sark_ws::upgrade::Error> for Failure {
+    fn from(error: sark_ws::upgrade::Error) -> Self {
+        Self::Upgrade(error)
+    }
+}
+
+impl From<ingress::Error> for Failure {
+    fn from(error: ingress::Error) -> Self {
+        Self::Fixed(error)
+    }
+}
+
+impl From<chunked::Decode> for Failure {
+    fn from(error: chunked::Decode) -> Self {
+        Self::Chunk(error)
+    }
+}
+
 impl Failure {
     pub fn task_credit<'d>(error: body::credit::Error) -> Body<'d> {
         match error {
-            body::credit::Error::ByteLimit { .. }
-            | body::credit::Error::ChunkLimit { .. } => canned::PAYLOAD_TOO_LARGE,
+            body::credit::Error::ByteLimit { .. } | body::credit::Error::ChunkLimit { .. } => {
+                canned::PAYLOAD_TOO_LARGE
+            }
             body::credit::Error::ByteOverflow { .. }
             | body::credit::Error::ChunkOverflow { .. }
             | body::credit::Error::ByteUnderflow { .. }
@@ -56,16 +74,14 @@ impl Failure {
 
     pub fn task_body<'d>(error: body::Error) -> Body<'d> {
         match error {
-            body::Error::TooLarge { .. } | body::Error::Overflow { .. } => canned::PAYLOAD_TOO_LARGE,
+            body::Error::TooLarge { .. } | body::Error::Overflow { .. } => {
+                canned::PAYLOAD_TOO_LARGE
+            }
             body::Error::LengthMismatch { .. }
             | body::Error::InputFinished
             | body::Error::SegmentMismatch => canned::BAD_REQUEST,
             body::Error::Credit(error) => Self::task_credit(error),
         }
-    }
-
-    pub fn route<R: route::Project>(error: <R as route::Project>::Error<'_>) -> Self {
-        Self::Route(R::reject(error))
     }
 
     pub fn body<'d>(&self) -> Body<'d> {
@@ -151,9 +167,7 @@ impl Failure {
 
     fn view<'d>(error: &retain::Error) -> Body<'d> {
         match error {
-            retain::Error::Metadata(_) | retain::Error::Retain(_) => {
-                canned::SERVICE_UNAVAILABLE
-            }
+            retain::Error::Metadata(_) | retain::Error::Retain(_) => canned::SERVICE_UNAVAILABLE,
         }
     }
 

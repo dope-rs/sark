@@ -13,7 +13,7 @@ use sark_core::manifold::{
         Connection as _,
         event::{Reset, Response},
     },
-    stream::{Boundary, Section},
+    stream::Boundary,
 };
 use sark_h2::{
     ClientRole,
@@ -133,9 +133,8 @@ fn cancels_closed_events() {
         ));
         assert!(matches!(
             conn.ingress().poll_event(),
-            Some(Event::Headers {
+            Some(Event::Head {
                 stream_id,
-                section: Section::Initial,
                 ..
             }) if stream_id == current
         ));

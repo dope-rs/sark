@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::num::NonZero;
+use std::{num::NonZero, ops::ControlFlow};
 
 use common::{
     capacity::{Fragments, RESPONSE_OK, RETAINED_BODY, Upload},
@@ -9,7 +9,7 @@ use common::{
 use o3::buffer::storage::Shared;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    conn::{DataOutcome, config::Config, event::Event},
+    conn::{config::Config, event::Event, machine::streams::Writer},
     frame::numbers::ErrorCode,
 };
 
@@ -70,11 +70,13 @@ fn retires_output_once() {
         server.transfer().drain(usize::MAX);
         let credit = server.status().send_window();
         let body = Shared::try_copy(&RETAINED_BODY).expect("body owner");
-        let sent = server
-            .streams()
-            .try_shared(id, &body, Boundary::More)
-            .expect("retained body");
-        assert!(matches!(sent, DataOutcome::Sent(count) if count.get() == RETAINED_BODY.len()));
+        let key = server.status().stream_key(id).expect("active stream");
+        let sent = {
+            let mut retained = body.try_clone().expect("retained body");
+            Writer::try_parts(&mut server, key, &[], &mut retained, 0, Boundary::More)
+                .expect("retained body")
+        };
+        assert!(matches!(sent, ControlFlow::Continue(count) if count == RETAINED_BODY.len()));
         let block = Fields::new(&GET).try_encode().expect("malformed trailers");
         let chunk = if split { 1 } else { block.len() };
         let frames = Fragments::new(id, Boundary::End, &block)

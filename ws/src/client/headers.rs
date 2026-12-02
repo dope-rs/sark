@@ -94,7 +94,12 @@ impl<N: storage::Text, V: storage::Text> Field<N, V> {
     }
 
     fn slices(&self) -> [&[u8]; 4] {
-        [self.name().as_bytes(), b": ", self.value().as_bytes(), b"\r\n"]
+        [
+            self.name().as_bytes(),
+            b": ",
+            self.value().as_bytes(),
+            b"\r\n",
+        ]
     }
 }
 
@@ -131,7 +136,9 @@ impl<'request> Request<'request> {
         const KEY: [u8; 24] = [0; 24];
 
         let added = &[] as &[Field<&str, &str>];
-        Self::new(config, &KEY).plan(added, &[] as &[&str]).measure()?;
+        Self::new(config, &KEY)
+            .plan(added, &[] as &[&str])
+            .measure()?;
         Ok(())
     }
 
@@ -190,15 +197,19 @@ impl Encoded {
 impl<N: storage::Text, V: storage::Text, R: storage::Text> Plan<'_, '_, N, V, R> {
     fn encode(self) -> Result<Encoded, client::Error> {
         let capacity = self.measure()?;
-        let mut bytes = Owned::try_with(capacity).map_err(BuildError::from).map_err(Error::Build)?;
-        let mut spare = bytes.spare();
-        let mut writer = spare.bounded();
+        let mut bytes = Owned::try_with(capacity)
+            .map_err(BuildError::from)
+            .map_err(Error::Build)?;
+        let mut out = bytes.spare();
         for chunk in self.chunks() {
-            writer.write_slice(chunk).map_err(BuildError::Build).map_err(Error::Build)?;
+            out.write_slice(chunk)
+                .map_err(BuildError::Build)
+                .map_err(Error::Build)?;
         }
-        writer.commit();
-        spare.commit();
-        Ok(Encoded { bytes: bytes.freeze() })
+        o3::buffer::write::Commit::commit(out);
+        Ok(Encoded {
+            bytes: bytes.freeze(),
+        })
     }
 
     fn measure(&self) -> Result<usize, Error> {
@@ -224,18 +235,31 @@ impl<N: storage::Text, V: storage::Text, R: storage::Text> Plan<'_, '_, N, V, R>
             b" HTTP/1.1\r\nHost: ",
             self.request.config.host().as_bytes(),
             b"\r\nUser-Agent: ",
-            self.request.config.handshake.user_agent.as_ref()
+            self.request
+                .config
+                .handshake
+                .user_agent
+                .as_ref()
                 .map_or(default, field::Value::as_bytes),
             b"\r\nAccept: */*",
             b"\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ",
             self.request.key,
             b"\r\nConnection: Upgrade\r\n",
         ];
-        let fields = self.request.config.handshake.headers.iter().map(Field::slices)
+        let fields = self
+            .request
+            .config
+            .handshake
+            .headers
+            .iter()
+            .map(Field::slices)
             .chain(self.added.iter().map(Field::slices))
-            .filter(|field| !self.removed.iter().any(|name| {
-                field[0].eq_ignore_ascii_case(name.as_str().as_bytes())
-            }))
+            .filter(|field| {
+                !self
+                    .removed
+                    .iter()
+                    .any(|name| field[0].eq_ignore_ascii_case(name.as_str().as_bytes()))
+            })
             .flatten();
         prefix.into_iter().chain(fields).chain([b"\r\n".as_slice()])
     }
@@ -251,9 +275,8 @@ const _: () = {
             == 4 * core::mem::size_of::<usize>()
     );
     assert!(
-        core::mem::size_of::<
-            Plan<'static, 'static, &'static str, &'static str, &'static str>,
-        >() == 6 * core::mem::size_of::<usize>()
+        core::mem::size_of::<Plan<'static, 'static, &'static str, &'static str, &'static str>>()
+            == 6 * core::mem::size_of::<usize>()
     );
     assert!(core::mem::size_of::<Encoded>() == core::mem::size_of::<Shared>());
     assert!(core::mem::size_of::<Error>() <= 4 * core::mem::size_of::<usize>());

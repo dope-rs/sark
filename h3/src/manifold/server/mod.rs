@@ -8,12 +8,7 @@ use o3::{
     buffer::segments,
     depot::{capacity, map},
 };
-use sark_core::{
-    body,
-    body::credit,
-    duplex::machine,
-    route,
-};
+use sark_core::{body, body::credit, duplex::machine, route};
 pub use startup::setup::Setup;
 
 use crate::{conn::options, frame, manifold::requests};
@@ -21,16 +16,17 @@ use crate::{conn::options, frame, manifold::requests};
 pub mod deadline;
 pub mod failure;
 mod handler;
+pub mod raw;
 pub mod rotation;
 pub(in crate::manifold) mod session;
 pub mod startup;
 /// Server task typestates and runtime contracts.
 pub mod task;
 
-pub use handler::{Handler, mode::Mode, tasks::Tasks};
-pub use session::Session;
 pub use crate::manifold::requests::entries::live::Input;
+pub use handler::{Handler, mode::Mode, tasks::Tasks};
 pub use requests::Id as RequestId;
+pub use session::Session;
 pub use task::ingress::head::{Application, Head, InputWork, Outcome};
 
 fn credit_error_code(error: credit::Error) -> frame::ErrorCode {
@@ -50,8 +46,9 @@ pub fn body_error_code(error: &body::Error) -> frame::ErrorCode {
         body::Error::TooLarge { .. } | body::Error::Overflow { .. } => {
             frame::ErrorCode::ExcessiveLoad
         }
-        body::Error::LengthMismatch { .. }
-        | body::Error::InputFinished => frame::ErrorCode::Message,
+        body::Error::LengthMismatch { .. } | body::Error::InputFinished => {
+            frame::ErrorCode::Message
+        }
         body::Error::SegmentMismatch => frame::ErrorCode::Internal,
         body::Error::Credit(error) => credit_error_code(*error),
     }
@@ -74,14 +71,11 @@ pub(in crate::manifold) fn request_error_code(error: requests::Error) -> frame::
             | segments::Error::Retain(_),
         ) => frame::ErrorCode::ExcessiveLoad,
         requests::Error::Body(error) => body_error_code(&error),
-        requests::Error::Malformed
-        | requests::Error::Unsupported
-        | requests::Error::Duplex(machine::FinishError::Finished | machine::FinishError::Closed) => {
+        requests::Error::Duplex(machine::FinishError::Finished | machine::FinishError::Closed) => {
             frame::ErrorCode::Message
         }
         requests::Error::Segments(
-            segments::Error::DifferentPool
-            | segments::Error::Count(_)
+            segments::Error::Count(_)
             | segments::Error::Logical(_)
             | segments::Error::Resident(_)
             | segments::Error::Boundary(_),

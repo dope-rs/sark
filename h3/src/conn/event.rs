@@ -1,9 +1,10 @@
-use o3::buffer::segments::source::Sequence;
 use core::{hash, mem};
+use o3::buffer::segments;
+use std::convert::Infallible;
 use std::num;
 
 use dope_quic::{errors, wire, wire::stream::Id};
-use sark_core::manifold::stream::{Boundary, Section};
+use sark_core::manifold::stream::Boundary;
 use sark_http::{
     self,
     field::metadata::{
@@ -17,21 +18,31 @@ use sark_http::{
 
 use crate::frame;
 
-pub enum Event<'d, S = Selected<rules::RetainRaw>, B = packed::Decoded, I: Identity = Id, C = Id> {
+pub enum Event<
+    'd,
+    S = Selected<rules::RetainRaw>,
+    B = packed::Decoded,
+    I: Identity = Id,
+    Q = Id,
+    C = block::Response,
+> {
     Settings(frame::Settings),
     Headers {
         message: Message<I>,
-        head: RetainedHead<B, S, Option<block::Plan>>,
-        section: Section,
+        head: RetainedHead<B, S, C>,
+    },
+    Trailers {
+        message: Message<I>,
+        head: RetainedHead<B, S, ()>,
     },
     Data {
         message: Message<I>,
-        data: Sequence<'d>,
+        data: Option<segments::raw::Data<'d, (), Infallible>>,
     },
     PushPromise {
         message: Message<I>,
         push_id: u64,
-        head: RetainedHead<B, S, Option<block::Plan>>,
+        head: RetainedHead<B, S, ()>,
     },
     CancelPush {
         push_id: u64,
@@ -59,18 +70,22 @@ pub enum Event<'d, S = Selected<rules::RetainRaw>, B = packed::Decoded, I: Ident
     /// Decoder feedback naming an abandoned field-section carrier. Resolve its
     /// application lifetime before further output; this is a wire identity.
     QpackCancelled {
-        stream_id: C,
+        stream_id: Q,
     },
     PushHeaders {
         message: Message<I>,
         push_id: u64,
-        head: RetainedHead<B, S, Option<block::Plan>>,
-        section: Section,
+        head: RetainedHead<B, S, block::Response>,
+    },
+    PushTrailers {
+        message: Message<I>,
+        push_id: u64,
+        head: RetainedHead<B, S, ()>,
     },
     PushData {
         message: Message<I>,
         push_id: u64,
-        data: Sequence<'d>,
+        data: Option<segments::raw::Data<'d, (), Infallible>>,
     },
     GoAway {
         id: u64,
@@ -79,7 +94,7 @@ pub enum Event<'d, S = Selected<rules::RetainRaw>, B = packed::Decoded, I: Ident
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
-    Malformed { kind: rules::Kind },
+    Malformed { kind: super::Kind },
     Content(block::ContentError),
 }
 
@@ -108,13 +123,15 @@ pub enum Completion<I = Id> {
     Stopped { stream: I, code: errors::Code },
 }
 
-impl<S, B, I: Identity, C> Event<'_, S, B, I, C> {
+impl<S, B, I: Identity, Q, C> Event<'_, S, B, I, Q, C> {
     pub fn completion(&self) -> Completion<I> {
         match self {
             Self::Headers { message, .. }
+            | Self::Trailers { message, .. }
             | Self::Data { message, .. }
             | Self::PushPromise { message, .. }
             | Self::PushHeaders { message, .. }
+            | Self::PushTrailers { message, .. }
             | Self::PushData { message, .. } => match message.boundary() {
                 Boundary::More => Completion::More,
                 Boundary::End => Completion::End(message.stream_id()),
@@ -148,9 +165,11 @@ impl<S, B, I: Identity, C> Event<'_, S, B, I, C> {
     pub fn stream_id(&self) -> Option<I> {
         match self {
             Self::Headers { message, .. }
+            | Self::Trailers { message, .. }
             | Self::Data { message, .. }
             | Self::PushPromise { message, .. }
             | Self::PushHeaders { message, .. }
+            | Self::PushTrailers { message, .. }
             | Self::PushData { message, .. } => Some(message.stream_id()),
             Self::Finished { stream_id: stream }
             | Self::Reset {
@@ -166,6 +185,48 @@ impl<S, B, I: Identity, C> Event<'_, S, B, I, C> {
             | Self::CancelPush { .. }
             | Self::QpackCancelled { .. }
             | Self::GoAway { .. } => None,
+        }
+    }
+}
+
+impl<'d, S, B, I: Identity, Q, C> From<(Message<I>, RetainedHead<B, S, C>)>
+    for Event<'d, S, B, I, Q, C>
+{
+    fn from((message, head): (Message<I>, RetainedHead<B, S, C>)) -> Self {
+        Self::Headers { message, head }
+    }
+}
+
+impl<'d, S, B, I: Identity, Q, C> From<((Message<I>, u64), RetainedHead<B, S, block::Response>)>
+    for Event<'d, S, B, I, Q, C>
+{
+    fn from(
+        ((message, push_id), head): ((Message<I>, u64), RetainedHead<B, S, block::Response>),
+    ) -> Self {
+        Self::PushHeaders {
+            message,
+            push_id,
+            head,
+        }
+    }
+}
+
+impl<'d, S, B, I: Identity, Q, C> From<(RetainedHead<B, S, ()>, Message<I>)>
+    for Event<'d, S, B, I, Q, C>
+{
+    fn from((head, message): (RetainedHead<B, S, ()>, Message<I>)) -> Self {
+        Self::Trailers { message, head }
+    }
+}
+
+impl<'d, S, B, I: Identity, Q, C> From<(RetainedHead<B, S, ()>, (Message<I>, u64))>
+    for Event<'d, S, B, I, Q, C>
+{
+    fn from((head, (message, push_id)): (RetainedHead<B, S, ()>, (Message<I>, u64))) -> Self {
+        Self::PushTrailers {
+            message,
+            push_id,
+            head,
         }
     }
 }
@@ -271,7 +332,6 @@ impl<I: Identity> Message<I> {
     pub fn boundary(self) -> Boundary {
         I::unpack(self.packed).1
     }
-
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

@@ -76,8 +76,8 @@ pub(super) struct Lines<I, O> {
     pub(super) output: O,
 }
 
-pub(super) struct Fields<'work, 'output, 'literal, P: rules::Policy, A> {
-    pub(super) output: &'work mut fields::FieldOutput<'output, P>,
+pub(super) struct Fields<'work, 'output, 'literal, P: rules::Policy, A, C: block::Initial> {
+    pub(super) output: &'work mut fields::FieldOutput<'output, P, C>,
     pub(super) scratch: &'work mut fields::Scratch<'literal>,
     pub(super) push: marker::PhantomData<A>,
 }
@@ -93,7 +93,7 @@ pub(super) trait Sink {
     ) -> Result<(), Error>;
 }
 
-impl<P: rules::Policy, A: rules::Push> Sink for Fields<'_, '_, '_, P, A> {
+impl<P: rules::Policy, A: rules::Push, C: block::Initial> Sink for Fields<'_, '_, '_, P, A, C> {
     fn indexed(&mut self, name: block::Named<'_>, value: block::Valued<'_>) -> Result<(), Error> {
         self.output.push_proven::<A>(name, value)
     }

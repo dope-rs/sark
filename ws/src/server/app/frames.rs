@@ -21,7 +21,7 @@ impl<'a, H: Sink> Frames<'a, H> {
     }
 
     pub(super) fn append<P>(&self, state: &mut server::ConnState<P>, chunk: &[u8]) -> bool {
-        let buffered = state.acc.len();
+        let buffered = state.acc.remaining();
         if let Err(error) = consume::Error::check(chunk.len(), server::WS_MAX_ACC - buffered) {
             if matches!(
                 state.phase,

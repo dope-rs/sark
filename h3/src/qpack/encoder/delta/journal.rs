@@ -1,3 +1,4 @@
+use o3::buffer::write::Sink;
 use sark_http::{
     field::metadata::{integer, map::record},
     payload::compress::dynamic::table,
@@ -34,11 +35,12 @@ impl<'a> Journal<'a> {
         *self.count
     }
 
-    pub(crate) fn encode(&self, out: &mut impl for<'b> Extend<&'b [u8]>) {
+    pub(crate) fn encode<W: Sink>(&self, out: &mut W) -> Result<(), W::Error> {
         for field in self.inner.fields() {
-            literal::<5>(field.name().span(), 0x40, out);
-            literal::<7>(field.value(), 0, out);
+            literal::<5, _>(field.name().span(), 0x40, out)?;
+            literal::<7, _>(field.value(), 0, out)?;
         }
+        Ok(())
     }
 
     pub(crate) fn apply(self) {
@@ -51,16 +53,17 @@ impl<'a> Journal<'a> {
     }
 }
 
-fn literal<const BITS: u8>(
+fn literal<const BITS: u8, W: Sink>(
     value: record::Span<'_>,
     prefix: u8,
-    out: &mut impl for<'b> Extend<&'b [u8]>,
-) where
+    out: &mut W,
+) -> Result<(), W::Error>
+where
     integer::PrefixedInt<BITS>: integer::Width,
 {
-    let bytes = integer::PrefixedInt::<BITS>::new(value.len() as u64).pack::<11>(prefix);
+    integer::PrefixedInt::<BITS>::new(value.len() as u64).try_encode(prefix, out)?;
     let (first, second) = value.parts();
-    out.extend([bytes.as_ref(), first, second]);
+    out.write_slices([first, second])
 }
 
 const _: () = {

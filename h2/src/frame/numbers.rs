@@ -7,11 +7,11 @@ use crate::{frame, stream};
 
 #[repr(transparent)]
 #[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Length(u32);
+pub struct Length<T = u32>(T);
 
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Limit(bounded::NonZeroU32<16_384, 0x00ff_ffff>);
+pub struct Limit(bounded::raw::NonZeroU32<16_384, 0x00ff_ffff>);
 
 impl Length {
     pub const MAX: u32 = 0x00ff_ffff;
@@ -21,14 +21,14 @@ impl Length {
     pub(crate) const EIGHT: Self = Self(8);
 
     pub const fn new(value: u32) -> Option<Self> {
-        match bounded::U32::<0, 0x00ff_ffff>::new(value) {
+        match bounded::raw::U32::<0, 0x00ff_ffff>::new(value) {
             Some(value) => Some(Self(value.get())),
             None => None,
         }
     }
 
     pub const fn from_usize(value: usize) -> Option<Self> {
-        match bounded::U32::<0, 0x00ff_ffff>::from_usize(value) {
+        match bounded::raw::U32::<0, 0x00ff_ffff>::from_usize(value) {
             Some(value) => Some(Self(value.get())),
             None => None,
         }
@@ -57,11 +57,11 @@ impl Length {
 }
 
 impl Limit {
-    pub const DEFAULT: Self = Self(bounded::NonZeroU32::exact::<16_384>());
-    pub const MAX: Self = Self(bounded::NonZeroU32::exact::<0x00ff_ffff>());
+    pub const DEFAULT: Self = Self(bounded::raw::NonZeroU32::exact::<16_384>());
+    pub const MAX: Self = Self(bounded::raw::NonZeroU32::exact::<0x00ff_ffff>());
 
     pub const fn new(value: u32) -> Option<Self> {
-        match bounded::NonZeroU32::<16_384, 0x00ff_ffff>::new(value) {
+        match bounded::raw::NonZeroU32::<16_384, 0x00ff_ffff>::new(value) {
             Some(value) => Some(Self(value)),
             None => None,
         }
@@ -80,6 +80,31 @@ impl Limit {
     }
 }
 
+impl Length<core::num::NonZero<usize>> {
+    pub(crate) const fn get(self) -> core::num::NonZero<usize> {
+        self.0
+    }
+}
+
+impl From<Length<core::num::NonZero<usize>>> for Length {
+    fn from(value: Length<core::num::NonZero<usize>>) -> Self {
+        Self(value.0.get() as u32)
+    }
+}
+
+impl Limit {
+    pub(crate) fn take_positive(
+        self,
+        left: core::num::NonZero<usize>,
+    ) -> Length<core::num::NonZero<usize>> {
+        Length(
+            core::num::NonZero::<usize>::MIN
+                .saturating_add(self.into_usize() - 1)
+                .min(left),
+        )
+    }
+}
+
 impl Default for Limit {
     fn default() -> Self {
         Self::DEFAULT
@@ -90,13 +115,13 @@ const _: () = assert!(core::mem::size_of::<Limit>() == core::mem::size_of::<u32>
 
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Increment(bounded::NonZeroU32<1, 0x7fff_ffff>);
+pub struct Increment(bounded::raw::NonZeroU32<1, 0x7fff_ffff>);
 
 impl Increment {
     pub const MAX: u32 = 0x7fff_ffff;
 
     pub const fn new(value: u32) -> Option<Self> {
-        match bounded::NonZeroU32::<1, 0x7fff_ffff>::new(value) {
+        match bounded::raw::NonZeroU32::<1, 0x7fff_ffff>::new(value) {
             Some(value) => Some(Self(value)),
             None => None,
         }

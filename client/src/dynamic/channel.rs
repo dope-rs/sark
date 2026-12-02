@@ -1,38 +1,33 @@
 use std::{marker::PhantomData, mem, num};
 
+use crate::connect;
 use dope::core::driver;
-use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::route::table::conn::Capacity;
+use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::ready::wake::queue;
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, errors};
 use dope::manifold;
 use dope::manifold::app::creation;
-use dope::manifold::network::connection::egress::metadata::arena;
-use dope::manifold::client::{attempt, close, conn, port, session};
 use dope::manifold::client::attempt::queue::mailbox;
 use dope::manifold::client::conn::engine;
-use dope::net::tcp;
+use dope::manifold::client::{attempt, close, conn, port, session};
+use dope::manifold::network::connection::egress::metadata::arena;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::domain;
+use dope::net::tcp;
 use dope_fiber::reply;
 use dynamic::origin;
-use o3::{
-    alloc,
-    buffer::segments,
-    depot::queue::tagged,
-};
-use crate::connect;
+use o3::{alloc, buffer::segments, depot::queue::tagged};
 use session::ingress;
 
 use crate::{
     config::{self, report},
-    session::{Connector, open},
     dynamic,
     exchange::{net, protocol::Protocol, request},
+    session::{Connector, open},
 };
 
-pub(crate) enum Outcome<'d, ID: Identity> {
+pub enum Outcome<'d, ID: Identity> {
     Connected(conn::Id<'d, ID>),
     Failed(Failure),
 }
@@ -40,7 +35,7 @@ pub(crate) enum Outcome<'d, ID: Identity> {
 const _: () =
     assert!(mem::size_of::<Outcome<'static, KeyTag<0>>>() == mem::size_of::<[usize; 3]>());
 
-pub(crate) enum Failure {
+pub enum Failure {
     IdentityExhausted,
     Activation(net::Open),
     Attempt(attempt::ConnectFault),
@@ -111,8 +106,7 @@ pub struct Port<'d, ID: Identity = KeyTag<0>> {
     limit: Capacity,
     pub(crate) protocol: Protocol<'d, ID, origin::Index<ID>>,
     pub(crate) origins: origin::Registry<ID>,
-    pub(crate) pending:
-        mailbox::Domain<'d, tcp::Tcp, origin::Index<ID>, Outcome<'d, ID>, ID>,
+    pub(crate) pending: mailbox::Domain<'d, tcp::Tcp, origin::Index<ID>, Outcome<'d, ID>, ID>,
 }
 
 impl<ID: Identity> settings::Resource for Plan<ID> {
@@ -151,7 +145,7 @@ impl<ID: Identity> Plan<ID> {
 }
 
 impl<'d, ID: Identity> Port<'d, ID> {
-    pub(in crate::dynamic) fn reclaim(&self, outcome: Outcome<'d, ID>) {
+    pub(crate) fn reclaim(&self, outcome: Outcome<'d, ID>) {
         if let Outcome::Connected(conn) = outcome {
             self.protocol.io.close(
                 conn,
@@ -160,12 +154,17 @@ impl<'d, ID: Identity> Port<'d, ID> {
         }
     }
 
-    pub(crate) fn fail(
+    pub(crate) fn fail<'s>(
         &self,
-        attempt: &attempt::Completion<'_, 'd, ID>,
+        attempt: &attempt::Completion<
+            '_,
+            'd,
+            ID,
+            &'s mailbox::Domain<'d, tcp::Tcp, origin::Index<ID>, Outcome<'d, ID>, ID>,
+        >,
         error: Failure,
     ) {
-        if let Ok((origin, waiter)) = self.pending.try_settle(attempt, Outcome::Failed(error)) {
+        if let Ok((origin, waiter)) = attempt.try_settle(Outcome::Failed(error)) {
             if let Some(waiter) = waiter {
                 waiter.wake();
             }
@@ -183,19 +182,26 @@ impl<'d, ID: Identity> Port<'d, ID> {
     where
         ID: 'd,
     {
-        use session::app::State;
         let limit = self.limit;
-        let setup = session::Setup::new(Connector::bind(self, open::Never), self.protocol.ingress);
-        let app = State::try_new(setup, limit, driver)?;
-        let engine = engine::Machine::try_new(
-            app,
-            self.pending.source(),
+        let app = Connector::bind(self, open::Never);
+        let ingress = session::codec::staging::Storage::try_new(
+            &self.protocol.codec,
+            self.protocol.ingress,
             limit,
-            self.protocol.io.config(),
-            domain::Local::new(wire::Identity),
             driver,
         )?;
-        Ok(dynamic::Connector { engine })
+        engine::Machine::prepare(
+            wire::Identity,
+            ingress,
+            dope::manifold::service::bindings::failures::Root,
+            app,
+            &self.pending,
+            dope::manifold::client::side::Disabled,
+            dope::manifold::client::side::Capacities::standard(limit),
+            self.protocol.io.config(),
+            None,
+            driver,
+        )
     }
 }
 
@@ -224,7 +230,7 @@ impl<ID: Identity> Plan<ID> {
             .and_then(reply::Storage::try_arena)?;
         let builder = &mut driver.storage();
         let ingress = ingress::Plan::local(ingress::Bytes::new(resident), parts);
-        let parts = segments::source::ContiguousPool::try_new(segments::Plan {
+        let parts = segments::raw::Header::try_new(segments::Plan {
             segments: parts.get(),
             chains: parts.get() / 2,
         })?;
@@ -238,7 +244,12 @@ impl<ID: Identity> Plan<ID> {
         Ok(Port {
             limit: self.limit,
             protocol: Protocol {
-                io, codec, decode, ingress, transport, requests,
+                io,
+                codec,
+                decode,
+                ingress,
+                transport,
+                requests,
                 response_segments: parts,
                 timer: builder.timer(),
             },

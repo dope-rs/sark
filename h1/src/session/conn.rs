@@ -3,7 +3,8 @@ use crate::wire::{body::chunked, head, recv};
 pub struct Conn<'d, R, A, S, T> {
     pub recv: recv::Buffer,
     pub chunked: chunked::Chunked,
-    pub request: R,
+    pub ranges: sark_core::body::ingress::Ranges,
+    pub state: R,
     pub discard_remaining: usize,
     pub active: A,
     pub session: S,
@@ -14,7 +15,7 @@ pub struct Conn<'d, R, A, S, T> {
 
 impl<'d, R: super::Request, A: super::Activity, S, T> Conn<'d, R, A, S, T> {
     pub fn can_resume(&self) -> bool {
-        self.request.has_work()
+        self.state.has_work()
             || (self.deferred == head::Connection::KeepAlive && !self.recv.is_empty())
     }
 
@@ -23,24 +24,14 @@ impl<'d, R: super::Request, A: super::Activity, S, T> Conn<'d, R, A, S, T> {
     }
 }
 
-impl<'d, R: super::Request, A: super::Activity, S, T: crate::switch::Engine>
+impl<'d, R: super::Request, A: super::Activity, S, T: crate::switch::Engine<'d>>
     Conn<'d, R, A, S, T>
 {
     pub fn can_receive(&self) -> bool {
         matches!(self.transitions.mode(), crate::switch::Mode::Http)
             && matches!(self.deferred, head::Connection::Close)
-            && !self.active.is_active() && self.deferred_action.is_none()
-    }
-}
-
-impl<'d, R: super::Request, A: super::Activity, S>
-    Conn<'d, R, A, S, crate::switch::Disabled>
-{
-    pub fn close_gate(&self) -> dope::manifold::network::connection::slot::types::CloseGate {
-        use dope::manifold::network::connection::slot::types::CloseGate;
-        if self.discard_remaining != 0 || self.has_work() {
-            CloseGate::Deferred
-        } else { CloseGate::Immediate }
+            && !self.active.is_active()
+            && self.deferred_action.is_none()
     }
 }
 

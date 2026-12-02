@@ -1,11 +1,5 @@
 use dope_quic::{conn::id, stream, wire::stream::Id};
-use requests::book::claim;
-use sark_core::{
-    deadline::timeline,
-    decode,
-    life::{self, exchange},
-    manifold::stream::{Boundary, Section},
-};
+use sark_core::{life, manifold::stream::Boundary};
 use sark_http::field::metadata::{
     block,
     section::{
@@ -15,12 +9,11 @@ use sark_http::field::metadata::{
 };
 
 use crate::{
-    conn::event,
     frame,
     manifold::{
         self, requests,
         server::{
-            self, deadline,
+            self,
             deadline::state::State,
             failure, rotation,
             task::ingress::{
@@ -31,12 +24,11 @@ use crate::{
     },
 };
 
-pub(super) fn accept<'a, 'scope, 'd, R, O, L, E, B, const ID: u8, const RECONCILE: bool>(
-    item: Item<'a, 'scope, 'd, R, O, L, E, B, ID, RECONCILE>,
+pub(super) fn accept<'a, 'scope, 'd, R, O, L, E, B, const ID: u8>(
+    item: Item<'a, 'scope, 'd, R, O, L, E, B, ID>,
     id: requests::Id,
-    message: event::Message,
-    head: RetainedHead<<R::Plan as section::Policy>::Block, Selected<R::Plan>, Option<block::Plan>>,
-    section: Section,
+    boundary: Boundary,
+    head: RetainedHead<<R::Plan as section::Policy>::Block, Selected<R::Plan>, block::Plan>,
 ) where
     R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
@@ -55,29 +47,25 @@ pub(super) fn accept<'a, 'scope, 'd, R, O, L, E, B, const ID: u8, const RECONCIL
         now,
     } = item;
     let app = app.into_ref().get_ref();
-    let boundary = message.boundary();
-    if matches!(section, Section::Trailing) {
-        if matches!(boundary, Boundary::End) {
-            head::finish(state, app, life, conn, handle, id, now);
-        }
-        return;
-    }
     let limit = state.requests.limits().max_request_body_bytes;
-    let claim = match state.requests.head(id) {
-        Some(claim::Head::Reserved(claim)) => claim,
-        Some(claim::Head::Stopped) => {
-            if matches!(boundary, Boundary::End) {
-                head::finish(state, app, life, conn, handle, id, now);
+    let mut reserved = 'selected: {
+        if let Ok(entry) = state.requests.entries.entry(id) {
+            match entry.reserve() {
+                Ok(reserved) => break 'selected reserved,
+                Err(manifold::Phase::Stopped) => {
+                    if matches!(boundary, Boundary::End) {
+                        head::finish(state, app, life, conn, handle, id, now);
+                    }
+                    return;
+                }
+                Err(_) => {}
             }
-            return;
         }
-        None => {
-            manifold::close_connection_scoped(conn, frame::ErrorCode::Internal);
-            return;
-        }
+        manifold::close_connection_scoped(conn, frame::ErrorCode::Internal);
+        return;
     };
     if let Err(rotation::Admission::Draining { .. }) =
-        rotation::State::admit(&mut state.rotation, message.stream_id())
+        rotation::State::admit(&mut state.rotation, id.stream_id())
     {
         state.reject(
             life,
@@ -89,54 +77,30 @@ pub(super) fn accept<'a, 'scope, 'd, R, O, L, E, B, const ID: u8, const RECONCIL
         );
         return;
     }
-    let span = exchange::Id::new(handle, id.stream_id());
-    let Ok(head) = head.try_request() else {
-        if matches!(boundary, Boundary::End) {
-            life.observe(life::Event::InputFinished(span));
-        }
-        state.reject(
-            life,
-            conn,
-            handle,
-            id,
-            server::request_error_code(requests::Error::Malformed),
-            now,
-        );
-        return;
+    reserved.admit(head.control().method());
+    let native = Head {
+        h3: &mut state.h3,
+        deadline: &mut state.deadline,
+        life,
+        conn,
+        handle,
+        now,
     };
-    let claim = claim.admit(head.control().method());
-    let request = match decode::Decode::try_head(app, head) {
-        Ok(request) => request,
-        Err(error) => {
-            if matches!(boundary, Boundary::End) {
-                life.observe(life::Event::InputFinished(span));
-            }
-            claim.respond(error.status());
-            if let Err(error) = E::transition(
-                &mut state.deadline,
-                id,
-                timeline::Transition::ResponseReady,
-                now,
-            ) {
-                manifold::close_connection_scoped(conn, deadline::code(error));
-            }
-            return;
-        }
-    };
-    let outcome = claim.begin(
-        app,
-        request,
-        Head {
-            h3: &mut state.h3,
-            deadline: &mut state.deadline,
-            life,
-            conn,
-            handle,
-            now,
-        },
-        limit,
-        boundary,
-    );
+    let segments = state.requests.segments.get();
+    let outcome = state.requests.body_credit.scope(|mut ledger| {
+        let (root, input) = requests::entries::live::Input::reserved(reserved, &ledger);
+        R::h3_begin(
+            app,
+            head,
+            root,
+            input,
+            &mut ledger,
+            segments,
+            native,
+            limit,
+            boundary,
+        )
+    });
     match outcome {
         Outcome::Done => {}
         Outcome::Reject(code) => state.reject(life, conn, handle, id, code, now),

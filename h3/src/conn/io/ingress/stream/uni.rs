@@ -21,8 +21,13 @@ use crate::{
 
 const QPACK_ENCODER_QUANTUM: usize = 4 * 1024;
 
-pub(super) fn resume<'d, P: rules::Policy, A: rules::Push>(
-    conn: &mut conn::Connection<'d, P, A>,
+pub(super) fn resume<
+    'd,
+    P: rules::Policy,
+    A: rules::Push,
+    H: sark_http::field::metadata::block::Initial,
+>(
+    conn: &mut conn::Connection<'d, P, A, H>,
     id: Id,
     resume: Resume,
 ) -> Result<link::Status, conn::Error> {
@@ -35,7 +40,7 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push>(
         ingress,
         ..
     } = conn;
-    let mut parts: Parts<'_, 'd, P, A> = Parts {
+    let mut parts: Parts<'_, 'd, P, A, H> = Parts {
         settings,
         qpack,
         session,
@@ -46,7 +51,7 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push>(
     if let Some(recv) = streams.recv_mut(id)
         && !recv.buf.is_empty()
         && recv.has_credit()
-        && parts.queues.receive_credits.is_full()
+        && parts.ingress.receive_credits.is_full()
     {
         parts.park(id, recv)?;
         return Ok(link::Status::Suspended);
@@ -77,7 +82,14 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push>(
                 };
                 let kind = stream::UniType::from_wire(kind);
                 recv.consume(width, &mut released, &mut parts.ingress.budget)?;
-                stream.classify(kind, parts.settings.role)?;
+                stream.classify(
+                    kind,
+                    if H::REQUEST {
+                        event::Role::Server
+                    } else {
+                        event::Role::Client
+                    },
+                )?;
             }
             table::Uni::Control(recv) => {
                 let boundary = recv.boundary;
@@ -145,7 +157,7 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push>(
                                 let stream_id = Id::try_from(stream_id)
                                     .map_err(qpack::stream::Error::StreamId)
                                     .map_err(conn::Error::QpackDecoderStream)?;
-                                let Some(vacancy) = parts.queues.events.vacant() else {
+                                let Some(vacancy) = parts.ingress.events.vacant() else {
                                     parts.park(id, recv)?;
                                     break;
                                 };
@@ -163,7 +175,7 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push>(
                         if let Some((stream_id, vacancy)) = cancellation {
                             vacancy.push_front(event::Event::QpackCancelled { stream_id });
                             // The vacancy proves this increment fits the admitted event capacity.
-                            parts.queues.cancellations += 1;
+                            parts.ingress.cancellations += 1;
                         }
                         tail = &tail[consumed..];
                         requeue = true;

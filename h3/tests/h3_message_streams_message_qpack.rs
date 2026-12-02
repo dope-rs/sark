@@ -1,4 +1,5 @@
 use core::slice;
+use sark_http::field::metadata::block;
 
 use dope_quic::wire::stream::Id;
 use o3::depot::capacity;
@@ -22,7 +23,7 @@ pub mod common;
 use std::num::NonZero;
 
 use dope_quic::wire::varint::VarInt;
-use sark_core::manifold::stream::{Boundary, Section};
+use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection, Error,
@@ -59,23 +60,20 @@ fn waiting_section_preserves_required_count() {
         .expect("replacement entry");
     }
     for initial in [0, first] {
-        let mut conn = Connection::with_config(
-            Role::Client,
-            Config {
-                qpack: Qpack {
-                    decoder: Decode {
-                        table_bytes: 64,
-                        blocked_streams: 1,
-                    },
-                    ..Qpack::default()
+        let mut conn = Connection::<_, _, block::Response>::with_config(Config {
+            qpack: Qpack {
+                decoder: Decode {
+                    table_bytes: 64,
+                    blocked_streams: 1,
                 },
-                egress: Egress {
-                    wire_bytes: 2,
-                    ..Egress::default()
-                },
-                ..Config::default()
+                ..Qpack::default()
             },
-        )
+            egress: Egress {
+                wire_bytes: 2,
+                ..Egress::default()
+            },
+            ..Config::default()
+        })
         .expect("connection");
         conn.control()
             .open_decoder(Id::new(2).expect("decoder id"))
@@ -118,7 +116,7 @@ fn blocked_streams_resume() {
     let (block, code) = Kind::Request
         .try_blocked(Id::ZERO)
         .expect("message fixture");
-    let mut conn = Connection::try_qpack(Role::Server).expect("message fixture");
+    let mut conn = Connection::<_, _, block::Plan>::try_qpack().expect("message fixture");
     Receive::new(&mut conn)
         .owned(
             Id::new(0).expect("stream id"),
@@ -140,7 +138,6 @@ fn blocked_streams_resume() {
         .expect("request encoder stream must be valid");
     assert!(
         matches!(next_event(&mut conn).expect("unblocked request must poll"), Some(Event::Headers {
-            section: Section::Initial,
             message,
             ..
         }) if matches!(message.boundary(), Boundary::End))
@@ -208,7 +205,6 @@ fn blocked_streams_resume() {
     assert!(
         matches!(&event, Some(Event::PushHeaders {
                 push_id: 11,
-                section: Section::Initial,
                 message,
                 ..
             }) if matches!(message.boundary(), Boundary::End)),
@@ -227,23 +223,20 @@ fn fragments_release() {
         .try_blocked(Id::ZERO)
         .expect("message fixture");
     let wire = (&block).try_frame(TYPE_HEADERS).expect("message fixture");
-    let mut conn = Connection::with_config(
-        Role::Server,
-        Config {
-            qpack: Qpack {
-                decoder: Decode {
-                    table_bytes: 256,
-                    blocked_streams: 1,
-                },
-                ..Qpack::default()
+    let mut conn = Connection::<_, _, block::Plan>::with_config(Config {
+        qpack: Qpack {
+            decoder: Decode {
+                table_bytes: 256,
+                blocked_streams: 1,
             },
-            ingress: Ingress {
-                retained_bytes: wire.len() + 1,
-                ..Ingress::default()
-            },
-            ..Config::default()
+            ..Qpack::default()
         },
-    )
+        ingress: Ingress {
+            retained_bytes: wire.len() + 1,
+            ..Ingress::default()
+        },
+        ..Config::default()
+    })
     .expect("fragmented QPACK receiver configuration must be valid");
     Receive::new(&mut conn)
         .owned(Id::new(0).expect("stream id"), wire, Boundary::More)
@@ -266,16 +259,13 @@ fn fragments_release() {
     }
     assert!(matches!(
         next_event(&mut conn).expect("released request must poll"),
-        Some(Event::Headers {
-            section: Section::Initial,
-            ..
-        })
+        Some(Event::Headers { .. })
     ));
 }
 
 #[test]
 fn peer_bounds_capacity() {
-    let mut conn = Connection::try_qpack(Role::Server).expect("message fixture");
+    let mut conn = Connection::<_, _, block::Plan>::try_qpack().expect("message fixture");
     assert!(conn.control().set_capacity(0) == Err(Error::EncoderMissing));
     conn.control()
         .open_encoder(Id::new(3).expect("stream id"))
@@ -343,16 +333,13 @@ fn peer_bounds_capacity() {
 
 #[test]
 fn capacity_change_atomic() {
-    let mut conn = Connection::with_config(
-        Role::Server,
-        Config {
-            egress: Egress {
-                write_capacity: 2,
-                ..Egress::default()
-            },
-            ..Config::default()
+    let mut conn = Connection::<_, _, block::Plan>::with_config(Config {
+        egress: Egress {
+            write_capacity: 2,
+            ..Egress::default()
         },
-    )
+        ..Config::default()
+    })
     .expect("bounded server configuration must be valid");
     conn.control()
         .open_encoder(Id::new(3).expect("stream id"))

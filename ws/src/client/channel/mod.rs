@@ -7,26 +7,23 @@ use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::app::Work;
 use dope::core::driver::schedule::ready::wake;
 use dope::core::driver::settings::errors;
-use dope::manifold::network::connection::identity;
+use dope::core::executor::task::wait::{self, Capacity};
 use dope::manifold::client::{conn, open, port};
 use dope::manifold::network::client::topology::plan;
-use dope::manifold::service::health;
 use dope::manifold::network::connection::egress;
+use dope::manifold::network::connection::identity;
+use dope::manifold::service::health;
 use dope::net::link::egress::lane::LaneCount;
-use dope::core::client;
-use dope_fiber::{wait, wait::Capacity};
 use egress::metadata::batch;
 use o3::buffer::storage;
 use wake::store;
 
 use crate::client::{Config, outbound, protocol};
 
-mod app;
 mod demand;
 mod factory;
 mod layout;
 
-pub use app::App;
 pub use demand::Demand;
 pub use factory::Factory;
 
@@ -120,7 +117,7 @@ impl<'d, ID: Identity> SharedState<'d, ID> {
     }
 
     pub(super) fn flush_wake(&self, work: Work<'_, 'd>) {
-        use dope_fiber::wait::WakeStatus;
+        use dope::core::executor::task::wait::WakeStatus;
         if self.wake_pending.get() && self.active_waiters.wake(work) == WakeStatus::Complete {
             self.wake_pending.set(false);
         }
@@ -132,22 +129,6 @@ pub struct Port<'d, ID: Identity = KeyTag<0>> {
     pub(super) egress: dope::net::link::egress::Config,
     pub(super) shared: SharedState<'d, ID>,
     pub(super) io: port::Port<'d, storage::Shared, ID>,
-}
-
-impl<'life, 'd: 'life, ID: Identity + 'life> client::Provider<'d> for &'life Port<'d, ID> {
-    type Client<'app> = crate::client::Handle<'app, 'life, 'd, Self, ID>
-    where
-        Self: 'app,
-        'd: 'app;
-
-    fn provide<'app>(context: client::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
-    where
-        Self: 'app,
-        'd: 'app,
-    {
-        let (source, bound) = context.into_parts();
-        crate::client::Handle { port: *source.get_ref(), _bound: bound }
-    }
 }
 
 impl<'d, ID: Identity> Port<'d, ID> {

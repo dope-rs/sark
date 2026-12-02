@@ -1,5 +1,7 @@
 pub mod common;
 
+use std::ops::ControlFlow;
+
 use common::{
     capacity::{RESPONSE_OK, RETAINED_BODY, Upload},
     protocol::session::Frame,
@@ -8,9 +10,9 @@ use o3::buffer::{Residency as _, hold, pool::Pool, storage::Shared};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{
-        DataOutcome,
         config::{Config, Settings},
         event::Event,
+        machine::streams::Writer,
     },
     frame::numbers::ErrorCode,
 };
@@ -36,12 +38,14 @@ fn retires_rejected_data() {
     let mut bytes = Vec::with_capacity(256);
     bytes.extend_from_slice(&RETAINED_BODY);
     let body = Shared::try_from(&mut bytes).expect("body owner");
+    let key = server.status().stream_key(id).expect("active stream");
     for _ in 0..2 {
-        let sent = server
-            .streams()
-            .try_shared(id, &body, Boundary::More)
-            .expect("retained body");
-        assert!(matches!(sent, DataOutcome::Sent(count) if count.get() == RETAINED_BODY.len()));
+        let sent = {
+            let mut retained = body.try_clone().expect("retained body");
+            Writer::try_parts(&mut server, key, &[], &mut retained, 0, Boundary::More)
+                .expect("retained body")
+        };
+        assert!(matches!(sent, ControlFlow::Continue(count) if count == RETAINED_BODY.len()));
     }
     let wire = Frame::new(id.into_u32(), &[])
         .try_padded(Boundary::More, 1)
@@ -88,15 +92,16 @@ fn releases_owner() {
         slot.try_append(&RETAINED_BODY).expect("body fits").commit();
         let body = slot.freeze().into_shared();
         let charge = hold::Charge::from_owner(body.len(), body.resident());
-        let sent = server
-            .streams()
-            .try_shared(id, &body, Boundary::More)
-            .expect("retained body");
-        assert!(matches!(sent, DataOutcome::Sent(count) if count.get() == RETAINED_BODY.len()));
+        let key = server.status().stream_key(id).expect("active stream");
+        let sent = {
+            let mut retained = body.try_clone().expect("retained body");
+            Writer::try_parts(&mut server, key, &[], &mut retained, 0, Boundary::More)
+                .expect("retained body")
+        };
+        assert!(matches!(sent, ControlFlow::Continue(count) if count == RETAINED_BODY.len()));
         drop(body);
 
         if cancel {
-            let key = server.status().stream_key(id).expect("active stream");
             server.streams().cancel(key, ErrorCode::Cancel);
         } else {
             let mut notified = 0;

@@ -1,53 +1,103 @@
-use common::hpack::Encoded;
 pub mod common;
 
-use sark_h2::hpack::decode::Decoder;
+use common::protocol::{self, session::Frame};
+use sark_core::manifold::stream::Boundary;
+use sark_h2::{
+    ServerRole,
+    conn::{Error, event::Event},
+    frame::Block,
+};
+use sark_http::field::metadata::{hpack::decode, integer::PrefixedInt};
 
 #[test]
 fn evicts_oldest() {
-    let dec = Decoder::try_new(80).expect("HPACK decoder capacity");
-    let bytes: &[u8] = &[
-        0x40, 0x03, b'a', b'a', b'a', 0x03, b'A', b'A', b'A', 0x40, 0x03, b'b', b'b', b'b', 0x03,
-        b'B', b'B', b'B',
-    ];
-    let (dec, got) = Encoded::new(bytes)
-        .try_collect(dec)
-        .expect("valid HPACK fixture");
-    assert_eq!(
-        got,
-        vec![
-            (b"aaa".to_vec(), b"AAA".to_vec()),
-            (b"bbb".to_vec(), b"BBB".to_vec()),
-        ]
+    let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+    let mut bytes = Vec::new();
+    assert!(
+        PrefixedInt::<5>::new(80)
+            .try_encode(0x20, &mut bytes)
+            .is_ok()
     );
-    assert_eq!(dec.dyn_len(), 2);
-
-    let more: &[u8] = &[0x40, 0x03, b'c', b'c', b'c', 0x03, b'C', b'C', b'C'];
-    let (dec, got) = Encoded::new(more)
-        .try_collect(dec)
-        .expect("valid HPACK fixture");
-    assert_eq!(got, vec![(b"ccc".to_vec(), b"CCC".to_vec())]);
-    assert_eq!(dec.dyn_len(), 2);
-    let (n0, _) = dec.dyn_get(0).expect("valid HPACK fixture");
-    let (n1, _) = dec.dyn_get(1).expect("valid HPACK fixture");
-    assert!(n0.is_equal(b"ccc"));
-    assert!(n1.is_equal(b"bbb"));
+    bytes.extend_from_slice(&[
+        0x82, 0x86, 0x84, 0x40, 0x03, b'a', b'a', b'a', 0x03, b'A', b'A', b'A', 0x40, 0x03, b'b',
+        b'b', b'b', 0x03, b'B', b'B', b'B',
+    ]);
+    let first = Frame::new(1, &bytes)
+        .try_headers(Boundary::End, Block::End)
+        .expect("HEADERS");
+    conn.ingress().ingest(&first).expect("first table entries");
+    assert!(matches!(
+        conn.ingress().poll_event(),
+        Some(Event::Head { .. })
+    ));
+    let next = Frame::new(
+        3,
+        &[
+            0x82, 0x86, 0x84, 0x40, 0x03, b'c', b'c', b'c', 0x03, b'C', b'C', b'C',
+        ],
+    )
+    .try_headers(Boundary::End, Block::End)
+    .expect("HEADERS");
+    conn.ingress().ingest(&next).expect("eviction");
+    assert!(matches!(
+        conn.ingress().poll_event(),
+        Some(Event::Head { .. })
+    ));
+    let retained = Frame::new(5, &[0x82, 0x86, 0x84, 0xbe, 0xbf])
+        .try_headers(Boundary::End, Block::End)
+        .expect("HEADERS");
+    conn.ingress()
+        .ingest(&retained)
+        .expect("remaining indexed fields");
+    let Some(Event::Head { head, .. }) = conn.ingress().poll_event() else {
+        panic!("head");
+    };
+    let (fields, _, _) = head.into_parts();
+    assert!(
+        fields
+            .iter()
+            .any(|field| field.name == b"ccc" && field.value == b"CCC")
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|field| field.name == b"bbb" && field.value == b"BBB")
+    );
+    let evicted = Frame::new(7, &[0x82, 0x86, 0x84, 0xc0])
+        .try_headers(Boundary::End, Block::End)
+        .expect("HEADERS");
+    assert!(matches!(
+        conn.ingress().ingest(&evicted),
+        Err(Error::Hpack(decode::Error::BadIndex))
+    ));
 }
 
 #[test]
 fn zero_update_clears() {
-    let dec = Decoder::try_new(4096).expect("HPACK decoder capacity");
-    let bytes: &[u8] = &[0x40, 0x03, b'a', b'a', b'a', 0x03, b'A', b'A', b'A'];
-    let (dec, fields) = Encoded::new(bytes)
-        .try_collect(dec)
-        .expect("indexed literal decodes");
-    assert_eq!(fields, vec![(b"aaa".to_vec(), b"AAA".to_vec())]);
-    assert_eq!(dec.dyn_len(), 1);
-    let upd: &[u8] = &[0x20];
-    let (dec, fields) = Encoded::new(upd)
-        .try_collect(dec)
-        .expect("zero table update decodes");
-    assert!(fields.is_empty());
-    assert_eq!(dec.dyn_len(), 0);
-    assert_eq!(dec.dyn_max(), 0);
+    let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+    let first = Frame::new(
+        1,
+        &[
+            0x82, 0x86, 0x84, 0x40, 0x03, b'a', b'a', b'a', 0x03, b'A', b'A', b'A',
+        ],
+    )
+    .try_headers(Boundary::End, Block::End)
+    .expect("HEADERS");
+    conn.ingress().ingest(&first).expect("indexed literal");
+    let Some(Event::Head { head, .. }) = conn.ingress().poll_event() else {
+        panic!("head");
+    };
+    let (fields, _, _) = head.into_parts();
+    assert!(
+        fields
+            .iter()
+            .any(|field| field.name == b"aaa" && field.value == b"AAA")
+    );
+    let cleared = Frame::new(3, &[0x20, 0x82, 0x86, 0x84, 0xbe])
+        .try_headers(Boundary::End, Block::End)
+        .expect("HEADERS");
+    assert!(matches!(
+        conn.ingress().ingest(&cleared),
+        Err(Error::Hpack(decode::Error::BadIndex))
+    ));
 }

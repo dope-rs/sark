@@ -1,5 +1,5 @@
-use std::marker::PhantomData;
 use o3::depot::map::direct;
+use std::marker::PhantomData;
 
 use crate::stream;
 
@@ -8,10 +8,10 @@ mod table;
 mod vacant;
 
 pub(in crate::server::task) use error::Error;
-pub(in crate::server::task) use table::Table;
+pub use table::Table;
 pub use vacant::Vacant;
 
-pub(in crate::server::task) type Index<T> = direct::Table<stream::Key, T>;
+pub type Index<T> = direct::Table<stream::Key, T>;
 
 pub struct Entry<'a, T> {
     index: direct::Occupied<'a, stream::Key, T>,
@@ -19,7 +19,9 @@ pub struct Entry<'a, T> {
 }
 
 impl<T> Entry<'_, T> {
-    pub fn task(&self) -> &T { self.index.get() }
+    pub fn task(&self) -> &T {
+        self.index.get()
+    }
 
     pub fn discard(self) {
         self.index.discard();
@@ -33,5 +35,7 @@ pub struct Removed<'a, T> {
 }
 
 impl<T> Removed<'_, T> {
-    pub fn task(&self) -> &T { &self.task }
+    pub fn task(&self) -> &T {
+        &self.task
+    }
 }

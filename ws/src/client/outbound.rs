@@ -1,12 +1,12 @@
-use std::{cell, num, pin, task};
+use std::{cell, num, task};
 
 use dope::core::driver::route::Identity;
+use dope::core::executor::task::{Context, Fiber, poll_fn};
 use dope::manifold::client::{conn, port};
 use dope::manifold::network::connection::egress;
 use dope::manifold::network::connection::egress::metadata::batch;
 use dope::runtime::random;
 use dope::runtime::random::Entropy;
-use dope_fiber::{abi, context};
 use o3::{base::cell::region, buffer::storage};
 
 use crate::{
@@ -83,13 +83,14 @@ impl<'a> Plan<'a> {
         Ok(Self {
             frames,
             batch: batch::Plan::new(
-                dope::net::link::egress::Entries::new(u32::try_from(count.get()).map_err(|cause| {
-                    client::Error::Entries {
+                dope::net::link::egress::Entries::new(u32::try_from(count.get()).map_err(
+                    |cause| client::Error::Entries {
                         actual: count.get(),
                         cause,
-                    }
-                })?),
-                dope::net::link::egress::Resident::try_from(bytes).map_err(client::Error::Retention)?,
+                    },
+                )?),
+                dope::net::link::egress::Resident::try_from(bytes)
+                    .map_err(client::Error::Retention)?,
             )?,
         })
     }
@@ -140,7 +141,7 @@ impl<'a> Plan<'a> {
                         let (frame, error) = rejected.into_parts();
                         drop(frame);
                         break 'frames Err(client::Error::Load(error));
-                    },
+                    }
                 };
                 if let Err(error) = draft.try_push(frame) {
                     break 'frames Err(client::Error::Rejected(error));
@@ -158,14 +159,14 @@ impl<'d, ID: Identity> channel::Port<'d, ID> {
         &'b self,
         opcode: u8,
         data: &'b [u8],
-    ) -> impl abi::Fiber<'d, Output = Result<(), client::Error>> + 'b
+    ) -> impl Fiber<'d, Output = Result<(), client::Error>> + 'b
     where
         'd: 'b,
     {
-        abi::poll_fn(move |mut cx: pin::Pin<&mut context::Context<'_, 'd>>| {
+        poll_fn(move |cx: &mut Context<'_, 'd>| {
             task::Poll::Ready(
                 self.try_plan(opcode, data)
-                    .and_then(|plan| self.try_commit(cx.as_mut().region_token(), plan)),
+                    .and_then(|plan| self.try_commit(cx.region_token(), plan)),
             )
         })
     }
@@ -173,14 +174,13 @@ impl<'d, ID: Identity> channel::Port<'d, ID> {
     pub(super) fn close<'b>(
         &'b self,
         close: inbound::Close<'b>,
-    ) -> impl abi::Fiber<'d, Output = Result<(), client::Error>> + 'b
+    ) -> impl Fiber<'d, Output = Result<(), client::Error>> + 'b
     where
         'd: 'b,
     {
-        abi::poll_fn(move |mut cx: pin::Pin<&mut context::Context<'_, 'd>>| {
+        poll_fn(move |cx: &mut Context<'_, 'd>| {
             task::Poll::Ready(
-                Plan::close(close)
-                    .and_then(|plan| self.try_commit(cx.as_mut().region_token(), plan)),
+                Plan::close(close).and_then(|plan| self.try_commit(cx.region_token(), plan)),
             )
         })
     }

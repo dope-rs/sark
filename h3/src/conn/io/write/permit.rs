@@ -1,7 +1,7 @@
 use dope_quic::stream::release;
 use o3::{
     buffer::hold,
-    depot::queue::{group, group::vacant},
+    depot::queue::group,
     mem,
 };
 
@@ -15,14 +15,14 @@ use crate::{
 };
 
 pub(in crate::conn) struct Permit<'a, 'd, const N: usize, T = Entry<'d>> {
-    slots: vacant::Entry<'a, output::Write<'d>, 2, N>,
+    slots: group::raw::Entry<'a, output::Write<'d>, 2, N>,
     change: budget::Change<'a>,
     entries: [(stream::Target, T); N],
 }
 
 impl<'a, 'd, const N: usize, T: Stage<'d>> Permit<'a, 'd, N, T> {
-    pub(in crate::conn) fn new<S, B>(
-        queues: &'a mut Queues<'d, S, B>,
+    pub(in crate::conn) fn new(
+        queues: &'a mut Queues<'d>,
         entries: [(stream::Target, T); N],
     ) -> Result<Self, mem::Rejected<[(stream::Target, T); N], conn::Error>> {
         let lane = budget::WriteClass::Regular.lane();
@@ -75,15 +75,13 @@ impl<'a, 'd, const N: usize, T: Stage<'d>> Permit<'a, 'd, N, T> {
             Ok(change) => change,
             Err(error) => return Err(mem::Rejected::new(entries, error)),
         };
-        let batch = match group::Batch::new(&mut queues.writes) {
-            Ok(batch) => batch,
-            Err(error) => return Err(mem::Rejected::new(entries, conn::Error::Egress(error))),
-        };
-        let slots = match batch.bind(
-            entries
-                .each_ref()
-                .map(|(target, entry)| (entry.class().lane(), target.stream_id().get())),
-        ) {
+        let slots = match group::Batch::new(&mut queues.writes).and_then(|slot| {
+            slot.bind(
+                entries
+                    .each_ref()
+                    .map(|(target, entry)| (entry.class().lane(), target.stream_id().get())),
+            )
+        }) {
             Ok(slots) => slots,
             Err(error) => return Err(mem::Rejected::new(entries, conn::Error::Egress(error))),
         };

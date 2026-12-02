@@ -11,16 +11,13 @@ use common::{
     client::topology,
     peer::Peer as _,
 };
-use dope_fiber::abi::poll_fn;
+use dope::core::executor::task::poll_fn;
 use dope_test::{
     fibers::Wait,
-    harness::{
-        observe::Trace,
-        signals::Gate,
-    },
+    harness::{observe::Trace, signals::Gate},
 };
 use o3::base::cell::local::Access;
-use sark_ws::client::{self, channel, mode};
+use sark_ws::client::{self, mode};
 
 #[test]
 fn selected_stops_redial() {
@@ -53,69 +50,74 @@ fn selected_stops_redial() {
 
     dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
         let result = (|| {
-        let events = Trace::new();
-        let closed = Gate::new();
-        let config = client::Config::new("localhost", "/")
-            .expect("configuration")
-            .message(8)
-            .outbound(8);
-        topology::Plan::new(address, config, 2, 1)
-            .enter(
-                        channel::App::<_, mode::Egress>::new(Borrowed {
-                            events: &events,
-                            closed: &closed,
-                            message: &|_| {},
-                        }),
-                        |mut app| {
-                            let handle = app.client();
-                            let mut send = handle.try_driver().expect("exclusive sender");
-                            app.drive_within(poll_fn(|cx| {
-                                send.poll_active(cx.as_ref().completion())
-                            }))
+            let events = Trace::new();
+            let closed = Gate::new();
+            let config = client::Config::new("localhost", "/")
+                .expect("configuration")
+                .message(8)
+                .outbound(8);
+            topology::Plan::new(address, config, 2, 1)
+                .enter::<_, mode::Egress, _, _>(
+                    Borrowed {
+                        events: &events,
+                        closed: &closed,
+                        message: &|_| {},
+                    },
+                    |app| {
+                        let handle = app.root_client();
+                        let mut send = handle.try_driver().expect("exclusive sender");
+                        dope_test::fibers::TEST
+                            .try_run(app, poll_fn(|cx| send.poll_active(cx.completion())))
                             .expect("opening driver")
-                            .expect("opening wake")
                             .expect("selected connection");
-                            let mut sent = 0;
-                            let mut parked = false;
-                            app.drive_within(poll_fn(|mut cx| {
-                                while sent < 3 {
-                                    let wake = cx.as_ref().completion();
-                                    let data = if sent == 2 { "selected" } else { "filler" };
-                                    match send.poll_text(
-                                        Access::new(cx.as_mut().region_token()),
-                                        data,
-                                        wake,
-                                    ) {
-                                        Poll::Pending => {
-                                            assert_eq!(sent, 2);
-                                            parked = true;
-                                            return Poll::Pending;
+                        let mut sent = 0;
+                        let mut parked = false;
+                        dope_test::fibers::TEST
+                            .try_run(
+                                app,
+                                poll_fn(|cx| {
+                                    while sent < 3 {
+                                        let wake = cx.completion();
+                                        let data = if sent == 2 { "selected" } else { "filler" };
+                                        match send.poll_text(
+                                            Access::new(cx.region_token()),
+                                            data,
+                                            wake,
+                                        ) {
+                                            Poll::Pending => {
+                                                assert_eq!(sent, 2);
+                                                parked = true;
+                                                return Poll::Pending;
+                                            }
+                                            Poll::Ready(result) => result.expect("selected send"),
                                         }
-                                        Poll::Ready(result) => result.expect("selected send"),
+                                        sent += 1;
                                     }
-                                    sent += 1;
-                                }
-                                Poll::Ready(())
-                            }))
-                            .expect("send driver")
+                                    Poll::Ready(())
+                                }),
+                            )
                             .expect("capacity wake");
-                            assert!(parked);
-                            assert_eq!(
-                                app.try_until(&closed, 1).expect("second retirement"),
-                                Wait::Reached
-                            );
-                            app.drive(handle.send_text("retained"))
-                                .expect("send driver")
-                                .expect("selected send");
-                            assert_eq!(
-                                app.try_until(&closed, 2).expect("peer completed send"),
-                                Wait::Reached
-                            );
-                        },
-                |_| {},
-            )
-            .expect("client setup");
-    })();
+                        assert!(parked);
+                        assert_eq!(
+                            dope_test::fibers::TEST
+                                .try_wait(app, &closed, 1)
+                                .expect("second retirement"),
+                            Wait::Reached
+                        );
+                        app.drive(handle.send_text("retained"))
+                            .expect("send driver")
+                            .expect("selected send");
+                        assert_eq!(
+                            dope_test::fibers::TEST
+                                .try_wait(app, &closed, 2)
+                                .expect("peer completed send"),
+                            Wait::Reached
+                        );
+                    },
+                    &mut (),
+                )
+                .expect("client setup");
+        })();
         (result, join.finish())
     })
     .expect("peer");

@@ -1,19 +1,21 @@
 use std::{num::NonZero, time::Duration};
 
-use dope::core::driver::{route::Identity, schedule::clock::{Check, Moment}};
-use dope_fiber::{
-    abi,
-    task::time::{budget, clock},
+use crate::{Error, Failure, Handle, Request, Safety, protocol, reply, timeout};
+use dope::core::driver::{
+    route::Identity,
+    schedule::clock::{Check, Moment},
 };
-use crate::{Error, Failure, Handle, Request, Safety, reply};
+use dope::core::executor::task::{
+    Fiber,
+    time::{budget, clock},
+};
 use sark_http::method::Method;
 
 use crate::{
     exchange::{
-        Retry,
-        dispatch::Backend,
+        dispatch::{Backend, Dispatch},
         request::{Admitted, Headers},
-        response::decode,
+        response::{decode, phases},
     },
     process,
 };
@@ -75,7 +77,7 @@ impl<'call, B> Call<'call, B> {
 
     pub(crate) fn scoped<'app, 'd, const FOLLOW: bool>(
         self,
-    ) -> impl abi::Fiber<'d, Output = super::Result<reply::Scoped<'app, 'd>, B::Cause, B::Mailbox>> + 'call
+    ) -> impl Fiber<'d, Output = super::Result<reply::Scoped<'app, 'd>, B::Cause, B::Mailbox>> + 'call
     where
         'd: 'app + 'call,
         'app: 'call,
@@ -88,7 +90,7 @@ impl<'call, B> Call<'call, B> {
         self,
         mut observe: O,
         complete: F,
-    ) -> impl abi::Fiber<'d, Output = super::Result<T, B::Cause, B::Mailbox>> + 'call
+    ) -> impl Fiber<'d, Output = super::Result<T, B::Cause, B::Mailbox>> + 'call
     where
         'd: 'app + 'call,
         'app: 'call,
@@ -107,9 +109,88 @@ impl<'call, B> Call<'call, B> {
             let (backend, mut budget, headers, mut request) =
                 self.prepare(clock::Clock::now().await, follows)?;
             loop {
-                let (response, attempt) = Retry::new(backend, &request, headers)
-                    .response(&mut budget, &mut observe)
-                    .await?;
+                let response;
+                let attempt;
+                {
+                    let mut retries;
+                    let mut scope;
+                    {
+                        let now = clock::Clock::now().await;
+                        retries = protocol::retry::State::new(
+                            backend.requests().retry(),
+                            request.method(),
+                        )
+                        .with_prior(request.safety());
+                        let limit = backend.requests().dispatch();
+                        scope = budget.scope(now, limit);
+                    }
+                    loop {
+                        let dispatched = {
+                            let check = scope.checkpoint();
+                            scope
+                                .timeout(Dispatch::new(backend, &request, headers, check))
+                                .await
+                        };
+                        drop(scope);
+                        let result = match dispatched {
+                            Ok(dispatched) => dispatched,
+                            Err(elapsed) => {
+                                return Err(retries.finish(Failure::new(
+                                    Error::Timeout(timeout::Phase::Dispatch.expire(elapsed)),
+                                    Safety::BeforeSubmit,
+                                )));
+                            }
+                        };
+                        let failure = match result {
+                            Err(rejected) => Failure::new(rejected, Safety::BeforeSubmit),
+                            Ok(stream) => {
+                                let collected =
+                                    phases::Head::new(stream, backend.segments());
+                                match budget.timeout_for(backend.requests().head_timeout(), collected).await {
+                                    Ok(Ok((stream, assembly))) => {
+                                        match budget.timeout(phases::Body::new(stream, assembly)).await {
+                                            Ok(Ok(received)) => {
+                                                response = received;
+                                                attempt = retries.attempt();
+                                                break;
+                                            }
+                                            Ok(Err(failure)) => failure.widen(),
+                                            Err(elapsed) => {
+                                                return Err(retries.finish(Failure::new(
+                                                    Error::Timeout(timeout::Phase::Body.expire(elapsed)),
+                                                    Safety::PossiblyCommitted,
+                                                )));
+                                            }
+                                        }
+                                    }
+                                    Ok(Err(failure)) => failure.widen(),
+                                    Err(elapsed) => Failure::new(
+                                        Error::Timeout(timeout::Phase::Head.expire(elapsed)),
+                                        Safety::PossiblyCommitted,
+                                    ),
+                                }
+                            }
+                        };
+                        let failure = retries.finish(failure);
+                        let backoff = match retries.retry_after(&failure) {
+                            Ok(backoff) => backoff,
+                            Err(_) => return Err(failure),
+                        };
+                        observe(&failure);
+                        drop(failure);
+                        if let Err(elapsed) = budget.sleep(backoff.delay()).await {
+                            return Err(backoff.finish(Failure::new(
+                                Error::Timeout(timeout::Phase::Backoff.expire(elapsed)),
+                                Safety::BeforeSubmit,
+                            )));
+                        }
+                        retries = backoff.start();
+                        scope = {
+                            let limit = backend.requests().dispatch();
+                            budget.scope(clock::Clock::now().await, limit)
+                        };
+                    }
+                }
                 if FOLLOW
                     && let Some(next) = request
                         .response(response.status(), response.headers.as_bytes())
@@ -137,45 +218,9 @@ impl<'call, B> Call<'call, B> {
         })
     }
 
-    pub(crate) fn retained<'app, 'd>(
-        self,
-    ) -> impl abi::Fiber<'d, Output = super::Result<reply::Retained, B::Cause, B::Mailbox>> + 'call
-    where
-        'd: 'app + 'call,
-        'app: 'call,
-        B: Backend<'app, 'd> + 'call,
-    {
-        self.collected::<true, false, _, _, _>(
-            |_| {},
-            |response, _, attempt| {
-                response.try_retain().map_err(|cause| {
-                    Failure::new(Error::Detach(cause), Safety::PossiblyCommitted).attempted(attempt)
-                })
-            },
-        )
-    }
-
-    pub(crate) fn contiguous<'app, 'd>(
-        self,
-    ) -> impl abi::Fiber<'d, Output = super::Result<reply::Contiguous, B::Cause, B::Mailbox>> + 'call
-    where
-        'd: 'app + 'call,
-        'app: 'call,
-        B: Backend<'app, 'd> + 'call,
-    {
-        self.collected::<true, false, _, _, _>(
-            |_| {},
-            |response, _, attempt| {
-                response.try_flatten().map_err(|cause| {
-                    Failure::new(Error::Detach(cause), Safety::PossiblyCommitted).attempted(attempt)
-                })
-            },
-        )
-    }
-
     pub(crate) fn stream<'app, 'd>(
         self,
-    ) -> impl abi::Fiber<'d, Output = super::Result<B::Stream, B::Cause, B::Mailbox>> + 'call
+    ) -> impl Fiber<'d, Output = super::Result<B::Stream, B::Cause, B::Mailbox>> + 'call
     where
         'd: 'app + 'call,
         'app: 'call,
@@ -184,9 +229,59 @@ impl<'call, B> Call<'call, B> {
         dope_fiber::fiber!('d => async move {
             let (backend, mut budget, headers, request) =
                 self.prepare(clock::Clock::now().await, 0)?;
-            Retry::new(backend, &request, headers)
-                .stream(&mut budget)
-                .await
+            let mut retries = protocol::retry::State::new(
+                backend.requests().retry(),
+                request.method(),
+            )
+            .with_prior(request.safety());
+            let mut scope = {
+                let limit = backend.requests().dispatch();
+                budget.scope(clock::Clock::now().await, limit)
+            };
+            loop {
+                let dispatched = {
+                    let check = scope.checkpoint();
+                    scope
+                        .timeout(Dispatch::new(backend, &request, headers, check))
+                        .await
+                };
+                drop(scope);
+                let result = match dispatched {
+                    Ok(dispatched) => dispatched,
+                    Err(elapsed) => {
+                        return Err(retries.finish(Failure::new(
+                            Error::Timeout(timeout::Phase::Dispatch.expire(elapsed)),
+                            Safety::BeforeSubmit,
+                        )));
+                    }
+                };
+                match result {
+                    Ok(mut stream) => {
+                        phases::Events::attempted(&mut stream, retries.attempt());
+                        return Ok(stream);
+                    }
+                    Err(rejected) => {
+                        let failure =
+                            Failure::new(rejected, Safety::BeforeSubmit);
+                        let backoff = match retries.retry_after(&failure) {
+                            Ok(backoff) => backoff,
+                            Err(retries) => return Err(retries.finish(failure)),
+                        };
+                        drop(failure);
+                        if let Err(elapsed) = budget.sleep(backoff.delay()).await {
+                            return Err(backoff.finish(Failure::new(
+                                Error::Timeout(timeout::Phase::Backoff.expire(elapsed)),
+                                Safety::BeforeSubmit,
+                            )));
+                        }
+                        retries = backoff.start();
+                        scope = {
+                            let limit = backend.requests().dispatch();
+                            budget.scope(clock::Clock::now().await, limit)
+                        };
+                    }
+                }
+            }
         })
     }
 }
@@ -204,10 +299,14 @@ where
         body: &'r [u8],
         observe: O,
         process: F,
-    ) -> impl abi::Fiber<'d, Output = Result<Result<T, E>, Self::Error>> + 'r
+    ) -> impl Fiber<'d, Output = Result<Result<T, E>, Self::Error>> + 'r
     where
         O: FnMut(&Self::Error) + 'r,
-        F: FnOnce(reply::Scoped<'app, 'd>, Check<'d, budget::Elapsed>, NonZero<u8>) -> Result<T, process::Error<E>>
+        F: FnOnce(
+                reply::Scoped<'app, 'd>,
+                Check<'d, budget::Elapsed>,
+                NonZero<u8>,
+            ) -> Result<T, process::Error<E>>
             + 'r,
         T: 'r,
         E: 'r,

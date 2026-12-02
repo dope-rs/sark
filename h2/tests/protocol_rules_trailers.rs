@@ -1,10 +1,9 @@
 use common::{
     hpack::Fields,
     protocol::{
-        self,
-        Session,
-        rules::{Request, Settings, Wire},
-        session::{self, Frame},
+        self, Session,
+        rules::{Request, Settings},
+        session::{self, Frame, Wire},
     },
 };
 use sark_h2::{
@@ -15,7 +14,7 @@ use sark_h2::{
 };
 pub mod common;
 
-use sark_core::manifold::stream::{Boundary, Section};
+use sark_core::manifold::stream::Boundary;
 use sark_h2::{frame, frame::numbers::ErrorCode};
 use sark_http::field::metadata::{map::record::Entry, section::rules};
 
@@ -43,7 +42,7 @@ fn accepts_trailers() {
             .expect("request admission");
         assert!(matches!(
             conn.ingress().poll_event(),
-            Some(Event::Headers { .. })
+            Some(Event::Head { .. })
         ));
         conn.ingress()
             .ingest(
@@ -70,9 +69,8 @@ fn accepts_trailers() {
         if len == 991 {
             assert!(matches!(
                 event,
-                Some(Event::Headers {
+                Some(Event::Trailers {
                     head,
-                    section: Section::Trailing,
                     boundary: Boundary::End,
                     ..
                 }) if head.fields().get(b"x") == Some(value.as_slice())
@@ -90,7 +88,7 @@ fn accepts_trailers() {
                     error: ErrorCode::ProtocolError,
                     validation: Some(rejected),
                     ..
-                }) if rejected.admit == sark_h2::hpack::decode::limit::Admission::Exceeded
+                }) if rejected.admit == sark_http::field::metadata::hpack::decode::limit::Admission::Exceeded
             ));
         }
     }
@@ -98,59 +96,65 @@ fn accepts_trailers() {
 
 #[test]
 fn rejects_pseudo_trailer() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
-    let initial = Frame::new(
-        1,
-        &Request::new(&[]).try_encode().expect("protocol fixture"),
-    )
-    .try_headers(Boundary::More, frame::Block::End)
-    .expect("protocol wire fixture");
-    conn.ingress()
-        .ingest(&initial)
-        .expect("initial request HEADERS frame fits ingress");
-    assert!(matches!(
-        conn.ingress().poll_event(),
-        Some(Event::Headers { .. })
-    ));
-    conn.ingress()
-        .ingest(
-            &session::Frame::new(1, b"x")
-                .try_data(Boundary::More)
-                .expect("protocol wire fixture"),
+    for field in [
+        Entry::new(b":method", b"GET"),
+        Entry::new(b"te", b"trailers"),
+        Entry::new(b"content-length", b"0"),
+    ] {
+        let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+        let initial = Frame::new(
+            1,
+            &Request::new(&[]).try_encode().expect("protocol fixture"),
         )
-        .expect("request DATA frame fits ingress");
-    assert!(matches!(
-        conn.ingress().poll_event(),
-        Some(Event::Data { .. })
-    ));
-    conn.transfer().drain(usize::MAX);
-
-    let block = Fields::new(&[Entry::new(b":method", b"GET")])
-        .try_encode()
-        .expect("protocol fixture");
-    let trailing = Frame::new(1, &block)
-        .try_headers(Boundary::End, frame::Block::End)
+        .try_headers(Boundary::More, frame::Block::End)
         .expect("protocol wire fixture");
-    conn.ingress()
-        .ingest(&trailing)
-        .expect("pseudo trailer HEADERS frame fits ingress");
-    assert!(matches!(
-        conn.ingress().poll_event(),
-        Some(Event::StreamReset {
-            stream_id, error: ErrorCode::ProtocolError, ..
-        }) if stream_id == Id::new(1).expect("fixture domain")
-    ));
-    let rst = Wire::new(conn.output().first())
-        .try_reset()
-        .expect("protocol wire fixture")
-        .expect("RST_STREAM emitted");
-    assert!(
-        (rst)
-            == (
-                Id::new(1).expect("fixture domain"),
-                ErrorCode::ProtocolError
+        conn.ingress()
+            .ingest(&initial)
+            .expect("initial request HEADERS frame fits ingress");
+        assert!(matches!(
+            conn.ingress().poll_event(),
+            Some(Event::Head { .. })
+        ));
+        conn.ingress()
+            .ingest(
+                &session::Frame::new(1, b"x")
+                    .try_data(Boundary::More)
+                    .expect("protocol wire fixture"),
             )
-    );
+            .expect("request DATA frame fits ingress");
+        assert!(matches!(
+            conn.ingress().poll_event(),
+            Some(Event::Data { .. })
+        ));
+        conn.transfer().drain(usize::MAX);
+
+        let block = Fields::new(&[field])
+            .try_encode()
+            .expect("protocol fixture");
+        let trailing = Frame::new(1, &block)
+            .try_headers(Boundary::End, frame::Block::End)
+            .expect("protocol wire fixture");
+        conn.ingress()
+            .ingest(&trailing)
+            .expect("pseudo trailer HEADERS frame fits ingress");
+        assert!(matches!(
+            conn.ingress().poll_event(),
+            Some(Event::StreamReset {
+                stream_id, error: ErrorCode::ProtocolError, ..
+            }) if stream_id == Id::new(1).expect("fixture domain")
+        ));
+        let rst = Wire::new(conn.output().first())
+            .try_reset()
+            .expect("protocol wire fixture")
+            .expect("RST_STREAM emitted");
+        assert!(
+            (rst)
+                == (
+                    Id::new(1).expect("fixture domain"),
+                    ErrorCode::ProtocolError
+                )
+        );
+    }
 }
 
 #[test]

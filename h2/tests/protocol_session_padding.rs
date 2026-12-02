@@ -60,7 +60,7 @@ fn padding_debits_wire() {
             boundary: Boundary::End,
             ..
         })
-            if data.segments().flat_map(|part| part.as_ref().iter()).eq(b"x".iter())));
+            if data.chunks().flatten().eq(b"x".iter())));
     assert_eq!(conn.status().recv_window().value(), conn_old - 4);
     assert_eq!(
         conn.status()

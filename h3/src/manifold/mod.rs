@@ -12,7 +12,7 @@ use dope_quic::{
     stream::Recv,
     wire::stream::Id,
 };
-use sark_http::field::metadata::section::{self, rules, state::Selected};
+use sark_http::field::metadata::section::rules;
 
 use crate::{conn::event, frame};
 
@@ -61,12 +61,11 @@ pub enum Credit {
     },
 }
 
-fn close_connection_scoped<'d, const ID: u8, B: Recv, const RECONCILE: bool>(
-    quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
+fn close_connection_scoped<'d, const ID: u8, B: Recv>(
+    quic: &mut scope::Access<'_, 'd, ID, B>,
     code: frame::ErrorCode,
 ) {
-    quic.lifecycle()
-        .close(errors::Code::from_u16(code.wire_code()), Vec::new());
+    quic.close(errors::Code::from_u16(code.wire_code()), Vec::new());
 }
 
 fn resident_token(key: Option<Key>) -> Result<Option<event::Token>, crate::conn::Error> {
@@ -129,18 +128,6 @@ pub(in crate::manifold) struct BoundNote<'conn> {
     handle: Option<Handle<'conn>>,
 }
 
-pub(in crate::manifold) struct Delivery<'conn, 'd, P: section::Policy> {
-    event: event::Event<'d, Selected<P>, P::Block, Id, std::convert::Infallible>,
-    resident: Resident<'conn>,
-}
-
-enum Resident<'conn> {
-    None,
-    Active { handle: Handle<'conn>, slot: u32 },
-    Unbound(Handle<'conn>),
-    Ending(Handle<'conn>),
-}
-
 impl<'conn> Notification<'conn> {
     pub fn resident(event: stream::BoundEvent<'conn>) -> Self {
         Self {
@@ -157,24 +144,22 @@ impl<'conn> Notification<'conn> {
     pub(in crate::manifold) fn bind<
         'd,
         P: rules::Policy,
+        H: sark_http::field::metadata::block::Initial,
         const ID: u8,
         B: Recv,
-        const RECONCILE: bool,
     >(
         self,
-        session: &mut Session<'d, P>,
-        quic: &mut scope::Access<'conn, 'd, ID, B, RECONCILE>,
+        session: &mut Session<'d, P, H>,
+        quic: &mut scope::Access<'conn, 'd, ID, B>,
     ) -> Result<BoundNote<'conn>, Error> {
         let owner = session.bind_scope(quic)?.owner();
         let handle = match (self.key, self.event) {
             (Some(key), event) => event
                 .stream_id()
-                .map(|id| quic.streams().resident().bind(owner, Local::new(id, key)))
+                .map(|id| quic.bind_resident(owner, Local::new(id, key)))
                 .transpose()?,
             (None, event) => {
-                let handle = event
-                    .stream_id()
-                    .and_then(|id| quic.streams().resident().handle(id));
+                let handle = event.stream_id().and_then(|id| quic.resident_handle(id));
                 if handle.is_none() && matches!(event, Event::Readable { .. }) {
                     return Err(stream::Error::InvalidStream.into());
                 }
@@ -261,16 +246,6 @@ impl<'scope> Binding<'scope> {
 }
 
 const _: () = assert!(mem::size_of::<Notification<'static>>() == 4 * mem::size_of::<u64>());
-const _: () = assert!(
-    mem::size_of::<Delivery<'static, 'static, rules::RetainRaw>>()
-        == mem::size_of::<
-            event::Event<
-                'static,
-                Selected<rules::RetainRaw>,
-                <rules::RetainRaw as section::Policy>::Block,
-            >,
-        >() + mem::size_of::<Resident<'static>>()
-);
 const _: () = assert!(mem::size_of::<Binding<'static>>() == mem::size_of::<Origin>());
 const _: () = assert!(
     mem::size_of::<Session<'static>>()

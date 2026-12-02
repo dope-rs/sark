@@ -6,7 +6,7 @@ use dope_quic::{
     conn,
     conn::{
         id,
-        stream::{access::bindings, resident::Handle},
+        stream::resident::{self, Handle},
     },
     runtime::mux,
     stream,
@@ -38,12 +38,11 @@ pub(in crate::manifold::server) fn accept<
     E,
     const ID: u8,
     B,
-    const RECONCILE: bool,
 >(
     state: &mut server::Session<'d, R, ID, L, E, O::Retention>,
     mut app: pin::Pin<&mut R>,
     life: &mut O,
-    conn: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
+    conn: &mut scope::Access<'scope, 'd, ID, B>,
     handle: id::Handle<id::Driver<'d>, ID>,
     note: manifold::Notification<'scope>,
     now: clock::Moment<'d>,
@@ -59,7 +58,7 @@ where
 {
     if schedule::Status::new(state.h3.h3()).has_work() {
         Item::new(state, app.as_mut(), life, conn, handle, now).step();
-        return if conn.view().lifecycle().is_closing() {
+        return if conn.view().is_closing() {
             mux::Disposition::Accept
         } else {
             mux::Disposition::Defer
@@ -80,7 +79,7 @@ where
         .is_some_and(|stream| schedule::Status::new(state.h3.h3()).rejected(stream));
     let ident = local.map(Handle::local).and_then(requests::Identity::new);
     let slot = match local {
-        Some(local) => match conn.streams().binding().try_slot(local) {
+        Some(local) => match conn.try_slot(local) {
             Ok(slot) => slot,
             Err(stale) => {
                 life.diagnostic(&stale);
@@ -108,7 +107,7 @@ where
             );
             return mux::Disposition::Accept;
         }
-        let held = match state.requests.reserve_head(ident) {
+        let held = match state.requests.entries.reserve(ident) {
             Ok(held) => held,
             Err(error) => {
                 life.diagnostic(&error);
@@ -117,8 +116,8 @@ where
             }
         };
         let id = held.id();
-        match conn.streams().binding().try_bind(local, id.slot()) {
-            Ok(bindings::Bind::Added | bindings::Bind::Present) => {}
+        match conn.try_bind(local, id.slot()) {
+            Ok(resident::Bind::Added | resident::Bind::Present) => {}
             Err(fault) => {
                 life.diagnostic(&fault);
                 held.discard();
@@ -131,7 +130,7 @@ where
             handle,
             id.stream_id(),
         )));
-        if FLUSH && let Err(error) = conn.streams().binding().try_prepare(local) {
+        if FLUSH && let Err(error) = conn.try_prepare(local) {
             life.diagnostic(&error);
             let error: manifold::Error = error.into();
             manifold::close_connection_scoped(conn, error.code());
@@ -166,7 +165,7 @@ where
         state.account(report);
     }
     Item::new(state, app.as_mut(), life, conn, handle, now).step();
-    if conn.view().lifecycle().is_closing() {
+    if conn.view().is_closing() {
         return mux::Disposition::Accept;
     }
     if FLUSH {

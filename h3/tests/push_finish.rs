@@ -1,4 +1,5 @@
 use sark_http::field::literal;
+use sark_http::field::metadata::block;
 
 use crate::common::{
     conn::{build::Fields as _, next_event},
@@ -26,7 +27,8 @@ use sark_h3::{
 
 #[test]
 fn push_fin_after_headers() {
-    let mut conn = Connection::with_push::<Authority>(Role::Client).expect("connection");
+    let mut conn =
+        Connection::<_, _, block::Response>::with_push::<Authority>().expect("connection");
     conn.allow_push(Role::Client, 0).expect("push grant");
     Send::new(&mut conn)
         .headers(Id::ZERO, Authority, Boundary::End)

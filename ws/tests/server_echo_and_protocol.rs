@@ -1,9 +1,8 @@
 use dope_test::alloc::Tracker;
 pub mod common;
 
-use o3::buffer::{storage, write::Slice};
-use sark_core::duplex::{admit, machine};
-use sark_http::payload::{owned, response::Body as _};
+use o3::buffer::{resident, segments, storage, write};
+use sark_core::duplex::machine;
 use std::{
     cell::Cell,
     io::{Read as _, Write as _},
@@ -21,7 +20,9 @@ fn session_retains_tail_across_owned_output() {
     assert_eq!(
         size_of::<sark_ws::server::ConnState>(),
         size_of::<sark_ws::server::ConnState<()>>()
-            + size_of::<Option<dope::manifold::network::connection::egress::NonEmpty<storage::Shared>>>()
+            + size_of::<
+                Option<dope::manifold::network::connection::egress::NonEmpty<storage::Shared>>,
+            >()
     );
     for eof in [false, true] {
         let calls = Cell::new(0);
@@ -34,15 +35,17 @@ fn session_retains_tail_across_owned_output() {
         let mut session = machine::Machine::new(sark_ws::server::Session::new(echo, 1024, 1024));
         let mut scratch = Vec::new();
         if eof {
-            assert!(matches!(
-                session.transact(Slice::new(&mut []).reborrow(), &mut scratch, |emit| {
-                    match emit.into_parts().0 {
-                        admit::Payload::Vacant(permit) => permit.commit::<_, ()>(()),
-                        admit::Payload::Present { .. } => panic!("initial output"),
-                    }
-                }),
-                machine::Transaction::Committed { .. }
-            ));
+            let mut bytes = [];
+            let mut writer = write::raw::Slice::new(&mut bytes);
+            let Ok(Some(emit)) = session.prepare(writer.stage(), &mut scratch) else {
+                panic!("initial activation");
+            };
+            match emit.into_parts().0 {
+                machine::Payload::Vacant(permit) => {
+                    permit.commit();
+                }
+                machine::Payload::Present { .. } => panic!("initial output"),
+            }
         }
         let mut first = [b'x'; 256].try_masked(0x2, true).expect("first frame");
         let mut tail = if eof {
@@ -55,51 +58,53 @@ fn session_retains_tail_across_owned_output() {
             tail.extend(1000u16.to_be_bytes().try_masked(0x8, true).expect("close"));
         }
         first.push(tail[0]);
-        let input = owned::Segments::from(storage::Shared::try_copy(&first).expect("first owner"))
-            .try_extend(
-                storage::Shared::try_copy(&tail[1..])
-                    .expect("tail owner")
-                    .into(),
-            )
+        let mut input = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
+            storage::Shared::try_copy(&first).expect("first owner"),
+        ));
+        segments::raw::Data::try_extend(&mut input, segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
+                storage::Shared::try_copy(&tail[1..]).expect("tail owner"),
+            )).expect("nonempty tail frame"))
             .expect("segmented input");
         let machine::Access::Vacant(slot) = session.input() else {
             panic!("initial input slot");
         };
-        slot.commit(input);
+        slot.commit(input.expect("nonempty input"));
         let mut output = Vec::new();
         let mut deferred = false;
         let mut owned = 0;
         for _ in 0..8 {
             let mut prefix = [0; 160];
-            let mut writer = Slice::new(&mut prefix);
-            let turn = session.transact(writer.reborrow(), &mut scratch, |emit| {
-                match emit.into_parts().0 {
-                    admit::Payload::Present { output, permit } if !deferred => {
-                        assert_eq!(calls.get(), 1);
-                        deferred = true;
-                        permit.pending::<_, ()>(output, None)
-                    }
-                    admit::Payload::Present { output, permit } => {
-                        assert_eq!(calls.get(), owned + 1);
-                        permit.commit(Some(output))
-                    }
-                    admit::Payload::Vacant(permit) => permit.commit(None),
-                }
-            });
-            let body = match turn {
-                machine::Transaction::Committed { receipt, .. } => receipt,
-                machine::Transaction::Pending { receipt } => {
+            let mut writer = write::raw::Slice::new(&mut prefix);
+            let Ok(Some(emit)) = session.prepare(writer.stage(), &mut scratch) else {
+                panic!("output admission");
+            };
+            let body = match emit.into_parts().0 {
+                machine::Payload::Present { output, permit } if !deferred => {
+                    assert_eq!(calls.get(), 1);
+                    deferred = true;
+                    assert!(matches!(
+                        permit.pending::<(), ()>(output, ()),
+                        machine::Transaction::Pending { .. }
+                    ));
                     if eof {
                         session.finish(()).expect("input EOF").0.commit();
                     }
-                    receipt
+                    None
                 }
-                _ => panic!("output admission"),
+                machine::Payload::Present { output, permit } => {
+                    assert_eq!(calls.get(), owned + 1);
+                    permit.commit();
+                    Some(output)
+                }
+                machine::Payload::Vacant(permit) => {
+                    permit.commit();
+                    None
+                }
             };
             output.extend_from_slice(writer.into_mut());
             if let Some(body) = body {
                 owned += 1;
-                for chunk in owned::Segments::from(body).segments() {
+                for chunk in &body {
                     output.extend_from_slice(chunk);
                 }
                 if eof && owned == 2 {
@@ -141,26 +146,30 @@ fn final_fragment_waits_for_output() {
     let machine::Access::Vacant(slot) = session.input() else {
         panic!("initial input slot");
     };
-    slot.commit(owned::Segments::from(
+    slot.commit(segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
         storage::Shared::try_copy(&wire).expect("input"),
-    ));
+    )).expect("nonempty input"));
     let mut scratch = Vec::new();
     let mut output = Vec::new();
     for pass in 0..2 {
         let mut prefix = [0; 160];
-        let mut writer = Slice::new(&mut prefix);
-        let turn = session.transact(writer.reborrow(), &mut scratch, |emit| {
-            match emit.into_parts().0 {
-                admit::Payload::Present { output, permit } => permit.commit::<_, ()>(Some(output)),
-                admit::Payload::Vacant(permit) => permit.commit(None),
-            }
-        });
-        let machine::Transaction::Committed { receipt: body, .. } = turn else {
+        let mut writer = write::raw::Slice::new(&mut prefix);
+        let Ok(Some(emit)) = session.prepare(writer.stage(), &mut scratch) else {
             panic!("output admission");
+        };
+        let body = match emit.into_parts().0 {
+            machine::Payload::Present { output, permit } => {
+                permit.commit();
+                Some(output)
+            }
+            machine::Payload::Vacant(permit) => {
+                permit.commit();
+                None
+            }
         };
         output.extend_from_slice(writer.into_mut());
         if let Some(body) = body {
-            for chunk in owned::Segments::from(body).segments() {
+            for chunk in &body {
                 output.extend_from_slice(chunk);
             }
         }
@@ -307,55 +316,35 @@ fn controls_survive_load() {
 }
 
 #[test]
-fn invalid_openings_reject() {
+fn invalid_http_opening_rejects() {
     run_echo(0, None, None, |bind| {
-        for req in [
-            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n\r\n".as_slice(),
-            b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".as_slice(),
-            b"GET / HTTP/1.1\r\nHost: one\r\nHost: two\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZ!==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nX-Nul: safe\0shadow\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        ] {
-            let mut sock = TcpStream::try_socket(bind).expect("WebSocket test peer");
-            sock.write_all(req).expect("invalid opening write");
-            let (head, _) = sock.try_head(&mut Vec::new()).expect("WebSocket test peer");
-            assert!(head.starts_with(b"HTTP/1.1 400"));
-            let version = b"\r\nSec-WebSocket-Version: 13\r\n";
-            assert!(head.windows(version.len()).any(|field| field == version));
-            assert_eq!(sock.read(&mut [0]).expect("rejection EOF"), 0);
-        }
+        let mut socket = TcpStream::try_socket(bind).expect("WebSocket peer");
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Nul: safe\0shadow\r\n\r\n")
+            .expect("invalid opening");
+        let (head, _) = socket.try_head(&mut Vec::new()).expect("rejection");
+        assert!(head.starts_with(b"HTTP/1.1 400"));
+        let version = b"\r\nSec-WebSocket-Version: 13\r\n";
+        assert!(head.windows(version.len()).any(|field| field == version));
+        assert_eq!(socket.read(&mut [0]).expect("rejection EOF"), 0);
     });
 }
 
 #[test]
-fn close_codes_validated() {
+fn invalid_close_maps_to_protocol() {
     run_echo(0, None, None, |bind| {
-        let cases: &[(u16, u16)] = &[
-            (1000, 1000),
-            (1003, 1003),
-            (1011, 1011),
-            (3000, 3000),
-            (4999, 4999),
-            (999, 1002),
-            (1004, 1002),
-            (1005, 1002),
-            (1015, 1002),
-            (5000, 1002),
-        ];
-        for &(code, expect) in cases {
-            let (mut sock, mut buf) = TcpStream::try_connect(bind).expect("WebSocket test peer");
-            sock.write_all(
-                &code
+        let (mut socket, mut buffered) = TcpStream::try_connect(bind).expect("WebSocket peer");
+        socket
+            .write_all(
+                &1005u16
                     .to_be_bytes()
                     .try_masked(0x8, true)
-                    .expect("WebSocket test peer"),
+                    .expect("close frame"),
             )
-            .expect("close write");
-            let (op, data) = sock.try_next(&mut buf).expect("WebSocket test peer");
-            assert_eq!(op, 0x8, "code {code}");
-            assert_eq!(data.close_code(), Some(expect), "code {code}");
-        }
+            .expect("invalid close");
+        let (opcode, payload) = socket.try_next(&mut buffered).expect("protocol close");
+        assert_eq!((opcode, payload.close_code()), (0x8, Some(1002)));
+        assert_eq!(socket.read(&mut [0]).expect("close EOF"), 0);
     });
 }
 

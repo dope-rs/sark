@@ -1,26 +1,44 @@
+use o3::buffer::segments;
+use sark_core::manifold::{Invoke, Route};
+use sark_http::payload::response::dispatch;
+use std::convert::Infallible;
+
 use std::cell::Cell;
 
 use o3::buffer::resident::bound;
-use sark_h2::server::service::{Handler, Request};
+use sark_h2::server::service::Request;
 use sark_http::payload::response::{Fixed, status::Code};
 
 pub const BODY_LEN: usize = 64 << 10;
 
 pub struct Oversized<'a, const LIMIT: usize>(pub &'a Cell<usize>);
 
-impl<const LIMIT: usize> Handler for Oversized<'_, LIMIT> {
-    type Egress<'d> = bound::AtMost<LIMIT>;
-    type Output<'req, 'd>
+impl<const LIMIT: usize> Route<Self> for Oversized<'_, LIMIT> {
+    type Request = Request<'static>;
+    type Kind = dispatch::Sync;
+    type Stream<'d> = dispatch::Never;
+    type Bound<'d> = bound::Unbounded;
+}
+
+impl<'d, 'value, const LIMIT: usize>
+    Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
+    for Oversized<'_, LIMIT>
+{
+    type Response<'req>
         = Fixed<(), Vec<u8>>
     where
-        Self: 'req,
-        'd: 'req;
+        'd: 'req,
+        Self: 'req;
 
-    fn handle<'req, 'd>(&'req self, _: Request<'req, 'd>) -> Self::Output<'req, 'd>
+    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+        _: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+        state: &'state Self,
+    ) -> Self::Response<'req>
     where
+        'state: 'req,
         'd: 'req,
     {
-        self.0.set(self.0.get() + 1);
+        state.0.set(state.0.get() + 1);
         Fixed::new(Code::OK, (), vec![b'x'; BODY_LEN])
     }
 }

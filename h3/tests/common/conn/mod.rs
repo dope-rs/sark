@@ -1,4 +1,5 @@
 use sark_http::field::literal;
+use sark_http::field::metadata::block;
 pub mod bridge;
 pub mod build;
 pub mod native;
@@ -8,7 +9,7 @@ use dope_quic::wire::stream::Id;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::conn::{
     self,
-    event::{Event, Role, Token},
+    event::{Event, Token},
     io::{Receive, Send, Step},
     options::{self, Config, Protocol},
 };
@@ -20,9 +21,9 @@ use sark_http::field::metadata::{
 use crate::common::{conn::payload::Write as _, field::entry, message::capacity::Capacity as _};
 
 /// Exhaustive event adapter for deterministic tests.
-pub fn next_event<'d, P: rules::Policy, A: rules::Push>(
-    conn: &mut conn::Connection<'d, P, A>,
-) -> Result<Option<Event<'d, Selected<P>, P::Block, Token>>, conn::Error> {
+pub fn next_event<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
+    conn: &mut conn::Connection<'d, P, A, H>,
+) -> Result<Option<Event<'d, Selected<P>, P::Block, Token, Id, H>>, conn::Error> {
     loop {
         match conn.events().poll_token()? {
             Step::Item(event) => return Ok(Some(event)),
@@ -34,38 +35,40 @@ pub fn next_event<'d, P: rules::Policy, A: rules::Push>(
 
 pub trait Connection: Sized {
     fn try_limited() -> Result<Self, options::Error>;
-    fn try_qpack(role: Role) -> Result<Self, options::Error>;
+    fn try_qpack() -> Result<Self, options::Error>;
     fn try_validate(connect: Connect) -> Result<Self, options::Error>;
     fn try_bounded() -> Result<Self, options::Error>;
 }
 
-impl<'d> Connection for conn::Connection<'d> {
+impl<'d, H: block::Initial> Connection
+    for conn::Connection<'d, rules::RetainRaw, rules::RejectPush, H>
+{
     fn try_limited() -> Result<Self, options::Error> {
         let mut config = Config::qpack();
         config.egress.wire_bytes = 2;
-        Self::with_config(Role::Server, config)
+        Self::with_config(config)
     }
-    fn try_qpack(role: Role) -> Result<Self, options::Error> {
-        Self::with_config(role, Config::qpack())
+    fn try_qpack() -> Result<Self, options::Error> {
+        Self::with_config(Config::qpack())
     }
     fn try_validate(connect: Connect) -> Result<Self, options::Error> {
-        Self::with_config(
-            Role::Server,
-            Config {
-                protocol: Protocol {
-                    extended_connect: connect,
-                    ..Protocol::default()
-                },
-                ..Config::default()
+        Self::with_config(Config {
+            protocol: Protocol {
+                extended_connect: connect,
+                ..Protocol::default()
             },
-        )
+            ..Config::default()
+        })
     }
     fn try_bounded() -> Result<Self, options::Error> {
-        Self::with_config(Role::Server, Config::single())
+        Self::with_config(Config::single())
     }
 }
 
-pub fn request(sender: &mut conn::Connection<'_>, receiver: &mut conn::Connection<'_>) {
+pub fn request(
+    sender: &mut conn::Connection<'_, rules::RetainRaw, rules::RejectPush, block::Response>,
+    receiver: &mut conn::Connection<'_, rules::RetainRaw, rules::RejectPush, block::Plan>,
+) {
     let stream = Id::ZERO;
     let charge = Send::new(sender)
         .headers(

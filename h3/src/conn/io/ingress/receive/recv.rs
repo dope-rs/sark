@@ -1,3 +1,4 @@
+use o3::buffer::storage::Shared;
 use std::ops;
 
 use dope_quic::wire::{stream::Id, varint};
@@ -25,11 +26,12 @@ pub(in crate::conn) struct Recv<'d> {
     pub(in crate::conn) wait_lane: wait::Lane,
 }
 
-const _: () = assert!(size_of::<Recv<'static>>() == size_of::<Buf<'static>>() + 5 * size_of::<usize>());
+const _: () =
+    assert!(size_of::<Recv<'static>>() == size_of::<Buf<'static>>() + 5 * size_of::<usize>());
 
 impl<'d> Recv<'d> {
     pub(in crate::conn) fn try_new(
-        pool: &segments::source::ContiguousPool<'d>,
+        pool: &segments::raw::Header<o3::buffer::storage::NonEmpty<Shared<resident::State<'d>>>>,
         token: event::Token,
     ) -> Result<Self, conn::Error> {
         Ok(Self {
@@ -97,7 +99,9 @@ impl<'d> Recv<'d> {
     }
 
     pub(in crate::conn) fn append(
-        &mut self, source: &[u8], boundary: Boundary,
+        &mut self,
+        source: &[u8],
+        boundary: Boundary,
     ) -> Result<(), conn::Error> {
         self.check_hold(source.is_empty())?;
         self.buf.append(source)?;
@@ -106,7 +110,9 @@ impl<'d> Recv<'d> {
     }
 
     pub(in crate::conn) fn append_owned(
-        &mut self, source: Vec<u8>, boundary: Boundary,
+        &mut self,
+        source: Vec<u8>,
+        boundary: Boundary,
     ) -> Result<(), conn::Error> {
         self.check_hold(source.is_empty())?;
         self.buf.append_owned(source)?;
@@ -115,7 +121,9 @@ impl<'d> Recv<'d> {
     }
 
     pub(in crate::conn) fn append_pool(
-        &mut self, source: resident::Shared<'d>, boundary: Boundary,
+        &mut self,
+        source: Shared<resident::State<'d>>,
+        boundary: Boundary,
     ) -> Result<(), conn::Error> {
         self.check_hold(source.is_empty())?;
         self.buf.push(source)?;
@@ -124,7 +132,9 @@ impl<'d> Recv<'d> {
     }
 
     pub(in crate::conn) fn append_held(
-        &mut self, source: resident::Shared<'d>, boundary: Boundary,
+        &mut self,
+        source: Shared<resident::State<'d>>,
+        boundary: Boundary,
     ) -> Result<(), conn::Error> {
         if !source.is_empty() {
             if !self.buf.is_empty() && self.credit != conn::CreditMode::Held {
@@ -158,7 +168,13 @@ impl<'d> Recv<'d> {
         range: ops::Range<usize>,
         mode: conn::CreditMode,
         budget: &mut conn::ByteBudget,
-    ) -> Result<(segments::source::Sequence<'d>, usize), conn::Error> {
+    ) -> Result<
+        (
+            Option<segments::raw::Data<'d, (), std::convert::Infallible>>,
+            usize,
+        ),
+        conn::Error,
+    > {
         let header = range.start;
         let len = range.end;
         let payload = self.buf.take_payload(range)?;

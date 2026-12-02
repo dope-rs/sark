@@ -3,7 +3,7 @@ use std::num;
 use dope::net::link::egress::data;
 use o3::buffer::{self, hold};
 
-use crate::server::payload::{Cursor, Frame, Inner, State, PREFIX_CAPACITY};
+use crate::server::payload::{Cursor, Frame, Inner, PREFIX_CAPACITY, State};
 
 pub(super) fn prefix(len: usize) -> data::Inline<PREFIX_CAPACITY> {
     let mut output = data::Inline::<PREFIX_CAPACITY>::new();
@@ -22,7 +22,9 @@ pub(super) fn prefix(len: usize) -> data::Inline<PREFIX_CAPACITY> {
         value >>= 4;
     }
     // SAFETY: the disjoint suffix contains at least two initialized bytes.
-    unsafe { suffix.as_mut_ptr().cast::<[u8; 2]>().write(*b"\r\n"); }
+    unsafe {
+        suffix.as_mut_ptr().cast::<[u8; 2]>().write(*b"\r\n");
+    }
     output.fit(digits + 2).commit();
     output
 }
@@ -77,9 +79,7 @@ unsafe impl<'a, 'd> buffer::raw::Scatter<'a> for Cursor<'a, 'd> {
         // Every split is clamped to this immutable cursor span.
         let (bytes, state) = match self.0 {
             State::Prefix { parts, bytes } => {
-                let (bytes, rest) = unsafe {
-                    bytes.split_at_unchecked(bytes.len().min(cap.get()))
-                };
+                let (bytes, rest) = unsafe { bytes.split_at_unchecked(bytes.len().min(cap.get())) };
                 let state = if rest.is_empty() {
                     State::Body {
                         suffix: &parts.suffix,
@@ -91,9 +91,7 @@ unsafe impl<'a, 'd> buffer::raw::Scatter<'a> for Cursor<'a, 'd> {
                 (bytes, state)
             }
             State::Body { suffix, bytes } => {
-                let (bytes, rest) = unsafe {
-                    bytes.split_at_unchecked(bytes.len().min(cap.get()))
-                };
+                let (bytes, rest) = unsafe { bytes.split_at_unchecked(bytes.len().min(cap.get())) };
                 let state = if rest.is_empty() {
                     State::Tail(suffix.as_ref())
                 } else {
@@ -105,9 +103,7 @@ unsafe impl<'a, 'd> buffer::raw::Scatter<'a> for Cursor<'a, 'd> {
                 (bytes, state)
             }
             State::Tail(bytes) => {
-                let (bytes, rest) = unsafe {
-                    bytes.split_at_unchecked(bytes.len().min(cap.get()))
-                };
+                let (bytes, rest) = unsafe { bytes.split_at_unchecked(bytes.len().min(cap.get())) };
                 (bytes, State::Tail(rest))
             }
         };
@@ -142,9 +138,7 @@ unsafe impl<'d> data::raw::Payload<'d> for Frame<'d> {
 
 // SAFETY: the final variant retains the same frame and its exact byte,
 // resident, owner-count, and lifetime contracts without allocation or copying.
-unsafe impl<'d> buffer::raw::Convert<sark_core::manifold::Content<'d, Frame<'d>>>
-    for Frame<'d>
-{
+unsafe impl<'d> o3::mem::raw::Convert<sark_core::manifold::Content<'d, Frame<'d>>> for Frame<'d> {
     fn into(self) -> sark_core::manifold::Content<'d, Frame<'d>> {
         sark_core::manifold::Content::Stream(self)
     }

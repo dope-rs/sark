@@ -71,9 +71,11 @@ impl Blocked {
     }
 
     pub(super) fn pop_ready(&mut self, count: u64) -> Option<Id> {
-        self.waits
-            .pop_if(|required| required.is_received(count))
-            .map(|entry| entry.0)
+        let entry = self.waits.peek_mut()?;
+        if !entry.priority().is_received(count) {
+            return None;
+        }
+        Some(entry.remove_parts().0)
     }
 
     pub(super) fn has_ready(&self, count: u64) -> bool {

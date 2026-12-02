@@ -1,99 +1,74 @@
-use sark_core::{
-    life::session,
-    manifold::stream::{Boundary, Section},
-};
-use sark_http::{
-    field::metadata::{
-        block,
-        section::{
-            self, rules,
-            state::{Selected, decode::Final},
-        },
+use sark_core::{life::session, manifold::stream::Boundary};
+use sark_http::field::metadata::section::{
+    self, rules,
+    state::{
+        Selected,
+        decode::{Final, Head},
     },
-    payload::response::Method,
 };
+use sark_http::field::metadata::{block, hpack::decode};
 
 use crate::{
     conn::{
         event,
         ingress::{events, header, input},
     },
-    frame::numbers,
     stream,
 };
 
-pub(crate) type Reset<'a, 'd, P, E> =
-    events::Reset<'a, 'd, Selected<P>, <P as section::Policy>::Block, E>;
+pub(crate) type Reset<'a, 'd, P, E, R> =
+    events::Reset<'a, 'd, Selected<P>, <P as section::Policy>::Block, E, R>;
 
-pub(crate) struct Prepared<'a, 'd, P: rules::Policy, C: session::Storage, E: event::Evidence> {
-    frame: input::Frame<'a, C>,
-    event: events::Vacant<'a, 'd, Selected<P>, P::Block, E>,
-    head: Final<P>,
-    validation: header::Validation,
+pub(crate) struct Prepared<
+    'a,
+    'd,
+    P: rules::Policy,
+    C: session::Storage,
+    E: event::Evidence,
+    R: crate::Role,
+    H = Final<P, R>,
+> {
+    pub(in crate::conn) frame: input::Frame<'a, C>,
+    pub(in crate::conn) event: events::Vacant<'a, 'd, Selected<P>, P::Block, E, R>,
+    pub(in crate::conn) head: H,
+    pub(in crate::conn) validation: header::Validation,
 }
 
-impl<'a, 'd, P: rules::Policy, C: session::Storage, E: event::Evidence> Prepared<'a, 'd, P, C, E> {
+impl<'a, 'd, P: rules::Policy, C: session::Storage, E: event::Evidence, R: crate::Role>
+    Prepared<'a, 'd, P, C, E, R>
+{
     pub(in crate::conn::ingress) fn new(
         frame: input::Frame<'a, C>,
-        event: events::Vacant<'a, 'd, Selected<P>, P::Block, E>,
-        head: Final<P>,
-        check: header::Validation,
+        event: events::Vacant<'a, 'd, Selected<P>, P::Block, E, R>,
+        head: Final<P, R>,
+        admit: decode::Admission,
     ) -> Self {
+        let validation = match &head {
+            Final::Rejected(rejected) => {
+                let (sealed, finished) = rejected.validation();
+                header::Validation::new(admit, sealed, finished)
+            }
+            Final::Initial(..) | Final::Other(..) => {
+                header::Validation::new(admit, block::Validation::Valid, block::Validation::Valid)
+            }
+        };
         Self {
             frame,
             event,
             head,
-            validation: check,
+            validation,
         }
     }
+}
 
+impl<'a, 'd, P: rules::Policy, C: session::Storage, E: event::Evidence, R: crate::Role, H>
+    Prepared<'a, 'd, P, C, E, R, H>
+{
     pub(crate) const fn validation(&self) -> header::Validation {
         self.validation
     }
 
-    pub(crate) fn response(&self) -> Option<block::Response> {
-        match &self.head {
-            Final::Response(head) => Some(*head.control()),
-            Final::Rejected(rejected) => rejected.response(),
-            Final::Request(_) | Final::Other(_) => None,
-        }
-    }
-
-    pub(crate) fn method(&self) -> Option<Method> {
-        self.head.framing().and_then(block::Framing::method)
-    }
-
-    pub(crate) fn content(
-        &self,
-        method: Method,
-    ) -> Result<(stream::Content, u64), numbers::ErrorCode> {
-        let framing = self
-            .head
-            .framing()
-            .ok_or(numbers::ErrorCode::ProtocolError)?;
-        framing.content(method).map_err(numbers::ErrorCode::from)
-    }
-
-    pub(crate) fn commit(self, stream: stream::Key, boundary: Boundary, section: Section) {
-        self.frame.commit();
-        self.event.push_back(event::Event::Headers {
-            stream_id: stream,
-            head: self.head.into_parts().0,
-            boundary,
-            section,
-        });
-    }
-
-    pub(crate) fn promise(self, stream: stream::Id, promised: stream::Key) {
-        self.frame.commit();
-        self.event.push_back(event::Event::PushPromise {
-            stream_id: stream,
-            promised_stream_id: promised,
-            head: self.head.into_parts().0,
-        });
-    }
-
-    pub(crate) fn reject(self) -> Reset<'a, 'd, P, E> {
+    pub(crate) fn reject(self) -> Reset<'a, 'd, P, E, R> {
         self.frame.commit();
         let check = match self.validation {
             header::Validation::Valid => None,
@@ -104,5 +79,26 @@ impl<'a, 'd, P: rules::Policy, C: session::Storage, E: event::Evidence> Prepared
 
     pub(crate) fn discard(self) {
         self.frame.commit();
+    }
+}
+
+impl<'a, 'd, P: rules::Policy, C: session::Storage, E: event::Evidence, R: crate::Role, T>
+    Prepared<'a, 'd, P, C, E, R, Head<P, T>>
+{
+    pub(crate) fn commit(self, stream: stream::Key, boundary: Boundary)
+    where
+        event::Event<'d, R, Selected<P>, P::Block, E>: From<(stream::Key, Boundary, Head<P, T>)>,
+    {
+        self.frame.commit();
+        self.event.push_back((stream, boundary, self.head).into());
+    }
+
+    pub(crate) fn promise(self, stream: stream::Id, promised: stream::Key) {
+        self.frame.commit();
+        self.event.push_back(event::Event::PushPromise {
+            stream_id: stream,
+            promised_stream_id: promised,
+            head: self.head.discard_control(),
+        });
     }
 }

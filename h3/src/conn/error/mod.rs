@@ -8,8 +8,7 @@ use o3::{
     mem::rc,
 };
 use sark_http::{
-    field::metadata::{block, section::rules},
-    owner::handoff,
+    field::metadata::block,
     payload::{
         owned,
         response::{exact, status::Code},
@@ -29,6 +28,28 @@ use crate::{
 
 mod failure;
 
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Request,
+    Response,
+    RequestTrailers,
+    ResponseTrailers,
+    PushPromise,
+}
+
+impl Kind {
+    pub(in crate::conn) fn for_phase<C: block::Initial>(phase: block::Kind) -> Self {
+        match (phase, C::REQUEST) {
+            (block::Kind::Initial, true) => Self::Request,
+            (block::Kind::Initial, false) => Self::Response,
+            (block::Kind::Trailers, true) => Self::RequestTrailers,
+            (block::Kind::Trailers, false) => Self::ResponseTrailers,
+            (block::Kind::PushPromise, _) => Self::PushPromise,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Informational(Code),
@@ -42,7 +63,6 @@ pub enum Error {
     Encode(encoder::Error),
     Request(owned::Error),
     Response(owned::Error),
-    Handoff(handoff::Error),
     Retention(hold::Overflow),
     Retain(rc::Error),
     Build(storage::BuildError<consume::Error>),
@@ -270,7 +290,7 @@ pub enum Error {
     },
     Malformed {
         stream_id: u64,
-        kind: rules::Kind,
+        kind: Kind,
     },
     Content {
         stream_id: u64,
@@ -290,7 +310,7 @@ impl Error {
             | segments::Error::Count(_)
             | segments::Error::Logical(_)
             | segments::Error::Resident(_) => ErrorCode::ExcessiveLoad,
-            segments::Error::DifferentPool | segments::Error::Boundary(_) => ErrorCode::Internal,
+            segments::Error::Boundary(_) => ErrorCode::Internal,
         }
     }
 
@@ -404,12 +424,6 @@ impl Error {
             Self::Encode(_) => ErrorCode::Internal,
             Self::Request(_) | Self::Response(_) => ErrorCode::ExcessiveLoad,
             Self::Retain(_) => ErrorCode::ExcessiveLoad,
-            Self::Handoff(handoff::Error::Retain(_)) => {
-                Self::input_code::<RESPONSE>(ErrorCode::ExcessiveLoad)
-            }
-            Self::Handoff(handoff::Error::Overflow(error)) => {
-                Self::input_code::<RESPONSE>(Self::overflow(error))
-            }
             Self::Retention(error) => Self::overflow(error),
             Self::Size(_)
             | Self::Build(storage::BuildError::Capacity(_) | storage::BuildError::Exhausted(_)) => {

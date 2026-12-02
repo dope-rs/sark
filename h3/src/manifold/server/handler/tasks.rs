@@ -2,18 +2,18 @@
 use std::{mem, pin};
 
 use app::step;
-use dope::core::driver;
+use dope::{core::driver, manifold::network::datagram::send};
 use dope_quic::{
     conn::id,
     runtime::{
         mux,
-        mux::{handler, handler::net},
+        mux::{auth, handler},
     },
     stream,
     wire::stream::Id,
 };
 use driver::schedule::{app, ready};
-use mux::app::{Driver, Selected as _, Set, Turn};
+use mux::{app::Driver, router::Set};
 use o3::mem::quota;
 use ready::task::owner;
 use sark_core::{life, life::endpoint};
@@ -50,19 +50,18 @@ impl Default for Tasks {
     }
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8, B> Driver<'d, server::Handler<'d, R, O, L, E, Q>, ID, B>
-    for Tasks
+impl<'d, R, O, L, E, const ID: u8, B> Driver<'d, server::Handler<'d, R, O, L, E>, ID, B> for Tasks
 where
     R: server::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-        + endpoint::Mode<id::Domain<id::Driver<'d>, ID>, net::Owner<id::Driver<'d>, ID>>
+        + endpoint::Mode<id::Domain<id::Driver<'d>, ID>, send::Owner<'d, driver::route::KeyTag<ID>>>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     O::Retention: dope_quic::stream::release::Mode,
     L: rotation::Policy<'d>,
     E: deadline::Policy<'d>,
     E::State: State<'d>,
     B: stream::Retain<'d>,
-    server::Handler<'d, R, O, L, E, Q>: handler::Handler<
+    server::Handler<'d, R, O, L, E>: handler::Handler<
             'd,
             ID,
             B,
@@ -70,21 +69,21 @@ where
             Connection = server::Session<'d, R, ID, L, E::State, O::Retention>,
         >,
 {
-    fn has_work(&self, task: pin::Pin<&server::Handler<'d, R, O, L, E, Q>>) -> bool {
+    fn has_work(&self, task: pin::Pin<&server::Handler<'d, R, O, L, E>>) -> bool {
         R::has_work(task.project_ref().router, owner::Scope::Any)
     }
 
-    fn drive<'scope, 'turn, C>(
+    fn drive<'scope, 'turn, A>(
         &mut self,
-        turn: Turn<'scope, server::Handler<'d, R, O, L, E, Q>, C>,
+        mut task: pin::Pin<&'scope mut server::Handler<'d, R, O, L, E>>,
+        conns: Set<'scope, 'd, A, server::Session<'d, R, ID, L, E::State, O::Retention>, ID, B>,
         parent: ready::Target<'d>,
         work: app::Work<'turn, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> quota::Admission<step::Flow>
     where
-        C: Set<'d, server::Handler<'d, R, O, L, E, Q>, ID, B, id::Driver<'d>>,
+        A: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
     {
-        let (mut task, conns) = turn.into_parts();
         let build = conns.has_ready();
         let tasks = R::has_work(task.as_ref().project_ref().router, owner::Scope::Any);
         let source = match self.work.find(|source| match source {
@@ -96,50 +95,40 @@ where
         };
         let flow = match source {
             Work::Build => {
-                let Some(permit) = work.permit() else {
+                let Some(_) = work.permit() else {
                     parent.wake();
                     return quota::Admission::Exhausted;
                 };
-                let receipt = step::Receipt::direct(permit);
-                let Some(mut selected) = conns.next() else {
+                let Some(local) = conns.next(|handle, state, mut conn| {
+                    let this = task.as_mut().project();
+                    turn::drive(
+                        Item::new(
+                            state,
+                            this.router,
+                            this.observer,
+                            &mut conn,
+                            handle,
+                            driver.driver_ref().clock().now(),
+                        ),
+                        this.lifetime,
+                        parent,
+                    );
+                    conn.sync_deadline(state.deadline());
+                    let local = state.has_work();
+                    conn.set_ready(local);
+                    local
+                }) else {
                     return quota::Admission::Empty;
                 };
-                let local = {
-                    let Some(mut slot) = selected.app() else {
-                        return quota::Admission::Empty;
-                    };
-                    let local = {
-                        let (handle, state, conn) = slot.split();
-                        let this = task.as_mut().project();
-                        turn::drive(
-                            Item::new(
-                                state,
-                                this.router,
-                                this.observer,
-                                conn,
-                                handle,
-                                driver.driver_ref().clock().now(),
-                            ),
-                            this.lifetime,
-                            parent,
-                        );
-                        conn.application().sync(state.deadline());
-                        state.has_work()
-                    };
-                    slot.set_ready(local);
-                    local
-                };
-                selected.finish();
                 let tasks = R::has_work(task.as_ref().project_ref().router, owner::Scope::Any);
-                let flow = match local || tasks {
+                match local || tasks {
                     true => step::Flow::Batch,
                     false => step::Flow::Yield,
-                };
-                receipt.settle(flow)
+                }
             }
             Work::Task => {
                 let this = task.as_mut().project();
-                match R::drive_tasks::<O, L, E, Q, B, C>(
+                match R::drive_tasks::<O, L, E, B, A>(
                     this.router,
                     conns,
                     this.observer,

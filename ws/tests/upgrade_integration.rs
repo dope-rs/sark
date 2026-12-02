@@ -4,14 +4,14 @@ use std::{
 };
 
 use common::{app, client::Probe};
-use dope::core::{ io::Reclaimed};
+use dope::core::io::Reclaimed;
 use sark_ws::client;
 
 pub mod common;
 
 #[test]
 fn interim_upgrade() {
-    let mut retired = Vec::new();
+    let mut retired = dope_test::reclaim::Events(Vec::new());
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind coalesced response probe");
         let addr = sock.local_addr().expect("coalesced response address");
@@ -38,8 +38,8 @@ fn interim_upgrade() {
             let config = config.expect("endpoint");
             let seen = Probe::new(addr, config).run(
                 common::client::Goal::Message,
-                |event| retired.push(event),
-            );
+                &mut retired,
+            ).expect("client execution");
             assert!(seen.is_open());
             assert_eq!(seen.reply(), Some("pong"));
         })();
@@ -47,6 +47,7 @@ fn interim_upgrade() {
         })
         .expect("coalesced response probe");
     };
+    let retired = retired.0;
     assert!(
         retired
             .iter()
@@ -57,7 +58,7 @@ fn interim_upgrade() {
 
 #[test]
 fn bad_accept_blocks_frame() {
-    let mut retired = Vec::new();
+    let mut retired = dope_test::reclaim::Events(Vec::new());
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind wrong accept probe");
         let addr = sock.local_addr().expect("wrong accept address");
@@ -74,8 +75,8 @@ fn bad_accept_blocks_frame() {
             let config = config.expect("endpoint");
             let seen = Probe::new(addr, config).run(
                 common::client::Goal::Close,
-                |event| retired.push(event),
-            );
+                &mut retired,
+            ).expect("client execution");
             assert!(!seen.is_open());
             assert_eq!(seen.reply(), None);
             assert!(matches!(seen.close(), Some(client::CloseReason::Protocol)));
@@ -84,6 +85,7 @@ fn bad_accept_blocks_frame() {
         })
         .expect("wrong accept response probe");
     };
+    let retired = retired.0;
     assert!(
         retired
             .iter()
@@ -94,7 +96,7 @@ fn bad_accept_blocks_frame() {
 
 #[test]
 fn bad_field_blocks_open() {
-    let mut retired = Vec::new();
+    let mut retired = dope_test::reclaim::Events(Vec::new());
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind malformed response probe");
         let addr = sock.local_addr().expect("malformed response address");
@@ -116,8 +118,8 @@ fn bad_field_blocks_open() {
             let config = config.expect("endpoint");
             let seen = Probe::new(addr, config).run(
                 common::client::Goal::Close,
-                |event| retired.push(event),
-            );
+                &mut retired,
+            ).expect("client execution");
             assert!(matches!(
                 seen.close(),
                 Some(client::CloseReason::Decode(client::Fault::Open(_)))
@@ -127,6 +129,7 @@ fn bad_field_blocks_open() {
         })
         .expect("malformed response probe");
     };
+    let retired = retired.0;
     assert!(
         retired
             .iter()
@@ -144,33 +147,35 @@ fn interim_cumulative_limit() {
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind interim peer");
     let addr = listener.local_addr().expect("interim address");
-    dope::core::platform::thread::raw::scope(move || {
-        let (mut stream, _) = listener.accept().expect("accept interim client");
-        app::Upgrade::new(&stream).try_head().expect("request head");
-        let head = b"HTTP/1.1 103 Early Hints\r\n\r\n";
-        stream
-            .write_all(&head.repeat(16 * 1024 / head.len() + 1))
-            .expect("interim heads");
-        assert_eq!(stream.read(&mut [0; 1]).expect("rejected opening"), 0);
-    }, dope::runtime::process::STACK, |join| {
-        let result = (|| {
-        let seen = Probe::new(
-            addr,
-            client::Config::new("localhost", "/").expect("endpoint"),
-        )
-        .run(
-            common::client::Goal::Close,
-            |_| {},
-        );
-        assert!(matches!(
-            seen.close(),
-            Some(client::CloseReason::Decode(client::Fault::Open(
-                response::Error::Head(ParseError::Boundary(Boundary::TooLarge { .. }))
-            )))
-        ));
-        assert!(!seen.is_open());
-    })();
-        (result, join.finish())
-    })
+    dope::core::platform::thread::raw::scope(
+        move || {
+            let (mut stream, _) = listener.accept().expect("accept interim client");
+            app::Upgrade::new(&stream).try_head().expect("request head");
+            let head = b"HTTP/1.1 103 Early Hints\r\n\r\n";
+            stream
+                .write_all(&head.repeat(16 * 1024 / head.len() + 1))
+                .expect("interim heads");
+            assert_eq!(stream.read(&mut [0; 1]).expect("rejected opening"), 0);
+        },
+        dope::runtime::process::STACK,
+        |join| {
+            let result = (|| {
+                let seen = Probe::new(
+                    addr,
+                    client::Config::new("localhost", "/").expect("endpoint"),
+                )
+                .run(common::client::Goal::Close, &mut ())
+                .expect("client execution");
+                assert!(matches!(
+                    seen.close(),
+                    Some(client::CloseReason::Decode(client::Fault::Open(
+                        response::Error::Head(ParseError::Boundary(Boundary::TooLarge { .. }))
+                    )))
+                ));
+                assert!(!seen.is_open());
+            })();
+            (result, join.finish())
+        },
+    )
     .expect("interim peer");
 }

@@ -1,12 +1,12 @@
 pub mod topology;
-use std::{cell, net, task};
+use std::{cell, net, task::Poll};
 
-use dope::{ core::executor::drive};
-use dope_fiber::abi;
+use dope::core::executor::drive;
+use dope::core::executor::task;
 use dope_test::fibers;
 use sark_ws::{
     client,
-    client::{channel, headers, mode},
+    client::{headers, mode},
 };
 
 #[derive(Debug)]
@@ -14,9 +14,7 @@ pub enum Failure {
     Topology(topology::Error),
     Runtime(drive::Error),
     Guard(fibers::Run),
-    Wait(topology::WaitError),
     Client(client::Error),
-    Deadline,
 }
 
 /// Events captured from one installed WebSocket client.
@@ -83,19 +81,27 @@ impl Probe {
         self
     }
 
-    pub fn run(self, goal: Goal<'_>, policy: impl FnMut(dope::core::io::Reclaimed)) -> Result<Observation, Failure> {
+    pub fn run<Report: dope::core::io::Report>(
+        self,
+        goal: Goal<'_>,
+        policy: &mut Report,
+    ) -> Result<Observation, Failure> {
         let state = cell::Cell::new(Observation::default());
         let hook = Capture {
             state: &state,
             added_headers: self.added_headers,
             remove_headers: self.remove_headers,
         };
-        let result = topology::Plan::new(self.address, self.config, 1, 16).enter(
-            channel::App::<_, mode::Observe>::new(hook), |mut app| {
+        let result = topology::Plan::new(self.address, self.config, 1, 16)
+            .enter::<_, mode::Observe, _, _>(
+                hook,
+                |app| {
                     let closing = matches!(goal, Goal::Close);
                     if !closing {
-                        app.wait()
-                            .map_err(Failure::Wait)?
+                        let handle = app.root_client();
+                        fibers::TEST
+                            .try_run(app, handle.wait_active())
+                            .map_err(Failure::Guard)?
                             .as_ref()
                             .map_err(|cause| cause.cause())
                             .expect("WebSocket opening");
@@ -103,33 +109,36 @@ impl Probe {
                     match goal {
                         Goal::Open => return Ok(state.take()),
                         Goal::Echo(data) => {
-                            let handle = app.client();
+                            let handle = app.root_client();
                             app.drive(handle.send_text(data))
                                 .map_err(Failure::Runtime)?
                                 .map_err(Failure::Client)?;
                         }
                         Goal::Message | Goal::Close => {}
                     }
-                    let seen = app
-                        .drive_within(abi::poll_fn(|cx| {
-                            let observed = state.take();
-                            let ready = if closing {
-                                observed.close.is_some()
-                            } else {
-                                observed.reply.is_some()
-                            };
-                            state.set(observed);
-                            if ready {
-                                return task::Poll::Ready(());
-                            }
-                            cx.wake();
-                            task::Poll::Pending
-                        }))
+                    fibers::TEST
+                        .try_run(
+                            app,
+                            task::poll_fn(|cx| {
+                                let observed = state.take();
+                                let ready = if closing {
+                                    observed.close.is_some()
+                                } else {
+                                    observed.reply.is_some()
+                                };
+                                state.set(observed);
+                                if ready {
+                                    return Poll::Ready(());
+                                }
+                                cx.wake();
+                                Poll::Pending
+                            }),
+                        )
                         .map_err(Failure::Guard)?;
-                    seen.map(|()| state.take()).ok_or(Failure::Deadline)
+                    Ok(state.take())
                 },
-            policy,
-        );
+                policy,
+            );
         result.map_err(Failure::Topology)?
     }
 }

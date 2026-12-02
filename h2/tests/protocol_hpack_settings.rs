@@ -20,10 +20,10 @@ use sark_h2::{
         machine::Connection,
     },
     frame::Ack,
-    hpack::{decode, encode::Encoder},
+    hpack::encode::Encoder,
     stream::Id,
 };
-use sark_http::field::metadata::section::rules;
+use sark_http::field::metadata::{hpack::decode, section::rules};
 
 #[test]
 fn initial_encoder_clamp() {
@@ -71,7 +71,7 @@ fn initial_encoder_clamp() {
             .expect("initial table update");
         assert!(matches!(
             server.ingress().poll_event(),
-            Some(Event::Headers { .. })
+            Some(Event::Head { .. })
         ));
     }
 }
@@ -99,7 +99,7 @@ fn initial_until_ack() {
         .expect("initial table references");
     assert!(matches!(
         server.ingress().poll_event(),
-        Some(Event::Headers { .. })
+        Some(Event::Head { .. })
     ));
 
     let ack = Controls::new(Ack::Complete).try_settings(&[]).expect("ack");
@@ -123,7 +123,7 @@ fn initial_until_ack() {
     }
     assert!(matches!(
         server.ingress().poll_event(),
-        Some(Event::Headers { .. })
+        Some(Event::Head { .. })
     ));
 }
 
@@ -144,7 +144,7 @@ fn ack_requires_update() {
         })
         .expect("server config");
         let mut server =
-            Connection::<ServerRole, rules::RetainRaw, resident::Shared<'_>>::from_plan(plan)
+            Connection::<ServerRole, rules::RetainRaw, storage::Shared<resident::State<'_>>>::from_plan(plan)
                 .expect("server");
         server.ingress().try_bind(budget).expect("bind receive");
         Session::new(&mut server).try_prime().expect("preface");

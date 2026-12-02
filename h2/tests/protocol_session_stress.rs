@@ -142,7 +142,7 @@ fn late_frames_survive_many_resets() {
             )
             .expect("admitted request");
         let stream = match conn.ingress().poll_event() {
-            Some(Event::Headers { stream_id, .. }) => stream_id,
+            Some(Event::Head { stream_id, .. }) => stream_id,
             _ => panic!("expected request HEADERS"),
         };
         conn.streams()
@@ -203,7 +203,7 @@ fn late_frames_survive_many_resets() {
         )
         .expect("later request uses the closed stream's HPACK update");
     let head = match conn.ingress().poll_event() {
-        Some(Event::Headers { head, .. }) => head.into_parts().0,
+        Some(Event::Head { head, .. }) => head.into_parts().0,
         _ => panic!("expected request HEADERS"),
     };
     assert!(head.iter().any(|field| {

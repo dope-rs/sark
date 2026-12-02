@@ -1,4 +1,4 @@
-use std::{mem::MaybeUninit, num::NonZero, ops::ControlFlow, pin::Pin};
+use std::{num::NonZero, ops::ControlFlow, pin::Pin};
 
 use dope::core::driver::{
     self,
@@ -19,7 +19,13 @@ use sark_core::{
     life::{self, exchange},
     manifold::{stream::Boundary, task::app::Spec},
 };
-use sark_http::field::metadata::section::rules;
+use sark_http::field::metadata::{
+    block,
+    section::{
+        self, rules,
+        state::{RetainedHead, Selected},
+    },
+};
 
 use crate::{
     frame,
@@ -44,6 +50,56 @@ pub enum InputWork {
 
 pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID>> {
     type Task;
+    type Queued: sark_core::manifold::task::Storage<'d, Quotas = Self::Quotas>;
+    type Quotas;
+
+    fn poll_selected<'plane, 'call, 'scope, 'turn, O, L, E, B, Auth>(
+        selected: o3::mem::Lease<
+            dope::core::executor::task::storage::fixed::schedule::selected::State<
+                'plane,
+                'd,
+                Self::Queued,
+                server::Handle<'d, ID>,
+                server::Handle<'d, ID>,
+            >,
+            o3::mem::lease::Open,
+        >,
+        context: dope::core::executor::task::context::Context<'call, 'd>,
+        permit: app::Permit<'turn, 'd>,
+        quotas: &mut Self::Quotas,
+        conns: dope_quic::runtime::mux::router::Set<
+            'scope,
+            'd,
+            Auth,
+            server::Session<'d, Self, ID, L, E, O::Retention>,
+            ID,
+            B,
+        >,
+        life: &mut O,
+        build: bool,
+        parent: ready::Target<'d>,
+        now: clock::Moment<'d>,
+    ) -> app::step::Flow
+    where
+        'd: 'call,
+        'turn: 'call,
+        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
+            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+        O::Retention: stream::release::Mode,
+        L: rotation::Policy<'d>,
+        E: State<'d>,
+        B: stream::Retain<'d>,
+        Auth: dope_quic::runtime::mux::auth::Mode<'d, ID, Identity = id::Driver<'d>>;
+
+    fn resume_selected(
+        entry: dope::core::executor::task::storage::fixed::schedule::Entry<
+            '_,
+            'd,
+            Self::Queued,
+            server::Handle<'d, ID>,
+            server::Handle<'d, ID>,
+        >,
+    ) -> bool;
     type Incoming: sark_core::decode::incoming::Incoming;
 
     fn rejection(
@@ -66,42 +122,22 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
 
     fn cancel(self: Pin<&mut Self>, task: Self::Task);
 
-    fn resume(
-        self: Pin<&mut Self>,
-        task: &Self::Task,
-    ) -> sark_core::manifold::task::response::Access<()>;
+    fn resume(self: Pin<&mut Self>, task: &Self::Task) -> bool;
 
-    fn consume_head<'a, 'out, O>(
-        self: Pin<&mut Self>,
-        task: &Self::Task,
-        destination: encoder::Encoder<
-            'a,
-            'd,
-            Self::Plan,
-            slot::Occupied<
-                'out,
-                encoder::Initial<O::Retention, MaybeUninit<crate::conn::io::replies::Pending<'d>>>,
-            >,
-            (),
-            (),
-            O,
-            id::Handle<id::Driver<'d>, ID>,
-        >,
-    ) -> sark_core::manifold::task::response::Access<
-        Result<slot::Occupied<'out, encoder::Pending<'d, O::Retention>>, crate::conn::Error>,
-    >
-    where
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
-        O::Retention: stream::release::Mode;
-
-    fn h3_begin<'a, 'scope, G, O, D, B, const RECONCILE: bool>(
+    fn h3_begin<'a, 'scope, G, O, D, B>(
         &self,
-        head: Self::Head,
+        head: RetainedHead<
+            <Self::Plan as section::Policy>::Block,
+            Selected<Self::Plan>,
+            block::Plan,
+        >,
         root: Input<'a, 'd, Self, O::Retention, G, ID>,
-        vacancy: credit::Loan<slot::Vacant<'a, Self::Incoming>, G>,
+        input: credit::raw::Loan<&'a mut std::mem::MaybeUninit<Self::Incoming>, G>,
         ledger: &mut credit::raw::Ledger<'_, G>,
-        native: Head<'_, 'scope, 'd, Self::Plan, O, D, B, ID, RECONCILE>,
-        segments: &segments::source::ContiguousPool<'d>,
+        segments: &o3::buffer::segments::raw::Header<
+            o3::buffer::storage::NonEmpty<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+        >,
+        native: Head<'_, 'scope, 'd, Self::Plan, O, D, B, ID>,
         limit: usize,
         boundary: Boundary,
     ) -> Outcome
@@ -114,12 +150,12 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
         D: State<'d>,
         B: stream::Recv;
 
-    fn push_incoming<'a, 'scope, G, O, D, B, const RECONCILE: bool>(
+    fn push_incoming<'a, 'scope, G, O, D, B>(
         root: Input<'a, 'd, Self, O::Retention, G, ID>,
-        input: credit::Loan<slot::Occupied<'a, Self::Incoming>, G>,
+        input: credit::raw::Loan<slot::Occupied<'a, Self::Incoming>, G>,
         ledger: &mut credit::raw::Ledger<'_, G>,
-        native: Head<'_, 'scope, 'd, Self::Plan, O, D, B, ID, RECONCILE>,
-        source: segments::Source<'d>,
+        native: Head<'_, 'scope, 'd, Self::Plan, O, D, B, ID>,
+        source: Option<segments::raw::Data<'d, (), std::convert::Infallible>>,
         boundary: Boundary,
         request: credit::Limits,
         connection: credit::Limits,
@@ -133,12 +169,12 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
         D: State<'d>,
         B: stream::Recv;
 
-    fn finish_incoming<'a, 'scope, G, O, D, B, const RECONCILE: bool>(
+    fn finish_incoming<'a, 'scope, G, O, D, B>(
         &self,
         root: Input<'a, 'd, Self, O::Retention, G, ID>,
-        input: credit::Loan<slot::Occupied<'a, Self::Incoming>, G>,
+        input: credit::raw::Loan<slot::Occupied<'a, Self::Incoming>, G>,
         ledger: &mut credit::raw::Ledger<'_, G>,
-        native: Head<'_, 'scope, 'd, Self::Plan, O, D, B, ID, RECONCILE>,
+        native: Head<'_, 'scope, 'd, Self::Plan, O, D, B, ID>,
     ) where
         Self: 'a,
         G: credit::Origin,
@@ -148,12 +184,12 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
         D: State<'d>,
         B: stream::Recv;
 
-    fn poll_incoming<'a, 'scope, G, O, D, B, const RECONCILE: bool>(
+    fn poll_incoming<'a, 'scope, G, O, D, B>(
         self: Pin<&mut Self>,
         root: Input<'a, 'd, Self, O::Retention, G, ID>,
-        input: credit::Loan<slot::Occupied<'a, Self::Incoming>, G>,
+        input: credit::raw::Loan<slot::Occupied<'a, Self::Incoming>, G>,
         ledger: &mut credit::raw::Ledger<'_, G>,
-        native: Head<'_, 'scope, 'd, Self::Plan, O, D, B, ID, RECONCILE>,
+        native: Head<'_, 'scope, 'd, Self::Plan, O, D, B, ID>,
         budget: NonZero<usize>,
         parent: ready::Target<'d>,
     ) -> ControlFlow<(), Option<requests::Id>>
@@ -166,9 +202,16 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
         D: State<'d>,
         B: stream::Recv;
 
-    fn drive_tasks<'turn, O, L, E, Q, B, C>(
+    fn drive_tasks<'scope, 'turn, O, L, E, B, A>(
         self: Pin<&mut Self>,
-        conns: C,
+        conns: dope_quic::runtime::mux::router::Set<
+            'scope,
+            'd,
+            A,
+            server::Session<'d, Self, ID, L, E::State, O::Retention>,
+            ID,
+            B,
+        >,
         life: &mut O,
         build: bool,
         parent: ready::Target<'d>,
@@ -183,23 +226,10 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
         E: deadline::Policy<'d>,
         E::State: State<'d>,
         B: stream::Retain<'d>,
-        server::Handler<'d, Self, O, L, E, Q>: dope_quic::runtime::mux::handler::Handler<
-                'd,
-                ID,
-                B,
-                id::Driver<'d>,
-                Connection = server::Session<'d, Self, ID, L, E::State, O::Retention>,
-            >,
-        C: dope_quic::runtime::mux::app::Set<
-                'd,
-                server::Handler<'d, Self, O, L, E, Q>,
-                ID,
-                B,
-                id::Driver<'d>,
-            >;
+        A: dope_quic::runtime::mux::auth::Mode<'d, ID, Identity = id::Driver<'d>>;
 }
 
-pub struct Head<'a, 'scope, 'd, P, O, D, B, const ID: u8, const RECONCILE: bool>
+pub struct Head<'a, 'scope, 'd, P, O, D, B, const ID: u8>
 where
     P: rules::Policy,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
@@ -207,16 +237,16 @@ where
     D: State<'d>,
     B: stream::Recv,
 {
-    pub(in crate::manifold) h3: &'a mut manifold::Session<'d, P>,
+    pub(in crate::manifold) h3:
+        &'a mut manifold::Session<'d, P, sark_http::field::metadata::block::Plan>,
     pub(in crate::manifold) deadline: &'a mut D,
     pub(in crate::manifold) life: &'a mut O,
-    pub(in crate::manifold) conn: &'a mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
+    pub(in crate::manifold) conn: &'a mut scope::Access<'scope, 'd, ID, B>,
     pub(in crate::manifold) handle: id::Handle<id::Driver<'d>, ID>,
     pub(in crate::manifold) now: clock::Moment<'d>,
 }
 
-impl<'scope, 'd, P, O, D, B, const ID: u8, const RECONCILE: bool>
-    Head<'_, 'scope, 'd, P, O, D, B, ID, RECONCILE>
+impl<'scope, 'd, P, O, D, B, const ID: u8> Head<'_, 'scope, 'd, P, O, D, B, ID>
 where
     P: rules::Policy,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
@@ -229,10 +259,38 @@ where
         self.handle
     }
 
-    pub fn unsupported(&mut self) -> frame::ErrorCode {
-        let error = requests::Error::Unsupported;
-        self.life.diagnostic(&error);
-        server::request_error_code(error)
+    pub fn start<C, A, G>(
+        &mut self,
+        input: &Input<'_, 'd, A, O::Retention, G, ID>,
+        max: usize,
+        length: Option<usize>,
+        limit: usize,
+        boundary: Boundary,
+    ) -> Result<sark_core::body::admit::Start, server::Outcome>
+    where
+        C: sark_core::body::Buffer<'d>,
+        A: Application<'d, ID, Plan = P>,
+        G: credit::Origin,
+    {
+        let start = match sark_core::body::admit::Plan::new(
+            C::INTAKE.retention(),
+            max,
+            sark_core::body::admit::Length::from_option(length),
+        )
+        .try_start(limit, boundary)
+        {
+            Ok(start) => start,
+            Err(error) => {
+                if matches!(boundary, Boundary::End) {
+                    self.input_finished(input);
+                }
+                return Err(server::Outcome::Reject(server::body_error_code(&error)));
+            }
+        };
+        match self.admitted(input, boundary) {
+            Ok(()) => Ok(start),
+            Err(code) => Err(server::Outcome::Close(code)),
+        }
     }
 
     pub fn admitted<A, G>(
@@ -296,17 +354,8 @@ where
     pub fn encoder<'a, 's, A, G>(
         &'a mut self,
         input: &Input<'_, 'd, A, O::Retention, G, ID>,
-        initial: &'s mut encoder::Initial<O::Retention, ()>,
-    ) -> encoder::Encoder<
-        'a,
-        'd,
-        P,
-        &'s mut encoder::Initial<O::Retention, ()>,
-        (),
-        (),
-        O,
-        id::Handle<id::Driver<'d>, ID>,
-    >
+        initial: &'s mut encoder::Initial<O::Retention>,
+    ) -> encoder::Encoder<'a, 's, 'd, P, (), O, id::Handle<id::Driver<'d>, ID>>
     where
         A: Application<'d, ID, Plan = P>,
         G: credit::Origin,
@@ -368,7 +417,7 @@ where
             return None;
         }
         let code = dope_quic::errors::Code::from_u16(code.wire_code());
-        if let Err(error) = self.conn.streams().try_stop(resident, code) {
+        if let Err(error) = self.conn.try_stop(resident, code) {
             let error: manifold::Error = error.into();
             self.close(error.code());
             return None;
@@ -416,11 +465,11 @@ where
     }
 }
 
-pub(super) fn finish<'d, R, O, L, E, B, const ID: u8, const RECONCILE: bool>(
+pub(super) fn finish<'d, R, O, L, E, B, const ID: u8>(
     state: &mut server::Session<'d, R, ID, L, E, O::Retention>,
     app: &R,
     life: &mut O,
-    conn: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
+    conn: &mut scope::Access<'_, 'd, ID, B>,
     handle: id::Handle<id::Driver<'d>, ID>,
     id: requests::Id,
     now: clock::Moment<'d>,

@@ -1,4 +1,5 @@
 use crate::common::conn::next_event;
+use sark_http::field::metadata::block;
 pub mod common;
 
 use dope_quic::{errors::Code, wire::stream::Id};
@@ -20,7 +21,7 @@ fn discards_wrapped_events() {
         assert!(events.push_back(Event::GoAway { id: 0 }).is_ok());
         events.pop_front().expect("queued event");
     }
-    let mut conn = Connection::with_role(event::Role::Server).expect("request server");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("request server");
     let headers: &[u8] = b"\x01\x1b\0\0\xd4\xd7\x50\x0cexample.test\x51\x07/upload";
     Receive::new(&mut conn)
         .shared(Id::ZERO, headers.into(), Boundary::More)

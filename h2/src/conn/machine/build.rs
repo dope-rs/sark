@@ -14,7 +14,7 @@ use crate::conn::{
 impl<'d, F, C, E> Connection<'d, crate::ServerRole, F, C, rules::RejectPush, E>
 where
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     E: event::Evidence,
 {
     pub(crate) fn from_runtime_seed(
@@ -40,15 +40,16 @@ where
         self.streams().retire(key, error)
     }
 
-    pub(crate) fn hold_duplex(&mut self, key: crate::stream::Key) {
-        self.state.active_streams.store.hold_duplex(key);
+    /// # Safety
+    /// This is the same key's first prepared duplex response, before any registry transition.
+    pub(crate) unsafe fn hold_duplex(&mut self, key: crate::stream::Key) {
+        unsafe { self.state.active_streams.store.hold_duplex(key) };
     }
 
-    pub(crate) fn release_duplex(&mut self, key: crate::stream::Key) {
-        self.state
-            .active_streams
-            .store
-            .release(key, crate::conn::registry::store::Notice::Duplex);
+    /// # Safety
+    /// The same key's unique DuplexHead/Duplex input has just been consumed.
+    pub(crate) unsafe fn release_duplex(&mut self, key: crate::stream::Key) {
+        unsafe { self.state.active_streams.store.release_duplex(key) };
     }
 }
 
@@ -56,7 +57,7 @@ impl<'d, R, F, C, A, E> Connection<'d, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {

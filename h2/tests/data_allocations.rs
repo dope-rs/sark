@@ -2,13 +2,14 @@ use common::{
     capacity::{POST, Upload},
     protocol::session::Frame,
 };
+use std::ops::ControlFlow;
+
 use dope_test::alloc::Tracker;
 use o3::buffer::{segments, storage::Shared};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole, ServerRole,
     conn::{
-        DataOutcome,
         config::Config,
         event::Event,
         machine::{Connection, streams},
@@ -38,7 +39,7 @@ fn padded_is_zero_alloc() {
             .expect("ingest padded DATA");
         received = matches!(
             server.ingress().poll_event(),
-            Some(Event::Data { data, .. }) if data.segments().flat_map(|part| part.as_ref().iter()).eq(b"abcdefghijkl".iter())
+            Some(Event::Data { data, .. }) if data.chunks().flatten().eq(b"abcdefghijkl".iter())
         );
     });
 
@@ -72,7 +73,7 @@ fn segments_are_zero_alloc() {
         received = matches!(
             server.ingress().poll_event(),
             Some(Event::Data { data, .. })
-                if data.count() == segments::Count::new(4) && data.segments().flat_map(|part| part.as_ref().iter()).eq(b"abcdefghijkl".iter())
+                if data.count() == segments::Count::new(4) && data.chunks().flatten().eq(b"abcdefghijkl".iter())
         );
     });
 
@@ -95,7 +96,7 @@ fn key_send_is_zero_alloc() {
             .expect("send keyed DATA")
     });
     assert_eq!(allocs, 0);
-    assert!(matches!(sent, DataOutcome::Sent(count) if count.get() == 4));
+    assert!(matches!(sent, ControlFlow::Continue(4)));
 
     let mut server = Connection::<ServerRole>::try_new().expect("server connection");
     server
@@ -117,8 +118,8 @@ fn key_send_is_zero_alloc() {
     assert!((stream.id()) == (key.id()));
     assert!(matches!(boundary, Boundary::End));
     assert!(
-        data.segments()
-            .flat_map(|part| part.as_ref().iter())
+        data.chunks()
+            .flatten()
             .eq(b"abcd")
     );
 }

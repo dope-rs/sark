@@ -1,10 +1,13 @@
-use dope::{core::driver::route::Identity, manifold::client::session::turns};
+use dope::{
+    core::driver::route::Identity,
+    manifold::{client::conn, network::connection::egress},
+};
 use o3::{
     base::cell::{local::Access, region},
     buffer::storage,
 };
 
-use crate::client::{self, channel, headers, mode, protocol, send};
+use crate::client::{self, channel, headers, mode, send};
 
 pub(in crate::client) trait Event<'d, H, ID: Identity> {
     fn handshake(
@@ -16,13 +19,15 @@ pub(in crate::client) trait Event<'d, H, ID: Identity> {
     fn open(
         handler: &mut H,
         port: &channel::Port<'d, ID>,
-        parts: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
+        id: conn::Id<'d, ID>,
+        sink: egress::Queue<'_, 'd, storage::Shared>,
+        region: &mut region::Token<region::Identity<'d>>,
     );
 
     fn message(
         handler: &mut H,
         msg: client::Message<'_>,
-        parts: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
+        region: &mut region::Token<region::Identity<'d>>,
     );
 
     fn close(
@@ -44,17 +49,19 @@ impl<'d, H: client::Handler<'d>, ID: Identity> Event<'d, H, ID> for mode::Local 
     fn open(
         handler: &mut H,
         _: &channel::Port<'d, ID>,
-        parts: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
+        _: conn::Id<'d, ID>,
+        _: egress::Queue<'_, 'd, storage::Shared>,
+        region: &mut region::Token<region::Identity<'d>>,
     ) {
-        handler.open(Access::new(parts.driver.region_token()));
+        handler.open(Access::new(region));
     }
 
     fn message(
         handler: &mut H,
         msg: client::Message<'_>,
-        parts: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
+        region: &mut region::Token<region::Identity<'d>>,
     ) {
-        handler.message(msg, Access::new(parts.driver.region_token()));
+        handler.message(msg, Access::new(region));
     }
 
     fn close(
@@ -78,7 +85,9 @@ impl<'d, H: client::Observer, ID: Identity> Event<'d, H, ID> for mode::Observe {
     fn open(
         handler: &mut H,
         _: &channel::Port<'d, ID>,
-        _: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
+        _: conn::Id<'d, ID>,
+        _: egress::Queue<'_, 'd, storage::Shared>,
+        _: &mut region::Token<region::Identity<'d>>,
     ) {
         handler.open();
     }
@@ -86,7 +95,7 @@ impl<'d, H: client::Observer, ID: Identity> Event<'d, H, ID> for mode::Observe {
     fn message(
         handler: &mut H,
         msg: client::Message<'_>,
-        _: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
+        _: &mut region::Token<region::Identity<'d>>,
     ) {
         handler.message(msg);
     }
@@ -108,21 +117,18 @@ impl<'d, H: client::Egress<'d, ID>, ID: Identity> Event<'d, H, ID> for mode::Egr
     fn open(
         handler: &mut H,
         port: &channel::Port<'d, ID>,
-        parts: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
+        id: conn::Id<'d, ID>,
+        sink: egress::Queue<'_, 'd, storage::Shared>,
+        region: &mut region::Token<region::Identity<'d>>,
     ) {
-        let mut sender = send::Sender::new(
-            parts.conn_id,
-            parts.sink,
-            port,
-            parts.driver.region_token(),
-        );
+        let mut sender = send::Sender::new(id, sink, port, region);
         handler.open(&mut sender);
     }
 
     fn message(
         handler: &mut H,
         msg: client::Message<'_>,
-        _: &mut turns::Parts<'_, 'd, protocol::Connection, storage::Shared, ID>,
+        _: &mut region::Token<region::Identity<'d>>,
     ) {
         handler.message(msg);
     }

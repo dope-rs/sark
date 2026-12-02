@@ -5,12 +5,12 @@ use dope::core::driver::route::Identity;
 use dope::manifold::app::{creation, env, receive};
 use dope::manifold::network::connection::egress::exec;
 use dope::manifold::network::connection::pool::change;
+use dope::manifold::network::connection::pool::recv::input;
 use dope::manifold::network::listener;
 use dope::manifold::network::listener::handler;
 use dope::manifold::timing::interval;
 use dope::net::Listen;
 use dope::net::link::egress::data;
-use dope::manifold::network::connection::pool::recv::input;
 
 use super::Root;
 use crate::server::date;
@@ -36,7 +36,7 @@ where
     DateId: Identity,
     E: env::Spec,
     E::Transport: Listen,
-    E::Wire: input::Execution + 'd,
+    E::Wire: dope::manifold::network::wire::Spec + 'd,
     R: change::Prepare<'w, 'd, ListenerId, E::Wire>,
     B: data::raw::Payload<'d> + 'd,
     I: input::Mode<E::Wire> + receive::Resources,
@@ -56,8 +56,14 @@ where
     >
     where
         A: handler::Application<
-                'w, 'd, ListenerId, Wire = E::Wire, Input = I,
-                Egress = B, EgressTag = K, EgressMode = M,
+                'w,
+                'd,
+                ListenerId,
+                Wire = E::Wire,
+                Input = I,
+                Egress = B,
+                EgressTag = K,
+                EgressMode = M,
             >,
     {
         let listener = self.listener.build(app, watch, driver)?;

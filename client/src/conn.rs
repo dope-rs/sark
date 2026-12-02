@@ -6,7 +6,7 @@ use dope::manifold::client::{close, conn, deadline};
 use dope::manifold::network::connection::egress::reserve::exact;
 use dope::manifold::network::connection::event;
 use o3::{
-    depot::{arena::pool::{Counted, Shared}, queue::indexed::lanes::entry},
+    depot::{arena::pool, queue::indexed::lanes::entry},
     mem::{raw::Owner, rc},
 };
 
@@ -21,7 +21,7 @@ impl Detail for Infallible {
     }
 }
 
-impl<E> Detail for Owner<Counted<E>> {
+impl<E> Detail for Owner<pool::raw::Counted<E>> {
     fn try_clone(&self) -> Result<Self, rc::Error> {
         Owner::try_clone(self)
     }
@@ -44,11 +44,11 @@ pub enum Kind {
 ///
 /// The cause cannot outlive the domain-local store that admitted it.
 #[repr(transparent)]
-pub struct Cause<'owner, E = Infallible>(Shared<'owner, E>);
+pub struct Cause<'owner, E = Infallible>(pool::raw::Shared<'owner, E>);
 
 impl<'owner, E> Cause<'owner, E> {
     #[doc(hidden)]
-    pub const fn new(lease: Shared<'owner, E>) -> Self {
+    pub const fn new(lease: pool::raw::Shared<'owner, E>) -> Self {
         Self(lease)
     }
 }

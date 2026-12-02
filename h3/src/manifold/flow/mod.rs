@@ -26,15 +26,8 @@ use crate::{
     manifold::{self, credits, owners},
 };
 
-pub struct Transport<
-    'd,
-    'a,
-    'scope,
-    const ID: u8,
-    B: stream::Recv = Vec<u8>,
-    const RECONCILE: bool = false,
-> {
-    pub(super) scope: &'a mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
+pub struct Transport<'d, 'a, 'scope, const ID: u8, B: stream::Recv = Vec<u8>> {
+    pub(super) scope: &'a mut scope::Access<'scope, 'd, ID, B>,
     credits: &'a mut credits::Ledger,
     owner: Owner<'scope>,
     receive_handle: Option<Handle<'scope>>,
@@ -45,11 +38,9 @@ pub struct Credit<'scope> {
     inner: credit::Credit<'scope>,
 }
 
-impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const RECONCILE: bool>
-    Transport<'d, 'a, 'scope, ID, B, RECONCILE>
-{
+impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv> Transport<'d, 'a, 'scope, ID, B> {
     pub(super) fn new(
-        scope: &'a mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
+        scope: &'a mut scope::Access<'scope, 'd, ID, B>,
         ledger: &'a mut credits::Ledger,
         owner: Owner<'scope>,
         recv: Option<Handle<'scope>>,
@@ -62,33 +53,35 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const RECONCILE: bool>
         }
     }
 
-    fn pump<P, C, O>(
+    fn pump<P, H, C, O>(
         &mut self,
-        h3: &mut crate::conn::Connection<'d, P>,
+        h3: &mut crate::conn::Connection<'d, P, rules::RejectPush, H>,
         life: &mut O,
         handle: C,
     ) -> Result<report::Report, manifold::Error>
     where
         P: rules::Policy,
+        H: sark_http::field::metadata::block::Initial,
         C: Copy,
         O: life::Mode<C, Id>,
         B: stream::Retain<'d>,
     {
         if O::ENABLED {
-            self.pump_as::<P, C, O>(h3, life, handle)
+            self.pump_as::<P, H, C, O>(h3, life, handle)
         } else {
-            self.pump_as::<P, (), mode::Disabled>(h3, &mut mode::Disabled, ())
+            self.pump_as::<P, H, (), mode::Disabled>(h3, &mut mode::Disabled, ())
         }
     }
 
-    fn pump_as<P, C, O>(
+    fn pump_as<P, H, C, O>(
         &mut self,
-        h3: &mut crate::conn::Connection<'d, P>,
+        h3: &mut crate::conn::Connection<'d, P, rules::RejectPush, H>,
         life: &mut O,
         handle: C,
     ) -> Result<report::Report, manifold::Error>
     where
         P: rules::Policy,
+        H: sark_http::field::metadata::block::Initial,
         C: Copy,
         O: life::Mode<C, Id>,
         B: stream::Retain<'d>,
@@ -104,83 +97,66 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const RECONCILE: bool>
                 {
                     return Err(error.into());
                 }
-                let completed = {
-                    let feedback = h3.session.qpack_decoder;
-                    let Some(write) = h3.queues.front(&mut h3.qpack.feedback, feedback) else {
-                        break 'pump Flush::Drained;
-                    };
-                    let target = write.target();
-                    let id = target.stream_id();
-                    let mut table = self.scope.streams();
-                    let outcome = if let Some(key) = target.key() {
-                        let handle = table
-                            .resident()
-                            .bind(self.owner, Local::new(id, key))
-                            .map_err(resident::Error::Stale)?;
-                        table.try_write(handle, write)
-                    } else {
-                        let id = table
-                            .view()
-                            .resolve_send(id)
-                            .map_err(resident::Error::Stream)?;
-                        match table.send().try_admit(id, write) {
-                            admit::Outcome::Admitted(admitted) => {
-                                admit::Outcome::Admitted(admitted)
-                            }
-                            admit::Outcome::Discarded(discarded) => {
-                                admit::Outcome::Discarded(discarded)
-                            }
-                            admit::Outcome::Blocked { owner } => admit::Outcome::Blocked { owner },
-                            admit::Outcome::Failed { owner, error } => admit::Outcome::Failed {
-                                owner,
-                                error: resident::Error::Stream(error),
-                            },
-                        }
-                    };
-                    match outcome {
+                if let Some(target) = h3.session.qpack_decoder
+                    && !h3.qpack.feedback.is_empty()
+                {
+                    let bytes = h3.qpack.feedback.bytes();
+                    let charge = crate::conn::output::WriteCharge::new(bytes.len(), 0);
+                    match self.admit(target, bytes)? {
                         admit::Outcome::Admitted(admitted) => {
-                            let done = admitted.get().completion();
-                            let charge = if O::ENABLED {
-                                admitted.get().retained()
-                            } else {
-                                Default::default()
-                            };
-                            let source = admitted.source();
-                            owners::Projection::new(&mut *life, handle)
-                                .admitted(charge, source.id());
+                            h3.queues.write_budget.release(
+                                crate::conn::io::write::budget::WriteClass::Critical,
+                                charge,
+                            );
+                            h3.qpack.feedback.clear();
                             admitted.commit();
-                            done
                         }
                         admit::Outcome::Discarded(discarded) => {
-                            let done = discarded.get().completion();
-                            let charge = if O::ENABLED {
-                                discarded.get().retained()
-                            } else {
-                                Default::default()
-                            };
-                            let source = discarded.source();
-                            let cause = discarded.cause();
-                            discarded.commit();
-                            owners::Projection::new(&mut *life, handle).discarded(
+                            h3.queues.write_budget.release(
+                                crate::conn::io::write::budget::WriteClass::Critical,
                                 charge,
-                                source.id(),
-                                cause,
                             );
-                            done
+                            h3.qpack.feedback.clear();
+                            discarded.commit();
                         }
                         admit::Outcome::Blocked { .. } => break 'pump Flush::Blocked,
                         admit::Outcome::Failed { error, .. } => return Err(error.into()),
                     }
-                };
-                match completed {
-                    crate::conn::io::write::Completion::Queued => done = true,
-                    crate::conn::io::write::Completion::Feedback => {
-                        h3.events().resume()?;
-                        if crate::conn::io::ingress::schedule::Status::new(h3).cancelled(None) {
-                            break 'pump Flush::Blocked;
-                        }
+                    h3.events().resume()?;
+                    if crate::conn::io::ingress::schedule::Status::new(h3).cancelled(None) {
+                        break 'pump Flush::Blocked;
                     }
+                    continue;
                 }
+                let Some(write) = h3.queues.front() else {
+                    break 'pump Flush::Drained;
+                };
+                let target = write.target();
+                let id = target.stream_id();
+                match self.admit(target, write)? {
+                    admit::Outcome::Admitted(admitted) => {
+                        let charge = if O::ENABLED {
+                            admitted.get().get().retained()
+                        } else {
+                            Default::default()
+                        };
+                        owners::Projection::new(&mut *life, handle).admitted(charge, id);
+                        admitted.commit();
+                    }
+                    admit::Outcome::Discarded(discarded) => {
+                        let charge = if O::ENABLED {
+                            discarded.get().retained()
+                        } else {
+                            Default::default()
+                        };
+                        let cause = discarded.cause();
+                        discarded.commit();
+                        owners::Projection::new(&mut *life, handle).discarded(charge, id, cause);
+                    }
+                    admit::Outcome::Blocked { .. } => break 'pump Flush::Blocked,
+                    admit::Outcome::Failed { error, .. } => return Err(error.into()),
+                }
+                done = true;
             }
             if h3.queues.has_write(&h3.qpack.feedback) || h3.qpack.has_pending_encoder() {
                 Flush::Pending
@@ -199,10 +175,37 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const RECONCILE: bool>
         }
         Ok(report::Report::new(flush, done))
     }
+
+    fn admit<'loan, W: send::raw::Batch<'d>>(
+        &'loan mut self,
+        target: crate::stream::Target,
+        source: W,
+    ) -> Result<admit::Outcome<'loan, 'd, W, resident::Error, 1>, manifold::Error> {
+        let id = target.stream_id();
+        if let Some(key) = target.key() {
+            let handle = self
+                .scope
+                .bind_resident(self.owner, Local::new(id, key))
+                .map_err(resident::Error::Stale)?;
+            return Ok(self.scope.try_write(handle, source));
+        }
+        let id = self
+            .scope
+            .resolve_send(id)
+            .map_err(resident::Error::Stream)?;
+        Ok(match self.scope.try_admit(id, source) {
+            admit::Outcome::Admitted(admitted) => admit::Outcome::Admitted(admitted),
+            admit::Outcome::Discarded(discarded) => admit::Outcome::Discarded(discarded),
+            admit::Outcome::Blocked { owner } => admit::Outcome::Blocked { owner },
+            admit::Outcome::Failed { owner, error } => admit::Outcome::Failed {
+                owner,
+                error: resident::Error::Stream(error),
+            },
+        })
+    }
 }
 
-impl<'d, 'a, 'scope, const ID: u8, B, const RECONCILE: bool> link::Recv<'d>
-    for Transport<'d, 'a, 'scope, ID, B, RECONCILE>
+impl<'d, 'a, 'scope, const ID: u8, B> link::Recv<'d> for Transport<'d, 'a, 'scope, ID, B>
 where
     B: stream::Retain<'d>,
 {
@@ -210,15 +213,13 @@ where
     type Error = manifold::Error;
 
     fn recv_stream(&mut self, id: Id) -> Result<Receive<'d, Self::Credit>, Self::Error> {
-        let (held, fin) = {
-            let mut table = self.scope.streams();
+        let (held, fin) =
             if let Some(handle) = self.receive_handle.filter(|handle| handle.id() == id) {
-                table.try_hold_eof(handle)?
+                self.scope.try_hold_eof(handle)?
             } else {
-                let recv = table.view().resolve_recv(id)?;
-                table.receive().hold_eof(recv)
-            }
-        };
+                let recv = self.scope.resolve_recv(id)?;
+                self.scope.hold_eof(recv)
+            };
         let Some(held) = held else {
             return Ok(if fin {
                 Receive::Finished
@@ -244,20 +245,16 @@ where
 
     fn accept(&mut self, credit: Self::Credit) -> Result<(), Self::Error> {
         let Credit { id, inner } = credit;
-        let mut table = self.scope.streams();
-        let mut recv = table.receive();
-        self.credits.try_hold(id, inner, &mut recv)?;
+        self.credits.try_hold(id, inner, self.scope)?;
         Ok(())
     }
 
     fn reject(&mut self, credit: Self::Credit) {
-        let mut table = self.scope.streams();
-        credit.inner.release(&mut table.receive());
+        credit.inner.release(self.scope);
     }
 
     fn release(&mut self, id: Id, bytes: NonZero<usize>) -> Result<(), Self::Error> {
         let credit = self.credits.try_take(id, bytes)?;
-        let mut table = self.scope.streams();
-        Ok(credit.release(&mut table.receive())?)
+        Ok(credit.release(self.scope)?)
     }
 }

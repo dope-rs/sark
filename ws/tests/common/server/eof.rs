@@ -87,7 +87,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for Observed<'_> {
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
         conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         handler::Application::timeout(Pin::new(&mut self.get_mut().inner), state, conn, driver)
     }
@@ -104,7 +104,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for Observed<'_> {
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
         conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         handler::Application::activate(Pin::new(&mut self.get_mut().inner), state, conn, driver)
     }
@@ -114,7 +114,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for Observed<'_> {
         state: &mut Self::Conn,
         conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         end: receive::End,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let this = self.get_mut();
         handler::Application::eof(Pin::new(&mut this.inner), state, conn, end, driver);
@@ -128,7 +128,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for Observed<'_> {
         state: &mut Self::Conn,
         conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> receive::Outcome
     where
         'w: 'call,
@@ -149,7 +149,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for Observed<'_> {
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
         conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         handler::Application::send(Pin::new(&mut self.get_mut().inner), state, conn, driver);
     }

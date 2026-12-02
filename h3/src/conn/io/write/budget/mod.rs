@@ -9,7 +9,7 @@ pub(crate) enum WriteClass {
 }
 
 impl WriteClass {
-    pub(in crate::conn) const fn lane(self) -> Index<2> {
+    pub(crate) const fn lane(self) -> Index<2> {
         match self {
             Self::Regular => Index::at::<0>(),
             Self::Critical => Index::at::<1>(),
@@ -74,7 +74,7 @@ impl<'a> Allowance<'a> {
     }
 }
 
-pub(in crate::conn) struct WriteBudget {
+pub(crate) struct WriteBudget {
     retained: output::WriteCharge,
     regular: output::WriteCharge,
     limit: output::WriteCharge,
@@ -248,7 +248,7 @@ impl WriteBudget {
         })
     }
 
-    pub(super) fn release(&mut self, class: WriteClass, charge: output::WriteCharge) {
+    pub(crate) fn release(&mut self, class: WriteClass, charge: output::WriteCharge) {
         self.retained.wire_bytes -= charge.wire_bytes;
         self.retained.resident_bytes -= charge.resident_bytes;
         if class == WriteClass::Regular {
