@@ -8,7 +8,7 @@ pub mod scan;
 pub mod storage;
 pub mod text;
 
-use std::{iter::Copied, marker::PhantomData, slice};
+use std::{borrow::Borrow, iter::Copied, marker::PhantomData, slice};
 
 use o3::buffer::write;
 
@@ -73,36 +73,54 @@ pub trait Encode: encoded::Encoded {
 }
 
 /// Receives one synchronous semantic field plan without staging storage.
-pub trait Sink<'field, Scope: Copy = ()> {
-    fn entry(&mut self, field: Entry<'field, Scope>);
+pub trait Sink<'field, Scope: Copy = ()>: Sized {
+    type Error;
+
+    fn entry(self, field: Entry<'field, Scope>) -> Result<Self, Self::Error>;
 
     /// Emits a preencoded group while retaining each field's indexing policy.
-    fn group(&mut self, group: &Group<'field, Scope>) {
+    fn group<'group: 'field, G: Borrow<Group<'group, Scope>> + ?Sized>(
+        mut self,
+        group: &G,
+    ) -> Result<Self, Self::Error>
+    where
+        Scope: 'group,
+    {
+        let group: &Group<'group, Scope> = group.borrow();
         for entry in group.entries() {
-            self.entry(*entry);
+            self = self.entry(*entry)?;
         }
+        Ok(self)
     }
 
-    fn field(&mut self, name: storage::Lower<&'field [u8], Scope>, value: Value<&'field [u8]>) {
-        self.entry(Entry::new(name, value));
+    fn field(
+        self,
+        name: storage::Lower<&'field [u8], Scope>,
+        value: Value<&'field [u8]>,
+    ) -> Result<Self, Self::Error> {
+        self.entry(Entry::new(name, value))
     }
 
     fn encoded_with<E: Encode>(
-        &mut self,
+        self,
         name: storage::Lower<&'field [u8], Scope>,
         value: E,
         indexing: Indexing,
-    );
+    ) -> Result<Self, Self::Error>;
 
     /// Emits a newly generated value with indexing permitted.
-    fn generated<E: Encode>(&mut self, name: storage::Lower<&'field [u8], Scope>, value: E) {
-        self.encoded_with(name, value, Indexing::Allowed);
+    fn generated<E: Encode>(
+        self,
+        name: storage::Lower<&'field [u8], Scope>,
+        value: E,
+    ) -> Result<Self, Self::Error> {
+        self.encoded_with(name, value, Indexing::Allowed)
     }
 }
 
 /// Borrows and synchronously emits one semantic field plan.
 pub trait Source<Scope: Copy = ()> {
-    fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>);
+    fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error>;
 }
 
 /// Borrows the exact bytes of a typed outgoing field value.
@@ -128,41 +146,45 @@ impl<T: storage::Bytes> Encode for Value<T> {
 }
 
 impl<Scope: Copy, S: Source<Scope> + ?Sized> Source<Scope> for &S {
-    fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>) {
-        (**self).emit(sink);
+    fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        (**self).emit(sink)
     }
 }
 
 impl<Scope: Copy, A: Source<Scope>, B: Source<Scope>> Source<Scope> for (A, B) {
-    fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>) {
-        self.0.emit(sink);
-        self.1.emit(sink);
+    fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        let sink = self.0.emit(sink)?;
+        self.1.emit(sink)
     }
 }
 
 impl<Scope: Copy> Source<Scope> for Option<Entry<'_, Scope>> {
-    fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>) {
-        self.as_slice().emit(sink);
+    fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        self.as_slice().emit(sink)
     }
 }
 
 impl<Scope: Copy> Source<Scope> for [Entry<'_, Scope>] {
-    fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>) {
+    fn emit<'field, Out: Sink<'field, Scope>>(
+        &'field self,
+        mut sink: Out,
+    ) -> Result<Out, Out::Error> {
         for field in self {
-            sink.entry(*field);
+            sink = sink.entry(*field)?;
         }
+        Ok(sink)
     }
 }
 
 impl<Scope: Copy, const N: usize> Source<Scope> for [Entry<'_, Scope>; N] {
-    fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>) {
-        self.as_slice().emit(sink);
+    fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        self.as_slice().emit(sink)
     }
 }
 
 impl<Scope: Copy> Source<Scope> for Vec<Entry<'_, Scope>> {
-    fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>) {
-        self.as_slice().emit(sink);
+    fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        self.as_slice().emit(sink)
     }
 }
 
@@ -171,10 +193,14 @@ impl<'entry, 'value, Scope: Copy> Source<Scope>
 where
     'value: 'entry,
 {
-    fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>) {
+    fn emit<'field, Out: Sink<'field, Scope>>(
+        &'field self,
+        mut sink: Out,
+    ) -> Result<Out, Out::Error> {
         for field in self.clone() {
-            sink.entry(field);
+            sink = sink.entry(field)?;
         }
+        Ok(sink)
     }
 }
 
@@ -182,15 +208,24 @@ impl<'entry, 'value, Scope: Copy> Source<Scope> for slice::Iter<'entry, Entry<'v
 where
     'value: 'entry,
 {
-    fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>) {
+    fn emit<'field, Out: Sink<'field, Scope>>(
+        &'field self,
+        mut sink: Out,
+    ) -> Result<Out, Out::Error> {
         for field in self.clone() {
-            sink.entry(*field);
+            sink = sink.entry(*field)?;
         }
+        Ok(sink)
     }
 }
 
 impl Source<Application> for () {
-    fn emit<'field>(&'field self, _: &mut impl Sink<'field, Application>) {}
+    fn emit<'field, Out: Sink<'field, Application>>(
+        &'field self,
+        sink: Out,
+    ) -> Result<Out, Out::Error> {
+        Ok(sink)
+    }
 }
 
 pub(crate) fn trim_ows_start(mut value: &[u8]) -> &[u8] {
@@ -268,9 +303,9 @@ impl<F> Response<F> {
 }
 
 impl<F: Source<Application>> Source for Response<F> {
-    fn emit<'field>(&'field self, sink: &mut impl Sink<'field>) {
-        sink.entry(Entry::pseudo(Pseudo::Status, self.value.borrow()));
-        self.fields.emit(sink);
+    fn emit<'field, Out: Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        let sink = sink.entry(Entry::pseudo(Pseudo::Status, self.value.borrow()))?;
+        self.fields.emit(sink)
     }
 }
 
@@ -296,6 +331,16 @@ impl<'a> Entry<'a> {
         Entry::from_record(record::Entry::new(
             head::Name::ContentLength.wire(),
             digits.0.split_at(digits.1).1,
+        ))
+    }
+
+    pub const fn content_length_in(
+        value: u64,
+        digits: &'a mut [std::mem::MaybeUninit<u8>; 20],
+    ) -> Self {
+        Self::from_record(record::Entry::new(
+            head::Name::ContentLength.wire(),
+            crate::h1::codec::numbers::raw::decimal_uninit(value, digits),
         ))
     }
 
@@ -401,23 +446,25 @@ impl<'a, Scope: Copy> Group<'a, Scope> {
 }
 
 impl<Scope: Copy> Source<Scope> for Group<'_, Scope> {
-    fn emit<'field>(&'field self, sink: &mut impl Sink<'field, Scope>) {
-        sink.group(self);
+    fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        sink.group(self)
     }
 }
 
 impl<'field, S: Sink<'field>> Sink<'field, Application> for S {
-    fn entry(&mut self, entry: Entry<'field, Application>) {
-        Sink::entry(self, Entry::from_record(entry.0));
+    type Error = <S as Sink<'field>>::Error;
+
+    fn entry(self, entry: Entry<'field, Application>) -> Result<Self, <S as Sink<'field>>::Error> {
+        Sink::entry(self, Entry::from_record(entry.0))
     }
 
     fn encoded_with<E: Encode>(
-        &mut self,
+        self,
         name: storage::Lower<&'field [u8], Application>,
         value: E,
         indexing: Indexing,
-    ) {
-        Sink::encoded_with(self, name.into_inner(), value, indexing);
+    ) -> Result<Self, <S as Sink<'field>>::Error> {
+        Sink::encoded_with(self, name.into_inner(), value, indexing)
     }
 }
 

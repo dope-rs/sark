@@ -1,15 +1,13 @@
 pub mod common;
 
-use std::{ ops};
+use std::{num::NonZero, ops};
 
-use common::requests::{HEAD_LEN, WIRE, ids, shorten, try_layout, try_retain};
-use dope_test::{alloc::Tracker, scope};
+use common::requests::{HEAD_LEN, WIRE, try_layout};
+use dope_core::driver::{Binding, schedule::ready::task::owner::Capacity, settings};
+use dope_test::alloc::Tracker;
 use o3::buffer::storage;
-use sark_core::request::{BindError, Head, View, frame, raw::Parsed};
-use sark_http::{
-    payload::response::{self, Body as _},
-    request::{Bound, Error, Form, Layout, Target, body::Ref, span::Span},
-};
+use sark_core::request::{BindError, Head, Parts, frame};
+use sark_http::request::{Bound, Error, Form, Layout, Seq, Target, span::Span};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -27,93 +25,41 @@ fn rejects_foreign_span() {
 
 #[test]
 fn splits_without_alloc() {
-    const {
-        assert!(
-            std::mem::size_of::<Parsed<Head<storage::Shared>, common::requests::Schema>>()
-                == std::mem::size_of::<((), (), storage::Shared, Layout)>()
+    dope_test::run(settings::Config::default(), |(), _, core| {
+        let binding = Binding::new(
+            core.driver_ref().timer(),
+            Capacity::new(NonZero::<u32>::MIN),
         );
-    }
-    let mut reports = Vec::new();
-    ids(
-        |ids| {
-            let id = (ids.try_next()).expect("request id namespace must remain available");
-            let request = storage::Shared::try_copy(WIRE).expect("test operation must succeed");
-            let owner = request.as_ref().as_ptr();
-            let (retained, alloc) = Tracker::count(|| try_retain(id, request));
-            let retained = retained.expect("retained request");
-
-            assert_eq!(alloc, 0);
-            let head = retained
-                .try_frame_at(0..HEAD_LEN)
-                .expect("head projection must fit the retained frame");
-            assert_eq!(head.as_slice().as_ptr(), owner);
-            assert!(matches!(
-                retained.try_frame_at(ops::Range { start: 2, end: 1 }),
-                Err(frame::Error::Order {
-                    start: 2,
-                    end: 1,
-                    capacity: HEAD_LEN,
-                })
-            ));
-            assert!(matches!(
-                retained.try_frame_at(0..HEAD_LEN + 1),
-                Err(frame::Error::Bounds {
-                    start: 0,
-                    end,
-                    capacity: HEAD_LEN,
-                }) if end == HEAD_LEN + 1
-            ));
-            let body = retained.into_body();
-            assert_eq!(body.as_slice(), Some(&WIRE[HEAD_LEN..]));
-        },
-        |event| reports.push(event),
-        |result| {
-            result
-                .as_ref()
-                .map_err(scope::Error::cause)
-                .expect("driver lifetime");
-        },
-    );
-    assert!(
-        reports.is_empty(),
-        "identity-only scope returned I/O: {reports:?}"
-    );
-}
-
-#[test]
-fn reports_ranges() {
-    let layout = try_layout().expect("request layout");
-    let head = Head::<_>::bind(WIRE, layout).expect("request layout must bind to its wire storage");
-    let view = View::from_head(head, Ref::discarded(4));
-    assert!(matches!(
-        view.try_path(ops::Range { start: 2, end: 1 }),
-        Err(frame::Error::Order {
-            start: 2,
-            end: 1,
-            capacity: 6,
-        })
-    ));
-    assert!(matches!(
-        view.try_path(0..7),
-        Err(frame::Error::Bounds {
-            start: 0,
-            end: 7,
-            capacity: 6,
-        })
-    ));
-}
-
-#[test]
-fn shortens_borrow() {
-    let layout = try_layout().expect("request layout");
-    let head = Head::<_>::bind(WIRE, layout).expect("request layout must bind to its wire storage");
-    let request = View::from_head(head, Ref::discarded(4));
-    let scope = ();
-    let view = shorten(request, &scope);
-    let path = view
-        .try_path(0..6)
-        .expect("borrowed path must retain the source lifetime");
-    assert_eq!(response::Body::as_slice(&path), Some(b"/items".as_slice()));
+        let ids = Seq::new(binding.sequence());
+        let id = ids
+            .try_next()
+            .expect("request id namespace must remain available");
+        let request = storage::Shared::try_copy(&WIRE[..HEAD_LEN]).expect("head storage");
+        let pointer = request.as_ref().as_ptr();
+        let layout = try_layout().expect("request layout");
+        let (parts, allocations) = Tracker::count(|| {
+            let head = Head::<_>::bind(request, layout).expect("retained head");
+            Parts::from_head(id, head)
+        });
+        assert_eq!(allocations, 0);
+        let head = parts
+            .try_frame_at(0..HEAD_LEN)
+            .expect("head projection must fit the retained frame");
+        assert_eq!(head.as_slice().as_ptr(), pointer);
+        assert!(matches!(
+            parts.try_frame_at(ops::Range { start: 2, end: 1 }),
+            Err(frame::Error::Order {
+                start: 2,
+                end: 1,
+                capacity: HEAD_LEN
+            })
+        ));
+        assert!(matches!(
+            parts.try_frame_at(0..HEAD_LEN + 1),
+            Err(frame::Error::Bounds { start: 0, end, capacity: HEAD_LEN })
+                if end == HEAD_LEN + 1
+        ));
+    });
 }
 
 #[test]

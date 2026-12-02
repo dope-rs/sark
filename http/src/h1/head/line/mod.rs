@@ -1,12 +1,10 @@
 mod cursor;
 pub mod error;
-mod owned;
 mod version;
 use std::{borrow::Borrow, num::NonZero};
 
 pub(in crate::h1::head) use cursor::Cursor;
 use o3::buffer::{bytes::window::Snapshot, storage};
-pub use owned::{Owned, Parts};
 pub use version::Version;
 
 use crate::{
@@ -24,8 +22,38 @@ pub(in crate::h1::head) enum Progress<T> {
 }
 
 #[derive(Clone, Copy)]
-pub struct Request<'a, P = Parts> {
-    source: &'a [u8],
+pub struct Parts {
+    target: span::Span,
+    plan: target::Target,
+    version: Version,
+    matched: Option<method::Known>,
+}
+
+impl Parts {
+    pub const fn target_span(&self) -> span::Span {
+        self.target
+    }
+
+    pub const fn plan(&self) -> target::Target {
+        self.plan
+    }
+
+    pub const fn version(&self) -> Version {
+        self.version
+    }
+
+    pub const fn matched(&self) -> Option<method::Known> {
+        self.matched
+    }
+
+    pub const fn end(&self) -> usize {
+        self.target.end() + 11
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Request<S, P = Parts> {
+    source: S,
     parts: P,
 }
 
@@ -37,22 +65,18 @@ pub struct Response<'a> {
     status: Code,
 }
 
-impl Request<'_> {
-    /// Checks for no CR except an optional trailing CR.
-    pub fn try_partial(bytes: &[u8]) -> Result<(), error::Request> {
-        Cursor::pending(bytes)?;
-        Ok(())
+pub fn try_partial(bytes: &[u8]) -> Result<(), error::Request> {
+    Cursor::pending(bytes)?;
+    Ok(())
+}
+
+impl<S: o3::buffer::raw::Source> Request<S> {
+    pub fn parse(source: S) -> Result<Option<Self>, error::Request> {
+        Self::parse_with(source, method::Known::ALL)
     }
 
-    pub fn parse(bytes: &[u8]) -> Result<Option<Request<'_>>, error::Request> {
-        Self::parse_with(bytes, method::Known::ALL)
-    }
-
-    #[doc(hidden)]
-    pub fn parse_with<'a>(
-        bytes: &'a [u8],
-        methods: u8,
-    ) -> Result<Option<Request<'a>>, error::Request> {
+    pub fn parse_with(source: S, methods: u8) -> Result<Option<Self>, error::Request> {
+        let bytes = source.as_ref();
         let Some((mend, matched)) = parse_method(bytes, methods)? else {
             return Ok(None);
         };
@@ -87,8 +111,8 @@ impl Request<'_> {
             return Err(error::Request::Syntax);
         }
         Ok(Some(Request {
-            source: bytes,
-            parts: owned::Parts {
+            source,
+            parts: Parts {
                 target,
                 plan,
                 version,
@@ -96,10 +120,10 @@ impl Request<'_> {
             },
         }))
     }
+}
 
-    pub(in crate::h1::head) fn progress(
-        bytes: &[u8],
-    ) -> Result<Progress<Request<'_>>, error::Request> {
+impl<'a> Request<&'a [u8]> {
+    pub(in crate::h1::head) fn progress(bytes: &'a [u8]) -> Result<Progress<Self>, error::Request> {
         match Self::parse(bytes)? {
             Some(request) => Ok(Progress::Complete(request)),
             None => Cursor::pending(bytes).map(Progress::Partial),
@@ -150,33 +174,47 @@ fn parse_known(bytes: &[u8], methods: u8) -> Option<(usize, method::Known)> {
     }
 }
 
-impl<'a, P: Borrow<Parts>> Request<'a, P> {
-    pub(crate) const fn source(&self) -> &'a [u8] {
+impl<S, P> Request<S, P> {
+    pub fn owner(&self) -> &S {
+        &self.source
+    }
+
+    pub fn into_source(self) -> S {
         self.source
     }
+}
 
-    pub fn as_ref(&self) -> Request<'a, &Parts> {
-        Request { source: self.source, parts: self.parts.borrow() }
+impl<S: o3::buffer::raw::Source, P: Borrow<Parts>> Request<S, P> {
+    pub(crate) fn source(&self) -> &[u8] {
+        self.source.as_ref()
     }
 
-    pub fn method(&self) -> &'a [u8] {
+    pub fn request(&self) -> Request<&[u8], &Parts> {
+        Request {
+            source: self.source.as_ref(),
+            parts: self.parts.borrow(),
+        }
+    }
+
+    pub fn method(&self) -> &[u8] {
         self.parts().0
     }
 
-    pub fn target(&self) -> &'a [u8] {
+    pub fn target(&self) -> &[u8] {
         self.parts().1
     }
 
-    fn parts(&self) -> (&'a [u8], &'a [u8]) {
+    fn parts(&self) -> (&[u8], &[u8]) {
         let target = self.parts.borrow().target;
+        let source = self.source.as_ref();
         // SAFETY: Request's private constructors admit a nonempty method, its
         // space, the target, and the following version in this exact source.
-        // Owned retains these parts only with its unchanged Source prefix;
+        // Snapshot requests retain these parts only with their unchanged source prefix;
         // snapshots copy that prefix. Both ranges remain within this loan.
         unsafe {
             (
-                self.source.get_unchecked(..target.start() - 1),
-                self.source.get_unchecked(target.start()..target.end()),
+                source.get_unchecked(..target.start() - 1),
+                source.get_unchecked(target.start()..target.end()),
             )
         }
     }
@@ -205,42 +243,121 @@ impl<'a, P: Borrow<Parts>> Request<'a, P> {
         self.parts.borrow().plan
     }
 
-    pub fn path(&self) -> Option<&'a [u8]> {
-        self.parts.borrow().plan.route_path(self.source)
+    pub fn path(&self) -> Option<&[u8]> {
+        self.parts.borrow().plan.route_path(self.source.as_ref())
     }
 
-    pub fn query(&self) -> Option<crate::request::query::Entries<'a, true>> {
+    pub fn query(&self) -> Option<crate::request::query::Entries<'_, true>> {
         crate::request::query::Entries::line(self)
     }
 
-    pub fn authority(&self) -> Option<&'a [u8]> {
-        self.parts.borrow()
+    pub fn authority(&self) -> Option<&[u8]> {
+        self.parts
+            .borrow()
             .plan
             .authority()
-            .and_then(|span| span.get(self.source))
+            .and_then(|span| span.get(self.source.as_ref()))
     }
 
     /// Retains this exact input and line proof in one append-only allocation.
     pub fn try_line_snapshot<const MAX: usize>(
         &self,
         capacity: NonZero<usize>,
-    ) -> Result<Owned<MAX>, storage::AllocError> {
+    ) -> Result<Request<Snapshot<MAX>>, storage::AllocError> {
         // SAFETY: Request's private constructor admitted the complete version
         // and CRLF through end() in this exact immutable source.
-        let line = unsafe { self.source.get_unchecked(..self.end()) };
+        let line = unsafe { self.source.as_ref().get_unchecked(..self.end()) };
         let source = Snapshot::try_copy(line, capacity)?;
-        Ok(Owned { source, parts: *self.metadata() })
+        Ok(Request {
+            source,
+            parts: *self.metadata(),
+        })
     }
 
     pub fn try_snapshot<const MAX: usize>(
         &self,
         capacity: NonZero<usize>,
-    ) -> Result<Owned<MAX>, storage::AllocError> {
-        let source = Snapshot::try_copy(self.source, capacity)?;
-        Ok(Owned {
+    ) -> Result<Request<Snapshot<MAX>>, storage::AllocError> {
+        let source = Snapshot::try_copy(self.source.as_ref(), capacity)?;
+        Ok(Request {
             source,
             parts: *self.metadata(),
         })
+    }
+}
+
+impl<const MAX: usize> Request<Snapshot<MAX>> {
+    pub fn try_parse(
+        source: Snapshot<MAX>,
+        methods: u8,
+    ) -> Result<
+        std::ops::ControlFlow<Snapshot<MAX>, Self>,
+        o3::mem::Rejected<Snapshot<MAX>, error::Request>,
+    > {
+        let parts = match Request::parse_with(source.as_ref(), methods) {
+            Ok(Some(request)) => request.parts,
+            Ok(None) => return Ok(std::ops::ControlFlow::Break(source)),
+            Err(error) => return Err(o3::mem::Rejected::new(source, error)),
+        };
+        Ok(std::ops::ControlFlow::Continue(Self { source, parts }))
+    }
+
+    pub fn view(&self) -> o3::buffer::View<'_, Snapshot<MAX>> {
+        o3::buffer::View::new(&self.source)
+    }
+}
+
+impl<S: o3::buffer::raw::Source, P> AsRef<[u8]> for Request<S, P> {
+    fn as_ref(&self) -> &[u8] {
+        self.source.as_ref()
+    }
+}
+
+impl<const MAX: usize> o3::buffer::write::Sink for Request<Snapshot<MAX>> {
+    type Error = storage::AllocError;
+
+    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.source.write_slice(bytes)
+    }
+
+    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
+        self.source.write_slices(slices)
+    }
+}
+
+// SAFETY: the private Snapshot retains the exact initialized source; shared access
+// preserves its prefix, and every write::Sink operation only appends.
+unsafe impl<const MAX: usize> o3::buffer::raw::Source for Request<Snapshot<MAX>> {}
+
+impl<S> Borrow<Parts> for Request<S> {
+    fn borrow(&self) -> &Parts {
+        &self.parts
+    }
+}
+
+impl<S> From<Request<S>> for Parts {
+    fn from(owner: Request<S>) -> Self {
+        let Request { source, parts } = owner;
+        drop(source);
+        parts
+    }
+}
+
+impl<S: o3::buffer::raw::Source, P: Borrow<Parts>> From<(&Request<S, P>, NonZero<usize>)>
+    for Parts
+{
+    fn from((line, _): (&Request<S, P>, NonZero<usize>)) -> Self {
+        *line.metadata()
+    }
+}
+
+impl<S: o3::buffer::raw::Source, P: Borrow<Parts>, const MAX: usize>
+    TryFrom<(&Request<S, P>, NonZero<usize>)> for Request<Snapshot<MAX>>
+{
+    type Error = storage::AllocError;
+
+    fn try_from((line, capacity): (&Request<S, P>, NonZero<usize>)) -> Result<Self, Self::Error> {
+        line.try_line_snapshot(capacity)
     }
 }
 
@@ -311,5 +428,5 @@ fn parse_response(line: &[u8], end: usize) -> Result<Response<'_>, error::Respon
     })
 }
 
-const _: () = assert!(core::mem::size_of::<Request<'_>>() <= 10 * core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<Request<&[u8]>>() <= 10 * core::mem::size_of::<usize>());
 const _: () = assert!(core::mem::size_of::<Response<'_>>() <= 4 * core::mem::size_of::<usize>());

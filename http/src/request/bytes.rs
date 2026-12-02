@@ -2,16 +2,14 @@ use std::{mem, ops};
 
 use o3::{
     buffer::{
-        bytes::scope,
         resident,
-        segments::Source,
+        segments,
         storage::{self, range},
     },
     mem::Rejected,
 };
 
 use crate::{
-    owner::{handoff, handoff::stage},
     payload::{owned, response},
     request::Id,
 };
@@ -21,7 +19,7 @@ use crate::{
 /// Projection cannot extend the request owner's lifetime.
 #[repr(C)]
 pub struct Bytes<'d> {
-    owner: resident::Shared<'d>,
+    owner: storage::Shared<resident::State<'d>>,
     id: Id<'d>,
 }
 
@@ -29,18 +27,18 @@ impl<'d> Bytes<'d> {
     #[doc(hidden)]
     pub fn from_shared(id: Id<'d>, owner: storage::Shared) -> Self {
         Self {
-            owner: resident::Shared::from(owner),
+            owner: storage::Shared::<resident::State<'_>>::from(owner),
             id,
         }
     }
 
     #[doc(hidden)]
-    pub const fn new(id: Id<'d>, owner: resident::Shared<'d>) -> Self {
+    pub const fn new(id: Id<'d>, owner: storage::Shared<resident::State<'d>>) -> Self {
         Self { owner, id }
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        self.owner.as_slice()
+        self.owner.as_ref()
     }
 
     pub fn len(&self) -> usize {
@@ -51,7 +49,7 @@ impl<'d> Bytes<'d> {
         self.owner.is_empty()
     }
 
-    pub fn into_inner(self) -> resident::Shared<'d> {
+    pub fn into_inner(self) -> storage::Shared<resident::State<'d>> {
         self.owner
     }
 
@@ -60,7 +58,10 @@ impl<'d> Bytes<'d> {
         let Self { owner, id } = self;
         match owner.project(visible) {
             Ok(owner) => Ok(Self { owner, id }),
-            Err(rejected) => Err(rejected.map(|owner| Self { owner, id })),
+            Err(rejected) => {
+                let (owner, error) = rejected.into_parts();
+                Err(Rejected::new(Self { owner, id }, error))
+            }
         }
     }
 
@@ -68,27 +69,51 @@ impl<'d> Bytes<'d> {
     pub const fn id(&self) -> Id<'d> {
         self.id
     }
-
 }
 
-impl<'d> response::Body<'d> for Bytes<'d> {
+impl<'d, Ranges: Copy + 'd> response::Body<'d, Ranges> for Bytes<'d> {
     type Bound = resident::bound::Unbounded;
-    type Selected<S, B> = handoff::Selection<'d, S, B>;
+    type Prepared = Option<(Id<'d>, storage::NonEmpty<storage::Shared<resident::State<'d>>>)>;
 
     fn len(&self) -> usize {
-        self.owner.len()
+        Bytes::len(self)
     }
-
     fn as_slice(&self) -> Option<&[u8]> {
-        Some(self.owner.as_slice())
+        Some(self.owner.as_ref())
     }
 
-    fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
-        self,
-        slot: &handoff::Slot<'req, 'd, H, O>,
-    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
+    fn try_prepare(self) -> Result<Self::Prepared, owned::Error> {
         let Self { owner, id } = self;
-        Ok(slot.request(id, Source::from(owner)))
+        Ok(match storage::NonEmpty::try_new(owner) {
+            Ok(owner) => Some((id, owner)),
+            Err(empty) => {
+                drop(empty);
+                None
+            }
+        })
+    }
+
+    fn store<
+        'place,
+        const DEFERRED_FIXED: bool,
+        S,
+        D: response::Destination<'place, 'd, S, Ranges>,
+    >(
+        body: Self::Prepared,
+        place: D::Place,
+        current: Option<Id<'d>>,
+    ) -> D::Stored {
+        match body {
+            Some((id, body)) => {
+                let body = segments::raw::Data::from(body);
+                if current == Some(id) {
+                    D::retained::<true>(place, body)
+                } else {
+                    D::retained::<false>(place, body)
+                }
+            }
+            None => D::empty(place),
+        }
     }
 }
 

@@ -41,7 +41,7 @@ fn required_keeps_empty_and_expanding_members() {
             .decode(iter::once(encoded.as_ref()), spare)
             .as_ref()
             .expect("complete gzip member");
-        assert_eq!(decoded.as_slice(), original);
+        assert_eq!(decoded.as_ref(), original);
     }
 }
 

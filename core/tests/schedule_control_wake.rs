@@ -39,7 +39,7 @@ fn resumes_inserted_control() {
     ] {
         let mut run = Runtime::try_bounded(capacity::Count::new(1), capacity::Count::new(1))
             .expect("one resident slot");
-        run.vacant(key)
+        run.try_vacant(key)
             .expect("vacant control slot")
             .insert(Stage::Trailer, Some(block));
         assert_eq!(run.wake(wake), 1);

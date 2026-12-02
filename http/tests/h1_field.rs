@@ -32,16 +32,26 @@ fn request_fields() {
 
     let expect = expect::State::default().push(b"100-Continue");
     assert!(expect.finish(framing::RequestBody::Empty) == Ok(expect::Decision::None));
-    assert!(expect.finish(framing::RequestBody::Fixed(1)) == Ok(expect::Decision::Continue));
+    assert!(
+        expect.finish(framing::RequestBody::Fixed(
+            core::num::NonZero::new(1).expect("positive")
+        )) == Ok(expect::Decision::Continue)
+    );
     assert!(expect.push(b"100-continue") == expect);
     assert!(expect.push(b" , ") == expect);
 
     let invalid = expect::State::default().push(b"100-continue, fancy");
-    assert!(invalid.finish(framing::RequestBody::Fixed(1)) == Err(expect::Error::Unsupported));
+    assert!(
+        invalid.finish(framing::RequestBody::Fixed(
+            core::num::NonZero::new(1).expect("positive")
+        )) == Err(expect::Error::Unsupported)
+    );
     assert!(
         invalid
             .push(b"100-continue")
-            .finish(framing::RequestBody::Fixed(1))
+            .finish(framing::RequestBody::Fixed(
+                core::num::NonZero::new(1).expect("positive")
+            ))
             == Err(expect::Error::Unsupported)
     );
 

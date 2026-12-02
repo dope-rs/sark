@@ -1,6 +1,6 @@
 use crate::common::nested::Empty;
 pub mod common;
-use o3::buffer::{storage, write::Slice};
+use o3::buffer::{storage, write};
 use sark_http::payload::response::encoded::Plan;
 use sark_json::{
     parsing,
@@ -24,7 +24,7 @@ fn rejects_overflow() {
         .map_err(|rejected| rejected.discard())
         .expect("size");
     let error = plan
-        .write(&mut Slice::new(&mut []))
+        .write(&mut write::raw::Slice::new(&mut []))
         .expect_err("overflow must report the exact sink failure");
     assert!(
         matches!(error, storage::BuildError::Build(_)),
@@ -44,7 +44,7 @@ fn empty_view_exact() {
         .expect("size");
     assert_eq!(plan.limit(), 2);
     let mut bytes = [0; 2];
-    plan.write(&mut Slice::new(&mut bytes))
+    plan.write(&mut write::raw::Slice::new(&mut bytes))
         .expect("write exact empty JSON object");
     assert_eq!(&bytes, b"{}");
 }

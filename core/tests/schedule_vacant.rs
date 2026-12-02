@@ -21,13 +21,13 @@ fn some<T>(value: Option<T>) -> T {
 fn vacancy_is_zero_alloc() {
     let mut run = Runtime::<Handle, usize, Blocked>::try_new().expect("bounded runtime fixture");
     let (_, allocs) = Tracker::count(|| {
-        some(run.vacant(Handle::key(0))).insert(7, None);
+        run.try_vacant(Handle::key(0)).expect("vacant owner").insert(7, None);
     });
 
     assert_eq!(allocs, 0);
     assert_eq!(run.get(Handle::key(0)), Some(&7));
-    assert!(run.vacant(Handle::key(0)).is_none());
-    assert!(run.vacant(Handle::key(1)).is_none());
+    assert!(run.try_vacant(Handle::key(0)).is_err());
+    assert!(run.try_vacant(Handle::key(1)).is_err());
 }
 
 #[test]
@@ -128,8 +128,8 @@ fn owner_survives_excluded() -> Result<(), &'static str> {
 #[test]
 fn probe_keeps_empty() {
     let mut run = Runtime::<Handle, usize, Blocked>::try_new().expect("bounded runtime fixture");
-    assert!(run.vacant(Handle::key(4)).is_none());
-    assert!(run.vacant(Handle::key(0)).is_some());
+    assert!(run.try_vacant(Handle::key(4)).is_err());
+    assert!(run.try_vacant(Handle::key(0)).is_ok());
     assert!(!run.contains(Handle::key(0)));
     assert_eq!(run.len(), 0);
 }

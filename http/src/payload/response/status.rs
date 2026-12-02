@@ -10,6 +10,21 @@ pub struct Error {
     actual: u16,
 }
 
+pub trait Source {
+    type Value: Copy;
+
+    fn code(value: Self::Value) -> Code;
+}
+
+impl Source for Code {
+    type Value = Code;
+
+    #[inline]
+    fn code(value: Code) -> Code {
+        value
+    }
+}
+
 impl Code {
     pub const CONTINUE: Self = Self::exact::<100>();
     pub const SWITCHING_PROTOCOLS: Self = Self::exact::<101>();

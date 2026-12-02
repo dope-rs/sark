@@ -8,7 +8,7 @@ use sark_http::{
     field::{
         head::Name,
         metadata::{
-            block::{Connect, Form, Gate, Kind, Plan, Validation, Version},
+            block::{Connect, Form, Gate, Initial as _, Kind, Plan, Validation, Version},
             map::record::Span,
         },
     },
@@ -26,13 +26,13 @@ fn requires_nonempty_port() {
                     (Name::Authority, Span::new(first, second)),
                 ];
                 for _ in 0..2 {
-                    let mut gate = Gate::new(Kind::Request, Connect::Disabled, version);
+                    let mut gate = Gate::new(Kind::Initial, Connect::Disabled, version);
                     for (name, value) in fields {
                         let check = gate.accept_name(name);
                         assert_eq!(check, Validation::Valid);
                         assert_eq!(gate.accept_value(name, value), Validation::Valid);
                     }
-                    let (plan, check) = gate.finish().into_parts();
+                    let (plan, check) = Plan::finish(gate).into_parts();
                     assert_eq!(check, expected);
                     assert_eq!(
                         plan.map(Plan::form),
@@ -59,7 +59,7 @@ fn preserves_other_forms() {
             ];
             for _ in 0..2 {
                 let (plan, check) =
-                    Gate::new(Kind::Request, Connect::Enabled, version).fields(&fields);
+                    Gate::new(Kind::Initial, Connect::Enabled, version).fields(&fields);
                 assert_eq!(check, Validation::Valid);
                 assert_eq!(plan.map(Plan::form), Some(Form::ExtendedConnect));
                 fields.reverse();
@@ -75,7 +75,7 @@ fn host_port_does_not_admit() {
             if expected == Validation::Valid {
                 continue;
             }
-            let (plan, check) = Gate::new(Kind::Request, Connect::Disabled, version).fields(&[
+            let (plan, check) = Gate::new(Kind::Initial, Connect::Disabled, version).fields(&[
                 (Name::Authority, value),
                 (Name::Method, METHOD),
                 (Name::Host, HOST),

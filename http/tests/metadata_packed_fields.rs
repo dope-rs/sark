@@ -37,11 +37,18 @@ fn generated_is_atomic() -> Result<(), map::Error> {
 
     for written in 0..=1 {
         let mut writer = fields.try_entry(b"x-generated", 4, field::Indexing::Allowed)?;
-        writer.write_slice(&b"short"[..written]).map_err(map::Error::Write)?;
-        let error = writer.write_slice(&b"short"[written..]).expect_err("value too large");
+        writer
+            .write_slice(&b"short"[..written])
+            .map_err(map::Error::Write)?;
+        let error = writer
+            .write_slice(&b"short"[written..])
+            .expect_err("value too large");
         assert_eq!(
             error.into_parts(),
-            (NonZero::new(5 - written).expect("nonempty write"), 4 - written),
+            (
+                NonZero::new(5 - written).expect("nonempty write"),
+                4 - written
+            ),
         );
         drop(writer);
         assert_eq!(fields.as_bytes(), stable);
@@ -51,7 +58,10 @@ fn generated_is_atomic() -> Result<(), map::Error> {
     writer.write_slice(b"short").map_err(map::Error::Write)?;
     assert_eq!(
         writer.commit(),
-        Err(map::Error::ValueLengthMismatch { expected: 6, actual: 5 }),
+        Err(map::Error::ValueLengthMismatch {
+            expected: 6,
+            actual: 5
+        }),
     );
     assert_eq!(fields.as_bytes(), stable);
 
@@ -75,10 +85,11 @@ fn nested_keep_owners() -> Result<(), map::Error> {
     right.write_slice(b"BC").map_err(map::Error::Write)?;
     right.commit()?;
     left.commit()?;
-    assert!(first.iter().eq([
-        Entry::new(b"x-stable", b"retained"),
-        Entry::new(b"a", b"A"),
-    ]));
+    assert!(
+        first
+            .iter()
+            .eq([Entry::new(b"x-stable", b"retained"), Entry::new(b"a", b"A"),])
+    );
     assert!(second.iter().eq([Entry::new(b"other", b"BC")]));
     Ok(())
 }
@@ -180,10 +191,8 @@ fn retains_never_index() {
     let mut output = map::Fields::new();
     let mut store = indexing::Store {
         fields: &mut output,
-        result: Ok(()),
     };
-    entries.emit(&mut store);
-    store.result.expect("stored fields");
+    entries.emit(&mut store).expect("stored fields");
     assert!(output.iter().eq(indexing::FIELDS));
 }
 
@@ -222,10 +231,12 @@ fn group_keeps_indexing() {
     let mut output = map::Fields::new();
     let mut store = indexing::Store {
         fields: &mut output,
-        result: Ok(()),
     };
-    indexing::EMPTY.emit(&mut store);
-    indexing::GROUP.emit(&mut store);
-    store.result.expect("stored group fields");
+    indexing::EMPTY
+        .emit(&mut store)
+        .expect("stored group fields");
+    indexing::GROUP
+        .emit(&mut store)
+        .expect("stored group fields");
     assert!(output.iter().eq(indexing::FIELDS));
 }

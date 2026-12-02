@@ -6,8 +6,8 @@ mod start;
 mod track;
 
 pub(in crate::body) use advance::Advance;
-use bound::{Bound, Kind};
-pub use bound::Extent;
+use bound::Kind;
+pub use bound::{Bound, Extent};
 pub use error::Error;
 pub use plan::Plan;
 pub use start::{Empty, Start};
@@ -46,35 +46,38 @@ pub struct Open;
 #[derive(Clone, Copy, Debug)]
 pub struct Finished;
 
+#[derive(Clone, Copy, Debug)]
+pub struct Buffered;
 mod phase {
     pub trait Sealed {}
     impl Sealed for super::Open {}
     impl Sealed for super::Finished {}
+    impl Sealed for super::Buffered {}
 }
-
 pub trait Phase: phase::Sealed + Copy {
-    type End: Copy;
-    type Wait: Copy;
-    type Contiguous<'d>;
+    type Storage<'d, C: crate::body::Codec<'d>, I: Copy, R: Copy>;
     type Track<B: Extent>;
-
-    const BOUNDARY: core::ops::ControlFlow<Self::End, Self::Wait>;
-
     fn len<B: Extent>(track: &Self::Track<B>) -> usize;
-
-    /// # Safety
-    /// The root owns both codec layouts at this exact destination.
-    unsafe fn seeded_at<'a, 'd, C: crate::body::Codec<'d>>(
-        owner: o3::mem::slot::Occupied<'a, C::State<Open>>,
-        output: *mut core::mem::MaybeUninit<C::State<Self>>,
-    ) -> o3::mem::slot::Occupied<'a, C::State<Self>>;
-
-    fn contiguous<'d>(
-        state: &mut Self::Contiguous<'d>,
-        budget: core::num::NonZero<usize>,
-        original_parts: &o3::buffer::segments::Count,
-    ) -> core::task::Poll<Result<
-        core::ops::ControlFlow<(Self::End, o3::buffer::resident::Shared<'d>), Self::Wait>,
-        o3::buffer::storage::AllocError,
-    >>;
+}
+impl Phase for Open {
+    type Storage<'d, C: crate::body::Codec<'d>, I: Copy, R: Copy> = C::Open<I, R>;
+    type Track<B: Extent> = Track<Self, B>;
+    fn len<B: Extent>(track: &Self::Track<B>) -> usize {
+        track.len()
+    }
+}
+impl Phase for Finished {
+    type Storage<'d, C: crate::body::Codec<'d>, I: Copy, R: Copy> = C::Finished<I, R>;
+    type Track<B: Extent> = usize;
+    fn len<B: Extent>(track: &usize) -> usize {
+        *track
+    }
+}
+impl Phase for Buffered {
+    type Storage<'d, C: crate::body::Codec<'d>, I: Copy, R: Copy> =
+        <C::Buffer as crate::body::Buffer<'d>>::Storage<I, R>;
+    type Track<B: Extent> = usize;
+    fn len<B: Extent>(track: &usize) -> usize {
+        *track
+    }
 }

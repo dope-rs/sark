@@ -1,5 +1,7 @@
 //! HTTP/1 message framing and final admission plans.
 
+use core::num::NonZero;
+
 use crate::{
     field::text::Ascii,
     h1::{
@@ -141,9 +143,9 @@ impl Fields {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RequestBody {
+pub enum RequestBody<B = NonZero<usize>> {
     Empty,
-    Fixed(usize),
+    Fixed(B),
     Chunked,
 }
 
@@ -340,10 +342,13 @@ impl Message {
                 Transfer::None => Ok(RequestBody::Empty),
             };
         }
-        match self.content_length {
-            None | Some(0) => Ok(RequestBody::Empty),
-            Some(length) => Ok(RequestBody::Fixed(length)),
-        }
+        Ok(match self.content_length {
+            None => RequestBody::Empty,
+            Some(length) => match NonZero::new(length) {
+                None => RequestBody::Empty,
+                Some(length) => RequestBody::Fixed(length),
+            },
+        })
     }
 
     #[inline]

@@ -1,5 +1,6 @@
 use crate::field::metadata::map::record;
 pub mod block;
+pub mod hpack;
 #[doc(hidden)]
 pub mod huffman;
 #[doc(hidden)]

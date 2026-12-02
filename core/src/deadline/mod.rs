@@ -1,14 +1,12 @@
 //! Exact, protocol-neutral exchange deadline scheduling.
 
 use core::cmp;
-use std::mem;
+use std::{mem, ptr::NonNull};
 
 use o3::{
+    alloc::raw::Block,
     base::time::Positive,
-    depot::{
-        capacity,
-        heap::{self, resident},
-    },
+    depot::{self, capacity, heap},
 };
 
 use crate::manifold;
@@ -136,11 +134,12 @@ impl Mutation {
     }
 }
 
-impl From<heap::Change> for Mutation {
-    fn from(change: heap::Change) -> Self {
-        match change {
-            heap::Change::Contents => Self::Contents,
-            heap::Change::Minimum => Self::Earliest,
+impl Mutation {
+    fn at(position: usize) -> Self {
+        if position == 0 {
+            Self::Earliest
+        } else {
+            Self::Contents
         }
     }
 }
@@ -198,7 +197,7 @@ pub trait Book<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord = WakeReason>
 /// One-allocation total, ingress, work, and wake agenda. Separate ingress and
 /// work lanes allow duplex body receipt and application work to overlap.
 pub struct Agenda<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord = WakeReason> {
-    heap: resident::Min<K, Scheduled<P, W>, Lane<P, W>>,
+    heap: Heap<K, Scheduled<P, W>, Lane<P, W>, NonNull<Lane<P, W>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -218,9 +217,31 @@ const _: () = {
     assert!(mem::align_of::<Wake<u64>>() == mem::align_of::<Scheduled<u64>>());
 };
 
-enum Plan<'a, K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> {
-    Vacant(resident::Vacant<'a, K, Scheduled<P, W>, Lane<P, W>>),
-    Occupied(resident::Occupied<'a, K, Scheduled<P, W>, Lane<P, W>>),
+type Heap<K, P, R = (), X = ()> =
+    Block<heap::raw::Capacity<(K, P), u32, R, capacity::Count, true>, u32, X>;
+
+fn position<K: manifold::raw::Key, P, R, X>(
+    heap: &Heap<K, P, R, X>,
+    key: K,
+) -> Result<u32, Error<K>> {
+    let positions = heap.tail();
+    let Some(&position) = positions.get(depot::raw::Address::index(key)) else {
+        return Err(Error::OutOfRange {
+            key,
+            capacity: positions.len(),
+        });
+    };
+    if position != u32::MAX {
+        // SAFETY: these private books retain the initialized prefix/reverse bijection.
+        let current = unsafe { heap.heap_value(position as usize) }.0;
+        if current != key {
+            return Err(Error::Conflict {
+                requested: key,
+                current,
+            });
+        }
+    }
+    Ok(position)
 }
 
 impl<P: Copy + Ord, W: Copy + Ord> Lane<P, W> {
@@ -282,24 +303,9 @@ impl<P: Copy + Ord, W: Copy + Ord> Lane<P, W> {
 }
 
 impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
-    fn try_entry(&mut self, key: K) -> Result<Plan<'_, K, P, W>, Error<K>> {
-        match self.heap.entry(key) {
-            Err(error) => Err(Error::OutOfRange {
-                key: error.key(),
-                capacity: error.capacity(),
-            }),
-            Ok(resident::Entry::Vacant(entry)) => Ok(Plan::Vacant(entry)),
-            Ok(resident::Entry::Occupied(entry)) => Ok(Plan::Occupied(entry)),
-            Ok(resident::Entry::Conflict(entry)) => Err(Error::Conflict {
-                requested: entry.requested(),
-                current: entry.current(),
-            }),
-        }
-    }
-
     pub fn try_new(capacity: capacity::Count) -> Result<Self, heap::Error> {
         Ok(Self {
-            heap: resident::Min::try_repeat(capacity, Lane::EMPTY)?,
+            heap: heap::raw::Capacity::try_new(capacity)?.repeat(Lane::EMPTY)?,
         })
     }
 
@@ -315,43 +321,56 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
         N: Copy,
         F: FnMut(N, Positive) -> P,
     {
+        let position = position(&self.heap, key)?;
         if change == timeline::Transition::BodyProgress {
-            let Plan::Occupied(mut entry) = self.try_entry(key)? else {
-                return Ok(());
-            };
-            entry.resident_mut().phases.progress(config, now, add);
+            if position != u32::MAX {
+                // SAFETY: the exact live key retains its initialized resident plane.
+                unsafe { self.heap.resident_mut(key) }
+                    .phases
+                    .progress(config, now, add);
+            }
             return Ok(());
         }
-        let plan = self.try_entry(key)?;
         if change == timeline::Transition::Retired {
             drop(add);
-            if let Plan::Occupied(entry) = plan {
-                entry.retire();
+            if position != u32::MAX {
+                // SAFETY: the same exclusive book retains this resolved member.
+                unsafe { heap::raw::Source::remove(&mut self.heap, position as usize) };
             }
             return Ok(());
         }
-        match plan {
-            Plan::Vacant(mut entry) => {
-                let lane = entry.resident_mut();
-                *lane = Lane::EMPTY;
-                if lane.phases.apply(config, change, now, add) == timeline::Change::Unchanged {
-                    return Ok(());
-                }
-                let Some(next) = lane.next() else {
-                    return Ok(());
-                };
-                entry.insert(next);
+        // SAFETY: position admitted the key to this fully initialized resident plane.
+        let lane = unsafe { self.heap.resident_mut(key) };
+        if position == u32::MAX {
+            *lane = Lane::EMPTY;
+            if lane.phases.apply(config, change, now, add) == timeline::Change::Unchanged {
+                return Ok(());
             }
-            Plan::Occupied(mut entry) => {
-                if entry.resident_mut().phases.apply(config, change, now, add)
-                    == timeline::Change::Unchanged
-                {
-                    return Ok(());
+            let Some(next) = lane.next() else {
+                return Ok(());
+            };
+            // SAFETY: this absent physical index leaves one spare dense position.
+            unsafe { heap::raw::Source::append(&mut self.heap, (key, next)) };
+        } else {
+            if lane.phases.apply(config, change, now, add) == timeline::Change::Unchanged {
+                return Ok(());
+            }
+            match lane.next() {
+                // SAFETY: the retained reverse position is still initialized.
+                Some(next) if unsafe { self.heap.heap_value(position as usize) }.1 != next => {
+                    // SAFETY: this update preserves the same key and resident lane.
+                    unsafe {
+                        heap::raw::Source::replace::<true>(
+                            &mut self.heap,
+                            position as usize,
+                            (key, next),
+                        )
+                    };
                 }
-                match entry.resident().next() {
-                    Some(next) if entry.priority() != &next => entry.set(next),
-                    Some(_) => {}
-                    None => entry.retire(),
+                Some(_) => {}
+                None => {
+                    // SAFETY: the same resolved membership is removed exactly once.
+                    unsafe { heap::raw::Source::remove(&mut self.heap, position as usize) };
                 }
             }
         }
@@ -361,62 +380,104 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
 
 impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Book<K, P, W> for Agenda<K, P, W> {
     fn schedule(&mut self, key: K, item: Scheduled<P, W>) -> Result<(), Error<K>> {
-        let plan = self.try_entry(key)?;
-        match plan {
-            Plan::Vacant(mut entry) => {
-                let lane = entry.resident_mut();
-                *lane = Lane::EMPTY;
-                let minimum = lane.set(item);
-                entry.insert(minimum);
+        let position = position(&self.heap, key)?;
+        // SAFETY: the original key admission retains this initialized resident.
+        let lane = unsafe { self.heap.resident_mut(key) };
+        if position == u32::MAX {
+            *lane = Lane::EMPTY;
+            let minimum = lane.set(item);
+            // SAFETY: absent membership in this domain leaves one spare dense slot.
+            unsafe { heap::raw::Source::append(&mut self.heap, (key, minimum)) };
+        } else {
+            if lane.resident(item.action) == Some(item) {
+                return Ok(());
             }
-            Plan::Occupied(mut entry) => {
-                if entry.resident().resident(item.action) == Some(item) {
-                    return Ok(());
-                }
-                let minimum = entry.resident_mut().set(item);
-                entry.set(minimum);
-            }
+            let minimum = lane.set(item);
+            // SAFETY: the update keeps this member's full identity and resident.
+            unsafe {
+                heap::raw::Source::replace::<true>(
+                    &mut self.heap,
+                    position as usize,
+                    (key, minimum),
+                )
+            };
         }
         Ok(())
     }
 
     fn cancel(&mut self, key: K) -> Mutation {
-        let heap::Probe::Occupied(entry) = self.heap.probe(key) else {
+        let Ok(position) = position(&self.heap, key) else {
             return Mutation::Unchanged;
         };
-        entry.retire_min().into()
+        if position == u32::MAX {
+            return Mutation::Unchanged;
+        }
+        // SAFETY: the full key still owns this resolved initialized member.
+        unsafe { heap::raw::Source::remove(&mut self.heap, position as usize) };
+        Mutation::at(position as usize)
     }
 
     fn cancel_one(&mut self, key: K, action: Action<W>) -> Mutation {
-        let heap::Probe::Occupied(mut entry) = self.heap.probe(key) else {
+        let Ok(position) = position(&self.heap, key) else {
             return Mutation::Unchanged;
         };
-        if entry.resident().get(action).is_none() {
+        if position == u32::MAX {
             return Mutation::Unchanged;
         }
-        let next = {
-            let lane = entry.resident_mut();
-            lane.retire(action);
-            lane.next()
-        };
-        match next {
-            Some(next) => entry.set_min(next).into(),
-            None => entry.retire_min().into(),
+        // SAFETY: the same full key owns the initialized resident lane.
+        let lane = unsafe { self.heap.resident_mut(key) };
+        if lane.get(action).is_none() {
+            return Mutation::Unchanged;
+        }
+        lane.retire(action);
+        match lane.next() {
+            Some(next) if position == 0 => {
+                // SAFETY: this unchanged root remains initialized before replacement.
+                let change = if unsafe { self.heap.heap_value(0) }.1 == next {
+                    Mutation::Contents
+                } else {
+                    Mutation::Earliest
+                };
+                // SAFETY: original set_min repairs this same member with the changed priority.
+                unsafe { heap::raw::Source::replace::<false>(&mut self.heap, 0, (key, next)) };
+                change
+            }
+            Some(next) => {
+                // SAFETY: original set_min retains this key and repairs its admitted position.
+                let (position, _) = unsafe {
+                    heap::raw::Source::replace::<false>(
+                        &mut self.heap,
+                        position as usize,
+                        (key, next),
+                    )
+                };
+                Mutation::at(position)
+            }
+            None => {
+                // SAFETY: the resolved member has no remaining deadline action.
+                unsafe { heap::raw::Source::remove(&mut self.heap, position as usize) };
+                Mutation::at(position as usize)
+            }
         }
     }
 
     fn peek(&self) -> Option<(K, Scheduled<P, W>)> {
-        self.heap.peek().map(|(key, item)| (key, *item))
+        // SAFETY: this owner preserves its initialized heap prefix between calls.
+        unsafe { self.heap.heap_first() }.copied()
     }
 
     fn poll_due(&mut self, now: P) -> Poll<Expired<K, P, W>> {
-        let Some(mut entry) = self.heap.first_entry_if(|priority| !(priority.at > now)) else {
+        // SAFETY: this exclusive owner retains its initialized minimum.
+        let Some(entry) = (unsafe { self.heap.heap_first() }) else {
             return Poll::Idle;
         };
-        let key = entry.key();
-        let item = *entry.priority();
+        if entry.1.at > now {
+            return Poll::Idle;
+        }
+        let (key, item) = *entry;
         let (next, renewed) = {
-            let lane = entry.resident_mut();
+            // SAFETY: the selected dense key belongs to this initialized resident plane.
+            let lane = unsafe { self.heap.resident_mut(key) };
             let renewed = item.action == Action::Expire(Phase::BodyIdle)
                 && lane.phases.refresh(item.at) == timeline::Change::Changed;
             if !renewed {
@@ -425,8 +486,14 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Book<K, P, W> for Agen
             (lane.next(), renewed)
         };
         match next {
-            Some(next) => entry.set(next),
-            None => entry.retire(),
+            Some(next) => {
+                // SAFETY: the same selected minimum and resident retain this full key.
+                unsafe { heap::raw::Source::replace::<true>(&mut self.heap, 0, (key, next)) };
+            }
+            None => {
+                // SAFETY: the selected minimum is still this book's initialized root.
+                unsafe { heap::raw::Source::remove(&mut self.heap, 0) };
+            }
         }
         if renewed {
             Poll::Renewed
@@ -439,6 +506,6 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Book<K, P, W> for Agen
     }
 
     fn len(&self) -> usize {
-        self.heap.len()
+        heap::raw::Source::len(&self.heap) as usize
     }
 }

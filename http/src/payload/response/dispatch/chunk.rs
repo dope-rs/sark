@@ -1,36 +1,37 @@
 //! Non-empty streaming response ownership.
 
+use o3::buffer::storage::Shared;
 use o3::buffer::{self, resident, storage::NonEmpty};
 
 /// One independently owned, non-empty response fragment.
 #[must_use = "publish the response fragment or retain its owner"]
 #[repr(transparent)]
-pub struct Chunk<'d>(NonEmpty<resident::Shared<'d>>);
+pub struct Chunk<'d>(NonEmpty<Shared<resident::State<'d>>>);
 
 /// The exact owner rejected because it contains no response bytes.
 #[must_use = "recover the rejected empty owner"]
 #[derive(Debug)]
-pub struct Empty<'d>(resident::Shared<'d>);
+pub struct Empty<'d>(Shared<resident::State<'d>>);
 
 impl<'d> Chunk<'d> {
-    pub fn try_new(owner: resident::Shared<'d>) -> Result<Self, Empty<'d>> {
+    pub fn try_new(owner: Shared<resident::State<'d>>) -> Result<Self, Empty<'d>> {
         match NonEmpty::try_new(owner) {
             Ok(owner) => Ok(Self(owner)),
             Err(rejected) => Err(Empty(rejected.into_parts().0)),
         }
     }
 
-    pub fn owner(&self) -> &resident::Shared<'d> {
-        self.0.get_ref()
+    pub fn owner(&self) -> &Shared<resident::State<'d>> {
+        self.0.as_inner()
     }
 
-    pub fn into_owner(self) -> resident::Shared<'d> {
-        self.0.into_storage()
+    pub fn into_owner(self) -> NonEmpty<Shared<resident::State<'d>>> {
+        self.0
     }
 }
 
 impl<'d> Empty<'d> {
-    pub const fn owner(&self) -> &resident::Shared<'d> {
+    pub const fn owner(&self) -> &Shared<resident::State<'d>> {
         &self.0
     }
 }
@@ -58,6 +59,6 @@ impl<'a: 'd, 'd, const N: usize> From<&'a [u8; N]> for Chunk<'d> {
 }
 
 const _: () = {
-    assert!(size_of::<Chunk<'static>>() == size_of::<resident::Shared<'static>>());
-    assert!(size_of::<Option<Chunk<'static>>>() == size_of::<Option<resident::Shared<'static>>>());
+    assert!(size_of::<Chunk<'static>>() == size_of::<Shared<resident::State<'static>>>());
+    assert!(size_of::<Option<Chunk<'static>>>() == size_of::<Option<Shared<resident::State<'static>>>>());
 };

@@ -20,21 +20,21 @@ impl write::Sink for Buf<'_> {
     fn write_byte(&mut self, byte: u8) -> Result<(), Self::Error> {
         let mut out = self.bytes.spare();
         out.write_byte(byte)?;
-        out.commit();
+        o3::buffer::write::Commit::commit(out);
         Ok(())
     }
 
     fn write_slice(&mut self, source: &[u8]) -> Result<(), Self::Error> {
         let mut out = self.bytes.spare();
         out.write_slice(source)?;
-        out.commit();
+        o3::buffer::write::Commit::commit(out);
         Ok(())
     }
 
     fn write_slices<const N: usize>(&mut self, sources: [&[u8]; N]) -> Result<(), Self::Error> {
         let mut out = self.bytes.spare();
         out.write_slices(sources)?;
-        out.commit();
+        o3::buffer::write::Commit::commit(out);
         Ok(())
     }
 }

@@ -221,7 +221,10 @@ fn request_admission() {
     .expect("test operation must succeed");
     assert!((admit.target()) == (target));
     assert!((admit.authority()) == (target::Source::Host));
-    assert!((admit.body()) == (framing::RequestBody::Fixed(7)));
+    assert!(
+        (admit.body())
+            == (framing::RequestBody::Fixed(core::num::NonZero::new(7).expect("positive")))
+    );
     assert!((admit.expectation()) == (expect::Decision::Continue));
 
     let start = 1usize << (u32::BITS - 3);

@@ -1,11 +1,15 @@
+use o3::buffer::storage::Shared;
 use core::num::NonZero;
 
 use dope_net::link::egress::data;
 use o3::{depot, depot::arena::slab::key};
 
 use super::Content;
-use o3::{base::Either, buffer::{self, hold, resident, segments}};
 use data::position::State as _;
+use o3::{
+    base::Either,
+    buffer::{self, hold, resident, segments},
+};
 
 /// One-word generation-bearing identity for a connection-local slot.
 /// # Safety
@@ -29,15 +33,20 @@ unsafe impl<Tag, const MAX: u32> Key for key::Handle<Tag, MAX> {
 // Shared access fixes the selected owner until native retirement.
 unsafe impl<'d, S: data::raw::Payload<'d>> data::raw::Payload<'d> for Content<'d, S> {
     type Position = data::position::Saved;
-    type Cursor<'a> = Either<
+    type Cursor<'a>
+        = Either<
         &'a [u8],
-        Either<<segments::Source<'d> as data::raw::Payload<'d>>::Cursor<'a>, S::Cursor<'a>>,
-    > where Self: 'a;
+        Either<<segments::raw::Data<'d> as data::raw::Payload<'d>>::Cursor<'a>, S::Cursor<'a>>,
+    >
+    where
+        Self: 'a;
 
     fn len(&self) -> usize {
         match self {
             Self::Owned(body) => body.len().get(),
-            Self::Retained(body) => body.len(),
+            Self::Allocated(body) => body.len(),
+            Self::Complete(body) => body.as_ref().len(),
+            Self::Retained(body) => body.len().get(),
             Self::Frozen(body) => body.len(),
             Self::Fixed(body) => body.len(),
             Self::Stream(body) => body.len(),
@@ -46,10 +55,18 @@ unsafe impl<'d, S: data::raw::Payload<'d>> data::raw::Payload<'d> for Content<'d
 
     fn charge(&self) -> hold::Charge {
         match self {
-            Self::Owned(body) => hold::Charge::from_owner(body.len().get(), body.get_ref().capacity()),
+            Self::Owned(body) => {
+                hold::Charge::from_owner(body.len().get(), body.as_inner().capacity())
+            }
+            Self::Allocated(body) => hold::Charge::from_owner(body.len(), body.capacity()),
+            Self::Complete(body) => {
+                let len = body.as_ref().len();
+                hold::Charge::from_owner(len, len)
+            }
             Self::Retained(body) => data::raw::Payload::charge(body),
-            Self::Frozen(body) =>
-                hold::Charge::from_owner(body.len(), buffer::Residency::resident(body)),
+            Self::Frozen(body) => {
+                hold::Charge::from_owner(body.len(), buffer::Residency::resident(body))
+            }
             Self::Fixed(body) => hold::Charge::from_owner(body.len(), 0),
             Self::Stream(body) => body.charge(),
         }
@@ -57,7 +74,9 @@ unsafe impl<'d, S: data::raw::Payload<'d>> data::raw::Payload<'d> for Content<'d
 
     fn resident_bytes(&self) -> usize {
         match self {
-            Self::Owned(body) => body.get_ref().capacity(),
+            Self::Owned(body) => body.as_inner().capacity(),
+            Self::Allocated(body) => body.capacity(),
+            Self::Complete(body) => body.as_ref().len(),
             Self::Retained(body) => data::raw::Payload::resident_bytes(body),
             Self::Frozen(body) => buffer::Residency::resident(body),
             Self::Fixed(_) => 0,
@@ -72,14 +91,20 @@ unsafe impl<'d, S: data::raw::Payload<'d>> data::raw::Payload<'d> for Content<'d
     ) -> Self::Cursor<'_> {
         let bytes = match self {
             Self::Owned(body) => body.as_ref(),
+            Self::Allocated(body) => body.as_ref(),
+            Self::Complete(body) => body.as_ref(),
             Self::Frozen(body) => body.as_ref(),
             Self::Fixed(body) => body.as_slice(),
-            Self::Retained(body) => return Either::Right(Either::Left(unsafe {
-                data::raw::Payload::resume(body, position, offset)
-            })),
-            Self::Stream(body) => return Either::Right(Either::Right(unsafe {
-                body.resume(S::Position::saved(position), offset)
-            })),
+            Self::Retained(body) => {
+                return Either::Right(Either::Left(unsafe {
+                    data::raw::Payload::resume(body, position, offset)
+                }));
+            }
+            Self::Stream(body) => {
+                return Either::Right(Either::Right(unsafe {
+                    body.resume(S::Position::saved(position), offset)
+                }));
+            }
         };
         // SAFETY: the exact immutable owner and admitted offset bound this suffix.
         Either::Left(unsafe { bytes.get_unchecked(offset.get()..) })
@@ -87,39 +112,69 @@ unsafe impl<'d, S: data::raw::Payload<'d>> data::raw::Payload<'d> for Content<'d
 }
 
 // SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> buffer::raw::Convert<Content<'d, S>> for buffer::storage::NonEmpty<Vec<u8>> {
-    fn into(self) -> Content<'d, S> { Content::Owned(self) }
-}
-
-// SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> buffer::raw::Convert<Content<'d, S>> for resident::Shared<'d> {
-    fn into(self) -> Content<'d, S> { Content::Retained(segments::Source::from(self)) }
-}
-
-// SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> buffer::raw::Convert<Content<'d, S>> for buffer::storage::Shared {
+unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for buffer::storage::NonEmpty<Vec<u8>> {
     fn into(self) -> Content<'d, S> {
-        Content::Retained(segments::Source::from(resident::Shared::from(self)))
+        Content::Owned(self)
     }
 }
 
 // SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> buffer::raw::Convert<Content<'d, S>> for sark_http::payload::compress::Frozen {
-    fn into(self) -> Content<'d, S> { Content::Frozen(self) }
+unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for buffer::storage::Owned {
+    fn into(self) -> Content<'d, S> {
+        Content::Allocated(self)
+    }
 }
 
 // SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> buffer::raw::Convert<Content<'d, S>> for sark_http::payload::fixed::Body<'d> {
-    fn into(self) -> Content<'d, S> { Content::Fixed(self) }
+unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for buffer::storage::Exact {
+    fn into(self) -> Content<'d, S> {
+        Content::Complete(self)
+    }
 }
 
 // SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> buffer::raw::Convert<Content<'d, S>> for segments::Source<'d> {
-    fn into(self) -> Content<'d, S> { Content::Retained(self) }
+unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>>
+    for buffer::storage::NonEmpty<buffer::storage::Shared>
+{
+    fn into(self) -> Content<'d, S> {
+        Content::Retained(segments::raw::Data::from(buffer::storage::NonEmpty::<
+            Shared<resident::State<'d>>,
+        >::from(self)))
+    }
+}
+
+// SAFETY: the variant retains the exact owner, range, charge, and lifetime.
+unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for sark_http::payload::compress::Frozen {
+    fn into(self) -> Content<'d, S> {
+        Content::Frozen(self)
+    }
+}
+
+// SAFETY: the variant retains the exact owner, range, charge, and lifetime.
+unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for sark_http::payload::fixed::Body<'d> {
+    fn into(self) -> Content<'d, S> {
+        Content::Fixed(self)
+    }
+}
+
+// SAFETY: the variant retains the exact owner, range, charge, and lifetime.
+unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for segments::raw::Data<'d> {
+    fn into(self) -> Content<'d, S> {
+        Content::Retained(self)
+    }
+}
+
+// SAFETY: the existing conversion preserves the owner, range, charge, and lifetime.
+unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>>
+    for segments::raw::Data<'d, (), core::convert::Infallible>
+{
+    fn into(self) -> Content<'d, S> {
+        Content::Retained(segments::raw::Data::from(self))
+    }
 }
 
 // SAFETY: the same immutable slice and zero resident charge are retained.
-unsafe impl<'d, S> buffer::raw::Convert<Content<'d, S>> for &'d [u8] {
+unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for &'d [u8] {
     fn into(self) -> Content<'d, S> {
         Content::Fixed(sark_http::payload::fixed::Body::new(self))
     }

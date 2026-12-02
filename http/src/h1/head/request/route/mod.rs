@@ -99,7 +99,7 @@ impl<S: buffer::raw::Source> Route<S> {
     where
         D: buffer::raw::Source + write::Sink,
     {
-        let target = write::try_copy(target, self.source.as_ref())?;
+        let target = write::Sink::try_copy(target, self.source.as_ref())?;
         Ok(Route {
             source: target,
             line: self.line,

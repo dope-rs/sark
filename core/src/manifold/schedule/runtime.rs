@@ -29,6 +29,11 @@ impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
         })
     }
 
+    /// The direct operation already published only its remaining resident work.
+    pub fn account(&mut self, turn: super::ControlTurn<B>) {
+        turn.account(&mut self.policy);
+    }
+
     pub fn has_runnable(&self) -> bool {
         !self.records.slots.is_vacant(Index::<N>::at::<0>())
             || (!self.policy.is_blocked() && !self.records.slots.is_vacant(Index::<N>::at::<1>()))
@@ -52,28 +57,33 @@ impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
     pub fn select(
         &mut self,
         stream: K,
-    ) -> Result<ops::ControlFlow<Occupied<'_, K, T, B, N>, Vacant<'_, K, T, B, N>>, super::Insert<K, ()>> {
+    ) -> Result<
+        ops::ControlFlow<Occupied<'_, K, T, B, N>, Vacant<'_, K, T, B, N>>,
+        super::Insert<K, ()>,
+    > {
         let used = self.records.len();
         let limit = self.records.limit.get();
         match self.records.slots.select(stream) {
-            Ok(ops::ControlFlow::Break(slot)) => {
-                Ok(ops::ControlFlow::Break(Occupied::new(slot, &mut self.policy)))
-            }
+            Ok(ops::ControlFlow::Break(slot)) => Ok(ops::ControlFlow::Break(Occupied::new(
+                slot,
+                &mut self.policy,
+            ))),
             Ok(ops::ControlFlow::Continue(slot)) => {
                 if used == limit {
-                    return Err(super::Insert::Full { stream, value: (), used, limit });
+                    return Err(super::Insert::Full {
+                        stream,
+                        value: (),
+                        used,
+                        limit,
+                    });
                 }
-                Ok(ops::ControlFlow::Continue(Vacant::new(slot, &mut self.policy)))
+                Ok(ops::ControlFlow::Continue(Vacant::new(
+                    slot,
+                    &mut self.policy,
+                )))
             }
             Err(error) => Err(super::Insert::from_direct(error, ())),
         }
-    }
-
-    pub fn vacant(&mut self, stream: K) -> Option<Vacant<'_, K, T, B, N>> {
-        if self.records.len() == self.records.limit.get() {
-            return None;
-        }
-        Some(Vacant::new(self.records.slots.vacant(stream)?, &mut self.policy))
     }
 
     pub fn try_insert(&mut self, stream: K, value: T, next: Activation<B>) -> InsertResult<K, T> {

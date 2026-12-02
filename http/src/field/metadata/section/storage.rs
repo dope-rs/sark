@@ -16,15 +16,15 @@ const MAX_SLOT: u32 = u16::MAX as u32 - Tag::USER_BASE as u32;
 /// A schema slot representable after the reserved metadata tags.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Slot(bounded::U32<0, MAX_SLOT>);
+pub struct Slot(bounded::raw::U32<0, MAX_SLOT>);
 
 impl Slot {
     pub fn try_usize(value: usize) -> Result<Self, bounded::Overflow<MAX_SLOT>> {
-        Ok(Self(bounded::U32::try_usize(value)?))
+        Ok(Self(bounded::raw::U32::try_usize(value)?))
     }
 
     pub const fn exact<const VALUE: u32>() -> Self {
-        Self(bounded::U32::exact::<VALUE>())
+        Self(bounded::raw::U32::exact::<VALUE>())
     }
 
     pub const fn get(self) -> u32 {
@@ -52,7 +52,7 @@ impl Tag {
     }
 
     pub const fn user_slot(self) -> Option<Slot> {
-        match bounded::U32::new(self.0.wrapping_sub(Self::USER_BASE) as u32) {
+        match bounded::raw::U32::new(self.0.wrapping_sub(Self::USER_BASE) as u32) {
             Some(slot) => Some(Slot(slot)),
             None => None,
         }
@@ -134,9 +134,7 @@ pub trait Scope: crate::request::Source {
 
     fn unbind<'id>(head: Self::Scoped<'id>) -> Self;
 
-    fn source<'req, 'id: 'req>(
-        head: &'req Self::Scoped<'id>,
-    ) -> scope::View<'req, 'id>;
+    fn source<'req, 'id: 'req>(head: &'req Self::Scoped<'id>) -> scope::View<'req, 'id>;
 }
 
 impl Bytes {
@@ -153,16 +151,18 @@ impl Scope for Bytes {
     >;
 
     fn bind<'id>(self, identity: scope::Owner<'id, ()>) -> Self::Scoped<'id> {
-        Bytes { storage: identity.bind(self.storage) }
+        Bytes {
+            storage: identity.bind(self.storage),
+        }
     }
 
     fn unbind<'id>(head: Self::Scoped<'id>) -> Self {
-        Self { storage: head.storage.into_inner() }
+        Self {
+            storage: head.storage.into_inner(),
+        }
     }
 
-    fn source<'req, 'id: 'req>(
-        head: &'req Self::Scoped<'id>,
-    ) -> scope::View<'req, 'id> {
+    fn source<'req, 'id: 'req>(head: &'req Self::Scoped<'id>) -> scope::View<'req, 'id> {
         head.storage.view()
     }
 }
@@ -178,9 +178,7 @@ impl Scope for storage::Shared {
         head.into_inner()
     }
 
-    fn source<'req, 'id: 'req>(
-        head: &'req Self::Scoped<'id>,
-    ) -> scope::View<'req, 'id> {
+    fn source<'req, 'id: 'req>(head: &'req Self::Scoped<'id>) -> scope::View<'req, 'id> {
         head.view()
     }
 }
@@ -375,13 +373,6 @@ pub struct Writer<B: Block> {
 }
 
 impl<B: Block> Writer<B> {
-    pub(in crate::field::metadata) fn from_lease(lease: pool::Span) -> Self {
-        Self {
-            lease,
-            block: marker::PhantomData,
-        }
-    }
-
     pub fn try_new(mut lease: pool::Span) -> Result<Self, consume::Error> {
         lease.truncate(0);
         lease.try_append(B::PREFIX)?.commit();

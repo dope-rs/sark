@@ -32,7 +32,7 @@ fn usize_maximum() {
 #[test]
 fn decimal_failure() {
     let mut output = [0; 9];
-    let mut sink = write::Slice::new(&mut output);
+    let mut sink = write::raw::Slice::new(&mut output);
     let failure = 9_876_543_210u64
         .try_write(&mut sink)
         .expect_err("reject the complete decimal write");

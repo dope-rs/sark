@@ -38,7 +38,7 @@ impl Gzip {
         Plan::try_header::<N, E>(segments, hint, Some(&self.1), checks)
     }
 
-    pub fn decode<'a, I>(&mut self, segments: I, output: write::Spare<'_>) -> Result<(), Failure>
+    pub fn decode<'a, I>(&mut self, segments: I, output: write::raw::Spare<'_>) -> Result<(), Failure>
     where
         I: Iterator<Item = &'a [u8]>,
     {
@@ -49,7 +49,7 @@ impl Gzip {
     pub fn decode_plan<'a, I: Iterator<Item = &'a [u8]>>(
         &mut self,
         plan: Plan<'a, I>,
-        output: write::Spare<'_>,
+        output: write::raw::Spare<'_>,
     ) -> Result<(), Failure> {
         if output.len() < plan.size_hint {
             return Err(Failure::new(
@@ -66,7 +66,7 @@ impl Gzip {
     fn decode_exact<'a, I>(
         &mut self,
         plan: Plan<'a, I>,
-        mut output: write::Spare<'_>,
+        mut output: write::raw::Spare<'_>,
     ) -> Result<(), Failure>
     where
         I: Iterator<Item = &'a [u8]>,
@@ -98,7 +98,7 @@ impl Gzip {
                 written,
             ));
         }
-        output.commit();
+        o3::buffer::write::Commit::commit(output);
         Ok(())
     }
 
@@ -233,7 +233,7 @@ impl Gzip {
         for check in checks {
             check.check().map_err(Checked::Check)?;
         }
-        let free = budget.available();
+        let free = o3::buffer::raw::Policy::available(*budget);
         let seed = plan.size_hint.min(STEP);
         let mut output = Owned::try_allocate(budget, seed).map_err(|cause| {
             Checked::Work(DecodeError::Allocation {
@@ -258,7 +258,7 @@ impl Gzip {
                     for check in checks {
                         check.check().map_err(Checked::Check)?;
                     }
-                    let free = budget.available();
+                    let free = o3::buffer::raw::Policy::available(*budget);
                     let target = current
                         .saturating_mul(2)
                         .min(current.saturating_add(free))
@@ -276,7 +276,7 @@ impl Gzip {
             },
             checks,
         )?;
-        output.truncate(written);
+        o3::buffer::raw::Target::truncate(&mut output, written);
         for check in checks {
             check.check().map_err(Checked::Check)?;
         }
@@ -296,6 +296,6 @@ fn fill<const N: usize, E: Copy>(
         }
     }
     spare.write(&ZERO);
-    spare.commit();
+    o3::buffer::write::Commit::commit(spare);
     Ok(())
 }

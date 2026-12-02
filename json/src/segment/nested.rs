@@ -54,7 +54,7 @@ pub fn release<T: Decode<C>, C: Copy>(values: &mut Vec<T>, budget: &mut usize) -
 impl<T: Decode> crate::parsing::Decode for Vec<T> {
     fn decode<'a>(input: storage::Shared) -> Result<Self, crate::parsing::Error<'a>> {
         let mut storage = std::mem::MaybeUninit::uninit();
-        let mut decoder = slot::Vacant::new(&mut storage)
+        let mut decoder = slot::raw::Vacant::new(&mut storage)
             .insert(Nested::<T>::with_input(Input::try_json(input)?, ()));
         loop {
             match Materialize::step(decoder, NonZero::<usize>::MAX) {
@@ -75,7 +75,7 @@ impl<'d, T: Decode> Nested<'d, T> {
     where
         I: IntoIterator<Item = O>,
         I::IntoIter: ExactSizeIterator,
-        resident::Shared<'d>: From<O>,
+        storage::Shared<resident::State<'d>>: From<O>,
     {
         Ok(Self::with_input(Input::new(input)?, ()))
     }

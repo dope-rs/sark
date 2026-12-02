@@ -14,7 +14,7 @@ pub mod headers;
 pub mod output;
 pub mod status;
 
-pub use body::Body;
+pub use body::{Body, Destination};
 
 pub type Fixed<H, B> = output::Output<H, B, output::Fixed>;
 pub type Static<'body, H> = output::Output<H, crate::payload::fixed::Body<'body>, output::Static>;
@@ -142,9 +142,10 @@ impl<'field> Response<'field, [u8; 0]> {
     }
 }
 
-impl<'field, 'req, 'd, D, B> dispatch::Response<'req, 'd, D> for Response<'field, B, (), Code>
+impl<'field, 'req, 'd, Ranges: Copy + 'd, D, B> dispatch::Response<'req, 'd, D, Ranges>
+    for Response<'field, B, (), Code>
 where
-    B: Body<'d>,
+    B: Body<'d, Ranges>,
 {
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
@@ -152,7 +153,7 @@ where
 
     const BODY: crate::payload::Kind = crate::payload::Kind::Inline;
 
-    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+    fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
         self,
         writer: W,
     ) -> W::Done {
@@ -162,7 +163,7 @@ where
             trailers: (),
             body,
         } = self;
-        writer.fixed(status, headers, body)
+        writer.fixed::<Code, _, _>(status, headers, body)
     }
 }
 

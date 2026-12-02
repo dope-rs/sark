@@ -1,29 +1,80 @@
-use o3::buffer::write::{self, consume};
+use core::mem;
 
-use crate::field::metadata::{block, huffman::decoder, lower, section::storage, strings};
+use o3::buffer::{
+    pool,
+    write::{self, consume},
+};
 
-pub(super) struct Scratch {
+use crate::field::{
+    self, head,
+    metadata::{
+        block,
+        huffman::decoder,
+        lower,
+        map::record,
+        section::{rules, state, storage},
+        strings,
+    },
+};
+
+pub struct Scratch {
     bytes: Vec<u8>,
     scan: block::Value,
+    indexing: field::Indexing,
 }
 
 impl Scratch {
-    pub(super) fn new(bytes: Vec<u8>) -> Self {
+    pub(in crate::field::metadata) fn begin(
+        scratch: &mut storage::Scratch,
+        indexing: field::Indexing,
+    ) -> Self {
+        let mut bytes = mem::take(&mut scratch.authority);
+        bytes.clear();
         Self {
             bytes,
             scan: block::Value::new(),
+            indexing,
         }
     }
 
-    pub(super) fn into_vec(self) -> Vec<u8> {
-        self.bytes
+    pub(in crate::field::metadata) fn finish<P: rules::Plan, A: rules::Push, C: block::Initial>(
+        self,
+        lease: &mut pool::Span,
+        scratch: &mut storage::Scratch,
+        state: &mut state::Decoder<P, C>,
+    ) {
+        let Self {
+            mut bytes,
+            scan,
+            indexing,
+        } = self;
+        rules::Validate::value(state, scan.finish());
+        let value = record::Span::from_slice(&bytes);
+        match state.retain::<A>(
+            head::Name::Authority,
+            record::View::new(record::Span::from_slice(&[]), value).with_index(indexing),
+            lease.as_slice(),
+            &bytes,
+        ) {
+            rules::Retention::Discard => bytes.clear(),
+            rules::Retention::Retain => state.store(
+                head::Name::Authority,
+                rules::Store::Scratch,
+                0..bytes.len(),
+                lease.as_slice(),
+            ),
+        }
+        mem::swap(&mut bytes, &mut scratch.authority);
+        scratch.indexing = indexing;
     }
 
-    pub(super) fn into_parts(self) -> (Vec<u8>, block::Validation) {
-        (self.bytes, self.scan.finish())
+    pub(in crate::field::metadata) fn rollback(self, scratch: &mut storage::Scratch) {
+        let Self { mut bytes, .. } = self;
+        bytes.clear();
+        mem::swap(&mut bytes, &mut scratch.authority);
     }
 
-    pub(super) fn try_string(
+    pub(in crate::field::metadata) fn try_string(
         &mut self,
         cursor: &mut strings::Cursor,
         input: &[u8],

@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 
-use o3::buffer::resident::bound;
+use o3::{base::Either, buffer::resident::bound};
 use sark_http::{method::Method, payload::response::dispatch, request::Form};
 
 /// A protocol-neutral view of a routed request head.
@@ -51,35 +51,70 @@ impl<'req> Head<'req> {
 
 pub trait Guard<S> {
     type Egress<'d>: bound::Bound + 'd;
-
-    fn check<'req, 'd, W>(
-        head: Head<'req>,
-        state: &'req S,
-        writer: W,
-    ) -> ControlFlow<W::Done, W>
+    type Reply<'req, 'd, Ranges: Copy + 'd>: dispatch::Response<
+            'req,
+            'd,
+            (),
+            Ranges,
+            Kind = dispatch::Sync,
+            Stream = dispatch::Never,
+            Bound = Self::Egress<'d>,
+        >
     where
         'd: 'req,
-        S: 'req,
-        W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>;
+        S: 'req;
+
+    fn check<'req, 'd, Ranges: Copy + 'd>(
+        head: Head<'req>,
+        state: &'req S,
+    ) -> ControlFlow<Self::Reply<'req, 'd, Ranges>, ()>
+    where
+        'd: 'req,
+        S: 'req;
 }
 
 impl<S, G: Guard<S>, H: Guard<S>> Guard<S> for (G, H) {
     type Egress<'d> = bound::Max<G::Egress<'d>, H::Egress<'d>>;
+    type Reply<'req, 'd, Ranges: Copy + 'd>
+        = Either<G::Reply<'req, 'd, Ranges>, H::Reply<'req, 'd, Ranges>>
+    where
+        'd: 'req,
+        S: 'req;
 
-    fn check<'req, 'd, W>(
+    fn check<'req, 'd, Ranges: Copy + 'd>(
         head: Head<'req>,
         state: &'req S,
-        writer: W,
-    ) -> ControlFlow<W::Done, W>
+    ) -> ControlFlow<Self::Reply<'req, 'd, Ranges>, ()>
     where
         'd: 'req,
         S: 'req,
-        W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>,
     {
-        let writer = match G::check(head, state, writer) {
-            ControlFlow::Continue(writer) => writer,
-            ControlFlow::Break(done) => return ControlFlow::Break(done),
-        };
-        H::check(head, state, writer)
+        match G::check::<Ranges>(head, state) {
+            ControlFlow::Break(reply) => ControlFlow::Break(Either::Left(reply)),
+            ControlFlow::Continue(()) => match H::check::<Ranges>(head, state) {
+                ControlFlow::Break(reply) => ControlFlow::Break(Either::Right(reply)),
+                ControlFlow::Continue(()) => ControlFlow::Continue(()),
+            },
+        }
+    }
+}
+
+impl<S> Guard<S> for () {
+    type Egress<'d> = bound::AtMost<0>;
+    type Reply<'req, 'd, Ranges: Copy + 'd>
+        = core::convert::Infallible
+    where
+        'd: 'req,
+        S: 'req;
+
+    fn check<'req, 'd, Ranges: Copy + 'd>(
+        _: Head<'req>,
+        _: &'req S,
+    ) -> ControlFlow<Self::Reply<'req, 'd, Ranges>, ()>
+    where
+        'd: 'req,
+        S: 'req,
+    {
+        ControlFlow::Continue(())
     }
 }

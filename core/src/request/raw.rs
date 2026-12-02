@@ -1,15 +1,14 @@
 use std::ops;
 
-use o3::buffer::{bytes::scope, storage};
+use o3::{buffer::storage, mem::Rejected};
 use sark_http::{
-    field::metadata::{packed, section::storage::{Bytes, Scope}},
+    field::metadata::{packed, section::storage::Bytes},
     request,
     request::{Id, Layout, Source},
 };
 
 use crate::{
-    body,
-    request::{BindError, Head, Parts, Retained, frame::proof},
+    request::{BindError, Head, Parts, frame::proof},
     route,
 };
 
@@ -42,28 +41,10 @@ pub struct Parsed<H, R: route::Schema> {
 
 pub trait Projection<R: route::Schema>: sealed::Projection {
     type Data<O: Source>;
-    type Selection<'id>;
-    type Source<'req, 'id: 'req>: scope::Source<Selection = Self::Selection<'id>>;
 
     fn borrow<O: Source>(head: &Self::Data<O>) -> Self::Data<&[u8]>;
     fn retained(head: &Self::Data<storage::Shared>) -> usize;
     fn retain(head: Self::Data<Bytes>) -> Self::Data<storage::Shared>;
-
-    fn bind<'id, O: Scope>(
-        head: Self::Data<O>,
-        identity: scope::Owner<'id, ()>,
-    ) -> Self::Data<O::Scoped<'id>>;
-
-    fn unbind<'id, O: Scope>(head: Self::Data<O::Scoped<'id>>) -> Self::Data<O>;
-
-    fn source<'req, 'id: 'req, O: Scope>(
-        head: &'req Self::Data<O::Scoped<'id>>,
-    ) -> Self::Source<'req, 'id>;
-
-    fn resolve<'id, O: Scope>(
-        head: Self::Data<O::Scoped<'id>>,
-        selected: Self::Selection<'id>,
-    ) -> storage::Shared;
 }
 
 pub trait Read<R: route::Schema>: Projection<R> {
@@ -75,7 +56,16 @@ pub trait Read<R: route::Schema>: Projection<R> {
 }
 
 pub enum Wire {}
-pub struct Values<T>(std::marker::PhantomData<T>);
+pub struct Values<T, O = ()> {
+    pub value: T,
+    pub owner: O,
+}
+
+impl<T, O> std::borrow::Borrow<T> for Values<T, O> {
+    fn borrow(&self) -> &T {
+        &self.value
+    }
+}
 
 mod sealed {
     pub trait Projection {}
@@ -102,8 +92,6 @@ impl<R: route::Schema> Read<R> for Wire {
 
 impl<R: route::Schema> Projection<R> for Wire {
     type Data<O: Source> = Parsed<Head<O, R::Frame>, R>;
-    type Selection<'id> = scope::Range<'id>;
-    type Source<'req, 'id: 'req> = scope::View<'req, 'id>;
 
     fn borrow<O: Source>(head: &Self::Data<O>) -> Self::Data<&[u8]> {
         head.borrow()
@@ -116,57 +104,10 @@ impl<R: route::Schema> Projection<R> for Wire {
     fn retain(head: Self::Data<Bytes>) -> Self::Data<storage::Shared> {
         head.retain()
     }
-
-    fn bind<'id, O: Scope>(
-        head: Self::Data<O>,
-        identity: scope::Owner<'id, ()>,
-    ) -> Self::Data<O::Scoped<'id>> {
-        let Parsed { owner, params, headers } = head;
-        let Head { owner, target, authority, route } = owner;
-        Parsed {
-            owner: Head {
-                owner: O::bind(owner, identity),
-                target,
-                authority,
-                route,
-            },
-            params,
-            headers,
-        }
-    }
-
-    fn unbind<'id, O: Scope>(head: Self::Data<O::Scoped<'id>>) -> Self::Data<O> {
-        let Parsed { owner, params, headers } = head;
-        let Head { owner, target, authority, route } = owner;
-        Parsed {
-            owner: Head {
-                owner: O::unbind(owner),
-                target,
-                authority,
-                route,
-            },
-            params,
-            headers,
-        }
-    }
-
-    fn source<'req, 'id: 'req, O: Scope>(
-        head: &'req Self::Data<O::Scoped<'id>>,
-    ) -> scope::View<'req, 'id> {
-        O::source(&head.owner.owner)
-    }
-
-    fn resolve<'id, O: Scope>(
-        head: Self::Data<O::Scoped<'id>>,
-        selected: scope::Range<'id>,
-    ) -> storage::Shared {
-        let owner: scope::Owner<'id, storage::Shared> = head.owner.owner.into();
-        owner.project(selected)
-    }
 }
 
-impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeaders> + Copy>
-    Read<R> for Values<T>
+impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeaders> + Copy> Read<R>
+    for Values<T>
 {
     type Input<O: Source> = R::RawHeaders;
 
@@ -189,8 +130,6 @@ impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeade
     Projection<R> for Values<T>
 {
     type Data<O: Source> = T;
-    type Selection<'id> = std::convert::Infallible;
-    type Source<'req, 'id: 'req> = ();
 
     fn borrow<O: Source>(head: &T) -> T {
         *head
@@ -203,26 +142,10 @@ impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeade
     fn retain(head: T) -> T {
         head
     }
-
-    fn bind<'id, O: Scope>(head: T, _: scope::Owner<'id, ()>) -> T {
-        head
-    }
-
-    fn unbind<'id, O: Scope>(head: T) -> T {
-        head
-    }
-
-    fn source<'req, 'id: 'req, O: Scope>(_: &'req T) {}
-
-    fn resolve<'id, O: Scope>(_: T, selected: std::convert::Infallible) -> storage::Shared {
-        match selected {}
-    }
 }
 
 impl<R: route::Schema> Projection<R> for packed::Decoded {
     type Data<O: Source> = Head<packed::Decoded<O>, R::Frame>;
-    type Selection<'id> = scope::Range<'id>;
-    type Source<'req, 'id: 'req> = scope::View<'req, 'id>;
 
     fn borrow<O: Source>(head: &Self::Data<O>) -> Self::Data<&[u8]> {
         Head {
@@ -245,41 +168,6 @@ impl<R: route::Schema> Projection<R> for packed::Decoded {
             route: head.route,
         }
     }
-
-    fn bind<'id, O: Scope>(
-        head: Self::Data<O>,
-        identity: scope::Owner<'id, ()>,
-    ) -> Self::Data<O::Scoped<'id>> {
-        Head {
-            owner: <packed::Decoded<O> as Scope>::bind(head.owner, identity),
-            target: head.target,
-            authority: head.authority,
-            route: head.route,
-        }
-    }
-
-    fn unbind<'id, O: Scope>(head: Self::Data<O::Scoped<'id>>) -> Self::Data<O> {
-        Head {
-            owner: <packed::Decoded<O> as Scope>::unbind(head.owner),
-            target: head.target,
-            authority: head.authority,
-            route: head.route,
-        }
-    }
-
-    fn source<'req, 'id: 'req, O: Scope>(
-        head: &'req Self::Data<O::Scoped<'id>>,
-    ) -> scope::View<'req, 'id> {
-        <packed::Decoded<O> as Scope>::source(&head.owner)
-    }
-
-    fn resolve<'id, O: Scope>(
-        head: Self::Data<O::Scoped<'id>>,
-        selected: scope::Range<'id>,
-    ) -> storage::Shared {
-        let owner: scope::Owner<'id, storage::Shared> = head.owner.into();
-        owner.project(selected)
-    }
 }
 
 impl<O: Source, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Head<O, F>, R> {
@@ -291,7 +179,7 @@ impl<O: Source, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Head<O, F>,
         layout: Layout,
         params: R::RawParams,
         headers: R::RawHeaders,
-    ) -> Result<Self, BindError> {
+    ) -> Result<Self, Rejected<O, BindError>> {
         // SAFETY: the caller carries the admitted layout with its exact owner.
         let owner = unsafe { Head::try_parts(owner, layout) }?;
         // SAFETY: the same owner retains both schema field sets' byte origin.
@@ -358,31 +246,3 @@ impl<F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Head<storage::Shared, 
         }
     }
 }
-
-impl<'d, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Parts<'d, F>, R> {
-    pub fn with_body(self, body: body::Body<'d>) -> Parsed<Retained<'d, F>, R> {
-        Parsed {
-            owner: Retained {
-                parts: self.owner,
-                body,
-            },
-            params: self.params,
-            headers: self.headers,
-        }
-    }
-}
-
-impl<'d, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Retained<'d, F>, R> {
-    pub fn into_parts(self) -> (Parsed<Parts<'d, F>, R>, body::Body<'d>) {
-        let (parts, body) = self.owner.into_parts();
-        (
-            Parsed {
-                owner: parts,
-                params: self.params,
-                headers: self.headers,
-            },
-            body,
-        )
-    }
-}
-

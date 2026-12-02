@@ -1,5 +1,6 @@
 //! Trusted request projection bindings.
 
+use o3::buffer::storage::Shared;
 use std::{mem, ops};
 
 use o3::{buffer, buffer::resident, mem::rc};
@@ -65,7 +66,7 @@ impl<'d, R: route::Schema> Path<'_, request::raw::Parsed<request::Parts<'d, R::F
 
     fn static_path(self, path: &'d [u8], range: ops::Range<usize>) -> Bytes<'d> {
         let frame = unsafe { path.get_unchecked(range) };
-        Bytes::new(self.req.owner().id, resident::Shared::from(frame))
+        Bytes::new(self.req.owner().id, Shared::<resident::State<'_>>::from(frame))
     }
 }
 

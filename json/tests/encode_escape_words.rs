@@ -27,7 +27,7 @@ fn every_scalar_lane() {
 #[test]
 fn preserves_prefix() {
     let mut output = [0; 6];
-    let mut sink = write::Slice::new(&mut output);
+    let mut sink = write::raw::Slice::new(&mut output);
     let error = sink
         .put_str("abcd\n")
         .expect_err("the escape exceeds the remaining destination");

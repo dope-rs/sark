@@ -1,5 +1,6 @@
 //! Cooperative JSON decoding over independently retained transport segments.
 
+use o3::buffer::storage::Shared;
 use std::{convert::Infallible, marker, mem, num::NonZero, ops::ControlFlow, task::Poll};
 
 use o3::{
@@ -98,7 +99,8 @@ pub trait IntoRequest: Decode {
 /// Ready and Failed must consume that owner and leave no surviving slot loan.
 pub unsafe trait Materialize<'d, T>: Sized {
     fn step<'a>(
-        owner: slot::Occupied<'a, Self>, budget: NonZero<usize>,
+        owner: slot::Occupied<'a, Self>,
+        budget: NonZero<usize>,
     ) -> Outcome<'d, slot::Occupied<'a, Self>, T>;
 
     /// Retains pending owners until their budgeted retirement is complete.
@@ -138,7 +140,8 @@ impl<'d, T> Ready<'d, T> {
 // SAFETY: Pending returns owner unchanged; terminal extraction consumes its exact fields.
 unsafe impl<'d, T> Materialize<'d, T> for Ready<'d, T> {
     fn step<'a>(
-        mut owner: slot::Occupied<'a, Self>, budget: NonZero<usize>,
+        mut owner: slot::Occupied<'a, Self>,
+        budget: NonZero<usize>,
     ) -> Outcome<'d, slot::Occupied<'a, Self>, T> {
         let mut left = budget.get();
         if owner.get_mut().release.retire(&mut left).is_pending() {
@@ -157,7 +160,7 @@ unsafe impl<'d, T> Materialize<'d, T> for Ready<'d, T> {
 
 /// Failure to allocate the initial decoder state.
 #[repr(u8)]
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum Create {
     Exhausted,
     Overflow,
@@ -178,8 +181,14 @@ const _: () = assert!(mem::size_of::<Create>() == 1);
 #[derive(Debug)]
 pub enum PushError {
     Complete,
-    Length { len: usize, add: usize },
-    Segments { current: segments::Count, add: segments::Count },
+    Length {
+        len: usize,
+        add: usize,
+    },
+    Segments {
+        current: segments::Count,
+        add: segments::Count,
+    },
     Allocation(alloc::Error),
 }
 
@@ -220,28 +229,39 @@ impl<'d, T: Decode> Decoder<'d, T> {
     where
         I: IntoIterator<Item = O>,
         I::IntoIter: ExactSizeIterator,
-        resident::Shared<'d>: From<O>,
+        Shared<resident::State<'d>>: From<O>,
     {
         let fields = T::fields();
         let input = input::Input::new(owners)?;
         let values = Selection::try_values(fields).map_err(crate::Error::Allocation)?;
         let mut output = mem::MaybeUninit::uninit();
         Ok(raw::initialize::<T, (), (), Infallible>(
-            slot::Vacant::new(&mut output), input, fields, T::ORDER, values, (),
-        ).into_inner())
+            slot::raw::Vacant::new(&mut output),
+            input,
+            fields,
+            T::ORDER,
+            values,
+            (),
+        )
+        .into_inner())
     }
 }
 
 impl<'d, T: Decode<C>, C: Copy> Decoder<'d, T, C> {
     pub fn try_feed<'a>(
         context: C,
-        output: slot::Vacant<'a, Decoder<'d, T, C, Infallible, ()>>,
+        output: slot::raw::Vacant<'a, Decoder<'d, T, C, Infallible, ()>>,
     ) -> Result<slot::Occupied<'a, Decoder<'d, T, C, Infallible, ()>>, Create> {
         let fields = T::fields();
         let input = input::Input::empty();
         let values = Selection::try_values(fields)?;
         Ok(raw::initialize::<T, C, Infallible, ()>(
-            output, input, fields, T::ORDER, values, context,
+            output,
+            input,
+            fields,
+            T::ORDER,
+            values,
+            context,
         ))
     }
 
@@ -254,7 +274,12 @@ impl<'d, T: Decode<C>, C: Copy> Decoder<'d, T, C> {
             alloc::BoxExt::try_new(mem::MaybeUninit::uninit()).map_err(crate::Error::Exhausted)?;
         let input = mem::replace(&mut input.input, input::Input::empty());
         let initialized = raw::initialize::<T, C, (), Infallible>(
-            slot::Vacant::new(output.as_mut()), input, fields, T::ORDER, values, context,
+            slot::raw::Vacant::new(output.as_mut()),
+            input,
+            fields,
+            T::ORDER,
+            values,
+            context,
         );
         drop(initialized.into_uninit());
         // SAFETY: initialize wrote every field in this exact allocation.
@@ -263,16 +288,24 @@ impl<'d, T: Decode<C>, C: Copy> Decoder<'d, T, C> {
 
     /// Builds from exact retained payload owners.
     #[doc(hidden)]
-    pub fn try_scoped<'a>(
-        segments: segments::Source<'d>,
+    pub fn try_scoped<'a, I: Copy, R: Copy>(
+        segments: Option<segments::raw::Data<'d, I, R>>,
         context: C,
-        output: slot::Vacant<'a, Self>,
+        output: slot::raw::Vacant<'a, Self>,
     ) -> Result<slot::Occupied<'a, Self>, Create> {
         let fields = T::fields();
-        let input = input::Input::try_new(segments)?;
+        let input = match segments {
+            Some(segments) => input::Input::try_new(segments)?,
+            None => input::Input::empty(),
+        };
         let values = Selection::try_values(fields)?;
         Ok(raw::initialize::<T, C, (), Infallible>(
-            output, input, fields, T::ORDER, values, context,
+            output,
+            input,
+            fields,
+            T::ORDER,
+            values,
+            context,
         ))
     }
 
@@ -284,13 +317,52 @@ impl<'d, T: Decode<C>, C: Copy> Decoder<'d, T, C> {
 }
 
 impl<'d, T: Decode<C>, C: Copy> Decoder<'d, T, C, Infallible, ()> {
-    pub fn try_push(
+    pub fn try_push<I: Copy, R: Copy>(
         &mut self,
-        segment: segments::Source<'d>,
-    ) -> Result<(), o3::mem::Rejected<segments::Source<'d>, PushError>> {
+        segment: Option<segments::raw::Data<'d, I, R>>,
+    ) -> Result<(), o3::mem::Rejected<Option<segments::raw::Data<'d, I, R>>, PushError>> {
         match &mut self.phase {
             Phase::Scan(scan) => scan.input.push(segment),
             _ => Err(o3::mem::Rejected::new(segment, PushError::Complete)),
+        }
+    }
+    pub fn try_push_page<'a, N: o3::buffer::raw::Length>(
+        &mut self,
+        input: o3::buffer::raw::Input<
+            (
+                Option<segments::raw::Data<'d>>,
+                o3::base::Either<
+                    o3::buffer::storage::NonEmpty<Shared<resident::State<'d>>>,
+                    o3::buffer::raw::Input<
+                        o3::mem::raw::Owner<segments::ranges::raw::Header<'d>>,
+                        &'a [(N, N)],
+                    >,
+                >,
+            ),
+            (NonZero<usize>, NonZero<u32>, NonZero<u32>),
+        >,
+    ) -> Result<
+        (),
+        o3::mem::Rejected<
+            o3::buffer::raw::Input<
+                (
+                    Option<segments::raw::Data<'d>>,
+                    o3::base::Either<
+                        o3::buffer::storage::NonEmpty<Shared<resident::State<'d>>>,
+                        o3::buffer::raw::Input<
+                            o3::mem::raw::Owner<segments::ranges::raw::Header<'d>>,
+                            &'a [(N, N)],
+                        >,
+                    >,
+                ),
+                (NonZero<usize>, NonZero<u32>, NonZero<u32>),
+            >,
+            PushError,
+        >,
+    > {
+        match &mut self.phase {
+            Phase::Scan(scan) => scan.input.push_page(input),
+            _ => Err(o3::mem::Rejected::new(input, PushError::Complete)),
         }
     }
 }
@@ -348,7 +420,10 @@ impl<'d, T: Decode<C>, C: Copy, E: Copy, W: Copy> Decoder<'d, T, C, E, W> {
                 }
                 return done;
             };
-            self.phase = Phase::Release { release, error: None };
+            self.phase = Phase::Release {
+                release,
+                error: None,
+            };
         }
     }
 
@@ -405,7 +480,10 @@ impl<'d, T: Decode<C>, C: Copy, E: Copy, W: Copy> Decoder<'d, T, C, E, W> {
                             // SAFETY: prepared is the active payload and is consumed once.
                             let release = unsafe { raw::take(phase, prepared) }.release();
                             (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
-                            self.phase = Phase::Release { release, error: Some(error.into()) };
+                            self.phase = Phase::Release {
+                                release,
+                                error: Some(error.into()),
+                            };
                             return Poll::Pending;
                         }
                         Ok(Poll::Ready(remaining)) => {
@@ -448,7 +526,10 @@ impl<'d, T: Decode<C>, C: Copy, E: Copy, W: Copy> Decoder<'d, T, C, E, W> {
                     // SAFETY: scan is the active payload; only this transition consumes it.
                     let release = unsafe { raw::take(phase, scan) }.release();
                     (self.bytes, self.chunks) = released.add(self.bytes, self.chunks);
-                    self.phase = Phase::Release { release, error: Some(error.into()) };
+                    self.phase = Phase::Release {
+                        release,
+                        error: Some(error.into()),
+                    };
                     return Poll::Pending;
                 }
             }

@@ -17,12 +17,6 @@ pub struct World {
 }
 
 #[sark_json::json(ordered)]
-pub struct Fortune {
-    pub id: u64,
-    pub message: Shared,
-}
-
-#[sark_json::json(ordered)]
 pub struct Rating {
     pub score: u64,
     pub count: u64,

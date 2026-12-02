@@ -10,12 +10,10 @@ use o3::buffer::{
     write::{Sink as _, consume},
 };
 use sark_http::{
-    h1::{
-        head::{
-            Boundary, Limit, ParseError,
-            line::{self, Request},
-            request::scan,
-        },
+    h1::head::{
+        Boundary, Limit, ParseError,
+        line::{self, Request},
+        request::scan,
     },
     method::Known,
 };
@@ -120,7 +118,10 @@ fn continues_owned_line() {
         let mut source = Snapshot::<256>::new();
         source.write_slices([input, input]).expect("input");
         let pointer = source.as_ref().as_ptr();
-        let source = match line::Owned::try_parse(source, methods).ok().expect("line") {
+        let source = match line::Request::try_parse(source, methods)
+            .ok()
+            .expect("line")
+        {
             ControlFlow::Continue(source) => Some(source),
             ControlFlow::Break(_) => None,
         }
@@ -167,7 +168,7 @@ fn continues_owned_fields() {
         .write_slice(&input[..input.len() - 2])
         .expect("prefix");
     let pointer = source.as_ref().as_ptr();
-    let source = match line::Owned::try_parse(source, Known::ALL)
+    let source = match line::Request::try_parse(source, Known::ALL)
         .ok()
         .expect("line")
     {
@@ -204,7 +205,7 @@ fn returns_unparsed_owner() {
         .expect("input");
     let pointer = source.as_ref().as_ptr();
     assert!(matches!(Request::parse(source.as_ref()), Ok(None)));
-    let source = match line::Owned::try_parse(source, Known::ALL)
+    let source = match line::Request::try_parse(source, Known::ALL)
         .ok()
         .expect("partial")
     {
@@ -218,7 +219,7 @@ fn returns_unparsed_owner() {
     source.write_slice(head::CONNECT_ORIGIN).expect("input");
     let pointer = source.as_ref().as_ptr();
     let expected = Request::parse(source.as_ref()).err().expect("target");
-    let rejected = line::Owned::try_parse(source, Known::ALL)
+    let rejected = line::Request::try_parse(source, Known::ALL)
         .err()
         .expect("target");
     let (source, error) = rejected.into_parts();

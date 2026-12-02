@@ -1,5 +1,5 @@
 pub mod common;
-use core::{fmt, mem};
+use core::mem;
 
 use common::life::{Events, NativeStream};
 use o3::buffer::hold;
@@ -18,7 +18,6 @@ fn keeps_exchange_tag() {
     let mut mode = Observed::new(Events {
         events: 0,
         audits: 0,
-        diagnostic: |cause: &dyn fmt::Debug| eprintln!("lifecycle diagnostic: {cause:?}"),
     });
     let mut session = Session::default();
     let first = sequence::Mode::open(&mut mode, &mut session, 0_u8);

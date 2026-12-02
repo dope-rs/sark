@@ -1,10 +1,10 @@
 //! Validated request ownership and projection.
 
-use std::{mem, ops, ops::Deref};
+use std::{mem, ops};
 
 use o3::{
     buffer::{pool, storage},
-    mem::rc,
+    mem::{Rejected, rc},
 };
 use sark_http::{
     field::metadata::{
@@ -21,10 +21,8 @@ pub mod field;
 pub mod frame;
 pub mod path;
 pub mod raw;
-mod view;
 
 use request::Source;
-pub use view::View;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BindError {
@@ -97,53 +95,9 @@ impl<'d, P: proof::Proof> Parts<'d, P> {
     }
 }
 
-#[doc(hidden)]
-pub struct Retained<'d, P = proof::Maybe> {
-    parts: Parts<'d, P>,
-    body: body::Body<'d>,
-}
-
-impl<'d, P: proof::Proof> Retained<'d, P> {
-    pub fn from_head(
-        id: Id<'d>,
-        head: Head<storage::Shared, P>,
-        body: body::Body<'d>,
-    ) -> Self {
-        Self {
-            parts: Parts::from_head(id, head),
-            body,
-        }
-    }
-
-    pub const fn body_len(&self) -> usize {
-        self.body.len()
-    }
-
-    pub fn into_body(self) -> request::Segments<'d> {
-        request::Segments::new(self.parts.id, self.body.into_source())
-    }
-
-    pub fn into_parts(self) -> (Parts<'d, P>, body::Body<'d>) {
-        (self.parts, self.body)
-    }
-}
-
-impl<'d, P> Deref for Retained<'d, P> {
-    type Target = Parts<'d, P>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.parts
-    }
-}
-
-const _: () = assert!(mem::size_of::<View<'static, 'static>>() <= 10 * mem::size_of::<usize>());
 const _: () = assert!(mem::size_of::<Parts<'static>>() <= 10 * mem::size_of::<usize>());
-const _: () = assert!(mem::size_of::<Retained<'static>>() <= 14 * mem::size_of::<usize>());
 const _: () =
     assert!(mem::size_of::<Parts<'static, proof::Peer>>() <= mem::size_of::<Parts<'static>>());
-const _: () = assert!(
-    mem::size_of::<Retained<'static, proof::Peer>>() <= mem::size_of::<Retained<'static>>()
-);
 
 /// A validated head over immutable wire storage.
 ///
@@ -297,19 +251,22 @@ impl<O: Source, P: proof::Proof> Head<O, P> {
     pub fn try_bound(bound: Bound<O>) -> Result<Self, BindError> {
         let (owner, layout) = bound.into_parts();
         // SAFETY: Bound retains the immutable owner validated with this layout.
-        unsafe { Self::try_parts(owner, layout) }
+        unsafe { Self::try_parts(owner, layout) }.map_err(Rejected::discard)
     }
 
     /// # Safety
     /// `layout` must be valid for the exact immutable bytes retained by `owner`.
-    unsafe fn try_parts(owner: O, layout: Layout) -> Result<Self, BindError> {
+    unsafe fn try_parts(owner: O, layout: Layout) -> Result<Self, Rejected<O, BindError>> {
         let target = layout.target();
-        let proof = P::try_from(layout).map_err(BindError::Layout)?;
+        let proof = match P::try_from(layout) {
+            Ok(proof) => proof,
+            Err(error) => return Err(Rejected::new(owner, BindError::Layout(error))),
+        };
         let route = match target.form() {
             Form::Path | Form::Extended => {
-                let route = layout
-                    .route()
-                    .ok_or(BindError::Layout(Error::InvalidRange))?;
+                let Some(route) = layout.route() else {
+                    return Err(Rejected::new(owner, BindError::Layout(Error::InvalidRange)));
+                };
                 Route::Frame(route)
             }
             Form::Root => Route::Literal(Literal::Root),

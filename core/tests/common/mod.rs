@@ -1,8 +1,19 @@
-use core::{convert::Infallible, mem::{ManuallyDrop, MaybeUninit}};
-use o3::{buffer::{resident, segments::{self, Source}}, mem::slot};
+use o3::buffer::storage::Shared;
+use core::{
+    convert::Infallible,
+    mem::{ManuallyDrop, MaybeUninit},
+};
+use o3::{
+    buffer::{
+        resident,
+        segments,
+    },
+    mem::slot,
+};
 use sark_core::body::{
-    self, Codec, Receiving, Segmented,
-    admit::{Finished, Length, Open, Plan, Retention, Track}, credit,
+    self, Body, Codec, Segmented,
+    admit::{Finished, Length, Open, Plan, Retention, Track},
+    credit,
 };
 
 pub mod deadline;
@@ -21,8 +32,9 @@ pub fn retained(len: usize) -> Result<Track<Open>, body::Error> {
 
 #[repr(C)]
 pub union BodyStorage<'d, C: Codec<'d>> {
-    open: ManuallyDrop<Receiving<'d, C>>,
-    finished: ManuallyDrop<Receiving<'d, C, Finished>>,
+    open: ManuallyDrop<Body<'d, C>>,
+    finished: ManuallyDrop<Body<'d, C, (), (), Finished>>,
+    buffered: ManuallyDrop<Body<'d, C::Buffer, (), (), body::admit::Buffered>>,
 }
 
 pub fn start<'a, 'd, C, O: credit::Origin>(
@@ -30,17 +42,17 @@ pub fn start<'a, 'd, C, O: credit::Origin>(
     track: Track<Open>,
     ledger: &credit::raw::Ledger<'_, O>,
 ) -> (
-    credit::Loan<slot::Occupied<'a, Receiving<'d, C>>, O>,
-    *mut MaybeUninit<Receiving<'d, C, Finished>>,
+    credit::raw::Loan<slot::Occupied<'a, Body<'d, C>>, O>,
+    *mut MaybeUninit<Body<'d, C, (), (), Finished>>,
 )
 where
-    C: Codec<'d, Context = (), Scan = (), InitError = Infallible>,
+    C: Codec<'d, Context = (), Buffer: body::Buffer<'d, Scan = ()>, InitError = Infallible>,
 {
     let root = storage.as_mut_ptr();
-    let pointer = root.cast::<Receiving<'d, C>>();
+    let pointer = root.cast::<Body<'d, C>>();
     // SAFETY: this one union owns both complete layouts at their common base.
-    let vacant = unsafe { slot::Vacant::new(&mut *pointer.cast()) };
-    let owner = match Receiving::<C>::start(vacant, (), (), track) {
+    let vacant = unsafe { slot::raw::Vacant::new(&mut *pointer.cast()) };
+    let owner = match Body::<'d, C>::start(vacant, (), (), track) {
         Ok(owner) => owner,
         Err(never) => match never {},
     };
@@ -52,17 +64,25 @@ where
 }
 
 pub fn seed<O: credit::Origin, E: credit::Evidence>(
-    state: &mut credit::Loan<slot::Occupied<'_, Receiving<'static, Segmented>>, O>,
+    state: &mut credit::raw::Loan<slot::Occupied<'_, Body<'static, Segmented>>, O>,
     ledger: &mut credit::raw::Ledger<'_, O>,
     event: &mut E,
-) -> Result<(), body::PushError<Source<'static>, segments::assembly::Error>> {
-    Receiving::<Segmented>::append(
-        &mut state.reborrow(), ledger, event,
-        Source::from(resident::Shared::from(b"abc".as_slice())), LIMITS, LIMITS,
+) -> Result<(), body::PushError<Option<segments::raw::Data<'static>>, segments::assembly::Error>> {
+    Body::<'_, Segmented>::append(
+        &mut state.reborrow(),
+        ledger,
+        event,
+        segments::raw::Data::new(Shared::<resident::State<'_>>::from(b"abc".as_slice())),
+        LIMITS,
+        LIMITS,
     )
 }
 
 pub fn discarded(max_body: usize, declared: Option<usize>) -> Result<Track<Open>, body::Error> {
-    Plan::new(Retention::Discarded, max_body, Length::from_option(declared))
-        .try_open(usize::MAX)
+    Plan::new(
+        Retention::Discarded,
+        max_body,
+        Length::from_option(declared),
+    )
+    .try_open(usize::MAX)
 }

@@ -24,7 +24,7 @@ pub trait Bytes {
     fn try_scoped<'d>(
         &self,
         budget: &resident::Budget<'d>,
-    ) -> Result<Vec<resident::Shared<'d>>, resident::AllocError>;
+    ) -> Result<Vec<Shared<resident::State<'d>>>, resident::AllocError>;
     fn try_split(&self, split: usize) -> Result<Vec<Shared>, SplitError>;
 }
 
@@ -43,7 +43,7 @@ impl Bytes for [u8] {
     fn try_scoped<'d>(
         &self,
         budget: &resident::Budget<'d>,
-    ) -> Result<Vec<resident::Shared<'d>>, resident::AllocError> {
+    ) -> Result<Vec<Shared<resident::State<'d>>>, resident::AllocError> {
         self.chunks(1)
             .map(|bytes| resident::Exact::try_copy(budget, bytes).map(resident::Exact::into_shared))
             .collect()

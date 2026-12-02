@@ -23,7 +23,7 @@ impl<'d> Open<'d> {
     pub fn buffer(mut self, source: &[u8]) -> Result<Buf<'d>, consume::Error> {
         let mut out = self.bytes.spare();
         out.write_slices([[0; Layout::BYTES].as_slice(), source])?;
-        out.commit();
+        o3::buffer::write::Commit::commit(out);
         Ok(Buf { bytes: self.bytes })
     }
 
@@ -44,7 +44,7 @@ impl<'d> Open<'d> {
         if let Some(offers) = offers::View::from_route(route) {
             offers.write_into(&mut out)?;
         }
-        out.commit();
+        o3::buffer::write::Commit::commit(out);
         Ok(Meta { bytes: self.bytes })
     }
 }

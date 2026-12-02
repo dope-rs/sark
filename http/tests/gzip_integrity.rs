@@ -39,7 +39,7 @@ fn decodes_owned() {
         .decode_plan(plan, spare)
         .expect("test operation must succeed");
 
-    assert_eq!(out.as_slice(), original);
+    assert_eq!(out.as_ref(), original);
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn reuses_decoder() {
         decoder
             .decode_plan(plan, spare)
             .expect("each independent member must decode");
-        assert_eq!(out.as_slice(), original);
+        assert_eq!(out.as_ref(), original);
     }
 }
 
@@ -86,7 +86,7 @@ fn decodes_members() {
         inflate::Gzip::default()
             .decode_plan(plan, spare)
             .expect("members");
-        assert_eq!(output.as_slice(), expected);
+        assert_eq!(output.as_ref(), expected);
     }
 }
 
@@ -153,7 +153,7 @@ fn grows_one_owner() {
             .decode_owned::<0, _, Infallible>(plan, 4096, &budget, &[])
             .map_err(inflate::Checked::into_work)
             .expect("members");
-        assert_eq!(output.as_slice(), expected);
+        assert_eq!(output.as_ref(), expected);
         assert_eq!(budget.resident(), expected.len());
         drop(output);
         let trailer = encoded.len() - 8;
@@ -216,7 +216,7 @@ fn checked_windows() {
             })
         });
         let output = output.expect("checked decode crosses input and output windows");
-        assert_eq!(output.as_slice(), expected);
+        assert_eq!(output.as_ref(), expected);
         assert!(allocations <= 4, "capacity growth stays geometric");
     });
 }
@@ -254,7 +254,7 @@ fn decodes_fragmented() {
         inflate::Gzip::default()
             .decode(wrapped.chunks(1), spare)
             .expect("fragmented optional header must decode with or without FHCRC");
-        assert_eq!(out.as_slice(), original);
+        assert_eq!(out.as_ref(), original);
     }
 
     let wrapped = encoded.wrap(true);
@@ -268,10 +268,10 @@ fn decodes_fragmented() {
     });
     (result).as_ref().expect("test operation must succeed");
     assert_eq!(allocs, (0, 0));
-    assert_eq!(out.as_slice(), original);
+    assert_eq!(out.as_ref(), original);
 
     let empty = b"".gzip();
-    (inflate::Gzip::default().decode(empty.chunks(1), storage::Owned::new().spare()))
+    (inflate::Gzip::default().decode(empty.chunks(1), storage::Owned::<()>::default().spare()))
         .as_ref()
         .expect("test operation must succeed");
 }

@@ -1,7 +1,8 @@
 use std::num::NonZero;
 
 use dope_core::driver::{self, schedule, schedule::ready::task::owner, settings};
-use sark_http::request;
+use o3::buffer::{segments, storage};
+use sark_http::{payload::response, request};
 
 pub struct Tasks;
 
@@ -13,9 +14,40 @@ impl settings::Profile for Tasks {
 }
 
 impl Tasks {
-    pub fn with_ids(driver: &driver::Local<'_>, run: impl for<'d> FnOnce(request::Seq<'d>)) {
+    pub fn ids(driver: driver::Reference<'_>) -> request::Seq<'_> {
         let owners = owner::Capacity::new(NonZero::<u32>::MIN);
-        let binding = driver::Binding::new(driver.driver_ref().timer(), owners);
-        run(request::Seq::new(binding.sequence()));
+        let binding = driver::Binding::new(driver.timer(), owners);
+        request::Seq::new(binding.sequence())
+    }
+}
+
+pub struct Destination;
+
+impl<'place, 'd> response::Destination<'place, 'd, ()> for Destination {
+    type Place = ();
+    type Stored = bool;
+
+    fn empty(_: ()) -> bool {
+        false
+    }
+
+    fn owned(_: (), _: storage::NonEmpty<Vec<u8>>) -> bool {
+        false
+    }
+
+    fn allocated(_: (), _: storage::NonEmpty<storage::Owned>) -> bool {
+        false
+    }
+
+    fn shared<const COPIED: bool>(_: (), _: storage::NonEmpty<storage::Shared>) -> bool {
+        false
+    }
+
+    fn retained<const INPUT: bool>(_: (), _: segments::raw::Data<'d>) -> bool {
+        INPUT
+    }
+
+    fn fixed<const DEFERRED: bool>(_: (), _: storage::NonEmpty<&'d [u8]>) -> bool {
+        false
     }
 }

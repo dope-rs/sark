@@ -9,7 +9,7 @@ use write::CopyError;
 
 use crate::h1::head::{
     Limit, ParseError, field,
-    line::{Owned, Request},
+    line::Request,
     request::{Kind, Parts, plan::Start, scan},
     state,
 };
@@ -35,10 +35,13 @@ impl<'a> State<&'a [u8]> {
     }
 
     /// Continues with fields in the exact input that admitted this request line.
-    pub fn try_request(request: Request<'a>, limit: Limit) -> Result<Self, ParseError<Infallible>> {
+    pub fn try_request(
+        request: Request<&'a [u8]>,
+        limit: Limit,
+    ) -> Result<Self, ParseError<Infallible>> {
         let start = Start::try_new(request, limit)?;
         Ok(Self {
-            source: request.source(),
+            source: request.into_source(),
             inner: state::State::fields(start, limit),
         })
     }
@@ -47,9 +50,9 @@ impl<'a> State<&'a [u8]> {
 impl<const MAX: usize> State<Snapshot<MAX>> {
     /// Continues with fields using the line proof retained by this exact input.
     pub fn try_line(
-        source: Owned<MAX>,
+        source: Request<Snapshot<MAX>>,
         limit: Limit,
-    ) -> Result<Self, Rejected<Owned<MAX>, ParseError<Infallible>>> {
+    ) -> Result<Self, Rejected<Request<Snapshot<MAX>>, ParseError<Infallible>>> {
         let start = match Start::try_new(source.request(), limit) {
             Ok(start) => start,
             Err(error) => return Err(Rejected::new(source, error)),
@@ -79,7 +82,7 @@ impl<S: buffer::raw::Source> State<S> {
     where
         D: buffer::raw::Source + write::Sink,
     {
-        let target = write::try_copy(target, self.source.as_ref())?;
+        let target = write::Sink::try_copy(target, self.source.as_ref())?;
         Ok(State {
             source: target,
             inner: self.inner.clone(),

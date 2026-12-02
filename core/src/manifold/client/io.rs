@@ -1,6 +1,7 @@
 use dope_manifold::network::connection::egress::pair;
 use o3::{
-    buffer::{bytes::bounded::Overflow, pool, write::consume},
+    base::num::bounded,
+    buffer::{bytes, pool, write::consume},
     mem::{self, Return, lease},
 };
 
@@ -21,7 +22,7 @@ pub enum Reject {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Capacity(consume::Error),
-    Overflow(Overflow),
+    Overflow(bounded::Overflow<{ bytes::bounded::MAX as u32 }>),
     Body(dope_net::link::egress::load::Error),
 }
 

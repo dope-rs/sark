@@ -23,7 +23,7 @@ use sark_http::{
         response::{
             Body, dispatch, encoded, exact,
             headers::{Application, Entry, Group, Name},
-            status::Code,
+            status::{Code, Source},
         },
     },
 };
@@ -99,9 +99,8 @@ impl<S> Capture<S> {
         headers: &H,
     ) -> Result<Self, (Error, Self)> {
         self.status = Some(status);
-        let mut fields = Fields(&mut self.fields, None);
-        headers.emit(&mut fields);
-        if let Some(error) = fields.1 {
+        let mut fields = Fields(&mut self.fields);
+        if let Err(error) = headers.emit(&mut fields) {
             return Err((error, self));
         }
         self.calls += 1;
@@ -114,13 +113,13 @@ impl<S> Capture<S> {
             .try_reserve_exact(body.len())
             .map_err(Error::Reserve)?;
         for segment in body.segments() {
-            self.body.extend_from_slice(segment);
+            self.body.extend_from_slice(segment.as_ref());
         }
         Ok(())
     }
 }
 
-struct Fields<'a>(&'a mut Vec<(Vec<u8>, Vec<u8>)>, Option<Error>);
+struct Fields<'a>(&'a mut Vec<(Vec<u8>, Vec<u8>)>);
 
 impl Fields<'_> {
     fn try_field<E: field::Encode>(&mut self, name: &[u8], encoded: E) -> Result<(), Error> {
@@ -144,44 +143,48 @@ impl Fields<'_> {
     }
 }
 
-impl<'field> field::Sink<'field, Application> for Fields<'_> {
-    fn entry(&mut self, field: Entry<'field>) {
-        if self.1.is_none() {
-            self.1 = self.try_field(field.name(), field.value()).err();
-        }
+impl<'field> field::Sink<'field, Application> for &mut Fields<'_> {
+    type Error = Error;
+
+    fn entry(self, field: Entry<'field>) -> Result<Self, Self::Error> {
+        self.try_field(field.name(), field.value())?;
+        Ok(self)
     }
 
     fn encoded_with<E: field::Encode>(
-        &mut self,
+        self,
         name: Name<&'field [u8]>,
         encoded: E,
         _: field::Indexing,
-    ) {
-        if self.1.is_none() {
-            self.1 = self.try_field(name.as_bytes(), encoded).err();
-        }
+    ) -> Result<Self, Self::Error> {
+        self.try_field(name.as_bytes(), encoded)?;
+        Ok(self)
     }
 }
 
-impl<'req, 'd, S> dispatch::Transaction<'req, 'd> for Capture<S> {
-    type Stream = S;
+impl<'req, 'd, S> dispatch::Transaction<'req, 'd, S> for Capture<S> {
     type Done = Result<Self, (Error, Self)>;
 
-    fn fixed<H, B>(mut self, status: Code, headers: H, body: B) -> Self::Done
+    fn fixed<Status: Source, H, B>(
+        mut self,
+        status: Status::Value,
+        headers: H,
+        body: B,
+    ) -> Self::Done
     where
         H: field::Source<Application>,
         B: Body<'d>,
     {
-        self = self.head(status, &headers)?;
+        self = self.head(Status::code(status), &headers)?;
         match self.capture_body(body) {
             Ok(()) => Ok(self),
             Err(error) => Err((error, self)),
         }
     }
 
-    fn statics<'body, H>(
+    fn statics<'body, Status: Source, H>(
         mut self,
-        status: Code,
+        status: Status::Value,
         headers: H,
         body: fixed::Body<'body>,
     ) -> Self::Done
@@ -189,7 +192,7 @@ impl<'req, 'd, S> dispatch::Transaction<'req, 'd> for Capture<S> {
         H: field::Source<Application>,
         'body: 'd,
     {
-        self = self.head(status, &headers)?;
+        self = self.head(Status::code(status), &headers)?;
         let bytes = body.as_slice();
         if let Err(error) = self
             .body
@@ -202,18 +205,17 @@ impl<'req, 'd, S> dispatch::Transaction<'req, 'd> for Capture<S> {
         Ok(self)
     }
 
-    fn encoded<const EXACT: bool>(
+    fn encoded<const EXACT: bool, Status: Source>(
         mut self,
-        status: Code,
+        status: Status::Value,
         headers: impl field::Source<Application>,
         body: impl encoded::Source<EXACT>,
     ) -> Self::Done {
-        self = self.head(status, &headers)?;
-        let plan = match body.try_plan() {
-            Ok(plan) => plan,
+        self = self.head(Status::code(status), &headers)?;
+        let limit = match body.try_limit() {
+            Ok(limit) => limit,
             Err(error) => return Err((Error::Size(error.into()), self)),
         };
-        let limit = plan.limit();
         if let Err(error) = self
             .body
             .try_reserve_exact(limit.saturating_sub(self.body.len()))
@@ -222,7 +224,7 @@ impl<'req, 'd, S> dispatch::Transaction<'req, 'd> for Capture<S> {
             return Err((error, self));
         }
         self.body.resize(limit, 0);
-        let written = match plan.write(&mut write::Slice::new(&mut self.body)) {
+        let written = match encoded::write::<EXACT, _, _>(body, write::raw::Slice::new(&mut self.body)) {
             Ok(written) => written,
             Err(error) => {
                 return Err((
@@ -241,13 +243,13 @@ impl<'req, 'd, S> dispatch::Transaction<'req, 'd> for Capture<S> {
         Ok(self)
     }
 
-    fn stream(
+    fn stream<Status: Source>(
         mut self,
-        status: Code,
+        status: Status::Value,
         headers: impl field::Source<Application>,
         stream: Option<S>,
     ) -> Self::Done {
-        self = self.head(status, &headers)?;
+        self = self.head(Status::code(status), &headers)?;
         self.stream = stream;
         Ok(self)
     }

@@ -1,6 +1,3 @@
-use o3::mem::Rejected;
-use o3::buffer::segments::Source;
-
 use crate::{body, body::admit, manifold::stream::Boundary};
 
 /// Route-selected payload policy before carrier bounds are applied.
@@ -33,7 +30,7 @@ impl Plan {
 
     /// Admits unfinished input while retaining its exact open phase.
     pub fn try_open(&self, limit: usize) -> Result<admit::Track<admit::Open>, body::Error> {
-        let bound = match *self {
+        let track = match *self {
             Self::Known {
                 max,
                 length,
@@ -46,24 +43,26 @@ impl Plan {
                         limit,
                     });
                 }
-                admit::Bound {
-                    kind: admit::Kind::Exact,
-                    value: length,
-                    retention: mode,
-                    phase: admit::Open,
-                }
+                admit::Track::new(
+                    admit::Bound {
+                        kind: admit::Kind::Exact,
+                        value: length,
+                    },
+                    mode,
+                )
             }
             Self::Unknown {
                 max,
                 retention: mode,
-            } => admit::Bound {
-                kind: admit::Kind::Limit,
-                value: limit.min(max),
-                retention: mode,
-                phase: admit::Open,
-            },
+            } => admit::Track::new(
+                admit::Bound {
+                    kind: admit::Kind::Limit,
+                    value: limit.min(max),
+                },
+                mode,
+            ),
         };
-        Ok(admit::Track::new(bound))
+        Ok(track)
     }
 
     pub fn try_start(&self, limit: usize, boundary: Boundary) -> Result<admit::Start, body::Error> {
@@ -84,22 +83,6 @@ impl Plan {
         len: usize,
     ) -> Result<admit::Track<admit::Finished>, body::Error> {
         self.try_open(limit)?.try_admit(len)
-    }
-
-    pub fn try_finish<'d>(
-        &self,
-        limit: usize,
-        len: usize,
-        source: Source<'d>,
-    ) -> Result<body::Body<'d>, admit::Error<Source<'d>>>
-    {
-        let track = match self.try_admit(limit, len) {
-            Ok(track) => track,
-            Err(error) => {
-                return Err(admit::Error::Admission(Rejected::new(source, error)));
-            }
-        };
-        body::Body::try_new(track, source).map_err(admit::Error::Storage)
     }
 }
 

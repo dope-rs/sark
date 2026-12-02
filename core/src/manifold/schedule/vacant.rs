@@ -9,13 +9,13 @@ use crate::manifold::{
 
 #[must_use]
 pub struct Vacant<'a, K: manifold::raw::Key, T, B: Block, const N: usize = LANES> {
-    slot: entry::Vacancy<'a, K, T, N>,
+    slot: entry::raw::Slot<'a, K, T, N, false>,
     policy: &'a mut Policy,
     block: marker::PhantomData<cell::Cell<B>>,
 }
 
 impl<'a, K: manifold::raw::Key, T, B: Block, const N: usize> Vacant<'a, K, T, B, N> {
-    pub(super) const fn new(slot: entry::Vacancy<'a, K, T, N>, policy: &'a mut Policy) -> Self {
+    pub(super) const fn new(slot: entry::raw::Slot<'a, K, T, N, false>, policy: &'a mut Policy) -> Self {
         Self {
             slot,
             policy,

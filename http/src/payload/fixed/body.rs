@@ -1,10 +1,13 @@
 use std::{borrow::BorrowMut, ops::ControlFlow};
 
-use o3::buffer::{bytes::scope, write::Slice};
+use o3::buffer::{
+    storage::NonEmpty,
+    write::{self, Sink as _},
+};
 
 use crate::{
-    owner::{handoff, handoff::stage},
     payload::{owned, response},
+    request::Id,
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -31,41 +34,50 @@ impl<'a> Body<'a> {
     }
 }
 
-impl<'body_d, 'd> response::Body<'d> for Body<'body_d>
-where
-    'body_d: 'd,
-{
+impl<'body_d: 'd, 'd, Ranges: Copy + 'd> response::Body<'d, Ranges> for Body<'body_d> {
     type Bound = o3::buffer::resident::bound::AtMost<0>;
-    type Selected<S, B> = handoff::Selection<'d, S, B>;
+    type Prepared = Option<NonEmpty<&'body_d [u8]>>;
 
     const INLINE: bool = true;
 
     fn len(&self) -> usize {
         self.bytes.len()
     }
-
     fn as_slice(&self) -> Option<&[u8]> {
         Some(self.bytes)
     }
 
-    fn try_resolve<'req, H: scope::Source, O: stage::Body<'req, 'd>>(
-        self,
-        slot: &handoff::Slot<'req, 'd, H, O>,
-    ) -> Result<Self::Selected<H::Selection, O>, owned::Error> {
-        Ok(slot.fixed(self))
+    fn try_prepare(self) -> Result<Self::Prepared, owned::Error> {
+        Ok(NonEmpty::try_new(self.bytes).ok())
     }
 
-    fn try_resolve_into<'req, H: scope::Source, O: stage::Body<'req, 'd>, L: BorrowMut<usize>>(
+    fn try_prepare_into<L: BorrowMut<usize>>(
         self,
-        slot: &handoff::Slot<'req, 'd, H, O>,
-        out: &mut Slice<'_, L>,
-    ) -> Result<ControlFlow<usize, handoff::Selection<'d, H::Selection, O>>, owned::Error> {
-        if !self.is_empty()
-            && let Some(written) = handoff::copy::into(out, self.bytes)
+        out: &mut write::raw::Slice<'_, L>,
+    ) -> Result<ControlFlow<usize, Self::Prepared>, owned::Error> {
+        let body = <Self as response::Body<'d, Ranges>>::try_prepare(self)?;
+        if let Some(bytes) = &body
+            && out.write_slice(bytes.as_ref()).is_ok()
         {
-            return Ok(ControlFlow::Break(written));
+            return Ok(ControlFlow::Break(bytes.len().get()));
         }
-        Ok(ControlFlow::Continue(slot.fixed(self)))
+        Ok(ControlFlow::Continue(body))
+    }
+
+    fn store<
+        'place,
+        const DEFERRED_FIXED: bool,
+        S,
+        D: response::Destination<'place, 'd, S, Ranges>,
+    >(
+        body: Self::Prepared,
+        place: D::Place,
+        _: Option<Id<'d>>,
+    ) -> D::Stored {
+        match body {
+            Some(body) => D::fixed::<DEFERRED_FIXED>(place, body),
+            None => D::empty(place),
+        }
     }
 }
 

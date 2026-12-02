@@ -37,7 +37,12 @@ fn fields_conflict() {
     let length =
         (framing::Fields::default().try_length(b"4")).expect("test operation must succeed");
     assert!(length.try_coding(b"chunked") == Err(field::Error::ContentLengthWithTransferEncoding));
-    assert!(length.finish().request() == Ok(framing::RequestBody::Fixed(4)));
+    assert!(
+        length.finish().request()
+            == Ok(framing::RequestBody::Fixed(
+                core::num::NonZero::new(4).expect("positive")
+            ))
+    );
 
     let coding =
         (framing::Fields::default().try_coding(b"chunked")).expect("test operation must succeed");
@@ -53,7 +58,9 @@ fn request_boundary() {
     );
     assert!(
         framing::Message::new(Some(7), framing::Transfer::None).request()
-            == Ok(framing::RequestBody::Fixed(7))
+            == Ok(framing::RequestBody::Fixed(
+                core::num::NonZero::new(7).expect("positive")
+            ))
     );
     assert!(
         framing::Message::new(None, framing::Transfer::Chunked).request()

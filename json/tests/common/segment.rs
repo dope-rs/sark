@@ -104,7 +104,7 @@ unsafe impl<'d, const CANCEL: bool> Materialize<'d, Projected<CANCEL>> for Proje
         }
         let pending = state.pending;
         let project = unsafe {
-            slot::Vacant::new(&mut *ptr::from_mut(&mut state.project)
+            slot::raw::Vacant::new(&mut *ptr::from_mut(&mut state.project)
                 .cast::<MaybeUninit<Project<'d>>>()).assume_init()
         };
         match Materialize::step(project, budget) {
@@ -171,7 +171,7 @@ unsafe impl<'d> Materialize<'d, CancelSequence> for CancelSequenceState<'d> {
             return Outcome::Pending(owner);
         }
         let state = unsafe {
-            slot::Vacant::new(&mut *ptr::from_mut(&mut state.state)
+            slot::raw::Vacant::new(&mut *ptr::from_mut(&mut state.state)
                 .cast::<MaybeUninit<<super::schema::Sequence as Decode>::State<'d>>>()).assume_init()
         };
         match Materialize::step(state, budget) {

@@ -1,36 +1,25 @@
 use crate::field::metadata::block;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Request(block::Plan),
-    Response(block::Response),
+pub enum Outcome<C> {
+    Initial(C),
     Other,
     Rejected(block::Validation),
 }
 
-impl Outcome {
+impl<C> Outcome<C> {
     pub const fn validation(&self) -> block::Validation {
         match self {
-            Self::Request(_) | Self::Response(_) | Self::Other => block::Validation::Valid,
+            Self::Initial(_) | Self::Other => block::Validation::Valid,
             Self::Rejected(check) => *check,
         }
     }
 
-    pub const fn plan(&self) -> Option<block::Plan> {
+    pub fn into_parts(self) -> (Option<C>, block::Validation) {
         match self {
-            Self::Request(plan) => Some(*plan),
-            Self::Response(_) | Self::Other | Self::Rejected(_) => None,
+            Self::Initial(control) => (Some(control), block::Validation::Valid),
+            Self::Other => (None, block::Validation::Valid),
+            Self::Rejected(check) => (None, check),
         }
-    }
-
-    pub const fn response(&self) -> Option<block::Response> {
-        match self {
-            Self::Response(response) => Some(*response),
-            Self::Request(_) | Self::Other | Self::Rejected(_) => None,
-        }
-    }
-
-    pub fn into_parts(self) -> (Option<block::Plan>, block::Validation) {
-        (self.plan(), self.validation())
     }
 }

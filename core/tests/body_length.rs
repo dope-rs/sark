@@ -1,16 +1,15 @@
 pub mod common;
-
-use std::mem::MaybeUninit;
 use o3::mem::slot;
 use sark_core::{
     body::{
-        Error, Receiving,
+        Body,Error, Release as _,
         admit::{Length, Plan, Retention, Start},
         credit,
         credit::raw::Account,
     },
     manifold::stream::Boundary,
 };
+use std::mem::MaybeUninit;
 
 #[test]
 fn rejects_body_overruns() {
@@ -34,7 +33,7 @@ fn rejects_body_overruns() {
     ] {
         let open = common::discarded(max, declared).expect("open discarded input");
         let mut storage = MaybeUninit::uninit();
-        let mut body = Receiving::<()>::start(slot::Vacant::new(&mut storage), (), (), open)
+        let mut body = Body::<'_, ()>::start(slot::raw::Vacant::new(&mut storage), (), (), open)
             .expect("infallible discarded codec");
         assert_eq!(body.get_mut().discard(5), Err(expected));
         assert_eq!(body.len(), 0);
@@ -50,13 +49,13 @@ fn declared_underrun_first() {
         // SAFETY: the loan exclusively owns this initialized receiver.
         unsafe { body.as_mut_ptr().as_mut() }.discard(3).expect("admitted discarded prefix");
         // SAFETY: common::start returned both layouts from this same full root.
-        let failure = unsafe { Receiving::<()>::close_at(body, finished) }
+        let failure = unsafe { Body::<'_, ()>::close_at(body, finished) }
             .err().expect("declared underrun must reject completion");
         let (body, error) = failure.into_parts();
         assert_eq!(error, Error::LengthMismatch { actual: 3, declared: 4 });
         assert_eq!(body.get().len(), 3);
         assert!(ledger.retained().is_empty());
-        assert!(Receiving::release(body).try_abandon(&mut ledger, credit::Disabled).is_ok());
+        assert!(Body::release(body).try_abandon(&mut ledger, credit::Disabled).is_ok());
     });
 }
 
@@ -126,7 +125,7 @@ fn admit_declared_length() {
 fn overflow_keeps_operands() {
     let open = common::discarded(usize::MAX, None).expect("unbounded input");
     let mut storage = MaybeUninit::uninit();
-    let mut body = Receiving::<()>::start(slot::Vacant::new(&mut storage), (), (), open)
+    let mut body = Body::<'_, ()>::start(slot::raw::Vacant::new(&mut storage), (), (), open)
         .expect("infallible discarded codec");
     assert_eq!(body.get_mut().discard(usize::MAX), Ok(()));
     assert_eq!(body.get_mut().discard(1), Err(Error::Overflow { current: usize::MAX, added: 1 }));

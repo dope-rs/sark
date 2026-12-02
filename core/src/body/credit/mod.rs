@@ -13,17 +13,17 @@ pub trait Origin: Seal + Copy {}
 impl Origin for raw::Stored {}
 impl<'id> Origin for region::Identity<'id> {}
 
-pub struct Loan<T, O: Origin> {
-    pub(in crate::body) value: T,
-    pub(in crate::body) origin: O,
-}
-
 pub trait Balance: seal::Balance + Copy + Default {
-    type Prepared<'a> where Self: 'a;
+    type Prepared<'a>
+    where
+        Self: 'a;
 
     fn reserve<'a>(
-        &'a mut self, connection: &'a mut Amount, amount: Amount,
-        request: Limits, total: Limits,
+        &'a mut self,
+        connection: &'a mut Amount,
+        amount: Amount,
+        request: Limits,
+        total: Limits,
     ) -> Result<Self::Prepared<'a>, Error>;
     fn commit<E: Evidence>(prepared: Self::Prepared<'_>, event: &mut E);
     fn retire<E: Evidence>(&mut self, connection: &mut Amount, amount: Amount, event: &mut E);
@@ -31,24 +31,26 @@ pub trait Balance: seal::Balance + Copy + Default {
     fn parts(&self) -> &segments::Count;
 }
 
-pub trait Admitted<O: Origin> {
-    fn admit<E: Evidence>(self, ledger: &mut raw::Ledger<'_, O>, event: &mut E);
-}
-
 impl Balance for () {
     type Prepared<'a> = ();
 
     fn reserve<'a>(
-        &'a mut self, _: &'a mut Amount, _: Amount, _: Limits, _: Limits,
-    ) -> Result<(), Error> { Ok(()) }
+        &'a mut self,
+        _: &'a mut Amount,
+        _: Amount,
+        _: Limits,
+        _: Limits,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
     fn commit<E: Evidence>((): (), _: &mut E) {}
     fn retire<E: Evidence>(&mut self, _: &mut Amount, _: Amount, _: &mut E) {}
-    fn amount(self) -> Amount { Amount::default() }
-    fn parts(&self) -> &segments::Count { &segments::Count::EMPTY }
-}
-
-impl<O: Origin> Admitted<O> for () {
-    fn admit<E: Evidence>(self, _: &mut raw::Ledger<'_, O>, _: &mut E) {}
+    fn amount(self) -> Amount {
+        Amount::default()
+    }
+    fn parts(&self) -> &segments::Count {
+        &segments::Count::EMPTY
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -148,8 +150,11 @@ impl Balance for Amount {
     type Prepared<'a> = Change<'a>;
 
     fn reserve<'a>(
-        &'a mut self, connection: &'a mut Amount, amount: Amount,
-        request: Limits, total: Limits,
+        &'a mut self,
+        connection: &'a mut Amount,
+        amount: Amount,
+        request: Limits,
+        total: Limits,
     ) -> Result<Change<'a>, Error> {
         connection.try_commit(self, amount, request, total)
     }
@@ -161,8 +166,12 @@ impl Balance for Amount {
         connection.retire(amount);
         event.released(amount, Disposition::Discarded);
     }
-    fn amount(self) -> Amount { self }
-    fn parts(&self) -> &segments::Count { &self.chunks }
+    fn amount(self) -> Amount {
+        self
+    }
+    fn parts(&self) -> &segments::Count {
+        &self.chunks
+    }
 }
 
 /// Ownership disposition leaving pre-admission accounting.
@@ -319,13 +328,6 @@ pub struct Release<O: Origin = raw::Stored> {
 pub enum Discard<O: Origin = raw::Stored> {
     Applied,
     Rejected { release: Release<O>, error: Error },
-}
-
-impl<O: Origin> Admitted<O> for Release<O> {
-    fn admit<E: Evidence>(self, ledger: &mut raw::Ledger<'_, O>, event: &mut E) {
-        ledger.amount().retire(self.amount);
-        event.released(self.amount, Disposition::Admitted);
-    }
 }
 
 impl<O: Origin> Release<O> {

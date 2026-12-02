@@ -1,80 +1,89 @@
-use o3::depot::{
-    capacity,
-    heap::{self, keyed},
-};
+use o3::depot::{capacity, heap};
 
 use crate::{deadline, manifold};
 
 /// Specialized one-action book with the minimum resident footprint.
 pub struct Exact<K: manifold::raw::Key, P: Copy + Ord> {
-    heap: keyed::Min<K, deadline::Scheduled<P>>,
+    heap: deadline::Heap<K, deadline::Scheduled<P>>,
 }
 
 impl<K: manifold::raw::Key, P: Copy + Ord> Exact<K, P> {
     pub fn try_new(capacity: capacity::Count) -> Result<Self, heap::Error> {
         Ok(Self {
-            heap: keyed::Min::try_new(capacity)?,
+            heap: heap::raw::Capacity::try_new(capacity)?.allocate()?,
         })
     }
 }
 
 impl<K: manifold::raw::Key, P: Copy + Ord> deadline::Book<K, P> for Exact<K, P> {
     fn schedule(&mut self, key: K, item: deadline::Scheduled<P>) -> Result<(), deadline::Error<K>> {
-        match self.heap.entry(key) {
-            Err(error) => {
-                return Err(deadline::Error::OutOfRange {
-                    key: error.key(),
-                    capacity: error.capacity(),
-                });
-            }
-            Ok(keyed::Entry::Vacant(entry)) => entry.insert(item),
-            Ok(keyed::Entry::Occupied(entry)) if *entry.priority() == item => {}
-            Ok(keyed::Entry::Occupied(entry)) => entry.set(item),
-            Ok(keyed::Entry::Conflict(error)) => {
-                return Err(deadline::Error::Conflict {
-                    requested: error.requested(),
-                    current: error.current(),
-                });
+        let position = deadline::position(&self.heap, key)?;
+        if position == u32::MAX {
+            // SAFETY: this absent physical identity leaves one spare dense position.
+            unsafe { heap::raw::Source::append(&mut self.heap, (key, item)) };
+        } else {
+            // SAFETY: the same exclusive book retains the resolved initialized position.
+            if unsafe { self.heap.heap_value(position as usize) }.1 != item {
+                // SAFETY: the replacement preserves the exact member's full identity.
+                unsafe {
+                    heap::raw::Source::replace::<true>(
+                        &mut self.heap,
+                        position as usize,
+                        (key, item),
+                    )
+                };
             }
         }
         Ok(())
     }
 
     fn cancel(&mut self, key: K) -> deadline::Mutation {
-        let heap::Probe::Occupied(entry) = self.heap.probe(key) else {
+        let Ok(position) = deadline::position(&self.heap, key) else {
             return deadline::Mutation::Unchanged;
         };
-        entry.retire_min().into()
+        if position == u32::MAX {
+            return deadline::Mutation::Unchanged;
+        }
+        // SAFETY: the exact key still owns this initialized reverse-map member.
+        unsafe { heap::raw::Source::remove(&mut self.heap, position as usize) };
+        deadline::Mutation::at(position as usize)
     }
 
     fn cancel_one(&mut self, key: K, action: deadline::Action) -> deadline::Mutation {
-        let heap::Probe::Occupied(entry) = self.heap.probe(key) else {
+        let Ok(position) = deadline::position(&self.heap, key) else {
             return deadline::Mutation::Unchanged;
         };
-        if entry.priority().action != action {
+        if position == u32::MAX {
             return deadline::Mutation::Unchanged;
         }
-        entry.retire_min().into()
+        // SAFETY: the resolved position remains initialized under this book loan.
+        if unsafe { self.heap.heap_value(position as usize) }.1.action != action {
+            return deadline::Mutation::Unchanged;
+        }
+        // SAFETY: this original resolved member is removed exactly once.
+        unsafe { heap::raw::Source::remove(&mut self.heap, position as usize) };
+        deadline::Mutation::at(position as usize)
     }
 
     fn peek(&self) -> Option<(K, deadline::Scheduled<P>)> {
-        self.heap.peek().map(|(key, item)| (key, *item))
+        // SAFETY: this owner preserves the initialized heap prefix between calls.
+        unsafe { self.heap.heap_first() }.copied()
     }
 
     fn poll_due(&mut self, now: P) -> deadline::Poll<deadline::Expired<K, P>> {
-        let Some(entry) = self.heap.first_entry() else {
+        // SAFETY: the exclusive book retains its initialized minimum.
+        let Some(entry) = (unsafe { self.heap.heap_first() }) else {
             return deadline::Poll::Idle;
         };
-        if entry.priority().at > now {
+        if entry.1.at > now {
             return deadline::Poll::Idle;
         }
-        deadline::Poll::Expired(deadline::Expired {
-            key: entry.key(),
-            scheduled: entry.remove(),
-        })
+        // SAFETY: the observed due root remains the same member under this loan.
+        let (key, scheduled) = unsafe { heap::raw::Source::remove(&mut self.heap, 0) };
+        deadline::Poll::Expired(deadline::Expired { key, scheduled })
     }
 
     fn len(&self) -> usize {
-        self.heap.len()
+        heap::raw::Source::len(&self.heap) as usize
     }
 }

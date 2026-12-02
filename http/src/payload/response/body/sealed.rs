@@ -1,10 +1,6 @@
-use o3::buffer::{resident, segments::Source, storage};
+use o3::buffer::{resident, segments, storage};
 
-use crate::{
-    payload::fixed,
-    request,
-    request::body,
-};
+use crate::{payload::fixed, request};
 
 pub trait Sealed {}
 
@@ -17,8 +13,17 @@ impl Sealed for String {}
 impl Sealed for storage::Owned {}
 impl Sealed for storage::Shared {}
 impl Sealed for fixed::Body<'_> {}
-impl Sealed for resident::Shared<'_> {}
-impl Sealed for Source<'_> {}
+impl Sealed for storage::Shared<resident::State<'_>> {}
+impl<Ranges: Copy> Sealed for segments::raw::Data<'_, (), Ranges> {}
 impl Sealed for request::Bytes<'_> {}
-impl Sealed for request::Segments<'_> {}
-impl Sealed for body::Ref<'_, '_> {}
+
+impl Sealed for &mut &[u8] {}
+impl<'ranges, 'bytes, N: o3::buffer::raw::Length> Sealed
+    for &mut o3::buffer::hold::raw::Set<'ranges, &'bytes [u8], N>
+{
+}
+impl Sealed for &mut storage::Shared<resident::State<'_>> {}
+impl Sealed for o3::buffer::raw::Input<&mut storage::Shared<resident::State<'_>>, core::ops::Range<usize>> {}
+
+impl<Inline: Copy, Ranges: Copy> Sealed for &mut Option<segments::raw::Data<'_, Inline, Ranges>> {}
+impl<Ranges: Copy> Sealed for o3::buffer::segments::raw::View<'_, '_, Ranges> {}

@@ -43,7 +43,7 @@ pub trait Mode<C: Copy>: life::Mode<C, u64> {
     const UNOBSERVED: Option<Unobserved<Self>> = None;
 
     type Session: Session<Self::TransportTag>;
-    type Response: life::response::Capture;
+    type Response: life::response::Capture<sark_http::payload::response::dispatch::Sync>;
     type TransportTag: Copy + Default;
 
     fn tag(&self, id: exchange::Id<C, u64>, charge: hold::Charge) -> Self::TransportTag {

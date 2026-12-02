@@ -90,7 +90,7 @@ fn admitted_writes_no_alloc() {
         .map_err(|error| error.discard())
         .expect("UTF-8");
     let mut output = [0; ESCAPED_TEXT.len()];
-    let mut sink = write::Slice::new(&mut output);
+    let mut sink = write::raw::Slice::new(&mut output);
     let (complete, usage) = Tracker::usage(|| sink.put_str(&value).is_ok());
     assert!(complete);
     assert_eq!(usage, (0, 0));

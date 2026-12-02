@@ -1,11 +1,10 @@
 pub mod common;
-
-use std::mem::MaybeUninit;
 use common::CREDIT;
 use sark_core::body::{
-    Receiving, Segmented,
+    Body, Release as _, Segmented,
     credit::{self, raw::Account},
 };
+use std::mem::MaybeUninit;
 
 #[test]
 fn accounts_release_independently() {
@@ -28,19 +27,19 @@ fn accounts_release_independently() {
             assert!(common::seed(&mut right, &mut second, &mut credit::Disabled).is_ok());
             assert_eq!(first.retained().bytes(), 6);
             assert!(matches!(
-                Receiving::release(later).try_discard(&mut first, credit::Disabled),
+                Body::release(later).try_discard(&mut first, credit::Disabled),
                 credit::Discard::Applied
             ));
             assert_eq!(first.retained(), CREDIT);
             assert_eq!(second.retained(), CREDIT);
             assert!(matches!(
-                Receiving::release(left).try_discard(&mut first, credit::Disabled),
+                Body::release(left).try_discard(&mut first, credit::Disabled),
                 credit::Discard::Applied
             ));
             assert!(first.retained().is_empty());
             assert_eq!(second.retained(), CREDIT);
             assert!(matches!(
-                Receiving::release(right).try_discard(&mut second, credit::Disabled),
+                Body::release(right).try_discard(&mut second, credit::Disabled),
                 credit::Discard::Applied
             ));
             assert!(second.retained().is_empty());

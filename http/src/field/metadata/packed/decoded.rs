@@ -6,7 +6,7 @@ use o3::{
     buffer::{bytes::scope, pool, pool::owners, storage::Shared, write},
 };
 use packed::{Iter, RangeIter, prefix::Prefix};
-use write::{SpareExt as _, edit, spans};
+use write::{SpareExt as _, edit};
 
 use crate::field::metadata::{self, lower::plain::Error, map, packed, section::storage};
 
@@ -89,7 +89,7 @@ impl<S: AsRef<[u8]>, const PREFIX: usize> Decoded<S, PREFIX> {
     pub fn try_to_owned(&self) -> Result<Vec<Owned>, alloc::Error> {
         let mut fields = Vec::new();
         for field in self.iter() {
-            alloc::try_vacant(&mut fields)?.insert(Owned::try_from(field)?);
+            alloc::VecExt::try_vacant(&mut fields)?.insert(Owned::try_from(field)?);
         }
         Ok(fields)
     }
@@ -118,15 +118,13 @@ impl<S: storage::Scope, const PREFIX: usize> storage::Scope for Decoded<S, PREFI
         }
     }
 
-    fn source<'req, 'id: 'req>(
-        head: &'req Self::Scoped<'id>,
-    ) -> scope::View<'req, 'id> {
+    fn source<'req, 'id: 'req>(head: &'req Self::Scoped<'id>) -> scope::View<'req, 'id> {
         S::source(&head.storage)
     }
 }
 
-impl<'id, S: Into<scope::Owner<'id, Shared>>, const PREFIX: usize>
-    From<Decoded<S, PREFIX>> for scope::Owner<'id, Shared>
+impl<'id, S: Into<scope::Owner<'id, Shared>>, const PREFIX: usize> From<Decoded<S, PREFIX>>
+    for scope::Owner<'id, Shared>
 {
     fn from(head: Decoded<S, PREFIX>) -> Self {
         head.storage.into()
@@ -198,10 +196,6 @@ impl<const PREFIX: usize> storage::Writer<Decoded<pool::Span, PREFIX>> {
 }
 
 impl<'a> Record<'a> {
-    pub fn payload(&mut self) -> spans::Writer<'_, 'a> {
-        self.output.bounded()
-    }
-
     pub fn finish(mut self, name: usize, indexing: crate::field::Indexing) -> Result<(), Error> {
         let payload = self.output.len() - Prefix::LEN;
         let value = payload
@@ -210,5 +204,17 @@ impl<'a> Record<'a> {
         *self.output.prefix() = Prefix::try_new(name, value, indexing)?.to_bytes();
         self.output.commit();
         Ok(())
+    }
+}
+
+impl write::Sink for Record<'_> {
+    type Error = write::consume::Error;
+
+    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+        write::Sink::write_slice(&mut self.output, bytes)
+    }
+
+    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
+        write::Sink::write_slices(&mut self.output, slices)
     }
 }

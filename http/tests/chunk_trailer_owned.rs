@@ -45,7 +45,7 @@ fn growth_keeps_admission() {
             owner.fields().collect::<Vec<_>>(),
             [(b"X".as_slice(), b"a".as_slice())]
         );
-        assert_eq!(owner.into_owner().as_slice(), b"X: a\r\n");
+        assert_eq!(owner.into_owner().as_ref(), b"X: a\r\n");
     });
 }
 

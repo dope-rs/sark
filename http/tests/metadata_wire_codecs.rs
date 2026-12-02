@@ -8,7 +8,7 @@ use common::{
 };
 use o3::buffer::{
     storage,
-    write::{Slice, SpareExt as _},
+    write::{self, SpareExt as _},
 };
 use sark_http::field::metadata::{
     huffman::{
@@ -133,10 +133,9 @@ fn owner_paths_match() {
 
     let mut owner =
         (storage::Owned::try_with(raw.len() + 16)).expect("the destination must allocate");
-    let mut writer = owner.spare();
-    let bounded = writer.bounded();
-    let (bounded, decoded) = encoded
-        .write_to(bounded)
+    let writer = owner.spare();
+    let (writer, decoded) = encoded
+        .write_to(writer)
         .map_err(|failure| {
             (
                 failure.cause,
@@ -146,9 +145,8 @@ fn owner_paths_match() {
         })
         .expect("valid input must fit its output owner");
     assert_eq!(decoded, raw.len());
-    bounded.commit();
-    writer.commit();
-    assert_eq!(owner.as_slice(), raw);
+    o3::buffer::write::Commit::commit(writer);
+    assert_eq!(owner.as_ref(), raw);
 }
 
 #[test]
@@ -159,9 +157,8 @@ fn short_owner_rolls_back() {
         .expect("huffman output");
     let mut owner =
         (storage::Owned::try_with(3)).expect("the three-byte destination must allocate");
-    let mut writer = owner.spare();
     {
-        let failure = (Encoded::new(&encoded).write_to(writer.bounded()))
+        let failure = (Encoded::new(&encoded).write_to(owner.spare()))
             .err()
             .expect("the bounded sink must reject longer output");
         let error = match failure.cause {
@@ -173,8 +170,7 @@ fn short_owner_rolls_back() {
         assert_eq!(failure.progress.decoded(), 3);
         assert!(failure.progress.consumed() < encoded.len());
     }
-    assert_eq!(writer.len(), 0);
-    assert!(owner.as_slice().is_empty());
+    assert!(owner.as_ref().is_empty());
 }
 
 #[test]
@@ -182,9 +178,8 @@ fn invalid_owner_rolls_back() {
     let invalid = huffman::INVALID;
     let mut owner =
         (storage::Owned::try_with(16)).expect("the sixteen-byte destination must allocate");
-    let mut writer = owner.spare();
     {
-        let failure = (Encoded::new(invalid).write_to(writer.bounded()))
+        let failure = (Encoded::new(invalid).write_to(owner.spare()))
             .err()
             .expect("invalid input must be rejected");
         assert!(matches!(
@@ -194,8 +189,7 @@ fn invalid_owner_rolls_back() {
         assert_eq!(failure.progress.decoded(), 3);
         assert!(failure.progress.consumed() < invalid.len());
     }
-    assert_eq!(writer.len(), 0);
-    assert!(owner.as_slice().is_empty());
+    assert!(owner.as_ref().is_empty());
 }
 
 #[test]
@@ -296,12 +290,12 @@ fn separates_decode_errors() {
 #[test]
 fn preserves_write_error() {
     let mut bytes = [0xa5; 3];
-    let mut output = Slice::new(&mut bytes[..2]);
+    let mut output = write::raw::Slice::new(&mut bytes[..2]);
     let error = PrefixedInt::<5>::new(1337)
         .try_encode(0, &mut output)
         .expect_err("third byte exceeds the output");
     assert_eq!(error.into_parts(), (NonZero::<usize>::MIN, 0));
-    assert_eq!(output.finish(), 2);
+    assert_eq!(output.len(), 2);
     assert_eq!(bytes, [31, 154, 0xa5]);
 }
 
@@ -317,9 +311,9 @@ where
         assert!(PrefixedInt::<BITS>::decode(&encoded) == Ok((integer, integer.encoded_len())));
         assert_eq!(integer.pack::<11>(prefix).as_ref(), encoded);
         let mut bytes = [0; 11];
-        let mut output = Slice::new(&mut bytes);
+        let mut output = write::raw::Slice::new(&mut bytes);
         integer.try_encode(prefix, &mut output).expect("wire bytes");
-        let written = output.finish();
+        let written = output.len();
         assert_eq!(&bytes[..written], encoded);
         encoded.push(0xa5);
         let mut input = encoded.as_slice();

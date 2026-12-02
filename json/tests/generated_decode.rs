@@ -49,7 +49,7 @@ fn generic_decode_paths() {
 #[test]
 fn field_span_ownership() {
     let one = Shared::try_copy(br#"[{"text":"alpha"}]"#).expect("the literal segment must allocate");
-    let expected = one.as_slice()[10..].as_ptr();
+    let expected = one.as_ref()[10..].as_ptr();
     let decoded = <Vec<Plain> as Decode>::decode(one).expect("the complete array must yield values");
     let decoded = decoded.into_iter().next().expect("one root value");
     assert_eq!(decoded.text.as_slice(), b"alpha");
@@ -91,17 +91,17 @@ fn escaped_owner_join() {
 fn skips_discarded_values_before_end() {
     for prefix in IGNORED_VALUES {
         let selected = Shared::try_copy(SELECTED_PREFIX).expect("selected owner");
-        let ptr = selected.as_slice()[9..].as_ptr();
+        let ptr = selected.as_ref()[9..].as_ptr();
         let mut ignored = Vec::with_capacity(32 * 1024);
         ignored.extend_from_slice(prefix);
         ignored.resize(32 * 1024, b'x');
         let ignored = Shared::try_from(&mut ignored).expect("ignored owner");
-        let skipped = ignored.as_slice().len();
+        let skipped = ignored.len();
         let mut output = std::mem::MaybeUninit::uninit();
-        let mut decoder = segment::Decoder::<Selective>::try_feed((), o3::mem::slot::Vacant::new(&mut output))
+        let mut decoder = segment::Decoder::<Selective>::try_feed((), o3::mem::slot::raw::Vacant::new(&mut output))
             .expect("decoder");
         for owner in [selected, ignored] {
-            assert!(decoder.get_mut().try_push(resident::Shared::from(owner).into()).is_ok(), "input owner rejected");
+            assert!(decoder.get_mut().try_push(Shared::<resident::State<'_>>::from(owner).into()).is_ok(), "input owner rejected");
         }
         let mut turns = 0;
         let mut released = 0;
@@ -123,7 +123,7 @@ fn skips_discarded_values_before_end() {
         assert_eq!(decoder.get_mut().take_chunks().into_raw(), 0);
         assert!(turns >= 32);
         let end = Shared::try_copy(VALUE_END).expect("closing owner");
-        assert!(decoder.get_mut().try_push(resident::Shared::from(end).into()).is_ok(), "closing owner rejected");
+        assert!(decoder.get_mut().try_push(Shared::<resident::State<'_>>::from(end).into()).is_ok(), "closing owner rejected");
         let mut decoder = segment::Decoder::<Selective>::close(decoder);
         let decoded = loop {
             if let Some(decoded) = ready(decoder.get_mut().poll(NonZero::<usize>::MIN.saturating_add(1023), ControlFlow::Break(()))) {

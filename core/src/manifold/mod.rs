@@ -18,7 +18,9 @@ pub mod task;
 #[doc(hidden)]
 pub enum Content<'d, S = core::convert::Infallible> {
     Owned(storage::NonEmpty<Vec<u8>>),
-    Retained(segments::Source<'d>),
+    Allocated(storage::Owned),
+    Complete(storage::Exact),
+    Retained(segments::raw::Data<'d>),
     Frozen(payload::compress::Frozen),
     Fixed(payload::fixed::Body<'d>),
     Stream(S),
@@ -34,27 +36,34 @@ impl EmptyState {
 pub struct Declaration<R: ?Sized>(core::marker::PhantomData<fn(&R) -> &R>);
 
 pub trait Route<State>: Sized {
-    type Request: route::Project;
+    type Request: route::Schema;
     type Kind;
     type Stream<'d>;
+    type Bound<'d>: o3::buffer::resident::bound::Bound + 'd;
 
     const DECLARATION: Option<Declaration<Self>> = None;
+}
 
-    type Response<'req, 'd>: dispatch::Response<
-        'req,
-        'd,
-        Self,
-        Kind = Self::Kind,
-        Stream = Self::Stream<'d>,
-    >
+pub trait Invoke<'d, State, B, Ranges: Copy + 'd = ()>:
+    Route<State, Request: route::Project<'d, B, Ranges>>
+{
+    type Response<'req>: dispatch::Response<
+            'req,
+            'd,
+            Self,
+            Ranges,
+            Kind = Self::Kind,
+            Stream = Self::Stream<'d>,
+            Bound = Self::Bound<'d>,
+        >
     where
         'd: 'req,
         State: 'req;
 
-    fn invoke<'req, 'd, 'state>(
-        request: <Self::Request as route::Project>::View<'req, 'd>,
+    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+        request: <Self::Request as route::Schema>::View<'req, 'd, O, B>,
         state: &'state State,
-    ) -> Self::Response<'req, 'd>
+    ) -> Self::Response<'req>
     where
         'state: 'req,
         'd: 'req;
@@ -64,16 +73,24 @@ impl<D: declared::Spec, State> Route<State> for D {
     type Request = ();
     type Kind = dispatch::Sync;
     type Stream<'d> = dispatch::Never;
+    type Bound<'d> = <declared::Reply<D> as dispatch::Response<'d, 'd, D>>::Bound;
 
     const DECLARATION: Option<Declaration<Self>> = Some(Declaration(core::marker::PhantomData));
+}
 
-    type Response<'req, 'd>
+impl<'d, 'body, D: declared::Spec, State, Ranges: Copy + 'd>
+    Invoke<'d, State, &'body mut crate::body::Len, Ranges> for D
+{
+    type Response<'req>
         = declared::Reply<D>
     where
         'd: 'req,
         State: 'req;
 
-    fn invoke<'req, 'd, 'state>((): (), _: &'state State) -> declared::Reply<D>
+    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+        (): (),
+        _: &'state State,
+    ) -> declared::Reply<D>
     where
         'state: 'req,
         'd: 'req,

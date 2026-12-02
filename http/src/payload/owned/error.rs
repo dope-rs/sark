@@ -1,5 +1,4 @@
 use o3::{
-    alloc,
     buffer::{storage, write::consume},
     mem::rc,
 };
@@ -7,8 +6,6 @@ use o3::{
 /// Recoverable failure while assembling or materializing retained body bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    Discarded,
-    Metadata(alloc::Error),
     Retain(rc::Error),
     Storage(storage::AllocError),
     Build(storage::BuildError<consume::Error>),

@@ -30,8 +30,8 @@ impl<'a, const WIRE: bool> Entries<'a, WIRE> {
 }
 
 impl<'a> Entries<'a, true> {
-    pub(crate) fn line<P: Borrow<crate::h1::head::line::Parts>>(
-        request: &crate::h1::head::line::Request<'a, P>,
+    pub(crate) fn line<S: o3::buffer::raw::Source, P: Borrow<crate::h1::head::line::Parts>>(
+        request: &'a crate::h1::head::line::Request<S, P>,
     ) -> Option<Self> {
         let span = request.plan().query_span()?;
         let source = request.source();

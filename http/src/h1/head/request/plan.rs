@@ -44,8 +44,8 @@ pub(in crate::h1::head::request) struct Start {
 pub(in crate::h1::head::request) struct Kind;
 
 impl Start {
-    pub(super) fn try_new<P: Borrow<line::Parts>>(
-        line: line::Request<'_, P>,
+    pub(super) fn try_new<S: o3::buffer::raw::Source, P: Borrow<line::Parts>>(
+        line: line::Request<S, P>,
         limit: Limit,
     ) -> Result<Self, ParseError<Infallible>> {
         if line.end() > limit.bytes() {
@@ -54,7 +54,9 @@ impl Start {
         Self::from(line).map_err(ParseError::Boundary)
     }
 
-    pub(super) fn from<P: Borrow<line::Parts>>(line: line::Request<'_, P>) -> Result<Self, Boundary> {
+    pub(super) fn from<S: o3::buffer::raw::Source, P: Borrow<line::Parts>>(
+        line: line::Request<S, P>,
+    ) -> Result<Self, Boundary> {
         let fields = line.end();
         let fields = u32::try_from(fields).map_err(|_| Boundary::TooLarge {
             actual: fields,

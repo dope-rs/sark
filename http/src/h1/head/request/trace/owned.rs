@@ -1,6 +1,9 @@
 use std::{num::NonZero, ops};
 
-use o3::buffer::{storage, write::consume};
+use o3::buffer::{
+    storage,
+    write::{Sink as _, consume},
+};
 
 use crate::h1::head::request::{Route, trace};
 
@@ -40,11 +43,11 @@ impl Owned {
         } else {
             None
         };
-        self.route.source.try_extend(&EMPTY[..growth])?;
+        self.route.source.write_slice(&EMPTY[..growth])?;
         let stop = end + growth;
         let bytes = self.route.source.as_mut();
         // SAFETY: The admitted head retains `start <= end <= len` in this owner.
-        // `try_extend` adds `growth` bytes, so `stop == end + growth` keeps
+        // `write_slice` adds `growth` bytes, so `stop == end + growth` keeps
         // the tail copy of `len - end` bytes inside the same owner.
         // `field` spans `stop - start >= HEADER_BYTES == NAME.len() + BYTES + 2`,
         // so `NAME`, the parent bytes, and the trailing CRLF all fit, and
