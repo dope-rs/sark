@@ -2,25 +2,21 @@ pub mod common;
 
 use std::{mem, net::SocketAddr, time};
 
-use common::client::{Shutdown};
+use common::client::Shutdown;
 use common::client::runtime::{origins, pools};
 use dope::core::driver;
-use dope::core::driver::life::creation::Attempt;
-use dope::core::driver::{route, settings};
 use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings::Resource as _;
 use dope::core::driver::storage::Exhausted;
-use dope::core::io::Reclaimed;
+use dope::core::driver::{route, settings};
+use dope::core::executor;
 use dope::manifold::app::creation;
 use dope::manifold::timing::Balanced;
-use dope::core::executor;
-use dope::core::executor::session;
-use dope_test::{alloc::Tracker, scope::{Driver, Run}};
+use dope_test::alloc::Tracker;
 use driver::settings::claim::Needs;
 use o3::buffer::pool::LayoutError;
 use sark_client::{
-    self as client,
-    channel,
+    self as client, Host as _, channel,
     channel::Topology,
     config,
     config::{Config, Error},
@@ -49,20 +45,20 @@ fn retains_provider_state() {
         server,
     };
     use dope::core::BranchError;
+    use dope::core::client::provider::{Bind as _, Setup as _};
     use dope::core::io::socket;
     use dope::core::io::socket::Listener;
-    use dope::manifold::{BuildError, service};
-    use dope::manifold::app::Host as ListenerHost;
+    use dope::core::topology::lending;
     use dope::manifold::app::env::Bundle;
     use dope::manifold::network::listener::config;
+    use dope::manifold::network::wire::Identity;
+    use dope::manifold::{BuildError, service};
     use dope::net::tcp::Tcp;
-    use dope::manifold::network::wire::{Identity, domain};
-    use dope::core::topology::lending;
-    use dope_fiber::task::storage::scope::Brand;
     use dope_test::harness::server::Pair;
+    use o3::base::cell::region::Token;
     use sark_core::manifold::stream::Boundary;
-    use sark_fiber::{Config, Throughput, server::PrepareError};
-    use sark_h1::server::date::Clock;
+    use sark_fiber::{Config, Throughput};
+    use sark_h1::server::{date::Clock, run::prepare};
     use sark_h2::server::{runtime::Plan as H2Plan, task::timers::Disabled};
     use sark_http::field::{self, Entry, Pseudo, Value};
 
@@ -103,64 +99,39 @@ fn retains_provider_state() {
                 .expect("Redis provider plan");
                 let plan = plan.with_bound(listener);
                 let config = Config::new(server::MAX_CONNECTIONS);
-                let recovery = drop;
-                let clock = Clock::new().map_err(PrepareError::Date)?;
+                let clock = Clock::new()
+                    .map_err(|cause| BranchError::First(prepare::Error::Date(cause)))?;
                 let layout = Needs::from_tree(&(&provider, &plan, &h2))
                     .and_then(|needs| needs.apply_to(plan.config()))
-                    .map_err(PrepareError::Layout)?;
-                let mut completion = session::Completion::new();
-                let report = &mut completion;
-                let mut attempt = Attempt::new();
-                let generation = executor::Build::try_build(context, &mut attempt, layout);
+                    .map_err(BranchError::Second)?;
+                let generation = executor::Build::try_build(context, layout);
                 generation.as_ref().map_err(|cause| cause.kind()).expect("driver creation");
                 let generation = generation.ok().expect("checked driver creation");
-                let mut teardown = driver::life::domain::Teardown::default();
                 {
-                    let outcome = executor::enter(
-                        generation, &mut teardown, driver::storage::Value::new(clock),
-                        Run::new(|storage, mut session| {
+                    let outcome = generation.run(
+                        driver::storage::Value::new(clock),
+                        (provider, plan, h2, config, bytes, observed),
+                        |(provider, plan, h2, config, bytes, observed), storage, session| {
                             let clock = storage.pinned().get_ref();
-                            let cartel_redis::client::Node {
-                                config: redis, set, plan: connector, init,
-                            } = provider;
-                            let parser = cartel_redis::protocol::parser::storage::Storage::try_new(redis.parser())
-                                .map_err(cartel_redis::client::plan::Error::from)
+                            let mut parser = Default::default();
+                            let (port, pending) = provider
+                                .prepare(&mut parser, &mut session.driver())
                                 .map_err(BuildError::Factory)?;
-                            let port = cartel_redis::Port::<2>::try_new(redis, &parser, &mut session.driver())
-                                .map_err(BuildError::Factory)?;
-                            let port = std::pin::pin!(port);
-                            let port = port.as_ref().get_ref();
-                            let memory = redis.memory_bound().ingress;
-                            let ingress = dope::manifold::client::session::ingress::Plan::local(
-                                dope::manifold::client::session::ingress::Bytes::from_limit(memory.retained),
-                                memory.owners,
-                            );
-                            let bound = service::bindings::Bound::bind(port, init);
-                            let setup = dope::manifold::client::session::Setup::new(bound, ingress);
-                            let hash = dope::runtime::random::HashState::new(
-                                &session.driver(), service::health::Domain::for_id(2),
-                            );
-                            let pool = connector.bind(domain::Local::new(Identity), hash)
-                                .prepare::<_, _, service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
-                                    setup, set, &mut session.driver(),
-                                ).map_err(BuildError::Create)?;
-                            let owner = ListenerHost::new(pool);
+                            let owner = port
+                                .bind(pending, &mut session.driver())
+                                .map_err(BuildError::Create)?;
                             let mut watch = dope::manifold::network::listener::Watch::new();
                             let h2_watch = dope::manifold::network::listener::Watch::new();
                             let (watch_ref, wait) = watch.split();
-                            let (result, ()) = session.with_provider(report, owner, |mut session| {
-                                let client = session.root_client();
-                                Brand::with(|brand| Brand::with(|h2_brand| {
-                                    let hash = dope::runtime::random::HashState::new(
-                                        &session.driver(),
-                                        dope::manifold::network::listener::Domain::for_listener(0),
-                                    );
+                            let (result, ()) = session.with_provider(owner, |session, head| {
+                                let client = head.root_client();
+                                Token::scope(|brand| Token::scope(|h2_brand| {
                                     let (prepared, deadline) = match plan.prepare_in(
-                                        domain::Local::new(Identity), clock, hash, &mut session.driver(),
+                                        Identity, clock, &mut session.driver(),
                                     ) {
                                         Ok(prepared) => prepared,
                                         Err(cause) => return (
-                                            session.reject(BranchError::First(BuildError::Create(cause))), (),
+                                            session.reject(head, BranchError::First(BuildError::Create(cause))), (),
                                         ),
                                     };
                                     let hash = dope::runtime::random::HashState::new(
@@ -168,16 +139,16 @@ fn retains_provider_state() {
                                         dope::manifold::network::listener::Domain::for_listener(3),
                                     );
                                     let h2 = match h2.tasks(2).prepare_in(
-                                        domain::Local::new(Identity), hash, &mut session.driver(),
+                                        Identity, hash, &mut session.driver(),
                                     ) {
                                         Ok(prepared) => prepared,
-                                        Err(cause) => return (session.reject(BranchError::Second(
+                                        Err(cause) => return (session.reject(head, BranchError::Second(
                                             BranchError::Second(BuildError::Create(cause)),
                                         )), ()),
                                     };
-                                    let mut session = match session.admit(None) {
+                                    let mut session = match session.admit(head, None) {
                                         Ok(session) => session,
-                                        Err(failed) => return (failed.complete(), ()),
+                                        Err(failed) => return (failed, ()),
                                     };
                                     let state = std::pin::pin!(State::<_, 2> {
                                         source: (
@@ -187,7 +158,8 @@ fn retains_provider_state() {
                                     });
                                     let state = state.as_ref().get_ref();
                                     let app = match App::try_new(
-                                        brand, state, config, prepared.binding(session.driver().driver_ref()),
+                                        brand, state, config, sark_core::life::mode::Disabled,
+                                        prepared.binding(session.driver().driver_ref()),
                                         deadline, clock,
                                     ) {
                                         Ok(app) => app,
@@ -202,7 +174,7 @@ fn retains_provider_state() {
                                         ),
                                     };
                                     let h2 = match h2.try_configure(
-                                        Disabled, sark_h2::server::task::service::Native::new(),
+                                        Disabled, (),
                                     ) {
                                         Ok(prepared) => prepared,
                                         Err(cause) => return (session.reject(BranchError::Second(
@@ -211,7 +183,7 @@ fn retains_provider_state() {
                                             )),
                                         )), ()),
                                     };
-                                    let router = match App::try_h2::<_, 2, Identity, KeyTag<3>>(
+                                    let router = match App::try_h2::<Identity, KeyTag<3>>(
                                         h2_brand, state, config, h2.binding(session.driver().driver_ref()),
                                     ) {
                                         Ok(router) => router,
@@ -227,15 +199,24 @@ fn retains_provider_state() {
                                     };
                                     (
                                         session.drive_until(
-                                            server::accept::Listeners::new(app, ListenerHost::new(h2)), wait,
+                                            server::accept::Listeners::new(app, h2), wait,
                                         ),
                                         (),
                                     )
                                 }))
                             });
-                            Ok::<_, BuildError<cartel_redis::client::plan::Error>>(watch.finish(result))
-                        }),
-                        recovery,
+                            let result = match result {
+                                Ok(output) => Ok(output),
+                                Err(lending::Error::Run(cause)) => Err(cause),
+                                Err(lending::Error::Build(cause)) => {
+                                    return Ok(Err(lending::Error::Build(cause)));
+                                }
+                            };
+                            Ok::<_, BuildError<cartel_redis::client::plan::Error>>(
+                                watch.finish(result).map_err(lending::Error::Run),
+                            )
+                        },
+                        &mut (),
                     );
                     outcome.as_ref().map_err(|cause| cause.cause()).expect("native retirement")
                         .as_ref().expect("provider preparation")
@@ -246,7 +227,7 @@ fn retains_provider_state() {
                         .as_ref().expect("listener completion");
                 }
                 assert_eq!(encoded.get(), 2);
-                Ok::<_, PrepareError>(())
+                Ok::<_, BranchError<prepare::Error, driver::settings::errors::Claim>>(())
             },
             |address| {
                 let mut socket = TcpStream::connect(address).expect("connect dependent client");
@@ -278,20 +259,11 @@ fn retains_provider_state() {
 #[test]
 fn handles_are_one_pointer() {
     assert_eq!(
-        mem::size_of::<
-            client::request::Handle<
-                'static,
-                'static,
-                'static,
-                (),
-            >,
-        >(),
+        mem::size_of::<client::request::Handle<'static, 'static, 'static, ()>>(),
         mem::size_of::<&'static ()>()
     );
     assert_eq!(
-        mem::size_of::<
-            dynamic::Handle<'static, 'static, ()>,
-        >(),
+        mem::size_of::<dynamic::Handle<'static, 'static, ()>>(),
         mem::size_of::<&'static ()>()
     );
 }
@@ -312,15 +284,22 @@ fn http_storage_layout() {
         dope::net::link::egress::Entries::new(config::DEFAULT_REQUEST_SLOTS),
         dope::net::link::egress::Resident::new(resident),
     ));
-    Driver::new(layout).run(
-        (),
-        Run::new(|_, mut session| {
-            let port = plan.try_build(&mut session.driver())?;
-            assert!((port.egress()) == (expected));
-            Ok::<(), creation::Error>(())
-        }),
-        |event| std::assert_matches!(event, Reclaimed::Shutdown),
-        |result| assert!(matches!(result, Ok(Ok(()))), "HTTP port allocation"),
+    assert!(
+        matches!(
+            dope::core::driver::life::creation::try_run(
+                layout,
+                (),
+                (),
+                |(), _, session| {
+                    let port = plan.try_build(&mut session.driver())?;
+                    assert!((port.egress()) == (expected));
+                    Ok::<(), creation::Error>(())
+                },
+                &mut Shutdown,
+            ),
+            Ok(Ok(()))
+        ),
+        "HTTP port allocation"
     );
 }
 
@@ -331,19 +310,22 @@ fn http_requires_resident() {
         Topology::new(1, 1),
     );
     let plan = plan.expect("test operation must succeed");
-    Driver::new(settings::Config::for_profile::<Balanced>()).run(
-        (),
-        Run::new(|_, mut session| {
-            let port = plan.try_build(&mut session.driver())?;
-            drop(port);
-            Ok::<(), creation::Error>(())
-        }),
-        |event| std::assert_matches!(event, Reclaimed::Shutdown),
-        |result| assert!(matches!(
-            result,
-            Ok(Err(creation::Error::Resident(Exhausted::Domains { capacity: 0 })))
-        )),
-    );
+    assert!(matches!(
+        dope::core::driver::life::creation::try_run(
+            settings::Config::for_profile::<Balanced>(),
+            (),
+            (),
+            |(), _, session| {
+                let port = plan.try_build(&mut session.driver())?;
+                drop(port);
+                Ok::<(), creation::Error>(())
+            },
+            &mut Shutdown,
+        ),
+        Ok(Err(creation::Error::Resident(Exhausted::Domains {
+            capacity: 0
+        })))
+    ));
 
     let plan = Plan::<KeyTag<0>>::new(
         config::Config::try_new("127.0.0.1").expect("HTTP host allocation"),
@@ -352,21 +334,22 @@ fn http_requires_resident() {
         1,
     );
     let plan = plan.expect("test operation must succeed");
-    Driver::new(settings::Config::for_profile::<Balanced>()).run(
-        (),
-        Run::new(|_, mut session| {
-            let port = plan.try_build(&mut session.driver())?;
-            drop(port);
-            Ok::<(), CreateError>(())
-        }),
-        |event| std::assert_matches!(event, Reclaimed::Shutdown),
-        |result| assert!(matches!(
-            result,
-            Ok(Err(CreateError::Manifold(creation::Error::Resident(
-                Exhausted::Domains { capacity: 0 }
-            ))))
-        )),
-    );
+    assert!(matches!(
+        dope::core::driver::life::creation::try_run(
+            settings::Config::for_profile::<Balanced>(),
+            (),
+            (),
+            |(), _, session| {
+                let port = plan.try_build(&mut session.driver())?;
+                drop(port);
+                Ok::<(), CreateError>(())
+            },
+            &mut Shutdown,
+        ),
+        Ok(Err(CreateError::Manifold(creation::Error::Resident(
+            Exhausted::Domains { capacity: 0 }
+        ))))
+    ));
 }
 
 #[test]

@@ -1,22 +1,16 @@
-use std::{marker::PhantomData, rc};
+use dope::core::driver::schedule::clock;
+use std::{net::SocketAddr, pin::Pin, rc};
 
 use dope_quic::{
-    conn::{id, scope},
-    runtime::mux::{
-        self, handler,
-        handler::hook::{
-            data::stream,
-            life::{create, ready},
-            set,
-            wire::{cert, packet},
-        },
-    },
+    conn::{id, scope, stream::BoundEvent},
+    runtime::mux::{self, handler},
     stream::Retain,
 };
+use o3::buffer::hold::evidence;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
-        event::{Completion, Event, Role},
+        event::{Completion, Event},
         io::Step,
         options::plan,
     },
@@ -37,27 +31,22 @@ pub(crate) struct Link<'d> {
     deferred: Vec<(usize, Owned)>,
 }
 
-pub(crate) struct Client<'a, Q = packet::On> {
+pub(crate) struct Client<'a> {
     pub(crate) seed: hash::Seed,
     pub(crate) proof: rc::Rc<Shared<'a>>,
-    packet: PhantomData<fn() -> Q>,
 }
 
-impl<'a, Q> Client<'a, Q> {
+impl<'a> Client<'a> {
     pub(crate) fn new(seed: hash::Seed, proof: rc::Rc<Shared<'a>>) -> Self {
-        Self {
-            seed,
-            proof,
-            packet: PhantomData,
-        }
+        Self { seed, proof }
     }
 }
 
 impl<'d> Link<'d> {
-    pub(crate) fn try_send<B: Retain<'d>, const RECONCILE: bool>(
+    pub(crate) fn try_send<B: Retain<'d>>(
         &mut self,
         proof: &Shared<'_>,
-        quic: &mut scope::Access<'_, 'd, DIALER, B, RECONCILE>,
+        quic: &mut scope::Access<'_, 'd, DIALER, B>,
         dispatch: Dispatch,
     ) -> Result<()> {
         let index = usize::try_from(self.handle.index()).map_err(Failure::Index)?;
@@ -81,14 +70,10 @@ impl<'d> Link<'d> {
             let stream = target.stream_id();
             proof.write()?.replies.streams[slot] = Some((connection_key(self.handle), stream));
             if let Some(wire) = request.head.wire {
-                let mut streams = quic.streams();
-                let send = streams
-                    .view()
-                    .resolve_send(stream)
-                    .map_err(Failure::Stream)?;
-                streams.send().send(send, wire).map_err(Failure::Stream)?;
+                let send = quic.resolve_send(stream).map_err(Failure::Stream)?;
+                quic.send(send, wire).map_err(Failure::Stream)?;
                 if request.data.boundary == Boundary::End {
-                    streams.send().finish(send).map_err(Failure::Stream)?;
+                    quic.finish(send).map_err(Failure::Stream)?;
                 }
                 continue;
             }
@@ -202,11 +187,11 @@ impl<'d> Link<'d> {
     }
 }
 
-impl<Q> Client<'_, Q> {
-    pub(crate) fn try_collect<'d, B: Retain<'d>, const RECONCILE: bool>(
+impl Client<'_> {
+    pub(crate) fn try_collect<'d, B: Retain<'d>>(
         &self,
         link: &mut Link<'d>,
-        quic: &mut scope::Access<'_, 'd, DIALER, B, RECONCILE>,
+        quic: &mut scope::Access<'_, 'd, DIALER, B>,
     ) -> Result<()> {
         loop {
             let result = link
@@ -215,109 +200,118 @@ impl<Q> Client<'_, Q> {
                 .consume(quic, |event| -> Result<_> {
                     let done = event.completion();
                     let mut tail = None;
-                    match event {
-                        Event::Settings(_) if !link.sent => {}
-                        Event::Rejected { stream_id, error } => {
-                            return Err(Failure::Receive(error.into_error(*stream_id).into()));
-                        }
-                        Event::Headers { message, head, .. } => {
-                            let stream = message.stream_id();
-                            tail = {
+                    'headers: {
+                        let (stream, fields) = match event {
+                            Event::Settings(_) if !link.sent => break 'headers,
+                            Event::Rejected { stream_id, error } => {
+                                return Err(Failure::Receive(error.into_error(*stream_id).into()));
+                            }
+                            Event::Headers { message, head, .. } => {
+                                (message.stream_id(), head.fields())
+                            }
+                            Event::Trailers { message, head, .. } => {
+                                (message.stream_id(), head.fields())
+                            }
+                            Event::Data { message, data, .. } => {
+                                let stream = message.stream_id();
                                 let mut proof = self.proof.write()?;
                                 let Some(slot) = proof.slot(connection_key(link.handle), stream)
                                 else {
                                     return Ok(None);
                                 };
-                                let request = proof.requests[slot];
-                                if let Some(expected) = request.expect.content_type
-                                    && !head.fields().iter().any(|field| {
-                                        field.name == b"content-type" && field.value == expected
-                                    })
-                                {
-                                    return Err(Failure::Scenario(format!(
-                                        "stream {} missing response content-type {expected:?}",
-                                        stream.get()
-                                    )));
+                                if let Some(data) = data {
+                                    proof.replies.bodies[slot]
+                                        .extend((&*data).into_iter().flatten().copied());
                                 }
-                                proof.replies.status_ok[slot] = head.fields().iter().any(|field| {
-                                    field.name == b":status" && field.value == request.expect.status
-                                });
-                                proof.tail(slot)?
-                            };
-                        }
-                        Event::Data { message, data, .. } => {
-                            let stream = message.stream_id();
-                            let mut proof = self.proof.write()?;
-                            let Some(slot) = proof.slot(connection_key(link.handle), stream) else {
-                                return Ok(None);
-                            };
-                            proof.replies.bodies[slot].extend(data.segments().flatten().copied());
-                        }
-                        Event::Finished { .. } => {}
-                        Event::GoAway { id } => {
-                            self.proof.write()?.network.goaway = Some(*id);
-                        }
-                        Event::Reset {
-                            stream_id: stream,
-                            error_code: code,
-                            ..
-                        }
-                        | Event::Stopped {
-                            stream_id: stream,
-                            error_code: code,
-                            ..
-                        } => {
-                            let mut proof = self.proof.write()?;
-                            let Some(slot) = proof.slot(connection_key(link.handle), *stream)
-                            else {
-                                return Ok(None);
-                            };
-                            match proof.requests[slot].expect.error {
-                                Some(expected) if expected.wire_value() == code.get() => {
-                                    proof.replies.error_ok[slot] = true;
-                                    if !proof.replies.finished[slot] {
-                                        proof.replies.finished[slot] = true;
-                                        proof.replies.completion_order.push(slot);
-                                    }
-                                    proof.stop_done();
-                                    if proof.requests[slot].dispatch == Dispatch::AfterGoAway
-                                        && let Some(pending) =
-                                            proof.requests.iter().position(|request| {
-                                                matches!(
-                                                    request.dispatch,
-                                                    Dispatch::Established | Dispatch::Initial
-                                                ) && request.data.defer_tail
-                                            })
-                                    {
-                                        tail = proof.tail(pending)?;
-                                    }
-                                }
-                                Some(expected) => proof.fail(Failure::Scenario(format!(
-                                    "stream {} failed with H3 code {}, expected {}",
-                                    stream.get(),
-                                    code.get(),
-                                    expected.wire_value()
-                                ))),
-                                None if matches!(done, Completion::Stopped { .. })
-                                    && code.get()
-                                        == sark_h3::frame::ErrorCode::RequestCancelled
-                                            .wire_value() =>
-                                {
-                                    proof.replies.error_ok[slot] = true;
-                                }
-                                None if proof.cancel.issued
-                                    && slot == 0
-                                    && code.get()
-                                        == sark_h3::frame::ErrorCode::RequestCancelled
-                                            .wire_value() => {}
-                                None => proof.fail(Failure::Scenario(format!(
-                                    "stream {} failed with H3 code {}",
-                                    stream.get(),
-                                    code.get()
-                                ))),
+                                break 'headers;
                             }
+                            Event::Finished { .. } => break 'headers,
+                            Event::GoAway { id } => {
+                                self.proof.write()?.network.goaway = Some(*id);
+                                break 'headers;
+                            }
+                            Event::Reset {
+                                stream_id: stream,
+                                error_code: code,
+                                ..
+                            }
+                            | Event::Stopped {
+                                stream_id: stream,
+                                error_code: code,
+                                ..
+                            } => {
+                                let mut proof = self.proof.write()?;
+                                let Some(slot) = proof.slot(connection_key(link.handle), *stream)
+                                else {
+                                    return Ok(None);
+                                };
+                                match proof.requests[slot].expect.error {
+                                    Some(expected) if expected.wire_value() == code.get() => {
+                                        proof.replies.error_ok[slot] = true;
+                                        if !proof.replies.finished[slot] {
+                                            proof.replies.finished[slot] = true;
+                                            proof.replies.completion_order.push(slot);
+                                        }
+                                        proof.stop_done();
+                                        if proof.requests[slot].dispatch == Dispatch::AfterGoAway
+                                            && let Some(pending) =
+                                                proof.requests.iter().position(|request| {
+                                                    matches!(
+                                                        request.dispatch,
+                                                        Dispatch::Established | Dispatch::Initial
+                                                    ) && request.data.defer_tail
+                                                })
+                                        {
+                                            tail = proof.tail(pending)?;
+                                        }
+                                    }
+                                    Some(expected) => proof.fail(Failure::Scenario(format!(
+                                        "stream {} failed with H3 code {}, expected {}",
+                                        stream.get(),
+                                        code.get(),
+                                        expected.wire_value()
+                                    ))),
+                                    None if matches!(done, Completion::Stopped { .. })
+                                        && code.get()
+                                            == sark_h3::frame::ErrorCode::RequestCancelled
+                                                .wire_value() =>
+                                    {
+                                        proof.replies.error_ok[slot] = true;
+                                    }
+                                    None if proof.cancel.issued
+                                        && slot == 0
+                                        && code.get()
+                                            == sark_h3::frame::ErrorCode::RequestCancelled
+                                                .wire_value() => {}
+                                    None => proof.fail(Failure::Scenario(format!(
+                                        "stream {} failed with H3 code {}",
+                                        stream.get(),
+                                        code.get()
+                                    ))),
+                                }
+                                break 'headers;
+                            }
+                            _ => break 'headers,
+                        };
+                        let mut proof = self.proof.write()?;
+                        let Some(slot) = proof.slot(connection_key(link.handle), stream) else {
+                            return Ok(None);
+                        };
+                        let request = proof.requests[slot];
+                        if let Some(expected) = request.expect.content_type
+                            && !fields.iter().any(|field| {
+                                field.name == b"content-type" && field.value == expected
+                            })
+                        {
+                            return Err(Failure::Scenario(format!(
+                                "stream {} missing response content-type {expected:?}",
+                                stream.get()
+                            )));
                         }
-                        _ => {}
+                        proof.replies.status_ok[slot] = fields.iter().any(|field| {
+                            field.name == b":status" && field.value == request.expect.status
+                        });
+                        tail = proof.tail(slot)?;
                     }
                     if let Completion::End(stream) = done {
                         let mut proof = self.proof.write()?;
@@ -359,10 +353,10 @@ impl<Q> Client<'_, Q> {
         }
         Ok(())
     }
-    fn try_stream<'scope, 'd, B: Retain<'d>, const RECONCILE: bool>(
+    fn try_stream<'scope, 'd, B: Retain<'d>>(
         &self,
         link: &mut Link<'d>,
-        conn: &mut scope::Access<'scope, 'd, DIALER, B, RECONCILE>,
+        conn: &mut scope::Access<'scope, 'd, DIALER, B>,
         event: Notification<'scope>,
     ) -> Result<()> {
         link.h3
@@ -412,37 +406,30 @@ impl<Q> Client<'_, Q> {
     }
 }
 
-impl<'d, B: Retain<'d>, Q> handler::Handler<'d, DIALER, B, id::Driver<'d>>
-    for Client<'_, Q>
-where
-    Q: packet::Mode<'d, Self, DIALER, B, id::Driver<'d>>,
-{
+impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Client<'_> {
     type Connection = Link<'d>;
-    type Create = Self;
-    type Events =
-        set::Set<set::On, set::Off, set::On, set::Off, set::Off, set::Off, set::Off, Q>;
-}
+    type Writable = handler::writable::Off;
 
-impl<'d, B: Retain<'d>, Q> create::Mode<'d, Self, DIALER, B, id::Driver<'d>>
-    for Client<'_, Q>
-where
-    Q: packet::Mode<'d, Self, DIALER, B, id::Driver<'d>>,
-{
-    fn create(
-        event: create::Event<'_, 'd, Self, DIALER, B, id::Driver<'d>>,
-    ) -> create::Decision<Link<'d>> {
-        let (this, _, handle) = event.into_parts();
+    const ESTABLISHED: bool = true;
+    const STREAMS: bool = true;
+
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: scope::Access<'scope, 'd, DIALER, B>,
+        handle: id::Handle<id::Driver<'d>, DIALER>,
+    ) -> Option<Self::Connection> {
+        let this = self.get_mut();
         let protocol = match this.proof.read() {
             Ok(proof) => proof.network.protocol.clone(),
             Err(error) => {
                 this.proof.fail(error);
-                return create::Decision::Reject;
+                return None;
             }
         };
         let h3 = plan::Config::new(protocol)
-            .and_then(|protocol| Session::from_seed(Role::Client, protocol, this.seed.clone()));
+            .and_then(|protocol| Session::from_seed(protocol, this.seed.clone()));
         match h3 {
-            Ok(h3) => create::Decision::Install(Link {
+            Ok(h3) => Some(Link {
                 h3,
                 handle,
                 sent: false,
@@ -450,42 +437,39 @@ where
             }),
             Err(error) => {
                 this.proof.fail(Failure::Session(error));
-                create::Decision::Reject
+                None
             }
         }
     }
-}
 
-impl<'d, B: Retain<'d>, Q> ready::Sink<'d, DIALER, B, id::Driver<'d>>
-    for Client<'_, Q>
-where
-    Q: packet::Mode<'d, Self, DIALER, B, id::Driver<'d>>,
-{
-    fn established(event: ready::Event<'_, 'd, Self, DIALER, B, id::Driver<'d>>) {
-        let (this, mut slot, _, _) = event.into();
-        let (link, conn) = slot.split();
+    fn established<'scope>(
+        self: Pin<&'scope mut Self>,
+        link: &'scope mut Self::Connection,
+        mut conn: scope::Access<'scope, 'd, DIALER, B>,
+        _: id::Handle<id::Driver<'d>, DIALER>,
+        _: clock::Moment<'d>,
+    ) {
+        let this = self.get_mut();
         if let Err(error) = link
             .h3
             .egress()
-            .start_scope(conn)
+            .start_scope(&mut conn)
             .map_err(Failure::Flush)
-            .and_then(|_| link.try_send(&this.proof, conn, Dispatch::Established))
+            .and_then(|_| link.try_send(&this.proof, &mut conn, Dispatch::Established))
         {
             this.proof.fail(error);
         }
     }
-}
 
-impl<'d, B: Retain<'d>, Q> stream::Sink<'d, DIALER, B, id::Driver<'d>>
-    for Client<'_, Q>
-where
-    Q: packet::Mode<'d, Self, DIALER, B, id::Driver<'d>>,
-{
-    fn stream(
-        event: stream::Event<'_, 'd, Self, DIALER, B, id::Driver<'d>>,
+    fn stream<'scope>(
+        self: Pin<&'scope mut Self>,
+        link: &'scope mut Self::Connection,
+        mut conn: scope::Access<'scope, 'd, DIALER, B>,
+        _: id::Handle<id::Driver<'d>, DIALER>,
+        event: BoundEvent<'scope>,
+        _: clock::Moment<'d>,
     ) -> mux::Disposition {
-        let (this, mut slot, _, event, _) = event.into();
-        let (link, conn) = slot.split();
+        let this = self.get_mut();
         if let dope_quic::conn::stream::Event::Readable { id } = event.event() {
             match this.proof.read() {
                 Ok(proof)
@@ -502,25 +486,46 @@ where
                 _ => {}
             }
         }
-        if let Err(error) = this.try_stream(link, conn, Notification::resident(event)) {
+        if let Err(error) = this.try_stream(link, &mut conn, Notification::resident(event)) {
             this.proof.fail(error);
         }
         mux::Disposition::Accept
     }
-}
 
-impl<'d, Q> cert::Sink<DIALER, id::Driver<'d>> for Client<'_, Q> {
-    fn certificate(event: cert::Event<'_, '_, Self, DIALER, id::Driver<'d>>) {
-        let (client, _, _, _) = event.into_parts();
-        client.proof.reject();
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, _: dope_quic::errors::Receive, _: usize) {
+        self.proof.reject();
     }
 }
 
-impl<'d, B: Retain<'d>, Q> packet::Sink<'d, DIALER, B, id::Driver<'d>>
-    for Client<'_, Q>
+impl<'d> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, DIALER>>
+    for Pin<&mut Client<'_>>
 {
-    fn packet(event: packet::Event<'_, Self>) {
-        let (client, _, _, _) = event.into_parts();
-        client.proof.reject();
+    type Mode = evidence::Off;
+}
+
+impl<'peer, 'd>
+    dope_quic::conn::wire::ingress::events::Sink<
+        id::Handle<id::Driver<'d>, DIALER>,
+        &'peer SocketAddr,
+    > for Pin<&mut Client<'_>>
+{
+    const DIAGNOSTICS: bool = true;
+
+    fn certificate(
+        &mut self,
+        _: id::Handle<id::Driver<'d>, DIALER>,
+        _: &'peer SocketAddr,
+        _: &dope_quic::rustls::Error,
+    ) {
+        self.proof.reject();
+    }
+
+    fn diagnostic(
+        &mut self,
+        _: &'peer SocketAddr,
+        _: usize,
+        _: &dope_quic::errors::detail::Diagnostic,
+    ) {
+        self.proof.reject();
     }
 }

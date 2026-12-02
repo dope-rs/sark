@@ -31,7 +31,6 @@ fn writes_borrowed_body() {
     let mut wire = Vec::with_capacity(expected.len());
     let mut fields = Fields {
         out: Staged::try_new(&mut wire, expected.len()).expect("admitted fields"),
-        result: Ok(()),
     };
 
     let (written, (allocs, _)) = Tracker::usage(|| {
@@ -59,9 +58,8 @@ fn writes_json_no_alloc() {
     };
     let mut out = [0u8; 128];
 
-    let (written, (allocs, _)) = Tracker::usage(|| {
-        Response::<'_, '_, ()>::consume(response, SliceSink(&mut out, None))
-    });
+    let (written, (allocs, _)) =
+        Tracker::usage(|| Response::<'_, '_, ()>::consume(response, SliceSink(&mut out, None)));
     let (status, written) = written.expect("json body");
     assert_eq!(status, Code::OK);
     assert_eq!(allocs, 0);
@@ -106,8 +104,7 @@ fn visits_length_once() {
 
     let mut out = [0u8; 16];
     let (status, written) =
-        Response::<'_, '_, ()>::consume(response, SliceSink(&mut out, None))
-            .expect("counted body");
+        Response::<'_, '_, ()>::consume(response, SliceSink(&mut out, None)).expect("counted body");
     assert_eq!(status, Code::OK);
     assert_eq!(&out[..written], b"{}");
     assert_eq!(counts.sizes.get(), 1);

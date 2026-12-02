@@ -70,8 +70,8 @@ where
         for connect in connects {
             let handle = this
                 .client
-                .at(clock)
                 .connect(
+                    clock.now(),
                     connect.peer,
                     &connect.authority,
                     connect.params,
@@ -122,11 +122,9 @@ where
                     "cancellation target connection identity changed".to_owned(),
                 ));
             }
-            this.client
-                .at(clock)
-                .with_conn(handle, |conn| {
-                    let mut conn = conn.map_err(Failure::Access)?;
-                    let result = match action {
+            this.client.with_conn(clock.now(), handle, |conn| {
+                let mut conn = conn.map_err(Failure::Access)?;
+                let result = match action {
                     CancelAction::RequestCancelled => {
                         cancel_stream(&mut conn, stream, frame::ErrorCode::RequestCancelled)
                     }
@@ -139,16 +137,17 @@ where
                         use sark_h3::qpack::stream::Instruction;
 
                         let mut wire = Vec::new();
-                        let mut streams = conn.streams();
                         let decoder = if decoder_open {
                             // start_scope opens client control stream 2, then decoder stream 6.
-                            streams.view().resolve_send(
+                            conn.resolve_send(
                                 dope_quic::wire::stream::Id::new(6)
-                                    .ok_or(dope_quic::conn::stream::Error::InvalidStream).map_err(Failure::Stream)?,
-                            ).map_err(Failure::Stream)?
+                                    .ok_or(dope_quic::conn::stream::Error::InvalidStream)
+                                    .map_err(Failure::Stream)?,
+                            )
+                            .map_err(Failure::Stream)?
                         } else {
                             wire.push(frame::STREAM_TYPE_QPACK_DECODER.get() as u8);
-                            streams.send().open_uni().map_err(Failure::Stream)?
+                            conn.open_uni().map_err(Failure::Stream)?
                         };
                         let instruction = match action {
                             CancelAction::QpackAcknowledgment => {
@@ -163,17 +162,18 @@ where
                                 stream_id: stream.get(),
                             },
                         };
-                        instruction.try_encode(&mut wire).map_err(Failure::Allocation)?;
-                        streams.send().send(decoder, &wire)
+                        instruction
+                            .try_encode(&mut wire)
+                            .map_err(Failure::Allocation)?;
+                        conn.send(decoder, &wire)
                     }
                     CancelAction::KeyClose => {
-                        conn.lifecycle()
-                            .close(Code::ZERO, b"public H3 cancellation proof".to_vec());
+                        conn.close(Code::ZERO, b"public H3 cancellation proof".to_vec());
                         Ok(())
                     }
                 };
-                    result.map_err(Failure::Stream)
-                })?;
+                result.map_err(Failure::Stream)
+            })?;
             proof.write()?.cancel.issued = true;
         }
         let followup = {
@@ -205,10 +205,10 @@ where
                 ));
             };
             this.client
-                .at(clock)
-                .with_app(handle, |mut selected| {
-                    let (_, link, net) = selected.split();
-                    if let Err(error) = link.try_send(proof, net, dispatch) {
+                .select_application(clock.now(), handle)
+                .map_err(Failure::Access)?
+                .run(|link, mut net| {
+                    if let Err(error) = link.try_send(proof, &mut net, dispatch) {
                         proof.fail(error);
                         return;
                     }
@@ -216,8 +216,7 @@ where
                         Ok(mut proof) => proof.cancel.followup = true,
                         Err(error) => proof.fail(error),
                     }
-                })
-                .map_err(Failure::Access)?;
+                });
         }
         let pending = {
             let mut proof = proof.write()?;

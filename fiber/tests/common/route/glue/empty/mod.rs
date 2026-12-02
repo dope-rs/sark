@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use o3::buffer::segments::Source;
+use o3::buffer::segments;
 use sark_core::body::{self, admit};
 use sark_fiber::request::BodyLen;
 use sark_http::{
@@ -99,14 +99,17 @@ pub async fn built(
     }
 }
 
-#[sark_fiber::handler(impl __SarkHandlerTrackedX747261636B6564)]
+#[sark_fiber::handler(impl tracked)]
 async fn tracked_tuple(request: Tracked, calls: &(Cell<usize>,)) -> Reply<'d> {
     calls.0.set(calls.0.get() + 1);
     drop(request);
-    Reply { status: Code::OK, body: fixed::Body::new(b"ok") }
+    Reply {
+        status: Code::OK,
+        body: fixed::Body::new(b"ok"),
+    }
 }
 
-#[sark_fiber::handler(impl __SarkHandlerBuiltX6275696C74)]
+#[sark_fiber::handler(impl built)]
 async fn built_tuple(
     request: crate::common::route::chunked::apps::JsonReq,
     calls: &(Cell<usize>,),
@@ -123,15 +126,22 @@ async fn built_tuple(
 }
 
 pub fn body<'d, C: body::Codec<'d>>(
-    retention: admit::Retention,
     max: usize,
     len: usize,
-    source: Source<'d>,
-) -> body::Body<'d, C> {
-    admit::Plan::new(retention, max, admit::Length::Known(len))
-        .try_admit(max, len)
-        .and_then(|proof| {
-            body::Body::<C>::try_new(proof, source).map_err(|error| error.into_parts().1)
-        })
-        .expect("admitted body")
+    source: Option<segments::raw::Data<'d>>,
+) -> body::Body<'d, C::Buffer, (), (), admit::Buffered, <C::Buffer as body::Buffer<'d>>::Parts> {
+    admit::Plan::new(
+        <C::Buffer as body::Buffer<'d>>::INTAKE.retention(),
+        max,
+        admit::Length::Known(len),
+    )
+    .try_admit(max, len)
+    .and_then(|proof| match source {
+        Some(source) => {
+            body::try_new::<C::Buffer, _, _, _>(proof, source).map_err(|error| error.into_parts().1)
+        }
+        None => body::try_empty::<C::Buffer, _, _, _>(proof, Default::default())
+            .map_err(|error| error.into_parts().1),
+    })
+    .expect("admitted body")
 }

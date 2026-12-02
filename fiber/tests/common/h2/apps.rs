@@ -1,6 +1,9 @@
 use core::mem;
 
-use o3::buffer::{resident::bound, segments, storage};
+use o3::{
+    base::Either,
+    buffer::{resident::bound, segments, storage},
+};
 use sark_core::duplex;
 use sark_http::{
     field::{self, Value},
@@ -8,16 +11,15 @@ use sark_http::{
     payload::{
         fixed,
         response::{
-            dispatch::{self, Stream, chunk::Chunk},
+            dispatch::{Stream, chunk::Chunk},
             status,
         },
     },
     request,
-    request::body,
 };
 
-use crate::common::h2::{facts::*, *};
 use crate::common::chunks::Chunks;
+use crate::common::h2::{facts::*, *};
 
 #[sark_json::json(ordered)]
 pub struct Item {
@@ -89,9 +91,9 @@ pub struct OwnedReply {
 }
 
 #[sark_fiber::response(raw)]
-pub struct RefReply<'req, 'd> {
+pub struct RefReply<B> {
     pub status: status::Code,
-    pub body: body::Ref<'req, 'd>,
+    pub body: B,
 }
 
 #[sark_fiber::response(raw)]
@@ -111,16 +113,20 @@ pub struct GuardReply<'d> {
 }
 
 impl Guard<State> for RejectHead {
-    type Egress<'d> = bound::Unbounded;
-
-    fn check<'req, 'd, W>(
-        head: Head<'req>,
-        state: &'req State,
-        writer: W,
-    ) -> ControlFlow<W::Done, W>
+    type Egress<'d> = bound::Max<bound::Unbounded, bound::AtMost<0>>;
+    type Reply<'req, 'd, Ranges: Copy + 'd>
+        = Either<OwnedReply, GuardReply<'d>>
     where
         'd: 'req,
-        W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>,
+        State: 'req;
+
+    fn check<'req, 'd, Ranges: Copy + 'd>(
+        head: Head<'req>,
+        state: &'req State,
+    ) -> ControlFlow<Self::Reply<'req, 'd, Ranges>, ()>
+    where
+        'd: 'req,
+        State: 'req,
     {
         if let Some(guard) = &state.guard {
             guard.checks.set(guard.checks.get().saturating_add(1));
@@ -131,23 +137,20 @@ impl Guard<State> for RejectHead {
             state.invalid.set(true);
         }
         if let Some(body) = state.body.take() {
-            return ControlFlow::Break(<_ as dispatch::Response<'req, 'd>>::consume(
-                OwnedReply { status: status::Code::UNAUTHORIZED, body },
-                writer,
-            ));
-        }
-        ControlFlow::Break(<_ as dispatch::Response<'req, 'd>>::consume(
-            GuardReply {
+            return ControlFlow::Break(Either::Left(OwnedReply {
                 status: status::Code::UNAUTHORIZED,
-                padding: if state.guard.as_ref().is_some_and(|guard| guard.padded) {
-                    field::literal!(Value::try_bytes(&[b'x'; 8192]))
-                } else {
-                    field::literal!(Value::try_bytes(b""))
-                },
-                body: fixed::Body::new(b"guarded"),
+                body,
+            }));
+        }
+        ControlFlow::Break(Either::Right(GuardReply {
+            status: status::Code::UNAUTHORIZED,
+            padding: if state.guard.as_ref().is_some_and(|guard| guard.padded) {
+                field::literal!(Value::try_bytes(&[b'x'; 8192]))
+            } else {
+                field::literal!(Value::try_bytes(b""))
             },
-            writer,
-        ))
+            body: fixed::Body::new(b"guarded"),
+        }))
     }
 }
 
@@ -170,7 +173,7 @@ pub async fn nested<'d>(request: NestedReq, state: &State, timer: Timer<'_>) -> 
 }
 
 #[sark_fiber::handler]
-pub fn segmented(request: SegmentReq, state: &State) -> RefReply<'req, 'd> {
+pub fn segmented<#[body] B>(request: SegmentReq, state: &State) -> RefReply<B> {
     if request.payload.count() != segments::Count::TWO
         || request.payload.segment(0) != Some(b"first-".as_slice())
         || request.payload.segment(1) != Some(b"second".as_slice())
@@ -254,7 +257,7 @@ pub fn unbounded(state: &State) -> Result<OwnedReply, StaticReply<'d>> {
 }
 
 #[sark_fiber::handler]
-pub fn ingress_flood(request: FloodReq, state: &State) -> StaticReply<'d> {
+pub fn ingress_flood<#[body] B>(request: FloodReq, state: &State) -> StaticReply<'d> {
     if request.payload.as_slice() != Some(b"flood".as_slice()) {
         state.invalid.set(true);
     }
@@ -306,11 +309,7 @@ pub async fn repark(state: &State, timer: Timer<'_>) -> StaticReply<'d> {
 pub(crate) const RETAINED_NAME: &[u8] = &[b'h'; 1024];
 
 #[sark_fiber::handler]
-pub async fn retained_header<'d>(
-    request: HeaderReq,
-    state: &State,
-    timer: Timer<'_>,
-) -> Reply<'d> {
+pub async fn retained_header<'d>(request: HeaderReq, state: &State, timer: Timer<'_>) -> Reply<'d> {
     let pointer = request.name.as_slice().as_ptr();
     let id = request.name.id();
     if request.authority.id() != id
@@ -392,6 +391,7 @@ sark_fiber::define_task_route! {
         CONNECT "*" => request(header) duplex_echo,
         CONNECT("sark-echo") "/duplex" => request(header) duplex_echo,
         POST "/stream" => async stream(capacity = 2, body = discarded) stream_hold,
+        POST "/direct/stream" => stream(capacity = 1) crate::common::route::body::stream::pending,
     }
 }
 
@@ -401,10 +401,7 @@ pub trait Layout<'d>: duplex::Application<'d> {
 
 impl<'d, R: duplex::Application<'d>> Layout<'d> for R {
     fn layout(&self) -> (usize, usize) {
-        (
-            mem::size_of::<R::Duplex>(),
-            mem::align_of::<R::Duplex>(),
-        )
+        (mem::size_of::<R::Duplex>(), mem::align_of::<R::Duplex>())
     }
 }
 

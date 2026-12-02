@@ -3,24 +3,32 @@ use sark_core::{decode::Decode, manifold::stream::Boundary};
 use sark_h3::{
     conn::{
         self, Connection,
-        event::{Event, Role},
+        event::Event,
         io::{Receive, Step},
         options::{self, plan},
     },
     frame::{self, Payload, TYPE_HEADERS},
     qpack::encoder::{self, Encoder},
 };
+use sark_http::field::metadata::block;
 use sark_http::{
-    field::{
-        self, Entry, Pseudo, Value,
-        metadata::section::storage::Block,
-    },
+    field::{self, Entry, Pseudo, Value, metadata::section::storage::Block},
     payload::{fixed, response::status::Code},
 };
 
 pub trait Routing<'d>: Decode<'d> + Sized {
-    fn try_conn(&self) -> Result<Connection<'d, Self::Plan>, options::Error> {
-        plan::Config::new(Default::default())?.build(Role::Server)
+    fn try_conn(
+        &self,
+    ) -> Result<
+        Connection<
+            'd,
+            Self::Plan,
+            sark_http::field::metadata::section::rules::RejectPush,
+            block::Plan,
+        >,
+        options::Error,
+    > {
+        plan::Config::new(Default::default())?.build::<_, _, block::Plan>()
     }
 
     fn try_retained(&self) -> Result<Option<usize>, Build> {

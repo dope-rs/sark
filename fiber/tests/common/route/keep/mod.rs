@@ -1,19 +1,20 @@
 use std::{cell::Cell, time::Duration};
 
 use dope::{
+    core::executor,
     core::{
         BranchError,
         driver::{route::KeyTag, settings::errors::Claim},
         io::socket::Listener,
     },
-    manifold::{network::listener::{self as native, conn}, timing::interval::Interval},
-    core::executor::{self, session}, runtime::random::HashState,
+    manifold::{
+        network::listener::{self as native, conn},
+        timing::interval::Interval,
+    },
+    runtime::random::HashState,
 };
 use sark_core::life;
-use sark_fiber::{
-    Config,
-    dope::manifold::network::{wire, wire::domain},
-};
+use sark_fiber::{Config, dope::manifold::network::wire};
 use sark_h1::server::run::prepare;
 use sark_http::payload::response::status;
 
@@ -24,7 +25,7 @@ pub static LARGE_STATIC_BODY: [u8; 32 * 1024] = [b's'; 32 * 1024];
 #[sark_fiber::request]
 pub struct BodyReq {
     #[raw_body]
-    pub payload: owned::Segments,
+    pub payload: Segments,
 }
 
 #[sark_fiber::response(raw)]
@@ -35,7 +36,7 @@ pub struct StaticReply {
 }
 
 #[sark_fiber::handler]
-pub fn body(req: BodyReq) -> OwnedReply {
+pub fn body<#[body] B>(req: BodyReq) -> OwnedReply {
     OwnedReply {
         status: status::Code::OK,
         body: format!("body:{}", req.payload.len()).into_bytes(),
@@ -105,29 +106,39 @@ pub fn try_run(
 ) -> Result<(), BranchError<prepare::Error, Claim>> {
     let mut reports = server::Plan::try_reports(&plan).map_err(BranchError::Second)?;
     let (plan, clock, layout) = plan.with_bound(listener).prepare()?;
-    let mut complete = session::Completion::new();
-    let mut attempt = dope::core::driver::life::creation::Attempt::new();
-    let generation = match context.try_build(&mut attempt, layout) {
+    let generation = match context.try_build(layout) {
         Ok(generation) => generation,
         Err(cause) => terminal(&("driver creation", cause.kind())),
     };
-    let mut teardown = dope::core::driver::life::domain::Teardown::default();
-    let result = executor::enter(
-        generation, &mut teardown, (),
-        dope_test::scope::Run::new(|_, mut session| {
-            let (install, deadline) = plan.into_install(domain::Local::new(wire::Identity));
+    let result = generation.run(
+        (),
+        (),
+        |(), _, session| {
+            let (install, deadline) = plan.into_install(wire::Identity);
             let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
-            let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
+            let prepared = install
+                .prepare(hash, &mut session.driver())
+                .expect("listener preparation");
             let binding = prepared.binding(session.driver().driver_ref());
-            let app = KeepAliveDispatch::try_with_observer(
-                &(), Config::new(server::MAX_CONNECTIONS), observer,
-                binding, deadline, &clock,
-            ).expect("observed app");
+            let app = KeepAliveDispatch::try_new(
+                &(),
+                Config::new(server::MAX_CONNECTIONS),
+                life::mode::Observed::new(observer),
+                binding,
+                deadline,
+                &clock,
+            )
+            .expect("observed app");
             let watch = native::Watch::new();
-            let listener = prepared.build(app, &watch, &mut session.driver()).expect("listener build");
-            let date = Interval::<KeyTag<{ server::DATE_UPDATER_ID }>>::every_second(&mut session.driver()).expect("Date interval");
+            let listener = prepared
+                .build(app, &watch, &mut session.driver())
+                .expect("listener build");
+            let date = Interval::<KeyTag<{ server::DATE_UPDATER_ID }>>::every_second(
+                &mut session.driver(),
+            )
+            .expect("Date interval");
             let root = sark_h1::server::run::Root::new(listener, &clock, date);
-            let outcome = session.with_quiesce(&mut complete, root, Duration::from_secs(2), |app| app.run());
+            let outcome = session.with_quiesce(root, Duration::from_secs(2), |app| app.run());
             match &outcome {
                 Ok(Ok(_)) => {}
                 Ok(Err(cause)) => terminal(&("drive", cause)),
@@ -135,14 +146,17 @@ pub fn try_run(
             }
             drop(outcome);
             assert!(watch.error().is_none(), "listener accept");
-        }),
+        },
         &mut reports,
     );
-    result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
+    result
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
     assert_eq!(audits.get(), None);
     server::reclaimed(&reports);
     Ok(())
 }
 
-pub mod events;
 pub mod encoding;
+pub mod events;

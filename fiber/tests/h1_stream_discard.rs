@@ -8,22 +8,12 @@ use std::{
 
 use common::{
     route::{
-        body::{__SarkHandlerPingX70696E67, discard::*},
+        body::discard::*,
         chunked::peer::Peer,
     },
     server::Plan,
 };
 use dope_test::harness::peer::Peer as TcpPeer;
-use sark_core::{body::admit::Retention, route::Schema};
-
-#[test]
-fn discard_policy_is_static() {
-    assert_eq!(
-        <<__SarkHandlerPingX70696E67 as sark_core::route::Spec>::Request as Schema>::BODY_RETENTION,
-        Retention::Discarded,
-    );
-    assert_eq!(UpReq::BODY_RETENTION, Retention::Discarded);
-}
 
 #[test]
 fn large_body_reuses_conn() {

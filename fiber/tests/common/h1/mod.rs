@@ -1,10 +1,10 @@
-use o3::buffer::{segments::Source, write::Slice};
+use o3::buffer::{segments, write};
 pub mod branches;
 pub mod chunked;
 pub mod fields;
 pub mod terminal;
 
-use core::marker::PhantomData;
+use core::{convert::Infallible, marker::PhantomData};
 
 use sark_fiber::{
     driver::route::{Identity, KeyTag},
@@ -75,26 +75,32 @@ use sark_fiber::sark_core::duplex;
 
 pub struct Session<ID: Identity>(PhantomData<fn() -> ID>);
 
-impl<'d, ID: Identity> Session<ID> {
-    const END: duplex::Action<'d> = duplex::Action::end();
-    const IDLE: duplex::Action<'d> = duplex::Action::idle();
-}
-
 impl<'d, ID: Identity> duplex::Session<'d> for Session<ID> {
     fn receive(
         &mut self,
-        _: Source<'d>,
-        _: Slice<'_, &mut usize>,
+        _: segments::raw::Data<'d, (), Infallible>,
+        _: write::raw::Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
-    ) -> duplex::Action<'d> {
-        duplex::Action::close()
+        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> duplex::Directive {
+        duplex::Directive::FinishSession
     }
 
-    fn finish(&mut self, _: Slice<'_, &mut usize>, _: &mut Vec<u8>) -> duplex::Action<'d> {
-        Self::END
+    fn finish(
+        &mut self,
+        _: write::raw::Slice<'_, &mut usize>,
+        _: &mut Vec<u8>,
+        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> duplex::Directive {
+        duplex::Directive::FinishOutput
     }
 
-    fn activate(&mut self, _: Slice<'_, &mut usize>, _: &mut Vec<u8>) -> duplex::Action<'d> {
-        Self::IDLE
+    fn activate(
+        &mut self,
+        _: write::raw::Slice<'_, &mut usize>,
+        _: &mut Vec<u8>,
+        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> duplex::Directive {
+        duplex::Directive::Wait
     }
 }

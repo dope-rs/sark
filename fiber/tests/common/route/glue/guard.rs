@@ -4,7 +4,7 @@ use dope_test::harness::observe::VecCellExt as _;
 use sark::{Guard, Head};
 use sark_http::{
     o3::buffer::resident::bound,
-    payload::{fixed, response::{dispatch, status}},
+    payload::{fixed, response::status},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,45 +20,48 @@ pub struct State<'a>(pub &'a Cell<Vec<Event>>);
 pub struct AccessLog;
 
 impl<'a> Guard<State<'a>> for AccessLog {
-    type Egress<'d> = bound::Unbounded;
+    type Egress<'d> = bound::AtMost<0>;
+    type Reply<'req, 'd, Ranges: Copy + 'd>
+        = Rejected<'d>
+    where
+        'd: 'req,
+        State<'a>: 'req;
 
-    fn check<'req, 'd, W>(
+    fn check<'req, 'd, Ranges: Copy + 'd>(
         head: Head<'req>,
         state: &'req State<'a>,
-        writer: W,
-    ) -> ControlFlow<W::Done, W>
+    ) -> ControlFlow<Self::Reply<'req, 'd, Ranges>, ()>
     where
         'd: 'req,
         State<'a>: 'req,
-        W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>,
     {
         state.0.push(Event::Access(head.path().map(<[u8]>::to_vec)));
-        ControlFlow::Continue(writer)
+        ControlFlow::Continue(())
     }
 }
 
 pub struct Deny;
 
 impl<'a> Guard<State<'a>> for Deny {
-    type Egress<'d> = bound::Unbounded;
+    type Egress<'d> = bound::AtMost<0>;
+    type Reply<'req, 'd, Ranges: Copy + 'd>
+        = Rejected<'d>
+    where
+        'd: 'req,
+        State<'a>: 'req;
 
-    fn check<'req, 'd, W>(
+    fn check<'req, 'd, Ranges: Copy + 'd>(
         _: Head<'req>,
         _: &'req State<'a>,
-        writer: W,
-    ) -> ControlFlow<W::Done, W>
+    ) -> ControlFlow<Self::Reply<'req, 'd, Ranges>, ()>
     where
         'd: 'req,
         State<'a>: 'req,
-        W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>,
     {
-        ControlFlow::Break(<_ as dispatch::Response<'req, 'd>>::consume(
-            Rejected {
-                status: status::Code::UNAUTHORIZED,
-                body: fixed::Body::new(b""),
-            },
-            writer,
-        ))
+        ControlFlow::Break(Rejected {
+            status: status::Code::UNAUTHORIZED,
+            body: fixed::Body::new(b""),
+        })
     }
 }
 

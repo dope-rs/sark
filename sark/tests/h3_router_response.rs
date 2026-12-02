@@ -5,11 +5,9 @@ pub mod common;
 use dope_quic::wire::stream::Id;
 use o3::buffer::pool;
 use sark_core::{decode::Decode, manifold::stream::Boundary};
-use sark_h3::{
-    conn::{
-        event::{Event, Rejection},
-        io::{Receive, Step},
-    },
+use sark_h3::conn::{
+    event::{Event, Rejection},
+    io::{Receive, Step},
 };
 use sark_http::field::{
     self, Entry, Pseudo, Value,
@@ -39,7 +37,7 @@ fn retained_range_mismatch() {
     ] {
         let [mut method, mut path, mut protocol] = [(); 3].map(|()| {
             Decoder::h3(
-                rules::Kind::Request,
+                sark_http::field::metadata::block::Kind::Initial,
                 block::Connect::Disabled,
                 <H3Router as Decode>::Plan::default(),
             )
@@ -147,10 +145,13 @@ fn decodes_huffman_plan() {
             Step::Idle => panic!("missing Huffman head"),
         }
     };
-    assert!(head.fields().iter_from(0).expect("retained fields")
-        .map(|field| field.expect("retained value").2)
-        .eq([&b"/json"[..], b"x", b"alice", b"0"]));
-    let head = head.try_request().map_err(|_| ()).expect("request framing");
+    assert!(
+        head.fields()
+            .iter_from(0)
+            .expect("retained fields")
+            .map(|field| field.expect("retained value").2)
+            .eq([&b"/json"[..], b"x", b"alice", b"0"])
+    );
     assert!(app.try_head(head).is_ok());
 }
 
@@ -195,7 +196,7 @@ fn rejects_incomplete_and_conflicting_request_fields() {
             Step::Item(Event::Rejected {
                 stream_id,
                 error: Rejection::Malformed {
-                    kind: rules::Kind::Request,
+                    kind: sark_h3::conn::Kind::Request,
                 },
             }) if stream_id == id.into()
         ));

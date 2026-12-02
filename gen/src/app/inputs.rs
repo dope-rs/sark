@@ -64,8 +64,26 @@ impl Request {
 }
 
 pub(super) struct Route {
-    pub(super) ty: syn::TypePath,
+    pub(super) target: Target,
     pub(super) kind: Kind,
+}
+
+pub(super) enum Target {
+    Named(syn::TypePath),
+    Inline(Box<syn::ExprClosure>),
+}
+
+impl parse::Parse for Target {
+    fn parse(input: parse::ParseStream<'_>) -> syn::Result<Self> {
+        if input.peek(syn::Token![async])
+            || input.peek(syn::Token![move])
+            || input.peek(syn::Token![|])
+        {
+            input.parse().map(|closure| Self::Inline(Box::new(closure)))
+        } else {
+            input.parse().map(Self::Named)
+        }
+    }
 }
 
 pub(super) enum Kind {
@@ -245,7 +263,7 @@ fn parse_request(input: parse::ParseStream<'_>) -> syn::Result<Request> {
 impl parse::Parse for Route {
     fn parse(input: parse::ParseStream<'_>) -> syn::Result<Self> {
         use syn::token::Paren;
-        let (kind, ty) = match Word::Async.try_take(input)? {
+        let (kind, target) = match Word::Async.try_take(input)? {
             Some(keyword) => keyword.parse_with(input, |input| {
                 let stream = match Word::Stream.try_take(input)? {
                     Some(word) => word.parse_with(input, |_| Ok(true))?,
@@ -293,7 +311,7 @@ impl parse::Parse for Route {
                 None => (Kind::Sync, input.parse()?),
             },
         };
-        Ok(Self { ty, kind })
+        Ok(Self { target, kind })
     }
 }
 
@@ -353,4 +371,56 @@ fn finish_options(input: parse::ParseStream<'_>, is_async: bool) -> syn::Result<
         "unknown route option"
     };
     Err(syn::Error::new(key.span(), message))
+}
+
+pub(crate) struct Serving {
+    pub(super) plan: syn::Expr,
+    pub(super) context: syn::Expr,
+    pub(super) provider: syn::Expr,
+    pub(super) config: syn::Expr,
+    pub(super) report: syn::Expr,
+    pub(super) entries: Vec<Entry>,
+}
+
+impl parse::Parse for Serving {
+    fn parse(input: parse::ParseStream<'_>) -> syn::Result<Self> {
+        fn field(input: parse::ParseStream<'_>, name: &str) -> syn::Result<syn::Expr> {
+            let ident: syn::Ident = input.parse()?;
+            if ident != name {
+                return Err(syn::Error::new(ident.span(), format!("expected {name}")));
+            }
+            let value = if input.peek(syn::Token![:]) {
+                input.parse::<syn::Token![:]>()?;
+                input.parse()?
+            } else {
+                syn::parse_quote!(#ident)
+            };
+            input.parse::<syn::Token![,]>()?;
+            Ok(value)
+        }
+        let plan = field(input, "plan")?;
+        let context = field(input, "context")?;
+        let provider = field(input, "provider")?;
+        let config = field(input, "config")?;
+        let report = field(input, "report")?;
+        let routes: syn::Ident = input.parse()?;
+        if routes != "routes" {
+            return Err(syn::Error::new(routes.span(), "expected routes"));
+        }
+        input.parse::<syn::Token![:]>()?;
+        let body;
+        syn::braced!(body in input);
+        let entries = parse_entries(&body)?;
+        if input.peek(syn::Token![,]) {
+            input.parse::<syn::Token![,]>()?;
+        }
+        Ok(Self {
+            plan,
+            context,
+            provider,
+            config,
+            report,
+            entries,
+        })
+    }
 }

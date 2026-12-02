@@ -9,22 +9,22 @@ use dope::runtime::process::failure::{create, execute};
 use crate::input;
 pub(super) use crate::worker::write;
 
-pub(super) enum Error<'signal, C, W> {
+pub(super) enum Error<C, W> {
     Config(C),
     Input(input::Error),
     Output(io::Error),
     Affinity(affinity::Error),
     Create(create::Error),
-    Run(execute::Error<'signal, convert::Infallible, W>),
+    Run(execute::Error<convert::Infallible, W>),
 }
 
-impl<C, W> From<C> for Error<'_, C, W> {
+impl<C, W> From<C> for Error<C, W> {
     fn from(error: C) -> Self {
         Self::Config(error)
     }
 }
 
-impl<C: fmt::Debug, W: fmt::Debug> Error<'_, C, W> {
+impl<C: fmt::Debug, W: fmt::Debug> Error<C, W> {
     fn try_report(self) -> io::Result<ExitCode> {
         match self {
             Self::Config(error) => write(format_args!("configuration: {error:?}"))?,
@@ -41,7 +41,7 @@ impl<C: fmt::Debug, W: fmt::Debug> Error<'_, C, W> {
     }
 }
 
-impl<C: fmt::Debug, W: fmt::Debug> Termination for Error<'_, C, W> {
+impl<C: fmt::Debug, W: fmt::Debug> Termination for Error<C, W> {
     fn report(self) -> ExitCode {
         self.try_report().unwrap_or(ExitCode::FAILURE)
     }

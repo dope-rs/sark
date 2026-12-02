@@ -4,7 +4,7 @@ use std::{
     task::Poll,
 };
 
-use dope_fiber::{abi, context};
+use dope::core::executor::task::{Fiber, Task, context};
 use sark_client::protocol::codec::output;
 
 pub const CHUNKS: usize = 64;
@@ -19,9 +19,9 @@ pub const OVERSIZED: [u8; 256] = [0; 256];
 #[pin_project::pin_project]
 pub struct Queued<F, G, O> {
     #[pin]
-    first: abi::Task<F>,
+    first: Task<F>,
     #[pin]
-    second: abi::Task<G>,
+    second: Task<G>,
     output: Option<O>,
     started: bool,
     turns: usize,
@@ -30,12 +30,12 @@ pub struct Queued<F, G, O> {
 impl<F, G, O> Queued<F, G, O> {
     pub fn new<'d>(first: F, second: G) -> Self
     where
-        F: abi::Fiber<'d>,
-        G: abi::Fiber<'d, Output = O>,
+        F: Fiber<'d>,
+        G: Fiber<'d, Output = O>,
     {
         Self {
-            first: abi::Task::new(first),
-            second: abi::Task::new(second),
+            first: Task::new(first),
+            second: Task::new(second),
             output: None,
             started: false,
             turns: 0,
@@ -43,14 +43,14 @@ impl<F, G, O> Queued<F, G, O> {
     }
 }
 
-impl<'d, F: abi::Fiber<'d>, G: abi::Fiber<'d>> abi::Fiber<'d> for Queued<F, G, G::Output> {
+impl<'d, F: Fiber<'d>, G: Fiber<'d>> Fiber<'d> for Queued<F, G, G::Output> {
     type Output = Result<(usize, F::Output, G::Output), F::Output>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, mut admit) = call.into_admit();
         let this = this.project();
         if let Some(second) = this.output.take() {
-            while let context::Continue::Permit(_) = admit.context().as_ref().try_continue() {}
+            while let context::Continue::Permit(_) = admit.context().try_continue() {}
             *this.turns += 1;
             let (result, _) = admit.poll(this.first);
             return match result {
@@ -76,7 +76,7 @@ impl<'d, F: abi::Fiber<'d>, G: abi::Fiber<'d>> abi::Fiber<'d> for Queued<F, G, G
             *this.started = true;
             context
         };
-        context.as_ref().get_ref().wake();
+        context.wake();
         Poll::Pending
     }
 }
@@ -85,7 +85,7 @@ impl<'d, F: abi::Fiber<'d>, G: abi::Fiber<'d>> abi::Fiber<'d> for Queued<F, G, G
 #[pin_project::pin_project]
 pub struct Reconnect<F> {
     #[pin]
-    wait: abi::Task<F>,
+    wait: Task<F>,
     address: SocketAddr,
     listener: Option<TcpListener>,
     pending: bool,
@@ -94,7 +94,7 @@ pub struct Reconnect<F> {
 impl<F> Reconnect<F> {
     pub fn new(wait: F, address: SocketAddr) -> Self {
         Self {
-            wait: abi::Task::new(wait),
+            wait: Task::new(wait),
             address,
             listener: None,
             pending: false,
@@ -102,7 +102,7 @@ impl<F> Reconnect<F> {
     }
 }
 
-impl<'d, F: abi::Fiber<'d>> abi::Fiber<'d> for Reconnect<F> {
+impl<'d, F: Fiber<'d>> Fiber<'d> for Reconnect<F> {
     type Output = io::Result<F::Output>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
@@ -124,7 +124,7 @@ impl<'d, F: abi::Fiber<'d>> abi::Fiber<'d> for Reconnect<F> {
 #[pin_project::pin_project]
 pub struct Cancel<F, C, S> {
     #[pin]
-    wait: Option<abi::Task<F>>,
+    wait: Option<Task<F>>,
     cancel: C,
     start: Option<S>,
 }
@@ -132,14 +132,14 @@ pub struct Cancel<F, C, S> {
 impl<F, C, S> Cancel<F, C, S> {
     pub fn new(wait: F, cancel: C, start: S) -> Self {
         Self {
-            wait: Some(abi::Task::new(wait)),
+            wait: Some(Task::new(wait)),
             cancel,
             start: Some(start),
         }
     }
 }
 
-impl<'d, F: abi::Fiber<'d>, C: Fn() -> bool, S: FnOnce()> abi::Fiber<'d> for Cancel<F, C, S> {
+impl<'d, F: Fiber<'d>, C: Fn() -> bool, S: FnOnce()> Fiber<'d> for Cancel<F, C, S> {
     type Output = Option<F::Output>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
@@ -158,7 +158,7 @@ impl<'d, F: abi::Fiber<'d>, C: Fn() -> bool, S: FnOnce()> abi::Fiber<'d> for Can
             Poll::Pending => {
                 // A budget yield does not prove that the inner waiter parked.
                 if this.start.is_some()
-                    && let context::Continue::Permit(_) = context.as_ref().try_continue()
+                    && let context::Continue::Permit(_) = context.try_continue()
                     && let Some(start) = this.start.take()
                 {
                     start();

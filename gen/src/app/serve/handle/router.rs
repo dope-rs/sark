@@ -10,7 +10,10 @@ use crate::{
     runtime::paths::Paths,
 };
 
-pub(in crate::app) fn build(paths: &Paths, spec: &spec::Spec) -> proc_macro2::TokenStream {
+pub(in crate::app) fn build(
+    paths: &Paths,
+    spec: &spec::Spec,
+) -> syn::Result<proc_macro2::TokenStream> {
     let f_state = local("state");
     let symbols = &spec.state_generics;
     let v_state = symbols.local("state");
@@ -32,14 +35,7 @@ pub(in crate::app) fn build(paths: &Paths, spec: &spec::Spec) -> proc_macro2::To
             connect.register(item.entry)
         });
     let head = head::Head::build(paths, spec, &methods, entries, connect);
-    let decode = decode::Decode::build(
-        paths,
-        spec,
-        &methods,
-        &head,
-        entries,
-        &syn::Lifetime::new("'d", proc_macro2::Span::call_site()),
-    );
+    let decode = decode::Decode::build(paths, spec, &head, entries);
     let vis = &spec.vis;
     let state_ty = spec.state.ty();
     let schema = spec.route_plan.check_schema(paths, spec);
@@ -105,30 +101,48 @@ pub(in crate::app) fn build(paths: &Paths, spec: &spec::Spec) -> proc_macro2::To
         &decoder_decl,
         quote!(#name #args where #decode_bounds),
     );
-    let native = paths.h2().map(|h2| {
-        let (definition, incoming) = super::task::body::sync(paths, spec, entries);
-        let core = &paths.core;
-        let state = match &spec.state {
-            spec::State::Empty(_) => quote!(#core::manifold::EmptyState::REF),
-            spec::State::Bound(_) => quote!(self.#f_state),
-        };
-        let methods = super::task::h2::sync(paths, spec, entries, &decode.head_ident, h2, &state);
-        quote! {
-            #definition
-            impl #decoder_decl #h2::server::sync::Dispatch<'d> for #name #args
-            where
-                #bounds
-                <Self as #core::decode::Decode<'d>>::Egress: 'd,
-            {
-                type Incoming = #incoming;
-                #methods
-            }
-        }
-    });
+    let native = paths
+        .h2()
+        .map(|h2| -> syn::Result<proc_macro2::TokenStream> {
+            let (definition, incoming) = super::task::h2::sync_incoming(paths, spec, entries)?;
+            let core = &paths.core;
+            let state = match &spec.state {
+                spec::State::Empty(_) => quote!(#core::manifold::EmptyState::REF),
+                spec::State::Bound(_) => quote!(self.#f_state),
+            };
+            let invoke_bounds = spec.invoke_bounds(
+                paths,
+                spec.route_specs.iter(),
+                &super::task::body::Protocol::H2.inline(),
+                &quote!(::core::convert::Infallible),
+                false,
+            );
+            let methods = super::task::h2::sync(paths, spec, entries, &head, h2, &state)?;
+            Ok(quote! {
+                #definition
+                impl #decoder_decl #h2::server::task::RequestTypes<'d> for #name #args
+                where
+                    #bounds
+                    #invoke_bounds
+                    <Self as #core::decode::Decode<'d>>::Egress: 'd,
+                {
+                    type Incoming = #incoming;
+                }
+                impl #decoder_decl #h2::server::task::SyncCases<'d> for #name #args
+                where
+                    #bounds
+                    #invoke_bounds
+                    <Self as #core::decode::Decode<'d>>::Egress: 'd,
+                {
+                    #methods
+                }
+            })
+        })
+        .transpose()?;
 
-    quote! {
+    Ok(quote! {
         #decoder
         #router
         #native
-    }
+    })
 }

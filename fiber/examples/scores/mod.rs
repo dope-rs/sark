@@ -1,9 +1,9 @@
-use cartel_redis::value::list::pair::ScoredText;
+use cartel_redis::protocol::parser::frame::raw::{Groups, Scored};
 use o3::buffer::write::Sink;
 use sark_http::payload::response::exact::Overflow;
 use sark_json::writing::{TryEncode, TrySize};
 
-pub(super) struct Scores<'s, 'app, 'd>(pub(super) ScoredText<'s, 'app, 'd>);
+pub(super) struct Scores<'s, 'app, 'd>(pub(super) Groups<'s, 'app, 'd, 2, Scored<true>>);
 
 #[sark_json::json(try_encode)]
 struct Entry<'a> {

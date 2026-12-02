@@ -55,13 +55,16 @@ pub async fn empty() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 0>>> {
 }
 
 #[sark_fiber::handler]
-pub fn echo_handler<F>(request: EchoReq, state: &State<F>) -> Output<'req, 'd>
+pub fn echo_handler<#[body] B: AsRef<[u8]>, F>(
+    request: EchoReq,
+    state: &State<F>,
+) -> Output<'req, 'd>
 where
     F: for<'r, 's> Fn(Result<Output<'r, 's>, Error<'s>>) -> Output<'r, 's>,
 {
     (state.0)((|| {
-        let chunk = Chunk::try_new(resident::Shared::from(
-            Shared::try_copy(request.payload).map_err(Error::Copy)?,
+        let chunk = Chunk::try_new(Shared::<resident::State<'_>>::from(
+            Shared::try_copy(request.payload.as_ref()).map_err(Error::Copy)?,
         ))
         .map_err(Error::Empty)?;
         Ok([chunk].into_stream().headers([Entry::new(
@@ -178,8 +181,8 @@ pub fn failing(state: &Failure<'_>) -> Stream<Chunks<Result<Chunk<'d>, &'static 
 #[sark_fiber::handler]
 pub async fn later<'a>(state: &Failure<'a>) -> Stream<Chunks<Result<Chunk<'d>, &'a str>>> {
     Yield::new().await;
-    dope_fiber::abi::poll_fn(|context| {
-        let work = context.as_ref().work();
+    dope::core::executor::task::poll_fn(|context| {
+        let work = context.work();
         for _ in 0..work.remaining() {
             drop(work.permit().expect("remaining credit"));
         }

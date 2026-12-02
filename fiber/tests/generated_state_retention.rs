@@ -6,16 +6,15 @@ use common::{
     route::glue::task::{self, generics},
     server::{self, peer::request_to_eof},
 };
-use dope::manifold::network::wire;
-use dope::manifold::network::wire::domain;
 use dope::core::executor::session;
-use dope_fiber::task::storage::scope::Brand;
+use dope::core::executor::task::storage::scope::Brand;
+use dope::manifold::network::wire;
 use dope::{
     core::driver::life::{creation::Attempt, domain::Teardown},
+    core::executor::Build as _,
     manifold::{network::listener as native, timing::interval::Interval},
-    core::{executor::{self, Build as _}}, runtime::{random::HashState},
+    runtime::random::HashState,
 };
-use dope_test::scope::Run;
 use dope_test::harness::server::Pair;
 use sark_fiber::Config;
 
@@ -64,52 +63,82 @@ fn retains_scoped_body() {
             |context, listener| {
                 let mut reports =
                     server::Plan::try_reports(&plan).expect("server descriptor claims");
-                let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("server resources");
+                let (plan, clock, layout) = plan
+                    .with_bound(listener)
+                    .prepare()
+                    .expect("server resources");
                 let mut finish = session::Completion::new();
                 let mut attempt = Attempt::new();
-                let generation = context.try_build(&mut attempt, layout).expect("driver creation");
+                let generation = context
+                    .try_build(&mut attempt, layout)
+                    .expect("driver creation");
                 let mut teardown = Teardown::default();
-                let result = executor::enter(
-                    generation, &mut teardown, (),
-                    Run::new(|_, mut session| {
-                            let first = String::from("scoped ");
-                            let second = String::from("response");
-                            let encoded = Cell::new(0);
-                            let state = generics::Scoped::<_, 2> {
-                                config: Cell::<&'static str>::new("independent"),
-                                observed: Cell::new(None),
-                                driver: PhantomData,
-                                source: task::State {
-                                    first: first.as_bytes(),
-                                    second: second.as_bytes(),
-                                    encoded: &encoded,
-                                },
-                            };
+                let result = generation.run(
+                    &mut teardown,
+                    (),
+                    (),
+                    |(), _, session| {
+                        let first = String::from("scoped ");
+                        let second = String::from("response");
+                        let encoded = Cell::new(0);
+                        let state = generics::Scoped::<_, 2> {
+                            config: Cell::<&'static str>::new("independent"),
+                            observed: Cell::new(None),
+                            driver: PhantomData,
+                            source: task::State {
+                                first: first.as_bytes(),
+                                second: second.as_bytes(),
+                                encoded: &encoded,
+                            },
+                        };
                         Brand::with(|brand| {
-                            let (install, deadline) = plan.into_install(domain::Local::new(wire::Identity));
-                            let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
-                            let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
+                            let (install, deadline) = plan.into_install(wire::Identity);
+                            let hash =
+                                HashState::new(&session.driver(), native::Domain::for_listener(0));
+                            let prepared = install
+                                .prepare(hash, &mut session.driver())
+                                .expect("listener preparation");
                             let binding = prepared.binding(session.driver().driver_ref());
                             let app = generics::ScopedApp::try_new(
-                                brand, &state, Config::new(server::MAX_CONNECTIONS), binding, deadline, &clock,
-                            ).expect("scoped app");
+                                brand,
+                                &state,
+                                Config::new(server::MAX_CONNECTIONS),
+                                binding,
+                                deadline,
+                                &clock,
+                            )
+                            .expect("scoped app");
                             let mut watch = native::Watch::new();
                             let (watch_ref, wait) = watch.split();
-                            let listener = prepared.build(app, watch_ref, &mut session.driver()).expect("listener build");
-                            let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
+                            let listener = prepared
+                                .build(app, watch_ref, &mut session.driver())
+                                .expect("listener build");
+                            let date =
+                                Interval::<dope::core::driver::route::KeyTag<1>>::every_second(
+                                    &mut session.driver(),
+                                )
+                                .expect("Date interval");
                             let root = sark_h1::server::run::Root::new(listener, &clock, date);
-                            let completed = match session.admit(None) {
-                                Ok(session) => session.drive_until::<_, _, Infallible, _>(root, wait),
-                                Err(failed) => failed.complete(),
+                            let completed = match session.admit((), None) {
+                                Ok(session) => {
+                                    session.drive_until::<_, _, Infallible, _>(root, wait)
+                                }
+                                Err(failed) => failed,
                             };
-                            watch.finish(completed.finish(&mut finish)).expect("session").expect("drive");
+                            watch
+                                .finish(completed.finish(&mut finish))
+                                .expect("session")
+                                .expect("drive");
                         });
                         assert_eq!(encoded.get(), 1);
                         assert_eq!(state.observed.get(), Some("independent"));
-                    }),
+                    },
                     &mut reports,
                 );
-                result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
+                result
+                    .as_ref()
+                    .map_err(|error| error.cause())
+                    .expect("driver retirement");
                 server::reclaimed(&reports);
                 Ok::<(), Infallible>(())
             },

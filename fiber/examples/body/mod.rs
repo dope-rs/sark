@@ -1,17 +1,14 @@
 use core::fmt::NumBuffer;
 use std::{collections::TryReserveError, num::ParseIntError, str::Utf8Error};
 
-use cartel_pg::{
-    api::results::Collection,
-    reply,
-};
+use cartel_pg::{api::results::Collection, reply};
 use sark_http::{
     field::{self, Value},
     payload::response::{Body, status::Code},
     request::Bytes,
 };
 
-use crate::{PG_CONNECTOR_ID, UserAbove, UserView};
+use crate::{PG_CONNECTOR_ID, User, UserView};
 
 type Pg<'d> = reply::Error<'d, PG_CONNECTOR_ID>;
 pub(super) type Answer<K> = Result<Text<K, String>, Text<K, &'static [u8]>>;
@@ -79,9 +76,7 @@ pub(super) fn one<'d>(prefix: &str, row: UserView<'_>) -> Result<String, Error<'
     Ok(text)
 }
 
-pub(super) fn list<'d>(
-    rows: &Collection<'_, 'd, UserAbove>,
-) -> Result<String, Error<'d>> {
+pub(super) fn list<'d>(rows: &Collection<'_, 'd, User>) -> Result<String, Error<'d>> {
     let mut text = String::new();
     let usage = rows.usage();
     // Each row has 18 wire bytes before its name and at most 23 text bytes around it.

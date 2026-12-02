@@ -1,5 +1,5 @@
-use o3::buffer::{segments, write::Slice};
-use std::{cell::Cell, marker::PhantomData};
+use o3::buffer::{segments, write};
+use std::{cell::Cell, convert::Infallible, marker::PhantomData};
 
 use sark_core::duplex;
 
@@ -41,20 +41,31 @@ pub struct Session<'a> {
 impl<'d> duplex::Session<'d> for Session<'_> {
     fn receive(
         &mut self,
-        _: segments::Source<'d>,
-        _: Slice<'_, &mut usize>,
+        _: segments::raw::Data<'d, (), Infallible>,
+        _: write::raw::Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
-    ) -> duplex::Action<'d> {
-        duplex::Action::close()
+        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> duplex::Directive {
+        duplex::Directive::FinishSession
     }
 
-    fn finish(&mut self, _: Slice<'_, &mut usize>, _: &mut Vec<u8>) -> duplex::Action<'d> {
-        duplex::Action::end()
+    fn finish(
+        &mut self,
+        _: write::raw::Slice<'_, &mut usize>,
+        _: &mut Vec<u8>,
+        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> duplex::Directive {
+        duplex::Directive::FinishOutput
     }
 
-    fn activate(&mut self, _: Slice<'_, &mut usize>, _: &mut Vec<u8>) -> duplex::Action<'d> {
+    fn activate(
+        &mut self,
+        _: write::raw::Slice<'_, &mut usize>,
+        _: &mut Vec<u8>,
+        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> duplex::Directive {
         self.seen.set(self.bytes.len());
-        duplex::Action::idle()
+        duplex::Directive::Wait
     }
 }
 

@@ -12,7 +12,7 @@ pub(crate) struct Generics {
     pub(crate) parameters: Vec<GenericParam>,
     pub(crate) arguments: Vec<GenericArgument>,
     pub(crate) predicates: Vec<WherePredicate>,
-    references: Vec<syn::Ident>,
+    references: Vec<(syn::Ident, bool)>,
 }
 
 impl Generics {
@@ -62,13 +62,21 @@ impl Generics {
                 }
                 GenericParam::Type(mut param) => {
                     let name = &param.ident;
-                    if !param.bounds.is_empty() {
-                        let bounds = &param.bounds;
+                    let (relaxed, bounds): (
+                        syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+                        _,
+                    ) = param.bounds.into_iter().partition(|bound| {
+                        matches!(bound, syn::TypeParamBound::Trait(bound)
+                            if bound.maybe.is_some())
+                    });
+                    if !bounds.is_empty() {
                         output.predicates.push(syn::parse_quote!(#name: #bounds));
                     }
                     output.arguments.push(syn::parse_quote!(#name));
-                    param.colon_token = None;
-                    param.bounds.clear();
+                    if relaxed.is_empty() {
+                        param.colon_token = None;
+                    }
+                    param.bounds = relaxed;
                     param.default = None;
                     output.parameters.push(GenericParam::Type(param));
                 }
@@ -80,6 +88,121 @@ impl Generics {
                 }
             }
         }
+        output
+    }
+
+    pub(crate) fn referenced_by<'a>(&self, types: impl IntoIterator<Item = &'a syn::Type>) -> bool {
+        let mut names = Vec::new();
+        let mut visitor = Names {
+            names: &mut names,
+            opaque: false,
+        };
+        for ty in types {
+            visitor.visit_type(ty);
+        }
+        visitor.opaque
+            || self
+                .lifetimes
+                .iter()
+                .any(|value| names.contains(&(value.ident.unraw(), true)))
+            || self.parameters.iter().any(|parameter| {
+                let (ident, lifetime) = match parameter {
+                    GenericParam::Type(value) => (&value.ident, false),
+                    GenericParam::Const(value) => (&value.ident, false),
+                    GenericParam::Lifetime(value) => (&value.lifetime.ident, true),
+                };
+                names.contains(&(ident.unraw(), lifetime))
+            })
+    }
+
+    pub(crate) fn used_by<'a>(
+        &self,
+        types: impl IntoIterator<Item = &'a syn::Type>,
+        expressions: impl IntoIterator<Item = &'a syn::Expr>,
+        all_predicates: bool,
+    ) -> Self {
+        let mut names = Vec::new();
+        let mut visitor = Names {
+            names: &mut names,
+            opaque: false,
+        };
+        for ty in types {
+            visitor.visit_type(ty);
+        }
+        for expression in expressions {
+            visitor.visit_expr(expression);
+        }
+        if all_predicates {
+            for predicate in &self.predicates {
+                visitor.visit_where_predicate(predicate);
+            }
+        }
+        let mut opaque = visitor.opaque;
+        let mut predicates = vec![all_predicates; self.predicates.len()];
+        loop {
+            let count = names.len();
+            for (index, predicate) in self.predicates.iter().enumerate() {
+                if predicates[index] {
+                    continue;
+                }
+                let mut subject = Vec::new();
+                let mut visitor = Names {
+                    names: &mut subject,
+                    opaque: false,
+                };
+                match predicate {
+                    WherePredicate::Type(value) => visitor.visit_type(&value.bounded_ty),
+                    WherePredicate::Lifetime(value) => visitor.visit_lifetime(&value.lifetime),
+                    _ => {
+                        opaque = true;
+                    }
+                }
+                opaque |= visitor.opaque;
+                if opaque || subject.iter().any(|name| names.contains(name)) {
+                    predicates[index] = true;
+                    let mut visitor = Names {
+                        names: &mut names,
+                        opaque: false,
+                    };
+                    visitor.visit_where_predicate(predicate);
+                    opaque |= visitor.opaque;
+                }
+            }
+            if opaque {
+                return self.clone();
+            }
+            if names.len() == count {
+                break;
+            }
+        }
+        let mut output = self.clone();
+        for parameter in &self.parameters {
+            output.reserve().visit_generic_param(parameter);
+        }
+        output
+            .lifetimes
+            .retain(|value| names.contains(&(value.ident.unraw(), true)));
+        let used = |parameter: &GenericParam| {
+            let (name, lifetime) = match parameter {
+                GenericParam::Type(value) => (&value.ident, false),
+                GenericParam::Const(value) => (&value.ident, false),
+                GenericParam::Lifetime(value) => (&value.lifetime.ident, true),
+            };
+            names.contains(&(name.unraw(), lifetime))
+        };
+        output.arguments = output
+            .arguments
+            .into_iter()
+            .zip(&output.parameters)
+            .filter_map(|(argument, parameter)| used(parameter).then_some(argument))
+            .collect();
+        output.parameters.retain(used);
+        output.predicates = output
+            .predicates
+            .into_iter()
+            .zip(predicates)
+            .filter_map(|(predicate, used)| used.then_some(predicate))
+            .collect();
         output
     }
 
@@ -123,7 +246,10 @@ impl Generics {
     }
 
     pub(crate) fn reserve(&mut self) -> impl for<'ast> Visit<'ast> + '_ {
-        Names(&mut self.references)
+        Names {
+            names: &mut self.references,
+            opaque: false,
+        }
     }
 
     fn fresh(&self, base: &str) -> String {
@@ -142,7 +268,7 @@ impl Generics {
             for bound in &self.predicates {
                 used.visit_where_predicate(bound);
             }
-            for name in &self.references {
+            for (name, _) in &self.references {
                 used.visit_ident(name);
             }
             if !used.found {
@@ -182,11 +308,33 @@ impl<'ast> Visit<'ast> for Used<'_> {
     }
 }
 
-struct Names<'a>(&'a mut Vec<syn::Ident>);
+struct Names<'a> {
+    names: &'a mut Vec<(syn::Ident, bool)>,
+    opaque: bool,
+}
 
 impl<'ast> Visit<'ast> for Names<'_> {
     fn visit_ident(&mut self, ident: &'ast syn::Ident) {
-        self.0.push(ident.unraw());
+        self.names.push((ident.unraw(), false));
+    }
+
+    fn visit_lifetime(&mut self, lifetime: &'ast Lifetime) {
+        self.names.push((lifetime.ident.unraw(), true));
+    }
+
+    fn visit_type(&mut self, ty: &'ast syn::Type) {
+        self.opaque |= matches!(ty, syn::Type::Verbatim(_));
+        syn::visit::visit_type(self, ty);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+        self.opaque |= matches!(expr, syn::Expr::Verbatim(_));
+        syn::visit::visit_expr(self, expr);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.opaque = true;
+        syn::visit::visit_macro(self, mac);
     }
 }
 

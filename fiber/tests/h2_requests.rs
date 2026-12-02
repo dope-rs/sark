@@ -21,23 +21,37 @@ use sark_http::field::{self, Entry, Lower, Pseudo, Value};
 fn folds_scalar_until_fin() {
     check(CONFIG, 8, |peer| {
         let numeric = Request::new(b"/decimal?a=1&b=2")
-            .try_start(peer.client, Boundary::More).expect("numeric request");
+            .try_start(peer.client, Boundary::More)
+            .expect("numeric request");
         try_send(peer.client, numeric, b"12", Boundary::More).expect("numeric prefix");
         peer.try_flush().expect("prefix ingress");
 
         let raw = Request::new(b"/segmented")
-            .try_start(peer.client, Boundary::More).expect("raw request");
+            .try_start(peer.client, Boundary::More)
+            .expect("raw request");
         try_send(peer.client, raw, b"first-", Boundary::More).expect("raw prefix");
         peer.try_flush().expect("raw prefix ingress");
         try_send(peer.client, raw, b"second", Boundary::End).expect("raw FIN");
         peer.try_flush().expect("raw suffix ingress");
-        let (_, body) = peer.try_response(raw).expect("raw response before numeric FIN");
+        let (_, body) = peer
+            .try_response(raw)
+            .expect("raw response before numeric FIN");
         assert_eq!(body, b"first-second");
 
         try_send(peer.client, numeric, b"34", Boundary::More).expect("numeric suffix");
-        peer.client.streams().headers().trail(numeric, [const {
-            Entry::new(field::literal!(Lower::try_bytes(b"x-end")), field::literal!(Value::try_bytes(b"yes")))
-        }]).expect("numeric trailer FIN");
+        peer.client
+            .streams()
+            .headers()
+            .trail(
+                numeric,
+                [const {
+                    Entry::new(
+                        field::literal!(Lower::try_bytes(b"x-end")),
+                        field::literal!(Value::try_bytes(b"yes")),
+                    )
+                }],
+            )
+            .expect("numeric trailer FIN");
         peer.try_flush().expect("numeric completion ingress");
         let (_, body) = peer.try_response(numeric).expect("numeric response");
         assert_eq!(body, b"1237");
@@ -47,25 +61,58 @@ fn folds_scalar_until_fin() {
             (b"/decimal?a=18446744073709551615&b=1", b"x", b"invalid"),
             (b"/decimal", b"18446744073709551616x", b"overflow"),
         ] {
-            let stream = Request::new(path).try_start(peer.client,
-                if input.is_empty() { Boundary::End } else { Boundary::More }
-            ).expect("numeric error request");
+            let stream = Request::new(path)
+                .try_start(
+                    peer.client,
+                    if input.is_empty() {
+                        Boundary::End
+                    } else {
+                        Boundary::More
+                    },
+                )
+                .expect("numeric error request");
             if !input.is_empty() {
-                try_send(peer.client, stream, &input[..input.len() - 1], Boundary::More).expect("error prefix");
+                try_send(
+                    peer.client,
+                    stream,
+                    &input[..input.len() - 1],
+                    Boundary::More,
+                )
+                .expect("error prefix");
                 peer.try_flush().expect("error prefix ingress");
-                try_send(peer.client, stream, &input[input.len() - 1..], Boundary::End).expect("error FIN");
+                try_send(
+                    peer.client,
+                    stream,
+                    &input[input.len() - 1..],
+                    Boundary::End,
+                )
+                .expect("error FIN");
             }
             peer.try_flush().expect("numeric error ingress");
-            let (_, bodies) = peer.try_statuses(&[stream], b"400").expect("typed numeric failure");
+            let (_, bodies) = peer
+                .try_statuses(&[stream], b"400")
+                .expect("typed numeric failure");
             assert_eq!(bodies[0], expected);
         }
 
-        let fields = Request::new(b"/decimal").try_length(b"2").expect("declared length");
-        let stream = peer.client.streams().headers().request(fields, Boundary::More).expect("incomplete numeric request");
+        let fields = Request::new(b"/decimal")
+            .try_length(b"2")
+            .expect("declared length");
+        let stream = peer
+            .client
+            .streams()
+            .headers()
+            .request(fields, Boundary::More)
+            .expect("incomplete numeric request");
         try_send(peer.client, stream, b"x", Boundary::End).expect("incomplete HTTP FIN");
         peer.try_flush().expect("incomplete HTTP ingress");
-        assert_eq!(peer.try_reset(stream).expect("HTTP failure precedes numeric error"), sark_h2::frame::numbers::ErrorCode::ProtocolError);
-    }).expect("H2 mixed scalar/raw/task runtime");
+        assert_eq!(
+            peer.try_reset(stream)
+                .expect("HTTP failure precedes numeric error"),
+            sark_h2::frame::numbers::ErrorCode::ProtocolError
+        );
+    })
+    .expect("H2 mixed scalar/raw/task runtime");
 }
 
 #[test]
@@ -167,6 +214,21 @@ fn retains_segmented_json() {
         assert_eq!(response, b"retained");
     })
     .expect("H2 task runtime");
+}
+
+#[test]
+fn direct_stream_fin() {
+    check(CONFIG, 1, |peer| {
+        let stream = Request::new(b"/direct/stream")
+            .try_start(peer.client, Boundary::End)
+            .expect("start direct stream");
+        peer.try_flush().expect("direct stream ingress");
+        let (_, bodies) = peer
+            .try_statuses(&[stream], b"200")
+            .expect("direct stream FIN");
+        assert_eq!(bodies[0], b"alpha-beta-gamma");
+    })
+    .expect("H2 direct stream and native retirement");
 }
 
 #[test]

@@ -33,8 +33,7 @@ pub use dope::{
     manifold::timing::{Balanced, Policy, Throughput},
     net::{tcp, tcp::Tcp},
 };
-pub use dope_fiber::{abi, abi::Fiber, context};
 pub use sark_gen::{
     define_cleartext_route, define_route, define_router, define_task_route, duplex, fiber, handler,
-    header_name, request, response, static_response,
+    header_name, request, response, serve, static_response,
 };

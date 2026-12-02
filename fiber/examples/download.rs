@@ -44,10 +44,13 @@ type LineError<'d> = BranchError<storage::BuildError<write::consume::Error>, chu
 fn line<'d>(index: usize) -> Result<chunk::Chunk<'d>, LineError<'d>> {
     let mut digits = [MaybeUninit::uninit(); 20];
     let digits = index.decimal_uninit(&mut digits);
-    let owner = storage::Owned::try_build(b"chunk \n".len() + digits.len(), |out| {
-        out.write_slices([b"chunk ", digits, b"\n"])
-    })
-    .map_err(BranchError::First)?;
+    let mut owner = storage::Owned::try_with(b"chunk \n".len() + digits.len())
+        .map_err(storage::BuildError::from)
+        .map_err(BranchError::First)?;
+    owner
+        .write_slices([b"chunk ", digits, b"\n"])
+        .map_err(storage::BuildError::Build)
+        .map_err(BranchError::First)?;
     chunk::Chunk::try_new(owner.freeze().into()).map_err(BranchError::Second)
 }
 
@@ -77,9 +80,7 @@ sark::define_route! {
     }
 }
 
-fn start<'signal>(
-    signal: o3::mem::slot::Vacant<'signal, dope::core::platform::signal::Receiver>,
-) -> Result<(), Error<'signal, convert::Infallible, listener::Error>> {
+fn start() -> Result<(), Error<convert::Infallible, listener::Error>> {
     let bind = input::download_bind().map_err(Error::Input)?;
 
     error::write(format_args!(
@@ -90,15 +91,14 @@ fn start<'signal>(
     let cpus = Cpu::current().map_err(Error::Affinity)?;
     let layout = process::Process::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
     layout
-        .run(signal, [listener::plan(bind)], |plan, context| {
+        .run([listener::plan(bind)], |plan, context| {
             listener::serve::<DownloadApp, _>(plan, context, CONNECTIONS)
         })
         .map_err(Error::Run)
 }
 
 fn main() -> ExitCode {
-    let mut signal = std::mem::MaybeUninit::uninit();
-    match start(o3::mem::slot::Vacant::new(&mut signal)) {
+    match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => error.report(),
     }

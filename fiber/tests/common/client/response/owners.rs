@@ -1,70 +1,7 @@
-//! Response detach ownership, failure, and allocation contracts.
-
-use dope::core::executor::drive;
-use dope_fiber::{BlockOn, abi::Fiber};
-use dope_test::alloc::Tracker;
-use sark_client::{protocol::codec::output, reply};
+use sark_client::protocol::codec::output;
 
 pub const CHUNK: usize = output::DATA_LIMIT;
-
 pub const BODY_LEN: usize = CHUNK * 2;
-
-pub const SCOPED_ALLOCATIONS: usize = 4;
-
-pub enum Value<'app, 'd> {
-    Scoped(reply::Scoped<'app, 'd>),
-    Retained(reply::Retained),
-    Contiguous(reply::Contiguous),
-}
-
-#[derive(Debug)]
-pub enum Error<E> {
-    Drive(drive::Error),
-    Response(E),
-}
-
-pub fn try_measure<'app, 'd: 'app, R, E, WF, S, SF, C, CF, D, DF>(
-    runtime: &mut R,
-    warm: WF,
-    scoped: S,
-    retained: C,
-    flat: D,
-    mut check: impl FnMut(Value<'app, 'd>),
-) -> Result<[(usize, usize); 3], Error<E>>
-where
-    R: BlockOn<'d>,
-    WF: Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, E>>,
-    S: FnOnce() -> SF,
-    SF: Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, E>>,
-    C: FnOnce() -> CF,
-    CF: Fiber<'d, Output = Result<reply::Retained, E>>,
-    D: FnOnce() -> DF,
-    DF: Fiber<'d, Output = Result<reply::Contiguous, E>>,
-{
-    check(Value::Scoped(
-        runtime
-            .block_on(warm)
-            .map_err(Error::Drive)?
-            .map_err(Error::Response)?,
-    ));
-
-    let (response, scoped) = Tracker::usage(|| runtime.block_on(scoped()));
-    check(Value::Scoped(
-        response.map_err(Error::Drive)?.map_err(Error::Response)?,
-    ));
-
-    let (response, retained) = Tracker::usage(|| runtime.block_on(retained()));
-    check(Value::Retained(
-        response.map_err(Error::Drive)?.map_err(Error::Response)?,
-    ));
-
-    let (response, flat) = Tracker::usage(|| runtime.block_on(flat()));
-    check(Value::Contiguous(
-        response.map_err(Error::Drive)?.map_err(Error::Response)?,
-    ));
-
-    Ok([scoped, retained, flat])
-}
 
 pub fn wire() -> Vec<u8> {
     let mut wire = Vec::with_capacity(BODY_LEN + 256);

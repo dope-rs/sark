@@ -2,7 +2,7 @@ use sark_core::route::Schema;
 use sark_http::{
     field::head::AcceptEncoding,
     h1::{field, head::{self, line}},
-    request::{Layout, span::Span},
+    request::span::Span,
 };
 
 #[sark_fiber::request]
@@ -47,30 +47,6 @@ pub struct Ordered {
     pub count: usize,
     #[query("limit", default = "0")]
     pub limit: u64,
-}
-
-pub enum Failure<R: Schema> {
-    Line(line::error::Request),
-    Head(head::Error<R::Error, core::convert::Infallible>),
-}
-
-pub fn try_request<R: Schema>(
-    bytes: &[u8],
-    max: usize,
-) -> Result<Option<Layout>, Failure<R>> {
-    let Some(request) = line::Request::parse(bytes).map_err(Failure::Line)? else {
-        return Ok(None);
-    };
-    let cursor = field::Cursor::after(&request, max)
-        .map_err(|cause| Failure::Head(head::Error::Syntax(cause)))?;
-    let Some((_, fields)) = try_fields::<R, false>(bytes, cursor, request.version())
-        .map_err(Failure::Head)? else {
-        return Ok(None);
-    };
-    let (_, layout) = sark_h1::wire::head::admit(
-        &request.metadata(), &fields, sark_h1::wire::head::method(&request),
-    ).map_err(Failure::Head)?;
-    Ok(Some(layout))
 }
 
 pub fn try_fields<R: Schema, const NEGOTIATE: bool>(

@@ -1,6 +1,6 @@
 use std::task;
 
-use dope_fiber::{abi, context};
+use dope::core::executor::task::{PollCall, Stream};
 use sark_http::payload::response::dispatch::{self, chunk};
 
 /// A stream that yields iterator chunks without allocation.
@@ -9,13 +9,13 @@ pub struct IterStream<I> {
     iter: I,
 }
 
-impl<'d, I> abi::Stream<'d> for IterStream<I>
+impl<'d, I> Stream<'d> for IterStream<I>
 where
     I: Iterator + Unpin,
 {
     type Item = I::Item;
 
-    fn poll_next(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Option<Self::Item>> {
+    fn poll_next(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Option<Self::Item>> {
         task::Poll::Ready(call.into_fiber().get_mut().iter.next())
     }
 }

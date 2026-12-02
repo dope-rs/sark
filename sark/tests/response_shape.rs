@@ -38,7 +38,6 @@ fn view_shape_is_static() {
     let mut wire = Vec::with_capacity(expected.len());
     let mut fields = Fields {
         out: o3::buffer::write::Staged::try_new(&mut wire, expected.len()).expect("fields"),
-        result: Ok(()),
     };
     let mut bytes = [0; 2];
     let (status, len) = <_ as Response<'_, '_, ()>>::consume(
@@ -66,10 +65,8 @@ fn bounded_skips_exact_size() {
         .map_err(|rejected| rejected.discard())
         .expect("upper bound");
     let mut bytes = [0; 4];
-    let (status, len) = <_ as Response<'_, '_, ()>>::consume(
-        response, SliceSink(&mut bytes, None),
-    )
-    .expect("bounded body");
+    let (status, len) = <_ as Response<'_, '_, ()>>::consume(response, SliceSink(&mut bytes, None))
+        .expect("bounded body");
     assert_eq!((status, &bytes[..len]), (Code::OK, b"true".as_slice()));
     assert_eq!(
         (counts.sizes.get(), counts.bounds.get(), counts.writes.get()),

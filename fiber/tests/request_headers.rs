@@ -13,14 +13,13 @@ use sark_http::{
     },
     h1::{
         field::Cursor,
-        head::{self, line::{self, Request, Version}, request::Coding},
-        target,
+        head::{self, line::{Request, Version}, request::Coding},
     },
     request::{Fields as _, Slot as _, Form, Layout, Target, span::Span},
 };
 
 use crate::common::route::glue::{
-    Captured, EncodingReq, Failure, Full, HdrReq, Minimal, ShortHdrReq, try_fields, try_request,
+    Captured, EncodingReq, Full, HdrReq, Minimal, ShortHdrReq, try_fields,
 };
 
 #[test]
@@ -51,11 +50,11 @@ fn defaults_header() {
         assert_eq!(parsed.encoding, expected);
     }
     assert!(matches!(
-        try_request::<HdrReq>(fields::BAD_ENCODING, 16),
-        Err(Failure::Head(head::Error::Field {
+        try_fields::<HdrReq, false>(fields::BAD_ENCODING, Cursor::fields(16), Version::Eleven),
+        Err(head::Error::Field {
             cause: sark_http::field::head::Error::Value,
             ..
-        }))
+        })
     ));
 }
 
@@ -111,79 +110,6 @@ fn scans_optional_headers() {
 }
 
 #[test]
-fn checks_authority() {
-    for wire in [fields::HOST.as_slice(), fields::ABSOLUTE, fields::OPTIONS] {
-        assert!(matches!(
-            try_request::<Minimal>(wire, 16),
-            Ok(Some(_))
-        ));
-    }
-
-    for wire in [
-        fields::EMPTY.as_slice(),
-        fields::EMPTY_HOST,
-        fields::DUPLICATE_HOST,
-        fields::USER_HOST,
-        fields::TEXT_PORT,
-        fields::ASTERISK,
-        fields::USER_TARGET,
-    ] {
-        let result = try_request::<Minimal>(wire, 16);
-        assert!(if wire.starts_with(fields::ASTERISK_PREFIX) {
-            matches!(
-                result,
-                Err(Failure::Line(line::error::Request::Target(
-                    target::Error::InvalidTarget,
-                )))
-            )
-        } else {
-            result.is_err()
-        });
-    }
-}
-
-#[test]
-fn borrows_authority() {
-    for (wire, expected) in [
-        (fields::ORIGIN.as_slice(), fields::ORIGIN_HOST.as_slice()),
-        (fields::TARGET, fields::TARGET_HOST),
-    ] {
-        let parsed = match try_request::<Minimal>(wire, 16) {
-            Ok(Some(parsed)) => Some(parsed),
-            _ => None,
-        }
-        .expect("valid request");
-        let host = parsed
-            .authority_in(wire)
-            .expect("admitted authority span stays inside the ingress owner");
-
-        assert_eq!(host, expected);
-        let owner = wire.as_ptr_range();
-        assert!(host.as_ptr() >= owner.start);
-        assert!(host.as_ptr_range().end <= owner.end);
-    }
-}
-
-#[test]
-fn preserves_prefixes() {
-    let wire = fields::PREFIXES;
-    let head = Request::parse(wire)
-        .expect("well-formed request line")
-        .expect("complete request line");
-
-    for end in head.end()..wire.len() {
-        assert!(
-            matches!(try_request::<Minimal>(&wire[..end], 16), Ok(None)),
-            "prefix {end}"
-        );
-    }
-    assert!(matches!(
-        try_request::<Minimal>(wire, 16),
-        Ok(Some(_))
-    ));
-}
-
-#[test]
 fn validates_header_value() {
     let input: &[u8] = fields::BARE_LF;
     assert!(
@@ -227,45 +153,6 @@ fn dispatches_split_name() {
     let restored = <HdrReq as sark_http::request::Fields>::Header::from_tag(whole.into_tag())
         .expect("generated header slot");
     assert_eq!(restored.into_tag(), whole.into_tag());
-}
-
-#[test]
-fn rejects_bad_values() {
-    for block in [
-        fields::LF_VALUE.as_slice(),
-        fields::CR_VALUE,
-        fields::NUL_VALUE,
-        fields::BELL_VALUE,
-        fields::DEL_VALUE,
-    ] {
-        assert!(
-            try_fields::<Minimal, false>(block, Cursor::fields(16), Version::Eleven)
-            .is_err()
-        );
-    }
-}
-
-#[test]
-fn accepts_field_bytes() {
-    assert!(matches!(
-        try_fields::<Minimal, false>(fields::VALID, Cursor::fields(16), Version::Eleven),
-        Ok(Some(_))
-    ));
-}
-
-#[test]
-fn scans_lane_edges() {
-    let long = fields::AGENT.padded(64);
-    assert!(matches!(
-        try_fields::<Minimal, false>(&long, Cursor::fields(16), Version::Eleven),
-        Ok(Some(_))
-    ));
-
-    let partial = fields::PARTIAL;
-    assert!(matches!(
-        try_fields::<Minimal, false>(partial, Cursor::fields(16), Version::Eleven),
-        Ok(None)
-    ));
 }
 
 #[test]

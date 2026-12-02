@@ -75,16 +75,21 @@ pub(crate) fn build(
     let symbols = types::Generics::new(st.generics.clone());
     let [v_response, v_status, v_headers, v_body, v_sink] =
         symbols.locals(["response", "status", "headers", "body", "sink"]);
-    let status = match (status, declared) {
+    let status = match (status, &declared) {
         (Some(field), None) => quote::quote!(#v_response.#field),
-        (None, Some(value)) => quote::quote!(const { #value }),
-        (Some(field), Some(_)) => return Err(syn::Error::new_spanned(
-            field, "#[status(...)] conflicts with `status` field",
-        )),
-        (None, None) => return Err(syn::Error::new(
-            proc_macro2::Span::call_site(),
-            "#[sark_gen::response] requires `status` field or #[status(...)]",
-        )),
+        (None, Some(_)) => quote::quote!(()),
+        (Some(field), Some(_)) => {
+            return Err(syn::Error::new_spanned(
+                field,
+                "#[status(...)] conflicts with `status` field",
+            ));
+        }
+        (None, None) => {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "#[sark_gen::response] requires `status` field or #[status(...)]",
+            ));
+        }
     };
     let (body, body_ty) = body.ok_or_else(|| {
         syn::Error::new(
@@ -94,7 +99,11 @@ pub(crate) fn build(
     })?;
     let g_sink = symbols.ident("__TRANSACTION");
     let declaration = symbols.ident("__DECLARATION");
+    let ranges = symbols.ident("__RANGES");
     shape.params.push(syn::parse2(quote::quote!(#declaration))?);
+    shape.params.push(syn::parse2(
+        quote::quote!(#ranges: ::core::marker::Copy + 'd),
+    )?);
     let head = headers::build(paths, &name, &vars, &fixed, &v_response, &symbols);
     st.attrs.retain(|attr| {
         let path = attr.path();
@@ -103,9 +112,26 @@ pub(crate) fn build(
     for field in fields.iter_mut() {
         field.attrs.retain(|attr| !attr.path().is_ident("header"));
     }
-    let (_, ty_args, _) = st.generics.split_for_impl();
+    let (source_impl, ty_args, source_where) = st.generics.split_for_impl();
     let view = types::View::new(&body_ty);
     let bound = quote::quote!(#ns_http::o3::buffer::resident::bound);
+    let code = declared.as_ref().map_or_else(
+        || quote::quote!(#ns_http::payload::response::status::Code),
+        |_| quote::quote!(Self),
+    );
+    let status_source = declared.map(|value| {
+        quote::quote! {
+            impl #source_impl #ns_http::payload::response::status::Source
+                for #name #ty_args #source_where
+            {
+                type Value = ();
+
+                fn code((): ()) -> #ns_http::payload::response::status::Code {
+                    const { #value }
+                }
+            }
+        }
+    });
     let (method, bound, kind) = match mode {
         Mode::Raw if view.is_fixed() => {
             shape
@@ -113,18 +139,23 @@ pub(crate) fn build(
                 .predicates
                 .push(syn::parse2(quote::quote!(#body_ty: 'd))?);
             (
-                quote::quote!(statics),
+                quote::quote!(statics::<#code, _>),
                 quote::quote!(#bound::AtMost<0>),
                 quote::quote!(Static),
             )
         }
-        Mode::Raw => (
-            quote::quote!(fixed),
-            quote::quote!(#bound::Unbounded),
-            quote::quote!(Inline),
-        ),
+        Mode::Raw => {
+            shape.make_where_clause().predicates.push(syn::parse2(
+                quote::quote!(#body_ty: #ns_http::payload::response::Body<'d, #ranges>),
+            )?);
+            (
+                quote::quote!(fixed::<#code, _, _>),
+                quote::quote!(#bound::Unbounded),
+                quote::quote!(Inline),
+            )
+        }
         Mode::Json | Mode::Exact => (
-            quote::quote!(encoded::<true>),
+            quote::quote!(encoded::<true, #code>),
             quote::quote!(#bound::Unbounded),
             quote::quote!(Inline),
         ),
@@ -148,7 +179,7 @@ pub(crate) fn build(
     let target = quote::quote!(#name #ty_args);
     let impls = quote::quote! {
         impl #sh_impl
-            #dispatch::Response<'req, 'd, #declaration> for #target
+            #dispatch::Response<'req, 'd, #declaration, #ranges> for #target
             #sh_where
         {
             type Kind = #dispatch::Sync;
@@ -158,7 +189,7 @@ pub(crate) fn build(
 
             fn consume<#g_sink>(self, #v_sink: #g_sink) -> #g_sink::Done
             where
-                #g_sink: #dispatch::Transaction<'req, 'd, Stream = #dispatch::Never>,
+                #g_sink: #dispatch::Transaction<'req, 'd, #dispatch::Never, #ranges>,
             {
                 let #v_status;
                 let #v_headers;
@@ -177,6 +208,7 @@ pub(crate) fn build(
     Ok(quote::quote! {
         #st
 
+        #status_source
         #impls
     })
 }

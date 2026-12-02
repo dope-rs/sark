@@ -1,12 +1,18 @@
+use o3::buffer::storage::Shared;
 use dope::core::driver::route::Identity;
 use dope::manifold::network::listener::conn;
 use dope::manifold::network::wire::{open, terminal};
 use dope_tls::tls::Tls;
-use o3::buffer::{resident, segments::Source, write::{Slice, Sink as _}};
+use o3::buffer::{
+    resident,
+    segments,
+    write::{self, Sink as _},
+};
 use sark_core::duplex;
 use sark_h1::server::listener::failure::Policy;
 use sark_http::payload::response::status::Code;
 use sark_ws::{frame, server as ws};
+use std::convert::Infallible;
 
 use crate::common::{retained, server};
 
@@ -26,44 +32,56 @@ pub struct Echo<'state> {
 impl<'d> duplex::Session<'d> for Echo<'_> {
     fn receive(
         &mut self,
-        input: Source<'d>,
-        _: Slice<'_, &mut usize>,
+        input: segments::raw::Data<'d, (), Infallible>,
+        _: write::raw::Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
-    ) -> duplex::Action<'d> {
+        pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> duplex::Directive {
         if self.output_finished || self.counters.input_finished.get() != 0 {
-            self.counters.receive(input.len());
-            return duplex::Action::idle();
+            self.counters.receive(input.len().get());
+            return duplex::Directive::Wait;
         }
-        if self.finish_output_on_input {
+        let directive = if self.finish_output_on_input {
             self.output_finished = true;
-            return duplex::Action::send_end(input);
-        }
-        duplex::Action::send(input)
+            duplex::Directive::FinishOutput
+        } else {
+            duplex::Directive::Wait
+        };
+        *pending = Some(input);
+        directive
     }
 
-    fn finish(&mut self, _: Slice<'_, &mut usize>, _: &mut Vec<u8>) -> duplex::Action<'d> {
+    fn finish(
+        &mut self,
+        _: write::raw::Slice<'_, &mut usize>,
+        _: &mut Vec<u8>,
+        pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> duplex::Directive {
         self.counters.finish();
-        let action = if self.hold_output_on_finish {
-            duplex::Action::send(resident::Shared::from(b"finished".as_slice()))
+        if self.hold_output_on_finish {
+            *pending = segments::raw::Data::new(Shared::<resident::State<'_>>::from(b"finished".as_slice()));
+            duplex::Directive::Wait
         } else if self.output_finished {
-            duplex::Action::close()
+            duplex::Directive::FinishSession
         } else {
-            duplex::Action::send_end(resident::Shared::from(b"finished".as_slice()))
-        };
-        action
+            *pending = segments::raw::Data::new(Shared::<resident::State<'_>>::from(b"finished".as_slice()));
+            duplex::Directive::FinishOutput
+        }
     }
 
     fn activate(
         &mut self,
-        mut output: Slice<'_, &mut usize>,
+        mut output: write::raw::Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
-    ) -> duplex::Action<'d> {
+        pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> duplex::Directive {
         self.counters.activate();
         let written = output.remaining().min(b"ready".len());
         output
             .write_slice(&b"ready"[..written])
             .expect("ready prefix");
-        duplex::Action::send(resident::Shared::from(&b"ready"[written..]))
+        *pending = segments::raw::Data::new(Shared::<resident::State<'_>>::from(&b"ready"[written..]));
+        duplex::Directive::Wait
     }
 }
 

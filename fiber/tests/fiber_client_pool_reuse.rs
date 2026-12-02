@@ -78,7 +78,6 @@ fn reuses_one_slot() {
 #[test]
 fn rejects_excess_response_before_reusing_one_slot() {
     use common::client::runtime::pools;
-    use dope_fiber::BlockOn as _;
 
     peer::counted(
         &[
@@ -103,7 +102,7 @@ fn rejects_excess_response_before_reusing_one_slot() {
                     app.wait().expect("active endpoint");
                     let client = app.handle;
                     app.app
-                        .block_on(dope_fiber::fiber!('_ => async move {
+                        .drive(dope_fiber::fiber!('_ => async move {
                             let first = client.get("/first").await.expect("first response");
                             let second = client.get("/second").await.expect("second response");
                             [first.status().as_u16(), second.status().as_u16()]

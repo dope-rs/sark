@@ -4,7 +4,6 @@ use dope::{
     core::driver::schedule::clock,
     core::executor::{self, session},
 };
-use dope_fiber::{BlockOn, task::done};
 use sark_client::{Ready, Request, config::Config};
 use sark_http::method::Method;
 
@@ -21,14 +20,21 @@ use crate::common::client::{
 };
 
 fn get<'app, 'd: 'app>(
-    app: &mut impl BlockOn<'d>,
+    app: &mut dope::core::executor::session::App<
+        '_,
+        '_,
+        'd,
+        impl dope::core::executor::raw::App<'d>,
+        impl dope::core::io::Report,
+        impl dope::core::executor::Startup,
+    >,
     client: &impl Request<'app, 'd, Error: fmt::Debug>,
     paths: &[&str],
     codes: &mut Vec<u16>,
 ) -> Result<(), Step> {
     for path in paths {
         let reply = app
-            .block_on(client.send_with(Method::GET, path, &[], &[]))
+            .drive(client.send_with(Method::GET, path, &[], &[]))
             .map_err(Step::Drive)?
             .expect("batch response");
         codes.push(reply.status().as_u16());
@@ -37,7 +43,7 @@ fn get<'app, 'd: 'app>(
 }
 
 fn timed_pair<'app, 'd: 'app, D: executor::raw::App<'d>>(
-    app: &mut session::Manual<'_, '_, 'd, D, Shutdown>,
+    app: &mut session::App<'_, '_, 'd, D, Shutdown>,
     client: &impl Request<'app, 'd, Error: fmt::Debug>,
     start: clock::Deadline<'d>,
     gap: Duration,
@@ -46,12 +52,8 @@ fn timed_pair<'app, 'd: 'app, D: executor::raw::App<'d>>(
     let mut codes = [0; 2];
     for (code, (path, now)) in codes.iter_mut().zip([("/first", start), ("/second", next)]) {
         let reply = app
-            .drive(
-                now,
-                done::Once::new(client.send_with(Method::GET, path, &[], &[])),
-            )
+            .drive_at(now, client.send_with(Method::GET, path, &[], &[]))
             .map_err(Step::Drive)?
-            .into_output()
             .expect("batch response");
         *code = reply.status().as_u16();
     }
@@ -77,12 +79,12 @@ impl Flavor {
                     |mut app| {
                         app.wait().map_err(Step::Wait)?;
                         let mut codes = Vec::with_capacity(first.len() + second.len());
-                        get(&mut app.app, &app.handle, first, &mut codes)?;
+                        get(app.app, &app.handle, first, &mut codes)?;
                         if let Some(gap) = gap {
                             let sleep = app.handle.sleep(gap).map_err(Step::Timer)?;
-                            app.app.block_on(sleep).map_err(Step::Drive)?;
+                            app.app.drive(sleep).map_err(Step::Drive)?;
                         }
-                        get(&mut app.app, &app.handle, second, &mut codes)?;
+                        get(app.app, &app.handle, second, &mut codes)?;
                         Ok(codes)
                     },
                     &mut Shutdown,
@@ -93,14 +95,14 @@ impl Flavor {
                 .map_err(Error::DynamicPlan)?
                 .enter(
                     (),
-                    |mut app| {
+                    |app| {
                         let mut codes = Vec::with_capacity(first.len() + second.len());
-                        get(&mut app.app, &app.handle, first, &mut codes)?;
+                        get(app.app, &app.handle, first, &mut codes)?;
                         if let Some(gap) = gap {
                             let sleep = app.handle.sleep(gap).map_err(Step::Timer)?;
-                            app.app.block_on(sleep).map_err(Step::Drive)?;
+                            app.app.drive(sleep).map_err(Step::Drive)?;
                         }
-                        get(&mut app.app, &app.handle, second, &mut codes)?;
+                        get(app.app, &app.handle, second, &mut codes)?;
                         Ok(codes)
                     },
                     &mut Shutdown,
@@ -124,13 +126,12 @@ impl Flavor {
                 .map_err(Error::FixedPlan)?
                 .enter_at(
                     offset,
-                    |mut app| {
+                    |app| {
                         app.app
-                            .drive(app.start, done::Once::new(app.handle.wait_active()))
+                            .drive_at(app.start, app.handle.wait_active())
                             .map_err(Step::Drive)?
-                            .into_output()
                             .map_err(|error| Step::Wait(WaitError::Connector(error)))?;
-                        timed_pair(&mut app.app, &app.handle, app.start, gap)
+                        timed_pair(app.app, &app.handle, app.start, gap)
                     },
                     &mut Shutdown,
                     terminal,
@@ -140,7 +141,7 @@ impl Flavor {
                 .map_err(Error::DynamicPlan)?
                 .enter_at(
                     offset,
-                    |mut app| timed_pair(&mut app.app, &app.handle, app.start, gap),
+                    |app| timed_pair(app.app, &app.handle, app.start, gap),
                     &mut Shutdown,
                     terminal,
                 )

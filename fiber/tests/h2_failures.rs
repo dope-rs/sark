@@ -167,7 +167,9 @@ fn reset_reuses_slot() {
                                 {
                                     assert_eq!(stream_id, first);
                                     assert_eq!(boundary, Boundary::More);
-                                    data.for_each(|part| received.extend_from_slice(part));
+                                    for part in data.chunks() {
+                                        received.extend_from_slice(part);
+                                    }
                                 }
                             }
                             peer.try_flush().expect("control");

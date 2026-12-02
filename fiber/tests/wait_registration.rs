@@ -7,11 +7,7 @@ use common::client::runtime::{
     calls::{Cancel, Reconnect, WAIT_PATHS, WAIT_RESPONSE},
     origins, peer, pools,
 };
-use dope_fiber::{
-    BlockOn as _, abi,
-    abi::race::Race,
-    task::batch,
-};
+use dope::core::executor::task::{Join, batch, poll_fn, race::Race, wake::Waker};
 use dope_test::harness::peer::{AcceptScript, TcpAcceptor};
 use o3::base::Either;
 use sark_client::protocol::response;
@@ -36,7 +32,7 @@ fn rearms_after_failure() {
             let deadline = client.sleep(Duration::from_secs(3)).expect("wait deadline");
             let wait = Reconnect::new(client.wait_active(), address);
             assert!(matches!(
-                scope.app.block_on(Race::new(deadline, wait)),
+                scope.app.drive(Race::new(deadline, wait)),
                 Ok(Either::Right(Ok(Ok(()))))
             ));
         },
@@ -79,7 +75,7 @@ fn rearms_reserved() {
                         });
                         let result = scope
                             .app
-                            .block_on(Race::new(deadline, requests))
+                            .drive(Race::new(deadline, requests))
                             .expect("drive request tasks");
                         let Either::Right(replies) = result else {
                             panic!("admission wake lost");
@@ -141,7 +137,7 @@ fn ready_survives_cancel() {
             });
             let result = scope
                 .app
-                .block_on(Race::new(deadline, waits))
+                .drive(Race::new(deadline, waits))
                 .expect("drive wait tasks");
             let Either::Right(replies) = result else {
                 panic!("readiness wake lost");
@@ -242,7 +238,7 @@ fn dispatch_survives_cancel() {
                 path
             });
             // Peer polling wakes the outer join, not either parked batch slot.
-            let result = scope.app.block_on(Race::new(deadline, abi::Join::new(peer, requests)))
+            let result = scope.app.drive(Race::new(deadline, Join::new(peer, requests)))
                 .expect("drive request tasks");
             let Either::Right((wire, replies)) = result else {
                 panic!("dispatch wake lost");
@@ -288,12 +284,12 @@ fn dynamic_dispatch_survives_cancel() {
                             let client = scope.handle;
                             let mut held = scope
                                 .app
-                                .block_on(client.stream_get("/held"))
+                                .drive(client.stream_get("/held"))
                                 .expect("drive held request")
                                 .expect("held stream");
                             let head = scope
                                 .app
-                                .block_on(held.next_event())
+                                .drive(&mut held)
                                 .expect("drive held response")
                                 .expect("response head")
                                 .expect("held response");
@@ -302,11 +298,10 @@ fn dynamic_dispatch_survives_cancel() {
                             let waiting = Cell::new(0);
                             let released = Cell::new(false);
                             let canceled = Cell::new(false);
-                            let gate =
-                                Cell::<Option<dope_fiber::context::wake::Waker<'_>>>::new(None);
+                            let gate = Cell::<Option<Waker<'_>>>::new(None);
                             let mut pool = scope
                                 .app
-                                .block_on(batch::Pool::<2>::acquire())
+                                .drive(batch::Pool::<2>::acquire())
                                 .expect("drive task pool")
                                 .expect("request task pool");
                             let waits = batch::Join::from_fn(&mut pool, |index| {
@@ -327,16 +322,16 @@ fn dynamic_dispatch_survives_cancel() {
                             let released = &released;
                             let gate = &gate;
                             let release = dope_fiber::fiber!('_ => async move {
-                                let ready = abi::poll_fn(move |cx| {
+                                let ready = poll_fn(move |cx| {
                                     if waiting.get() == 2 {
                                         Poll::Ready(())
                                     } else {
-                                        gate.set(Some(cx.as_ref().waker()));
+                                        gate.set(Some(cx.waker()));
                                         Poll::Pending
                                     }
                                 });
                                 ready.await;
-                                while let Some(event) = held.next_event().await {
+                                while let Some(event) = (&mut held).await {
                                     event.expect("held response event");
                                 }
                                 // End-of-response detaches the held registration;
@@ -348,10 +343,10 @@ fn dynamic_dispatch_survives_cancel() {
                                 .expect("request deadline");
                             // The live connection fills the attempt source, so
                             // only releasing its reply capacity wakes a waiter.
-                            let requests = abi::Join::new(release, waits);
+                            let requests = Join::new(release, waits);
                             let result = scope
                                 .app
-                                .block_on(Race::new(deadline, requests))
+                                .drive(Race::new(deadline, requests))
                                 .expect("drive request tasks");
                             let Either::Right(((), replies)) = result else {
                                 panic!("dynamic dispatch wake lost");

@@ -5,7 +5,7 @@ pub mod common {
     pub mod h3;
 }
 
-use std::{cell::Cell, convert::Infallible};
+use std::cell::Cell;
 
 use common::h3::{
     apps::{DUPLEX_INITIAL, FAIR_REQUESTS},
@@ -54,12 +54,38 @@ fn dispatches_compressed_fields() {
     use sark_http::field::{self, Entry, Lower, Pseudo, Value};
 
     let method = const { Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET"))) };
-    let scheme = const { Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"https"))) };
-    let path = const { Entry::pseudo(Pseudo::Path, field::literal!(Value::try_bytes(b"/metadata"))) };
-    let host = const { Entry::new(field::literal!(Lower::try_bytes(b"host")), field::literal!(Value::try_bytes(b"x"))) };
-    let ignored = const { Entry::new(field::literal!(Lower::try_bytes(b"x-ignored")), field::literal!(Value::try_bytes(b"discarded value"))) };
-    let name = const { Entry::new(field::literal!(Lower::try_bytes(b"x-name")), field::literal!(Value::try_bytes(b"alice"))) };
-    let length = const { Entry::new(field::literal!(Lower::try_bytes(b"content-length")), field::literal!(Value::try_bytes(b"0"))) };
+    let scheme =
+        const { Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"https"))) };
+    let path = const {
+        Entry::pseudo(
+            Pseudo::Path,
+            field::literal!(Value::try_bytes(b"/metadata")),
+        )
+    };
+    let host = const {
+        Entry::new(
+            field::literal!(Lower::try_bytes(b"host")),
+            field::literal!(Value::try_bytes(b"x")),
+        )
+    };
+    let ignored = const {
+        Entry::new(
+            field::literal!(Lower::try_bytes(b"x-ignored")),
+            field::literal!(Value::try_bytes(b"discarded value")),
+        )
+    };
+    let name = const {
+        Entry::new(
+            field::literal!(Lower::try_bytes(b"x-name")),
+            field::literal!(Value::try_bytes(b"alice")),
+        )
+    };
+    let length = const {
+        Entry::new(
+            field::literal!(Lower::try_bytes(b"content-length")),
+            field::literal!(Value::try_bytes(b"0")),
+        )
+    };
     let fields = [method, scheme, path, host, ignored, name, length];
     let mut request = Spec::new(b"/metadata", b"");
     request.head.method = b"GET";
@@ -81,7 +107,10 @@ fn folds_scalar_until_fin() {
     use sark_http::field::{self, Entry, Lower, Value};
 
     let trailers = [const {
-        Entry::new(field::literal!(Lower::try_bytes(b"x-end")), field::literal!(Value::try_bytes(b"yes")))
+        Entry::new(
+            field::literal!(Lower::try_bytes(b"x-end")),
+            field::literal!(Value::try_bytes(b"yes")),
+        )
     }];
     let mut trailer = Spec::new(b"/decimal", b"7");
     trailer.data.trailers = Some(&trailers);
@@ -102,9 +131,26 @@ fn folds_scalar_until_fin() {
     incomplete.expect.input_finished = false;
     let proof = run(Scenario {
         name: "mixed-scalar-raw-and-task-completion",
-        requests: vec![split, invalid, empty, overflow, trailer, incomplete,
-            Spec::new(b"/body", RAW_INPUT), Spec::new(b"/async/quick", b"")],
-        expected_bodies: vec![Some(b"1237"), Some(b"invalid"), Some(b"empty"), Some(b"overflow"), Some(b"7"), None, Some(RAW_INPUT), Some(b"quick")],
+        requests: vec![
+            split,
+            invalid,
+            empty,
+            overflow,
+            trailer,
+            incomplete,
+            Spec::new(b"/body", RAW_INPUT),
+            Spec::new(b"/async/quick", b""),
+        ],
+        expected_bodies: vec![
+            Some(b"1237"),
+            Some(b"invalid"),
+            Some(b"empty"),
+            Some(b"overflow"),
+            Some(b"7"),
+            None,
+            Some(RAW_INPUT),
+            Some(b"quick"),
+        ],
         task_capacity: 1,
         cancellation: None,
         must_finish_before_last: None,
@@ -112,10 +158,24 @@ fn folds_scalar_until_fin() {
     });
     for slot in 0..5 {
         let (_, stream) = proof.replies.streams[slot].expect("scalar stream");
-        let finished = proof.trace.events.iter().position(|event| matches!(event,
-            life::Event::InputFinished(id) if id.stream() == stream)).expect("actual input FIN");
-        let committed = proof.trace.events.iter().position(|event| matches!(event,
-            life::Event::ResponseCommitted { exchange, .. } if exchange.stream() == stream)).expect("scalar response");
+        let finished = proof
+            .trace
+            .events
+            .iter()
+            .position(|event| {
+                matches!(event,
+            life::Event::InputFinished(id) if id.stream() == stream)
+            })
+            .expect("actual input FIN");
+        let committed = proof
+            .trace
+            .events
+            .iter()
+            .position(|event| {
+                matches!(event,
+            life::Event::ResponseCommitted { exchange, .. } if exchange.stream() == stream)
+            })
+            .expect("scalar response");
         assert!(finished < committed);
         assert!(!proof.trace.events.iter().any(|event| matches!(event,
             life::Event::PreAdmissionReserved { exchange, .. } if exchange.stream() == stream)));
@@ -402,6 +462,21 @@ fn static_response() {
             .iter()
             .all(|event| !matches!(event, Event::ResponseOwnership(_)))
     );
+}
+
+#[test]
+fn direct_stream_fin() {
+    let mut head = Spec::new(b"/direct/stream", b"");
+    head.head.method = b"HEAD";
+    run(Scenario {
+        name: "direct-stream-fin",
+        requests: vec![Spec::new(b"/direct/stream", b""), head],
+        expected_bodies: vec![Some(b"direct"), Some(b"")],
+        task_capacity: 1,
+        cancellation: None,
+        must_finish_before_last: None,
+        linked: 0,
+    });
 }
 
 #[test]
@@ -747,38 +822,68 @@ fn stream_observes_without_retention() {
 }
 
 #[test]
-fn stream_failure_isolated() {
+fn response_failure_isolated() {
     use sark_h3::manifold::server::failure::Quiet;
+    use sark_http::payload::response::status::Code;
 
-    let mut failed = Spec::new(b"/async/stream/fail", b"before-error");
-    failed.expect.error = Some(frame::ErrorCode::Internal);
-    let mut followup = Spec::new(b"/async/quick", b"");
-    followup.dispatch = Dispatch::AfterFailure;
-    let diagnostics = Cell::new(Vec::new());
-    let proof = Scenario {
-        name: "quiet-stream-error",
-        requests: vec![failed, followup],
-        expected_bodies: vec![None, Some(b"quick")],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
-        linked: 0,
+    let length = o3::buffer::write::consume::Error::check(2, 1).unwrap_err();
+    for (path, diagnostic, polls, drops) in [
+        (
+            &b"/async/stream/fail"[..],
+            "Read(\"read-failed\")".to_owned(),
+            4,
+            1,
+        ),
+        (
+            &b"/async/stream/info"[..],
+            format!(
+                "{:?}",
+                sark_h3::conn::Error::Informational(Code::EARLY_HINTS)
+            ),
+            0,
+            1,
+        ),
+        (
+            &b"/async/short"[..],
+            format!(
+                "{:?}",
+                sark_h3::conn::Error::Build(o3::buffer::storage::BuildError::Length(length),)
+            ),
+            0,
+            0,
+        ),
+    ] {
+        let mut failed = Spec::new(path, b"before-error");
+        failed.expect.error = Some(frame::ErrorCode::Internal);
+        let mut followup = Spec::new(b"/async/quick", b"");
+        followup.dispatch = Dispatch::AfterFailure;
+        let diagnostics = Cell::new(Vec::new());
+        let proof = Scenario {
+            name: "quiet-response-error",
+            requests: vec![failed, followup],
+            expected_bodies: vec![None, Some(b"quick")],
+            task_capacity: 1,
+            cancellation: None,
+            must_finish_before_last: None,
+            linked: 0,
+        }
+        .try_run_with(
+            common::h3::sessions::plain,
+            Default::default(),
+            None,
+            Disabled,
+            deadline::Disabled,
+            |cause| diagnostics.push(format!("{cause:?}")),
+            Quiet::new,
+            |outcome| outcome.expect("quiet response failure"),
+        );
+        assert_eq!(diagnostics.take(), [diagnostic]);
+        assert_eq!(proof.stream.heads.get(), 0);
+        assert_eq!(proof.stream.polls.get(), polls);
+        assert_eq!(proof.stream.drops.get(), drops);
+        assert!(!proof.stream.moved.get());
+        assert!(proof.cancel.followup);
     }
-    .try_run_with(
-        common::h3::sessions::plain,
-        Default::default(),
-        None,
-        Disabled,
-        deadline::Disabled,
-        |cause| diagnostics.push(format!("{cause:?}")),
-        Quiet::new,
-        |outcome| outcome.expect("quiet stream failure"),
-    );
-    assert_eq!(diagnostics.take(), ["Read(\"read-failed\")"]);
-    assert_eq!(proof.stream.polls.get(), 4);
-    assert_eq!(proof.stream.drops.get(), 1);
-    assert!(!proof.stream.moved.get());
-    assert!(proof.cancel.followup);
 }
 
 #[test]
@@ -1342,24 +1447,30 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
         observer::{Probe, StoragePlan, config_with_streams},
         proof::{DIALER, LISTENER, Proof, Shared},
     };
-    use dope::core::driver::life::creation::Attempt;
-    use dope::core::driver::life::domain::Teardown;
-    use dope::core::driver::{settings, storage};
-    use dope::core::driver::settings::claim::{Claim, Needs};
-    use dope::core::driver::settings::demands;
-    use dope::core::{control, executor};
-    use dope::core::executor::{Build as _, session};
-    use dope_fiber::task::storage::scope::Brand;
+    use dope::core::{
+        Errno,
+        driver::{
+            route::{KeyTag, Tag},
+            settings::{
+                self,
+                claim::{Claim, Needs},
+                demands,
+            },
+        },
+        io::{Reclaimed, datagram::payload::Len, event::batch::Flow},
+    };
     use dope_quic::{
         config,
-        conn::{life::tls::clients::Authority, stream::access::bindings},
-        runtime::{
-            embedded::{self, client, link::Link, plan},
-            routing,
-        },
+        conn::life::tls::clients::Authority,
+        proto::cid,
+        runtime::endpoint::{self, client},
+    };
+    use dope_test::{
+        harness::{GUARD, peer::udp::Socket},
+        reclaim,
     };
     use sark_core::life::{Event, audit::Capability, mode::Observed};
-    use sark_h3::manifold::{Phase, server::startup::embedded::Embedded};
+    use sark_h3::manifold::server::{self, startup};
     use sark_http::payload::compress::dynamic::hash;
 
     for (path, status, expected_body, expected_error, stop_before_fin) in [
@@ -1375,45 +1486,48 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
         (b"/guarded", b"401", Some(&b"denied"[..]), None, true),
         (b"/missing", b"404", Some(&b""[..]), None, true),
     ] {
-        let client_addr = SocketAddr::from(([127, 0, 0, 1], 4000));
-        let server_addr = SocketAddr::from(([127, 0, 0, 1], 443));
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
         let identity = config::raw::Identity::from_seed(&[0x71; 32]).expect("identity");
         let mut client_tls =
             config::raw::Identity::client(identity.public_key()).expect("client TLS");
         let mut tls = identity.server().expect("server TLS");
         tls.alpn_protocols = vec![b"h3".to_vec()];
         client_tls.alpn_protocols = vec![b"h3".to_vec()];
-        let auth = Authority::try_new(client_tls, server_addr.ip().into()).expect("authority");
-        let plan = plan::Plan::try_new(embedded::Config {
-            max_connections: 1,
+        let auth = Authority::try_new(client_tls, bind.ip().into()).expect("authority");
+        let endpoint = endpoint::config::Config {
+            max_conns: 1,
             outgoing_capacity: 8,
             outgoing_bytes_capacity: 16_384,
-            link_capacity: 2,
-            max_flight_resident_bytes: 4096,
-        })
-        .expect("embedded plan");
-        let client = client::Plan::<DIALER>::new(plan);
+            packet_buffer_slots: 8,
+            packet_buffer_bytes: 2048,
+            cid_rotation: cid::Rotation::disabled(),
+            opening_lifetime: None,
+        };
+        let options = config_with_streams(2, None).expect("stream limits");
+        let params = options.params().clone();
+        let client = client::Plan::<DIALER>::new(bind, endpoint).expect("client plan");
         let mut config = Config {
             max_request_body_bytes: usize::from(expected_error.is_none()),
             ..Config::default()
         };
         config.protocol.streams.capacity = 1;
-        let server = Embedded::<LISTENER>::try_new(
-            tls,
-            config_with_streams(2, None).expect("server streams"),
-            plan,
-            config,
-        )
-        .expect("server plan");
-        let forward = plan.link::<19, DIALER, LISTENER>(client_addr, server_addr);
-        let reverse = plan.link::<20, LISTENER, DIALER>(server_addr, client_addr);
-        let config = Needs::from_tree(&(&client, &server, &forward, &reverse))
+        let server = startup::Plan::<LISTENER>::try_new(bind, tls, options, endpoint, config)
+            .expect("server plan");
+        let forward = Socket::bind(bind).expect("forward socket");
+        forward.nonblock(true);
+        let reverse = Socket::bind(bind).expect("reverse socket");
+        reverse.nonblock(true);
+        let relay_address = forward.local_addr().expect("forward address");
+        let config = Needs::from_tree(&(client.as_ref(), &server))
             .expect("claims")
             .include(
                 Claim::new(settings::Routes::EMPTY).schedule(demands::Schedule::fixed::<1, 1>()),
             )
             .expect("task claims")
-            .apply_to(settings::Config::default())
+            .apply_to(endpoint::config::Config::driver(settings::Datagram::new(
+                settings::Buffers::try_from(128_u32).expect("receive buffers"),
+                Len::try_from(2048).expect("packet size"),
+            )))
             .expect("driver config");
         let mut rejected = Spec::new(path, b"x");
         rejected.data.split = Some(0);
@@ -1438,145 +1552,103 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
             errors: Rc::clone(&proof.failures),
             stream: Rc::clone(&proof.read().expect("proof").stream),
         };
-        let delivered = Cell::new(false);
-        let mut create = Attempt::new();
-        let generation = ().try_build(&mut create, config)
-            .unwrap_or_else(|error| panic!("driver: {:?}", error.kind()));
-        let arenas = storage::Scope::new((
-            forward.try_arena().expect("forward arena"), reverse.try_arena().expect("reverse arena"),
-        ));
-        let mut teardown = Teardown::default();
-        let mut retirements = dope_test::reclaim::Events::default();
-        executor::scope(
-            generation, &mut teardown, arenas,
-            dope_test::scope::Run::new::<
-                storage::Scope<(
-                    o3::buffer::storage::provided::Arena<
-                        dope_quic::runtime::mux::output::Flight,
-                        embedded::link::Plan<19, DIALER, LISTENER>,
-                    >,
-                    o3::buffer::storage::provided::Arena<
-                        dope_quic::runtime::mux::output::Flight,
-                        embedded::link::Plan<20, LISTENER, DIALER>,
-                    >,
-                )>,
-                (),
-                (),
-                dope_test::reclaim::Events,
-            >(|store, mut session| {
-                let state = storage::Direct::build(storage);
-                Brand::with(|brand| {
-                    let (forward, reverse) = *store.pinned().get_ref();
+        let routes = [
+            <KeyTag<LISTENER> as Tag>::ROUTE,
+            <KeyTag<DIALER> as Tag>::ROUTE,
+        ];
+        let mut retirements = reclaim::Reports::new(config, routes);
+        dope_test::run_with(
+            config,
+            storage,
+            (),
+            &mut retirements,
+            |(), storage, core| {
+                sark_fiber::o3::base::cell::region::Token::scope(|token| {
                     let runtime = {
-                        let mut driver = session.driver();
+                        let driver = core.driver();
                         let seed = hash::Seed::new(driver.driver_ref().random_seed());
                         let observer = Observed::new(Probe(
-                            Rc::clone(&proof), |cause: &dyn std::fmt::Debug| panic!("H3: {cause:?}"),
+                            Rc::clone(&proof),
+                            |cause: &dyn std::fmt::Debug| panic!("H3: {cause:?}"),
                         ));
-                        let binding = server.quic.binding(driver.driver_ref());
+                        let startup::Plan { endpoint, config } = server;
+                        let binding = endpoint.binding(driver.driver_ref());
+                        let socket = endpoint
+                            .prepare::<server::Handler<'_, _, _>>(driver)
+                            .expect("server socket");
                         let router = SrvApp::try_h3::<LISTENER>(
-                            brand, &state, sark_fiber::Config::new(1), binding,
-                        ).expect("server application");
-                        let handler = sark_h3::manifold::server::Handler::<
-                            _, _, _, _, dope_quic::runtime::mux::handler::hook::wire::packet::Off,
-                        >::new(
-                            router, server.config, observer, Disabled, deadline::Disabled, seed.clone(),
+                            token,
+                            storage.pinned().get_ref(),
+                            sark_fiber::Config::new(1),
+                            binding,
+                        )
+                        .expect("server application");
+                        let handler = server::Handler::new(
+                            router,
+                            config,
+                            observer,
+                            Disabled,
+                            deadline::Disabled,
+                            seed.clone(),
                         );
-                        let server = server.quic.bind_app(
-                            handler, sark_h3::manifold::server::Tasks::new(), &mut driver,
-                        ).expect("server bind");
-                        let client = client.bind(Client::new(seed, Rc::clone(&proof)), &mut driver)
+                        let server = endpoint::Endpoint::new(
+                            socket,
+                            handler,
+                            endpoint::Run::new(server::Tasks::new()),
+                        );
+                        let client = client
+                            .bind(Client::new(seed, Rc::clone(&proof)), driver)
                             .expect("client bind");
-                        let forward = Link::try_new(forward, &mut driver).expect("forward bind");
-                        let reverse = Link::try_new(reverse, &mut driver).expect("reverse bind");
-                        let mut auth = Some(auth);
-                        let mut phase = 0;
-                        let proof = Rc::clone(&proof);
-                        let delivered = &delivered;
-                        Native { client, server, forward, reverse,
-                            run: move |mut client, mut server, mut forward, mut reverse, now| {
-                                if let Some(auth) = auth.take() {
-                                    client.connect(now, server_addr, &auth,
-                                        config_with_streams(2, None).expect("client streams"), routing::Plain)
-                                        .expect("connect");
-                                }
-                                assert!(client.relay(&mut server, &mut forward, now).is_ok(), "forward relay");
-                                // Deliver STOP after late DATA; FIN cases also wait for server EOF.
-                                if phase == 0 || phase == 3 || (phase == 2 && stop_before_fin) {
-                                    assert!(server.relay(&mut client, &mut reverse, now).is_ok(), "reverse relay");
-                                }
-                                let request = proof.read().expect("proof").replies.streams[0];
-                                let Some((_, stream)) = request else { return control::Flow::More; };
-                                if phase == 0 { phase = 1; return control::Flow::More; }
-                                let client_id = client.sole().expect("same client connection");
-                                let server_id = server.sole().expect("same server connection");
-                                if phase == 1 && proof.read().expect("proof").trace.events.iter().any(
-                                    |event| matches!(event, Event::ExchangeRetired(exchange) if exchange.stream() == stream),
-                                ) {
-                                    server.with(now, server_id, |mut selected| {
-                                        let (_, state, quic) = selected.split();
-                                        assert!(matches!(state.phase(quic, stream).expect("request phase"), Phase::Missing), "retired response retained its request slot");
-                                        let recv = quic.streams().view().resolve_recv(stream).expect("receive identity");
-                                        assert!(!quic.streams().view().is_recv_eof(recv), "request FIN was not sent");
-                                    }).expect("server scope");
-                                    client.with(now, client_id, |mut selected| {
-                                        let (_, link, quic) = selected.split();
-                                        let send = quic.streams().view().resolve_send(stream).expect("send identity");
-                                        assert!(quic.streams().view().stopped(send).is_none());
-                                        let (id, data) = proof.write().expect("proof").tail(0)
-                                            .expect("tail").expect("unsent tail");
-                                        link.h3.send().data(id, data.bytes, data.body_boundary()).expect("late DATA");
-                                        link.h3.egress().settle_scope(quic).expect("late DATA queue");
-                                    }).expect("client scope");
-                                    phase = 2;
-                                } else if phase == 2 {
-                                    let eof = server.with(now, server_id, |mut selected| {
-                                        let (_, state, quic) = selected.split();
-                                        assert!(!quic.view().lifecycle().is_closing(), "late DATA closed the connection");
-                                        let recv = quic.streams().view().resolve_recv(stream).expect("receive identity");
-                                        if !quic.streams().view().is_recv_eof(recv) { return false; }
-                                        assert!(matches!(state.phase(quic, stream).expect("request phase"), Phase::Missing));
-                                        if let Some(handle) = quic.streams().resident().handle(stream) {
-                                            assert!(matches!(quic.streams().binding().try_release(handle), Ok(bindings::Release::Vacant)));
-                                        }
-                                        true
-                                    }).expect("server scope");
-                                    if eof {
-                                        delivered.set(true);
-                                        client.with(now, client_id, |mut selected| {
-                                            let (_, link, quic) = selected.split();
-                                            link.try_send(&proof, quic, Dispatch::AfterFailure).expect("capacity reused");
-                                        }).expect("followup scope");
-                                        phase = 3;
-                                    }
-                                }
-                                control::Flow::More
-                            },
+                        Native {
+                            client_address: client.local_addr(),
+                            server_address: server.local_addr(),
+                            client,
+                            server,
+                            forward,
+                            reverse,
+                            relay_address,
+                            connect: Some((auth, params)),
+                            proof: Rc::clone(&proof),
+                            phase: 0,
+                            stop_before_fin,
+                            delivered: false,
                         }
                     };
-                    let completed = match session.admit(None) {
-                        Ok(session) => session.with_app(runtime, |mut app| {
-                            proof.failures.try_wait(&mut app)
-                        }),
-                        Err(failed) => failed.complete(),
-                    };
-                    let mut finish = session::Completion::new();
-                    let result: dope::core::topology::lending::Result<'_, Infallible, _> =
-                        completed.finish(&mut finish);
-                    match result {
-                        Ok(Ok(_)) => assert!(delivered.get(), "late DATA and input termination actually consumed"),
-                        Ok(Err(error)) => panic!("execution: {error:?}"),
-                        Err(error) => panic!("teardown: {error:?}"),
-                    }
+                    core.with_quiesce(runtime, GUARD, |app| {
+                        let result = proof.failures.try_wait(app);
+                        assert!(
+                            app.inspect().get_ref().delivered,
+                            "late DATA queued before STOP and input termination consumed",
+                        );
+                        result
+                    })
+                    .expect("session retirement")
+                    .expect("native application");
                 });
-            }),
-            &mut retirements,
-        ).as_ref().map_err(|error| error.cause()).expect("driver retirement");
-        assert!(
-            retirements.0.is_empty(),
-            "unexpected retirement: {:?}",
-            retirements.0
+            },
         );
+        let events = retirements.events().expect("native reclaim");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| !matches!(event,
+                    Reclaimed::RecvRoute { target, result: Ok(_), flow: Flow::More }
+                        if routes.contains(&target.route())
+                ))
+                .count(),
+            routes.len(),
+            "unexpected native retirement: {events:?}",
+        );
+        for route in routes {
+            assert_eq!(
+                events.iter().filter(|event| matches!(event,
+                    Reclaimed::RecvRoute { target, result: Err(Errno::CANCELED), flow: Flow::Last }
+                        if target.route() == route
+                )).count(),
+                1,
+                "one terminal native receive per endpoint",
+            );
+        }
         let proof = Rc::into_inner(proof)
             .expect("released fixture")
             .into_inner();
@@ -1625,7 +1697,7 @@ mod ingress_held_resume {
     //! and lifecycle accounting for split and consecutive DATA frames; they do not
     //! establish a full receive-credit ring at DATA resume.
 
-    use std::{ num::NonZero};
+    use std::num::NonZero;
 
     use super::{Boundary, Disabled, Scenario, Spec, common, deadline, options};
 

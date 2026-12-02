@@ -16,14 +16,13 @@ use common::h2::{
     server::{CONFIG, Request, Server},
 };
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
+use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::{schedule, storage};
-use dope::manifold::network::listener::handler::Application;
-use dope::manifold::timing;
-use dope::manifold::network::wire;
 use dope::core::executor;
 use dope::core::executor::session;
-use dope::core::driver::settings::claim::Needs;
-use dope_test::scope::Run;
+use dope::manifold::network::listener::handler::Application;
+use dope::manifold::network::wire;
+use dope::manifold::timing;
 use dope_fiber::task::storage::scope::Brand;
 use dope_test::{alloc::Tracker, harness::server::Pair, reclaim::Reports};
 use sark_core::{life::mode::Observed, manifold::stream::Boundary};
@@ -42,67 +41,123 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn construction_keeps_allocation_owner() {
     for (remaining, expected) in [(2, "Book(Exhausted)"), (1, "Tasks(Exhausted)")] {
-        Pair::bind().expect("listener").run(
-            |context, listener| {
-                let server = Server::new(CONFIG, 1, State::default());
-                let plan = server.try_plan(listener.local_addr()).expect("plan").with_bound(listener);
-                let layout = Needs::from_tree(&plan)
-                    .and_then(|needs| needs.exact::<timing::Throughput>()).expect("resources");
-                let events = Cell::new(Vec::new());
-                let mut causes = Vec::new();
-                let mut done = session::Completion::new();
-                let mut attempt = dope::core::driver::life::creation::Attempt::new();
-                let generation = executor::Build::try_build(context, &mut attempt, layout);
-                generation.as_ref().map_err(|cause| cause.kind()).expect("driver creation");
-                let generation = generation.ok().expect("checked driver creation");
-                let mut teardown = dope::core::driver::life::domain::Teardown::default();
-                {
-                    let result = executor::enter(
-                    generation, &mut teardown, (),
-                    Run::new(|_, mut session| {
-                    Brand::with(|brand| {
-                                            {
-                                                let watch = dope::manifold::network::listener::Watch::new();
-                                                let hash = dope::runtime::random::HashState::new(&session.driver(),
-                                                    dope::manifold::network::listener::Domain::for_listener(0));
-                                                let prepared = plan.tasks(1).observe(Log(&events, |cause: &dyn fmt::Debug| {
+        Pair::bind()
+            .expect("listener")
+            .run(
+                |context, listener| {
+                    let server = Server::new(CONFIG, 1, State::default());
+                    let plan = server
+                        .try_plan(listener.local_addr())
+                        .expect("plan")
+                        .with_bound(listener);
+                    let layout = Needs::from_tree(&plan)
+                        .and_then(|needs| needs.exact::<timing::Throughput>())
+                        .expect("resources");
+                    let events = Cell::new(Vec::new());
+                    let mut causes = Vec::new();
+                    let mut done = session::Completion::new();
+                    let mut attempt = dope::core::driver::life::creation::Attempt::new();
+                    let generation = executor::Build::try_build(context, &mut attempt, layout);
+                    generation
+                        .as_ref()
+                        .map_err(|cause| cause.kind())
+                        .expect("driver creation");
+                    let generation = generation.ok().expect("checked driver creation");
+                    let mut teardown = dope::core::driver::life::domain::Teardown::default();
+                    {
+                        let result = generation.run(
+                            &mut teardown,
+                            (),
+                            (),
+                            |(), _, session| {
+                                Brand::with(|brand| {
+                                    {
+                                        let watch = dope::manifold::network::listener::Watch::new();
+                                        let hash = dope::runtime::random::HashState::new(
+                                            &session.driver(),
+                                            dope::manifold::network::listener::Domain::for_listener(
+                                                0,
+                                            ),
+                                        );
+                                        let prepared = plan
+                                            .tasks(1)
+                                            .observe(Log(&events, |cause: &dyn fmt::Debug| {
                                                 causes.push(format!("{cause:?}"));
-                                            })).prepare_in(wire::domain::Local::new(wire::Identity), hash, &mut session.driver()).expect("H2 storage");
-                                                let prepared = prepared.try_configure(timers::Disabled, sark_h2::server::task::service::Native::new()).expect("H2 protocol and retention");
-                                                let factory = H2TaskApp::try_h2::<wire::Identity, KeyTag<0>>(
-                                                brand, &server.state, sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
-                                                let listener = prepared.build(factory, &watch, &mut session.driver()).expect("H2 listener");
-                                            
-                                                    let seed = session.driver().driver_ref().random_seed().map(|words| words);
-                                                    session.with_quiesce(
-                                                        &mut done, listener, Duration::from_secs(2),
-                                                        |mut app| {
-                                                            let (_, allocations) = {
-                                                                let listener = app.inspect();
-                                                                // SAFETY: the installed listener structurally pins its application.
-                                                                let handler = unsafe { listener.map_unchecked(|listener| listener.handler()) };
-                                                                Tracker::count(|| Application::<KeyTag<0>>::connection(handler, &seed)
-                                                                    .map(drop).expect("connection"))
-                                                            };
-                                                            Tracker::fail_after(allocations - remaining, || app.run().map(|_| ()))
-                                                        },
-                                                    ).expect("runtime").expect("drive");
-                                                
-                                            };
-                                        })
-                }),
-                    |_| {},
-                );
-                    result.as_ref().map_err(|error| error.cause()).expect("retirement");
-                };
-                assert_eq!(causes, [expected]);
-                Ok::<_, Infallible>(())
-            },
-            |address| {
-                let mut socket = Peer::try_open(address, Duration::from_secs(3)).expect("peer");
-                assert_eq!(socket.read(&mut [0]).expect("rejected connection"), 0);
-            },
-        ).expect("pair");
+                                            }))
+                                            .prepare_in(wire::Identity, hash, &mut session.driver())
+                                            .expect("H2 storage");
+                                        let prepared = prepared
+                                            .try_configure(
+                                                timers::Disabled,
+                                                sark_h2::server::task::service::Native::new(),
+                                            )
+                                            .expect("H2 protocol and retention");
+                                        let factory =
+                                            H2TaskApp::try_h2::<wire::Identity, KeyTag<0>>(
+                                                brand,
+                                                &server.state,
+                                                sark_fiber::Config::new(1),
+                                                prepared.binding(session.driver().driver_ref()),
+                                            )
+                                            .expect("H2 application");
+                                        let listener = prepared
+                                            .build(factory, &watch, &mut session.driver())
+                                            .expect("H2 listener");
+
+                                        let seed = session
+                                            .driver()
+                                            .driver_ref()
+                                            .random_seed()
+                                            .map(|words| words);
+                                        session
+                                            .with_quiesce(
+                                                &mut done,
+                                                listener,
+                                                Duration::from_secs(2),
+                                                |mut app| {
+                                                    let (_, allocations) = {
+                                                        let listener = app.inspect();
+                                                        // SAFETY: the installed listener structurally pins its application.
+                                                        let handler = unsafe {
+                                                            listener.map_unchecked(|listener| {
+                                                                listener.handler()
+                                                            })
+                                                        };
+                                                        Tracker::count(|| {
+                                                            Application::<KeyTag<0>>::connection(
+                                                                handler, &seed,
+                                                            )
+                                                            .map(drop)
+                                                            .expect("connection")
+                                                        })
+                                                    };
+                                                    Tracker::fail_after(
+                                                        allocations - remaining,
+                                                        || app.run().map(|_| ()),
+                                                    )
+                                                },
+                                            )
+                                            .expect("runtime")
+                                            .expect("drive");
+                                    };
+                                })
+                            },
+                            &mut (),
+                        );
+                        result
+                            .as_ref()
+                            .map_err(|error| error.cause())
+                            .expect("retirement");
+                    };
+                    assert_eq!(causes, [expected]);
+                    Ok::<_, Infallible>(())
+                },
+                |address| {
+                    let mut socket = Peer::try_open(address, Duration::from_secs(3)).expect("peer");
+                    assert_eq!(socket.read(&mut [0]).expect("rejected connection"), 0);
+                },
+            )
+            .expect("pair");
     }
 }
 
@@ -140,47 +195,81 @@ fn stream_failure_isolated() {
                 let mut done = session::Completion::new();
                 let mut attempt = dope::core::driver::life::creation::Attempt::new();
                 let generation = executor::Build::try_build(context, &mut attempt, layout);
-                generation.as_ref().map_err(|cause| cause.kind()).expect("driver creation");
+                generation
+                    .as_ref()
+                    .map_err(|cause| cause.kind())
+                    .expect("driver creation");
                 let generation = generation.ok().expect("checked driver creation");
                 let mut teardown = dope::core::driver::life::domain::Teardown::default();
                 {
-                    let result = executor::enter(
-                    generation, &mut teardown, (),
-                    Run::new(|_, mut session| {
-                    Brand::with(|brand| {
-                        {
-                            let watch = dope::manifold::network::listener::Watch::new();
-                            let hash = dope::runtime::random::HashState::new(&session.driver(),
-                                dope::manifold::network::listener::Domain::for_listener(0));
-                            let prepared = plan.tasks(2)
-                            .report(
-                                |failure: Report<'_, '_, '_, wire::Identity, KeyTag<0>, Infallible, sark_h2::server::task::Build>| {
-                                    let Report::Response { id, stream, cause } = failure
-                                    else {
-                                        panic!("unexpected failure")
-                                    };
-                                    assert_eq!(id.index().get(), 0);
-                                    assert_eq!(stream.id(), Id::FIRST_CLIENT);
-                                    diagnostics.push(format!("{cause:?}"));
-                                },
-                            )
-                            .prepare_in(wire::domain::Local::new(
-                                    wire::Identity,
-                                ), hash, &mut session.driver()).expect("H2 storage");
-                            let prepared = prepared.try_configure(timers::Disabled, sark_h2::server::task::service::Native::new()).expect("H2 protocol and retention");
-                            let router = StreamFailureDispatch::try_h2::<wire::Identity, KeyTag<0>>(
-                            brand, &state, sark_fiber::Config::new(2), prepared.binding(session.driver().driver_ref())).expect("H2 application");
-                            let listener = prepared.build(router, &watch, &mut session.driver()).expect("H2 listener");
-                        
-                                    session.with_quiesce(&mut done, listener, Duration::from_secs(2), |app| app.run().map(|_| ()))
+                    let result = generation.run(
+                        &mut teardown,
+                        (),
+                        (),
+                        |(), _, session| {
+                            Brand::with(|brand| {
+                                {
+                                    let watch = dope::manifold::network::listener::Watch::new();
+                                    let hash = dope::runtime::random::HashState::new(
+                                        &session.driver(),
+                                        dope::manifold::network::listener::Domain::for_listener(0),
+                                    );
+                                    let prepared = plan
+                                        .tasks(2)
+                                        .report(
+                                            |failure: Report<
+                                                '_,
+                                                '_,
+                                                '_,
+                                                wire::Identity,
+                                                KeyTag<0>,
+                                                Infallible,
+                                                sark_h2::server::task::Build,
+                                            >| {
+                                                let Report::Response { id, stream, cause } =
+                                                    failure
+                                                else {
+                                                    panic!("unexpected failure")
+                                                };
+                                                assert_eq!(id.index().get(), 0);
+                                                assert_eq!(stream.id(), Id::FIRST_CLIENT);
+                                                diagnostics.push(format!("{cause:?}"));
+                                            },
+                                        )
+                                        .prepare_in(wire::Identity, hash, &mut session.driver())
+                                        .expect("H2 storage");
+                                    let prepared = prepared
+                                        .try_configure(
+                                            timers::Disabled,
+                                            sark_h2::server::task::service::Native::new(),
+                                        )
+                                        .expect("H2 protocol and retention");
+                                    let router =
+                                        StreamFailureDispatch::try_h2::<wire::Identity, KeyTag<0>>(
+                                            brand,
+                                            &state,
+                                            sark_fiber::Config::new(2),
+                                            prepared.binding(session.driver().driver_ref()),
+                                        )
+                                        .expect("H2 application");
+                                    let listener = prepared
+                                        .build(router, &watch, &mut session.driver())
+                                        .expect("H2 listener");
+
+                                    session
+                                        .with_quiesce(
+                                            &mut done,
+                                            listener,
+                                            Duration::from_secs(2),
+                                            |app| app.run().map(|_| ()),
+                                        )
                                         .expect("runtime")
                                         .expect("drive")
-                                
-                        };
-                    })
-                }),
-                    |event| reports.push(event),
-                );
+                                };
+                            })
+                        },
+                        &mut reports,
+                    );
                     result
                         .as_ref()
                         .map_err(|error| error.cause())
@@ -219,7 +308,7 @@ fn stream_failure_isolated() {
                     client.ingress().ingest(&input[..read]).expect("ingress");
                     while let Some(event) = client.ingress().poll_event() {
                         match event {
-                            Event::Headers {
+                            Event::Head {
                                 stream_id,
                                 head,
                                 boundary,
@@ -247,7 +336,9 @@ fn stream_failure_isolated() {
                                     .iter()
                                     .position(|id| *id == stream_id)
                                     .expect("stream");
-                                data.for_each(|part| bodies[slot].extend_from_slice(part));
+                                for part in data.chunks() {
+                                    bodies[slot].extend_from_slice(part);
+                                }
                                 if boundary == Boundary::End {
                                     assert_eq!(slot, 1, "failed stream cannot end successfully");
                                     done[slot] = true;
@@ -301,7 +392,10 @@ fn response_header_cause_once() {
     use common::h2::{facts::GuardProbe, server::CONNECT, tls::Rpc};
     use sark_core::life::audit;
     use sark_grpc::server::{Bank, config::Limits, mode};
-    use sark_h2::{frame, server::{runtime::app::Failure, task}};
+    use sark_h2::{
+        frame,
+        server::{runtime::app::Failure, task},
+    };
 
     for mixed in [false, true] {
         Pair::bind().expect("listener").run(
@@ -328,11 +422,11 @@ fn response_header_cause_once() {
                 let generation = generation.ok().expect("checked driver creation");
                 let mut teardown = dope::core::driver::life::domain::Teardown::default();
                 {
-                    let result = executor::enter(
-                    generation, &mut teardown, storage,
-                    Run::new(|storage, mut session| {
+                    let result = generation.run(
+                    &mut teardown, storage, (),
+                    |(), storage, session| {
                     Brand::with(|brand| {
-                                            let wire = wire::domain::Local::new(wire::Identity);
+                                            let wire = wire::Identity;
                                             if mixed {
                                                 let bank = storage.pinned().get_ref();
                                                 {
@@ -351,7 +445,7 @@ fn response_header_cause_once() {
                                                         diagnostics.push(format!("{cause:?}"));
                                                     },
                                                 ).prepare_in(wire, hash, &mut session.driver()).expect("prepare");
-                                                
+
                                                                            let prepared = prepared.try_configure(task::timers::Disabled, mode::Direct.build(Rpc, bank))
                                                                                .expect("H2 protocol and retention");
                                                                            let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<0>>(
@@ -359,7 +453,7 @@ fn response_header_cause_once() {
                                                     let listener = prepared.build(router, &watch, &mut session.driver()).expect("mixed listener");
                                                     session.with_quiesce(&mut done, listener, Duration::from_secs(2), |app| app.run().map(|_| ()))
                                                         .expect("runtime").expect("drive");
-                                                
+
                                                 };
                                             } else {
                                                 {
@@ -376,15 +470,15 @@ fn response_header_cause_once() {
                                                     let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<0>>(
                                                 brand, &server.state, sark_fiber::Config::new(2), prepared.binding(session.driver().driver_ref())).expect("H2 application");
                                                     let listener = prepared.build(router, &watch, &mut session.driver()).expect("H2 listener");
-                                                
+
                                                     session.with_quiesce(&mut done, listener, Duration::from_secs(2), |app| app.run().map(|_| ()))
                                                         .expect("runtime").expect("drive");
-                                                
+
                                                 };
                                             }
                                         })
-                }),
-                    |event| reports.push(event),
+                },
+                    &mut reports,
                 );
                     result.as_ref().map_err(|error| error.cause()).expect("retirement");
                 };

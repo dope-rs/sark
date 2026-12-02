@@ -1,7 +1,6 @@
 use std::{net::SocketAddr, time::Duration};
 
 use dope::core::{driver::route::Identity, io::Report};
-use dope_fiber::BlockOn as _;
 use sark_client::protocol::response::Event;
 use sark_client::{Stream, config::report};
 use sark_http::method::Method;
@@ -53,17 +52,17 @@ pub fn try_run<R>(
                     let result = (|| {
                         let mut head = app
                             .app
-                            .block_on(client.stream_with(Method::HEAD, "/head", &[], &[]))
+                            .drive(client.stream_with(Method::HEAD, "/head", &[], &[]))
                             .map_err(Exchange::Drive)?
                             .map_err(|error| Exchange::Response(error.widen()))?;
                         let mut get = app
                             .app
-                            .block_on(client.stream_get("/get"))
+                            .drive(client.stream_get("/get"))
                             .map_err(Exchange::Drive)?
                             .map_err(|error| Exchange::Response(error.widen()))?;
                         Ok((
-                            try_capture(&mut app.app, &mut head)?,
-                            try_capture(&mut app.app, &mut get)?,
+                            try_capture(app.app, &mut head)?,
+                            try_capture(app.app, &mut get)?,
                         ))
                     })();
                     Ok(check(result))
@@ -77,22 +76,22 @@ pub fn try_run<R>(
             .map_err(Error::DynamicPlan)?
             .enter(
                 (),
-                |mut app| {
+                |app| {
                     let client = app.handle;
                     let result = (|| {
                         let mut head = app
                             .app
-                            .block_on(client.stream_with(Method::HEAD, "/head", &[], &[]))
+                            .drive(client.stream_with(Method::HEAD, "/head", &[], &[]))
                             .map_err(Exchange::Drive)?
                             .map_err(Exchange::Response)?;
                         let mut get = app
                             .app
-                            .block_on(client.stream_get("/get"))
+                            .drive(client.stream_get("/get"))
                             .map_err(Exchange::Drive)?
                             .map_err(Exchange::Response)?;
                         Ok((
-                            try_capture(&mut app.app, &mut head)?,
-                            try_capture(&mut app.app, &mut get)?,
+                            try_capture(app.app, &mut head)?,
+                            try_capture(app.app, &mut get)?,
                         ))
                     })();
                     Ok(check(result))
@@ -105,19 +104,22 @@ pub fn try_run<R>(
     }
 }
 
-fn try_capture<'app, 'd: 'app, R, B: ?Sized, ID: Identity, E: 'app>(
-    runtime: &mut R,
+fn try_capture<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app>(
+    runtime: &mut dope::core::executor::session::App<
+        '_,
+        '_,
+        'd,
+        impl dope::core::executor::raw::App<'d>,
+        impl dope::core::io::Report,
+        impl dope::core::executor::Startup,
+    >,
     stream: &mut Stream<'app, 'd, B, ID, E>,
 ) -> Result<Capture, Exchange<'d>>
 where
-    R: dope_fiber::BlockOn<'d>,
     report::Never: report::Policy<E, Detail<'app> = std::convert::Infallible>,
 {
     let mut capture = Capture::default();
-    while let Some(event) = runtime
-        .block_on(stream.next_event())
-        .map_err(Exchange::Drive)?
-    {
+    while let Some(event) = runtime.drive(&mut *stream).map_err(Exchange::Drive)? {
         match event.map_err(|error| Exchange::Response(error.widen()))? {
             Event::Informational(head) => {
                 capture.informational += 1;
