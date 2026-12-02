@@ -19,19 +19,14 @@ use common::{
     server::{self, Plan},
     stacks::{self, Count, Probe, Step},
 };
+use dope::core::executor::Build as _;
+use dope::core::executor::task::storage::scope::Brand;
 use dope::core::io::socket::Listener;
-use dope::manifold::network::{wire, listener as native};
-use dope::manifold::network::wire::domain;
-use dope::core::executor;
-use dope::core::executor::{Build as _, session};
-use dope::runtime::random::HashState;
-use dope::core::driver::life::creation::Attempt;
-use dope::core::driver::life::domain::Teardown;
+use dope::manifold::network::{listener as native, wire};
 use dope::manifold::timing::interval::Interval;
-use dope_fiber::task::storage::scope::Brand;
+use dope::runtime::random::HashState;
 use dope_test::{
     fibers,
-    scope::Run,
     harness::{peer::Peer as TcpPeer, server::Pair, signals::LocalGate},
 };
 use o3::base::time::Positive;
@@ -52,63 +47,84 @@ fn retires_body() {
     let balance = Cell::new(None);
     let ready = LocalGate::new();
     let closed = LocalGate::new();
-    let mut done = session::Completion::new();
-    let mut attempt = Attempt::new();
-    let generation = ().try_build(&mut attempt, layout).expect("driver creation");
-    let mut teardown = Teardown::default();
-    let result = executor::enter(
-        generation, &mut teardown, (),
-        Run::new(|_, mut session| {
-            let (install, deadline) = plan.into_install(domain::Local::new(wire::Identity));
+    let generation = match ().try_build(layout) {
+        Ok(generation) => generation,
+        Err(cause) => Err(cause.kind()).expect("driver creation"),
+    };
+    let result = generation.run(
+        (),
+        (),
+        |(), _, session| {
+            let (install, deadline) = plan.into_install(wire::Identity);
             let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
-            let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
+            let prepared = install
+                .prepare(hash, &mut session.driver())
+                .expect("listener preparation");
             let binding = prepared.binding(session.driver().driver_ref());
-            let router = KeepAliveDispatch::try_with_observer(
-                &(), sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                Reservation::new(Log(&events, &audits), ready.handle(), closed.handle(), &balance),
-                binding, deadline, &clock,
-            ).expect("observed app");
+            let router = KeepAliveDispatch::try_new(
+                &(),
+                sark_fiber::Config::new(server::MAX_CONNECTIONS),
+                sark_core::life::mode::Observed::new(Reservation::new(
+                    Log(&events, &audits),
+                    ready.handle(),
+                    closed.handle(),
+                    &balance,
+                )),
+                binding,
+                deadline,
+                &clock,
+            )
+            .expect("observed app");
             let watch = native::Watch::new();
-            let listener = prepared.build(router, &watch, &mut session.driver()).expect("listener build");
-            let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
+            let listener = prepared
+                .build(router, &watch, &mut session.driver())
+                .expect("listener build");
+            let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(
+                &mut session.driver(),
+            )
+            .expect("Date interval");
             let root = sark_h1::server::run::Root::new(listener, &clock, date);
-            session.with_quiesce(&mut done, root, Duration::from_secs(3), |mut app| {
-                                let mut socket = TcpStream::connect(address).expect("connect");
-                                socket
-                                    .set_read_timeout(Some(Duration::from_secs(3)))
-                                    .expect("timeout");
-                                socket.write_all(&PENDING.concat()).expect("first chunk");
-                                assert_eq!(
-                                    fibers::TEST
-                                        .try_wait(&mut app, &ready.handle(), 1)
-                                        .expect("body admission"),
-                                    fibers::Wait::Reached
-                                );
-                                let recorded = events.take();
-                                let released = recorded.contains(&"pre-admission-released");
-                                events.set(recorded);
-                                assert!(!released);
-                                socket
-                                    .write_all(MALFORMED_CHUNK)
-                                    .expect("invalid next chunk");
-                                assert_eq!(
-                                    fibers::TEST
-                                        .try_wait(&mut app, &closed.handle(), 1)
-                                        .expect("session close"),
-                                    fibers::Wait::Reached
-                                );
-                                let mut response = String::new();
-                                socket
-                                    .read_to_string(&mut response)
-                                    .expect("closed response");
-                                assert!(response.starts_with("HTTP/1.1 400 "));
-                            
-            }).expect("runtime");
+            session
+                .with_quiesce(root, Duration::from_secs(3), |app| {
+                    let mut socket = TcpStream::connect(address).expect("connect");
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .expect("timeout");
+                    socket.write_all(&PENDING.concat()).expect("first chunk");
+                    assert_eq!(
+                        fibers::TEST
+                            .try_wait(app, &ready.handle(), 1)
+                            .expect("body admission"),
+                        fibers::Wait::Reached
+                    );
+                    let recorded = events.take();
+                    let released = recorded.contains(&"pre-admission-released");
+                    events.set(recorded);
+                    assert!(!released);
+                    socket
+                        .write_all(MALFORMED_CHUNK)
+                        .expect("invalid next chunk");
+                    assert_eq!(
+                        fibers::TEST
+                            .try_wait(app, &closed.handle(), 1)
+                            .expect("session close"),
+                        fibers::Wait::Reached
+                    );
+                    let mut response = String::new();
+                    socket
+                        .read_to_string(&mut response)
+                        .expect("closed response");
+                    assert!(response.starts_with("HTTP/1.1 400 "));
+                })
+                .expect("runtime");
             assert!(watch.error().is_none(), "listener accept");
-        }),
+        },
         &mut reports,
     );
-    result.as_ref().map_err(|error| error.cause()).expect("server teardown");
+    result
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("server teardown");
     assert!(
         reports.events().expect("reclaimed resources").is_empty(),
         "retirement: {reports:?}"
@@ -259,47 +275,65 @@ fn deadline_after_eof() {
         invalid: Cell::new(false),
         sleep: Cell::new(None),
     };
-    let mut done = session::Completion::new();
-    let mut attempt = Attempt::new();
-    let generation = ().try_build(&mut attempt, layout).expect("driver creation");
-    let mut teardown = Teardown::default();
-    let result = executor::enter(
-        generation, &mut teardown, (),
-        Run::new(|_, mut session| Brand::with(|brand| {
-            let (install, deadline) = plan.into_install(domain::Local::new(wire::Identity));
-            let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
-            let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
-            let binding = prepared.binding(session.driver().driver_ref());
-            let router = stacks::Routes::try_with_observer(
-                brand, &state, sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                Probe(&events, &audits, diagnose_h1), binding, deadline, &clock,
-            ).expect("observed app");
-            let watch = native::Watch::new();
-            let listener = prepared.build(router, &watch, &mut session.driver()).expect("listener build");
-            let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
-            let root = sark_h1::server::run::Root::new(listener, &clock, date);
-            session.with_quiesce(&mut done, root, Duration::from_secs(3), |mut app| {
+    let generation = match ().try_build(layout) {
+        Ok(generation) => generation,
+        Err(cause) => Err(cause.kind()).expect("driver creation"),
+    };
+    let result = generation.run(
+        (), (),
+        |(), _, session| {
+            Brand::with(|brand| {
+                let (install, deadline) = plan.into_install(wire::Identity);
+                let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
+                let prepared = install
+                    .prepare(hash, &mut session.driver())
+                    .expect("listener preparation");
+                let binding = prepared.binding(session.driver().driver_ref());
+                let router = stacks::Routes::try_new(
+                    brand,
+                    &state,
+                    sark_fiber::Config::new(server::MAX_CONNECTIONS),
+                    sark_core::life::mode::Observed::new(Probe(&events, &audits, diagnose_h1)),
+                    binding,
+                    deadline,
+                    &clock,
+                )
+                .expect("observed app");
+                let watch = native::Watch::new();
+                let listener = prepared
+                    .build(router, &watch, &mut session.driver())
+                    .expect("listener build");
+                let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(
+                    &mut session.driver(),
+                )
+                .expect("Date interval");
+                let root = sark_h1::server::run::Root::new(listener, &clock, date);
+                session.with_quiesce(root, Duration::from_secs(3), |app| {
                         let mut socket = TcpStream::connect(address).expect("connect");
                         socket.write_all(b"GET /cancel HTTP/1.1\r\nHost: proof\r\nX-Proof-Challenge: cancellation\r\n\r\n").expect("request");
-                        let waiting = fibers::TEST.try_wait(&mut app, &Count { events: &events, step: Step::Pending }, 1);
+                        let waiting = fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Pending }, 1);
                         assert!(!state.invalid.get());
                         assert_eq!(state.sleep.get(), None);
                         assert_eq!(waiting.expect("pending task"), fibers::Wait::Reached);
                         assert!(state.admitted.get());
                         socket.shutdown(Shutdown::Write).expect("finish request input");
-                        assert_eq!(fibers::TEST.try_wait(&mut app, &Count { events: &events, step: Step::Cancelled }, 1).expect("cancelled task"), fibers::Wait::Reached);
-                        assert_eq!(fibers::TEST.try_wait(&mut app, &Count { events: &events, step: Step::Closed }, 1).expect("closed session"), fibers::Wait::Reached);
+                        assert_eq!(fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Cancelled }, 1).expect("cancelled task"), fibers::Wait::Reached);
+                        assert_eq!(fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Closed }, 1).expect("closed session"), fibers::Wait::Reached);
                         let recorded = events.take();
                         let retired = recorded.contains(&Step::Retired);
                         events.set(recorded);
                         assert!(retired);
-                    
+
             }).expect("runtime");
-            assert!(watch.error().is_none(), "listener accept");
-        })),
+                assert!(watch.error().is_none(), "listener accept");
+            })
+        },
         &mut reports,
     );
-    result.as_ref().map_err(|error| error.cause()).expect("server teardown");
+    result
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("server teardown");
     assert!(
         reports.events().expect("reclaimed resources").is_empty(),
         "retirement: {reports:?}"

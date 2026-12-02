@@ -1,11 +1,8 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use dope::core::driver::schedule::clock::timer::Timer;
-use dope_fiber::{
-    abi::Fiber,
-    task::time::sleep::{self, TimerExt as _},
-};
-use o3::buffer::storage;
+use dope::core::executor::task::{Fiber, time::sleep};
+use o3::buffer::{storage, write::{self, SpareExt as _}};
 
 pub const ROUTE: u8 = 0;
 
@@ -39,9 +36,12 @@ impl State {
     }
 
     pub fn try_body() -> Result<Self, storage::AllocError> {
-        let body = storage::Owned::try_filled(2 * 1024 * 1024, 0x6b)?.freeze();
+        let mut body = storage::Owned::try_with(2 * 1024 * 1024)?;
+        let mut spare = body.spare();
+        spare.fill(0x6b);
+        write::Commit::commit(spare);
         Ok(Self {
-            body: Cell::new(Some(body)),
+            body: Cell::new(Some(body.freeze())),
             ..Self::default()
         })
     }

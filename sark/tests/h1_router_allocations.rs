@@ -2,7 +2,7 @@ use std::{mem::MaybeUninit, num::NonZero, task::Poll};
 
 use dope::core::driver::{self, schedule::ready::task::owner};
 use dope_test::scope;
-use o3::{buffer::{resident, segments::Source}, mem::slot};
+use o3::{buffer::{resident, segments}, mem::slot};
 use sark::{
     core::{
         body::{self, Codec, Receiving, admit::Finished},
@@ -44,7 +44,7 @@ fn retained_metadata() {
     let auth = target.authority().expect("target authority");
     let path = target.path_span();
     let owner = Shared::try_copy(wire).expect("wire owner allocation");
-    let ptr = owner.as_slice().as_ptr();
+    let ptr = owner.as_ref().as_ptr();
     let target =
         request::Target::from_span(Form::Path, path).expect("representable request target");
     let layout = Layout::new(target, Some(auth), Some(path));
@@ -70,7 +70,7 @@ fn retained_metadata() {
                 .expect("body range");
             let head = Head::bind(request.project(0..hlen).expect("head range"), layout)
                 .expect("request layout");
-            let body = body::Body::try_new(track, Source::from(resident::Shared::from(tail)))
+            let body = body::try_new(track, segments::raw::Data::new(o3::buffer::storage::Shared::<resident::State<'_>>::from(tail)).expect("nonempty body"))
                 .expect("body admission");
             // SAFETY: this head retains the validated wire; ParamReq has no headers,
             // and its only capture is `item-42` at 6..13 within `/echo/item-42`.
@@ -88,7 +88,7 @@ fn retained_metadata() {
             let fields = <ParamReq as route::Own>::fields(head, id)
                 .expect("retained request fields");
             let mut body = Receiving::<<ParamReq as route::Own>::Codec<'_>, Finished, ()>::buffered(
-                slot::Vacant::new(&mut storage),
+                slot::raw::Vacant::new(&mut storage),
                 <<ParamReq as route::Own>::Codec<'_> as Codec<'_>>::context(id),
                 body,
             ).expect("retained request body");

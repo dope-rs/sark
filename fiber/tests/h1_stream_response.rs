@@ -13,14 +13,14 @@ use common::{
     route::body::stream::*,
     server::{self, MAX_CONNECTIONS, Plan, peer::Endpoint as _, try_serve},
 };
+use dope::core::executor::task::storage::scope::Brand;
 use dope::{
-    manifold::network::wire::{self, domain},
-    core::{executor::{self, Build as _, session}, topology::lending}, runtime::{random::HashState},
-    core::driver::life::{creation::Attempt, domain::Teardown},
+    core::{executor::Build as _, topology::lending},
+    manifold::network::wire,
     manifold::{network::listener as native, timing::interval::Interval},
+    runtime::random::HashState,
 };
-use dope_fiber::task::storage::scope::Brand;
-use dope_test::{harness::server::Pair, scope::Run};
+use dope_test::harness::server::Pair;
 use sark_core::{
     deadline,
     life::{self, audit},
@@ -191,23 +191,20 @@ fn late_failure_closes() {
                 let snapshots = Cell::new(Vec::new());
                 let mut reports = Plan::try_reports(&plan).expect("claims");
                 let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
-                let mut done = session::Completion::new();
-                let mut attempt = Attempt::new();
-                let generation = match context.try_build(&mut attempt, layout) {
+                let generation = match context.try_build(layout) {
                     Ok(generation) => generation,
                     Err(cause) => Err(cause.kind()).expect("driver creation"),
                 };
-                let mut teardown = Teardown::default();
-                let result = executor::enter(
-                    generation, &mut teardown, (),
-                    Run::new(|_, mut session| Brand::with(|brand| {
-                        let (install, deadline) = plan.into_install(domain::Local::new(wire::Identity));
+                let result = generation.run(
+                    (), (),
+                    |(), _, session| Brand::with(|brand| {
+                        let (install, deadline) = plan.into_install(wire::Identity);
                         let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
                         let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
                         let binding = prepared.binding(session.driver().driver_ref());
-                        let app = StreamFailureDispatch::try_with_observer(
+                        let app = StreamFailureDispatch::try_new(
                             brand, &state, Config::new(MAX_CONNECTIONS),
-                            Observer { events: &events, snapshots: &snapshots, diagnostics: &diagnostics },
+                            life::mode::Observed::new(Observer { events: &events, snapshots: &snapshots, diagnostics: &diagnostics }),
                             binding, deadline, &clock,
                         ).expect("stream app");
                         let mut watch = native::Watch::new();
@@ -215,22 +212,22 @@ fn late_failure_closes() {
                         let listener = prepared.build(app, watch_ref, &mut session.driver()).expect("listener build");
                         let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
                         let root = sark_h1::server::run::Root::new(listener, &clock, date);
-                        let completed = match session.admit(None) {
+                        let completed = match session.admit((), None) {
                             Ok(session) => session.drive_until::<_, _, Infallible, _>(root, wait),
                             Err(failed) => {
                                 drop(root);
                                 drop(wait);
-                                failed.complete()
+                                failed
                             }
                         };
-                        let completed = completed.finish(&mut done);
+                        let completed = completed.finish();
                         watch.finish(completed)
                             .as_ref().map_err(|error| match error {
                                 lending::Error::Build(never) => match *never {},
                                 lending::Error::Run(cause) => cause.cause(),
                             })
                             .expect("session").as_ref().expect("drive");
-                    })),
+                    }),
                     &mut reports,
                 );
                 result.as_ref().map_err(|error| error.cause()).expect("retirement");

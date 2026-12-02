@@ -46,15 +46,12 @@ pub(super) fn build(
     value: &syn::Ident,
     names: &crate::types::Generics,
 ) -> proc_macro2::TokenStream {
-    if vars.is_empty() {
-        return if fixed.is_empty() {
-            quote::quote!(())
-        } else {
-            group(paths, name, fixed, names)
-        };
+    if vars.is_empty() && fixed.is_empty() {
+        return quote::quote!(());
     }
     let ns_http = &paths.http;
     let sink = names.ident("sink");
+    let out = names.ident("__SarkSink");
     let source = names.ident("__SarkFields");
     let mut values = Vec::with_capacity(vars.len());
     let mut emits = Vec::with_capacity(vars.len());
@@ -63,23 +60,12 @@ pub(super) fn build(
         let index = syn::Index::from(index);
         values.push(quote::quote!(#value.#ident));
         emits.push(quote::quote! {
-            #sink.field(
+            let #sink = #sink.field(
                 #name,
                 #ns_http::field::AsValue::as_value(&self.#index),
-            );
+            )?;
         });
     }
-
-    let writes = if fixed.is_empty() {
-        quote::quote!()
-    } else {
-        let fields = group(paths, name, fixed, names);
-        let group = names.ident("__SARK_GROUP");
-        quote::quote! {
-            const #group: #ns_http::payload::response::headers::Group<'static> = #fields;
-            #sink.group(&#group);
-        }
-    };
 
     let lifetime = names.lifetime("field");
     let params = (0..vars.len())
@@ -88,19 +74,40 @@ pub(super) fn build(
     let args = (!params.is_empty()).then(|| quote::quote!(<#(#params),*>));
     let bounds =
         (!params.is_empty()).then(|| quote::quote!(<#(#params: #ns_http::field::AsValue),*>));
+    let (borrow, writes) = if fixed.is_empty() {
+        (quote::quote!(), quote::quote!())
+    } else {
+        let fields = group(paths, name, fixed, names);
+        let group = names.ident("__SARK_GROUP");
+        (
+            quote::quote! {
+                impl #args ::core::borrow::Borrow<#ns_http::payload::response::headers::Group<'static>>
+                    for #source #args
+                {
+                    fn borrow(&self) -> &#ns_http::payload::response::headers::Group<'static> {
+                        const #group: #ns_http::payload::response::headers::Group<'static> = #fields;
+                        &#group
+                    }
+                }
+            },
+            quote::quote!(let #sink = #sink.group(self)?;),
+        )
+    };
     quote::quote! {{
         struct #source #args (#(#params,)*);
+        #borrow
 
         impl #bounds #ns_http::field::Source<#ns_http::payload::response::headers::Application>
             for #source #args
         {
             #[inline]
-            fn emit<#lifetime>(
+            fn emit<#lifetime, #out: #ns_http::field::Sink<#lifetime, #ns_http::payload::response::headers::Application>>(
                 &#lifetime self,
-                #sink: &mut impl #ns_http::field::Sink<#lifetime, #ns_http::payload::response::headers::Application>,
-            ) {
+                #sink: #out,
+            ) -> ::core::result::Result<#out, #out::Error> {
                 #writes
                 #(#emits)*
+                ::core::result::Result::Ok(#sink)
             }
         }
         #source(#(#values,)*)
@@ -162,7 +169,10 @@ pub(crate) fn success(
     let fixed = statics(attrs)?;
     let Some(status) = status else {
         if let Some((name, _)) = fixed.first() {
-            return Err(syn::Error::new_spanned(name, "handler headers require #[status(...)]"));
+            return Err(syn::Error::new_spanned(
+                name,
+                "handler headers require #[status(...)]",
+            ));
         }
         return Ok(None);
     };

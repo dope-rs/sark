@@ -1,4 +1,7 @@
-use sark_http::h1::{head::{Limit, request}, framing::RequestBody};
+use sark_http::h1::{
+    framing::RequestBody,
+    head::{Limit, request},
+};
 
 use crate::common::client::runtime::peer::{Error, Request, Socket};
 
@@ -39,12 +42,15 @@ impl Input {
             return Ok(None);
         };
         let head_end = head_end - self.start;
-        let head = request::Parts::scan(&self.bytes[self.start..self.start + head_end], Limit::DEFAULT.with_bytes(head_end))
-            .map_err(Error::Protocol)?
-            .ok_or(Error::HeadEnd { bytes: head_end })?;
+        let head = request::Parts::scan(
+            &self.bytes[self.start..self.start + head_end],
+            Limit::DEFAULT.with_bytes(head_end),
+        )
+        .map_err(Error::Protocol)?
+        .ok_or(Error::HeadEnd { bytes: head_end })?;
         let body_len = match head.admission().body() {
             RequestBody::Empty => 0,
-            RequestBody::Fixed(size) => size,
+            RequestBody::Fixed(size) => size.get(),
             RequestBody::Chunked => return Err(Error::Encoding),
         };
         let (method, target) = head.line();

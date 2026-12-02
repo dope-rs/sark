@@ -1,8 +1,7 @@
 use std::net::SocketAddr;
 
-use dope_fiber::BlockOn as _;
-use sark_client::protocol::response::Event;
 use sark_client::config::Config;
+use sark_client::protocol::response::Event;
 
 use crate::common::client::{Shutdown, runtime::pools};
 
@@ -13,11 +12,7 @@ pub struct Capture {
     pub info: usize,
 }
 
-pub fn read(
-    addr: SocketAddr,
-    path: &str,
-    terminal: fn(&dyn std::fmt::Debug) -> !,
-) -> Capture {
+pub fn read(addr: SocketAddr, path: &str, terminal: fn(&dyn std::fmt::Debug) -> !) -> Capture {
     let config = Config::try_new("127.0.0.1").expect("HTTP host allocation");
     pools::Plan::new(addr, config, 1, 1)
         .expect("HTTP client plan")
@@ -27,18 +22,14 @@ pub fn read(
                 app.wait().expect("HTTP peer ready");
                 let mut stream = app
                     .app
-                    .block_on(app.handle.stream_get(path))
+                    .drive(app.handle.stream_get(path))
                     .expect("drive HTTP request")
                     .expect("HTTP stream");
                 let mut status = None;
                 let mut body = Vec::new();
                 let mut trailers = 0;
                 let mut info = 0;
-                while let Some(event) = app
-                    .app
-                    .block_on(stream.next_event())
-                    .expect("drive HTTP response")
-                {
+                while let Some(event) = app.app.drive(&mut stream).expect("drive HTTP response") {
                     match event.expect("HTTP response event") {
                         Event::Informational(_) => info += 1,
                         Event::Head(head) => status = Some(head.status().as_u16()),

@@ -8,7 +8,11 @@ use sark::http::{
     field::{self, Value},
     payload::{
         fixed, response,
-        response::{dispatch::{Never, Transaction}, encoded, exact, headers, status::Code},
+        response::{
+            dispatch::{Never, Transaction},
+            encoded, exact, headers,
+            status::{self, Code},
+        },
     },
 };
 use sark_json::writing::{Size, TryEncode, TryMaxSize};
@@ -24,35 +28,27 @@ pub enum Error {
 
 pub struct Fields<'out> {
     pub out: write::Staged<&'out mut Vec<u8>, usize>,
-    pub result: Result<(), consume::Error>,
 }
 
-impl<'field> field::Sink<'field, headers::Application> for Fields<'_> {
-    fn entry(&mut self, field: headers::Entry<'field>) {
-        if self.result.is_ok() {
-            self.result =
-                self.out
-                    .write_slices([field.name(), b": ", field.value().as_bytes(), b"\r\n"]);
-        }
+impl<'field> field::Sink<'field, headers::Application> for &mut Fields<'_> {
+    type Error = consume::Error;
+
+    fn entry(self, field: headers::Entry<'field>) -> Result<Self, Self::Error> {
+        self.out
+            .write_slices([field.name(), b": ", field.value().as_bytes(), b"\r\n"])?;
+        Ok(self)
     }
 
     fn encoded_with<E: field::Encode>(
-        &mut self,
+        self,
         name: headers::Name<&'field [u8]>,
         value: E,
         _: field::Indexing,
-    ) {
-        if self.result.is_ok() {
-            self.result = 'field: {
-                if let Err(error) = self.out.write_slices([name.get(), b": "]) {
-                    break 'field Err(error);
-                }
-                if let Err(error) = value.try_write(&mut self.out) {
-                    break 'field Err(error);
-                }
-                self.out.write_slice(b"\r\n")
-            };
-        }
+    ) -> Result<Self, Self::Error> {
+        self.out.write_slices([name.get(), b": "])?;
+        value.try_write(&mut self.out)?;
+        self.out.write_slice(b"\r\n")?;
+        Ok(self)
     }
 }
 
@@ -60,62 +56,77 @@ pub struct SliceSink<'a, 'out>(pub &'a mut [u8], pub Option<&'a mut Fields<'out>
 
 impl SliceSink<'_, '_> {
     fn fields(&mut self, headers: &impl field::Source<headers::Application>) -> Result<(), Error> {
-        if let Some(fields) = &mut self.1 {
-            headers.emit(*fields);
-            fields.result.map_err(Error::Field)?;
+        if let Some(fields) = self.1.as_deref_mut() {
+            headers.emit(fields).map_err(Error::Field)?;
         }
         Ok(())
     }
 }
 
-impl<'req, 'd> Transaction<'req, 'd> for SliceSink<'_, '_> {
-    type Stream = Never;
+impl<'req, 'd, Ranges: Copy + 'd> Transaction<'req, 'd, Never, Ranges> for SliceSink<'_, '_> {
     type Done = Result<(Code, usize), Error>;
 
-    fn fixed<H: field::Source<headers::Application>, B: response::Body<'d>>(
+    fn fixed<
+        Status: status::Source,
+        H: field::Source<headers::Application>,
+        B: response::Body<'d, Ranges>,
+    >(
         self,
-        _: Code,
+        _: Status::Value,
         _: H,
         _: B,
     ) -> Self::Done {
         Err(Error::Fixed)
     }
-    fn statics<'body: 'd, H: field::Source<headers::Application>>(
+
+    fn statics<'body: 'd, Status: status::Source, H>(
         mut self,
-        status: Code,
+        status: Status::Value,
         headers: H,
         body: fixed::Body<'body>,
-    ) -> Self::Done {
+    ) -> Self::Done
+    where
+        H: field::Source<headers::Application>,
+    {
         self.fields(&headers)?;
-        write::Slice::new(self.0)
+        write::raw::Slice::new(self.0)
             .write_slice(body.as_slice())
             .map_err(Error::Capacity)?;
-        Ok((status, body.len()))
+        Ok((Status::code(status), body.len()))
     }
-    fn encoded<const EXACT: bool>(
+
+    fn encoded<const EXACT: bool, Status: status::Source>(
         mut self,
-        status: Code,
+        status: Status::Value,
         headers: impl field::Source<headers::Application>,
         body: impl encoded::Source<EXACT>,
     ) -> Self::Done {
         self.fields(&headers)?;
-        let plan = body.try_plan().map_err(|error| Error::Size(error.into()))?;
-        let len = plan
-            .write(&mut write::Slice::new(self.0))
+        let limit = body
+            .try_limit()
+            .map_err(|error| Error::Size(error.into()))?;
+        let target = write::raw::Slice::new(self.0)
+            .try_limit(limit, 0)
+            .map_err(storage::BuildError::Capacity)
             .map_err(Error::Build)?;
-        Ok((status, len))
+        let len = encoded::write::<EXACT, _, _>(body, target).map_err(Error::Build)?;
+        Ok((Status::code(status), len))
     }
 
-
-    fn stream(
+    fn stream<Status: status::Source>(
         self,
-        status: Code,
+        status: Status::Value,
         headers: impl field::Source<headers::Application>,
         stream: Option<Never>,
     ) -> Self::Done {
         match stream {
             Some(never) => match never {},
-            None => self.statics(status, headers, fixed::Body::new(&[])),
+            None => <Self as Transaction<'req, 'd, Never, Ranges>>::statics::<Status, _>(
+                self,
+                status,
+                headers,
+                fixed::Body::new(&[]),
+            ),
         }
     }
 }

@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, num::NonZero};
 
 use dope::core::driver::route::KeyTag;
-use dope_fiber::{BlockOn, task::time::budget};
+use dope::core::executor::task::time::budget;
 use dope_test::harness::{GUARD, peer::TcpAcceptor};
 use sark::client::protocol::retry::Policy;
 use sark_client::{Error, Failure, Safety, conn, protocol, timeout};
@@ -17,7 +17,15 @@ use crate::common::client::runtime::{
 };
 
 pub fn effect(flavor: Flavor, address: SocketAddr, config: Config) -> Request<'static> {
-    Request::new(flavor, address, config, Method::POST, "/effect", &[], b"effect")
+    Request::new(
+        flavor,
+        address,
+        config,
+        Method::POST,
+        "/effect",
+        &[],
+        b"effect",
+    )
 }
 
 pub enum Post<'a> {
@@ -35,7 +43,11 @@ impl Post<'_> {
         accepted.write_wait(Some(GUARD))?;
         accepted.set_nodelay(true)?;
         let mut conn = peer::Conn::new(&accepted);
-        assert!(conn.try_request()?.ok_or(peer::Error::UnexpectedEof)?.is_effect());
+        assert!(
+            conn.try_request()?
+                .ok_or(peer::Error::UnexpectedEof)?
+                .is_effect()
+        );
         match self {
             Self::Disconnect => peer::try_shutdown(&accepted)?,
             Self::Timeout => {
@@ -56,12 +68,19 @@ pub fn assert_timeout<T, E, M>(result: Result<T, Failure<E, M>>) {
 }
 
 pub fn assert_invalid_head<'d, B: ?Sized>(
-    app: &mut impl BlockOn<'d>,
+    app: &mut dope::core::executor::session::App<
+        '_,
+        '_,
+        'd,
+        impl dope::core::executor::raw::App<'d>,
+        impl dope::core::io::Report,
+        impl dope::core::executor::Startup,
+    >,
     mut response: Stream<'_, 'd, B, KeyTag<0>>,
 ) {
     let failure = loop {
         if let Err(failure) = app
-            .block_on(response.next_event())
+            .drive(&mut response)
             .expect("drive response event")
             .expect("invalid field must fail before completion")
         {
@@ -72,7 +91,10 @@ pub fn assert_invalid_head<'d, B: ?Sized>(
     assert!(matches!(
         failure.cause(),
         Error::Protocol(protocol::Error::Head(head::ParseError::Field(
-            syntax::Error::Name { offset: 20, actual: b' ' }
+            syntax::Error::Name {
+                offset: 20,
+                actual: b' '
+            }
         )))
     ));
 }

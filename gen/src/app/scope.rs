@@ -9,6 +9,8 @@ pub(super) struct Scope {
     module: syn::Ident,
     visibility: syn::Visibility,
     imports: types::Imports,
+    inline: bool,
+    application: Option<syn::Ident>,
 }
 
 pub(in crate::app) fn module(name: &syn::Ident) -> syn::Ident {
@@ -30,7 +32,13 @@ impl Scope {
             crate::handler::names::encoded("__SarkApp", &spec.name).to_string(),
         );
         let generics = syn::Generics {
-            params: spec.state_generics.parameters.iter().cloned().collect(),
+            params: spec
+                .declaration
+                .iter()
+                .flat_map(|value| value.generics.parameters.iter())
+                .chain(spec.state_generics.parameters.iter())
+                .cloned()
+                .collect(),
             ..syn::Generics::default()
         };
         imports.bind(&generics);
@@ -45,8 +53,33 @@ impl Scope {
         for predicate in &mut spec.state_generics.predicates {
             imports.visit_where_predicate_mut(predicate);
         }
+        if let Some(declaration) = &mut spec.declaration {
+            imports.visit_type_mut(&mut declaration.state);
+            for family in [&mut declaration.generics, &mut declaration.constructors] {
+                for parameter in &mut family.parameters {
+                    imports.visit_generic_param_mut(parameter);
+                }
+                for predicate in &mut family.predicates {
+                    imports.visit_where_predicate_mut(predicate);
+                }
+            }
+        }
+        if let Some((config, declaration)) = &mut spec.setup {
+            imports.visit_type_mut(config);
+            for parameter in &mut declaration.parameters {
+                imports.visit_generic_param_mut(parameter);
+            }
+            for predicate in &mut declaration.predicates {
+                imports.visit_where_predicate_mut(predicate);
+            }
+        }
         for entry in spec.route_specs.iter_mut() {
-            imports.visit_type_path_mut(&mut entry.route);
+            if let Some(inline) = &mut entry.inline {
+                imports.visit_type_mut(&mut inline.request);
+                imports.visit_expr_closure_mut(&mut inline.closure);
+            } else {
+                imports.visit_type_path_mut(&mut entry.route);
+            }
             for guard in &mut entry.guards {
                 imports.visit_type_path_mut(guard);
             }
@@ -64,6 +97,11 @@ impl Scope {
             module,
             visibility,
             imports,
+            inline: spec.setup.is_some(),
+            application: spec
+                .declaration
+                .as_ref()
+                .map(|value| value.application.clone()),
         }
     }
 
@@ -72,6 +110,8 @@ impl Scope {
             module,
             visibility,
             imports,
+            inline,
+            application,
         } = self;
         let (outer, inner) = match imports.finish() {
             Ok(imports) => imports,
@@ -82,23 +122,36 @@ impl Scope {
             Err(error) => return error.into_compile_error(),
         };
         let inner_visibility = types::nested_visibility(&visibility);
-        let exports = items.iter_mut().filter_map(|item| {
-            let (vis, ident) = match item {
-                syn::Item::Enum(item) => (&mut item.vis, &item.ident),
-                syn::Item::Struct(item) => (&mut item.vis, &item.ident),
-                syn::Item::Type(item) => (&mut item.vis, &item.ident),
-                _ => return None,
-            };
-            if !matches!(vis, syn::Visibility::Public(_)) {
-                return None;
-            }
-            *vis = inner_visibility.clone();
-            Some(ident.clone())
-        }).collect::<Vec<_>>();
+        let exports = items
+            .iter_mut()
+            .filter_map(|item| {
+                let (vis, ident) = match item {
+                    syn::Item::Enum(item) => (&mut item.vis, &item.ident),
+                    syn::Item::Struct(item) => (&mut item.vis, &item.ident),
+                    syn::Item::Type(item) => (&mut item.vis, &item.ident),
+                    syn::Item::Union(item) => (&mut item.vis, &item.ident),
+                    _ => return None,
+                };
+                if application.as_ref() == Some(ident) {
+                    return None;
+                }
+                if !matches!(vis, syn::Visibility::Public(_)) {
+                    return None;
+                }
+                *vis = inner_visibility.clone();
+                Some(ident.clone())
+            })
+            .collect::<Vec<_>>();
+        let scope = inline.then(|| {
+            quote!(
+                use super::*;
+            )
+        });
         quote! {
             #outer
             #(#visibility use #module::#exports;)*
             mod #module {
+                #scope
                 #inner
                 #( #items )*
             }

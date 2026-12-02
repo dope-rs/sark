@@ -30,7 +30,8 @@ use common::client::{
         pools,
     },
 };
-use dope_fiber::{BlockOn as _, abi::Join};
+use dope::core::executor::task::Join;
+use o3::buffer::raw::Chunks as _;
 use sark_client::config::Config;
 use sark_http::method::Method;
 
@@ -268,7 +269,7 @@ fn burst_socket_per_request() {
                             Join::new(client.get("/1"), client.get("/2")),
                             Join::new(client.get("/3"), client.get("/4")),
                         );
-                        let ((a, b), (c, d)) = app.app.block_on(burst).expect("burst drive");
+                        let ((a, b), (c, d)) = app.app.drive(burst).expect("burst drive");
                         [a, b, c, d].map(|result| result.expect("burst response").status().as_u16())
                     },
                     &mut Shutdown,
@@ -304,14 +305,14 @@ fn queued_body_yields() {
                         let client = app.handle;
                         let queued = fibers::TEST
                             .try_run(
-                                &mut app.app,
+                                app.app,
                                 calls::Queued::new(client.get("/first"), client.get("/second")),
                             )
                             .expect("queued collection");
                         let (turns, first, second) = queued
                             .map_err(|first| first.map(|response| response.status()))
                             .expect("first collection must remain pending");
-                        assert_eq!(first.expect("first response").body().len(), calls::BODY);
+                        assert_eq!(first.expect("first response").len(), calls::BODY);
                         assert_eq!(second.expect("second response").status().as_u16(), 204);
                         assert!(
                             turns >= calls::CHUNKS,
@@ -348,16 +349,17 @@ fn recovers_stale_idle() {
                 .timeout(Duration::from_secs(2))
                 .idle_timeout(Duration::from_millis(100));
 
-            let codes = Flavor::Fixed.try_gets(
-                addr,
-                config,
-                NonZero::new(2).expect("client capacity"),
-                &["/1", "/2", "/3", "/4"],
-                &["/5", "/6", "/7", "/8"],
-                Some(Duration::from_millis(400)),
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("client scenario");
+            let codes = Flavor::Fixed
+                .try_gets(
+                    addr,
+                    config,
+                    NonZero::new(2).expect("client capacity"),
+                    &["/1", "/2", "/3", "/4"],
+                    &["/5", "/6", "/7", "/8"],
+                    Some(Duration::from_millis(400)),
+                    |cause| panic!("{cause:?}"),
+                )
+                .expect("client scenario");
             assert_eq!(codes, vec![200, 200, 200, 200, 200, 200, 200, 200]);
             server
                 .stop()

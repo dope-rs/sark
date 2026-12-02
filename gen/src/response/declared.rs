@@ -59,7 +59,15 @@ pub(crate) fn build(
     let fields = super::headers::group(paths, name, &fixed, &Generics::new(st.generics.clone()));
     let ns_http = &paths.http;
     let output = syn::parse2(quote::quote!(#ns_http::payload::response::declared::Reply<#name>))?;
-    let metadata = configs::build(paths, name, Some(&output), attrs, h1);
+    let metadata = configs::build(
+        paths,
+        name,
+        &quote::ToTokens::to_token_stream(&st.generics),
+        Some(&output),
+        false,
+        &attrs,
+        h1,
+    );
     let Args { status, body } = args;
     Ok(quote::quote! {
         #st

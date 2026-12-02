@@ -274,7 +274,7 @@ fn emit(
             let poll = if field.mode.seq {
                 quote::quote! {
                     let #v_child = unsafe {
-                        #ns_http::o3::mem::slot::Vacant::new(&mut *
+                        #ns_http::o3::mem::slot::raw::Vacant::new(&mut *
                             ::core::ptr::from_mut(#v_worker).cast::<::core::mem::MaybeUninit<#job_ty>>()
                         ).assume_init()
                     };
@@ -352,7 +352,7 @@ fn emit(
                             }
                             #input::Project(#v_proj) => {
                                 let #v_child = unsafe {
-                                    #ns_http::o3::mem::slot::Vacant::new(&mut *
+                                    #ns_http::o3::mem::slot::raw::Vacant::new(&mut *
                                         ::core::ptr::from_mut(#v_proj).cast::<::core::mem::MaybeUninit<#ns_json::segment::Project<'d>>>()
                                     ).assume_init()
                                 };

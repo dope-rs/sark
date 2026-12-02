@@ -3,6 +3,7 @@ use std::{
     iter,
     net::{SocketAddr, TcpStream},
     num::NonZero,
+    ops::ControlFlow,
     thread,
     time::Duration,
 };
@@ -12,7 +13,7 @@ use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole,
     conn::{
-        self, DataOutcome, config,
+        self, config,
         event::Event,
         machine::{Connection, streams::Limit},
     },
@@ -262,29 +263,29 @@ impl<'a, 'd> Peer<'a, 'd> {
                 .ingest(&input[..read])
                 .map_err(Error::Connection)?;
             while let Some(event) = self.client.ingress().poll_event() {
-                match event {
-                    Event::Headers {
+                let (fields, boundary) = match event {
+                    Event::Head {
                         stream_id: stream,
                         head,
                         boundary,
-                        ..
-                    } if stream == wanted => {
-                        headers = head.fields().try_to_owned().map_err(Error::Alloc)?;
-                        if matches!(boundary, Boundary::End) {
-                            break 'read;
-                        }
-                    }
+                    } if stream == wanted => (head.into_parts().0, boundary),
+                    Event::Trailers {
+                        stream_id: stream,
+                        head,
+                        boundary,
+                    } if stream == wanted => (head.into_parts().0, boundary),
                     Event::Data {
                         stream_id: stream,
                         data,
                         boundary,
                     } if stream == wanted => {
-                        for segment in data.segments() {
+                        for segment in data.chunks() {
                             body.extend_from_slice(segment);
                         }
                         if matches!(boundary, Boundary::End) {
                             break 'read;
                         }
+                        continue;
                     }
                     Event::StreamReset {
                         stream_id: stream,
@@ -297,7 +298,11 @@ impl<'a, 'd> Peer<'a, 'd> {
                         });
                     }
                     Event::GoAway { .. } => return Err(Error::GoAway),
-                    _ => {}
+                    _ => continue,
+                };
+                headers = fields.try_to_owned().map_err(Error::Alloc)?;
+                if matches!(boundary, Boundary::End) {
+                    break 'read;
                 }
             }
             self.try_flush()?;
@@ -353,26 +358,17 @@ impl<'a, 'd> Peer<'a, 'd> {
                 let mut drained = false;
                 while let Some(event) = self.client.ingress().poll_event() {
                     drained = true;
-                    match event {
-                        Event::Headers {
-                            stream_id: stream,
+                    let (stream, fields, boundary) = match event {
+                        Event::Head {
+                            stream_id,
                             head,
                             boundary,
-                            ..
-                        } => {
-                            let Some(index) = wanted.iter().position(|wanted| *wanted == stream)
-                            else {
-                                continue;
-                            };
-                            ok[index] = head
-                                .fields()
-                                .iter()
-                                .any(|field| field.name == b":status" && field.value == status);
-                            if matches!(boundary, Boundary::End) && !done[index] {
-                                done[index] = true;
-                                order.push(index);
-                            }
-                        }
+                        } => (stream_id, head.into_parts().0, boundary),
+                        Event::Trailers {
+                            stream_id,
+                            head,
+                            boundary,
+                        } => (stream_id, head.into_parts().0, boundary),
                         Event::Data {
                             stream_id: stream,
                             data,
@@ -382,13 +378,14 @@ impl<'a, 'd> Peer<'a, 'd> {
                             else {
                                 continue;
                             };
-                            for segment in data.segments() {
+                            for segment in data.chunks() {
                                 bodies[index].extend_from_slice(segment);
                             }
                             if matches!(boundary, Boundary::End) && !done[index] {
                                 done[index] = true;
                                 order.push(index);
                             }
+                            continue;
                         }
                         Event::StreamReset {
                             stream_id: stream,
@@ -401,7 +398,17 @@ impl<'a, 'd> Peer<'a, 'd> {
                             });
                         }
                         Event::GoAway { .. } => return Err(Error::GoAway),
-                        _ => {}
+                        _ => continue,
+                    };
+                    let Some(index) = wanted.iter().position(|wanted| *wanted == stream) else {
+                        continue;
+                    };
+                    ok[index] = fields
+                        .iter()
+                        .any(|field| field.name == b":status" && field.value == status);
+                    if matches!(boundary, Boundary::End) && !done[index] {
+                        done[index] = true;
+                        order.push(index);
                     }
                 }
                 match result {
@@ -441,8 +448,7 @@ pub fn try_send(
             .try_to(key, &bytes[offset..], &[], boundary, Limit::MAX)
             .map_err(Error::Connection)?;
         let sent = match outcome {
-            DataOutcome::Sent(sent) => sent,
-            DataOutcome::Ended => {
+            ControlFlow::Continue(0) => {
                 if offset != bytes.len() {
                     return Err(Error::Incomplete {
                         sent: offset,
@@ -451,9 +457,10 @@ pub fn try_send(
                 }
                 return Ok(());
             }
-            DataOutcome::Blocked(cause) => return Err(Error::Blocked(cause)),
+            ControlFlow::Continue(sent) => sent,
+            ControlFlow::Break(cause) => return Err(Error::Blocked(cause)),
         };
-        offset += sent.get();
+        offset += sent;
         if offset == bytes.len() {
             return Ok(());
         }

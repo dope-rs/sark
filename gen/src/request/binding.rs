@@ -18,7 +18,7 @@ fn defaults(
                 quote::quote! {
                     #ns_http::request::Bytes::new(
                         #req.owner().id(),
-                        #ns_http::o3::buffer::resident::Shared::from(&#bytes[..])
+                        #ns_http::o3::buffer::storage::Shared::<#ns_http::o3::buffer::resident::State<'_>>::from(&#bytes[..])
                     )
                 },
             ]);

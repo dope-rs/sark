@@ -56,14 +56,16 @@ impl Attrs {
 
 pub(crate) fn build(
     paths: &crate::runtime::paths::Paths,
-    name: &proc_macro2::Ident,
+    name: &impl quote::ToTokens,
+    parameters: &proc_macro2::TokenStream,
     output: Option<&syn::Type>,
-    attrs: Attrs,
+    retained_body: bool,
+    attrs: &Attrs,
     h1: crate::runtime::H1,
 ) -> proc_macro2::TokenStream {
     use quote::quote;
     let ns_http = &paths.http;
-    let max = match attrs.max_body {
+    let max = match &attrs.max_body {
         Some(value) => quote!(#value),
         None => quote!(1024 * 1024),
     };
@@ -72,6 +74,7 @@ pub(crate) fn build(
             let ns_h1 = &paths.h1;
             let mode = match output {
                 Some(_) if attrs.required_gzip => quote!(#ns_h1::route::Mode::RequiredGzip),
+                Some(_) if retained_body => quote!(#ns_h1::route::Mode::Gzip),
                 Some(output) => {
                     let static_lifetime =
                         syn::Lifetime::new("'static", proc_macro2::Span::call_site());
@@ -100,7 +103,7 @@ pub(crate) fn build(
                 quote!(Omit)
             };
             quote! {
-                impl #ns_h1::route::PolicyOf for #name {
+                impl #parameters #ns_h1::route::PolicyOf for #name {
                     const POLICY: #ns_h1::route::Policy = #ns_h1::route::Policy::new(
                         #mode,
                         #ns_http::h1::head::response::Date::#date,
@@ -112,7 +115,7 @@ pub(crate) fn build(
         crate::runtime::H1::Missing => quote!(),
     };
     quote! {
-        impl #name {
+        impl #parameters #name {
             pub const MAX_BODY: usize = #max;
         }
         #policy

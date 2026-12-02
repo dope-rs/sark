@@ -5,6 +5,7 @@ use std::{
     convert::Infallible,
     io::{Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream},
+    ops::ControlFlow,
     time::Duration,
 };
 
@@ -16,27 +17,22 @@ use common::{
     server::{self},
 };
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
-use dope::core::driver::{schedule, storage};
-use dope::core::io::socket::Listener;
-use dope::manifold::app::receive::limits::Budget;
-use dope::manifold::timing;
-use dope::manifold::network::wire;
-use dope::core::executor;
-use dope::core::executor::session;
-use dope::core::topology::lending;
 use dope::core::driver::settings::claim::Needs;
-use dope_test::scope::Run;
-use dope_fiber::task::storage::scope::Brand;
+use dope::core::driver::{schedule, storage};
+use dope::core::executor;
+use dope::core::io::socket::Listener;
+use dope::core::topology::lending;
+use dope::manifold::app::receive::limits::Budget;
+use dope::manifold::network::wire;
+use dope::manifold::timing;
 use dope_test::{alloc::Tracker, harness::server::Pair, reclaim::Reports};
 use dope_tls::{
-    rustls::{self, ClientConnection, StreamOwned},
+    rustls::{ClientConnection, StreamOwned},
     tls::{Tls, endpoint, roles},
 };
+use o3::base::cell::region::Token;
 use o3::buffer::hold::limits::Bound;
-use sark_core::{
-    deadline,
-    manifold::stream::{Boundary, Section},
-};
+use sark_core::{deadline, manifold::stream::Boundary};
 use sark_grpc::{
     Code as GrpcCode, Status,
     message::{Compression, Frame},
@@ -47,12 +43,11 @@ use sark_grpc::{
         config::{Limits, Output},
     },
 };
-use sark_h1::server::{date, run};
+use sark_h1::server::date;
 use sark_h2::{
     ClientRole,
-    conn::{DataOutcome, config, event::Event, machine::Connection},
+    conn::{config, event::Event, machine::Connection},
     frame::{self, layout, payload},
-    server::runtime::app::Failure,
 };
 use sark_http::field::{self, Entry, Lower, Value};
 
@@ -85,10 +80,10 @@ fn shares_driver_storage_with_h1() {
                 let owner =
                     wire::domain::Owner::<Tls<roles::Server>, KeyTag<2>>::try_new(h2.connections())
                         .expect("TLS owner");
-                let storage = storage::With::new(
-                    storage::Value::new(owner),
+                let storage = storage::Value::new((
+                    owner,
                     date::Clock::new().expect("H1 Date clock"),
-                );
+                ));
                 let layout = Needs::from_tree(&(&h1, &h2))
                     .and_then(|needs| needs.apply_to(baseline))
                     .expect("combined resource claims");
@@ -96,31 +91,26 @@ fn shares_driver_storage_with_h1() {
                     Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                 let calls = Cell::new(0);
                 let opens = Cell::new(0);
-                let terminals = Cell::new(0);
+                let terminals = Cell::new(Ok(0));
                 let facts = Cell::new(Vec::new());
                 let wire = endpoint::Config::from(
                     tls::server_config(reject_open.then_some(1)).expect("TLS server config"),
                 );
-                let mut finish = session::Completion::new();
-                let mut attempt = dope::core::driver::life::creation::Attempt::new();
-                let generation = executor::Build::try_build(context, &mut attempt, layout);
+                let generation = executor::Build::try_build(context, layout);
                 generation.as_ref().map_err(|cause| cause.kind()).expect("driver creation");
                 let generation = generation.ok().expect("checked driver creation");
-                let mut teardown = dope::core::driver::life::domain::Teardown::default();
                 {
-                    let result = executor::enter(
-                    generation, &mut teardown, storage,
-                    Run::new(|storage, mut session| {
+                    let result = generation.run(
+                    storage, (),
+                    |(), storage, session| {
                     let wire = storage.pinned().get_ref().0.bind(wire).expect("TLS binding");
-                    Brand::with(|h1_brand| {
-                        Brand::with(|h2_brand| {
+                    Token::scope(|h1_brand| {
+                        Token::scope(|h2_brand| {
                             {
     let mut h1_watch = dope::manifold::network::listener::Watch::new();
-    let h1_hash = dope::runtime::random::HashState::new(&session.driver(),
-        dope::manifold::network::listener::Domain::for_listener(0));
     let (h1, h1_deadline) = h1.prepare_in(
-        wire::domain::Local::new(wire::Identity), &storage.pinned().get_ref().1,
-        h1_hash, &mut session.driver(),
+        wire::Identity, &storage.pinned().get_ref().1,
+        &mut session.driver(),
     ).expect("H1 listener preparation");
     let tasks = h2.tasks(1);
     let tasks = if phase == Some(deadline::Phase::Total) {
@@ -140,40 +130,18 @@ fn shares_driver_storage_with_h1() {
             .expect("final request admitted behind its partial trailer").1;
         assert_eq!(facts.iter().filter(|event| event.0 == "head-admitted").count(), 2);
         assert!(!facts.iter().any(|event| event.1 == last && event.0 == "input-finished"));
-        terminals.set(terminals.get() + 1);
+        terminals.set(terminals.get().map(|count| count + 1));
     })).report(
-        |failure: Failure<'_, '_, '_, Tls<roles::Server>, KeyTag<2>, Infallible, sark_h2::server::task::Build>| {
-            match failure {
-                Failure::Open(cause) => {
-                    let cause = cause.into_cause();
-                    assert!(matches!(
-                        cause,
-                        dope_tls::Error::Tls(rustls::Error::BadMaxFragmentSize)
-                    ), "{cause:?}");
-                    opens.set(opens.get() + 1);
-                }
-                Failure::Wire { id, cause } => {
-                    assert_eq!(id.index().get(), 0);
-                    let (cause, closing) = cause.into_parts();
-                    assert!(matches!(
-                        &cause,
-                        dope_tls::Error::Io(error)
-                            if error.kind() == std::io::ErrorKind::UnexpectedEof
-                    ), "{cause:?}");
-                    assert!(closing.is_none(), "{closing:?}");
-                    terminals.set(terminals.get() + 1);
-                }
-                _ => panic!("unexpected H2 task wire failure"),
-            }
-        },
+        tls::WireFaults { opens: &opens, terminals: &terminals },
     ).prepare_in(wire, hash, &mut session.driver()).expect("TLS listener preparation");
 
             let state = std::pin::pin!(State(Cell::new(0), half_close && phase.is_none()));
             let state = state.as_ref().get_ref();
-            let h1_app = Shared::try_new::<wire::Identity, KeyTag<0>, _>(h1_brand,
+            let h1_app = Shared::try_new::<wire::Identity, KeyTag<0>, _, _>(h1_brand,
         state,
         sark_fiber::Config::new(server::MAX_CONNECTIONS)
                     .with_budget(Budget::new(Bound::new(4096), 0)),
+        sark_core::life::mode::Disabled,
         h1.binding(session.driver().driver_ref()),
         h1_deadline,
         &storage.pinned().get_ref().1).expect("H1 application");
@@ -186,44 +154,42 @@ fn shares_driver_storage_with_h1() {
                 ).expect("H2 handler deadline").try_with(
                     deadline::Phase::Head, Duration::from_secs(2),
                 ).expect("partial HTTP head deadline");
-                                   let prepared = h2.try_configure(timer, sark_h2::server::task::service::Native::new())
+                                   let prepared = h2.try_configure(timer, ())
                                        .expect("H2 protocol and retention");
                                    let h2_app = Shared::try_h2::<Tls<roles::Server>, KeyTag<2>>(
                 h2_brand, state, sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
                 let listener = prepared.build(h2_app, &watch, &mut session.driver()).expect("timed TLS listener");
-                let completed = match session.admit(None) {
+                let completed = match session.admit::<(), Infallible, _, _>((), None) {
         Ok(session) => session.drive_until(server::accept::Listeners::new(root, listener), wait),
-        Err(failed) => failed.complete::<Infallible, _, _>(),
+        Err(failed) => failed,
     };
-    h1_watch.finish(completed.finish(&mut finish))
-        .as_ref().map_err(|cause| match cause {
-            lending::Error::Build(never) => match *never {},
-            lending::Error::Run(cause) => cause.cause(),
-        }).expect("timed TLS session").as_ref().expect("H1 native completion");
+    h1_watch_ref.finish(completed.finish().map_err(|cause| match cause {
+        lending::Error::Build(never) => match never {},
+        lending::Error::Run(cause) => cause,
+    })).as_ref().map_err(|cause| cause.cause()).expect("timed TLS session").as_ref().expect("H1 native completion");
             } else {
-                                   let prepared = h2.try_configure(sark_h2::server::task::timers::Disabled, sark_h2::server::task::service::Native::new())
+                                   let prepared = h2.try_configure(sark_h2::server::task::timers::Disabled, ())
                                        .expect("H2 protocol and retention");
                                    let h2_app = Shared::try_h2::<Tls<roles::Server>, KeyTag<2>>(
                 h2_brand, state, sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
                 let listener = prepared.build(h2_app, &watch, &mut session.driver()).expect("TLS listener");
-                let completed = match session.admit(None) {
+                let completed = match session.admit::<(), Infallible, _, _>((), None) {
         Ok(session) => session.drive_until(server::accept::Listeners::new(root, listener), wait),
-        Err(failed) => failed.complete::<Infallible, _, _>(),
+        Err(failed) => failed,
     };
-    h1_watch.finish(completed.finish(&mut finish))
-        .as_ref().map_err(|cause| match cause {
-            lending::Error::Build(never) => match *never {},
-            lending::Error::Run(cause) => cause.cause(),
-        }).expect("TLS session").as_ref().expect("H1 native completion");
+    h1_watch_ref.finish(completed.finish().map_err(|cause| match cause {
+        lending::Error::Build(never) => match never {},
+        lending::Error::Run(cause) => cause,
+    })).as_ref().map_err(|cause| cause.cause()).expect("TLS session").as_ref().expect("H1 native completion");
             }
             calls.set(state.0.get());
-        
+
     };
 };
                         })
                     });
-                }),
-                    |event| reports.push(event),
+                },
+                    &mut reports,
                 );
                     result
                         .as_ref()
@@ -236,7 +202,7 @@ fn shares_driver_storage_with_h1() {
                     "exact shared route calls"
                 );
                 assert_eq!(opens.get(), usize::from(reject_open));
-                assert_eq!(terminals.get(), usize::from(!reject_open && phase != Some(deadline::Phase::Total)));
+                assert_eq!(terminals.get(), Ok(usize::from(!reject_open && phase != Some(deadline::Phase::Total))));
                 if half_close {
                     let facts = facts.take();
                     let old = facts.iter().find(|event| event.0 == "exchange-opened")
@@ -348,7 +314,7 @@ fn shares_driver_storage_with_h1() {
                     client.ingress().ingest(&input[..read]).expect("H2 ingress");
                     while let Some(event) = client.ingress().poll_event() {
                         match event {
-                            Event::Headers {
+                            Event::Head {
                                 stream_id,
                                 head,
                                 boundary,
@@ -368,7 +334,9 @@ fn shares_driver_storage_with_h1() {
                                 boundary,
                             } => {
                                 assert_eq!(stream_id, stream);
-                                data.for_each(|bytes| body.extend_from_slice(bytes));
+                                for bytes in data.chunks() {
+                                    body.extend_from_slice(bytes);
+                                }
                                 ended |= matches!(boundary, Boundary::End);
                             }
                             Event::GoAway { last_stream_id, error, .. } => {
@@ -416,7 +384,7 @@ fn shares_driver_storage_with_h1() {
                         assert_eq!(status.as_deref(), Some(b"200".as_slice()));
                         assert!(body.is_empty(), "output FIN before input EOF");
                         assert!(matches!(client.streams().try_send(initial, &[], Boundary::End)
-                            .expect("legal tunnel EOF"), DataOutcome::Ended));
+                            .expect("legal tunnel EOF"), ControlFlow::Continue(0)));
                         client.control().ping(*b"half-end").expect("failure settlement fence");
                         common::h2::peer::flush(&mut client, &mut wire).expect("EOF and fence");
                         ended = false;
@@ -499,17 +467,14 @@ fn mixed_grpc(reject: bool, pressure: bool) {
             let mut reports = Reports::new(
                 layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE],
             );
-            let mut finish = session::Completion::new();
-            let terminal = Cell::new(None);
-            let mut attempt = dope::core::driver::life::creation::Attempt::new();
-            let generation = executor::Build::try_build(context, &mut attempt, layout);
+            let terminal = Cell::new(Ok(None));
+            let generation = executor::Build::try_build(context, layout);
             generation.as_ref().map_err(|cause| cause.kind()).expect("driver creation");
             let generation = generation.ok().expect("checked driver creation");
-            let mut teardown = dope::core::driver::life::domain::Teardown::default();
             {
-                let result = executor::enter(
-                generation, &mut teardown, storage,
-                Run::new(|storage, mut session| {
+                let result = generation.run(
+                storage, (),
+                |(), storage, session| {
                 let (owner, bank) = storage.pinned().get_ref();
                 let wire = owner.bind(endpoint::Config::from(
                     tls::server_config(None).expect("mixed TLS config"),
@@ -519,73 +484,40 @@ fn mixed_grpc(reject: bool, pressure: bool) {
                     let hash = dope::runtime::random::HashState::new(&session.driver(),
                         dope::manifold::network::listener::Domain::for_listener(2));
                     let prepared = plan.tasks(1).report(
-                    |failure: Failure<
-                        '_, '_, '_, Tls<roles::Server>, KeyTag<2>,
-                        sark_grpc::server::runtime::run::Failure,
-                        sark_h2::server::task::Build<sark_grpc::server::runtime::state::Error>,
-                    >| match failure {
-                        Failure::Wire { cause, .. } => panic!("mixed wire: {:?}", cause.into_parts().0),
-                        Failure::Construction(cause) => {
-                            assert!(matches!(cause, sark_h2::server::task::Build::Deadlines(
-                                o3::depot::heap::Error::Allocation { capacity, error: o3::alloc::Exhausted, .. }
-                            ) if capacity.raw() == 2), "{cause:?}");
-                            assert!(terminal.replace(Some(true)).is_none());
-                        }
-                        Failure::Drive {
-                            cause: sark_h2::server::app::Error::Connection(
-                                sark_h2::conn::Error::CriticalDeadline,
-                            ),
-                            ..
-                        } if !pressure => assert!(terminal.replace(Some(false)).is_none()),
-                        Failure::Drive {
-                            cause: sark_h2::server::app::Error::Connection(
-                                sark_h2::conn::Error::HeaderDecodeFull { used: 1, limit: 1 },
-                            ),
-                            ..
-                        } if pressure => assert!(terminal.replace(Some(false)).is_none()),
-                        Failure::Drive { cause, .. } | Failure::Diagnostic { cause, .. } => {
-                            panic!("mixed drive: {cause:?}")
-                        }
-                        Failure::Output { cause, .. } => panic!("mixed output: {cause:?}"),
-                        Failure::Response { cause, .. } => panic!("mixed response: {cause:?}"),
-                        Failure::Open(cause) => panic!("mixed TLS open: {:?}", cause.into_cause()),
-                    },
+                    tls::MixedFaults { terminal: &terminal, pressure },
                 ).prepare_in(wire, hash, &mut session.driver()).expect("mixed TLS preparation");
 
                         let state = std::pin::pin!(State(Cell::new(0), false));
                         let state = state.as_ref().get_ref();
-                        Brand::with(|brand| {
-                                           let prepared = prepared.try_configure(tls::Deadlines(deadline::config::Config::try_new(
+                        Token::scope(|brand| {
+                                           let prepared = prepared.try_configure::<tls::Rpc, _, _>(tls::Deadlines(deadline::config::Config::try_new(
                                 deadline::Phase::Handler, Duration::from_secs(2),
                             ).expect("HTTP handler deadline").try_with(
                                 deadline::Phase::Head, Duration::from_secs(2),
-                            ).expect("partial HTTP head deadline"), reject), sark_grpc::server::runtime::run::Application::new(tls::Rpc, bank))
+                            ).expect("partial HTTP head deadline"), reject), bank)
                                                .expect("H2 protocol and retention");
                                            let factory = Shared::try_h2::<Tls<roles::Server>, KeyTag<2>>(
                             brand, state, sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
                             let completed = {
                                 let (watch, wait) = watch.split();
                                 let listener = prepared.build(factory, watch, &mut session.driver()).expect("mixed TLS listener");
-                                session.with_quiesce(&mut finish, listener, Duration::from_secs(2), |app| {
+                                session.with_quiesce(listener, Duration::from_secs(2), |app| {
                                     app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                                 })
                             };
-                            watch.finish::<Infallible, _, _>(completed.map_err(lending::Error::Run))
-                                .as_ref().map_err(|cause| match cause {
-                                    lending::Error::Build(never) => match *never {},
-                                    lending::Error::Run(cause) => cause.cause(),
-                                }).expect("mixed session").as_ref().expect("mixed drive");
+                            watch.finish(completed)
+                                .as_ref().map_err(|cause| cause.cause()).expect("mixed session").as_ref().expect("mixed drive");
                         });
                         assert_eq!(state.0.get(), if reject || pressure { 0 } else { 5 }, "HTTP siblings and follow-up");
-                    
+
                 };
-            }),
-                |event| reports.push(event),
+            },
+                &mut reports,
             );
                 result.as_ref().map_err(|error| error.cause()).expect("mixed topology");
             };
             assert!(reports.events().expect("mixed retirement").is_empty(), "{reports:?}");
-            Ok::<_, Infallible>(terminal.get())
+            Ok::<_, Infallible>(terminal.replace(Ok(None)))
         },
         |address| {
             let mut socket = TcpStream::connect(address).expect("mixed TLS connect");
@@ -642,7 +574,7 @@ fn mixed_grpc(reject: bool, pressure: bool) {
                     client.ingress().ingest(&input[..read]).expect("resumed ingress");
                     while let Some(event) = client.ingress().poll_event() {
                         match event {
-                            Event::Headers { stream_id, head, boundary: Boundary::End, .. } => {
+                            Event::Head { stream_id, head, boundary: Boundary::End, .. } => {
                                 assert_eq!(stream_id.id(), rpc);
                                 assert_eq!(Status::from_fields(head.fields()).expect("resumed status").code(),
                                     GrpcCode::Unimplemented);
@@ -662,7 +594,7 @@ fn mixed_grpc(reject: bool, pressure: bool) {
                 let first = client.streams().headers().request(fields, Boundary::More)
                     .expect("buffered gRPC head");
                 assert!(matches!(client.streams().try_send(first, &frame, Boundary::More)
-                    .expect("gRPC message"), DataOutcome::Sent(bytes) if bytes.get() == frame.len()));
+                    .expect("gRPC message"), ControlFlow::Continue(bytes) if bytes == frame.len()));
                 client.streams().headers().trail(first, [Entry::new(
                     field::literal!(Lower::try_bytes(b"x-request-tail")),
                     field::literal!(Value::try_bytes(b"tail-only")),
@@ -693,7 +625,7 @@ fn mixed_grpc(reject: bool, pressure: bool) {
                     if !late {
                         assert!(matches!(
                             client.streams().try_send(stream, &frame, Boundary::More).expect("gRPC message"),
-                            DataOutcome::Sent(bytes) if bytes.get() == frame.len()
+                            ControlFlow::Continue(bytes) if bytes == frame.len()
                         ));
                         client.streams().headers().trail(stream, [Entry::new(
                             field::literal!(Lower::try_bytes(b"x-request-tail")),
@@ -721,26 +653,24 @@ fn mixed_grpc(reject: bool, pressure: bool) {
                     };
                     while let Some(event) = client.ingress().poll_event() {
                         match event {
-                            Event::Headers { stream_id, head, boundary, section } => {
+                            Event::Head { stream_id, head, boundary } => {
                                 let index = index(stream_id.id());
-                                match section {
-                                    Section::Initial => {
-                                        assert!(!std::mem::replace(&mut heads[index], true));
-                                        assert_eq!(head.fields().iter().find(|field| field.name == b":status")
-                                            .map(|field| field.value), Some(b"200".as_slice()));
-                                        assert_eq!(head.fields().iter().any(|field|
-                                            field.name == b"content-type" && field.value == b"application/grpc+proto"
-                                        ), index == 1);
-                                        assert!(!head.fields().iter().any(|field| field.name == b"grpc-status"));
-                                    }
-                                    Section::Trailing => {
-                                        assert_eq!(index, 1, "gRPC trailers stay on their stream");
-                                        assert!(heads[index] && !ended[index]);
-                                        assert_eq!(boundary, Boundary::End);
-                                        let code = Status::from_fields(head.fields()).expect("gRPC status").code();
-                                        assert!(status.replace(code).is_none(), "one terminal status");
-                                    }
-                                }
+                                assert!(!std::mem::replace(&mut heads[index], true));
+                                assert_eq!(head.fields().iter().find(|field| field.name == b":status")
+                                    .map(|field| field.value), Some(b"200".as_slice()));
+                                assert_eq!(head.fields().iter().any(|field|
+                                    field.name == b"content-type" && field.value == b"application/grpc+proto"
+                                ), index == 1);
+                                assert!(!head.fields().iter().any(|field| field.name == b"grpc-status"));
+                                ended[index] |= boundary == Boundary::End;
+                            }
+                            Event::Trailers { stream_id, head, boundary } => {
+                                let index = index(stream_id.id());
+                                assert_eq!(index, 1, "gRPC trailers stay on their stream");
+                                assert!(heads[index] && !ended[index]);
+                                assert_eq!(boundary, Boundary::End);
+                                let code = Status::from_fields(head.fields()).expect("gRPC status").code();
+                                assert!(status.replace(code).is_none(), "one terminal status");
                                 ended[index] |= boundary == Boundary::End;
                             }
                             Event::Data { stream_id, data, boundary } => {
@@ -749,7 +679,9 @@ fn mixed_grpc(reject: bool, pressure: bool) {
                                     assert_eq!(boundary, Boundary::More, "status ends gRPC");
                                 }
                                 assert!(heads[index] && !ended[index]);
-                                data.for_each(|bytes| bodies[index].extend_from_slice(bytes));
+                                for bytes in data.chunks() {
+                                    bodies[index].extend_from_slice(bytes);
+                                }
                                 ended[index] |= boundary == Boundary::End;
                             }
                             Event::Ping { ack: frame::Ack::Complete, opaque } => {
@@ -757,7 +689,7 @@ fn mixed_grpc(reject: bool, pressure: bool) {
                                 assert!(matches!(
                                     client.streams().try_send(http, &[], Boundary::End)
                                         .expect("finish held HTTP input"),
-                                    DataOutcome::Ended
+                                    ControlFlow::Continue(0)
                                 ));
                             }
                             Event::StreamReset { stream_id, error, validation, .. } => panic!(
@@ -778,7 +710,7 @@ fn mixed_grpc(reject: bool, pressure: bool) {
                         assert!(matches!(
                             client.streams().try_send(rpc.expect("finished gRPC"), &[], Boundary::End)
                                 .expect("late gRPC input end"),
-                            DataOutcome::Ended
+                            ControlFlow::Continue(0)
                         ));
                         client.control().ping(*b"old-tail").expect("late input fence");
                         common::h2::peer::flush(&mut client, &mut wire).expect("old input tail and fence");
@@ -820,6 +752,6 @@ fn mixed_grpc(reject: bool, pressure: bool) {
             }
             wire.sock.read_to_end(&mut Vec::new()).expect("mixed TLS retirement");
         },
-        |terminal| assert_eq!(terminal.expect("mixed TLS server"), Some(reject)),
+        |terminal| assert_eq!(terminal.expect("mixed TLS server"), Ok(Some(reject))),
     ).expect("HTTP and gRPC share one TLS H2 connection");
 }

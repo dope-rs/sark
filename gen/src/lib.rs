@@ -54,7 +54,19 @@ pub fn define_route(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     emit(
         |paths| {
             paths.h1.require()?;
-            App::new(paths, input).map(|app| app.expand(paths, runtime::H1::Available(None)))
+            App::new(paths, input).and_then(|app| app.expand(paths, runtime::H1::Available(None)))
+        },
+        runtime::Requirement::Fiber,
+    )
+}
+
+#[proc_macro]
+pub fn serve(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = syn::parse_macro_input!(input as app::inputs::Serving);
+    emit(
+        |paths| {
+            paths.h1.require()?;
+            app::App::serving(paths, input)
         },
         runtime::Requirement::Fiber,
     )
@@ -68,7 +80,7 @@ pub fn define_cleartext_route(input: proc_macro::TokenStream) -> proc_macro::Tok
             paths.h1.require()?;
             let h2 = runtime::require("sark-h2", "define_cleartext_route")?;
             app::App::new(paths, input)
-                .map(|app| app.expand(paths, runtime::H1::Available(Some(h2))))
+                .and_then(|app| app.expand(paths, runtime::H1::Available(Some(h2))))
         },
         runtime::Requirement::Fiber,
     )
@@ -81,7 +93,7 @@ pub fn define_task_route(input: proc_macro::TokenStream) -> proc_macro::TokenStr
     use self::app::App;
     let input = syn::parse_macro_input!(input as app::inputs::Input);
     emit(
-        |paths| App::new(paths, input).map(|app| app.expand(paths, runtime::H1::Missing)),
+        |paths| App::new(paths, input).and_then(|app| app.expand(paths, runtime::H1::Missing)),
         runtime::Requirement::Fiber,
     )
 }
@@ -94,7 +106,7 @@ pub fn define_router(input: proc_macro::TokenStream) -> proc_macro::TokenStream 
     use self::app::App;
     let input = syn::parse_macro_input!(input as app::inputs::Input);
     emit(
-        |paths| App::new_router(paths, input).map(|app| app.router(paths)),
+        |paths| App::new_router(paths, input).and_then(|app| app.router(paths)),
         runtime::Requirement::Portable,
     )
 }

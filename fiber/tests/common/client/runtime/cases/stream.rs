@@ -1,14 +1,10 @@
 use std::{convert::Infallible, net::SocketAddr, num::NonZero, time::Duration};
 
-use dope::{
-    core::io::Report,
-    manifold::client::attempt::queue::mailbox,
-    core::executor::drive,
-};
-use dope_fiber::{BlockOn as _, task::time::sleep};
+use dope::core::executor::task::time::sleep;
+use dope::{core::executor::drive, core::io::Report, manifold::client::attempt::queue::mailbox};
 use dope_test::alloc::Tracker;
-use sark_client::{Failure, protocol::response};
 use sark_client::config::Config;
+use sark_client::{Failure, protocol::response};
 use sark_http::method::Method;
 
 use crate::common::client::runtime::{
@@ -90,21 +86,21 @@ impl<'a> Stream<'a> {
                     app.wait().map_err(Step::Wait)?;
                     let outcome = (|| match scenario {
                         Scenario::Interleave { first, second, gap } => {
-                            let mut first = app.app.block_on(client.stream_get(first)).map_err(Exchange::Drive)?.map_err(|error| Exchange::Response(error.widen()))?;
-                            let event = app.app.block_on(first.next_event()).map_err(Exchange::Drive)?.ok_or(Exchange::Head(None))?.map_err(|error| Exchange::Response(error.widen()))?;
+                            let mut first = app.app.drive(client.stream_get(first)).map_err(Exchange::Drive)?.map_err(|error| Exchange::Response(error.widen()))?;
+                            let event = app.app.drive(&mut first).map_err(Exchange::Drive)?.ok_or(Exchange::Head(None))?.map_err(|error| Exchange::Response(error.widen()))?;
                             if !matches!(&event, response::Event::Head(_)) { return Err(Exchange::Head(Some(event))); }
                             if !gap.is_zero() {
                                 let sleep = client.sleep(gap).map_err(Exchange::Timer)?;
-                                app.app.block_on(sleep).map_err(Exchange::Drive)?;
+                                app.app.drive(sleep).map_err(Exchange::Drive)?;
                             }
-                            let second = app.app.block_on(client.get(second)).map_err(Exchange::Drive)?.map_err(|error| Exchange::Response(error.widen()))?;
-                            while let Some(event) = app.app.block_on(first.next_event()).map_err(Exchange::Drive)? {
+                            let second = app.app.drive(client.get(second)).map_err(Exchange::Drive)?.map_err(|error| Exchange::Response(error.widen()))?;
+                            while let Some(event) = app.app.drive(&mut first).map_err(Exchange::Drive)? {
                                 event.map_err(|error| Exchange::Response(error.widen()))?;
                             }
                             Ok(second.status().as_u16())
                         }
                         Scenario::Cancel { first, method, second, body } => {
-                            app.app.block_on(dope_fiber::fiber!('_ => async move {
+                            app.app.drive(dope_fiber::fiber!('_ => async move {
                                 let first = client.stream_get(first).await.map_err(|error| Exchange::Response(error.widen()))?;
                                 let ((), [allocs, frees]) = Tracker::counts(|| drop(first));
                                 if (allocs, frees) != (0, 0) {
@@ -120,25 +116,25 @@ impl<'a> Stream<'a> {
                     terminal,
                 ).map_err(Error::Fixed)?.map_err(Error::Step)?,
             Flavor::OnDemand => origins::Plan::new(config, capacity.get(), 2, 1).map_err(Error::DynamicPlan)?
-                .enter((), move |mut app| -> Result<_, Step> {
+                .enter((), move |app| -> Result<_, Step> {
                     let client = app.handle;
                     let outcome = (|| match scenario {
                         Scenario::Interleave { first, second, gap } => {
-                            let mut first = app.app.block_on(client.stream_get(first)).map_err(Exchange::Drive)?.map_err(Exchange::Response)?;
-                            let event = app.app.block_on(first.next_event()).map_err(Exchange::Drive)?.ok_or(Exchange::Head(None))?.map_err(|error| Exchange::Response(error.widen()))?;
+                            let mut first = app.app.drive(client.stream_get(first)).map_err(Exchange::Drive)?.map_err(Exchange::Response)?;
+                            let event = app.app.drive(&mut first).map_err(Exchange::Drive)?.ok_or(Exchange::Head(None))?.map_err(|error| Exchange::Response(error.widen()))?;
                             if !matches!(&event, response::Event::Head(_)) { return Err(Exchange::Head(Some(event))); }
                             if !gap.is_zero() {
                                 let sleep = client.sleep(gap).map_err(Exchange::Timer)?;
-                                app.app.block_on(sleep).map_err(Exchange::Drive)?;
+                                app.app.drive(sleep).map_err(Exchange::Drive)?;
                             }
-                            let second = app.app.block_on(client.get(second)).map_err(Exchange::Drive)?.map_err(Exchange::Response)?;
-                            while let Some(event) = app.app.block_on(first.next_event()).map_err(Exchange::Drive)? {
+                            let second = app.app.drive(client.get(second)).map_err(Exchange::Drive)?.map_err(Exchange::Response)?;
+                            while let Some(event) = app.app.drive(&mut first).map_err(Exchange::Drive)? {
                                 event.map_err(|error| Exchange::Response(error.widen()))?;
                             }
                             Ok(second.status().as_u16())
                         }
                         Scenario::Cancel { first, method, second, body } => {
-                            app.app.block_on(dope_fiber::fiber!('_ => async move {
+                            app.app.drive(dope_fiber::fiber!('_ => async move {
                                 let first = client.stream_get(first).await.map_err(Exchange::Response)?;
                                 let ((), [allocs, frees]) = Tracker::counts(|| drop(first));
                                 if (allocs, frees) != (0, 0) {

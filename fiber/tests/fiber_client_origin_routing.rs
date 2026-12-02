@@ -10,8 +10,8 @@ use common::client::{
         peer::{self, Response as _},
     },
 };
-use dope_fiber::BlockOn as _;
 use dope_test::harness::peer::{AcceptScript, Stream};
+use o3::buffer::raw::Chunks as _;
 use sark_client::config::Config;
 use sark_http::method::Method;
 
@@ -46,7 +46,7 @@ fn redirect_cannot_replay_secrets() {
                     (),
                     |mut app| {
                         let failure = app.app
-                            .block_on(app.handle.collect_with(Method::POST, "/start", &SECRETS, SECRET_BODY))
+                            .drive(app.handle.send_with(Method::POST, "/start", &SECRETS, SECRET_BODY))
                             .expect("drive HTTP request")
                             .err()
                             .expect("cross-origin redirect must fail");
@@ -86,7 +86,7 @@ fn absolute_rejects_headers_and_body_before_dial() {
             for (headers, body) in [(&SECRETS[2..], &[][..]), (&[][..], SECRET_BODY)] {
                 let failure = app
                     .app
-                    .block_on(app.handle.collect_with(Method::POST, &path, headers, body))
+                    .drive(app.handle.send_with(Method::POST, &path, headers, body))
                     .expect("drive HTTP request")
                     .err()
                     .expect("cross-origin request must fail");
@@ -128,7 +128,7 @@ fn redirect_alias_reuses_origin() {
         },
         |server| {
             let path = format!("http://{}/start", server.addr());
-            let response = origins::Plan::new(
+            origins::Plan::new(
                 Config::new(base.local_addr().expect("configured address").to_string()),
                 2,
                 1,
@@ -138,16 +138,17 @@ fn redirect_alias_reuses_origin() {
             .enter(
                 (),
                 |mut app| {
-                    app.app
-                        .block_on(app.handle.collect(Method::GET, &path, &[]))
+                    let response = app
+                        .app
+                        .drive(app.handle.send(Method::GET, &path, &[]))
                         .expect("drive HTTP request")
-                        .expect("same-origin redirect response")
+                        .expect("same-origin redirect response");
+                    assert!(response.chunks().flatten().eq(b"arrived"));
                 },
                 &mut Shutdown,
                 |cause| panic!("{cause:?}"),
             )
             .expect("client scope");
-            assert_eq!(response.body().as_slice(), b"arrived");
             server.stop().expect("peer thread").expect("stop origin");
         },
     )
@@ -183,35 +184,24 @@ fn routes_each_origin() {
                         format!("http://{}/second", second.addr()),
                         format!("http://{}/again", first.addr()),
                     ];
-                    let replies =
-                        origins::Plan::new(Config::new(first.addr().to_string()), 2, 1, 2)
-                            .expect("dynamic client plan")
-                            .enter(
-                                (),
-                                |mut app| {
-                                    paths
-                                        .iter()
-                                        .map(|path| {
-                                            app.app
-                                                .block_on(app.handle.collect(
-                                                    Method::GET,
-                                                    path,
-                                                    &[],
-                                                ))
-                                                .expect("drive HTTP request")
-                                                .expect("HTTP response")
-                                        })
-                                        .collect::<Vec<_>>()
-                                },
-                                &mut Shutdown,
-                                |cause| panic!("{cause:?}"),
-                            )
-                            .expect("client scope");
-                    let bodies = replies
-                        .iter()
-                        .map(|response| response.body().as_slice())
-                        .collect::<Vec<_>>();
-                    assert_eq!(bodies, [b"A".as_slice(), b"B".as_slice(), b"A".as_slice()]);
+                    origins::Plan::new(Config::new(first.addr().to_string()), 2, 1, 2)
+                        .expect("dynamic client plan")
+                        .enter(
+                            (),
+                            |mut app| {
+                                for (path, expected) in paths.iter().zip([b"A", b"B", b"A"]) {
+                                    let response = app
+                                        .app
+                                        .drive(app.handle.send(Method::GET, path, &[]))
+                                        .expect("drive HTTP request")
+                                        .expect("HTTP response");
+                                    assert!(response.chunks().flatten().eq(expected));
+                                }
+                            },
+                            &mut Shutdown,
+                            |cause| panic!("{cause:?}"),
+                        )
+                        .expect("client scope");
                     first
                         .stop()
                         .expect("peer thread")

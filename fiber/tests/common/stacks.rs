@@ -1,6 +1,8 @@
 use std::{cell::Cell, fmt, time::Duration};
 
+use dope::core::executor::task::time::sleep;
 use dope::{
+    core::executor,
     core::{
         BranchError,
         driver::{
@@ -10,20 +12,15 @@ use dope::{
         io::socket::Listener,
     },
     manifold::network::listener::conn,
-    core::executor,
-};
-use dope_fiber::task::{
-    storage::scope::Brand,
-    time::sleep::{self, TimerExt as _},
 };
 use dope_test::harness::{observe::VecCellExt as _, signals::Progress};
+use o3::base::cell::region::Token;
 use sark_core::{
     body, deadline,
     life::{self, audit},
 };
 use sark_fiber::Config;
 use sark_fiber::dope::manifold::network::wire;
-use sark_fiber::dope::manifold::network::wire::domain;
 use sark_h1::server::{run, run::prepare};
 use sark_http::payload::response::status;
 
@@ -112,45 +109,60 @@ where
     for<'d> O: life::Observer<conn::Id<'d, KeyTag<{ server::HTTP_LISTENER_ID }>>, u64>,
 {
     use dope::{
-        core::driver::life::{creation::Attempt, domain::Teardown},
         manifold::{network::listener as native, timing::interval::Interval},
-        core::{executor::session}, runtime::{random::HashState},
+        runtime::random::HashState,
     };
     let (plan, clock, layout) = plan.with_bound(listener).prepare()?;
-    let mut finish = session::Completion::new();
-    let mut attempt = Attempt::new();
-    let generation = match context.try_build(&mut attempt, layout) {
+    let generation = match context.try_build(layout) {
         Ok(generation) => generation,
         Err(cause) => terminal(&("driver creation", cause.kind())),
     };
-    let mut teardown = Teardown::default();
-    let result = executor::enter(
-        generation, &mut teardown, (),
-        dope_test::scope::Run::new(|_, mut session| Brand::with(|brand| {
-            let (install, deadline) = plan.into_install(domain::Local::new(wire::Identity));
-            let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
-            let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
-            let binding = prepared.binding(session.driver().driver_ref());
-            let app = Routes::try_with_observer(
-                brand, state, Config::new(server::MAX_CONNECTIONS), probe,
-                binding, deadline, &clock,
-            ).expect("observed app");
-            let watch = native::Watch::new();
-            let listener = prepared.build(app, &watch, &mut session.driver()).expect("listener build");
-            let date = Interval::<KeyTag<{ server::DATE_UPDATER_ID }>>::every_second(&mut session.driver()).expect("Date interval");
-            let root = run::Root::new(listener, &clock, date);
-            let outcome = session.with_quiesce(&mut finish, root, Duration::from_secs(2), |app| app.run());
-            match &outcome {
-                Ok(Ok(_)) => {}
-                Ok(Err(cause)) => terminal(&("drive", cause)),
-                Err(cause) => terminal(&("session", cause.cause())),
-            }
-            drop(outcome);
-            assert!(watch.error().is_none(), "listener accept");
-        })),
+    let result = generation.run(
+        (),
+        (),
+        |(), _, session| {
+            Token::scope(|brand| {
+                let (install, deadline) = plan.into_install(wire::Identity);
+                let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
+                let prepared = install
+                    .prepare(hash, &mut session.driver())
+                    .expect("listener preparation");
+                let binding = prepared.binding(session.driver().driver_ref());
+                let app = Routes::try_new(
+                    brand,
+                    state,
+                    Config::new(server::MAX_CONNECTIONS),
+                    life::mode::Observed::new(probe),
+                    binding,
+                    deadline,
+                    &clock,
+                )
+                .expect("observed app");
+                let watch = native::Watch::new();
+                let listener = prepared
+                    .build(app, &watch, &mut session.driver())
+                    .expect("listener build");
+                let date = Interval::<KeyTag<{ server::DATE_UPDATER_ID }>>::every_second(
+                    &mut session.driver(),
+                )
+                .expect("Date interval");
+                let root = run::Root::new(listener, &clock, date);
+                let outcome = session.with_quiesce(root, Duration::from_secs(2), |app| app.run());
+                match &outcome {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(cause)) => terminal(&("drive", cause)),
+                    Err(cause) => terminal(&("session", cause.cause())),
+                }
+                drop(outcome);
+                assert!(watch.error().is_none(), "listener accept");
+            })
+        },
         policy,
     );
-    result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
+    result
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
     Ok(())
 }
 
@@ -245,7 +257,9 @@ impl<'d, ID: Identity, D: Fn(&dyn fmt::Debug)> life::Observer<conn::Id<'d, ID>, 
 
     fn audit(&mut self, _: conn::Id<'d, ID>, state: audit::Snapshot) {
         use sark_core::life::audit::Capability;
-        if state.capabilities().contains(Capability::TASK_COMPLETION_SLOTS)
+        if state
+            .capabilities()
+            .contains(Capability::TASK_COMPLETION_SLOTS)
             && !state.is_zero(Capability::TASK_COMPLETION_SLOTS)
             && self.1.get().is_none()
         {

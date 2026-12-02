@@ -20,10 +20,9 @@ use dope::core::BranchError;
 use dope::core::driver::route::{FrameworkTag, Tag, kind};
 use dope::core::driver::settings::errors::Claim;
 use dope::core::driver::storage::With;
-use dope::manifold::network::wire;
-use dope::manifold::network::wire::domain;
 use dope::core::executor::session;
 use dope::core::topology;
+use dope::manifold::network::wire;
 use dope_test::{
     harness::{peer::Error as PeerError, server::Pair},
     reclaim,
@@ -229,19 +228,14 @@ fn timer_floor_covers_all() {
                                     &(),
                                     sark_fiber::Config::new(MAX_CONNECTIONS),
                                 );
-                                plan.install(
-                                    stage,
-                                    domain::Local::new(wire::Identity),
-                                    app,
-                                    |root, _wait, stage| {
-                                        let result = stage
-                                            .run_quiesce(&mut finish, root, Duration::from_secs(2))
-                                            .map_err(topology::Failure::Run)?;
-                                        result.map_err(|error| {
-                                            topology::Failure::Run(session::Error::Drive(error))
-                                        })
-                                    },
-                                )
+                                plan.install(stage, wire::Identity, app, |root, _wait, stage| {
+                                    let result = stage
+                                        .run_quiesce(&mut finish, root, Duration::from_secs(2))
+                                        .map_err(topology::Failure::Run)?;
+                                    result.map_err(|error| {
+                                        topology::Failure::Run(session::Error::Drive(error))
+                                    })
+                                })
                                 .map_err(topology::Failure::Install)?
                             })
                         },

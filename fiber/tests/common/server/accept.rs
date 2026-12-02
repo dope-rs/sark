@@ -69,9 +69,7 @@ pub fn duplicate(address: SocketAddr) -> io::Result<OwnedFd> {
         let local = Addr::local(duplicate.as_fd())
             .ok()
             .and_then(|local| local.into_std().ok());
-        if local == Some(address)
-            && Backend::is_listening::<Errno>(duplicate.as_fd()).unwrap_or(false)
-        {
+        if local == Some(address) && Backend::is_listening(duplicate.as_fd()).unwrap_or(false) {
             return Ok(duplicate);
         }
     }

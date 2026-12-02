@@ -1,6 +1,6 @@
 use std::{cell::Cell, collections::VecDeque, pin::Pin, rc::Rc, task::Poll};
 
-use dope_fiber::{abi, context::PollCall};
+use dope::core::executor::task::{PollCall, Stream};
 
 #[derive(Default)]
 pub struct Trace {
@@ -46,7 +46,7 @@ impl<T> PinnedDrop for Chunks<T> {
     }
 }
 
-impl<'d, T> abi::Stream<'d> for Chunks<T> {
+impl<'d, T> Stream<'d> for Chunks<T> {
     type Item = T;
     fn poll_next(call: PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
         let (self_, cx) = call.into_parts();

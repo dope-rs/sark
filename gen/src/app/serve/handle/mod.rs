@@ -23,7 +23,10 @@ pub(super) struct Context<'view, 'source, 'spec> {
 fn guard_type(guards: &[syn::TypePath]) -> Option<proc_macro2::TokenStream> {
     let mut guards = guards.iter().rev();
     let last = guards.next()?;
-    Some(guards.fold(quote::quote!(#last), |tail, head| quote::quote!((#head, #tail))))
+    Some(guards.fold(
+        quote::quote!(#last),
+        |tail, head| quote::quote!((#head, #tail)),
+    ))
 }
 
 impl<'view, 'source, 'spec> Context<'view, 'source, 'spec> {
@@ -47,7 +50,8 @@ pub(super) fn build<'source, 'spec>(
     plan: &'source serve::ProtocolPlan<'spec>,
     exec: &serve::Execution<'source, 'spec>,
     h1: Option<&H1Plan<'source, 'spec>>,
-) -> proc_macro2::TokenStream {
+    entry: Option<&crate::app::inputs::Serving>,
+) -> syn::Result<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
     let context = Context::new(plan, exec);
     let dispatch = dispatch::Dispatch::build(paths, &context);
     let head = head::Head::build(
@@ -57,25 +61,22 @@ pub(super) fn build<'source, 'spec>(
         &context.plan.entries,
         context.plan.duplex.connect(),
     );
-    let body = task::body::build(paths, &context);
-    let decode = decode::Decode::build(
-        paths,
-        context.plan.spec,
-        &dispatch.methods,
-        &head,
-        &context.plan.entries,
-        &context.plan.spec.state_generics.lifetime("env"),
-    );
-    let (app, direct, queued) =
-        app::build(paths, plan, exec, h1, &decode.contract, &dispatch.shape);
-    let tasks = tasks::Tasks::build(paths, &context, &queued);
-    let neutral = task::build(paths, &context, &dispatch, &decode, &tasks, &body);
+    let body = task::body::build(paths, &context)?;
+    let (app, direct, h2_queued, h3_queued, entry) =
+        app::build(paths, plan, exec, h1, &dispatch.shape, entry);
+    let tasks = tasks::Tasks::build(paths, &context, &h3_queued);
+    let neutral = task::build(
+        paths, &context, &dispatch, &head, &tasks, &body, &h2_queued, &h3_queued,
+    )?;
     let duplex = plan.duplex.definitions(paths, h1.is_some());
     let h1 = h1.map(|plan| h1::build(paths, &context, plan, &dispatch, &head.names, &direct));
-    quote::quote! {
-        #app
-        #duplex
-        #neutral
-        #h1
-    }
+    Ok((
+        quote::quote! {
+            #app
+            #duplex
+            #neutral
+            #h1
+        },
+        entry,
+    ))
 }

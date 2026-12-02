@@ -15,47 +15,36 @@ pub(super) struct Output {
     error: Option<io::Error>,
 }
 
-pub(super) fn finish_run<I: fmt::Debug, O, T, Q: executor::Startup>(
-    result: sark_fiber::server::Outcome<'_, I, O, T, Q>,
-    output: &mut Output,
+pub(super) fn finish_run<O, B: fmt::Debug, T, E: fmt::Debug, Q: executor::Startup>(
+    result: Result<T, dope::core::client::provider::Error<O, B, T, E, Q>>,
+    mut output: Output,
 ) -> Result<T, Error>
 where
     Q::Error: fmt::Debug,
 {
-    use dope::{core::driver::life::domain, core::topology::lending};
     match result {
-        Ok(Ok(Ok(value))) => return match output.error.take() {
+        Ok(value) => match output.error {
             Some(error) => Err(BranchError::Second(error)),
             None => Ok(value),
         },
-        Ok(Ok(Err(error))) => output.write(format_args!("worker execution: {error:?}")),
-        Ok(Err(lending::Error::Build(cause))) => {
-            output.write(format_args!("worker construction: {cause:?}"));
-        }
-        Ok(Err(lending::Error::Run(cause))) => {
-            output.write(format_args!("worker session: {:?}", cause.cause()));
-            if let Some(Err(error)) = cause.output() {
-                output.write(format_args!("worker execution: {error:?}"));
+        Err(error) => {
+            let cause = error.cause();
+            output.write(format_args!("worker failure: {cause:?}"));
+            match cause {
+                dope::core::client::provider::Cause::Session(_)
+                | dope::core::client::provider::Cause::Close {
+                    retained: Err(BranchError::Second(_)),
+                    ..
+                } => {
+                    if let Some(Err(cause)) = error.output() {
+                        output.write(format_args!("worker execution: {cause:?}"));
+                    }
+                }
+                _ => {}
             }
+            Err(BranchError::First(output.error))
         }
-        Err(BranchError::First(error)) => {
-            output.write(format_args!("worker runtime: {:?}", error.cause.kind()));
-        }
-        Err(BranchError::Second(error)) => match &error {
-            domain::Error::Storage(never) => match *never {},
-            domain::Error::Close(state) => {
-                let result = state.result().as_ref().map(|result| match result {
-                    Ok(output) => Ok(output.as_ref().map(|_| ())),
-                    Err(lending::Error::Build(cause)) => Err(BranchError::First(cause)),
-                    Err(lending::Error::Run(cause)) => Err(BranchError::Second(cause.cause())),
-                });
-                output.write(format_args!(
-                    "worker close: result={result:?}, failure={:?}", state.failure(),
-                ));
-            }
-        },
     }
-    Err(BranchError::First(output.error.take()))
 }
 
 impl dope::core::io::Report for Output {
@@ -76,4 +65,3 @@ pub(super) fn write(message: fmt::Arguments<'_>) -> io::Result<()> {
     let mut stderr = File::from(io::stderr().as_fd().try_clone_to_owned()?);
     writeln!(stderr, "{message}")
 }
-

@@ -25,23 +25,24 @@ fn rejects_head_once() {
         }
         field.extend_from_slice(b"\r\n");
     }
+    let additional = [
+        (
+            b"POST /body HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: ".as_slice(),
+            b"gzip, chunked\r\n\r\n".as_slice(),
+            b"501 ".as_slice(),
+        ),
+        (
+            b"POST /missing HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: ".as_slice(),
+            b"gzip, chunked\r\n\r\n".as_slice(),
+            b"400 ".as_slice(),
+        ),
+        (COLD, fields[0].as_slice(), b"404 ".as_slice()),
+        (COLD, fields[1].as_slice(), b"413 ".as_slice()),
+    ];
     let events = keep::record(|cause| panic!("server: {cause:?}"), |address| {
         let cases = REJECTED_REQUESTS.into_iter()
             .map(|(prefix, suffix)| (prefix, suffix, b"400 ".as_slice()))
-            .chain([
-                (
-                    b"POST /body HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: ".as_slice(),
-                    b"gzip, chunked\r\n\r\n".as_slice(),
-                    b"501 ".as_slice(),
-                ),
-                (
-                    b"POST /missing HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: ".as_slice(),
-                    b"gzip, chunked\r\n\r\n".as_slice(),
-                    b"400 ".as_slice(),
-                ),
-                (COLD, fields[0].as_slice(), b"404 ".as_slice()),
-                (COLD, fields[1].as_slice(), b"413 ".as_slice()),
-            ]);
+            .chain(additional);
         for (prefix, suffix, status) in cases {
             for split in [false, true] {
                 let mut socket = TcpStream::connect(address).expect("connect");
@@ -79,7 +80,7 @@ fn rejects_head_once() {
         })
         .collect();
     let mut groups = events.split_inclusive(|event| *event == "session-closed");
-    for _ in 0..REJECTED_REQUESTS.len() * 2 {
+    for _ in 0..(REJECTED_REQUESTS.len() + additional.len()) * 2 {
         assert_eq!(
             groups.next(),
             Some([
@@ -91,4 +92,5 @@ fn rejects_head_once() {
             ].as_slice()),
         );
     }
+    assert!(groups.next().is_none(), "unexpected request lifecycle");
 }

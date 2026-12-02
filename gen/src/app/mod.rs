@@ -35,17 +35,39 @@ impl App {
         mut self,
         paths: &Paths,
         h1: crate::runtime::H1,
-    ) -> proc_macro2::TokenStream {
+    ) -> syn::Result<proc_macro2::TokenStream> {
         let scope = scope::Scope::new(paths, &mut self.spec);
-        let tokens = serve::build(paths, &self.spec, h1);
-        scope.finish(tokens)
+        let tokens = serve::build(paths, &self.spec, h1, None)?;
+        Ok(scope.finish(tokens))
     }
 
-    pub(super) fn router(mut self, paths: &Paths) -> proc_macro2::TokenStream {
+    pub(super) fn serving(
+        paths: &Paths,
+        mut input: inputs::Serving,
+    ) -> syn::Result<proc_macro2::TokenStream> {
+        let declaration = inputs::Input {
+            vis: syn::Visibility::Inherited,
+            name: crate::macros::tokens::local("__SarkValue"),
+            generics: syn::Generics::default(),
+            state_ty: None,
+            entries: std::mem::take(&mut input.entries),
+        };
+        let mut spec = spec::Spec::new(paths, declaration, spec::StateScope::Value)?;
+        spec.name = spec.state_generics.ident("__SarkValue");
+        spec.bounds(paths);
+        serve::build(
+            paths,
+            &spec,
+            crate::runtime::H1::Available(None),
+            Some(&input),
+        )
+    }
+
+    pub(super) fn router(mut self, paths: &Paths) -> syn::Result<proc_macro2::TokenStream> {
         use self::serve::handle::router;
 
         let scope = scope::Scope::new(paths, &mut self.spec);
-        let handle = router::build(paths, &self.spec);
-        scope.finish(handle)
+        let handle = router::build(paths, &self.spec)?;
+        Ok(scope.finish(handle))
     }
 }

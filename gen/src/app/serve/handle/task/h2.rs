@@ -1,4 +1,4 @@
-use proc_macro2::TokenStream;
+use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::{
@@ -7,3053 +7,1944 @@ use crate::{
         spec,
     },
     runtime::paths::{Path, Paths},
+    types::Generics,
 };
 
-use super::{
-    body::{self, Protocol},
-    route::{self, Native, Phase},
-};
+use super::body;
 
 pub(super) fn task(
     paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
-    head: &syn::Ident,
+    parser: &handle::head::Head,
     h2: &Path,
-) -> TokenStream {
-    let begin = task_begin(paths, context, head, h2);
-    let push = task_push(paths, context, h2);
-    let finish = task_finish(paths, context, h2);
-    let admit = task_guard(paths, context, h2);
-    let respond = task_response(paths, context, h2);
-    let poll = task_poll(paths, context, h2);
-    quote!(#begin #push #finish #admit #respond #poll)
-}
-
-fn take_input(spec: &spec::Spec) -> TokenStream {
-    let names = &spec.state_generics;
-    let [input, root, pointer, root_vacant] =
-        names.locals(["__input", "__root", "__pointer", "__root_vacant"]);
-    quote! {
-        let mut #root = #input.as_mut_ptr();
-        let #pointer = ::core::ptr::NonNull::from(unsafe { #root.as_mut() }.get_mut());
-        let mut #root_vacant = unsafe { #root.as_ptr().read() }.into_uninit();
-        let mut #input = unsafe { #input.project(#pointer) };
-    }
-}
-
-fn task_admit(
-    paths: &Paths,
-    context: &handle::Context<'_, '_, '_>,
-    item: &serve::RouteSpec<'_, serve::Mode<'_>>,
-    task_spec: &serve::TaskSpec<'_>,
-    fiber: &serve::Fiber<'_>,
-    h2: &Path,
-    done: &TokenStream,
-) -> TokenStream {
-    let spec = context.plan.spec;
-    let names = &spec.state_generics;
-    let task = serve::Task::new(item, task_spec);
-    let [
-        this,
-        vacant,
-        root_vacant,
-        request,
-        evidence,
-        target,
-        owner,
-        parent,
-        native,
-        insert,
-        future,
-        id,
-        token,
-        error,
-        key,
-        mode,
-        registered,
-        result,
-        connection,
-    ] = names.locals([
-        "this",
-        "__vacant",
-        "__root_vacant",
-        "__request",
-        "__evidence",
-        "__target",
-        "__owner",
-        "__parent",
-        "__native",
-        "__insert",
-        "__future",
-        "__sark_id",
-        "__task",
-        "__error",
-        "__key",
-        "__mode",
-        "__registered",
-        "__result",
-        "__connection",
-    ]);
-    let [f_core, state, timer, makers, quotas] =
-        ["core", "state", "timer", "task_producers", "quotas"].map(crate::macros::tokens::local);
-    let ns = &paths.fiber;
-    let flat = serve::flat::name(spec, true);
-    let phase = task.phase("Future");
-    let maker = syn::Index::from(fiber.slot);
-    let task_type = format_ident!("{}H2Task", spec.name);
-    let debit = fiber.quota.map(|index| quote!(#this.#quotas[#index] -= 1;));
-    let admission = task.scheduled_admission(
-        paths,
-        names,
-        fiber,
-        quote!(::core::mem::drop(#request);),
-        quote!(break 'scheduled Err(#error);),
-    );
-    quote! {
-        ::core::mem::drop(#evidence);
-        #native.started(#key, #mode);
-        let #connection = #native.conn();
-        let #parent = #native.parent();
-        let #registered = match #native.vacant(#key) {
-            Ok(#registered) => #registered,
-            Err(#error) => {
-                #native.reset(self.as_mut(), #key, #error, #mode);
-                ::core::mem::drop(#request);
-                ::core::mem::drop(#vacant);
-                ::core::mem::drop(#root_vacant);
-                return #done;
-            }
-        };
-        let #target = #registered.target();
-        let #owner = #ns::dope::core::driver::schedule::ready::task::owner::Owner::from(#connection);
-        let #result = 'scheduled: {
-            let #registered = #registered;
-            let mut #this = self.as_mut().project().#f_core.project();
-            #admission
-            let #future = (#this.#makers.#maker)((#request.into(), *#this.#state, *#this.#timer));
-            let #token = #insert.insert((#flat::#phase { future: #future, id: #id }, #target));
-            #debit
-            #registered.insert(#task_type::new(#token));
-            break 'scheduled Ok(());
-        };
-        match #result {
-            Ok(()) => #native.admitted(#key, #mode),
-            Err(#error) => {
-                let #error = #h2::server::task::reject_code(
-                    <Self as #h2::server::task::Application<'d, _>>::rejection(&#error),
-                );
-                #native.reset(self.as_mut(), #key, #error, #mode);
-            }
-        }
-        ::core::mem::drop(#vacant);
-        ::core::mem::drop(#root_vacant);
-        return #done;
-    }
-}
-
-fn task_poll(paths: &Paths, context: &handle::Context<'_, '_, '_>, h2: &Path) -> TokenStream {
-    let spec = context.plan.spec;
-    let names = &spec.state_generics;
+    parameters: &TokenStream,
+    request: &TokenStream,
+    bounds: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let names = &context.plan.spec.state_generics;
     let core = &paths.core;
     let http = &paths.http;
     let fiber = &paths.fiber;
-    let raw = Protocol::H2.raw(spec);
-    let [id_type, queue, origin, mode_type, fields_type] =
-        names.idents(["__ID", "__Queue", "__Origin", "__Mode", "__Fields"]);
     let [
-        input,
-        pointer,
-        body,
-        native,
-        ledger,
-        budget,
-        key,
-        mode,
-        evidence,
-        error,
-        code,
-        root_vacant,
-        tag,
-        call,
-    ] = names.locals([
-        "__input",
-        "__pointer",
-        "__body",
-        "__native",
-        "__ledger",
-        "__budget",
-        "__key",
-        "__mode",
-        "__evidence",
-        "__error",
-        "__code",
-        "__root_vacant",
-        "__tag",
-        "__call",
-    ]);
-    let take = take_input(spec);
-    let mut arms = TokenStream::new();
-    for item in &context.plan.entries {
-        let serve::Mode::Fiber { task, fiber } = &item.mode else {
-            continue;
-        };
-        let schema = item
-            .entry
-            .schema(paths, spec.state.ty(), &names.lifetime("env"));
-        let own = quote!(<#schema as #core::route::Own>);
-        let codec = quote!(#own::Codec<'d>);
-        let ready = task_admit(paths, context, item, task, fiber, h2, &quote!(()));
-        for phase in [Phase::Open, Phase::Finished] {
-            let phase_type = match phase {
-                Phase::Open => quote!(#core::body::admit::Open),
-                Phase::Finished => quote!(#core::body::admit::Finished),
-            };
-            let variant = format_ident!(
-                "{}Receiving{}",
-                item.prepared,
-                match phase {
-                    Phase::Open => "Open",
-                    Phase::Finished => "Finished",
-                }
-            );
-            let body = quote! {
-                let #body = unsafe { &mut (*#pointer.cast::<#raw::Task<
-                    'd, #own::Fields<'d>, #core::body::Receiving<'d, #codec, #phase_type>,
-                >>().as_ptr()).body };
-            };
-            let native_parts = Native {
-                take: quote! { let mut #input = #native.detach(#input); #take },
-                pending: quote! {
-                    ::core::mem::drop(#evidence);
-                    #native.defer(&mut #input);
-                    ::core::mem::drop(#input.into_uninit());
-                    return;
-                },
-                need_input: quote! {
-                    ::core::mem::drop(#evidence);
-                    let #input = #native.detach(#input);
-                    ::core::mem::drop(#input.into_uninit());
-                    return;
-                },
-                failed: quote! {
-                    ::core::mem::drop(#evidence);
-                    if let Some(#evidence) = #core::life::Mode::observer(#mode) {
-                        #core::life::Observer::diagnostic(#evidence, &#error);
-                    }
-                    let #code = #h2::server::task::reject_code(
-                        <#codec as #core::body::Codec<'d>>::reject(&#error),
-                    );
-                    let mut #input = #native.detach(#input);
-                    #take
-                    let #code = match <Self::Incoming as #core::decode::incoming::Incoming>::release(#input) {
-                        Some(#evidence) => match #evidence.try_abandon(
-                            #ledger, &mut #core::life::Mode::body(#mode, #call),
-                        ) {
-                            Ok(()) => #code,
-                            Err(#error) => #h2::server::task::PayloadError::Body(
-                                #core::body::Error::Credit(#error),
-                            ).code(),
-                        },
-                        None => #code,
-                    };
-                    ::core::mem::drop(#root_vacant);
-                    #native.reset(self.as_mut(), #key, #code, #mode);
-                    return;
-                },
-                ready: ready.clone(),
-            };
-            let poll = route::task(paths, context, Protocol::H2, item, phase, &native_parts);
-            arms.extend(quote!(#raw::BuildTag::#variant => { #body #poll }));
-        }
-    }
-    let stored = context
-        .plan
-        .entries
-        .iter()
-        .any(|item| item.kind != spec::Kind::Stream || !item.entry.guards.is_empty());
-    let dispatch = if stored {
-        quote! {
-            let #tag = unsafe { #pointer.cast::<#raw::BuildTag>().as_ptr().read() };
-            match #tag { #arms }
-        }
-    } else {
-        quote!(match *unsafe { #pointer.as_ref() } {})
-    };
-    quote! {
-        fn poll_incoming<#queue, #origin, #mode_type, #fields_type>(
-            mut self: ::core::pin::Pin<&mut Self>,
-            mut #input: #core::body::credit::Loan<
-                #core::o3::mem::slot::Occupied<'_, #h2::server::task::IncomingTurn<'_, Self::Incoming, #queue>>,
-                #origin,
-            >,
-            #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: &mut #h2::server::task::Input<'_, 'd, #id_type, Self, #fields_type, #origin>,
-            #mode: &mut #mode_type,
-            #budget: ::core::num::NonZero<usize>,
-        )
-        where
-            #origin: #core::body::credit::Origin,
-            #mode_type: #h2::server::task::Transitions<
-                #fiber::dope::manifold::network::listener::conn::Id<'d, #id_type>,
-            >,
-            #fields_type: #http::field::metadata::section::rules::Policy,
-        {
-            let #key = unsafe { #input.as_mut_ptr().as_ref() }.key();
-            let #pointer = unsafe { #input.as_mut_ptr().as_mut() }.as_mut_ptr();
-            let #call = #core::life::exchange::Id::new(#native.conn(), #key);
-            let mut #evidence = #core::life::Mode::body(#mode, #call);
-            #dispatch
-        }
-    }
-}
-
-fn task_method(
-    paths: &Paths,
-    spec: &spec::Spec,
-    h2: &Path,
-    name: &str,
-    prefix: &TokenStream,
-    input_type: &TokenStream,
-    arguments: &TokenStream,
-    body: &TokenStream,
-) -> TokenStream {
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let http = &paths.http;
-    let fiber = &paths.fiber;
-    let method = format_ident!("{name}");
-    let [id, origin, mode_type, fields, report_type] =
-        names.idents(["__ID", "__Origin", "__Mode", "__Fields", "__Report"]);
-    let [input, ledger, native, mode, report] =
-        names.locals(["__input", "__ledger", "__native", "__mode", "__report"]);
-    quote! {
-        fn #method<#origin, #mode_type, #fields, #report_type>(
-            mut self: ::core::pin::Pin<&mut Self>,
-            #prefix
-            mut #input: #core::body::credit::Loan<
-                #core::o3::mem::slot::Occupied<'_, #input_type>, #origin,
-            >,
-            #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: &mut #h2::server::task::Input<'_, 'd, #id, Self, #fields, #origin>,
-            #mode: &mut #mode_type,
-            #arguments
-            #report: &mut #report_type,
-        ) -> Result<(), #h2::conn::Error>
-        where
-            #origin: #core::body::credit::Origin,
-            #mode_type: #h2::server::task::Transitions<
-                #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
-            >,
-            #fields: #http::field::metadata::section::rules::Policy,
-            #report_type: #h2::server::app::Response<
-                #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
-            >,
-        { #body }
-    }
-}
-
-fn publish_input(spec: &spec::Spec) -> TokenStream {
-    let [root, input, root_vacant] =
-        spec.state_generics
-            .locals(["__root", "__input", "__root_vacant"]);
-    quote! {
-        let mut #root = ::core::mem::ManuallyDrop::new(unsafe { #root_vacant.assume_init() });
-        let mut #input = unsafe {
-            #input.project(::core::ptr::NonNull::from(&mut *#root))
-        };
-    }
-}
-
-fn task_release(paths: &Paths, spec: &spec::Spec, h2: &Path) -> TokenStream {
-    let core = &paths.core;
-    let [input, ledger, mode, call, code, error, release, root_vacant] =
-        spec.state_generics.locals([
-            "__input",
-            "__ledger",
-            "__mode",
-            "__call",
-            "__code",
-            "__error",
-            "__release",
-            "__root_vacant",
-        ]);
-    quote! {
-        let #code = match <Self::Incoming as #core::decode::incoming::Incoming>::release(#input) {
-            Some(#release) => match #release.try_abandon(
-                #ledger, &mut #core::life::Mode::body(#mode, #call),
-            ) {
-                Ok(()) => #code,
-                Err(#error) => #h2::server::task::PayloadError::Body(
-                    #core::body::Error::Credit(#error),
-                ).code(),
-            },
-            None => #code,
-        };
-        ::core::mem::drop(#root_vacant);
-    }
-}
-
-fn task_reset(_paths: &Paths, spec: &spec::Spec, _h2: &Path) -> TokenStream {
-    let [input, native, ledger, mode, key, code, error] = spec.state_generics.locals([
-        "__input", "__native", "__ledger", "__mode", "__key", "__code", "__error",
-    ]);
-    quote! {
-        let #code = match #native.discard(#input, #ledger, #mode) {
-            Ok(()) => #code,
-            Err(#error) => #error.code(),
-        };
-        #native.reset(self.as_mut(), #key, #code, #mode);
-        return Ok(());
-    }
-}
-
-fn task_buffer_ready(
-    paths: &Paths,
-    spec: &spec::Spec,
-    item: &serve::RouteSpec<'_, serve::Mode<'_>>,
-) -> TokenStream {
-    let core = &paths.core;
-    let evidence = spec.state_generics.local("__evidence");
-    let finish = body::buffered_finish(paths, spec, Protocol::H2, item, &quote!(&mut #evidence));
-    let stored = task_buffer_store(paths, spec, item);
-    quote! {
-        #finish
-        #core::body::credit::Evidence::build_ready(&mut #evidence);
-        ::core::mem::drop(#evidence);
-        #stored
-    }
-}
-
-fn task_buffer_store<M>(
-    paths: &Paths,
-    spec: &spec::Spec,
-    item: &serve::RouteSpec<'_, M>,
-) -> TokenStream {
-    let [root_vacant, input, native, key, mode, error] = spec.state_generics.locals([
-        "__root_vacant",
-        "__input",
-        "__native",
-        "__key",
-        "__mode",
-        "__error",
-    ]);
-    let stored = body::buffered_ready(
-        paths,
-        spec,
-        Protocol::H2,
-        item,
-        &quote!(#root_vacant.as_mut_ptr()),
-    );
-    quote! {
-        #stored
-        let #input = unsafe { #root_vacant.assume_init() };
-        if let Err(#error) = #native.queue_input(#key, #mode) {
-            #input.discard();
-            #native.reset(self.as_mut(), #key, #error, #mode);
-        }
-        return Ok(());
-    }
-}
-
-fn task_direct_poll(
-    paths: &Paths,
-    context: &handle::Context<'_, '_, '_>,
-    item: &serve::RouteSpec<'_, serve::Mode<'_>>,
-    phase: Phase,
-    fresh: bool,
-    h2: &Path,
-) -> TokenStream {
-    let serve::Mode::Fiber { task, fiber } = &item.mode else {
-        return TokenStream::new();
-    };
-    let spec = context.plan.spec;
-    let core = &paths.core;
-    let raw = Protocol::H2.raw(spec);
-    let schema = item
-        .entry
-        .schema(paths, spec.state.ty(), &spec.state_generics.lifetime("env"));
-    let codec = quote!(<#schema as #core::route::Own>::Codec<'d>);
-    let own = quote!(<#schema as #core::route::Own>);
-    let [
-        input,
-        native,
-        link,
-        pointer,
-        body,
-        evidence,
-        mode,
-        error,
-        code,
-        key,
-    ] = spec.state_generics.locals([
-        "__input",
-        "__native",
-        "__link",
-        "__pointer",
-        "__body",
-        "__evidence",
-        "__mode",
-        "__error",
-        "__code",
-        "__key",
-    ]);
-    let phase_type = match phase {
-        Phase::Open => quote!(#core::body::admit::Open),
-        Phase::Finished => quote!(#core::body::admit::Finished),
-    };
-    let take = take_input(spec);
-    let release = task_release(paths, spec, h2);
-    let unlink = (!fresh).then(|| quote!(unsafe { #native.detach_received(&mut #input, #link) };));
-    let pending = if fresh {
-        quote!(unsafe { #native.queue_build(&mut #input, #link) };)
-    } else {
-        quote!(unsafe { #native.pending(&mut #input, #link) };)
-    };
-    let ready = task_admit(paths, context, item, task, fiber, h2, &quote!(Ok(())));
-    let native_parts = Native {
-        take: quote!(#unlink #take),
-        pending: quote! {
-            ::core::mem::drop(#evidence);
-            #pending
-            ::core::mem::drop(#input.into_uninit());
-            return Ok(());
-        },
-        need_input: quote! {
-            ::core::mem::drop(#evidence);
-            #unlink
-            ::core::mem::drop(#input.into_uninit());
-            return Ok(());
-        },
-        failed: quote! {
-            ::core::mem::drop(#evidence);
-            #core::life::Mode::diagnostic(#mode, &#error);
-            let #code = #h2::server::task::reject_code(
-                <#codec as #core::body::Codec<'d>>::reject(&#error),
-            );
-            #unlink
-            #take
-            #release
-            #native.reset(self.as_mut(), #key, #code, #mode);
-            return Ok(());
-        },
-        ready,
-    };
-    let poll = route::task(paths, context, Protocol::H2, item, phase, &native_parts);
-    quote! {
-        let #pointer = ::core::ptr::NonNull::from(unsafe { #input.as_mut_ptr().as_mut() }.get_mut());
-        let #body = unsafe { &mut (*#pointer.cast::<#raw::Task<'d,
-            #own::Fields<'d>, #core::body::Receiving<'d, #codec, #phase_type>,
-        >>().as_ptr()).body };
-        let #link = unsafe { ::core::ptr::NonNull::from(&mut (*#pointer.cast::<#raw::Task<'d,
-            #own::Fields<'d>, #core::body::Receiving<'d, #codec, #phase_type>,
-        >>().as_ptr()).link) };
-        #poll
-    }
-}
-
-fn task_fresh(
-    paths: &Paths,
-    context: &handle::Context<'_, '_, '_>,
-    item: &serve::RouteSpec<'_, serve::Mode<'_>>,
-    guarded: bool,
-    phase: Phase,
-    h2: &Path,
-) -> TokenStream {
-    let spec = context.plan.spec;
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let schema = item
-        .entry
-        .schema(paths, spec.state.ty(), &names.lifetime("env"));
-    let own = quote!(<#schema as #core::route::Own>);
-    let codec = quote!(#own::Codec<'d>);
-    let [
-        input,
-        root_vacant,
-        pointer,
-        vacant,
-        selected,
-        error,
-        native,
-        key,
-        mode,
+        identity,
+        origin,
         fields,
-        id,
-        link,
-        track,
-        memory,
-        body,
-        code,
-        release,
-        ledger,
-        call,
-        evidence,
-        budget,
-        layout,
-    ] = names.locals([
-        "__input",
-        "__root_vacant",
-        "__pointer",
-        "__vacant",
-        "__selected",
-        "__error",
-        "__native",
-        "__key",
-        "__mode",
-        "__fields",
-        "__sark_id",
-        "__link",
-        "__track",
-        "__memory",
-        "__body",
-        "__code",
-        "__release",
-        "__ledger",
-        "__call",
-        "__evidence",
-        "__budget",
-        "__layout",
+        mode_type,
+        report_type,
+        count,
+        lane,
+        prefix,
+    ] = names.idents([
+        "__ID", "__Origin", "__Fields", "__Mode", "__Report", "__DATA", "__LANE", "__PREFIX",
     ]);
-    let task = item.kind == spec::Kind::Fiber && !guarded;
-    let finished = matches!(phase, Phase::Finished);
-    let publish = publish_input(spec);
-    let completed = if guarded {
-        quote! {
-            let #link = unsafe { ::core::ptr::NonNull::from(&mut (*#layout).link) };
-            #publish
-            unsafe { #native.queue_admission(&mut #input, #link) };
-            ::core::mem::drop(#input.into_uninit());
-            return Ok(());
-        }
-    } else if task && finished {
-        let poll = task_direct_poll(paths, context, item, Phase::Finished, true, h2);
-        quote! {
-            #publish
-            let #budget = #core::body::DEFAULT_BUILD_STEP_BUDGET;
-            let mut #evidence = #core::life::Mode::body(#mode, #call);
-            #poll
-        }
-    } else if item.kind == spec::Kind::Sync && finished {
-        let ready = task_buffer_ready(paths, spec, item);
-        quote! {
-            let mut #evidence = #core::life::Mode::body(#mode, #call);
-            #ready
-        }
-    } else if item.kind == spec::Kind::Duplex {
-        quote! {
-            ::core::mem::drop(#input.into_uninit());
-            let #input = unsafe { #root_vacant.assume_init() };
-            if let Err(#code) = #native.queue_input(#key, #mode) {
-                #input.discard();
-                #native.reset(self.as_mut(), #key, #code, #mode);
-            }
-            return Ok(());
-        }
-    } else {
-        quote! {
-            ::core::mem::drop(#input.into_uninit());
-            ::core::mem::drop(unsafe { #root_vacant.assume_init() });
-            return Ok(());
-        }
-    };
-    let failed = if task {
-        quote! {
-            let #code = <#codec as #core::body::Codec<'d>>::reject_init(&#error).status();
-            ::core::mem::drop(#error);
-            ::core::mem::drop(#fields);
-            ::core::mem::drop(#vacant);
-            ::core::mem::drop(#root_vacant);
-            if let Err(#code) = #native.queue_status(#key, #code, #mode) {
-                #native.reset(self.as_mut(), #key, #code, #mode);
-            }
-            return Ok(());
-        }
-    } else {
-        quote!(match #error {})
-    };
-    let initialize = body::initialize(
-        paths,
-        spec,
-        Protocol::H2,
-        item,
-        guarded,
-        finished,
-        &completed,
-        &failed,
-    );
-    let rejected = if task {
-        let phase_type = if finished {
-            quote!(#core::body::admit::Finished)
-        } else {
-            quote!(#core::body::admit::Open)
-        };
-        let init = if finished {
-            quote!(#core::body::Receiving::<'d,#codec,#phase_type>::empty(
-                #core::o3::mem::slot::Vacant::new(&mut #memory),
-                <#codec as #core::body::Codec<'d>>::context(#id), #track,
-            ))
-        } else {
-            quote!(#core::body::Receiving::<'d,#codec>::start(
-                #core::o3::mem::slot::Vacant::new(&mut #memory),
-                <#codec as #core::body::Codec<'d>>::context(#id), Default::default(), #track,
-            ))
-        };
-        quote! {
-            let mut #memory = ::core::mem::MaybeUninit::uninit();
-            let #body = match #init {
-                Ok(mut #body) => {
-                    let #pointer = ::core::ptr::NonNull::from(#body.get_mut());
-                    ::core::mem::drop(#body.into_uninit());
-                    unsafe { #input.project(#pointer) }
-                }
-                Err(#code) => {
-                    let #code = <#codec as #core::body::Codec<'d>>::reject_init(&#code).status();
-                    ::core::mem::drop(#input.into_uninit());
-                    ::core::mem::drop(#fields);
-                    if let Err(#code) = #native.queue_status(#key, #code, #mode) {
-                        #native.reset(self.as_mut(), #key, #code, #mode);
-                    }
-                    return Ok(());
-                }
-            };
-            ::core::mem::drop(#fields);
-            let #release = #core::body::Receiving::release(#body).try_abandon(
-                #ledger, &mut #core::life::Mode::body(#mode, #call),
-            ).map_err(|#code| #h2::server::task::PayloadError::Body(#core::body::Error::Credit(#code)));
-            return Err(#h2::server::task::incoming_error(#error, #release));
-        }
-    } else {
-        let head = names.local("__head");
-        quote! {
-            ::core::mem::drop(#input.into_uninit());
-            ::core::mem::drop(#head);
-            return Err(#h2::server::task::incoming_error(#error, Ok(())));
-        }
-    };
-    let link = if guarded {
-        quote!(let #link = #h2::server::task::AdmissionLink::from(#core::o3::depot::queue::links::Index::from(#key));)
-    } else if task {
-        quote!(let #link = #h2::server::task::BuildLink::from(#core::o3::depot::queue::links::Index::from(#key));)
-    } else {
-        TokenStream::new()
-    };
-    quote! {
-        let #selected = unsafe { #input.as_mut_ptr().as_ptr().read() };
-        let mut #root_vacant = match #selected {
-            Ok(#root_vacant) => #root_vacant,
-            Err(#error) => { #rejected }
-        };
-        let #pointer = #root_vacant.as_mut_ptr().cast::<::core::mem::MaybeUninit<Self::Incoming>>();
-        let mut #vacant = unsafe { #input.project(#pointer) };
-        #link
-        #initialize
-    }
-}
-
-fn task_begin(
-    paths: &Paths,
-    context: &handle::Context<'_, '_, '_>,
-    head_type: &syn::Ident,
-    h2: &Path,
-) -> TokenStream {
-    let spec = context.plan.spec;
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let fiber = &paths.fiber;
-    let state = spec.state.ty();
     let [
-        head,
-        length,
-        key,
-        boundary,
-        native,
-        mode,
-        call,
         input,
-        start,
-        track,
-        error,
-        code,
-        id,
-        fields,
-        response,
+        ledger,
         connection,
-        target,
-        result,
-        staged,
-        progress,
-        report,
-        this,
-    ] = names.locals([
-        "__head",
-        "__content_length",
-        "__key",
-        "__boundary",
-        "__native",
-        "__mode",
-        "__call",
-        "__input",
-        "__start",
-        "__track",
-        "__error",
-        "__code",
-        "__sark_id",
-        "__fields",
-        "__response",
-        "__connection",
-        "__target",
-        "__result",
-        "__staged",
-        "__progress",
-        "__report",
-        "this",
-    ]);
-    let [mode_type, id_type] = names.idents(["__Mode", "__ID"]);
-    let admitted = names.lifetime("__guard_head");
-    let [f_core, f_state, f_ids] = ["core", "state", "ids"].map(crate::macros::tokens::local);
-    let mut arms = TokenStream::new();
-    for item in &context.plan.entries {
-        let variant = &item.prepared;
-        let route = &item.entry.route;
-        let schema = item.entry.schema(paths, state, &names.lifetime("env"));
-        let own = quote!(<#schema as #core::route::Own>);
-        let projection = quote!(<#schema as #core::route::Schema>::Head);
-        let method = item.entry.method.http_token(paths);
-        let plan = if item.kind == spec::Kind::Duplex {
-            TokenStream::new()
-        } else {
-            quote! {
-                let #start=match #core::body::admit::Plan::new(
-                    <#schema as #core::route::Schema>::BODY_RETENTION, <#route>::MAX_BODY,
-                    #core::body::admit::Length::from_option(#length),
-                ).try_start(#native.limits().max_request_body_bytes,#boundary) {
-                    Ok(#start)=>#start,
-                    Err(#error)=> {
-                        if matches!(#boundary,#core::manifold::stream::Boundary::End) {
-                            #core::life::Mode::observe(#mode,#core::life::Event::InputFinished(#call));
-                        }
-                        let #code=#h2::server::task::PayloadError::Body(#error).code();
-                        ::core::mem::drop(#head); ::core::mem::drop(#input);
-                        #native.reset(self.as_mut(),#key,#code,#mode);
-                        return Ok(());
-                    }
-                };
-            }
-        };
-        let guarded=handle::guard_type(&item.entry.guards).map(|guard| {
-            let open=task_fresh(paths,context,item,true,Phase::Open,h2);
-            let finished=task_fresh(paths,context,item,true,Phase::Finished,h2);
-            let defer=if item.kind==spec::Kind::Duplex { quote! {
-                match #boundary {
-                    #core::manifold::stream::Boundary::More=>{#open}
-                    #core::manifold::stream::Boundary::End=>{#finished}
-                }
-            }} else { quote! { match #start {
-                #core::body::admit::Start::Open(#track)=>{#open}
-                #core::body::admit::Start::Finished(#track)=>{#finished}
-            }}};
-            quote! {
-                if !#native.headers_ready() { #defer }
-                let #head={
-                    let Some((mut #response,#connection))=#native.response_parts(#key) else {
-                        ::core::mem::drop(#input); ::core::mem::drop(#head);
-                        #native.reset(self.as_mut(),#key,#h2::frame::numbers::ErrorCode::EnhanceYourCalm,#mode);
-                        return Ok(());
-                    };
-                    let #head = #admitted: {
-                        let #result = {
-                            let #target=unsafe{#h2::server::response::raw::destination(&mut #response)};
-                            let #result=#h2::server::task::Encoder::<_,_,#mode_type,_,_,
-                                #fiber::dope::manifold::network::listener::conn::Id<'d,#id_type>,
-                            >::new(#connection,#key,#target,
-                                #core::manifold::task::response::State::Complete(#core::life::Outcome::Rejected),
-                                #h2::server::task::ResponseCount::Settled,(),(),
-                            ).admit::<#schema,#guard,#state>(#head,&#method,#this);
-                            match #result {
-                                ::core::ops::ControlFlow::Continue(#head)=>break #admitted #head,
-                                ::core::ops::ControlFlow::Break(#result)=> {
-                                    ::core::mem::drop(#input);
-                                    match #result {
-                                        Ok((#staged,#head))=>match #staged.connection.streams().headers().try_commit(#key) {
-                                            Ok(#progress)=> {
-                                                unsafe{#h2::server::task::commit_response(#response,#staged,#head,#progress,#mode,#call)};
-                                                return Ok(());
-                                            }
-                                            Err(#error)=> {
-                                                ::core::mem::drop(#head); ::core::mem::drop(#staged);
-                                                (#fiber::dope::core::BranchError::First(#error),#key)
-                                            }
-                                        },
-                                        Err(#error)=>#error,
-                                    }
-                                }
-                            }
-                        };
-                        ::core::mem::drop(#response);
-                        let (#error,#key)=#result;
-                        let #code=match #error {
-                            #fiber::dope::core::BranchError::First(#error)=>#native.error(#key,#error,#mode,#report),
-                            #fiber::dope::core::BranchError::Second(#code)=>#code,
-                        };
-                        #native.reset(self.as_mut(),#key,#code,#mode);
-                        return Ok(());
-                    };
-                    ::core::mem::drop(#response);
-                    <#projection as #core::request::raw::Read<#schema>>::project(#head)
-                };
-            }
-        });
-        let ready = match &item.mode {
-            serve::Mode::Stream { .. } => quote! {
-                ::core::mem::drop(#head); ::core::mem::drop(#input);
-                #native.reset(self.as_mut(),#key,#h2::frame::numbers::ErrorCode::InternalError,#mode);
-                Ok(())
-            },
-            _ => {
-                let own_fields=(item.kind==spec::Kind::Fiber).then(||quote! {
-                    let #id=match self.as_ref().get_ref().#f_core.#f_ids.try_next() {
-                        Ok(#id)=>#id,
-                        Err(_)=> {
-                            ::core::mem::drop(#input); ::core::mem::drop(#head);
-                            #native.reset(self.as_mut(),#key,#h2::frame::numbers::ErrorCode::RefusedStream,#mode);
-                            return Ok(());
-                        }
-                    };
-                    let #fields=match #own::fields(
-                        <#projection as #core::request::raw::Projection<#schema>>::retain(#head),#id,
-                    ) {
-                        Ok(#fields)=>#fields,
-                        Err(#error)=> {
-                            ::core::mem::drop(#input);
-                            if let Err(#code)=#native.queue_status(#key,#own::reject(#error).status(),#mode) {
-                                #native.reset(self.as_mut(),#key,#code,#mode);
-                            }
-                            return Ok(());
-                        }
-                    };
-                });
-                let open = task_fresh(paths, context, item, false, Phase::Open, h2);
-                let finished = task_fresh(paths, context, item, false, Phase::Finished, h2);
-                let initialize = if item.kind == spec::Kind::Duplex {
-                    quote! {match #boundary {
-                        #core::manifold::stream::Boundary::More=>{#open}
-                        #core::manifold::stream::Boundary::End=>{#finished}
-                    }}
-                } else {
-                    quote! {match #start {
-                        #core::body::admit::Start::Open(#track)=>{#open}
-                        #core::body::admit::Start::Finished(#track)=>{#finished}
-                    }}
-                };
-                quote! {#own_fields #initialize}
-            }
-        };
-        arms.extend(quote! {#head_type::#variant(#head,#length)=>{
-            #plan
-            #core::life::Mode::observe(#mode,#core::life::Event::HeadAdmitted(#call));
-            if matches!(#boundary,#core::manifold::stream::Boundary::End) {
-                #core::life::Mode::observe(#mode,#core::life::Event::InputFinished(#call));
-            }
-            #guarded #ready
-        }});
-    }
-    task_method(
-        paths,
-        spec,
-        h2,
-        "begin_incoming",
-        &quote!(#head:Self::Head,),
-        &quote!(Result<#h2::server::task::IncomingVacant<'_,Self::Incoming>,
-            #core::o3::depot::map::direct::Error<#h2::stream::Key>>),
-        &quote!(#key:#h2::stream::Key,#boundary:#core::manifold::stream::Boundary,),
-        &quote! {
-            let #call=#core::life::exchange::Id::new(#native.conn(),#key);
-            let #this=self.as_ref().get_ref().#f_core.#f_state;
-            match #head {#arms}
-        },
-    )
-}
-
-fn task_close(
-    paths: &Paths,
-    context: &handle::Context<'_, '_, '_>,
-    item: &serve::RouteSpec<'_, serve::Mode<'_>>,
-    guarded: bool,
-    h2: &Path,
-) -> TokenStream {
-    let spec = context.plan.spec;
-    let core = &paths.core;
-    let [
-        input,
-        native,
-        mode,
-        error,
-        code,
-        evidence,
-        link,
-        root_vacant,
-    ] = spec.state_generics.locals([
-        "__input",
-        "__native",
-        "__mode",
-        "__error",
-        "__code",
-        "__evidence",
-        "__link",
-        "__root_vacant",
-    ]);
-    let take = take_input(spec);
-    let publish = publish_input(spec);
-    let reset = task_reset(paths, spec, h2);
-    let before = if !guarded && item.kind == spec::Kind::Fiber {
-        quote!(unsafe{#native.detach_received(&mut #input,#link)};)
-    } else {
-        TokenStream::new()
-    };
-    let completed = if guarded || item.kind == spec::Kind::Duplex {
-        quote! {
-            ::core::mem::drop(#input.into_uninit());
-            ::core::mem::drop(unsafe{#root_vacant.assume_init()});
-            return Ok(());
-        }
-    } else if item.kind == spec::Kind::Fiber {
-        let poll = task_direct_poll(paths, context, item, Phase::Finished, true, h2);
-        quote! {#publish #poll}
-    } else {
-        task_buffer_ready(paths, spec, item)
-    };
-    let failed = quote! {
-        ::core::mem::drop(#evidence);
-        #core::life::Mode::diagnostic(#mode,&#error);
-        let #code=#h2::server::task::PayloadError::Body(#error).code();
-        #publish
-        #reset
-    };
-    body::close(
-        paths,
-        spec,
-        Protocol::H2,
-        item,
-        guarded,
-        &quote!(#before #take),
-        &completed,
-        &failed,
-    )
-}
-
-fn task_events(
-    paths: &Paths,
-    context: &handle::Context<'_, '_, '_>,
-    h2: &Path,
-    push: bool,
-) -> TokenStream {
-    let spec = context.plan.spec;
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let incoming = Protocol::H2.name(spec);
-    let raw = Protocol::H2.raw(spec);
-    let [
-        input,
-        root,
-        pointer,
-        body,
-        link,
-        native,
-        mode,
-        key,
-        ledger,
-        call,
-        evidence,
-        source,
-        permit,
         data,
         boundary,
-        budget,
-        error,
-        code,
-        result,
-        limit,
+        owner,
+        parent,
+        registry,
+        index,
+        limits,
+        mode,
+        report,
     ] = names.locals([
         "__input",
-        "__root",
-        "__pointer",
-        "__body",
-        "__link",
-        "__native",
-        "__mode",
-        "__key",
         "__ledger",
-        "__call",
-        "__evidence",
-        "__source",
-        "__permit",
+        "__connection",
         "__data",
         "__boundary",
-        "__budget",
-        "__error",
-        "__code",
-        "__result",
-        "__limit",
-    ]);
-    let reset = task_reset(paths, spec, h2);
-    let progress = push.then(|| {
-        quote! {
-            #h2::server::task::Transitions::progress(#mode, #call);
-            if matches!(#boundary, #core::manifold::stream::Boundary::End) {
-                #core::life::Mode::observe(#mode, #core::life::Event::InputFinished(#call));
-            }
-        }
-    });
-    let mut arms = TokenStream::new();
-    for item in &context.plan.entries {
-        let schema = item
-            .entry
-            .schema(paths, spec.state.ty(), &names.lifetime("env"));
-        let own = quote!(<#schema as #core::route::Own>);
-        let mut families = Vec::new();
-        if !item.entry.guards.is_empty() {
-            families.push(("Guarded", true));
-        }
-        match item.kind {
-            spec::Kind::Fiber => families.push(("Receiving", false)),
-            spec::Kind::Sync => families.push(("Buffered", false)),
-            spec::Kind::Duplex => families.push(("Duplex", false)),
-            spec::Kind::Stream => {}
-        }
-        for (family, guarded) in families {
-            let open = format_ident!("{}{family}Open", item.prepared);
-            let finished = format_ident!("{}{family}Finished", item.prepared);
-            let closed = task_close(paths, context, item, guarded, h2);
-            let applied = if item.kind == spec::Kind::Duplex {
-                let apply = if push {
-                    quote! {
-                        match #data.try_append(#body) {
-                            Ok(())=>{},
-                            Err(#error)=>{
-                                let (#data,#error)=#error.into_parts();
-                                #core::life::Mode::diagnostic(#mode,&#error);
-                                #data.discard();
-                                let #code=#h2::server::task::PayloadError::Segments(#error).code();
-                                #reset
-                            }
-                        }
-                        if matches!(#boundary,#core::manifold::stream::Boundary::More){
-                            ::core::mem::drop(#input.into_uninit()); return Ok(());
-                        }
-                    }
-                } else {
-                    TokenStream::new()
-                };
-                quote! {#apply let mut #evidence=#core::life::Mode::body(#mode,#call); #closed}
-            } else {
-                let task = item.kind == spec::Kind::Fiber && !guarded;
-                let codec = body::codec(paths, &schema, item.kind, guarded);
-                let open_done = if task {
-                    task_direct_poll(paths, context, item, Phase::Open, false, h2)
-                } else {
-                    quote! {
-                        ::core::mem::drop(#evidence);
-                        ::core::mem::drop(#input.into_uninit()); return Ok(());
-                    }
-                };
-                let selected_link = if task {
-                    quote! {
-                        let #link=unsafe{::core::ptr::NonNull::from(&mut (*#pointer.cast::<#raw::Task<
-                            'd,#own::Fields<'d>,#core::body::Receiving<'d,#codec>,
-                        >>().as_ptr()).link)};
-                    }
-                } else {
-                    TokenStream::new()
-                };
-                let apply = if push {
-                    let method = if task {
-                        format_ident!("push_fixed")
-                    } else {
-                        format_ident!("join")
-                    };
-                    quote! {
-                        let #limit=unsafe{#body.as_ref()}.max_body();
-                        let (#source,#permit)=#core::manifold::stream::Payload::into_parts(#data);
-                        let #result=#core::body::Receiving::<'d,#codec>::#method(
-                            &mut unsafe{#input.reborrow().project(#body)},#ledger,&mut #evidence,#source,
-                            #native.limits().request(#limit),#native.limits().connection(),
-                        );
-                        match #result {
-                            Ok(())=>::core::mem::drop(#permit),
-                            Err(#core::body::PushError::Body(#error))=>{
-                                ::core::mem::drop(#permit); ::core::mem::drop(#evidence);
-                                #core::life::Mode::diagnostic(#mode,&#error);
-                                let #code=#h2::server::task::PayloadError::Body(#error).code();
-                                #reset
-                            }
-                            Err(#core::body::PushError::Codec(#error))=>{
-                                ::core::mem::drop(#evidence);
-                                #core::life::Mode::diagnostic(#mode,#error.error());
-                                let #code=#h2::server::task::reject_code(
-                                    <#codec as #core::body::Codec<'d>>::reject_join(#error.error()),
-                                );
-                                ::core::mem::drop(#error); ::core::mem::drop(#permit);
-                                #reset
-                            }
-                        }
-                        if matches!(#boundary,#core::manifold::stream::Boundary::More){#open_done}
-                    }
-                } else {
-                    TokenStream::new()
-                };
-                quote! {
-                    let #body=::core::ptr::NonNull::from(#body);
-                    #selected_link
-                    let mut #evidence=#core::life::Mode::body(#mode,#call);
-                    #apply
-                    #closed
-                }
-            };
-            let late = if push {
-                quote! {
-                    #data.discard();
-                    let #code=#h2::frame::numbers::ErrorCode::ProtocolError;
-                    #reset
-                }
-            } else {
-                quote! {::core::mem::drop(#input.into_uninit());return Ok(());}
-            };
-            arms.extend(quote! {
-                #incoming::#open{body:#body,..}=>{#progress #applied}
-                #incoming::#finished{..}=>{#progress #late}
-            });
-        }
-        if item.kind == spec::Kind::Sync {
-            let ready = format_ident!("{}BufferedReady", item.prepared);
-            let late = if push {
-                quote! {
-                    #data.discard();
-                    ::core::mem::drop(#input.into_uninit());
-                    Ok(())
-                }
-            } else {
-                quote! {::core::mem::drop(#input.into_uninit());Ok(())}
-            };
-            arms.extend(quote!(#incoming::#ready{..}=>{#late}));
-        }
-    }
-    let dispatch = if arms.is_empty() {
-        quote!(match *unsafe{#pointer.as_ref()} {})
-    } else {
-        quote!(match unsafe{#pointer.as_mut()}{#arms})
-    };
-    let extra = if push {
-        quote!(#data:#h2::conn::event::DataPayload<'d>,#boundary:#core::manifold::stream::Boundary,#budget: ::core::num::NonZero<usize>,)
-    } else {
-        quote!(#budget: ::core::num::NonZero<usize>,)
-    };
-    task_method(
-        paths,
-        spec,
-        h2,
-        if push {
-            "push_incoming"
-        } else {
-            "finish_incoming"
-        },
-        &TokenStream::new(),
-        &quote!(#h2::server::task::IncomingSlot<'_,Self::Incoming>),
-        &extra,
-        &quote! {
-            let mut #root=#input.as_mut_ptr();
-            let #key=unsafe{#root.as_ref()}.key();
-            let mut #pointer=::core::ptr::NonNull::from(unsafe{#root.as_mut()}.get_mut());
-            let #call=#core::life::exchange::Id::new(#native.conn(),#key);
-            #dispatch
-        },
-    )
-}
-
-fn task_push(paths: &Paths, context: &handle::Context<'_, '_, '_>, h2: &Path) -> TokenStream {
-    task_events(paths, context, h2, true)
-}
-fn task_finish(paths: &Paths, context: &handle::Context<'_, '_, '_>, h2: &Path) -> TokenStream {
-    task_events(paths, context, h2, false)
-}
-
-fn guard_release(
-    paths: &Paths,
-    spec: &spec::Spec,
-    duplex: bool,
-    phase: Phase,
-    released: &TokenStream,
-    failed: &TokenStream,
-) -> TokenStream {
-    let core = &paths.core;
-    let [vacant, body, ledger, mode, call, error, root_vacant] = spec.state_generics.locals([
-        "__vacant",
-        "__body",
-        "__ledger",
+        "__owner",
+        "__parent",
+        "__registry",
+        "__index",
+        "__limits",
         "__mode",
-        "__call",
-        "__error",
-        "__root_vacant",
-    ]);
-    if duplex {
-        quote! {
-            ::core::mem::drop(unsafe { #vacant.project(#body) });
-            ::core::mem::drop(#root_vacant);
-            #released
-        }
-    } else {
-        let receiver = match phase {
-            Phase::Open => quote!(#core::body::Receiving),
-            Phase::Finished => quote!(#core::body::Body),
-        };
-        quote! {
-            let #error = #receiver::release(unsafe { #vacant.project(#body) })
-                .try_abandon(#ledger, &mut #core::life::Mode::body(#mode, #call));
-            ::core::mem::drop(#root_vacant);
-            match #error {
-                Ok(()) => { #released }
-                Err(#error) => { #failed }
-            }
-        }
-    }
-}
-
-fn guard_continue(
-    paths: &Paths,
-    context: &handle::Context<'_, '_, '_>,
-    item: &serve::RouteSpec<'_, serve::Mode<'_>>,
-    phase: Phase,
-    h2: &Path,
-) -> TokenStream {
-    let spec = context.plan.spec;
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let http = &paths.http;
-    let fiber = &paths.fiber;
-    let raw = Protocol::H2.raw(spec);
-    let schema = item
-        .entry
-        .schema(paths, spec.state.ty(), &names.lifetime("env"));
-    let projection = quote!(<#schema as #core::route::Schema>::Head);
-    let own = quote!(<#schema as #core::route::Own>);
-    let codec = quote!(#own::Codec<'d>);
-    let head_type = quote!(<#projection as #core::request::raw::Projection<#schema>>::Data<#http::field::metadata::section::storage::Bytes>);
-    let phase_type = match phase {
-        Phase::Open => quote!(#core::body::admit::Open),
-        Phase::Finished => quote!(#core::body::admit::Finished),
-    };
-    let suffix = match phase {
-        Phase::Open => "Open",
-        Phase::Finished => "Finished",
-    };
-    let [
-        input,
-        vacant,
-        root_vacant,
-        pointer,
-        layout,
-        head,
-        body,
-        len,
-        value,
-        release,
-        ledger,
-        mode,
-        call,
-        native,
-        key,
-        error,
-        code,
-        id,
-        fields,
-        link,
-        evidence,
-        budget,
-        length,
-        reclaimed,
-        cause,
-    ] = names.locals([
-        "__input",
-        "__vacant",
-        "__root_vacant",
-        "__pointer",
-        "__layout",
-        "__head",
-        "__body",
-        "__length",
-        "__value",
-        "__release",
-        "__ledger",
-        "__mode",
-        "__call",
-        "__native",
-        "__key",
-        "__error",
-        "__code",
-        "__sark_id",
-        "__fields",
-        "__link",
-        "__evidence",
-        "__budget",
-        "__content_length",
-        "__reclaimed",
-        "__cause",
-    ]);
-    let publish = publish_input(spec);
-    let credit_failed = quote! {
-        let #code = #h2::server::task::PayloadError::Body(#core::body::Error::Credit(#error)).code();
-        #native.reset(self.as_mut(), #key, #code, #mode);
-        return Ok(());
-    };
-    match &item.mode {
-        serve::Mode::Stream { .. } => {
-            let released = quote! {
-                #native.reset(self.as_mut(), #key, #h2::frame::numbers::ErrorCode::InternalError, #mode);
-                return Ok(());
-            };
-            let cleanup = guard_release(paths, spec, false, phase, &released, &credit_failed);
-            quote!(::core::mem::drop(#head); #cleanup)
-        }
-        serve::Mode::Fiber { .. } => {
-            let [f_core, f_ids] = ["core", "ids"].map(crate::macros::tokens::local);
-            let id_failed = guard_release(
-                paths,
-                spec,
-                false,
-                phase,
-                &quote! {
-                    #native.reset(self.as_mut(), #key, #h2::frame::numbers::ErrorCode::RefusedStream, #mode);
-                    return Ok(());
-                },
-                &credit_failed,
-            );
-            let fields_failed = guard_release(
-                paths,
-                spec,
-                false,
-                phase,
-                &quote! {
-                    if let Err(#code) = #native.queue_status(#key, #code, #mode) {
-                        #native.reset(self.as_mut(), #key, #code, #mode);
-                    }
-                    return Ok(());
-                },
-                &credit_failed,
-            );
-            let tag = body::tag(&format_ident!("{}Receiving{suffix}", item.prepared));
-            let length = matches!(phase, Phase::Open)
-                .then(|| quote!(let #len = unsafe { #body.as_ref() }.len();));
-            let continued = match phase {
-                Phase::Open => quote! {
-                    let #link = unsafe { ::core::ptr::NonNull::from(&mut (*#layout).link) };
-                    #publish
-                    if #len != 0 { unsafe { #native.queue_build(&mut #input, #link) }; }
-                    ::core::mem::drop(#input.into_uninit());
-                    return Ok(());
-                },
-                Phase::Finished => {
-                    let poll = task_direct_poll(paths, context, item, phase, true, h2);
-                    quote! {
-                        #publish
-                        let #budget = #core::body::DEFAULT_BUILD_STEP_BUDGET;
-                        let mut #evidence = #core::life::Mode::body(#mode, #call);
-                        #poll
-                    }
-                }
-            };
-            quote! {
-                let #id = match self.as_ref().get_ref().#f_core.#f_ids.try_next() {
-                    Ok(#id) => #id,
-                    Err(_) => { ::core::mem::drop(#head); #id_failed }
-                };
-                let #fields = match #own::fields(
-                    <#projection as #core::request::raw::Projection<#schema>>::retain(#head), #id,
-                ) {
-                    Ok(#fields) => #fields,
-                    Err(#error) => { let #code = #own::reject(#error).status(); #fields_failed }
-                };
-                #length
-                let #pointer = #root_vacant.as_mut_ptr().cast::<Self::Incoming>();
-                let #layout = #pointer.cast::<#raw::Task<'d,
-                    #own::Fields<'d>, #core::body::Receiving<'d, #codec, #phase_type>,
-                >>().as_ptr();
-                let #input = match unsafe {
-                    #core::body::Receiving::<'d, #codec, #phase_type>::seed_at(
-                        #vacant.project(#body),
-                        ::core::ptr::addr_of_mut!((*#layout).body).cast(),
-                        <#codec as #core::body::Codec<'d>>::context(#id),
-                    )
-                } {
-                    Ok(#input) => #input,
-                    Err((#release, #cause)) => {
-                        ::core::mem::drop(#fields);
-                        let #reclaimed = #release.try_abandon(
-                            #ledger, &mut #core::life::Mode::body(#mode, #call),
-                        );
-                        ::core::mem::drop(#root_vacant);
-                        match #cause {
-                            #fiber::dope::core::BranchError::First(#error) => {
-                                #core::life::Mode::diagnostic(#mode, &#error);
-                                let #code = <#codec as #core::body::Codec<'d>>::reject_init(&#error).status();
-                                ::core::mem::drop(#error);
-                                match #reclaimed {
-                                    Ok(()) => {
-                                        if let Err(#code) = #native.queue_status(#key, #code, #mode) {
-                                            #native.reset(self.as_mut(), #key, #code, #mode);
-                                        }
-                                    }
-                                    Err(#error) => { #credit_failed }
-                                }
-                            }
-                            #fiber::dope::core::BranchError::Second(#error) => {
-                                #core::life::Mode::diagnostic(#mode, &#error);
-                                let #code = #h2::server::task::reject_code(
-                                    <#codec as #core::body::Codec<'d>>::reject_join(&#error),
-                                );
-                                ::core::mem::drop(#error);
-                                match #reclaimed {
-                                    Ok(()) => #native.reset(self.as_mut(), #key, #code, #mode),
-                                    Err(#error) => { #credit_failed }
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
-                };
-                unsafe {
-                    ::core::ptr::addr_of_mut!((*#layout).link).write(#h2::server::task::BuildLink::from(#core::o3::depot::queue::links::Index::from(#key)));
-                    ::core::ptr::addr_of_mut!((*#layout).id).write(#id);
-                    ::core::ptr::addr_of_mut!((*#layout).fields).write(#fields);
-                    ::core::ptr::addr_of_mut!((*#layout).tag).write(#raw::#tag);
-                }
-                let #input = unsafe { #input.into_uninit().project(#pointer) };
-                #continued
-            }
-        }
-        serve::Mode::Sync => {
-            let policy_codec =
-                quote!(<<#schema as #core::route::Schema>::Body as #core::body::Policy>::Codec<'d>);
-            match phase {
-                Phase::Finished => {
-                    let store = task_buffer_store(paths, spec, item);
-                    quote! {
-                        let mut #evidence = #core::life::Mode::body(#mode, #call);
-                        let #value = #core::body::Body::admit(
-                            unsafe { #vacant.project(#body) }, #ledger, &mut #evidence,
-                        );
-                        #core::body::credit::Evidence::build_ready(&mut #evidence);
-                        ::core::mem::drop(#evidence);
-                        #store
-                    }
-                }
-                Phase::Open => {
-                    let tag = body::tag(&format_ident!("{}BufferedOpen", item.prepared));
-                    quote! {
-                        let #pointer = #root_vacant.as_mut_ptr().cast::<Self::Incoming>();
-                        let #layout = #pointer.cast::<#raw::Buffered<#head_type,
-                            #core::body::Receiving<'d, #policy_codec>,
-                        >>().as_ptr();
-                        unsafe {
-                            ::core::ptr::copy(#body.as_ptr(), ::core::ptr::addr_of_mut!((*#layout).body), 1);
-                            ::core::ptr::addr_of_mut!((*#layout).head).write(#head);
-                            ::core::ptr::addr_of_mut!((*#layout).tag).write(#raw::#tag);
-                        }
-                        ::core::mem::drop(#vacant);
-                        ::core::mem::drop(unsafe { #root_vacant.assume_init() });
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        serve::Mode::Duplex { .. } => {
-            let tag = body::tag(&format_ident!("{}Duplex{suffix}", item.prepared));
-            quote! {
-                let #layout = #root_vacant.as_mut_ptr().cast::<#raw::Duplex<
-                    #head_type, #core::o3::buffer::segments::Source<'d>,
-                >>().as_ptr();
-                unsafe {
-                    ::core::ptr::copy(#body.as_ptr(), ::core::ptr::addr_of_mut!((*#layout).body), 1);
-                    ::core::ptr::addr_of_mut!((*#layout).head).write(#head);
-                    ::core::ptr::addr_of_mut!((*#layout).content_length).write(#length);
-                    ::core::ptr::addr_of_mut!((*#layout).tag).write(#raw::#tag);
-                }
-                ::core::mem::drop(#vacant);
-                let #input = unsafe { #root_vacant.assume_init() };
-                if let Err(#code) = #native.queue_input(#key, #mode) {
-                    #input.discard();
-                    #native.reset(self.as_mut(), #key, #code, #mode);
-                }
-                return Ok(());
-            }
-        }
-    }
-}
-
-fn task_guard(paths: &Paths, context: &handle::Context<'_, '_, '_>, h2: &Path) -> TokenStream {
-    let spec = context.plan.spec;
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let http = &paths.http;
-    let fiber = &paths.fiber;
-    let raw = Protocol::H2.raw(spec);
-    let state = spec.state.ty();
-    let [id_type, mode_type] = names.idents(["__ID", "__Mode"]);
-    let admitted = names.lifetime("__guard_head");
-    let failed_scope = names.lifetime("__guard_failed");
-    let [
-        input,
-        root,
-        pointer,
-        layout,
-        tag,
-        head,
-        body,
-        vacant,
-        native,
-        mode,
-        key,
-        call,
-        response,
-        connection,
-        target,
-        result,
-        staged,
-        progress,
-        error,
-        code,
-        report,
-        this,
-        length,
-        accepted,
-        head_output,
-    ] = names.locals([
-        "__input",
-        "__root",
-        "__pointer",
-        "__layout",
-        "__tag",
-        "__head",
-        "__body",
-        "__vacant",
-        "__native",
-        "__mode",
-        "__key",
-        "__call",
-        "__response",
-        "__connection",
-        "__target",
-        "__result",
-        "__staged",
-        "__progress",
-        "__error",
-        "__code",
         "__report",
-        "this",
-        "__content_length",
-        "__guard_staged",
-        "__guard_response",
     ]);
-    let [f_core, f_state] = ["core", "state"].map(crate::macros::tokens::local);
-    let take = take_input(spec);
-    let release_whole = task_release(paths, spec, h2);
-    let mut arms = TokenStream::new();
-    for item in &context.plan.entries {
-        let Some(guard) = handle::guard_type(&item.entry.guards) else {
-            continue;
-        };
-        let schema = item.entry.schema(paths, state, &names.lifetime("env"));
-        let projection = quote!(<#schema as #core::route::Schema>::Head);
-        let method = item.entry.method.http_token(paths);
-        let raw_head = quote!(#core::request::raw::Parsed<
-            #core::request::Head<#http::field::metadata::section::storage::Bytes,
-                <#schema as #core::route::Schema>::Frame>, #schema,
-        >);
-        let duplex = item.kind == spec::Kind::Duplex;
-        let codec = body::codec(paths, &schema, item.kind, true);
-        for phase in [Phase::Open, Phase::Finished] {
-            let receiver = body::buffered_type(paths, &codec, matches!(phase, Phase::Finished));
-            let variant = format_ident!(
-                "{}Guarded{}",
-                item.prepared,
-                match phase {
-                    Phase::Open => "Open",
-                    Phase::Finished => "Finished",
-                }
-            );
-            let layout_type = if duplex {
-                quote!(#raw::GuardedDuplex<#raw_head, #core::o3::buffer::segments::Source<'d>>)
-            } else {
-                quote!(#raw::Guarded<#raw_head, #receiver>)
-            };
-            let length =
-                duplex.then(|| quote!(let #length = unsafe { (*#layout).content_length };));
-            let success = quote! {
-                unsafe { #h2::server::task::commit_response(
-                    #response, #staged, #head, #progress, #mode, #call,
-                ) };
-                return Ok(());
-            };
-            let failed = quote! {
-                ::core::mem::drop(#head);
-                match #progress {
-                    ::core::ops::ControlFlow::Break(_) => ::core::mem::drop(#staged),
-                    ::core::ops::ControlFlow::Continue(()) => ::core::mem::forget(#staged),
-                }
-                ::core::mem::drop(#response);
-                let #code = #h2::server::task::PayloadError::Body(#core::body::Error::Credit(#error)).code();
-                #native.reset(self.as_mut(), #key, #code, #mode);
-                return Ok(());
-            };
-            let completed = guard_release(paths, spec, duplex, phase, &success, &failed);
-            let rejected = guard_release(
-                paths,
-                spec,
-                duplex,
-                phase,
-                &quote! {
-                    #native.reset(self.as_mut(), #key, #code, #mode);
-                    return Ok(());
-                },
-                &quote! {
-                    let #code = #h2::server::task::PayloadError::Body(#core::body::Error::Credit(#error)).code();
-                    #native.reset(self.as_mut(), #key, #code, #mode);
-                    return Ok(());
-                },
-            );
-            let continued = guard_continue(paths, context, item, phase, h2);
-            arms.extend(quote! {
-                #raw::AdmissionTag::#variant => {
-                    #take
-                    let #layout = #pointer.cast::<#layout_type>().as_ptr();
-                    #length
-                    let #this = self.as_ref().get_ref().#f_core.#f_state;
-                    {
-                        let Some((mut #response, #connection)) = #native.response_parts(#key) else {
-                            let #code = #h2::frame::numbers::ErrorCode::EnhanceYourCalm;
-                            #release_whole
-                            #native.reset(self.as_mut(), #key, #code, #mode);
-                            return Ok(());
-                        };
-                        let #target = unsafe { #h2::server::response::raw::destination(&mut #response) };
-                        let #head = unsafe { ::core::ptr::addr_of!((*#layout).head).read() };
-                        let #body = unsafe { ::core::ptr::NonNull::from(&mut (*#layout).body) };
-                        let #vacant = #input.into_uninit();
-                        let #head = #admitted: {
-                            let #staged;
-                            let #head_output;
-                            let #result = #failed_scope: {
-                                {
-                                    let #result = #h2::server::task::Encoder::<_, _, #mode_type, _, _,
-                                        #fiber::dope::manifold::network::listener::conn::Id<'d, #id_type>,
-                                    >::new(#connection, #key, #target,
-                                        #core::manifold::task::response::State::Complete(#core::life::Outcome::Rejected),
-                                        #h2::server::task::ResponseCount::Settled, (), (),
-                                    ).admit::<#schema, #guard, #state>(#head, &#method, #this);
-                                    match #result {
-                                        ::core::ops::ControlFlow::Continue(#head) => break #admitted #head,
-                                        ::core::ops::ControlFlow::Break(#result) => match #result {
-                                            Ok((#accepted, #head)) => {
-                                                #staged = #accepted;
-                                                #head_output = #head;
-                                            },
-                                            Err(#error) => break #failed_scope #error,
-                                        },
-                                    };
-                                }
-                                let #head = #head_output;
-                                match #staged.connection.streams().headers().try_commit(#key) {
-                                    Ok(#progress) => { #completed }
-                                    Err(#error) => {
-                                        ::core::mem::drop(#head);
-                                        ::core::mem::drop(#staged);
-                                        (#fiber::dope::core::BranchError::First(#error), #key)
-                                    }
-                                }
-                            };
-                            ::core::mem::drop(#response);
-                            let (#error, #key) = #result;
-                            let #code = match #error {
-                                #fiber::dope::core::BranchError::First(#error) => #native.error(#key, #error, #mode, #report),
-                                #fiber::dope::core::BranchError::Second(#code) => #code,
-                            };
-                            #rejected
-                        };
-                        ::core::mem::drop(#response);
-                        let #head = <#projection as #core::request::raw::Read<#schema>>::project(#head);
-                        #continued
-                    }
-                }
-            });
-        }
-    }
-    let stored = context
+    let [head, requests, key, work] = names.locals(["__head", "__book", "__key", "__work"]);
+    let body_data = task_events(paths, context, h2)?;
+    let body_build = task_poll(paths, context, h2)?;
+    let body_guard = task_guard(paths, context, h2)?;
+    let body_output = task_response(paths, context, h2)?;
+    let control = names.local("__guard_control");
+    let turn = names.local("__guard_turn");
+    let reset = quote! {
+        #h2::server::task::Requests::<'d,Self,9>::reset_released::<#identity,_,_>(
+            self.as_mut(),#connection,#registry,#index,#owner,#key,#control,#mode,
+        );
+    };
+    let body_guard = if context
         .plan
         .entries
         .iter()
-        .any(|item| item.kind != spec::Kind::Stream || !item.entry.guards.is_empty());
-    let dispatch = if stored {
+        .any(|item| !item.entry.guards.is_empty())
+    {
         quote! {
-            let #tag = unsafe { #pointer.cast::<#raw::AdmissionTag>().as_ptr().read() };
-            match #tag { #arms }
+            let #key=#input.get().key();
+            let (#control,#turn)={#body_guard};
+            if let ::core::ops::ControlFlow::Break(#control)=#control { #reset }
+            #turn
         }
     } else {
-        quote!(match *unsafe { #pointer.as_ref() } {})
+        body_guard
     };
-    task_method(
-        paths,
-        spec,
-        h2,
-        "admit_incoming",
-        &TokenStream::new(),
-        &quote!(#h2::server::task::IncomingSlot<'_, Self::Incoming, #h2::server::task::Admission>),
-        &TokenStream::new(),
-        &quote! {
-            let mut #root = #input.as_mut_ptr();
-            let #key = unsafe { #root.as_ref() }.key();
-            let #pointer = ::core::ptr::NonNull::from(unsafe { #root.as_mut() }.get_mut());
-            let #call = #core::life::exchange::Id::new(#native.conn(), #key);
-            #dispatch
-        },
-    )
-}
-
-fn task_emit(
-    paths: &Paths,
-    spec: &spec::Spec,
-    item: &serve::RouteSpec<'_, serve::Mode<'_>>,
-    h2: &Path,
-) -> TokenStream {
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let fiber = &paths.fiber;
-    let schema = item
-        .entry
-        .schema(paths, spec.state.ty(), &names.lifetime("env"));
-    let codec = body::codec(paths, &schema, item.kind, false);
-    let route = &item.entry.route;
-    let state = spec.state.ty();
-    let [
-        head,
-        value,
-        error,
-        code,
-        response,
-        response_vacant,
-        native,
-        key,
-        writer,
-        staged,
-        place,
-        target,
-        this,
-    ] = names.locals([
-        "__head",
-        "__value",
-        "__error",
-        "__code",
-        "__response",
-        "__response_vacant",
-        "__native",
-        "__key",
-        "__writer",
-        "__staged",
-        "__place",
-        "__target",
-        "this",
-    ]);
-    let failed = names.lifetime("__dispatch_failed");
-    let [f_core, f_state] = ["core", "state"].map(crate::macros::tokens::local);
-    quote! {
-        let #value = match #value.complete() {
-            Ok(#value) => #value,
-            Err(#error) => {
-                let (#value, #error) = #error.into_parts();
-                let #code = #h2::server::task::reject_code(
-                    <#codec as #core::body::Buffered<'d>>::reject_buffered(&#error),
-                );
-                ::core::mem::drop(#head);
-                ::core::mem::drop(#value);
-                #response.discard();
-                return #native.removed(self.as_mut(), #key, #fiber::dope::core::BranchError::Second(#code));
-            }
+    let starts=[false,true].into_iter().map(|prefixed| -> syn::Result<TokenStream> {
+        let (name,parameter,policy)=if prefixed {
+            (quote!(begin_prefixed),quote!(const #prefix:usize,),
+                quote!(#http::field::metadata::section::rules::RetainRaw<#prefix>))
+        } else {
+            (quote!(begin),TokenStream::new(),quote!(Self::Plan))
         };
-        let mut #response_vacant = #response.into_uninit();
-        let #place = #response_vacant.as_mut_ptr();
-        let #this = self.as_ref().get_ref().#f_core.#f_state;
-        let (#error, #key) = #failed: {
-            let #target;
+        let body=task_begin(paths,context,parser,h2,!prefixed)?;
+        Ok(quote! {
+            fn #name<#mode_type,#report_type,#parameter>(
+                mut self: ::core::pin::Pin<&mut Self>,
+                #head:#http::field::metadata::section::state::RetainedHead<
+                    <#policy as #http::field::metadata::section::Policy>::Block,
+                    #http::field::metadata::section::state::Selected<#policy>,
+                >,
+                #requests:&mut #h2::server::task::Requests<'d,Self,9>,
+                #connection:&mut #h2::conn::machine::Connection<
+                    'd,#h2::ServerRole,#policy,#core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                >,
+                #key:#h2::stream::Key,
+                #boundary:#core::manifold::stream::Boundary,
+                #owner:#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,
+                #parent:#fiber::dope::core::driver::schedule::ready::Target<'d>,
+                #registry:&mut #h2::server::task::TaskTable,
+                #index:&mut #h2::server::task::TaskIndex<Self::Task>,
+                #work:#fiber::dope::core::driver::schedule::app::Work<'_,'d>,
+                #limits:#h2::server::Config,#mode:&mut #mode_type,#report:&mut #report_type,
+            )->Result<::core::ops::ControlFlow<#h2::frame::numbers::ErrorCode>,#h2::conn::Error>
+            where
+                #mode_type:#h2::server::task::Transitions<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>>,
+                #report_type:#h2::server::app::Response<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>>,
+            { #body }
+        })
+    }).collect::<syn::Result<Vec<_>>>()?;
+    Ok(quote! {
+        impl #parameters #h2::server::task::TaskCases<'d,#identity> for #request
+        where #bounds {
+            #(#starts)*
+            fn data<#origin:#core::body::credit::Origin,#fields,#mode_type,#report_type,const #count:usize>(
+                mut self: ::core::pin::Pin<&mut Self>,
+                mut #input:#core::body::credit::raw::Loan<
+                    #core::o3::mem::slot::Occupied<'_,#core::manifold::schedule::Entry<
+                        '_,#h2::stream::Key,Self::Incoming,9,
+                    >>,#origin,
+                >,
+                #ledger:&mut #core::body::credit::raw::Ledger<'_,#origin>,
+                #connection:&mut #h2::conn::machine::Connection<
+                    'd,#h2::ServerRole,#fields,#core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                >,
+                #data:[#h2::conn::event::DataPayload<'d>;#count],
+                #boundary:#core::manifold::stream::Boundary,
+                #owner:#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,
+                #parent:#fiber::dope::core::driver::schedule::ready::Target<'d>,
+                #registry:&mut #h2::server::task::TaskTable,
+                #index:&mut #h2::server::task::TaskIndex<Self::Task>,
+                #limits:#h2::server::Config,#mode:&mut #mode_type,#report:&mut #report_type,
+            )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
+            where
+                #fields:#http::field::metadata::section::rules::Policy,
+                #mode_type:#h2::server::task::Transitions<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>>,
+                #report_type:#h2::server::app::Response<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>>,
+            { #body_data }
+
+            unsafe fn select<#origin:#core::body::credit::Origin,#fields,#mode_type,#report_type,const #lane:usize>(
+                mut self: ::core::pin::Pin<&mut Self>,
+                mut #input:#core::body::credit::raw::Loan<
+                    #core::o3::mem::slot::Occupied<'_,#core::manifold::schedule::Entry<
+                        '_,#h2::stream::Key,Self::Incoming,9,
+                    >>,#origin,
+                >,
+                #ledger:&mut #core::body::credit::raw::Ledger<'_,#origin>,
+                #connection:&mut #h2::conn::machine::Connection<
+                    'd,#h2::ServerRole,#fields,#core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                >,
+                #owner:#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,
+                #parent:#fiber::dope::core::driver::schedule::ready::Target<'d>,
+                #registry:&mut #h2::server::task::TaskTable,
+                #index:&mut #h2::server::task::TaskIndex<Self::Task>,
+                #limits:#h2::server::Config,#mode:&mut #mode_type,#report:&mut #report_type,
+            )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
+            where
+                #fields:#http::field::metadata::section::rules::Policy,
+                #mode_type:#h2::server::task::Transitions<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>>,
+                #report_type:#h2::server::app::Response<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>>,
             {
-                let #writer = unsafe { #native.encoder(
-                    &mut #response_vacant, #key,
-                    #core::manifold::task::response::State::Complete(#core::life::Outcome::Completed),
-                    #h2::server::task::ResponseCount::Pending, (), (),
-                ) };
-                match #writer.dispatch::<#route, #state>(#head, #value, #this) {
-                    Ok((#staged, mut #head)) => {
-                        #target = ::core::ptr::NonNull::from(#head.get_mut());
-                        ::core::mem::drop(#head.into_uninit());
-                        ::core::mem::forget(#staged);
-                    }
-                    Err(#error) => break #failed #error,
-                };
+                if #lane==7 { #body_build }
+                else if #lane==8 { #body_guard }
+                else { #body_output }
             }
-            unsafe { #place.as_ptr().cast::<u8>().write(#h2::server::task::response::raw::HEAD) };
-            let #response = unsafe { #response_vacant.assume_init() };
-            return unsafe { #native.head::<true, false>(self.as_mut(), #response, #place, #target) };
-        };
-        ::core::mem::drop(#response_vacant);
-        #native.removed(self.as_mut(), #key, #error)
-    }
-}
-
-fn task_response(paths: &Paths, context: &handle::Context<'_, '_, '_>, h2: &Path) -> TokenStream {
-    let spec = context.plan.spec;
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let http = &paths.http;
-    let fiber = &paths.fiber;
-    let incoming = Protocol::H2.name(spec);
-    let raw = Protocol::H2.raw(spec);
-    let state = spec.state.ty();
-    let env = names.lifetime("env");
-    let [id_type, origin, mode_type, fields_type, report_type] =
-        names.idents(["__ID", "__Origin", "__Mode", "__Fields", "__Report"]);
-    let [
-        input,
-        root,
-        pointer,
-        layout,
-        head,
-        body,
-        value,
-        ledger,
-        native,
-        response,
-        key,
-        call,
-        evidence,
-        root_vacant,
-        length,
-        session,
-        view,
-        error,
-        this,
-        ready,
-        code,
-    ] = names.locals([
-        "__input",
-        "__root",
-        "__pointer",
-        "__layout",
-        "__head",
-        "__body",
-        "__value",
-        "__ledger",
-        "__native",
-        "__response",
-        "__key",
-        "__call",
-        "__evidence",
-        "__root_vacant",
-        "__content_length",
-        "__session",
-        "__view",
-        "__error",
-        "this",
-        "__ready",
-        "__code",
-    ]);
-    let [f_core, f_state] = ["core", "state"].map(crate::macros::tokens::local);
-    let take = take_input(spec);
-    let idle = quote! {
-        ::core::mem::drop(#input.into_uninit());
-        #core::manifold::schedule::ControlTurn::idle().apply(#response)
-    };
-    let mut arms = TokenStream::new();
-    for item in &context.plan.entries {
-        let schema = item.entry.schema(paths, state, &env);
-        let route = &item.entry.route;
-        let projection = quote!(<#schema as #core::route::Schema>::Head);
-        let policy = quote!(<#schema as #core::route::Schema>::Body);
-        let codec = quote!(<#policy as #core::body::Policy>::Codec<'d>);
-        let head_type = quote!(<#projection as #core::request::raw::Projection<#schema>>::Data<
-            #http::field::metadata::section::storage::Bytes,
-        >);
-        if !item.entry.guards.is_empty() {
-            let open = format_ident!("{}GuardedOpen", item.prepared);
-            let finished = format_ident!("{}GuardedFinished", item.prepared);
-            arms.extend(quote!(#incoming::#open { .. } | #incoming::#finished { .. } => { #idle }));
         }
-        match &item.mode {
-            serve::Mode::Sync => {
-                let open = format_ident!("{}BufferedOpen", item.prepared);
-                let finished = format_ident!("{}BufferedFinished", item.prepared);
-                let ready_variant = format_ident!("{}BufferedReady", item.prepared);
-                let emit = task_emit(paths, spec, item, h2);
-                let finish =
-                    body::buffered_finish(paths, spec, Protocol::H2, item, &quote!(&mut #evidence));
-                arms.extend(quote! {
-                    #incoming::#open { .. } => { #idle }
-                    #incoming::#finished { .. } => {
-                        #take
-                        let mut #evidence = #core::life::Mode::body(#native.mode(), #call);
-                        #finish
-                        #core::body::credit::Evidence::build_ready(&mut #evidence);
-                        ::core::mem::drop(#evidence);
-                        ::core::mem::drop(#root_vacant);
-                        #emit
-                    }
-                    #incoming::#ready_variant { .. } => {
-                        #take
-                        let #layout = #pointer.cast::<#raw::BufferedReady<#head_type,
-                            #core::body::Body<'d, #codec>,
-                        >>().as_ptr();
-                        let (#head, #value) = unsafe {
-                            (::core::ptr::addr_of!((*#layout).head).read(),
-                             ::core::ptr::addr_of!((*#layout).body).read())
-                        };
-                        ::core::mem::drop(#input.into_uninit());
-                        ::core::mem::drop(#root_vacant);
-                        #emit
-                    }
-                });
-            }
-            serve::Mode::Fiber { .. } => {
-                let open = format_ident!("{}ReceivingOpen", item.prepared);
-                let finished = format_ident!("{}ReceivingFinished", item.prepared);
-                arms.extend(
-                    quote!(#incoming::#open { .. } | #incoming::#finished { .. } => { #idle }),
-                );
-            }
-            serve::Mode::Duplex { family } => {
-                let wrapped = context.plan.duplex.wrap(*family, true, quote!(#session));
-                for phase in [Phase::Open, Phase::Finished] {
-                    let finished = matches!(phase, Phase::Finished);
-                    let variant = format_ident!(
-                        "{}Duplex{}",
-                        item.prepared,
-                        if finished { "Finished" } else { "Open" }
-                    );
-                    let opened = if item.entry.upgrade {
-                        quote! {
-                            ::core::mem::drop(#head);
-                            ::core::mem::drop(#body);
-                            #native.status::<false>(self.as_mut(), #response.into_uninit(), #key,
-                                #http::payload::response::status::Code::INTERNAL_SERVER_ERROR)
-                        }
-                    } else {
-                        quote! {
-                            if matches!(#length, Some(1..)) {
-                                ::core::mem::drop(#head);
-                                ::core::mem::drop(#body);
-                                return #native.status::<false>(self.as_mut(), #response.into_uninit(), #key,
-                                    #http::payload::response::status::Code::BAD_REQUEST);
-                            }
-                            let #this = self.as_ref().get_ref().#f_core.#f_state;
-                            let #session = {
-                                let #view = <#projection as #core::request::raw::Projection<#schema>>::borrow(&#head);
-                                let #ready = <#policy as #core::body::Policy>::empty_at(&[]);
-                                match <#schema as #core::route::Project>::try_view(&#view, #ready) {
-                                    Ok(#view) => Ok(<#route as #core::duplex::Route<#env, #state>>::open(#view, #this)),
-                                    Err(#error) => Err(<#schema as #core::route::Project>::reject(#error)),
-                                }
-                            };
-                            ::core::mem::drop(#head);
-                            match #session {
-                                Ok(#session) => #native.open::<#finished>(
-                                    self.as_mut(), #response.into_uninit(), #key, #wrapped, #body,
-                                ),
-                                Err(#error) => {
-                                    let #code = #error.status();
-                                    ::core::mem::drop(#body);
-                                    #native.status::<false>(self.as_mut(), #response.into_uninit(), #key, #code)
-                                }
-                            }
-                        }
-                    };
-                    arms.extend(quote! {
-                        #incoming::#variant { .. } => {
-                            #take
-                            let #layout = #pointer.cast::<#raw::Duplex<
-                                #head_type, #core::o3::buffer::segments::Source<'d>,
-                            >>().as_ptr();
-                            let (#head, #body, #length) = unsafe {
-                                (::core::ptr::addr_of!((*#layout).head).read(),
-                                 ::core::ptr::addr_of!((*#layout).body).read(), (*#layout).content_length)
-                            };
-                            ::core::mem::drop(#input.into_uninit());
-                            ::core::mem::drop(#root_vacant);
-                            #opened
-                        }
-                    });
-                }
-            }
-            serve::Mode::Stream { .. } => {}
-        }
-    }
-    let dispatch = if arms.is_empty() {
-        quote!(match *unsafe { #pointer.as_ref() } {})
-    } else {
-        quote!(match unsafe { #pointer.as_mut() } { #arms })
-    };
-    quote! {
-        fn respond_incoming<#origin, #mode_type, #fields_type, #report_type>(
-            mut self: ::core::pin::Pin<&mut Self>,
-            mut #input: #core::body::credit::Loan<
-                #core::o3::mem::slot::Occupied<'_, #h2::server::task::IncomingSlot<'_, Self::Incoming>>,
-                #origin,
-            >,
-            #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: &mut #h2::server::task::ResponseTurn<'_, 'd, #id_type, Self, #mode_type, #fields_type, #report_type>,
-            #response: #h2::server::task::ResponseSlot<'_, 'd, Self::Duplex, Self::Fixed>,
-        ) -> #core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
-        where
-            #origin: #core::body::credit::Origin,
-            #mode_type: #h2::server::task::Transitions<#fiber::dope::manifold::network::listener::conn::Id<'d, #id_type>>,
-            #fields_type: #http::field::metadata::section::rules::Policy,
-            #report_type: #h2::server::app::Response<#fiber::dope::manifold::network::listener::conn::Id<'d, #id_type>>,
-        {
-            let mut #root = #input.as_mut_ptr();
-            let #key = unsafe { #root.as_ref() }.key();
-            let mut #pointer = ::core::ptr::NonNull::from(unsafe { #root.as_mut() }.get_mut());
-            let #call = #core::life::exchange::Id::new(#native.conn(), #key);
-            #dispatch
-        }
-    }
+    })
 }
 
 pub(in crate::app::serve::handle) fn sync(
     paths: &Paths,
     spec: &spec::Spec,
     entries: &[serve::RouteSpec<'_, ()>],
-    head_ident: &syn::Ident,
+    parser: &handle::head::Head,
     h2: &Path,
-    state_expr: &TokenStream,
-) -> TokenStream {
-    let begin = sync_begin(paths, spec, entries, head_ident, h2, state_expr);
-    let push = sync_push(paths, spec, entries, h2);
-    let finish = sync_finish(paths, spec, entries, h2);
-    let respond = sync_respond(paths, spec, entries, h2, state_expr);
-    quote!(#begin #push #finish #respond)
-}
-
-fn sync_take(spec: &spec::Spec) -> TokenStream {
-    let names = &spec.state_generics;
-    let [input, pointer, root_vacant] = names.locals(["__input", "__pointer", "__root_vacant"]);
-    quote! {
-        let mut #root_vacant = unsafe { #input.as_mut_ptr().as_ptr().read() }.into_uninit();
-        let mut #input = unsafe { #input.project(#pointer) };
-    }
-}
-
-fn sync_discard(
-    paths: &Paths,
-    spec: &spec::Spec,
-    h2: &Path,
-    terminal: &TokenStream,
-) -> TokenStream {
-    let core = &paths.core;
-    let [
-        input,
-        release,
-        code,
-        error,
-        ledger,
-        root_vacant,
-        native,
-        key,
-    ] = spec.state_generics.locals([
-        "__input",
-        "__release",
-        "__code",
-        "__error",
-        "__ledger",
-        "__root_vacant",
-        "__native",
-        "__key",
-    ]);
-    quote! {
-        let #code = match <Self::Incoming as #core::decode::incoming::Incoming>::release(#input) {
-            Some(#release) => match #release.try_abandon(
-                #ledger, &mut #core::body::credit::Disabled::new(),
-            ) {
-                Ok(()) => #code,
-                Err(#error) => #h2::server::task::PayloadError::Body(
-                    #core::body::Error::Credit(#error),
-                ).code(),
-            },
-            None => #code,
-        };
-        ::core::mem::drop(#root_vacant);
-        #native.reset(#key, #code);
-        #terminal
-    }
-}
-
-fn sync_value(
-    paths: &Paths,
-    spec: &spec::Spec,
-    item: &serve::RouteSpec<'_, ()>,
-    done: &TokenStream,
-) -> TokenStream {
-    let core = &paths.core;
-    let finish = body::buffered_finish(
-        paths,
-        spec,
-        Protocol::H2Sync,
-        item,
-        &quote!(&mut #core::body::credit::Disabled::new()),
-    );
-    quote! {
-        #finish
-        #done
-    }
-}
-
-fn sync_queue(
-    paths: &Paths,
-    spec: &spec::Spec,
-    item: &serve::RouteSpec<'_, ()>,
-    h2: &Path,
-) -> TokenStream {
-    let core = &paths.core;
-    let [pointer, root_vacant, native, turn] =
-        spec.state_generics
-            .locals(["__pointer", "__root_vacant", "__native", "__turn"]);
-    let stored = body::buffered_ready(paths, spec, Protocol::H2Sync, item, &quote!(#pointer));
-    quote! {
-        #stored
-        let #turn = if #native.blocked() {
-            #core::manifold::schedule::ControlTurn::blocked(#h2::conn::DataBlock::Egress)
-        } else {
-            #core::manifold::schedule::ControlTurn::progress(#core::manifold::schedule::WorkClass::Control)
-        };
-        #turn.apply(unsafe { #root_vacant.assume_init() });
-        return;
-    }
-}
-
-fn sync_emit(
-    paths: &Paths,
-    spec: &spec::Spec,
-    item: &serve::RouteSpec<'_, ()>,
-    h2: &Path,
-    state_expr: &TokenStream,
-) -> TokenStream {
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let schema = item
-        .entry
-        .schema(paths, spec.state.ty(), &names.lifetime("env"));
-    let route = &item.entry.route;
-    let state = spec.state.ty();
-    let codec = body::codec(paths, &schema, item.kind, false);
-    let [
-        head,
-        value,
-        error,
-        code,
-        root_vacant,
-        root,
-        target,
-        writer,
-        native,
-        key,
-        owner,
-        report,
-        staged,
-        progress,
-        entry,
-    ] = names.locals([
-        "__head",
-        "__value",
-        "__error",
-        "__code",
-        "__root_vacant",
-        "__root",
-        "__target",
-        "__writer",
-        "__native",
-        "__key",
-        "__owner",
-        "__report",
-        "__staged",
-        "__progress",
-        "__entry",
-    ]);
-    quote! {
-        let #value = match #value.complete() {
-            Ok(#value) => #value,
-            Err(#error) => {
-                let (#value, #error) = #error.into_parts();
-                let #code = #h2::server::task::reject_code(
-                    <#codec as #core::body::Buffered<'d>>::reject_buffered(&#error),
-                );
-                ::core::mem::drop(#head);
-                ::core::mem::drop(#value);
-                ::core::mem::drop(#root_vacant);
-                return #h2::server::sync::removed::<Self, _, _>(
-                    #native.connection(), #key,
-                    #h2::server::sync::BranchError::Second(#code), #owner, #report,
-                );
-            }
-        };
-        let #root = #root_vacant.as_mut_ptr();
-        let #target = unsafe { #h2::server::response::raw::destination(&mut #root_vacant) };
-        let #writer = #h2::server::response::Encoder::<
-            _, _, #core::life::mode::Disabled, _, _,
-        >::new(
-            #native.connection(), #key, #target,
-            #core::manifold::task::response::State::Complete(#core::life::Outcome::Completed),
-            #h2::server::response::Count::Pending, (), (),
-        );
-        let #error = match #writer.dispatch::<#route, #state>(#head, #value, #state_expr) {
-            Ok((#staged, #head)) => match #staged.connection.streams().headers().try_commit(#key) {
-                Ok(#progress) => {
-                    ::core::mem::drop(#head.into_uninit());
-                    unsafe { #root.as_ptr().cast::<u8>().write(#h2::server::sync::HEAD) };
-                    let #entry = unsafe { #root_vacant.assume_init() };
-                    ::core::mem::forget(#staged);
-                    return unsafe {
-                        #h2::server::sync::committed(
-                            #native.connection(), #entry, #progress, #owner, #report,
-                        )
-                    };
-                }
-                Err(#error) => {
-                    ::core::mem::drop(#head);
-                    ::core::mem::drop(#staged);
-                    #h2::server::sync::BranchError::First(#error)
-                }
-            },
-            Err((#error, _)) => #error,
-        };
-        ::core::mem::drop(#root_vacant);
-        #h2::server::sync::removed::<Self, _, _>(
-            #native.connection(), #key, #error, #owner, #report,
-        )
-    }
-}
-
-fn sync_guard(
-    paths: &Paths,
-    spec: &spec::Spec,
-    item: &serve::RouteSpec<'_, ()>,
-    h2: &Path,
-    state_expr: &TokenStream,
-    phase: Phase,
-) -> TokenStream {
+    state: &TokenStream,
+) -> syn::Result<TokenStream> {
     let names = &spec.state_generics;
     let core = &paths.core;
     let http = &paths.http;
-    let raw = Protocol::H2Sync.raw(spec);
-    let state = spec.state.ty();
-    let schema = item.entry.schema(paths, state, &names.lifetime("env"));
-    let projection = quote!(<#schema as #core::route::Schema>::Head);
-    let policy = quote!(<#schema as #core::route::Schema>::Body);
-    let codec = quote!(<#policy as #core::body::Policy>::Codec<'d>);
-    let guard = handle::guard_type(&item.entry.guards);
-    let method = item.entry.method.http_token(paths);
-    let receiving = body::buffered_type(paths, &codec, matches!(phase, Phase::Finished));
-    let receiver = match phase {
-        Phase::Open => quote!(#core::body::Receiving),
-        Phase::Finished => quote!(#core::body::Body),
-    };
-    let raw_head = quote!(#core::request::raw::Parsed<
-        #core::request::Head<#http::field::metadata::section::storage::Bytes,
-            <#schema as #core::route::Schema>::Frame>, #schema,
-    >);
-    let head_type = quote!(
-        <#projection as #core::request::raw::Projection<#schema>>
-            ::Data<#http::field::metadata::section::storage::Bytes>
-    );
-    let old = quote!(#raw::Guarded<#raw_head, #receiving>);
-    let new = quote!(#raw::Buffered<#head_type, #receiving>);
-    let tag = body::tag(&format_ident!(
-        "{}Buffered{}",
-        item.prepared,
-        match phase {
-            Phase::Open => "Open",
-            Phase::Finished => "Finished",
-        }
-    ));
+    let fiber = &paths.fiber;
+    let [origin, evidence, owner_type, report_type, count] =
+        names.idents(["__Origin", "__Evidence", "__Owner", "__Report", "__DATA"]);
     let [
-        input,
-        vacant,
-        pointer,
-        layout,
         head,
-        body,
-        target,
-        writer,
-        result,
-        staged,
-        progress,
-        release,
-        ledger,
-        native,
+        requests,
+        connection,
         key,
-        code,
-        error,
-        root_vacant,
+        boundary,
         owner,
+        work,
+        limits,
         report,
+        input,
+        ledger,
+        data,
     ] = names.locals([
-        "__input",
-        "__vacant",
-        "__pointer",
-        "__layout",
         "__head",
-        "__body",
-        "__target",
-        "__writer",
-        "__result",
-        "__staged",
-        "__progress",
-        "__release",
-        "__ledger",
-        "__native",
+        "__book",
+        "__connection",
         "__key",
-        "__code",
-        "__error",
-        "__root_vacant",
+        "__boundary",
         "__owner",
+        "__work",
+        "__limits",
         "__report",
+        "__input",
+        "__ledger",
+        "__data",
     ]);
-    let continued = match phase {
-        Phase::Open => quote! {
-            ::core::mem::drop(#input.into_uninit());
-            return #core::manifold::schedule::ControlTurn::idle()
-                .apply(unsafe { #root_vacant.assume_init() });
-        },
-        Phase::Finished => {
-            let emit = sync_emit(paths, spec, item, h2, state_expr);
-            sync_value(paths, spec, item, &emit)
-        }
-    };
+    let begin = sync_begin(paths, spec, entries, parser, h2, state)?;
+    let data_body = sync_events(paths, spec, entries, h2)?;
+    let output = sync_respond(paths, spec, entries, h2, state)?;
+    Ok(quote! {
+        fn begin<#evidence,#owner_type:Copy,#report_type>(
+            &self,
+            #head:#http::field::metadata::section::state::RetainedHead<
+                <Self::Plan as #http::field::metadata::section::Policy>::Block,
+                #http::field::metadata::section::state::Selected<Self::Plan>,
+            >,
+            #requests:&mut #h2::server::task::Requests<'d,Self,7>,
+            #connection:&mut #h2::conn::machine::Connection<
+                'd,#h2::ServerRole,Self::Plan,
+                #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                #http::field::metadata::section::rules::RejectPush,#evidence,
+            >,
+            #key:#h2::stream::Key,#boundary:#core::manifold::stream::Boundary,
+            #owner:#owner_type,#work:#fiber::dope::core::driver::schedule::app::Work<'_,'d>,
+            #limits:#h2::server::Config,#report:&mut #report_type,
+        )->Result<::core::ops::ControlFlow<#h2::frame::numbers::ErrorCode>,#h2::conn::Error>
+        where #evidence:#h2::conn::event::Evidence,
+            #report_type:#h2::server::app::Diagnostic<::core::convert::Infallible,#owner_type>,
+        { #begin }
+
+        fn data<#origin:#core::body::credit::Origin,#evidence,const #count:usize>(
+            &self,
+            mut #input:#core::body::credit::raw::Loan<
+                #core::o3::mem::slot::Occupied<'_,#core::manifold::schedule::Entry<
+                    '_,#h2::stream::Key,Self::Incoming,7,
+                >>,#origin,
+            >,
+            #ledger:&mut #core::body::credit::raw::Ledger<'_,#origin>,
+            #connection:&mut #h2::conn::machine::Connection<
+                'd,#h2::ServerRole,Self::Plan,
+                #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                #http::field::metadata::section::rules::RejectPush,#evidence,
+            >,
+            #data:[#h2::conn::event::DataPayload<'d>;#count],
+            #boundary:#core::manifold::stream::Boundary,#limits:#h2::server::Config,
+        )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
+        where #evidence:#h2::conn::event::Evidence,
+        { #data_body }
+
+        unsafe fn select<#origin:#core::body::credit::Origin,#evidence,#owner_type:Copy,#report_type>(
+            &self,
+            mut #input:#core::body::credit::raw::Loan<
+                #core::o3::mem::slot::Occupied<'_,#core::manifold::schedule::Entry<
+                    '_,#h2::stream::Key,Self::Incoming,7,
+                >>,#origin,
+            >,
+            #ledger:&mut #core::body::credit::raw::Ledger<'_,#origin>,
+            #connection:&mut #h2::conn::machine::Connection<
+                'd,#h2::ServerRole,Self::Plan,
+                #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                #http::field::metadata::section::rules::RejectPush,#evidence,
+            >,
+            #owner:#owner_type,#limits:#h2::server::Config,#report:&mut #report_type,
+        )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
+        where #evidence:#h2::conn::event::Evidence,
+            #report_type:#h2::server::app::Diagnostic<::core::convert::Infallible,#owner_type>,
+        { #output }
+    })
+}
+
+fn find_case<'a>(input: &'a syn::ItemEnum, name: &Ident) -> syn::Result<&'a syn::Variant> {
+    input
+        .variants
+        .iter()
+        .find(|variant| variant.ident == *name)
+        .ok_or_else(|| syn::Error::new_spanned(name, "missing request case"))
+}
+
+fn field_type<'a>(variant: &'a syn::Variant, name: &str) -> syn::Result<&'a syn::Type> {
+    variant
+        .fields
+        .iter()
+        .find(|field| field.ident.as_ref().is_some_and(|ident| ident == name))
+        .map(|field| &field.ty)
+        .ok_or_else(|| syn::Error::new_spanned(variant, "missing request field"))
+}
+
+fn product(input: &syn::ItemEnum, variant: &syn::Variant) -> TokenStream {
+    let name = format_ident!("{}{}", input.ident, variant.ident);
+    let selected = product_generics(input, variant);
+    let arguments = selected.application();
+    quote!(#name #arguments)
+}
+
+fn product_generics(input: &syn::ItemEnum, variant: &syn::Variant) -> Generics {
+    let mut generics = Generics::new(input.generics.clone());
+    if matches!(
+        variant.ident.to_string().as_str(),
+        "Status" | "Head" | "Body" | "End" | "Task"
+    ) {
+        generics.predicates.clear();
+    }
+    generics.used_by(variant.fields.iter().map(|field| &field.ty), [], false)
+}
+
+fn selected_parts(spec: &spec::Spec, input: &Ident, layout: &TokenStream) -> TokenStream {
+    let [metadata, value, row] =
+        spec.state_generics
+            .locals(["__selected_metadata", "__selected_value", "__selected_row"]);
     quote! {
-        const { assert!(::core::mem::offset_of!(#old, body) == ::core::mem::offset_of!(#new, body)); }
-        let mut #vacant = #input.into_uninit();
-        let #layout = #pointer.cast::<#old>().as_ptr();
-        let (#head, #body) = unsafe {
-            (::core::ptr::addr_of!((*#layout).head).read(),
-             ::core::ptr::NonNull::from(&mut (*#layout).body))
+        let #metadata = #input.as_mut_ptr();
+        let #value = unsafe { (*#metadata.as_ptr()).as_mut_ptr() }.cast::<#layout>();
+        let #value = unsafe { #input.project(#value) };
+        let #row = unsafe { #metadata.as_ptr().read() };
+    }
+}
+
+fn selected_row(spec: &spec::Spec, input: &Ident) -> TokenStream {
+    let [metadata, row] = spec
+        .state_generics
+        .locals(["__selected_metadata", "__selected_row"]);
+    quote! {
+        let mut #metadata = ::core::mem::ManuallyDrop::new(#input.into_uninit());
+        let #row = unsafe { #metadata.as_mut_ptr().as_mut().assume_init_read() };
+    }
+}
+
+fn lane_views(input: &syn::ItemEnum, context: &handle::Context<'_, '_, '_>) -> TokenStream {
+    let phase = format_ident!("{}Phase", input.ident);
+    let count = input.variants.len().saturating_sub(1);
+    let repr = if u8::try_from(count).is_ok() {
+        quote!(u8)
+    } else if u16::try_from(count).is_ok() {
+        quote!(u16)
+    } else if u32::try_from(count).is_ok() {
+        quote!(u32)
+    } else {
+        quote!(usize)
+    };
+    let mut build = Vec::new();
+    let mut guarded = Vec::new();
+    for item in &context.plan.entries {
+        if item.kind == spec::Kind::Fiber {
+            for suffix in ["Open", "Build"] {
+                build.push(format_ident!("{}{suffix}", item.prepared));
+            }
+        }
+        if !item.entry.guards.is_empty() {
+            for suffix in ["GuardedOpen", "GuardedClosed"] {
+                guarded.push(format_ident!("{}{suffix}", item.prepared));
+            }
+        }
+    }
+    let mut declarations = TokenStream::new();
+    for (suffix, cases) in [("Build", build), ("Guarded", guarded)] {
+        let name = format_ident!("{}{suffix}", input.ident);
+        declarations.extend(if cases.is_empty() {
+            quote!(type #name=::core::convert::Infallible;)
+        } else {
+            quote! {
+                #[derive(Clone,Copy)]
+                #[repr(#repr)]
+                enum #name { #(#cases = #phase::#cases as #repr,)* }
+            }
+        });
+    }
+    declarations
+}
+
+fn emit_incoming(paths: &Paths, input: &syn::ItemEnum) -> syn::Result<TokenStream> {
+    let name = &input.ident;
+    let visibility = &input.vis;
+    let phase = format_ident!("{name}Phase");
+    let core = &paths.core;
+    let h2 = &paths.h2;
+    let all = Generics::new(input.generics.clone());
+    let definition = all.declaration();
+    let arguments = all.application();
+    let predicates = &all.predicates;
+    let conditions = (!predicates.is_empty()).then(|| quote!(where #(#predicates,)*));
+    let repr = if u8::try_from(input.variants.len().saturating_sub(1)).is_ok() {
+        quote!(u8)
+    } else if u16::try_from(input.variants.len().saturating_sub(1)).is_ok() {
+        quote!(u16)
+    } else if u32::try_from(input.variants.len().saturating_sub(1)).is_ok() {
+        quote!(u32)
+    } else {
+        quote!(usize)
+    };
+    let mut products = Vec::new();
+    let mut members = Vec::new();
+    let mut phases = Vec::new();
+    let mut drops = Vec::new();
+    for (index, variant) in input.variants.iter().enumerate() {
+        let case = &variant.ident;
+        let product = format_ident!("{name}{case}");
+        let member = format_ident!("v{index}");
+        let selected = product_generics(input, variant);
+        let selected_definition = selected.declaration();
+        let selected_arguments = selected.application();
+        let selected_predicates = &selected.predicates;
+        let selected_conditions =
+            (!selected_predicates.is_empty()).then(|| quote!(where #(#selected_predicates,)*));
+        let label = case.to_string();
+        let body = match label.as_str() {
+            "Status" => quote!(#h2::server::response::raw::Status<#phase>),
+            "Head" => quote!(#h2::server::response::raw::HeadLayout<'d,#phase>),
+            "Body" => {
+                let state = field_type(variant, "state")?;
+                quote!(#h2::server::response::raw::BodyLayout<'d,#phase,#state>)
+            }
+            "End" | "Task" => quote!(#phase),
+            "DuplexHead" | "Duplex" => {
+                let value = field_type(variant, "input")?;
+                quote!(#h2::server::response::raw::DuplexState<#phase,#value>)
+            }
+            _ if label.ends_with("Fixed") => {
+                let output = field_type(variant, "output")?;
+                quote!(#core::manifold::task::Fixed<'d,#phase,#output>)
+            }
+            _ if variant.fields.iter().any(|field| {
+                field
+                    .ident
+                    .as_ref()
+                    .is_some_and(|id| id == "content_length")
+            }) =>
+            {
+                let head = field_type(variant, "head")?;
+                let body = field_type(variant, "body")?;
+                quote!(#h2::server::response::raw::Duplex<'d,#phase,#head,#body>)
+            }
+            _ => {
+                let head = field_type(variant, "head")?;
+                let body = field_type(variant, "body")?;
+                let prefix = field_type(variant, "prefix")?;
+                quote!(#core::decode::incoming::raw::Buffered<#phase,#head,#body,#prefix>)
+            }
         };
-        let mut #target = ::core::mem::MaybeUninit::<#h2::server::response::Head<'d>>::uninit();
-        let #writer = #h2::server::response::Encoder::<
-            _, _, #core::life::mode::Disabled, _, _,
-        >::new(
-            #native.connection(), #key, #core::o3::mem::slot::Vacant::new(&mut #target),
-            #core::manifold::task::response::State::Complete(#core::life::Outcome::Rejected),
-            #h2::server::response::Count::Pending, (), (),
-        );
-        match #writer.admit::<#schema, #guard, #state>(#head, &#method, #state_expr) {
-            ::core::ops::ControlFlow::Continue(#head) => {
-                let #head = <#projection as #core::request::raw::Read<#schema>>::project(#head);
-                let #layout = #pointer.cast::<#new>().as_ptr();
-                unsafe {
-                    ::core::ptr::addr_of_mut!((*#layout).head).write(#head);
-                    ::core::ptr::addr_of_mut!((*#layout).tag).write(#raw::#tag);
+        products.push(quote!(type #product #selected_definition #selected_conditions = #body;));
+        members.push(quote!(#member: ::core::mem::ManuallyDrop<#product #selected_arguments>,));
+        phases.push(quote!(#case,));
+        drops.push(quote! {
+            #phase::#case => unsafe { ::core::mem::ManuallyDrop::drop(&mut self.#member) },
+        });
+    }
+    Ok(quote! {
+        #[derive(Clone, Copy)]
+        #[repr(#repr)]
+        #visibility enum #phase { #(#phases)* }
+        #(#products)*
+        #[repr(C)]
+        #visibility union #name #definition #conditions {
+            tag: #phase,
+            #(#members)*
+        }
+        impl #definition Drop for #name #arguments #conditions {
+            fn drop(&mut self) {
+                match unsafe { self.tag } { #(#drops)* }
+            }
+        }
+    })
+}
+
+fn request_cases(
+    paths: &crate::runtime::paths::Paths,
+    name: &Ident,
+    schema: &syn::Type,
+    kind: crate::app::spec::Kind,
+    guarded: bool,
+    response_prefix: Option<&syn::Type>,
+    fixed_output: Option<&syn::Type>,
+) -> syn::Result<Vec<syn::Variant>> {
+    use crate::app::spec::Kind;
+    let core = &paths.core;
+    let http = &paths.http;
+    let h2 = &paths.h2;
+    let inline = quote!(::core::convert::Infallible);
+    let projected = quote!(
+        <<#schema as #core::route::Schema>::Head as
+            #core::request::raw::Projection<#schema>>::Data<
+                #http::field::metadata::section::storage::Bytes>
+    );
+    let parsed = quote!(#core::request::raw::Parsed<
+        #core::request::Head<#http::field::metadata::section::storage::Bytes,
+            <#schema as #core::route::Schema>::Frame>, #schema>
+    );
+    let codec = body::codec(paths, &quote!(#schema), &inline, &inline, kind, false);
+    let buffer = if kind == Kind::Fiber {
+        quote!(<#codec as #core::body::Codec<'d>>::Buffer)
+    } else {
+        codec.clone()
+    };
+    let prefix = match response_prefix {
+        Some(ty) => quote!(prefix: ::core::mem::MaybeUninit<#ty>,),
+        None => quote!(prefix: (),),
+    };
+    let duplex_prefix =
+        quote!(response: ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>,);
+    let mut variants = Vec::new();
+    if guarded {
+        for (suffix, phase) in [
+            ("GuardedOpen", quote!(#core::body::admit::Open)),
+            ("GuardedClosed", quote!(#core::body::admit::Buffered)),
+        ] {
+            let variant = format_ident!("{name}{suffix}");
+            let body = if kind == Kind::Duplex {
+                quote!(#h2::conn::event::Buf<'d>)
+            } else {
+                quote!(#core::body::Body<'d, #buffer, #inline, #inline, #phase,
+                    <#buffer as #core::body::Buffer<'d>>::Credit>)
+            };
+            let length = (kind == Kind::Duplex).then(|| quote!(content_length: Option<usize>,));
+            let prefix = if kind == Kind::Duplex {
+                &duplex_prefix
+            } else {
+                &prefix
+            };
+            variants.push(syn::parse2(quote! {
+                #variant { #prefix head: #parsed, #length body: #body }
+            })?);
+        }
+    }
+    match kind {
+        Kind::Sync | Kind::Stream => {
+            for (suffix, phase, account) in [
+                (
+                    "Open",
+                    quote!(#core::body::admit::Open),
+                    quote!(<#buffer as #core::body::Buffer<'d>>::Credit),
+                ),
+                (
+                    "Ready",
+                    quote!(#core::body::admit::Buffered),
+                    quote!(<#buffer as #core::body::Buffer<'d>>::Parts),
+                ),
+            ] {
+                let variant = format_ident!("{name}{suffix}");
+                variants.push(syn::parse2(quote! {
+                    #variant {
+                        #prefix
+                        head: #projected,
+                        body: #core::body::Body<'d, #buffer, #inline, #inline, #phase, #account>,
+                    }
+                })?);
+            }
+        }
+        Kind::Fiber => {
+            for (suffix, phase) in [
+                ("Open", quote!(#core::body::admit::Open)),
+                ("Build", quote!(#core::body::admit::Finished)),
+            ] {
+                let variant = format_ident!("{name}{suffix}");
+                variants.push(syn::parse2(quote! {
+                    #variant {
+                        prefix: #http::request::Id<'d>,
+                        head: <#schema as #core::route::Own<'d, #inline, #inline>>::Fields,
+                        body: #core::body::Body<'d, #codec, #inline, #inline, #phase,
+                            <#buffer as #core::body::Buffer<'d>>::Credit>,
+                    }
+                })?);
+            }
+            if let Some(output) = fixed_output {
+                let variant = format_ident!("{name}Fixed");
+                variants.push(syn::parse2(quote! {
+                    #variant { id: #http::request::Id<'d>, output: #output }
+                })?);
+            }
+        }
+        Kind::Duplex => {
+            for suffix in ["Open", "Closed"] {
+                let variant = format_ident!("{name}{suffix}");
+                variants.push(syn::parse2(quote! {
+                    #variant {
+                        #duplex_prefix
+                        head: #projected,
+                        content_length: Option<usize>,
+                        body: #h2::conn::event::Buf<'d>,
+                    }
+                })?);
+            }
+        }
+    }
+    Ok(variants)
+}
+
+fn incoming_definition(
+    paths: &Paths,
+    spec: &spec::Spec,
+    input: &syn::ItemEnum,
+    ty: &TokenStream,
+    task: bool,
+) -> syn::Result<TokenStream> {
+    let h2 = &paths.h2;
+    let core = &paths.core;
+    let (body_state, argument, state) = if task {
+        (
+            quote!(#core::manifold::task::response::State),
+            quote!(value),
+            quote! {
+                match value {
+                    #core::manifold::task::response::State::Complete(value) =>
+                        #core::manifold::task::response::State::Complete(*value),
+                    #core::manifold::task::response::State::Streaming =>
+                        #core::manifold::task::response::State::Streaming,
                 }
-                let #input = unsafe { #vacant.project(#pointer) };
-                #continued
+            },
+        )
+    } else {
+        (
+            quote!(()),
+            quote!(_),
+            quote!(#core::manifold::task::response::State::Complete(#core::life::Outcome::Completed)),
+        )
+    };
+    let definition = emit_incoming(paths, input)?;
+    let reset = reset_definition(paths, spec, input)?;
+    let phase_type = format_ident!("{}Phase", input.ident);
+    let generics = Generics::new(input.generics.clone());
+    let declaration = generics.declaration();
+    let predicates = &generics.predicates;
+    Ok(quote! {
+        #definition
+        #reset
+        unsafe impl #declaration #h2::server::task::OutputLayout<'d> for #ty
+        where #(#predicates,)* {
+            type HeadTag = #phase_type;
+            type BodyTag = #phase_type;
+            type BodyState = #body_state;
+            fn state(#argument: &Self::BodyState) -> #core::manifold::task::response::State { #state }
+            const HEAD: Self::HeadTag = #phase_type::Head;
+            const BODY: Self::BodyTag = #phase_type::Body;
+        }
+    })
+}
+
+fn reset_definition(
+    paths: &Paths,
+    spec: &spec::Spec,
+    input: &syn::ItemEnum,
+) -> syn::Result<TokenStream> {
+    let [
+        owner_type,
+        fields,
+        evidence,
+        origin,
+        mode_type,
+        local,
+        closed,
+    ] = spec.state_generics.idents([
+        "__Owner",
+        "__Fields",
+        "__Evidence",
+        "__Origin",
+        "__Mode",
+        "__Local",
+        "__Closed",
+    ]);
+    let core = &paths.core;
+    let h2 = &paths.h2;
+    let http = &paths.http;
+    let name = &input.ident;
+    let phase = format_ident!("{}Phase", name);
+    let all = Generics::new(input.generics.clone());
+    let declaration = all.declaration();
+    let arguments = all.application();
+    let predicates = &all.predicates;
+    let [
+        input_value,
+        ledger_value,
+        connection_value,
+        owner_value,
+        key_value,
+        mode_value,
+        code_value,
+        pointer_value,
+        output_value,
+        pending_value,
+    ] = spec.state_generics.locals([
+        "__reset_input",
+        "__reset_ledger",
+        "__reset_connection",
+        "__reset_owner",
+        "__reset_key",
+        "__reset_mode",
+        "__reset_code",
+        "__reset_pointer",
+        "__reset_output",
+        "__reset_pending",
+    ]);
+    let mut arms = Vec::new();
+    for variant in &input.variants {
+        let case = &variant.ident;
+        let label = case.to_string();
+        let selected = product(input, variant);
+        let tail = quote!(#connection_value, #owner_value, #key_value, #mode_value, #code_value);
+        let operation = match label.as_str() {
+            "Status" | "End" | "Task" => quote! {
+                unsafe { #h2::server::response::raw::empty::<_,_,_,_,_,_,#local,#closed>(#input_value, #tail) };
+                Ok(())
+            },
+            "Body" => quote! {
+                let #pointer_value = #pointer_value.cast::<#selected>();
+                let #pending_value = unsafe { #input_value.project(::core::ptr::NonNull::new_unchecked(
+                    ::core::ptr::addr_of_mut!((*#pointer_value.as_ptr()).pending),
+                )) };
+                #h2::server::response::raw::pending::<_,_,_,_,_,#local,#closed>(#pending_value, #tail);
+                Ok(())
+            },
+            "Head" | "DuplexHead" | "Duplex" => {
+                let head = label != "Duplex";
+                let duplex = label != "Head";
+                let field = format_ident!("{}", if duplex { "input" } else { "head" });
+                quote! {
+                    let #pointer_value = #pointer_value.cast::<#selected>();
+                    let #output_value = unsafe { #input_value.project(::core::ptr::NonNull::new_unchecked(
+                        ::core::ptr::addr_of_mut!((*#pointer_value.as_ptr()).#field),
+                    )) };
+                    unsafe { #h2::server::response::raw::output::<_,_,_,_,_,_,#head,#duplex,#local,#closed>(#output_value, #tail) };
+                    Ok(())
+                }
             }
-            ::core::ops::ControlFlow::Break(#result) => {
-                let #error = match #result {
-                    Ok((#staged, #head)) => match #staged.connection.streams().headers().try_commit(#key) {
-                        Ok(#progress) => {
-                            let #release = #receiver::release(unsafe { #vacant.project(#body) });
-                            if let Err(#error) = #release.try_abandon(
-                                #ledger, &mut #core::body::credit::Disabled::new(),
-                            ) {
-                                ::core::mem::drop(#head);
-                                match #progress {
-                                    ::core::ops::ControlFlow::Continue(()) => ::core::mem::forget(#staged),
-                                    ::core::ops::ControlFlow::Break(_) => ::core::mem::drop(#staged),
-                                }
-                                ::core::mem::drop(#root_vacant);
-                                #native.reset(#key, #h2::server::task::PayloadError::Body(
-                                    #core::body::Error::Credit(#error),
-                                ).code());
-                                return #core::manifold::schedule::ControlTurn::idle();
-                            }
-                            if let Err(#code) = #h2::server::sync::guarded::<Self>(
-                                Some(#root_vacant), #staged, #head, #progress,
-                            ) {
-                                #native.reset(#key, #code);
-                            }
-                            return #core::manifold::schedule::ControlTurn::idle();
-                        }
-                        Err(#error) => {
-                            ::core::mem::drop(#head);
-                            ::core::mem::drop(#staged);
-                            #h2::server::sync::BranchError::First(#error)
-                        }
-                    },
-                    Err((#error, _)) => #error,
-                };
-                let #code = #h2::server::sync::response(#error, #owner, #report);
-                let #release = #receiver::release(unsafe { #vacant.project(#body) });
-                let #code = match #release.try_abandon(
-                    #ledger, &mut #core::body::credit::Disabled::new(),
-                ) {
-                    Ok(()) => #code,
-                    Err(#error) => #h2::server::task::PayloadError::Body(
-                        #core::body::Error::Credit(#error),
-                    ).code(),
-                };
-                ::core::mem::drop(#root_vacant);
-                #native.reset(#key, #code);
-                return #core::manifold::schedule::ControlTurn::idle();
+            _ if label.ends_with("Fixed") => quote! {
+                let #pointer_value = #pointer_value.cast::<#selected>();
+                let #output_value = unsafe { #input_value.project(::core::ptr::NonNull::new_unchecked(
+                    ::core::ptr::addr_of_mut!((*#pointer_value.as_ptr()).output),
+                )) };
+                unsafe { #h2::server::response::raw::output::<_,_,_,_,_,_,false,false,#local,#closed>(#output_value, #tail) };
+                Ok(())
+            },
+            _ if label.ends_with("Ready")
+                || variant.fields.iter().any(|field| {
+                    field
+                        .ident
+                        .as_ref()
+                        .is_some_and(|name| name == "content_length")
+                }) =>
+            {
+                quote! {
+                    let #input_value = unsafe { #input_value.project(#pointer_value.cast::<#selected>()) };
+                    #h2::server::response::raw::ready::<_,_,_,_,_,_,#local,#closed>(#input_value, #tail);
+                    Ok(())
+                }
             }
+            _ => quote! {
+                let #input_value = unsafe { #input_value.project(#pointer_value.cast::<#selected>()) };
+                #h2::server::response::raw::credited::<_,_,_,_,_,_,#local,#closed>(#input_value,#ledger_value,#tail)
+            },
+        };
+        arms.push(quote!(#phase::#case => { #operation },));
+    }
+    Ok(quote! {
+        impl #declaration #h2::server::task::Inputs<'d> for #name #arguments
+        where #(#predicates,)* {
+            fn reset<#owner_type: Copy, #fields, #evidence, #origin, #mode_type, const #local: bool, const #closed: bool>(
+                mut #input_value: #core::body::credit::raw::Loan<#core::o3::mem::slot::Occupied<'_, Self>, #origin>,
+                 #ledger_value: &mut #core::body::credit::raw::Ledger<'_, #origin>,
+                 #connection_value: &mut #h2::conn::machine::Connection<'d,#h2::ServerRole,#fields,
+                    #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,#http::field::metadata::section::rules::RejectPush,#evidence>,
+                 #owner_value: #owner_type, #key_value: #h2::stream::Key,  #mode_value: &mut #mode_type, #code_value: #h2::frame::numbers::ErrorCode,
+            ) -> Result<(), #h2::server::task::PayloadError>
+            where #fields: #http::field::metadata::section::rules::Policy,
+                #evidence: #h2::conn::event::Evidence, #origin: #core::body::credit::Origin,
+                #mode_type: #core::life::Mode<#owner_type,#h2::stream::Key>,
+            {
+                let #pointer_value = #input_value.as_mut_ptr();
+                match unsafe { ::core::ptr::addr_of!((*#pointer_value.as_ptr()).tag).read() } { #(#arms)* }
+            }
+        }
+    })
+}
+
+fn task_input(
+    paths: &Paths,
+    context: &crate::app::serve::handle::Context<'_, '_, '_>,
+) -> syn::Result<(syn::ItemEnum, TokenStream)> {
+    let spec = context.plan.spec;
+    let core = &paths.core;
+    let http = &paths.http;
+    let h2 = &paths.h2;
+    let fiber = &paths.fiber;
+    let state = spec.state.ty();
+    let entries = &context.plan.entries;
+    let scope = spec.driver_scope(entries.iter().map(|item| item.entry));
+    let lives = &scope.lifetimes;
+    let params = &scope.parameters;
+    let args = &scope.arguments;
+    let outputs = context
+        .exec
+        .fibers()
+        .iter()
+        .filter_map(|(task, _)| task.route.entry.inline.as_ref())
+        .map(|inline| &inline.output)
+        .collect::<Vec<_>>();
+    let bounds = spec.scoped_request_bounds(paths, &scope, entries.iter().map(|item| item.entry));
+    let source_bounds = entries.iter().filter(|item| item.kind == spec::Kind::Fiber).map(|item| {
+        if let Some(inline) = &item.entry.inline {
+            let request = &inline.request;
+            quote!(#request: #core::route::Own<'d, ::core::convert::Infallible, ::core::convert::Infallible>,)
+        } else {
+            let route = &item.entry.route;
+            quote!(#route: #fiber::manifold::runtime::TaskRoute<
+                'd, #state, ::core::convert::Infallible, ::core::convert::Infallible>,)
+        }
+    }).collect::<Vec<_>>();
+    let parameters = if entries.is_empty() {
+        quote!('d,)
+    } else {
+        quote!(#(#lives,)* #(#params,)* #(#outputs,)*)
+    };
+    let arguments = if entries.is_empty() {
+        quote!('d,)
+    } else {
+        quote!(#(#lives,)* #(#args,)* #(#outputs,)*)
+    };
+    let name = format_ident!("{}H2Incoming", spec.name);
+    let vis = &spec.vis;
+    let mut input: syn::ItemEnum = syn::parse2(quote! {
+        #vis enum #name<#parameters>
+        where #bounds #(#source_bounds)* {}
+    })?;
+    for item in entries {
+        let schema: syn::Type = syn::parse2(item.entry.schema(
+            paths,
+            state,
+            &spec.state_generics.lifetime("env"),
+        ))?;
+        let prefix = syn::parse2(quote!(#h2::server::response::Head<'d>))?;
+        let fixed_output = match &item.mode {
+            serve::Mode::Fiber {
+                fiber: producer, ..
+            } if !producer.stream => {
+                let value = match &item.entry.inline {
+                    Some(inline) => {
+                        let output = &inline.output;
+                        quote!(#output)
+                    }
+                    None => {
+                        let route = &item.entry.route;
+                        quote!(<#route as #fiber::manifold::runtime::TaskRoute<
+                            'd, #state, ::core::convert::Infallible, ::core::convert::Infallible,
+                        >>::Output)
+                    }
+                };
+                Some(syn::parse2(value)?)
+            }
+            _ => None,
+        };
+        input.variants.extend(request_cases(
+            paths,
+            &item.prepared,
+            &schema,
+            item.kind,
+            !item.entry.guards.is_empty(),
+            Some(&prefix),
+            fixed_output.as_ref(),
+        )?);
+    }
+    input.variants.push(syn::parse2(
+        quote!(Status { code: #http::payload::response::status::Code }),
+    )?);
+    input.variants.push(syn::parse2(
+        quote!(Head { head: #h2::server::response::Head<'d> }),
+    )?);
+    input.variants.push(syn::parse2(quote!(Body {
+        pending: #h2::server::response::Pending<'d>,
+        state: #core::manifold::task::response::State,
+    }))?);
+    let streaming = context.exec.fibers().iter().any(|(task, producer)| {
+        producer.stream && task.route.entry.method != crate::app::route::Method::Head
+    }) || entries.iter().any(|item| {
+        item.kind == spec::Kind::Stream && item.entry.method != crate::app::route::Method::Head
+    });
+    if streaming {
+        input.variants.push(syn::parse2(quote!(End))?);
+    }
+    if context
+        .exec
+        .fibers()
+        .iter()
+        .any(|(_, producer)| producer.stream)
+    {
+        input.variants.push(syn::parse2(quote!(Task))?);
+    }
+    if entries
+        .iter()
+        .any(|item| item.kind == spec::Kind::Duplex && !item.entry.upgrade)
+    {
+        let duplex = context.plan.duplex.ty(paths, true);
+        input
+            .generics
+            .make_where_clause()
+            .predicates
+            .push(syn::parse2(quote!(#duplex: #core::duplex::Session<'d>))?);
+        for name in [format_ident!("DuplexHead"), format_ident!("Duplex")] {
+            input.variants.push(syn::parse2(quote!(#name {
+                input: #core::duplex::input::State<'d, #duplex, #h2::conn::event::Buf<'d>>,
+            }))?);
+        }
+    }
+    let ty = quote!(#name<#arguments>);
+    Ok((input, ty))
+}
+
+pub(in crate::app::serve::handle) fn incoming(
+    paths: &Paths,
+    context: &crate::app::serve::handle::Context<'_, '_, '_>,
+) -> syn::Result<(TokenStream, TokenStream)> {
+    let (input, ty) = task_input(paths, context)?;
+    let definition = incoming_definition(paths, context.plan.spec, &input, &ty, true)?;
+    let views = lane_views(&input, context);
+    Ok((quote!(#definition #views), ty))
+}
+
+fn sync_input(
+    paths: &Paths,
+    spec: &spec::Spec,
+    entries: &[serve::RouteSpec<'_, ()>],
+) -> syn::Result<(syn::ItemEnum, TokenStream)> {
+    let h2 = &paths.h2;
+    let http = &paths.http;
+    let scope = spec.driver_scope(entries.iter().map(|item| item.entry));
+    let lives = &scope.lifetimes;
+    let params = &scope.parameters;
+    let args = &scope.arguments;
+    let parameters = if entries.is_empty() {
+        quote!('d,)
+    } else {
+        quote!(#(#lives,)* #(#params,)*)
+    };
+    let arguments = if entries.is_empty() {
+        quote!('d,)
+    } else {
+        quote!(#(#lives,)* #(#args,)*)
+    };
+    let bounds = spec.scoped_request_bounds(paths, &scope, entries.iter().map(|item| item.entry));
+    let name = format_ident!("{}H2SyncIncoming", spec.name);
+    let vis = &spec.vis;
+    let mut input: syn::ItemEnum =
+        syn::parse2(quote!(#vis enum #name<#parameters> where #bounds {}))?;
+    for item in entries {
+        let schema = syn::parse2(item.entry.schema(
+            paths,
+            spec.state.ty(),
+            &spec.state_generics.lifetime("env"),
+        ))?;
+        input.variants.extend(request_cases(
+            paths,
+            &item.prepared,
+            &schema,
+            spec::Kind::Sync,
+            !item.entry.guards.is_empty(),
+            None,
+            None,
+        )?);
+    }
+    input.variants.push(syn::parse2(
+        quote!(Status { code: #http::payload::response::status::Code }),
+    )?);
+    input.variants.push(syn::parse2(
+        quote!(Head { head: #h2::server::response::Head<'d> }),
+    )?);
+    input.variants.push(syn::parse2(
+        quote!(Body { pending: #h2::server::response::Pending<'d>, state: () }),
+    )?);
+    let ty = quote!(#name<#arguments>);
+    Ok((input, ty))
+}
+
+pub(in crate::app::serve::handle) fn sync_incoming(
+    paths: &Paths,
+    spec: &spec::Spec,
+    entries: &[serve::RouteSpec<'_, ()>],
+) -> syn::Result<(TokenStream, TokenStream)> {
+    let (input, ty) = sync_input(paths, spec, entries)?;
+    Ok((incoming_definition(paths, spec, &input, &ty, false)?, ty))
+}
+
+fn response_storage<'spec>(
+    context: &handle::Context<'_, '_, '_>,
+    item: &serve::RouteSpec<'spec, serve::Mode<'spec>>,
+    h2: &Path,
+    owner: &syn::Ident,
+    parent: &syn::Ident,
+    key: &syn::Ident,
+    registry: &syn::Ident,
+    index: &syn::Ident,
+    app: &syn::Ident,
+    storage: &syn::Ident,
+) -> TokenStream {
+    let spec = context.plan.spec;
+    let names = &spec.state_generics;
+    let this = names.local("__response_source");
+    let [f_core, f_state, f_tasks, f_quotas] =
+        ["core", "state", "tasks", "quotas"].map(crate::macros::tokens::local);
+    if let serve::Mode::Stream { task } = &item.mode {
+        let task = serve::Task::new(item, task);
+        let slot = task.slot();
+        if item.entry.method == crate::app::route::Method::Head {
+            let destination = crate::app::serve::flat::destination(spec);
+            return quote! {
+                let #app = *self.as_ref().project_ref().#f_core.project_ref().#f_state;
+                let #storage = #destination::<(), #slot> { storage: () };
+            };
+        }
+        let case = crate::app::serve::flat::case(
+            &crate::app::serve::flat::name(spec, true),
+            &task.phase("Body"),
+        );
+        let (_, quota) = crate::app::serve::flat::quota(
+            context.exec.queued_quota(task),
+            quote!(#this.#f_quotas),
+        );
+        quote! {
+            let mut #this = self.as_mut().project().#f_core.project();
+            let #app = *#this.#f_state;
+            let #storage = #h2::server::task::Streams {
+                scope: #this.#f_tasks.as_mut().scope(), table: #registry, index: #index,
+                quota: #quota,
+                connection: #owner, key: #key, parent: #parent.into(), tag: #case::Value,
+            };
+        }
+    } else {
+        quote! {
+            let #app = *self.as_ref().project_ref().#f_core.project_ref().#f_state;
+            let #storage = ();
         }
     }
 }
 
-fn sync_store(
+fn task_begin(
     paths: &Paths,
-    spec: &spec::Spec,
-    item: &serve::RouteSpec<'_, ()>,
+    context: &handle::Context<'_, '_, '_>,
+    parser: &handle::head::Head,
     h2: &Path,
-    guarded: bool,
-) -> TokenStream {
+    planned: bool,
+) -> syn::Result<TokenStream> {
+    let spec = context.plan.spec;
+    let names = &spec.state_generics;
+    let state = spec.state.ty();
+    let phase = format_ident!("{}H2IncomingPhase", spec.name);
+    let [
+        head,
+        length,
+        boundary,
+        book,
+        connection,
+        key,
+        code,
+        report,
+        this,
+    ] = names.locals([
+        "__head",
+        "__content_length",
+        "__boundary",
+        "__book",
+        "__connection",
+        "__key",
+        "__head_status",
+        "__report",
+        "this",
+    ]);
+    let [
+        tasks,
+        index,
+        mode_value,
+        limits,
+        owner,
+        parent,
+        work,
+        requests,
+        account,
+        app_value,
+        storage,
+    ] = names.locals([
+        "__registry",
+        "__index",
+        "__mode",
+        "__limits",
+        "__owner",
+        "__parent",
+        "__work",
+        "__requests",
+        "__account",
+        "__app",
+        "__storage",
+    ]);
+    let [f_core, f_state] = ["core", "state"].map(crate::macros::tokens::local);
+    let identity = names.ident("__ID");
+    let mut leaves = Vec::new();
+    for item in &context.plan.entries {
+        let route = &item.entry.route;
+        let schema = item.entry.schema(paths, state, &names.lifetime("env"));
+        let guard = handle::guard_type(&item.entry.guards);
+        let method = item.entry.method.http_token(paths);
+        let guard_open = format_ident!("{}GuardedOpen", item.prepared);
+        let guard_finished = format_ident!("{}GuardedClosed", item.prepared);
+        let guarded = quote!([#phase::#guard_open, #phase::#guard_finished]);
+        let execute = match &item.mode {
+            serve::Mode::Sync | serve::Mode::Stream { .. } => {
+                let open = format_ident!("{}Open", item.prepared);
+                let ready = format_ident!("{}Ready", item.prepared);
+                let storage_source = response_storage(
+                    context, item, h2, &owner, &parent, &key, &tasks, &index, &app_value, &storage,
+                );
+                let (call, guard_type, guard_args) = match guard {
+                    Some(guard) => (quote!(begin_guarded), quote!(#guard,), quote!(&#method,)),
+                    None => (
+                        quote!(begin_buffered),
+                        TokenStream::new(),
+                        TokenStream::new(),
+                    ),
+                };
+                let guard_tags = (!item.entry.guards.is_empty()).then(|| quote!(#guarded,));
+                quote! {
+                    #storage_source
+                    let (#requests, #account) = unsafe { #book.parts() };
+                    unsafe { #h2::server::task::#call::<Self::Incoming, #phase,
+                        ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>,
+                        #schema, _, #route, #guard_type #state, _, _, _, _, _, _, 9, true>(
+                        #requests, #account, #key, #head, #guard_args #length,
+                        <#route>::MAX_BODY, #boundary,
+                        [#phase::#open,#phase::#ready], #guard_tags
+                        #work, #limits, #connection, #owner, #app_value, #storage,
+                        #mode_value, #report,
+                    ) }
+                }
+            }
+            serve::Mode::Fiber {
+                task,
+                fiber: producer,
+            } => {
+                let task = serve::Task::new(item, task);
+                let case = crate::app::serve::flat::case(
+                    &crate::app::serve::flat::name(spec, true),
+                    &task.phase("Future"),
+                );
+                let total = context
+                    .exec
+                    .queued()
+                    .filter(|task| task.capacity().is_some())
+                    .count();
+                let index_value = context.exec.queued_quota(task).map_or(0, |index| index);
+                let maker = syn::Index::from(producer.slot);
+                let [f_ids, f_tasks, f_quotas, f_makers, f_timer] =
+                    ["ids", "tasks", "quotas", "task_producers", "timer"]
+                        .map(crate::macros::tokens::local);
+                let quota = usize::from(producer.quota.is_some());
+                let quotas = if context.exec.queued().any(|task| task.capacity().is_some()) {
+                    quote!(#this.#f_quotas)
+                } else {
+                    quote!(&mut [])
+                };
+                let open = format_ident!("{}Open", item.prepared);
+                let finished = format_ident!("{}Build", item.prepared);
+                let status = format_ident!("Status");
+                let guard_report_type = guard.as_ref().map(|_| quote!(_,));
+                let guard_report = guard.as_ref().map(|_| quote!(#report,));
+                let (call, guard_type, guard_args, guard_tags) = match guard {
+                    Some(guard) => (
+                        quote!(begin_guarded_task),
+                        quote!(#guard,),
+                        quote!(&#method,),
+                        quote!(#guarded,),
+                    ),
+                    None => (
+                        quote!(begin_task),
+                        TokenStream::new(),
+                        TokenStream::new(),
+                        TokenStream::new(),
+                    ),
+                };
+                quote! {
+                    let #this = self.as_mut().project().#f_core.project();
+                    let (#requests, #account) = unsafe { #book.parts() };
+                    unsafe { #h2::server::task::#call::<#identity, Self::Incoming, #schema, _,
+                        #guard_type #phase, _, #case, _, #state, _, _, _, #guard_report_type #total, #index_value, #quota>(
+                        #requests, #account, #key, #head, #guard_args #length,
+                        <#route>::MAX_BODY, #boundary, #this.#f_ids,
+                        [#phase::#open, #phase::#finished, #phase::#status], #guard_tags
+                        #connection, #owner, #parent, #tasks, #index, #this.#f_tasks,
+                        #quotas, #case::Value, &#this.#f_makers.#maker, #this.#f_state, #this.#f_timer,
+                        #mode_value, #guard_report #limits,
+                    ) }
+                }
+            }
+            serve::Mode::Duplex { .. } => {
+                let open = format_ident!("{}Open", item.prepared);
+                let finished = format_ident!("{}Closed", item.prepared);
+                match guard {
+                    Some(guard) => quote! {
+                        let #this = *self.as_ref().project_ref().#f_core.project_ref().#f_state;
+                        let (#requests, #account) = unsafe { #book.parts() };
+                        unsafe { #h2::server::task::begin_guarded_duplex::<Self::Incoming,
+                            #schema, #guard, #state, #phase, _, _, _, _>(
+                            #requests, #account, #key, #head, &#method, #length, #boundary,
+                            [#phase::#open, #phase::#finished], #guarded, #this, #connection,
+                            #owner, #limits, #mode_value, #report,
+                        ) }
+                    },
+                    None => quote! {
+                        let (#requests, _) = unsafe { #book.parts() };
+                        unsafe { #h2::server::task::begin_duplex::<Self::Incoming, _, #phase, _, _, _>(
+                            #requests, #key, #head, #length, #boundary,
+                            [#phase::#open, #phase::#finished], #connection, #owner, #limits, #mode_value,
+                        ) }
+                    },
+                }
+            }
+        };
+        leaves.push(execute);
+    }
+    let reject = quote! {
+        #book.reject_head::<#identity,_,_,_>(
+            self,#connection,#tasks,#index,#owner,#key,#boundary,
+            #code,#phase::Status,#limits,#mode_value,
+        );
+        ::core::result::Result::Ok(::core::ops::ControlFlow::Continue(()))
+    };
+    Ok(parser.parse(
+        paths,
+        spec,
+        &context.plan.entries,
+        planned,
+        Some((&leaves, &reject)),
+    ))
+}
+
+fn task_poll(
+    paths: &Paths,
+    context: &handle::Context<'_, '_, '_>,
+    h2: &Path,
+) -> syn::Result<TokenStream> {
+    let spec = context.plan.spec;
     let names = &spec.state_generics;
     let core = &paths.core;
-    let [
-        input,
-        selected,
-        root_vacant,
-        root,
-        pointer,
-        vacant,
-        head,
-        native,
-        key,
-        start,
-        track,
-        error,
-    ] = names.locals([
-        "__input",
-        "__selected",
-        "__root_vacant",
-        "__root",
-        "__pointer",
-        "__vacant",
-        "__head",
-        "__native",
-        "__key",
-        "__start",
-        "__track",
-        "__error",
+    let phase = format_ident!("{}H2IncomingPhase", spec.name);
+    let build_type = format_ident!("{}H2IncomingBuild", spec.name);
+    let (definition, _) = task_input(paths, context)?;
+    let id_type = names.ident("__ID");
+    let [input, build, ledger, mode, this] =
+        names.locals(["__input", "__build", "__ledger", "__mode", "this"]);
+    let f_core = crate::macros::tokens::local("core");
+    let [row, value] = names.locals(["__selected_row", "__selected_value"]);
+    let [connection, owner, parent, registry, index] = names.locals([
+        "__connection",
+        "__owner",
+        "__parent",
+        "__registry",
+        "__index",
     ]);
-    let parked = quote! {
-        ::core::mem::drop(#input.into_uninit());
-        ::core::mem::drop(unsafe { #root_vacant.assume_init() });
-        return;
-    };
-    let guard_wait = quote! {
-        ::core::mem::drop(#input.into_uninit());
-        #core::manifold::schedule::ControlTurn::blocked(#h2::conn::DataBlock::Egress)
-            .apply(unsafe { #root_vacant.assume_init() });
-        return;
-    };
-    let queued = sync_queue(paths, spec, item, h2);
-    let completed = sync_value(paths, spec, item, &queued);
-    let open = body::initialize(
-        paths,
-        spec,
-        Protocol::H2Sync,
-        item,
-        guarded,
-        false,
-        if guarded { &guard_wait } else { &parked },
-        &quote!(match #error {}),
-    );
-    let finished = body::initialize(
-        paths,
-        spec,
-        Protocol::H2Sync,
-        item,
-        guarded,
-        true,
-        if guarded { &guard_wait } else { &completed },
-        &quote!(match #error {}),
-    );
-    quote! {
-        let #selected = unsafe { #input.as_mut_ptr().as_mut().take() };
-        let Some(#root_vacant) = #selected else {
-            ::core::mem::drop(#input);
-            ::core::mem::drop(#head);
-            #native.reset(#key, #h2::frame::numbers::ErrorCode::EnhanceYourCalm);
-            return;
+    let [f_tasks, f_quotas, f_makers, f_state, f_timer] =
+        ["tasks", "quotas", "task_producers", "state", "timer"].map(crate::macros::tokens::local);
+    let total = context
+        .exec
+        .queued()
+        .filter(|task| task.capacity().is_some())
+        .count();
+    let mut arms = TokenStream::new();
+    for item in &context.plan.entries {
+        let serve::Mode::Fiber {
+            task,
+            fiber: producer,
+        } = &item.mode
+        else {
+            continue;
         };
-        let mut #root_vacant = #root_vacant.into_inner();
-        let #root = #root_vacant.as_mut_ptr();
-        let #pointer = unsafe { #h2::server::sync::book::raw::input_ptr(#root) };
-        let mut #vacant = unsafe {
-            #input.into_uninit().project(#pointer.cast::<::core::mem::MaybeUninit<Self::Incoming>>())
+        let task = serve::Task::new(item, task);
+        let case = crate::app::serve::flat::case(
+            &crate::app::serve::flat::name(spec, true),
+            &task.phase("Future"),
+        );
+        let quota_index = context.exec.queued_quota(task).map_or(0, |index| index);
+        let quota_count = usize::from(producer.quota.is_some());
+        let maker = syn::Index::from(producer.slot);
+        let schema = item
+            .entry
+            .schema(paths, spec.state.ty(), &names.lifetime("env"));
+        let codec = quote!(<#schema as #core::route::Own<'d,::core::convert::Infallible,::core::convert::Infallible>>::Codec);
+        let open = format_ident!("{}Open", item.prepared);
+        let finished = format_ident!("{}Build", item.prepared);
+        let open_layout = product(&definition, find_case(&definition, &open)?);
+        let finished_layout = product(&definition, find_case(&definition, &finished)?);
+        let open_input = selected_parts(spec, &input, &quote!(#open_layout));
+        let finished_input = selected_parts(spec, &input, &quote!(#finished_layout));
+        let quotas = if total == 0 {
+            quote!(&mut [])
+        } else {
+            quote!(#this.#f_quotas)
         };
-        unsafe { #root.as_ptr().cast::<u8>().write(#h2::server::sync::INPUT) };
-        match #start {
-            #core::body::admit::Start::Open(#track) => { #open }
-            #core::body::admit::Start::Finished(#track) => { #finished }
+        arms.extend(quote!{
+            #build_type::#open=>{
+                #open_input
+                let #this=self.as_mut().project().#f_core.project();
+                unsafe{#h2::server::task::task_open::<#id_type,Self::Incoming,_,#schema,#codec,#phase,_,_,_,true>(
+                    #row,#value,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#connection,#owner,#registry,#index,#this.#f_tasks,#quotas,#mode
+                )};
+                #core::manifold::schedule::ControlTurn::idle()
+            }
+            #build_type::#finished=>{
+                #finished_input
+                let #this=self.as_mut().project().#f_core.project();
+                unsafe{#h2::server::task::task_finished::<#id_type,Self::Incoming,#schema,#codec,#phase,
+                    _,_,#case,_,_,_,_,_,#total,#quota_index,#quota_count,true>(
+                    #row,#value,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#connection,#owner,#parent,#registry,#index,
+                    #this.#f_tasks,#quotas,#case::Value,&#this.#f_makers.#maker,#this.#f_state,#this.#f_timer,#mode
+                )}
+            }
+        });
+    }
+    Ok(quote! {
+        let #build = ::core::ptr::NonNull::from(
+            unsafe { #input.as_mut_ptr().as_mut().get_mut() },
+        ).cast::<#build_type>();
+        match unsafe { #build.as_ptr().read() } { #arms }
+    })
+}
+
+fn task_events(
+    paths: &Paths,
+    context: &handle::Context<'_, '_, '_>,
+    h2: &Path,
+) -> syn::Result<TokenStream> {
+    let spec = context.plan.spec;
+    let names = &spec.state_generics;
+    let core = &paths.core;
+    let phase = format_ident!("{}H2IncomingPhase", spec.name);
+    let duplex = context.plan.duplex.ty(paths, true);
+    let (definition, _) = task_input(paths, context)?;
+    let [input, pointer, ledger, mode, data, boundary] = names.locals([
+        "__input",
+        "__pointer",
+        "__ledger",
+        "__mode",
+        "__data",
+        "__boundary",
+    ]);
+    let [connection, owner, parent, registry, index, limits] = names.locals([
+        "__connection",
+        "__owner",
+        "__parent",
+        "__registry",
+        "__index",
+        "__limits",
+    ]);
+    let [row, value] = names.locals(["__selected_row", "__selected_value"]);
+    let [this] = names.locals(["this"]);
+    let f_core = crate::macros::tokens::local("core");
+    let [f_tasks, f_quotas, f_makers, f_state, f_timer] =
+        ["tasks", "quotas", "task_producers", "state", "timer"].map(crate::macros::tokens::local);
+    let count = names.ident("__DATA");
+    let id = names.ident("__ID");
+    let total = context
+        .exec
+        .queued()
+        .filter(|task| task.capacity().is_some())
+        .count();
+    let take = selected_row(spec, &input);
+    let mut arms = TokenStream::new();
+    for item in &context.plan.entries {
+        let schema = item
+            .entry
+            .schema(paths, spec.state.ty(), &names.lifetime("env"));
+        let open = format_ident!("{}Open", item.prepared);
+        if let serve::Mode::Fiber {
+            task,
+            fiber: producer,
+        } = &item.mode
+        {
+            let task = serve::Task::new(item, task);
+            let case = crate::app::serve::flat::case(
+                &crate::app::serve::flat::name(spec, true),
+                &task.phase("Future"),
+            );
+            let quota_index = context.exec.queued_quota(task).map_or(0, |index| index);
+            let quota = usize::from(producer.quota.is_some());
+            let maker = syn::Index::from(producer.slot);
+            let codec = quote!(<#schema as #core::route::Own<'d,::core::convert::Infallible,::core::convert::Infallible>>::Codec);
+            let finished = format_ident!("{}Build", item.prepared);
+            let quotas = if total == 0 {
+                quote!(&mut [])
+            } else {
+                quote!(#this.#f_quotas)
+            };
+            for (variant, done) in [(&open, false), (&finished, true)] {
+                let layout = product(&definition, find_case(&definition, variant)?);
+                let selected = selected_parts(spec, &input, &quote!(#layout));
+                let call = if done {
+                    quote! {
+                        #h2::server::task::receive_task_finished::<#id,Self::Incoming,_,#schema,#codec,#phase,_,_,_,true,#count>(
+                            #row,#value,#data,#boundary,#ledger,#connection,#owner,#registry,#index,#this.#f_tasks,#quotas,#mode);
+                        #core::manifold::schedule::ControlTurn::idle()
+                    }
+                } else {
+                    quote! {
+                        #h2::server::task::task_receive::<#id,Self::Incoming,#schema,#codec,#phase,
+                            _,_,#case,_,_,_,_,_,#total,#quota_index,#quota,true,#count>(
+                            #row,#value,#phase::#finished,#data,#boundary,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#connection,#owner,#parent,
+                            #registry,#index,#this.#f_tasks,#quotas,#case::Value,&#this.#f_makers.#maker,
+                            #this.#f_state,#this.#f_timer,#mode,#limits)
+                    }
+                };
+                arms.extend(quote!(#phase::#variant=>{#selected let #this=self.as_mut().project().#f_core.project();unsafe{#call}}));
+            }
+        } else {
+            let finished = format_ident!(
+                "{}{}",
+                item.prepared,
+                if item.kind == spec::Kind::Duplex {
+                    "Closed"
+                } else {
+                    "Ready"
+                }
+            );
+            if item.kind == spec::Kind::Duplex {
+                for (variant, done) in [(&open, false), (&finished, true)] {
+                    let h = field_type(find_case(&definition, variant)?, "head")?;
+                    arms.extend(quote!(#phase::#variant=>{#take unsafe{
+                        #h2::server::task::receive_pending_duplex::<_,#phase,#h,_,_,_,#count,#done>(
+                            #row,#phase::#finished,#data,#boundary,#connection,#owner,#mode);
+                    } #core::manifold::schedule::ControlTurn::idle()}));
+                }
+            } else {
+                let h = field_type(find_case(&definition, &open)?, "head")?;
+                let codec = quote!(<#schema as #core::route::Schema>::Body);
+                arms.extend(quote!{
+                    #phase::#open=>{unsafe{#h2::server::task::receive::<_,_,_,_,_,_,#codec,#h,#phase,
+                        ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>,9,true,#count,1>(
+                        #connection,#owner,#limits,#input,#phase::#finished,[#phase::#finished],#data,#boundary,#ledger,#mode)};
+                        #core::manifold::schedule::ControlTurn::idle()}
+                    #phase::#finished=>{#h2::server::task::receive_output::<_,_,_,_,9,#count,false>(#input,#data,#boundary,#owner,#mode);
+                        #core::manifold::schedule::ControlTurn::idle()}
+                });
+            }
+        }
+        if !item.entry.guards.is_empty() {
+            let open = format_ident!("{}GuardedOpen", item.prepared);
+            let finished = format_ident!("{}GuardedClosed", item.prepared);
+            let codec = body::codec(
+                paths,
+                &schema,
+                &quote!(::core::convert::Infallible),
+                &quote!(::core::convert::Infallible),
+                item.kind,
+                true,
+            );
+            for (variant, done) in [(&open, false), (&finished, true)] {
+                let selected = find_case(&definition, variant)?;
+                let product = product(&definition, selected);
+                let h = field_type(selected, "head")?;
+                let call = if item.kind == spec::Kind::Duplex {
+                    quote! {#take unsafe{
+                        #h2::server::task::receive_pending_duplex::<_,#phase,#h,_,_,_,#count,#done>(
+                            #row,#phase::#finished,#data,#boundary,#connection,#owner,#mode);
+                    }}
+                } else if done {
+                    quote! {unsafe{
+                        #h2::server::task::receive_finished::<_,#product,_,_,_,_,_,9,true,#count>(#input,#data,#boundary,#ledger,#connection,#owner,#mode);
+                    }}
+                } else {
+                    quote! {unsafe{
+                        #h2::server::task::receive::<_,_,_,_,_,_,#codec,#h,#phase,::core::mem::MaybeUninit<#h2::server::response::Head<'d>>,9,true,#count,0>(
+                            #connection,#owner,#limits,#input,#phase::#finished,[],#data,#boundary,#ledger,#mode);
+                    }}
+                };
+                arms.extend(quote!(#phase::#variant=>{#call #core::manifold::schedule::ControlTurn::idle()}));
+            }
         }
     }
+    let outputs = definition
+        .variants
+        .iter()
+        .filter(|variant| {
+            matches!(
+                variant.ident.to_string().as_str(),
+                "Status" | "Head" | "Body" | "Task" | "End"
+            ) || variant.ident.to_string().ends_with("Fixed")
+        })
+        .map(|variant| {
+            let variant = &variant.ident;
+            quote!(#phase::#variant)
+        });
+    arms.extend(quote! { #(#outputs)|* => {
+        #h2::server::task::receive_output::<_,_,_,_,9,#count,true>(#input,#data,#boundary,#owner,#mode);
+        #core::manifold::schedule::ControlTurn::idle()
+    }});
+    if context
+        .plan
+        .entries
+        .iter()
+        .any(|item| item.kind == spec::Kind::Duplex && !item.entry.upgrade)
+    {
+        for (variant, head) in [
+            (format_ident!("DuplexHead"), true),
+            (format_ident!("Duplex"), false),
+        ] {
+            arms.extend(quote!{#phase::#variant=>{#take unsafe{
+                #h2::server::task::receive_duplex::<_,#duplex,#phase,_,_,_,#count,#head>(#row,#data,#boundary,#connection,#owner,#mode);
+            } #core::manifold::schedule::ControlTurn::idle()}});
+        }
+    }
+    Ok(quote! {
+        const { assert!(#count <= 1); }
+        let #pointer = ::core::ptr::NonNull::from(
+            unsafe { #input.as_mut_ptr().as_mut().get_mut() },
+        );
+        match unsafe { #pointer.cast::<#phase>().as_ptr().read() } { #arms }
+    })
+}
+
+fn task_guard(
+    paths: &Paths,
+    context: &handle::Context<'_, '_, '_>,
+    h2: &Path,
+) -> syn::Result<TokenStream> {
+    let spec = context.plan.spec;
+    let names = &spec.state_generics;
+    let core = &paths.core;
+    let state = spec.state.ty();
+    let phase = format_ident!("{}H2IncomingPhase", spec.name);
+    let guarded_type = format_ident!("{}H2IncomingGuarded", spec.name);
+    let id_type = names.ident("__ID");
+    let [input, guarded, ledger, mode, report, this] = names.locals([
+        "__input",
+        "__guarded",
+        "__ledger",
+        "__mode",
+        "__report",
+        "this",
+    ]);
+    let f_core = crate::macros::tokens::local("core");
+    let [connection, owner, parent, registry, index, limits] = names.locals([
+        "__connection",
+        "__owner",
+        "__parent",
+        "__registry",
+        "__index",
+        "__limits",
+    ]);
+    let [f_state, f_ids, f_tasks, f_quotas, f_makers, f_timer] =
+        ["state", "ids", "tasks", "quotas", "task_producers", "timer"]
+            .map(crate::macros::tokens::local);
+    let total = context
+        .exec
+        .queued()
+        .filter(|task| task.capacity().is_some())
+        .count();
+    let mut arms = TokenStream::new();
+    for item in &context.plan.entries {
+        let Some(guard) = handle::guard_type(&item.entry.guards) else {
+            continue;
+        };
+        let schema = item.entry.schema(paths, state, &names.lifetime("env"));
+        let method = item.entry.method.http_token(paths);
+        let codec = body::codec(
+            paths,
+            &schema,
+            &quote!(::core::convert::Infallible),
+            &quote!(::core::convert::Infallible),
+            item.kind,
+            true,
+        );
+        for done in [false, true] {
+            let variant = format_ident!(
+                "{}{}",
+                item.prepared,
+                if done { "GuardedClosed" } else { "GuardedOpen" }
+            );
+            let terminal = match &item.mode {
+                serve::Mode::Fiber {
+                    task,
+                    fiber: producer,
+                } => {
+                    let receiving =
+                        format_ident!("{}{}", item.prepared, if done { "Build" } else { "Open" });
+                    let own_codec = quote!(<#schema as #core::route::Own<'d,::core::convert::Infallible,::core::convert::Infallible>>::Codec);
+                    if done {
+                        let task = serve::Task::new(item, task);
+                        let case = crate::app::serve::flat::case(
+                            &crate::app::serve::flat::name(spec, true),
+                            &task.phase("Future"),
+                        );
+                        let quota_index = context.exec.queued_quota(task).map_or(0, |index| index);
+                        let quota = usize::from(producer.quota.is_some());
+                        let maker = syn::Index::from(producer.slot);
+                        let quotas = if total == 0 {
+                            quote!(&mut [])
+                        } else {
+                            quote!(#this.#f_quotas)
+                        };
+                        quote! {
+                            let #this=self.as_mut().project().#f_core.project();
+                            unsafe{#h2::server::task::guard_task_finished::<#id_type,Self::Incoming,#schema,#own_codec,#guard,#phase,
+                                _,_,#case,_,#state,_,_,_,_,#total,#quota_index,#quota>(
+                                #input,&#method,#this.#f_ids,#phase::#receiving,#phase::Status,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,
+                                #connection,#owner,#parent,#registry,#index,#this.#f_tasks,#quotas,#case::Value,
+                                &#this.#f_makers.#maker,#this.#f_state,#this.#f_timer,#mode,#report,#limits)}
+                        }
+                    } else {
+                        quote! {
+                            let #this=self.as_ref().project_ref().#f_core.project_ref();
+                            (unsafe{#h2::server::task::guard_task_open::<Self::Incoming,#schema,#own_codec,#guard,#state,#phase,_,_,_,_,_>(
+                                #input,&#method,#this.#f_state,&#this.#f_ids,#phase::#receiving,#phase::Status,#ledger,
+                                #connection,#owner,#limits,#mode,#report)},#core::manifold::schedule::ControlTurn::idle())
+                        }
+                    }
+                }
+                serve::Mode::Sync | serve::Mode::Stream { .. } => {
+                    let next =
+                        format_ident!("{}{}", item.prepared, if done { "Ready" } else { "Open" });
+                    let call = if done {
+                        quote! {unsafe{#h2::server::task::guard_buffered_finished::<Self::Incoming,#schema,#codec,#guard,#state,#phase,_,_,_,_,_>(
+                        #input,&#method,#phase::#next,#this,#ledger,#connection,#owner,#limits,#mode,#report)}}
+                    } else {
+                        quote! {(unsafe{#h2::server::task::guard_buffered_open::<Self::Incoming,#schema,#codec,#guard,#state,#phase,
+                        ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>,_,_,_,_,_,_,9,true,false>(
+                        #input,&#method,#phase::#next,#this,#ledger,#connection,#owner,#limits,#mode,#report)},
+                        #core::manifold::schedule::ControlTurn::idle())}
+                    };
+                    quote! {let #this=*self.as_ref().project_ref().#f_core.project_ref().#f_state;#call}
+                }
+                serve::Mode::Duplex { .. } => {
+                    let next =
+                        format_ident!("{}{}", item.prepared, if done { "Closed" } else { "Open" });
+                    quote! {let #this=*self.as_ref().project_ref().#f_core.project_ref().#f_state;
+                    (unsafe{#h2::server::task::guard_duplex::<Self::Incoming,#schema,#guard,#state,#phase,_,_,_,_,_>(
+                        #input,&#method,#this,#phase::#next,#ledger,#connection,#owner,#limits,#mode,#report)},
+                        #core::manifold::schedule::ControlTurn::idle())}
+                }
+            };
+            arms.extend(quote!(#guarded_type::#variant=>{#terminal}));
+        }
+    }
+    Ok(quote! {
+        let #guarded = ::core::ptr::NonNull::from(
+            unsafe { #input.as_mut_ptr().as_mut().get_mut() },
+        ).cast::<#guarded_type>();
+        match unsafe { #guarded.as_ptr().read() } { #arms }
+    })
+}
+
+fn task_response(
+    paths: &Paths,
+    context: &handle::Context<'_, '_, '_>,
+    h2: &Path,
+) -> syn::Result<TokenStream> {
+    let spec = context.plan.spec;
+    let names = &spec.state_generics;
+    let core = &paths.core;
+    let http = &paths.http;
+    let state = spec.state.ty();
+    let phase = format_ident!("{}H2IncomingPhase", spec.name);
+    let duplex = context.plan.duplex.ty(paths, true);
+    let (definition, _) = task_input(paths, context)?;
+    let id_type = names.ident("__ID");
+    let [input, pointer, mode, report, this, storage] = names.locals([
+        "__input",
+        "__pointer",
+        "__mode",
+        "__report",
+        "this",
+        "__storage",
+    ]);
+    let [connection, owner, parent, registry, index, key] = names.locals([
+        "__connection",
+        "__owner",
+        "__parent",
+        "__registry",
+        "__index",
+        "__key",
+    ]);
+    let row = names.local("__selected_row");
+    let [f_core, f_state, f_tasks, f_quotas] =
+        ["core", "state", "tasks", "quotas"].map(crate::macros::tokens::local);
+    let quotas = if context.exec.queued().any(|task| task.capacity().is_some()) {
+        quote!(#this.#f_quotas)
+    } else {
+        quote!(&mut [])
+    };
+    let (output_parts, output_end) = if context.exec.queued().next().is_some() {
+        (
+            quote!(let #this=self.as_mut().project().#f_core.project();),
+            quote!(::core::ops::ControlFlow::Continue((#this.#f_tasks, #quotas, #registry, #index))),
+        )
+    } else {
+        (
+            TokenStream::new(),
+            quote!(::core::ops::ControlFlow::<_,::core::convert::Infallible>::Break(#core::life::Outcome::Completed)),
+        )
+    };
+    let take = selected_row(spec, &input);
+    let idle = quote!(#take #core::manifold::schedule::ControlTurn::idle().apply(#row));
+    let mut arms = TokenStream::new();
+    for item in &context.plan.entries {
+        let schema = item.entry.schema(paths, state, &names.lifetime("env"));
+        let route = &item.entry.route;
+        if !item.entry.guards.is_empty() {
+            let open = format_ident!("{}GuardedOpen", item.prepared);
+            let closed = format_ident!("{}GuardedClosed", item.prepared);
+            arms.extend(quote!(#phase::#open|#phase::#closed=>{#idle}));
+        }
+        let open = format_ident!("{}Open", item.prepared);
+        match &item.mode {
+            serve::Mode::Sync | serve::Mode::Stream { .. } => {
+                let ready = format_ident!("{}Ready", item.prepared);
+                let codec = quote!(<#schema as #core::route::Schema>::Body);
+                let source = response_storage(
+                    context, item, h2, &owner, &parent, &key, &registry, &index, &this, &storage,
+                );
+                arms.extend(quote!{
+                    #phase::#open=>{#idle}
+                    #phase::#ready=>{#source unsafe{#h2::server::task::ready::<Self::Incoming,#phase,
+                        ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>,#schema,#codec,#route,#state,_,_,_,_,_,_,_,9,true>(
+                        #input,#connection,#owner,#this,#storage,#mode,#report)}}
+                });
+            }
+            serve::Mode::Fiber {
+                fiber: producer, ..
+            } => {
+                let build = format_ident!("{}Build", item.prepared);
+                arms.extend(quote!(#phase::#open|#phase::#build=>{#idle}));
+                if !producer.stream {
+                    let fixed = format_ident!("{}Fixed", item.prepared);
+                    let value = field_type(find_case(&definition, &fixed)?, "output")?;
+                    arms.extend(quote!(#phase::#fixed=>{#take unsafe{
+                        #h2::server::task::write_fixed::<Self::Incoming,#phase,#route,#value,_,_,_,_,true>(#row,#connection,#owner,#mode,#report)
+                    }}));
+                }
+            }
+            serve::Mode::Duplex { family } => {
+                let family = family.index();
+                let closed = format_ident!("{}Closed", item.prepared);
+                let head = field_type(find_case(&definition, &open)?, "head")?;
+                for (variant, finished) in [(&open, false), (&closed, true)] {
+                    let call = if item.entry.upgrade {
+                        quote! {
+                            #h2::server::task::reject_duplex::<Self::Incoming,#phase,#head,_,_,_,_>(
+                                #row,#http::payload::response::status::Code::INTERNAL_SERVER_ERROR,#phase::Status,#connection,#owner,#mode,#report)
+                        }
+                    } else {
+                        quote! {
+                            #h2::server::task::respond_duplex::<Self::Incoming,Self,#duplex,#phase,#schema,#route,#state,_,_,_,_,#family,#finished>(
+                                #row,#phase::Status,#phase::DuplexHead,#phase::Duplex,#this,#connection,#owner,#mode,#report)
+                        }
+                    };
+                    arms.extend(quote!(#phase::#variant=>{#take let #this=*self.as_ref().project_ref().#f_core.project_ref().#f_state;unsafe{#call}}));
+                }
+            }
+        }
+    }
+    let code = names.local("__status");
+    arms.extend(quote!{
+        #phase::Status=>{#take let mut #row=#row;let #code=unsafe{(*#row.as_mut_ptr().cast::<#h2::server::response::raw::Status<#phase>>().as_ptr()).code};
+            unsafe{#h2::server::task::write_status::<Self::Incoming,_,_,_,_,_,9,true>(#row,#code,#connection,#owner,#mode,#report)}}
+        #phase::Head=>{#take #output_parts unsafe{#h2::server::task::write_head::<Self::Incoming,_,_,_,_,_,_,9,true>(
+            #h2::server::task::Output::selected(#row),#connection,#owner,#output_end,#mode,#report)}}
+        #phase::Body=>{#take #output_parts unsafe{#h2::server::task::write_body::<Self::Incoming,_,_,_,_,_,_,9,true>(
+            #h2::server::task::Output::selected(#row),#connection,#owner,#output_end,#mode,#report)}}
+    });
+    if definition.variants.iter().any(|v| v.ident == "Task") {
+        arms.extend(
+            quote!(#phase::Task=>{#take let #this=self.as_mut().project().#f_core.project();unsafe{
+                #h2::server::task::write_task::<#id_type,Self,_,_,_,_>(
+                    #row,#connection,#owner,#registry,#index,#this.#f_tasks,#quotas,#mode,#report)
+            }}),
+        );
+    }
+    if definition.variants.iter().any(|v| v.ident == "End") {
+        arms.extend(quote!(#phase::End=>{#take unsafe{#h2::server::task::write_end::<_,_,_,_,_>(#row,#connection,#owner,#mode,#report)}}));
+    }
+    if definition.variants.iter().any(|v| v.ident == "Duplex") {
+        arms.extend(quote!{
+            #phase::DuplexHead=>{#take unsafe{#h2::server::task::write_duplex_head::<Self::Incoming,#duplex,#phase,_,_,_,_>(#row,#phase::Duplex,#connection,#owner,#mode,#report)}}
+            #phase::Duplex=>{#take unsafe{#h2::server::task::write_duplex::<Self::Incoming,#duplex,#phase,_,_,_,_>(#row,#connection,#owner,#mode,#report)}}
+        });
+    }
+    let dispatch = quote!(match unsafe{#pointer.cast::<#phase>().as_ptr().read()}{#arms});
+    Ok(quote! {
+        let #key = #input.get().key();
+        let #pointer = ::core::ptr::NonNull::from(
+            unsafe { #input.as_mut_ptr().as_mut().get_mut() },
+        );
+        #dispatch
+    })
 }
 
 fn sync_begin(
     paths: &Paths,
     spec: &spec::Spec,
     entries: &[serve::RouteSpec<'_, ()>],
-    head_ident: &syn::Ident,
+    parser: &handle::head::Head,
     h2: &Path,
     state_expr: &TokenStream,
-) -> TokenStream {
+) -> syn::Result<TokenStream> {
     let names = &spec.state_generics;
     let core = &paths.core;
     let state = spec.state.ty();
-    let [origin, owner_type, report_type] = names.idents(["__Origin", "__Owner", "__Report"]);
+    let phase = format_ident!("{}H2SyncIncomingPhase", spec.name);
     let [
         head,
         length,
-        input,
-        ledger,
-        native,
+        book,
+        connection,
+        limits,
         key,
         boundary,
         owner,
         report,
-        start,
-        error,
         code,
-        target,
-        writer,
-        result,
-        staged,
-        progress,
-        selected,
-        vacant,
+        work,
+        requests,
+        account,
     ] = names.locals([
         "__head",
         "__content_length",
-        "__input",
-        "__ledger",
-        "__native",
+        "__book",
+        "__connection",
+        "__limits",
         "__key",
         "__boundary",
         "__owner",
         "__report",
-        "__start",
-        "__error",
-        "__code",
-        "__target",
-        "__writer",
-        "__result",
-        "__staged",
-        "__progress",
-        "__selected",
-        "__vacant",
+        "__head_status",
+        "__work",
+        "__requests",
+        "__account",
     ]);
-    let mut arms = TokenStream::new();
-    for item in entries {
-        let schema = item.entry.schema(paths, state, &names.lifetime("env"));
-        let route = &item.entry.route;
-        let variant = &item.prepared;
-        let projection = quote!(<#schema as #core::route::Schema>::Head);
-        let method = item.entry.method.http_token(paths);
-        let guard = handle::guard_type(&item.entry.guards).map(|guard| {
-            let deferred = sync_store(paths, spec, item, h2, true);
-            quote! {
-                if #native.blocked() || !#native.headers_ready() { #deferred }
-                let mut #target = ::core::mem::MaybeUninit::<#h2::server::response::Head<'d>>::uninit();
-                let #writer = #h2::server::response::Encoder::<
-                    _, _, #core::life::mode::Disabled, _, _,
-                >::new(
-                    #native.connection(), #key, #core::o3::mem::slot::Vacant::new(&mut #target),
-                    #core::manifold::task::response::State::Complete(#core::life::Outcome::Rejected),
-                    #h2::server::response::Count::Pending, (), (),
-                );
-                let #head = match #writer.admit::<#schema, #guard, #state>(#head, &#method, #state_expr) {
-                    ::core::ops::ControlFlow::Continue(#head) =>
-                        <#projection as #core::request::raw::Read<#schema>>::project(#head),
-                    ::core::ops::ControlFlow::Break(#result) => {
-                        let #error = match #result {
-                            Ok((#staged, #head)) => match #staged.connection.streams().headers().try_commit(#key) {
-                                Ok(#progress) => {
-                                    let #selected = unsafe { #input.as_mut_ptr().as_mut().take() };
-                                    ::core::mem::drop(#input.into_uninit());
-                                    let #vacant = match #selected {
-                                        Some(#vacant) => Some(#vacant.into_inner()),
-                                        None => None,
-                                    };
-                                    if let Err(#code) = #h2::server::sync::guarded::<Self>(
-                                        #vacant, #staged, #head, #progress,
-                                    ) {
-                                        #native.reset(#key, #code);
-                                    }
-                                    return;
-                                }
-                                Err(#error) => {
-                                    ::core::mem::drop(#head);
-                                    ::core::mem::drop(#staged);
-                                    #h2::server::sync::BranchError::First(#error)
-                                }
-                            },
-                            Err((#error, _)) => #error,
-                        };
-                        ::core::mem::drop(#input);
-                        let #code = #h2::server::sync::response(#error, #owner, #report);
-                        #native.reset(#key, #code);
-                        return;
-                    }
-                };
-            }
-        });
-        let store = sync_store(paths, spec, item, h2, false);
-        arms.extend(quote! {
-            #head_ident::#variant(#head, #length) => {
-                let #start = match #core::body::admit::Plan::new(
-                    <#schema as #core::route::Schema>::BODY_RETENTION,
-                    <#route>::MAX_BODY,
-                    #core::body::admit::Length::from_option(#length),
-                ).try_start(#native.limits().max_request_body_bytes, #boundary) {
-                    Ok(#start) => #start,
-                    Err(#error) => {
-                        ::core::mem::drop(#input);
-                        ::core::mem::drop(#head);
-                        #native.reset(#key, #h2::server::task::PayloadError::Body(#error).code());
-                        return;
-                    }
-                };
-                #guard
-                #store
-            }
-        });
-    }
-    quote! {
-        fn begin<
-            #origin: #core::body::credit::Origin,
-            #owner_type: Copy,
-            #report_type: #h2::server::app::Diagnostic<::core::convert::Infallible, #owner_type>,
-        >(
-            &self, #head: Self::Head,
-            mut #input: #core::body::credit::Loan<
-                #core::o3::mem::slot::Occupied<'_, Option<#h2::server::sync::InputVacant<'_, 'd, Self>>>,
-                #origin,
-            >,
-            #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: &mut #h2::server::sync::Input<'_, 'd, Self, #origin>,
-            #key: #h2::stream::Key,
-            #boundary: #core::manifold::stream::Boundary,
-            #owner: #owner_type,
-            #report: &mut #report_type,
-        ) {
-            match #head { #arms }
-        }
-    }
+    let leaves:Vec<_>=entries.iter().map(|item| {
+        let schema=item.entry.schema(paths,state,&names.lifetime("env"));
+        let route=&item.entry.route;
+        let open=format_ident!("{}Open",item.prepared);
+        let ready=format_ident!("{}Ready",item.prepared);
+        let terminal=if let Some(guard)=handle::guard_type(&item.entry.guards) {
+            let method=item.entry.method.http_token(paths);
+            let guard_open=format_ident!("{}GuardedOpen",item.prepared);
+            let guard_finished=format_ident!("{}GuardedClosed",item.prepared);
+            quote! {#h2::server::task::begin_guarded::<_,#phase,(),#schema,_,#route,#guard,#state,
+                _,_,_,_,_,(),7,false>(
+                #requests,#account,#key,#head,&#method,#length,<#route>::MAX_BODY,#boundary,
+                [#phase::#open,#phase::#ready],[#phase::#guard_open,#phase::#guard_finished],
+                #work,#limits,#connection,#owner,#state_expr,(),&mut #core::life::mode::Disabled,#report,
+            )}
+        } else {
+            quote! {#h2::server::task::begin_buffered::<_,#phase,(),#schema,_,#route,#state,
+                _,_,_,_,_,(),7,false>(
+                #requests,#account,#key,#head,#length,<#route>::MAX_BODY,#boundary,
+                [#phase::#open,#phase::#ready],#work,#limits,#connection,#owner,
+                #state_expr,(),&mut #core::life::mode::Disabled,#report,
+            )}
+        };
+        quote! {{let (#requests,#account)=unsafe{#book.parts()};unsafe{#terminal}}}
+    }).collect();
+    let reject = quote! {{unsafe{#book.status_sync(#connection,#key,#code,#phase::Status,#limits)};Ok(::core::ops::ControlFlow::Continue(()))}};
+    let select = parser.parse(paths, spec, entries, true, Some((&leaves, &reject)));
+    Ok(select)
 }
 
-fn sync_close(
-    paths: &Paths,
-    spec: &spec::Spec,
-    item: &serve::RouteSpec<'_, ()>,
-    h2: &Path,
-    guarded: bool,
-) -> TokenStream {
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let [input, root_vacant, native, turn, code, error] = names.locals([
-        "__input",
-        "__root_vacant",
-        "__native",
-        "__turn",
-        "__code",
-        "__error",
-    ]);
-    let completed = if guarded {
-        quote! {
-            ::core::mem::drop(#input.into_uninit());
-            let #turn = if #native.blocked() {
-                #core::manifold::schedule::ControlTurn::blocked(#h2::conn::DataBlock::Egress)
-            } else {
-                #core::manifold::schedule::ControlTurn::progress(#core::manifold::schedule::WorkClass::Control)
-            };
-            #turn.apply(unsafe { #root_vacant.assume_init() });
-            return;
-        }
-    } else {
-        let queue = sync_queue(paths, spec, item, h2);
-        sync_value(paths, spec, item, &queue)
-    };
-    let discard = sync_discard(paths, spec, h2, &quote!(return;));
-    let failed = quote! {
-        let #code = #h2::server::task::PayloadError::Body(#error).code();
-        #discard
-    };
-    body::close(
-        paths,
-        spec,
-        Protocol::H2Sync,
-        item,
-        guarded,
-        &sync_take(spec),
-        &completed,
-        &failed,
-    )
-}
-
-fn sync_push(
+fn sync_events(
     paths: &Paths,
     spec: &spec::Spec,
     entries: &[serve::RouteSpec<'_, ()>],
     h2: &Path,
-) -> TokenStream {
+) -> syn::Result<TokenStream> {
     let names = &spec.state_generics;
     let core = &paths.core;
-    let http = &paths.http;
-    let raw = Protocol::H2Sync.raw(spec);
-    let incoming = Protocol::H2Sync.name(spec);
-    let [origin, owner_type, report_type] = names.idents(["__Origin", "__Owner", "__Report"]);
-    let [
-        input,
-        entry,
-        pointer,
-        layout,
-        body,
-        loan,
-        ledger,
-        native,
-        key,
-        data,
-        boundary,
-        source,
-        permit,
-        max,
-        limits,
-        code,
-        error,
-        rejected,
-    ] = names.locals([
+    let tag = format_ident!("{}H2SyncIncomingPhase", spec.name);
+    let (definition, _) = sync_input(paths, spec, entries)?;
+    let count = names.ident("__DATA");
+    let [input, value, ledger, connection, limits, data, boundary] = names.locals([
         "__input",
-        "__entry",
-        "__pointer",
-        "__layout",
-        "__body",
-        "__loan",
+        "__value",
         "__ledger",
-        "__native",
-        "__key",
+        "__connection",
+        "__limits",
         "__data",
         "__boundary",
-        "__source",
-        "__permit",
-        "__max",
-        "__limits",
-        "__code",
-        "__error",
-        "__rejected",
     ]);
     let mut arms = TokenStream::new();
     for item in entries {
         let schema = item
             .entry
             .schema(paths, spec.state.ty(), &names.lifetime("env"));
-        let policy = quote!(<#schema as #core::route::Schema>::Body);
-        let codec = quote!(<#policy as #core::body::Policy>::Codec<'d>);
+        let codec = quote!(<#schema as #core::route::Schema>::Body);
+        let ready = format_ident!("{}Ready", item.prepared);
         for guarded in [false, true] {
             if guarded && item.entry.guards.is_empty() {
                 continue;
             }
-            let family = if guarded { "Guarded" } else { "Buffered" };
-            let open = format_ident!("{}{family}Open", item.prepared);
-            let finished = format_ident!("{}{family}Finished", item.prepared);
-            let head_type = if guarded {
-                quote!(#core::request::raw::Parsed<
-                    #core::request::Head<#http::field::metadata::section::storage::Bytes,
-                        <#schema as #core::route::Schema>::Frame>, #schema,
-                >)
+            let open = format_ident!(
+                "{}{}",
+                item.prepared,
+                if guarded { "GuardedOpen" } else { "Open" }
+            );
+            let finished = if guarded {
+                format_ident!("{}GuardedClosed", item.prepared)
             } else {
-                quote!(
-                    <<#schema as #core::route::Schema>::Head as #core::request::raw::Projection<#schema>>
-                        ::Data<#http::field::metadata::section::storage::Bytes>
-                )
+                ready.clone()
             };
-            let receiving = quote!(#core::body::Receiving<'d, #codec>);
-            let layout_type = if guarded {
-                quote!(#raw::Guarded<#head_type, #receiving>)
+            let head = field_type(find_case(&definition, &open)?, "head")?;
+            let (count_ready, tags) = if guarded {
+                (0usize, quote!([]))
             } else {
-                quote!(#raw::Buffered<#head_type, #receiving>)
+                (1usize, quote!([#tag::#ready]))
             };
-            let close = sync_close(paths, spec, item, h2, guarded);
-            arms.extend(quote! {
-                #incoming::#open { .. } => {
-                    let #layout = #pointer.cast::<#layout_type>().as_ptr();
-                    let #body = unsafe { ::core::ptr::NonNull::from(&mut (*#layout).body) };
-                    let #max = unsafe { #body.as_ref() }.max_body();
-                    let #limits = #native.limits();
-                    let (#source, #permit) = #core::manifold::stream::Payload::into_parts(#data);
-                    let mut #loan = unsafe { #input.reborrow().project(#body) };
-                    match #core::body::Receiving::join(
-                        &mut #loan, #ledger, &mut #core::body::credit::Disabled::new(),
-                        #source, #limits.request(#max), #limits.connection(),
-                    ) {
-                        Ok(()) => {
-                            ::core::mem::drop(#permit);
-                            if matches!(#boundary, #core::manifold::stream::Boundary::End) {
-                                #close
-                            } else {
-                                ::core::mem::drop(#input.into_uninit());
-                                return;
-                            }
-                        }
-                        Err(#core::body::PushError::Body(#error)) => {
-                            ::core::mem::drop(#permit);
-                            #h2::server::task::PayloadError::Body(#error).code()
-                        }
-                        Err(#core::body::PushError::Codec(#rejected)) => {
-                            let (#source, #error) = #rejected.into_parts();
-                            let #code = #h2::server::task::reject_code(
-                                <#codec as #core::body::Codec<'d>>::reject_join(&#error),
-                            );
-                            ::core::mem::drop(#source);
-                            ::core::mem::drop(#permit);
-                            ::core::mem::drop(#error);
-                            #code
-                        }
-                    }
-                }
-                #incoming::#finished { .. } => {
-                    #data.discard();
-                    #h2::server::task::PayloadError::Body(#core::body::Error::InputFinished).code()
-                }
-            });
-        }
-        let ready = format_ident!("{}BufferedReady", item.prepared);
-        arms.extend(quote! {
-            #incoming::#ready { .. } => {
-                #data.discard();
-                ::core::mem::drop(#input.into_uninit());
-                return;
+            arms.extend(quote!(#tag::#open=>unsafe{
+                #h2::server::task::receive::<_,_,_,_,_,_,#codec,#head,#tag,(),7,false,#count,#count_ready>(
+                    #connection,(),#limits,#input,#tag::#finished,#tags,#data,#boundary,#ledger,&mut #core::life::mode::Disabled)
+            }));
+            if guarded {
+                let product = product(&definition, find_case(&definition, &finished)?);
+                arms.extend(quote!(#tag::#finished=>unsafe{
+                    #h2::server::task::receive_finished::<_,#product,_,_,_,_,_,7,false,#count>(
+                        #input,#data,#boundary,#ledger,#connection,(),&mut #core::life::mode::Disabled)
+                }));
             }
-        });
-    }
-    let execute = if arms.is_empty() {
-        quote!(match *unsafe { #pointer.as_ref() } {})
-    } else {
-        quote!(match unsafe { #pointer.as_mut() } { #arms })
-    };
-    quote! {
-        fn push<
-            #origin: #core::body::credit::Origin,
-            #owner_type: Copy,
-            #report_type: #h2::server::app::Diagnostic<::core::convert::Infallible, #owner_type>,
-        >(
-            &self,
-            mut #input: #core::body::credit::Loan<
-                #core::o3::mem::slot::Occupied<'_, #h2::server::sync::InputSlot<'_, 'd, Self>>,
-                #origin,
-            >,
-            #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: &mut #h2::server::sync::Input<'_, 'd, Self, #origin>,
-            #data: #h2::conn::event::DataPayload<'d>,
-            #boundary: #core::manifold::stream::Boundary,
-            _: #owner_type, _: &mut #report_type,
-        ) {
-            let #entry = unsafe { #input.as_mut_ptr().as_mut() };
-            let #key = #entry.key();
-            let mut #pointer = match #entry.get_mut() {
-                #h2::server::sync::Phase::Input(#input) => ::core::ptr::NonNull::from(#input),
-                #h2::server::sync::Phase::Status(_)
-                | #h2::server::sync::Phase::Head(_)
-                | #h2::server::sync::Phase::Body(_) => {
-                    #data.discard();
-                    ::core::mem::drop(#input.into_uninit());
-                    return;
-                }
-            };
-            let #code = #execute;
-            let #code = match #native.discard(#input, #ledger) {
-                Ok(()) => #code,
-                Err(#error) => #error.code(),
-            };
-            #native.reset(#key, #code);
         }
+        let product = product(&definition, find_case(&definition, &ready)?);
+        arms.extend(quote!(#tag::#ready=>unsafe{#h2::server::task::receive_ready::<_,#product,_,_,_,#count>(#input,#data,#connection)}));
     }
-}
-
-fn sync_finish(
-    paths: &Paths,
-    spec: &spec::Spec,
-    entries: &[serve::RouteSpec<'_, ()>],
-    h2: &Path,
-) -> TokenStream {
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let incoming = Protocol::H2Sync.name(spec);
-    let [origin, owner_type, report_type] = names.idents(["__Origin", "__Owner", "__Report"]);
-    let [input, entry, pointer, ledger, native, key] = names.locals([
-        "__input",
-        "__entry",
-        "__pointer",
-        "__ledger",
-        "__native",
-        "__key",
-    ]);
-    let mut arms = TokenStream::new();
-    for item in entries {
-        let open = format_ident!("{}BufferedOpen", item.prepared);
-        let finished = format_ident!("{}BufferedFinished", item.prepared);
-        let ready = format_ident!("{}BufferedReady", item.prepared);
-        let close = sync_close(paths, spec, item, h2, false);
-        arms.extend(quote! {
-            #incoming::#open { .. } => { #close }
-            #incoming::#finished { .. } | #incoming::#ready { .. } => {
-                ::core::mem::drop(#input.into_uninit());
-            }
-        });
-        if !item.entry.guards.is_empty() {
-            let open = format_ident!("{}GuardedOpen", item.prepared);
-            let finished = format_ident!("{}GuardedFinished", item.prepared);
-            let close = sync_close(paths, spec, item, h2, true);
-            arms.extend(quote! {
-                #incoming::#open { .. } => { #close }
-                #incoming::#finished { .. } => { ::core::mem::drop(#input.into_uninit()); }
-            });
-        }
-    }
-    let execute = if arms.is_empty() {
-        quote!(match *unsafe { #pointer.as_ref() } {})
-    } else {
-        quote!(match unsafe { #pointer.as_mut() } { #arms })
-    };
-    quote! {
-        fn finish<
-            #origin: #core::body::credit::Origin,
-            #owner_type: Copy,
-            #report_type: #h2::server::app::Diagnostic<::core::convert::Infallible, #owner_type>,
-        >(
-            &self,
-            mut #input: #core::body::credit::Loan<
-                #core::o3::mem::slot::Occupied<'_, #h2::server::sync::InputSlot<'_, 'd, Self>>,
-                #origin,
-            >,
-            #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: &mut #h2::server::sync::Input<'_, 'd, Self, #origin>,
-            _: #owner_type, _: &mut #report_type,
-        ) {
-            let #entry = unsafe { #input.as_mut_ptr().as_mut() };
-            let #key = #entry.key();
-            let mut #pointer = match #entry.get_mut() {
-                #h2::server::sync::Phase::Input(#input) => ::core::ptr::NonNull::from(#input),
-                #h2::server::sync::Phase::Status(_)
-                | #h2::server::sync::Phase::Head(_)
-                | #h2::server::sync::Phase::Body(_) => {
-                    ::core::mem::drop(#input.into_uninit());
-                    return;
-                }
-            };
-            #execute
-        }
-    }
+    arms.extend(quote!(#tag::Status|#tag::Head|#tag::Body=>{
+        #h2::server::task::receive_output::<_,_,_,_,7,#count,false>(#input,#data,#boundary,(),&mut #core::life::mode::Disabled);
+    }));
+    Ok(quote! {
+        let #value=unsafe{(*#input.as_mut_ptr().as_ptr()).as_mut_ptr()}.cast::<#tag>();
+        match unsafe{#value.as_ptr().read()}{#arms}
+        #core::manifold::schedule::ControlTurn::idle()
+    })
 }
 
 fn sync_respond(
@@ -3062,139 +1953,76 @@ fn sync_respond(
     entries: &[serve::RouteSpec<'_, ()>],
     h2: &Path,
     state_expr: &TokenStream,
-) -> TokenStream {
+) -> syn::Result<TokenStream> {
     let names = &spec.state_generics;
     let core = &paths.core;
-    let http = &paths.http;
-    let incoming = Protocol::H2Sync.name(spec);
-    let raw = Protocol::H2Sync.raw(spec);
-    let [origin, owner_type, report_type] = names.idents(["__Origin", "__Owner", "__Report"]);
+    let state = spec.state.ty();
+    let phase = format_ident!("{}H2SyncIncomingPhase", spec.name);
     let [
         input,
-        root,
-        entry,
-        pointer,
-        layout,
-        head,
         value,
         ledger,
-        native,
-        key,
+        connection,
+        limits,
         owner,
         report,
+        control,
+        key,
     ] = names.locals([
         "__input",
-        "__root",
-        "__entry",
-        "__pointer",
-        "__layout",
-        "__head",
         "__value",
         "__ledger",
-        "__native",
-        "__key",
+        "__connection",
+        "__limits",
         "__owner",
         "__report",
+        "__control",
+        "__key",
     ]);
-    let take = sync_take(spec);
-    let idle = quote! {
-        let #entry = unsafe { #input.as_mut_ptr().as_ptr().read() };
-        ::core::mem::drop(#input.into_uninit());
-        return #core::manifold::schedule::ControlTurn::idle().apply(#entry);
-    };
-    let gated = quote! {
-        if #native.blocked() || !#native.headers_ready() {
-            let #entry = unsafe { #input.as_mut_ptr().as_ptr().read() };
-            ::core::mem::drop(#input.into_uninit());
-            return #core::manifold::schedule::ControlTurn::blocked(
-                #h2::conn::DataBlock::Egress,
-            ).apply(#entry);
-        }
-    };
+    let row = names.local("__selected_row");
+    let code = names.local("__status");
+    let take = selected_row(spec, &input);
     let mut arms = TokenStream::new();
     for item in entries {
-        let schema = item
-            .entry
-            .schema(paths, spec.state.ty(), &names.lifetime("env"));
-        let policy = quote!(<#schema as #core::route::Schema>::Body);
-        let codec = quote!(<#policy as #core::body::Policy>::Codec<'d>);
-        let head_type = quote!(
-            <<#schema as #core::route::Schema>::Head as #core::request::raw::Projection<#schema>>
-                ::Data<#http::field::metadata::section::storage::Bytes>
-        );
-        let open = format_ident!("{}BufferedOpen", item.prepared);
-        let finished = format_ident!("{}BufferedFinished", item.prepared);
-        let ready = format_ident!("{}BufferedReady", item.prepared);
-        let emit = sync_emit(paths, spec, item, h2, state_expr);
-        let completed = sync_value(paths, spec, item, &emit);
-        arms.extend(quote! {
-            #incoming::#open { .. } => { #idle }
-            #incoming::#finished { .. } => { #gated #take #completed }
-            #incoming::#ready { .. } => {
-                #gated
-                #take
-                let #layout = #pointer.cast::<#raw::BufferedReady<
-                    #head_type, #core::body::Body<'d, #codec>,
-                >>().as_ptr();
-                let (#head, #value) = unsafe {
-                    (::core::ptr::addr_of!((*#layout).head).read(),
-                     ::core::ptr::addr_of!((*#layout).body).read())
-                };
-                ::core::mem::drop(#input.into_uninit());
-                #emit
-            }
+        let schema = item.entry.schema(paths, state, &names.lifetime("env"));
+        let codec = quote!(<#schema as #core::route::Schema>::Body);
+        let route = &item.entry.route;
+        let open = format_ident!("{}Open", item.prepared);
+        let ready = format_ident!("{}Ready", item.prepared);
+        arms.extend(quote!{
+            #phase::#open=>{#take #core::manifold::schedule::ControlTurn::idle().apply(#row)}
+            #phase::#ready=>unsafe{#h2::server::task::ready::<Self::Incoming,#phase,(),#schema,#codec,#route,#state,_,_,_,_,_,_,_,7,false>(
+                #input,#connection,#owner,#state_expr,(),&mut #core::life::mode::Disabled,#report)}
         });
-        if !item.entry.guards.is_empty() {
-            for phase in [Phase::Open, Phase::Finished] {
-                let variant = format_ident!(
-                    "{}Guarded{}",
-                    item.prepared,
-                    match phase {
-                        Phase::Open => "Open",
-                        Phase::Finished => "Finished",
-                    }
-                );
-                let guarded = sync_guard(paths, spec, item, h2, state_expr, phase);
-                arms.extend(quote! {
-                    #incoming::#variant { .. } => { #gated #take #guarded }
-                });
-            }
-        }
-    }
-    let execute = if arms.is_empty() {
-        quote!(match *unsafe { #pointer.as_ref() } {})
-    } else {
-        quote!(match unsafe { #pointer.as_mut() } { #arms })
-    };
-    quote! {
-        fn respond<
-            #origin: #core::body::credit::Origin,
-            #owner_type: Copy,
-            #report_type: #h2::server::app::Diagnostic<::core::convert::Infallible, #owner_type>,
-        >(
-            &self,
-            mut #input: #core::body::credit::Loan<
-                #core::o3::mem::slot::Occupied<'_, #h2::server::sync::InputSlot<'_, 'd, Self>>,
-                #origin,
-            >,
-            #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: &mut #h2::server::sync::Input<'_, 'd, Self, #origin>,
-            #owner: #owner_type,
-            #report: &mut #report_type,
-        ) -> #core::manifold::schedule::ControlTurn<#h2::conn::DataBlock> {
-            let mut #root = #input.as_mut_ptr();
-            let #entry = unsafe { #root.as_mut() };
-            let #key = #entry.key();
-            let mut #pointer = match #entry.get_mut() {
-                #h2::server::sync::Phase::Input(#input) => ::core::ptr::NonNull::from(#input),
-                #h2::server::sync::Phase::Status(_)
-                | #h2::server::sync::Phase::Head(_)
-                | #h2::server::sync::Phase::Body(_) => {
-                    ::core::mem::drop(#input.into_uninit());
-                    return #core::manifold::schedule::ControlTurn::idle();
+        if let Some(guard) = handle::guard_type(&item.entry.guards) {
+            let method = item.entry.method.http_token(paths);
+            let guarded_open = format_ident!("{}GuardedOpen", item.prepared);
+            let guarded_closed = format_ident!("{}GuardedClosed", item.prepared);
+            arms.extend(quote!{
+                #phase::#guarded_open=>{
+                    let #key=#input.get().key();
+                    let #control=unsafe{#h2::server::task::guard_buffered_open::<Self::Incoming,#schema,#codec,#guard,#state,#phase,(),_,_,_,_,_,_,7,false,true>(
+                        #input,&#method,#phase::#open,#state_expr,#ledger,#connection,#owner,#limits,&mut #core::life::mode::Disabled,#report)};
+                    if let ::core::ops::ControlFlow::Break(#control)=#control{#connection.streams().cancel(#key,#control);}
+                    #core::manifold::schedule::ControlTurn::idle()
                 }
-            };
-            #execute
+                #phase::#guarded_closed=>unsafe{#h2::server::task::guarded_ready::<Self::Incoming,#phase,#schema,#codec,#guard,#route,#state,_,_,_,_,_>(
+                    #input,&#method,#phase::#ready,#ledger,#connection,#limits,#state_expr,#owner,#report)}
+            });
         }
     }
+    arms.extend(quote!{
+        #phase::Status=>{#take let mut #row=#row;let #code=unsafe{(*#row.as_mut_ptr().cast::<#h2::server::response::raw::Status<#phase>>().as_ptr()).code};
+            unsafe{#h2::server::task::write_status::<Self::Incoming,_,_,_,_,_,7,false>(#row,#code,#connection,#owner,&mut #core::life::mode::Disabled,#report)}}
+        #phase::Head=>{#take unsafe{#h2::server::task::write_head::<Self::Incoming,_,_,_,_,_,_,7,false>(
+            #h2::server::task::Output::selected(#row),#connection,#owner,
+            ::core::ops::ControlFlow::<_,::core::convert::Infallible>::Break(#core::life::Outcome::Completed),&mut #core::life::mode::Disabled,#report)}}
+        #phase::Body=>{#take unsafe{#h2::server::task::write_body::<Self::Incoming,_,_,_,_,_,_,7,false>(
+            #h2::server::task::Output::selected(#row),#connection,#owner,
+            ::core::ops::ControlFlow::<_,::core::convert::Infallible>::Break(#core::life::Outcome::Completed),&mut #core::life::mode::Disabled,#report)}}
+    });
+    Ok(quote! {
+        let #value=unsafe{(*#input.as_mut_ptr().as_ptr()).as_mut_ptr()}.cast::<#phase>();
+        match unsafe{#value.as_ptr().read()}{#arms}
+    })
 }

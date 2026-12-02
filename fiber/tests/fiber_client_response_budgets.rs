@@ -1,23 +1,18 @@
 use common::client::runtime::{cases::Flavor, origins, peer, peer::Conn, pools};
-use dope::{
-    manifold::client::attempt::queue::mailbox,
-    core::executor::drive,
-};
+use dope::core::executor::drive;
 use dope_test::harness::peer::AcceptScript;
 pub mod common;
 
-use std::{convert::Infallible, str, time::Duration};
+use std::time::Duration;
 
-use common::client::{SocketReclaimed, config::FLAVORS, retry::AGGRESSIVE, runtime::cases::request::Request};
-use dope_fiber::{
-    BlockOn as _,
-    abi::Pending,
-    reply::usage::{Capacity, Resource},
-    task::time::budget,
+use common::client::{
+    SocketReclaimed, config::FLAVORS, retry::AGGRESSIVE, runtime::cases::request::Request,
 };
-use o3::buffer::{hold, storage::provided::account};
-use sark_client::{Error, Failure, Safety, capacity, protocol, timeout};
+use dope::core::executor::task::time::budget;
+use dope_fiber::reply::usage::{Capacity, Resource};
+use o3::buffer::{hold, raw::Chunks as _, storage::provided::account};
 use sark_client::config::{Config, Stage};
+use sark_client::{Error, Failure, Safety, capacity, protocol, timeout};
 use sark_http::method::Method;
 
 #[test]
@@ -25,14 +20,16 @@ fn response_at_cap_succeeds() {
     peer::with_body("", b"Hello, World!", |addr| {
         for flavor in FLAVORS {
             let config = Config::new(addr.to_string()).wire_limit("Hello, World!".len());
-            let resp = Request::get(flavor, addr, config, "/").collect(
-                |cause| panic!("{cause:?}"),
-            );
-            assert_eq!(resp.status().as_u16(), 200);
-            assert_eq!(
-                str::from_utf8(resp.body().as_slice()).expect("peer body is source UTF-8"),
-                "Hello, World!"
-            );
+            Request::get(flavor, addr, config, "/")
+                .try_run(
+                    |result| {
+                        let response = result.expect("HTTP response");
+                        assert_eq!(response.status().as_u16(), 200);
+                        assert!(response.chunks().flatten().eq(b"Hello, World!"));
+                    },
+                    |cause| panic!("{cause:?}"),
+                )
+                .expect("HTTP request execution");
         }
     });
 }
@@ -43,14 +40,15 @@ fn response_over_cap_errors() {
         for flavor in FLAVORS {
             let config = Config::new(addr.to_string()).wire_limit(1024);
             Request::get(flavor, addr, config, "/")
-                .try_run(|outcome| {
-                    let error = outcome.err().expect("over-cap response must fail");
-                    assert!(matches!(
-                        error.cause(),
-                        Error::Protocol(protocol::Error::BodyLimit)
-                    ));
-                    assert_eq!(error.safety(), Safety::PossiblyCommitted);
-                },
+                .try_run(
+                    |outcome| {
+                        let error = outcome.err().expect("over-cap response must fail");
+                        assert!(matches!(
+                            error.cause(),
+                            Error::Protocol(protocol::Error::BodyLimit)
+                        ));
+                        assert_eq!(error.safety(), Safety::PossiblyCommitted);
+                    },
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("HTTP request execution");
@@ -66,22 +64,23 @@ fn queue_limit_at_delivery() {
                 .wire_limit(4096)
                 .queue_bytes(64);
             Request::get(flavor, addr, config, "/")
-                .try_run(|outcome| {
-                    let error = outcome
-                        .err()
-                        .expect("response queue must reject an oversized live reply");
-                    assert!(matches!(
-                        error.cause(),
-                        Error::Capacity(capacity::Error::ResponseCapacity(
-                            Capacity::Limit {
-                                resource: Resource::Bytes,
-                                limit,
-                                ..
-                            }
-                        )) if limit.get() == 64
-                    ));
-                    assert_eq!(error.safety(), Safety::PossiblyCommitted);
-                },
+                .try_run(
+                    |outcome| {
+                        let error = outcome
+                            .err()
+                            .expect("response queue must reject an oversized live reply");
+                        assert!(matches!(
+                            error.cause(),
+                            Error::Capacity(capacity::Error::ResponseCapacity(
+                                Capacity::Limit {
+                                    resource: Resource::Bytes,
+                                    limit,
+                                    ..
+                                }
+                            )) if limit.get() == 64
+                        ));
+                        assert_eq!(error.safety(), Safety::PossiblyCommitted);
+                    },
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("HTTP request execution");
@@ -98,22 +97,23 @@ fn wire_memory_at_ingress() {
                 .wire_memory(256)
                 .queue_bytes(8192);
             Request::get(flavor, addr, config, "/")
-                .try_run(|outcome| {
-                    let error = outcome
-                        .err()
-                        .expect("response ingress must honor its resident capacity");
-                    let budget = match error.cause() {
-                        Error::Protocol(protocol::Error::Retention(hold::Error::Account(
-                            account::Cause::Budget(budget),
-                        ))) => Some(budget),
-                        _ => None,
-                    }
-                    .expect("response retention must report its exact budget failure");
-                    let (need, spare) = budget.into_parts();
-                    assert!(need.get() > 256);
-                    assert!(spare <= 256);
-                    assert_eq!(error.safety(), Safety::PossiblyCommitted);
-                },
+                .try_run(
+                    |outcome| {
+                        let error = outcome
+                            .err()
+                            .expect("response ingress must honor its resident capacity");
+                        let budget = match error.cause() {
+                            Error::Protocol(protocol::Error::Retention(hold::Error::Account(
+                                account::Cause::Budget(budget),
+                            ))) => Some(budget),
+                            _ => None,
+                        }
+                        .expect("response retention must report its exact budget failure");
+                        let (need, spare) = budget.into_parts();
+                        assert!(need.get() > 256);
+                        assert!(spare <= 256);
+                        assert_eq!(error.safety(), Safety::PossiblyCommitted);
+                    },
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("HTTP request execution");
@@ -151,19 +151,6 @@ fn staging_ceiling_closes() {
                     .wire_memory(HEAD_LIMIT * 2)
                     .queue_bytes(HEAD_LIMIT * 2);
                 let mut checked = false;
-                let mut check = |outcome: Result<_, Failure<Infallible, mailbox::Error<'_>>>| {
-                    let error = outcome
-                        .err()
-                        .expect("an incomplete head cannot grow beyond the staging ceiling");
-                    assert!(
-                        matches!(
-                            error.cause(),
-                            Error::Capacity(capacity::Error::ResponseStaging)
-                        ) && error.safety() == Safety::PossiblyCommitted,
-                        "{error:?}",
-                    );
-                    checked = true;
-                };
                 match flavor {
                     Flavor::Fixed => pools::Plan::new(server.addr(), config, 1, 1)
                         .expect("fixed client plan")
@@ -172,10 +159,13 @@ fn staging_ceiling_closes() {
                             |mut app| {
                                 app.wait().expect("active endpoint");
                                 let client = app.handle;
-                                let result = app.app.block_on(dope_fiber::fiber!('_ => async move {
-                                    check(client.collect_with(Method::GET, "/", &[], &[])
-                                        .await.map_err(Failure::widen));
-                                    Pending::<()>::new().await;
+                                let checked = &mut checked;
+                                let result = app.app.drive(dope_fiber::fiber!('_ => async move {
+                                    common::staging_failure(
+                                        sark_client::Request::send_with(&client, Method::GET, "/", &[], &[])
+                                            .await.map_err(Failure::widen),
+                                        checked,
+                                    ).await;
                                 }));
                                 std::assert_matches!(result, Err(drive::Error::Shutdown));
                             },
@@ -189,9 +179,12 @@ fn staging_ceiling_closes() {
                             server.completion(),
                             |mut app| {
                                 let client = app.handle;
-                                let result = app.app.block_on(dope_fiber::fiber!('_ => async move {
-                                    check(client.collect_with(Method::GET, "/", &[], &[]).await);
-                                    Pending::<()>::new().await;
+                                let checked = &mut checked;
+                                let result = app.app.drive(dope_fiber::fiber!('_ => async move {
+                                    common::staging_failure(
+                                        sark_client::Request::send_with(&client, Method::GET, "/", &[], &[]).await,
+                                        checked,
+                                    ).await;
                                 }));
                                 std::assert_matches!(result, Err(drive::Error::Shutdown));
                             },
@@ -255,21 +248,22 @@ fn timeout_retry() {
                         .limit(Stage::Head, head);
                     let method = if post { Method::POST } else { Method::GET };
                     Request::new(flavor, addr, config, method, "/", &[], &[])
-                        .try_run(|outcome| {
-                            if retry {
-                                assert_eq!(
-                                    outcome.expect("retried response").status().as_u16(),
-                                    200
-                                );
-                            } else {
-                                let failure = outcome.err().expect("terminal timeout");
-                                assert!(matches!(failure.cause(), Error::Timeout(error)
+                        .try_run(
+                            |outcome| {
+                                if retry {
+                                    assert_eq!(
+                                        outcome.expect("retried response").status().as_u16(),
+                                        200
+                                    );
+                                } else {
+                                    let failure = outcome.err().expect("terminal timeout");
+                                    assert!(matches!(failure.cause(), Error::Timeout(error)
                                     if error.phase() == timeout::Phase::Head
                                         && error.elapsed() == elapsed));
-                                assert_eq!(failure.attempt(), 1);
-                                assert_eq!(failure.safety(), Safety::PossiblyCommitted);
-                            }
-                        },
+                                    assert_eq!(failure.attempt(), 1);
+                                    assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                                }
+                            },
                             |cause| panic!("{cause:?}"),
                         )
                         .expect("HTTP request execution");

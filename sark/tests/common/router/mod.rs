@@ -1,7 +1,5 @@
 use sark::http::payload::response::status::Code;
 
-pub mod planned;
-
 #[sark::request]
 pub struct EchoRequest {
     #[raw_body]
@@ -9,9 +7,9 @@ pub struct EchoRequest {
 }
 
 #[sark::response(raw)]
-pub struct EchoResponse<'req> {
+pub struct EchoResponse<B> {
     pub(crate) status: Code,
-    pub(crate) body: &'req [u8],
+    pub(crate) body: B,
 }
 
 #[sark::request]
@@ -23,7 +21,7 @@ pub struct ParamReq {
 }
 
 #[sark::handler]
-pub fn probe(req: EchoRequest) -> EchoResponse<'req> {
+pub fn probe<#[body] B>(req: EchoRequest) -> EchoResponse<B> {
     EchoResponse {
         status: Code::OK,
         body: req.payload,

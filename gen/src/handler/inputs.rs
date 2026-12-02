@@ -113,6 +113,22 @@ impl Inputs {
         })
     }
 
+    pub(super) fn bind(&self, fun: &mut ItemFn, request: Type, state: Type, timer: Type) {
+        let count = fun.sig.inputs.len();
+        for (index, argument) in fun.sig.inputs.iter_mut().enumerate() {
+            let FnArg::Typed(argument) = argument else {
+                continue;
+            };
+            if index == 0 && matches!(self.request, Request::Argument { .. }) {
+                *argument.ty = request.clone();
+            } else if matches!(self.state, State::Argument { index: at, .. } if at == index) {
+                *argument.ty = state.clone();
+            } else if index + 1 == count && matches!(self.timer, Timer::Present) {
+                *argument.ty = timer.clone();
+            }
+        }
+    }
+
     fn schema(mut request: Type) -> syn::Result<Type> {
         let message = "handler request must be a generated request path without generic arguments";
         let path = match &mut request {
@@ -177,5 +193,114 @@ impl<'ast> Visit<'ast> for Reserved<'ast> {
         if !matches!(stmt, syn::Stmt::Item(_)) {
             visit::visit_stmt(self, stmt);
         }
+    }
+}
+
+pub(super) struct Body {
+    pub(super) ident: syn::Ident,
+}
+
+impl Body {
+    pub(super) fn take(generics: &mut syn::Generics) -> syn::Result<Option<Self>> {
+        let mut body = None;
+        for parameter in &mut generics.params {
+            let syn::GenericParam::Type(parameter) = parameter else {
+                continue;
+            };
+            for attribute in &parameter.attrs {
+                if attribute.path().is_ident("body") {
+                    attribute.meta.require_path_only()?;
+                    if body.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            attribute,
+                            "duplicate body type parameter",
+                        ));
+                    }
+                    body = Some(Self {
+                        ident: parameter.ident.clone(),
+                    });
+                }
+            }
+            parameter
+                .attrs
+                .retain(|attribute| !attribute.path().is_ident("body"));
+        }
+        Ok(body)
+    }
+
+    pub(super) fn in_type(&self, value: &syn::Type) -> bool {
+        let mut usage = BodyUse {
+            body: &self.ident,
+            found: false,
+        };
+        usage.visit_type(value);
+        usage.found
+    }
+
+    pub(super) fn response_bound(
+        &self,
+        paths: &crate::runtime::paths::Paths,
+        value: &syn::Type,
+        lifetime: &syn::Lifetime,
+        declaration: &proc_macro2::TokenStream,
+    ) -> proc_macro2::TokenStream {
+        use quote::quote;
+        let http = &paths.http;
+        if !self.in_type(value) {
+            return quote!(<#value as #http::payload::response::dispatch::Response<
+                #lifetime, #lifetime, #declaration,
+            >>::Bound);
+        }
+        if let syn::Type::Path(path) = value {
+            if let Some(segment) = path.path.segments.last() {
+                let result = segment.ident == "Result";
+                if result || segment.ident == "Either" {
+                    if let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments {
+                        let mut types =
+                            arguments.args.iter().filter_map(|argument| match argument {
+                                syn::GenericArgument::Type(ty) => Some(ty),
+                                _ => None,
+                            });
+                        if let (Some(left), Some(right), None) =
+                            (types.next(), types.next(), types.next())
+                        {
+                            let left = self.response_bound(paths, left, lifetime, declaration);
+                            let error = if result {
+                                quote!(())
+                            } else {
+                                declaration.clone()
+                            };
+                            let right = self.response_bound(paths, right, lifetime, &error);
+                            return quote!(#http::o3::buffer::resident::bound::Max<#left, #right>);
+                        }
+                    }
+                }
+            }
+        }
+        quote!(#http::o3::buffer::resident::bound::Unbounded)
+    }
+
+    pub(super) fn in_bound(&self, value: &syn::WherePredicate) -> bool {
+        let mut usage = BodyUse {
+            body: &self.ident,
+            found: false,
+        };
+        usage.visit_where_predicate(value);
+        usage.found
+    }
+}
+
+struct BodyUse<'a> {
+    body: &'a syn::Ident,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for BodyUse<'_> {
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        self.found |= path
+            .segments
+            .first()
+            .is_some_and(|segment| segment.ident == *self.body);
+        visit::visit_path(self, path);
     }
 }

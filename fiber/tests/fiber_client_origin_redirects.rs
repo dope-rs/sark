@@ -2,6 +2,8 @@ pub mod common;
 
 use std::str;
 
+use o3::buffer::raw::Chunks as _;
+
 use common::client::{
     config::FLAVORS,
     routes::*,
@@ -10,12 +12,9 @@ use common::client::{
         peer,
     },
 };
-use dope_test::harness::{
-    GUARD,
-    peer::TcpAcceptor,
-};
-use sark_client::{Error, RequestError, Safety, protocol::redirect};
+use dope_test::harness::{GUARD, peer::TcpAcceptor};
 use sark_client::config::Config;
+use sark_client::{Error, RequestError, Safety, protocol::redirect};
 use sark_http::{method::Known, payload::response::status};
 
 const TO_B: &[u8] =
@@ -49,11 +48,17 @@ fn follows_same_origin_redirects() {
         let path = routes[0].0;
         peer::with_get(routes, MISSING, |addr| {
             for flavor in FLAVORS {
-                let response = flavor.get(addr, path).collect(
-                    |cause| panic!("{cause:?}"),
-                );
-                assert_eq!(response.status(), status::Code::OK, "{path}");
-                assert_eq!(response.body().as_slice(), expected, "{path}");
+                flavor
+                    .get(addr, path)
+                    .try_run(
+                        |result| {
+                            let response = result.expect("redirect response");
+                            assert_eq!(response.status(), status::Code::OK, "{path}");
+                            assert!(response.chunks().flatten().eq(expected), "{path}");
+                        },
+                        |cause| panic!("{cause:?}"),
+                    )
+                    .expect("redirect request execution");
             }
         });
     }
@@ -66,14 +71,15 @@ fn redirect_loop_rejected() {
         for flavor in FLAVORS {
             flavor
                 .get(addr, "/a")
-                .try_run(|outcome| {
-                    let failure = outcome.err().expect("redirect loop must be rejected");
-                    assert!(failure.safety() == Safety::PossiblyCommitted);
-                    assert!(matches!(
-                        failure.cause(),
-                        Error::Redirect(redirect::Error::Loop)
-                    ));
-                },
+                .try_run(
+                    |outcome| {
+                        let failure = outcome.err().expect("redirect loop must be rejected");
+                        assert!(failure.safety() == Safety::PossiblyCommitted);
+                        assert!(matches!(
+                            failure.cause(),
+                            Error::Redirect(redirect::Error::Loop)
+                        ));
+                    },
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("HTTP request execution");
@@ -86,16 +92,17 @@ fn rejects_cross_origin() {
     peer::with_get(&[("/start", CROSS_ORIGIN)], MISSING, |addr| {
         Flavor::Fixed
             .get(addr, "/start")
-            .try_run(|outcome| {
-                let failure = outcome
-                    .err()
-                    .expect("cross-origin redirect must be rejected");
-                assert!(failure.safety() == Safety::PossiblyCommitted);
-                assert!(matches!(
-                    failure.cause(),
-                    Error::Request(RequestError::CrossOrigin)
-                ));
-            },
+            .try_run(
+                |outcome| {
+                    let failure = outcome
+                        .err()
+                        .expect("cross-origin redirect must be rejected");
+                    assert!(failure.safety() == Safety::PossiblyCommitted);
+                    assert!(matches!(
+                        failure.cause(),
+                        Error::Request(RequestError::CrossOrigin)
+                    ));
+                },
                 |cause| panic!("{cause:?}"),
             )
             .expect("HTTP request execution");
@@ -108,27 +115,37 @@ fn accepts_terminal_304() {
         let mut acceptor =
             TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("terminal listener");
         let addr = acceptor.local_addr().expect("listener address");
-        let (served, ()) = dope::core::platform::thread::raw::scope(move || {
-            let response = flavor
-                .get(addr, "/start")
-                .collect(
-                    |cause| panic!("{cause:?}"),
-                );
-            assert_eq!(response.status(), status::Code::NOT_MODIFIED);
-        }, dope::runtime::process::STACK, |join| {
-            let result = (|| {
-            let accepted = acceptor.accept_for(GUARD)?.expect("terminal connection");
-            accepted.read_wait(Some(GUARD))?;
-            accepted.write_wait(Some(GUARD))?;
-            accepted.set_nodelay(true)?;
-            let mut conn = peer::Conn::new(&accepted);
-            let request = conn.try_request()?.expect("terminal request");
-            assert_eq!(request.target(), "/start");
-            conn.write_all(TERMINAL)?;
-            peer::closed(&mut conn)
-        })();
-            (result, join.finish())
-        })
+        let (served, ()) = dope::core::platform::thread::raw::scope(
+            move || {
+                flavor
+                    .get(addr, "/start")
+                    .try_run(
+                        |result| {
+                            assert_eq!(
+                                result.expect("terminal response").status(),
+                                status::Code::NOT_MODIFIED
+                            );
+                        },
+                        |cause| panic!("{cause:?}"),
+                    )
+                    .expect("terminal request execution");
+            },
+            dope::runtime::process::STACK,
+            |join| {
+                let result = (|| {
+                    let accepted = acceptor.accept_for(GUARD)?.expect("terminal connection");
+                    accepted.read_wait(Some(GUARD))?;
+                    accepted.write_wait(Some(GUARD))?;
+                    accepted.set_nodelay(true)?;
+                    let mut conn = peer::Conn::new(&accepted);
+                    let request = conn.try_request()?.expect("terminal request");
+                    assert_eq!(request.target(), "/start");
+                    conn.write_all(TERMINAL)?;
+                    peer::closed(&mut conn)
+                })();
+                (result, join.finish())
+            },
+        )
         .expect("client worker");
         served.expect("terminal connection closes");
         peer::empty(&mut acceptor).expect("304 must not trigger another request");
@@ -159,7 +176,7 @@ fn preserves_method_policy() {
                 TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("policy listener");
             let addr = acceptor.local_addr().expect("listener address");
             let (served, ()) = dope::core::platform::thread::raw::scope(move || {
-                let response = Request::new(
+                Request::new(
                     flavor,
                     addr,
                     Config::new(addr.to_string()),
@@ -168,10 +185,11 @@ fn preserves_method_policy() {
                     &headers,
                     b"payload",
                 )
-                .collect(
+                .try_run(
+                    |result| assert_eq!(result.expect("redirect response").status(), status::Code::OK),
                     |cause| panic!("{cause:?}"),
-                );
-                assert_eq!(response.status(), status::Code::OK);
+                )
+                .expect("redirect policy execution");
             }, dope::runtime::process::STACK, |join| {
                 let result = (|| {
                 let first_reply = format!("HTTP/1.1 {status} Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");

@@ -4,15 +4,6 @@ pub(crate) fn marker(handler: &syn::Ident) -> syn::Ident {
     encoded("__SarkHandler", handler)
 }
 
-pub(crate) fn route(mut route: syn::TypePath) -> syn::TypePath {
-    if let Some(segment) = route.path.segments.last_mut()
-        && is_function_name(&segment.ident)
-    {
-        segment.ident = marker(&segment.ident);
-    }
-    route
-}
-
 pub(crate) fn is_function_name(ident: &syn::Ident) -> bool {
     let source = ident.to_string();
     let visible = match source.strip_prefix("r#") {

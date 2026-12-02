@@ -1,11 +1,8 @@
 use std::cell::Cell;
 
-use dope::{
-    core::{BranchError, driver::{life::{creation, domain as generation}, settings::errors}},
-    core::executor::{self, session::Completion},
-};
+use dope::core::{BranchError, driver::settings::errors, executor, topology::lending};
 use dope_tls::tls::endpoint;
-use sark_fiber::server::Serve as _;
+use sark_fiber::server::{Build, Error, Serve as _};
 use sark_h1::server::run::prepare;
 use sark_http::payload::response::status;
 
@@ -60,27 +57,27 @@ pub fn serve<const TLS: bool>(
     plan: server::Http1Plan,
     ready: impl executor::Build<Shutdown: executor::Startup<Error: std::fmt::Debug>>,
 ) -> Result<(), BranchError<prepare::Error, errors::Claim>> {
-    let mut reports = server::Plan::try_reports(&plan).map_err(BranchError::Second)?;
+    let reports = server::Plan::try_reports(&plan).map_err(BranchError::Second)?;
     let failures = Cell::new(Vec::new());
     let state = server::State(&failures);
     let config = sark_fiber::Config::new(server::MAX_CONNECTIONS);
-    let mut attempt = creation::Attempt::new();
-    let mut teardown = generation::Teardown::default();
-    let mut completion = Completion::new();
-    if TLS {
+    let reports = if TLS {
         let wire = endpoint::Config::from(tls().server().expect("TLS server config"));
-        let result = Routes::serve_with(
-            plan, wire, ready, state, config,
-            &mut attempt, &mut teardown, &mut completion, &mut reports,
-        )?;
-        server::completed(&result);
+        let (result, reports) =
+            Routes::serve_with_observed(plan, wire, ready, state, config, reports);
+        match result {
+            Err(Error::Run(lending::Error::Build(Build::Prepare(cause)))) => return Err(cause),
+            result => server::completed(&result),
+        }
+        reports
     } else {
-        let result = Routes::serve(
-            plan, ready, state, config,
-            &mut attempt, &mut teardown, &mut completion, &mut reports,
-        )?;
-        server::completed(&result);
-    }
+        let (result, reports) = Routes::serve_observed(plan, ready, state, config, reports);
+        match result {
+            Err(Error::Run(lending::Error::Build(Build::Prepare(cause)))) => return Err(cause),
+            result => server::completed(&result),
+        }
+        reports
+    };
     let failures = failures.into_inner();
     assert!(failures.is_empty(), "TLS failures: {failures:?}");
     server::reclaimed(&reports);

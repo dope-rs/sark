@@ -82,7 +82,7 @@ fn sent_completes_drain() {
                                 assert_eq!(error, ErrorCode::NoError);
                                 goaway = true;
                             }
-                            Event::Headers {
+                            Event::Head {
                                 stream_id: id,
                                 boundary,
                                 ..
@@ -97,10 +97,10 @@ fn sent_completes_drain() {
                             } => {
                                 assert!(credited);
                                 assert_eq!(id, stream);
-                                data.for_each(|segment| {
+                                for segment in data.chunks() {
                                     assert!(segment.iter().all(|byte| *byte == 0x6b));
                                     body += segment.len();
-                                });
+                                }
                                 ended |= matches!(boundary, Boundary::End);
                             }
                             event => {
@@ -216,7 +216,7 @@ fn deadline_completes_drain() {
                                     assert_eq!(error, ErrorCode::Cancel);
                                     reset = true;
                                 }
-                                Event::Headers {
+                                Event::Head {
                                     stream_id,
                                     boundary,
                                     ..
@@ -298,7 +298,7 @@ fn releases_before_notify() {
                         .ingest(&input[..read])
                         .expect("response input");
                     while let Some(event) = peer.client.ingress().poll_event() {
-                        if matches!(event, Event::Headers {
+                        if matches!(event, Event::Head {
                             stream_id, boundary: Boundary::More, ..
                         } if stream_id == stream)
                         {

@@ -7,6 +7,7 @@ use std::{
 };
 
 use dope_test::harness::server::Pair;
+use sark_fiber::server::Serve as _;
 use sark_http::payload::response::status::Code;
 
 pub mod input;
@@ -143,7 +144,14 @@ fn main() -> io::Result<ExitCode> {
     let plan = listener::plan(pair.addr());
     match pair.run(
         |context, bound| {
-            listener::serve::<Smoke, _>(plan.with_bound(bound), context, 0).map(|_| ())
+            let (result, output) = Smoke::serve_observed(
+                plan.with_bound(bound),
+                context,
+                (),
+                sark_fiber::Config::new(0),
+                worker::Output::default(),
+            );
+            worker::finish_run(result, output).map(|_| ())
         },
         |bind| exercise(bind, &config),
     ) {

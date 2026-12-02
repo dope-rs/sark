@@ -1,6 +1,9 @@
 use std::{cell::Cell, num::NonZero};
 
-use o3::buffer::{resident::bound, write::{Sink, consume}};
+use o3::buffer::{
+    resident::bound,
+    write::{Sink, consume},
+};
 use sark_http::{
     field,
     payload::{
@@ -28,14 +31,20 @@ pub struct Request {
 pub struct Reply<'req, 'd>(Request<'d, &'req [u8]>);
 
 #[sark_fiber::handler]
-pub fn plain(request: Request) -> Reply<'req, 'd> { Reply(request) }
+pub fn plain(request: Request) -> Reply<'req, 'd> {
+    Reply(request)
+}
 
 #[sark_fiber::handler]
-pub fn optional(request: Request) -> Reply<'req, 'd> { Reply(request) }
+pub fn optional(request: Request) -> Reply<'req, 'd> {
+    Reply(request)
+}
 
 #[sark_fiber::handler]
 #[gzip(required)]
-pub fn required(request: Request) -> Reply<'req, 'd> { Reply(request) }
+pub fn required(request: Request) -> Reply<'req, 'd> {
+    Reply(request)
+}
 
 struct Fields<'a> {
     calls: &'a Cell<usize>,
@@ -43,7 +52,10 @@ struct Fields<'a> {
 }
 
 impl field::Source<headers::Application> for Fields<'_> {
-    fn emit<'field>(&'field self, sink: &mut impl field::Sink<'field, headers::Application>) {
+    fn emit<'field, Out: field::Sink<'field, headers::Application>>(
+        &'field self,
+        sink: Out,
+    ) -> Result<Out, Out::Error> {
         let call = self.calls.replace(self.calls.get() + 1);
         let (name, value) = match (self.encoding, call) {
             (1, _) | (2, 0) => (
@@ -63,7 +75,7 @@ impl field::Source<headers::Application> for Fields<'_> {
                 },
             ),
         };
-        sink.entry(headers::Entry::new(name, value));
+        sink.entry(headers::Entry::new(name, value))
     }
 }
 
@@ -80,11 +92,15 @@ impl Encode for Counted<'_> {
 }
 
 impl exact::Body for Counted<'_> {
-    fn encoded_len(&self) -> usize { self.bytes.len() }
+    fn encoded_len(&self) -> usize {
+        self.bytes.len()
+    }
 }
 
 impl bounded::Body for Counted<'_> {
-    fn max_len(&self) -> usize { self.bytes.len().saturating_mul(2).max(1) }
+    fn max_len(&self) -> usize {
+        self.bytes.len().saturating_mul(2).max(1)
+    }
 }
 
 struct Overflow<'a>(&'a Cell<usize>);
@@ -99,7 +115,10 @@ impl Encode for Overflow<'_> {
 impl exact::TryBody for Overflow<'_> {
     fn try_len(&self) -> Result<usize, exact::Overflow> {
         self.0.set(self.0.get() + 1);
-        Err(exact::Overflow { current: usize::MAX, added: NonZero::<usize>::MIN })
+        Err(exact::Overflow {
+            current: usize::MAX,
+            added: NonZero::<usize>::MIN,
+        })
     }
 }
 
@@ -110,14 +129,15 @@ impl bounded::Body for Overflow<'_> {
     }
 }
 
-impl<'req, 'd, D> dispatch::Response<'req, 'd, D> for Reply<'req, 'd> {
+impl<'req, 'd, D, Ranges: Copy + 'd> dispatch::Response<'req, 'd, D, Ranges> for Reply<'req, 'd> {
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
     type Bound = bound::Unbounded;
     const BODY: sark_http::payload::Kind = sark_http::payload::Kind::Inline;
 
-    fn consume<W: dispatch::Transaction<'req, 'd, Stream = Self::Stream>>(
-        self, writer: W,
+    fn consume<W: dispatch::Transaction<'req, 'd, Self::Stream, Ranges>>(
+        self,
+        writer: W,
     ) -> W::Done {
         let request = self.0;
         let status = match request.status {
@@ -129,17 +149,34 @@ impl<'req, 'd, D> dispatch::Response<'req, 'd, D> for Reply<'req, 'd> {
         };
         let emitted = Cell::new(0);
         let calls = Cell::new(0);
-        let fields = Fields { calls: &emitted, encoding: request.encoding };
+        let fields = Fields {
+            calls: &emitted,
+            encoding: request.encoding,
+        };
         let bytes = vec![b'x'; request.len];
         let done = match request.shape {
-            0 => writer.fixed(status, fields, bytes),
-            1 => writer.statics(status, fields, fixed::Body::new(&[b'x'; 512])),
-            2 => writer.encoded::<true>(status, fields, Counted { bytes: &bytes, calls: &calls }),
-            3 => writer.encoded::<false>(status, fields, Counted { bytes: &bytes, calls: &calls }),
-            4 => writer.encoded::<true>(status, fields, Overflow(&calls)),
-            5 => writer.encoded::<false>(status, fields, Overflow(&calls)),
-            6 => writer.fixed(status, fields, bytes.as_slice()),
-            _ => return writer.fixed(Code::BAD_REQUEST, (), fixed::Body::new(&[])),
+            0 => writer.fixed::<Code, _, _>(status, fields, bytes),
+            1 => writer.statics::<Code, _>(status, fields, fixed::Body::new(&[b'x'; 512])),
+            2 => writer.encoded::<true, Code>(
+                status,
+                fields,
+                Counted {
+                    bytes: &bytes,
+                    calls: &calls,
+                },
+            ),
+            3 => writer.encoded::<false, Code>(
+                status,
+                fields,
+                Counted {
+                    bytes: &bytes,
+                    calls: &calls,
+                },
+            ),
+            4 => writer.encoded::<true, Code>(status, fields, Overflow(&calls)),
+            5 => writer.encoded::<false, Code>(status, fields, Overflow(&calls)),
+            6 => writer.fixed::<Code, _, _>(status, fields, bytes.as_slice()),
+            _ => return writer.fixed::<Code, _, _>(Code::BAD_REQUEST, (), fixed::Body::new(&[])),
         };
         assert_eq!(calls.get(), request.calls, "body encoding and size calls");
         assert_eq!(emitted.get(), request.fields, "actual field emissions");
@@ -156,9 +193,10 @@ impl<'d, ID: dope::core::driver::route::Identity>
     sark_core::life::Observer<dope::manifold::network::listener::conn::Id<'d, ID>, u64>
     for Observer<'_>
 {
-    fn observe(&mut self, event: sark_core::life::Event<
-        dope::manifold::network::listener::conn::Id<'d, ID>, u64,
-    >) {
+    fn observe(
+        &mut self,
+        event: sark_core::life::Event<dope::manifold::network::listener::conn::Id<'d, ID>, u64>,
+    ) {
         sark_core::life::Observer::observe(&mut self.0, event);
     }
 

@@ -1,17 +1,16 @@
 use std::{cell, convert::Infallible, fmt, net::SocketAddr, num::NonZero, rc};
 
-use dope::core::driver::storage;
+use dope::{
+    core::driver::{route, storage},
+    manifold::network::datagram::send,
+};
 use dope_quic::{
     conn::{
         id,
         life::options::{Options, builder},
     },
+    errors::{self, detail::Diagnostic},
     proto::param,
-    runtime::mux::handler::{
-        hook::{set, wire::packet},
-        net,
-    },
-    stream::Retain,
     wire::stream::Id,
 };
 use o3::buffer::hold;
@@ -22,7 +21,7 @@ use sark_core::{
 };
 use sark_h3::{
     conn::options,
-    manifold::server::{self, deadline, failure, rotation},
+    manifold::server::{self, failure},
 };
 use sark_http::owner::{Change, cause};
 
@@ -47,12 +46,23 @@ impl storage::Plan for StoragePlan {
 
 impl storage::Claimless for StoragePlan {}
 
-impl storage::Direct for StoragePlan {
-    fn build<'p, 'd>(self) -> Self::Output<'p, 'd>
+impl storage::Create for StoragePlan {
+    type Error = Infallible;
+
+    fn try_build<'p, 'd>(
+        self,
+        _: storage::Context<'_, 'd>,
+    ) -> Result<Self::Output<'p, 'd>, Self::Error>
     where
         Self: 'd,
         'd: 'p,
     {
+        Ok(self.build())
+    }
+}
+
+impl StoragePlan {
+    pub(crate) fn build<'d>(self) -> State<'d> {
         State {
             admitted: cell::Cell::new(0),
             waiters: cell::Cell::new(Vec::with_capacity(FAIR_REQUESTS)),
@@ -131,8 +141,12 @@ impl<E, T, D> endpoint::Mode<E, T> for StreamObserver<'_, D> {
 }
 
 impl<D> failure::Packet for StreamObserver<'_, D> {
-    fn packet(&mut self, from: SocketAddr, len: usize, error: packet::Failure<'_>) {
-        self.probe.packet(from, len, error);
+    fn diagnostic(&mut self, from: SocketAddr, len: usize, error: &Diagnostic) {
+        failure::Packet::diagnostic(&mut self.probe, from, len, error);
+    }
+
+    fn receive(&mut self, from: SocketAddr, len: usize, error: errors::Receive) {
+        failure::Packet::receive(&mut self.probe, from, len, error);
     }
 }
 
@@ -144,28 +158,7 @@ impl<I: Copy, D: Fn(&dyn fmt::Debug), const ID: u8> failure::Sink<id::Handle<I, 
     }
 }
 
-impl<'d, D: Fn(&dyn fmt::Debug), const ID: u8> server::Mode<'d, ID> for StreamObserver<'_, D> {
-    type Events<R, L, E, Q, B>
-        = set::Set<
-        set::On,
-        set::Off,
-        set::On,
-        set::Off,
-        set::Off,
-        set::On,
-        set::Off,
-        Q,
-        set::Off,
-        set::Off,
-        set::On,
-    >
-    where
-        R: server::Application<'d, ID>,
-        L: rotation::Policy<'d>,
-        E: deadline::Policy<'d>,
-        B: Retain<'d>,
-        Q: packet::Mode<'d, server::Handler<'d, R, Self, L, E, Q>, ID, B, id::Driver<'d>>;
-}
+impl<'d, D: Fn(&dyn fmt::Debug), const ID: u8> server::Mode<'d, ID> for StreamObserver<'_, D> {}
 
 pub fn qpack_pressure<D>(probe: Probe<'_, D>) -> life::mode::Observed<Probe<'_, D>> {
     {
@@ -185,7 +178,13 @@ pub fn qpack_pressure<D>(probe: Probe<'_, D>) -> life::mode::Observed<Probe<'_, 
 }
 
 impl<D> failure::Packet for Probe<'_, D> {
-    fn packet(&mut self, from: SocketAddr, len: usize, error: packet::Failure<'_>) {
+    fn diagnostic(&mut self, from: SocketAddr, len: usize, error: &Diagnostic) {
+        self.0.fail(Failure::Scenario(format!(
+            "E2E QUIC packet from {from}, {len} bytes: {error:?}",
+        )));
+    }
+
+    fn receive(&mut self, from: SocketAddr, len: usize, error: errors::Receive) {
         self.0.fail(Failure::Scenario(format!(
             "E2E QUIC packet from {from}, {len} bytes: {error:?}",
         )));
@@ -412,14 +411,16 @@ impl<'d, D: Fn(&dyn fmt::Debug)> life::Observer<id::Handle<id::Driver<'d>, LISTE
 }
 
 impl<'d, D>
-    endpoint::Observer<id::Domain<id::Driver<'d>, LISTENER>, net::Owner<id::Driver<'d>, LISTENER>>
-    for Probe<'_, D>
+    endpoint::Observer<
+        id::Domain<id::Driver<'d>, LISTENER>,
+        send::Owner<'d, route::KeyTag<LISTENER>>,
+    > for Probe<'_, D>
 {
     fn observe(
         &mut self,
         event: endpoint::Event<
             id::Domain<id::Driver<'d>, LISTENER>,
-            net::Owner<id::Driver<'d>, LISTENER>,
+            send::Owner<'d, route::KeyTag<LISTENER>>,
         >,
     ) {
         use endpoint::Event;

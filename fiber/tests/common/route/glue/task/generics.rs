@@ -50,7 +50,6 @@ impl<'a, 'b, C> Source<2> for (C, task::State<'a, 'b>) {
 #[sark::handler]
 pub async fn r#reply<C, const N: usize>(state: &State<C, N>) -> Exact<(), C::Body>
 where
-    'd: 'req,
     C: Source<N>,
 {
     let body = state.source.body();
@@ -66,7 +65,9 @@ pub struct Scoped<'config, 'driver, C, const N: usize> {
 }
 
 #[sark::handler]
-pub async fn scoped<'config, C, const N: usize>(state: &Scoped<'config, '_, C, N>) -> Exact<(), C::Body>
+pub async fn scoped<'config, C, const N: usize>(
+    state: &Scoped<'config, '_, C, N>,
+) -> Exact<(), C::Body>
 where
     C: Source<N>,
 {

@@ -60,6 +60,11 @@ pub(super) fn build(
     symbols.reserve().visit_item_struct(&st);
     let marker = symbols.ident("__sark_mode");
     let [bytes_param, body_param] = symbols.idents(["__SarkBytes", "__SarkBody"]);
+    let source_param = symbols.ident("__SarkSource");
+    let value_param = symbols.ident("__SarkValue");
+    let ranges_param = symbols.ident("__SarkRanges");
+    let inline_param = symbols.ident("__SarkInline");
+    let value_loan = symbols.lifetime("__value");
     let v_req = symbols.local("req");
     let v_body = symbols.local("__sark_request_body");
     let mut view_fields = Vec::new();
@@ -123,6 +128,11 @@ pub(super) fn build(
         &symbols,
         &mut view_fields,
     )?;
+    let borrow_head = wire.then(|| {
+        quote! {
+            let #v_req = &#v_req.borrow();
+        }
+    });
     let (raw_fields, own_head) = if kinds.is_empty() {
         (quote!(()), quote!(()))
     } else {
@@ -241,8 +251,7 @@ pub(super) fn build(
         )
     } else {
         imports.push(slot.clone());
-        let (decl, def, get, spans, set, encoding) =
-            headplan.slots(paths, &vis, &slot, &identity);
+        let (decl, def, get, spans, set, encoding) = headplan.slots(paths, &vis, &slot, &identity);
         let prefix = prefixes::build(paths, &headplan, &slot)?;
         let methods = scan::build(paths, &get, &spans, &set);
         (
@@ -263,6 +272,7 @@ pub(super) fn build(
         )
     } else {
         let qwire = symbols.ident("__WIRE");
+        let qsource = symbols.ident("__Source");
         let v_name = local("name");
         let parse = if ordered {
             use query::try_ordered;
@@ -276,9 +286,9 @@ pub(super) fn build(
                 impl #ns_core::route::field::query::Fields<#name<'static>> for #raw_head {
                     type Input<L, V> = L;
 
-                    fn parse_input<const MAX: ::core::primitive::usize>(
+                    fn parse_input<#qsource: #ns_http::o3::buffer::raw::Source>(
                         #v_heads: &mut Self,
-                        input: &#ns_http::h1::head::line::Owned<MAX>,
+                        input: &#ns_http::h1::head::line::Request<#qsource>,
                     ) -> ::core::result::Result<(), #error> {
                         <Self as #ns_core::route::field::query::Fields<#name<'static>>>::parse_line(
                             #v_heads,
@@ -319,8 +329,8 @@ pub(super) fn build(
     let storage = body.storage(paths, named, &vis, &body_param);
     let empty = named.named.is_empty().then(|| {
         quote! {
-            fn empty_task<'d>() -> ::core::option::Option<Self::Ready<'d>> {
-                if ::core::mem::needs_drop::<Self::Ready<'d>>()
+            fn empty_task() -> ::core::option::Option<Self::Ready> {
+                if ::core::mem::needs_drop::<Self::Ready>()
                 {
                     return ::core::option::Option::None;
                 }
@@ -367,7 +377,16 @@ pub(super) fn build(
         >
     });
     own_init.push(quote!(#marker: ::core::marker::PhantomData));
-    let (in_err, read_body) = body.project(paths, path_err, &v_body, &mut view_fields);
+    let (in_err, read_body, project_params, project_input, project_bounds) = body.project(
+        paths,
+        path_err,
+        &v_body,
+        &body_param,
+        &value_param,
+        &ranges_param,
+        &value_loan,
+        &mut view_fields,
+    );
     let (body_ty, source) = body.task(paths);
 
     let (raw_ty, own_path) = if captures.is_empty() {
@@ -401,20 +420,25 @@ pub(super) fn build(
         head: &owned,
         fields: &own_init,
     };
-    let (own, reject) = match task.build(paths, source) {
-        Some(task::Output { own, reject }) => (
+    let (own, reject) = match task.build(paths, source, &inline_param, &ranges_param) {
+        Some(task::Output { own, reject, ready }) => (
             quote! {
-                impl #ns_core::route::Own for #name<'static> {
-                    type Ready<'d> = #name<'d>;
-                    type Input<'d> = #ns_core::manifold::task::request::Input<'d, Self>;
+                impl<'d, #inline_param: Copy + 'd, #ranges_param: Copy + 'd>
+                    #ns_core::route::Own<'d, #inline_param, #ranges_param> for #name<'static>
+                {
+                    type Ready = #ready;
+                    type Input = #ns_core::manifold::task::request::Input<'d, Self, #inline_param, #ranges_param>;
 
-                    fn buffered<'d>(
+                    fn buffered(
                         head: <Self::Head as #ns_core::request::raw::Projection<Self>>::Data<
                             #ns_http::o3::buffer::storage::Shared
                         >,
                         id: #ns_http::request::Id<'d>,
-                        body: #ns_core::body::Body<'d, Self::Codec<'d>>,
-                    ) -> Self::Input<'d> {
+                        body: #ns_core::body::Body<
+                            'd, <Self::Codec as #ns_core::body::Codec<'d>>::Buffer, #inline_param, #ranges_param, #ns_core::body::admit::Buffered,
+                            <<Self::Codec as #ns_core::body::Codec<'d>>::Buffer as #ns_core::body::Buffer<'d>>::Parts,
+                        >,
+                    ) -> Self::Input {
                         #ns_core::manifold::task::request::Input::Buffered { head, id, body }
                     }
 
@@ -422,10 +446,11 @@ pub(super) fn build(
                     #own
                 }
 
-                impl<'d> ::core::convert::From<#name<'d>>
-                    for #ns_core::manifold::task::request::Input<'d, #name<'static>>
+                impl<'d, #inline_param: Copy + 'd, #ranges_param: Copy + 'd>
+                    ::core::convert::From<#ready>
+                    for #ns_core::manifold::task::request::Input<'d, #name<'static>, #inline_param, #ranges_param>
                 {
-                    fn from(request: #name<'d>) -> Self {
+                    fn from(request: #ready) -> Self {
                         Self::Ready { request }
                     }
                 }
@@ -467,14 +492,19 @@ pub(super) fn build(
             type RawParams = #raw_ty;
             type Body = #body_ty;
             type Frame = #frame;
+            type View<'req, 'd, #source_param: #ns_http::request::Source + 'req, #body_param> =
+                #name<'d, #view_args> where 'd: 'req;
 
             const AUTHORITY: ::core::primitive::bool = #has_peer;
         }
         #proof
-        impl #ns_core::route::Project for #name<'static> {
+        impl<'d, #project_params #ranges_param: Copy + 'd>
+            #ns_core::route::Project<'d, #project_input, #ranges_param> for #name<'static>
+        where #project_bounds
+        {
             type Error<'req> = #in_err;
             fn reject<'req>(
-                #v_err: <Self as #ns_core::route::Project>::Error<'req>,
+                #v_err: <Self as #ns_core::route::Project<'d, #project_input, #ranges_param>>::Error<'req>,
             ) -> #ns_core::route::Reject {
                 match #v_err {
                     #ns_core::route::Input::Params(#v_err) => #p_reject,
@@ -482,12 +512,16 @@ pub(super) fn build(
                     #ns_core::route::Input::Retain(#v_err) => match #v_err {},
                 }
             }
-            type View<'req, 'd> = #name<'d, #view_args> where 'd: 'req;
-
-            fn try_view<'req, 'head: 'req, 'body: 'req, 'd: 'body>(
-                #v_req: &'req <Self::Head as #ns_core::request::raw::Projection<Self>>::Data<&'head [::core::primitive::u8]>,
-                #v_body: <Self::Body as #ns_core::body::Policy>::Ready<'body, 'd>,
-            ) -> ::core::result::Result<Self::View<'req, 'd>, <Self as #ns_core::route::Project>::Error<'body>> {
+            fn try_view<'req, 'body: 'req, #source_param: #ns_http::request::Source + 'req>(
+                #v_req: &'req <Self::Head as #ns_core::request::raw::Projection<Self>>::Data<#source_param>,
+                #v_body: #project_input,
+            ) -> ::core::result::Result<
+                Self::View<'req, 'd, #source_param, #project_input>,
+                <Self as #ns_core::route::Project<'d, #project_input, #ranges_param>>::Error<'body>,
+            >
+            where 'd: 'body, #project_input: 'body,
+            {
+                #borrow_head
                 #ref_p
                 #read_headers
                 #ref_peer

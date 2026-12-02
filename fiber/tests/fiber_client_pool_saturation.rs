@@ -18,7 +18,6 @@ use dope::core::{
     Backend, Errno,
     dope_sys::io::poll::{self, Poll as _},
 };
-use dope_fiber::BlockOn as _;
 use dope_test::{
     fibers,
     harness::{
@@ -124,7 +123,7 @@ fn saturates_each_lane() {
                                 "all client lanes must become active"
                             );
                             app.app
-                                .block_on(fibers::Yield::new())
+                                .drive(fibers::Yield::new())
                                 .expect("lane readiness driver");
                         }
 
@@ -132,7 +131,7 @@ fn saturates_each_lane() {
                         for _ in 0..SATURATION_WAVES {
                             let streams = app
                                 .app
-                                .block_on(fibers::TEST.poll_once(
+                                .drive(fibers::TEST.poll_once(
                                     dope_fiber::fiber!('_ => async move {
                                         let mut streams = Vec::with_capacity(batch);
                                         for _ in 0..batch {
@@ -150,7 +149,7 @@ fn saturates_each_lane() {
                                             "saturated response lane must keep overflow pending"
                                         );
                                         // Distinguish capacity waiting from exhausted poll work.
-                                        dope_fiber::abi::Ready::new(streams).await
+                                        dope::core::executor::task::Ready::new(streams).await
                                     }),
                                 ))
                                 .expect("saturation admission driver")
@@ -165,7 +164,7 @@ fn saturates_each_lane() {
 
                         let mut tail = app
                             .app
-                            .block_on(fibers::TEST.poll_once(client.stream_get(SATURATION_PATH)))
+                            .drive(fibers::TEST.poll_once(client.stream_get(SATURATION_PATH)))
                             .expect("tail admission driver")
                             .expect("released response lane must admit immediately")
                             .expect("tail response stream");

@@ -24,10 +24,10 @@ impl From<Infallible> for Failure {
     }
 }
 
-fn finish<'report, R, Q, X: std::fmt::Debug>(
+fn finish<R, Q, X: std::fmt::Debug>(
     result: Result<
-        lending::Result<'report, Failure, R, X>,
-        domain::Error<'_, Infallible, lending::Result<'report, Failure, R, X>, Q>,
+        lending::Result<Failure, R, X>,
+        domain::Error<Infallible, lending::Result<Failure, R, X>, Q>,
     >,
     terminal: fn(&dyn std::fmt::Debug) -> !,
 ) -> R {

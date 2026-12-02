@@ -169,7 +169,7 @@ fn skip_shapes_headers() {
         inflate::Gzip::default()
             .decode(std::iter::once(body), spare)
             .expect("valid gzip body");
-        assert_eq!(decoded.as_slice(), b"ok");
+        assert_eq!(decoded.as_ref(), b"ok");
 
         let no_srv = String::from_utf8(bind.try_get("/no-server").expect("no-server response"))
             .expect("utf8");

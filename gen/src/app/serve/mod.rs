@@ -68,7 +68,6 @@ pub(in crate::app::serve) struct Execution<'a, 'spec> {
     identity: syn::Ident,
     fiber: syn::Ident,
 
-    producer_bounds: Vec<proc_macro2::TokenStream>,
     slab_bounds: Vec<proc_macro2::TokenStream>,
 }
 
@@ -76,32 +75,25 @@ impl<'a, 'spec> Execution<'a, 'spec> {
     fn new(paths: &Paths, plan: &'a ProtocolPlan<'spec>) -> Self {
         let spec = plan.spec;
         let l_env = spec.state_generics.lifetime("env");
-        let state_ty = spec.state.ty();
-        let ns_core = &paths.core;
         let ns_fiber = &paths.fiber;
         let mut tasks = Vec::new();
         let mut fibers = Vec::new();
-        let mut producer_bounds = Vec::new();
         let mut slab_bounds = Vec::new();
         let owner = &spec.name;
         for route in &plan.entries {
             let task = match &route.mode {
                 Mode::Fiber { task: spec, fiber } => {
                     let task = Task::new(route, spec);
-                    slab_bounds.push(task.fiber_bound(paths, fiber, state_ty));
                     let future = &fiber.future;
-                    let maker = &fiber.maker;
-                    let schema = task.route.entry.schema(paths, state_ty, &l_env);
-                    producer_bounds.push(quote::quote! {
-                        #future: #l_env,
-                        #maker: ::core::marker::Copy
-                            + #l_env
-                            + ::core::ops::FnOnce((
-                                <#schema as #ns_core::route::Own>::Input<'d>,
-                                &#l_env #state_ty,
-                                #ns_fiber::driver::schedule::clock::timer::Timer<'d>,
-                            )) -> #future,
+                    slab_bounds.push(quote::quote! {
+                        #future: #ns_fiber::dope::core::executor::task::Fiber<'d> + #l_env,
                     });
+                    if let Some(inline) = &route.entry.inline {
+                        let bound = &inline.bound;
+                        slab_bounds.push(quote::quote!(
+                            #bound: #ns_fiber::o3::buffer::resident::bound::Bound + 'static,
+                        ));
+                    }
                     fibers.push((task, fiber));
                     task
                 }
@@ -115,7 +107,6 @@ impl<'a, 'spec> Execution<'a, 'spec> {
             fibers,
             identity: quote::format_ident!("__{}Task", owner),
             fiber: quote::format_ident!("__{}Fiber", owner),
-            producer_bounds,
             slab_bounds,
         }
     }
@@ -126,6 +117,16 @@ impl<'a, 'spec> Execution<'a, 'spec> {
 
     pub(in crate::app::serve) fn fibers(&self) -> &[(Task<'a, 'spec>, &'a Fiber<'spec>)] {
         &self.fibers
+    }
+
+    pub(in crate::app::serve) fn queued(&self) -> impl Iterator<Item = Task<'a, 'spec>> + Clone {
+        self.tasks.iter().copied().filter(|task| task.is_queued())
+    }
+
+    pub(in crate::app::serve) fn queued_quota(&self, task: Task<'_, '_>) -> Option<usize> {
+        self.queued()
+            .filter(|task| task.capacity().is_some())
+            .position(|candidate| candidate.slot() == task.slot())
     }
 
     pub(in crate::app::serve) fn stream_bounds(
@@ -147,7 +148,7 @@ impl<'a, 'spec> Execution<'a, 'spec> {
                 let route = task.route();
                 let bound = quote::quote! {
                     <#route as #core::manifold::Route<#state>>::Stream<'d>:
-                        #fiber::dope_fiber::abi::Stream<'d, Item = #item>,
+                        #fiber::dope::core::executor::task::Stream<'d, Item = #item>,
                     #item: ::core::convert::TryInto<
                         #http::payload::response::dispatch::chunk::Chunk<'d>,
                         Error: ::core::fmt::Debug,
@@ -156,6 +157,82 @@ impl<'a, 'spec> Execution<'a, 'spec> {
                 (item, bound)
             })
             .unzip()
+    }
+
+    pub(in crate::app::serve) fn task_bounds(
+        &self,
+        paths: &Paths,
+        spec: &spec::Spec,
+        inline_type: &proc_macro2::TokenStream,
+        ranges: &proc_macro2::TokenStream,
+        ready: bool,
+    ) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+        use quote::quote;
+        let core = &paths.core;
+        let fiber = &paths.fiber;
+        let state = spec.state.ty();
+        let env = spec.state_generics.lifetime("env");
+        let mut routes = proc_macro2::TokenStream::new();
+        let mut producers = proc_macro2::TokenStream::new();
+        let input = if ready { quote!(Ready) } else { quote!(Input) };
+        for (task, execution) in &self.fibers {
+            let route = task.route();
+            let future = &execution.future;
+            let maker = &execution.maker;
+            if let Some(inline) = &task.route.entry.inline {
+                let http = &paths.http;
+                let request = &inline.request;
+                let output = &inline.output;
+                let bound = &inline.bound;
+                let output = if ready {
+                    quote!(#output)
+                } else {
+                    let reject = inline.reject(paths);
+                    quote!(::core::result::Result<#output, #reject>)
+                };
+                producers.extend(quote! {
+                    #request: #core::route::Own<'d, #inline_type, #ranges>,
+                    #output: #http::payload::response::dispatch::Response<'d, 'd, #route, #ranges,
+                        Kind = #http::payload::response::dispatch::Sync,
+                        Stream = #http::payload::response::dispatch::Never, Bound = #bound>,
+                    #future: #fiber::dope::core::executor::task::Fiber<'d,
+                        Output = #output>,
+                    #maker: ::core::marker::Copy + #env + ::core::ops::FnOnce((
+                        <#request as #core::route::Own<'d, #inline_type, #ranges>>::#input,
+                        &#env #state,
+                        #fiber::dope::core::driver::schedule::clock::timer::Timer<'d>,
+                    )) -> #future,
+                });
+                continue;
+            }
+            let actual =
+                quote!(#fiber::manifold::runtime::TaskRoute<'d, #state, #inline_type, #ranges>);
+            routes.extend(quote!(#route: #actual,));
+            let output = if ready {
+                quote!(<#route as #actual>::Output)
+            } else {
+                quote!(::core::result::Result<<#route as #actual>::Output, <#route as #actual>::Reject>)
+            };
+            producers.extend(quote! {
+                #future: #fiber::dope::core::executor::task::Fiber<'d,
+                    Output = #output>,
+                #maker: ::core::marker::Copy + #env + ::core::ops::FnOnce((
+                    <<#route as #core::manifold::Route<#state>>::Request
+                        as #core::route::Own<'d, #inline_type, #ranges>>::#input,
+                    &#env #state,
+                    #fiber::dope::core::driver::schedule::clock::timer::Timer<'d>,
+                )) -> #future,
+            });
+        }
+        (routes, producers)
+    }
+
+    pub(in crate::app::serve) fn outputs(
+        &self,
+    ) -> impl Iterator<Item = &'spec spec::Inline> + Clone {
+        self.fibers
+            .iter()
+            .filter_map(|(task, _)| task.route.entry.inline.as_ref())
     }
 
     pub(in crate::app::serve) fn producers(
@@ -275,7 +352,8 @@ pub(super) fn build(
     paths: &Paths,
     spec: &spec::Spec,
     h1: crate::runtime::H1,
-) -> proc_macro2::TokenStream {
+    entry: Option<&inputs::Serving>,
+) -> syn::Result<proc_macro2::TokenStream> {
     let plan = ProtocolPlan::new(spec);
     let exec = Execution::new(paths, &plan);
     let h1 = match &h1 {
@@ -284,5 +362,23 @@ pub(super) fn build(
         }
         crate::runtime::H1::Missing => None,
     };
-    handle::build(paths, &plan, &exec, h1.as_ref())
+    let definitions = spec
+        .route_specs
+        .iter()
+        .filter_map(|entry| entry.inline.as_ref())
+        .map(|inline| {
+            inline.definition(
+                paths,
+                match &h1 {
+                    Some(plan) => crate::runtime::H1::Available(plan.cleartext.cloned()),
+                    None => crate::runtime::H1::Missing,
+                },
+            )
+        });
+    let (body, run) = handle::build(paths, &plan, &exec, h1.as_ref(), entry)?;
+    Ok(if entry.is_some() {
+        quote::quote!({ #(#definitions)* #body #run })
+    } else {
+        quote::quote!(#(#definitions)* #body)
+    })
 }

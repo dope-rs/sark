@@ -22,17 +22,20 @@ use common::{
     server::{self, Plan},
     stacks, support,
 };
+use dope::core::executor::task::storage::scope::Brand;
 use dope::{
-    core::{driver::life::{creation, domain as generation}, io::socket::Listener},
+    core::io::socket::Listener,
+    core::{
+        executor::{self, Build as _, session},
+        topology::lending,
+    },
     manifold::app::receive::limits::Budget,
-    manifold::network::wire::{self, domain},
-    core::{executor::{self, Build as _, session}, topology::lending}, runtime::{random::HashState},
+    manifold::network::wire,
     manifold::{network::listener as native, timing::interval::Interval},
+    runtime::random::HashState,
 };
-use dope_fiber::task::storage::scope::Brand;
 use dope_test::{
     fibers,
-    scope::Run,
     harness::{
         observe::VecCellExt as _,
         peer::{self, Peer, Stream},
@@ -41,13 +44,17 @@ use dope_test::{
 };
 use dope_tls::tls::endpoint;
 use o3::buffer::hold::limits::Bound;
-use sark_fiber::server::Serve as _;
 use sark_fiber::Config;
+use sark_fiber::server::Serve as _;
 
 fn serve(
     end: bool,
     client: impl FnOnce(&mut &Stream<'_>) -> Result<(), peer::Error> + Send,
-) -> (Snapshot, Option<sark_core::life::audit::Snapshot>, Vec<stacks::Step>) {
+) -> (
+    Snapshot,
+    Option<sark_core::life::audit::Snapshot>,
+    Vec<stacks::Step>,
+) {
     let listener = Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
     let address = listener.local_addr();
     let plan = Plan::new(address, Duration::from_secs(10))
@@ -61,61 +68,80 @@ fn serve(
         finish_output_on_input: end,
         hold_output_on_finish: false,
     };
-    let mut done = session::Completion::new();
     let events = Cell::new(Vec::new());
     let audit = Cell::new(None);
-    let mut attempt = creation::Attempt::new();
-    let generation = match ().try_build(&mut attempt, layout) {
+    let generation = match ().try_build(layout) {
         Ok(generation) => generation,
         Err(cause) => Err(cause.kind()).expect("driver creation"),
     };
-    let mut teardown = generation::Teardown::default();
-    let result = executor::enter(
-        generation, &mut teardown, (),
-        Run::new(|_, mut session| Brand::with(|brand| {
-            let (install, deadline) = plan.into_install(domain::Local::new(wire::Identity));
-            let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
-            let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
-            let binding = prepared.binding(session.driver().driver_ref());
-            let router = ConnectDispatch::try_with_observer::<wire::Identity, _, _, _, _>(
-                brand, &state,
-                Config::new(server::MAX_CONNECTIONS).with_budget(Budget::new(Bound::new(4096), 0)),
-                stacks::Probe(&events, &audit, |cause: &dyn std::fmt::Debug| {
-                    state.counters.diagnostics.push(format!("{cause:?}"));
-                }),
-                binding, deadline, &clock,
-            ).expect("duplex app");
-            let watch = native::Watch::new();
-            let listener = prepared.build(router, &watch, &mut session.driver()).expect("listener build");
-            let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
-            let root = sark_h1::server::run::Root::new(listener, &clock, date);
-            session.with_quiesce(&mut done, root, Duration::from_secs(5), |mut app| {
-                                    Peer::at(address)
-                                        .with(client, |peer| {
-                                            assert_eq!(
-                                                fibers::TEST
-                                                    .try_wait(
-                                                        &mut app,
-                                                        &stacks::Count {
-                                                            events: &events,
-                                                            step: stacks::Step::Closed,
-                                                        },
-                                                        1,
-                                                    )
-                                                    .expect("closed session"),
-                                                fibers::Wait::Reached
-                                            );
-                                            peer.finish()
-                                                .expect("peer finish")
-                                                .expect("CONNECT peer");
-                                        })
-                                        .expect("peer");
-            }).expect("runtime");
-            assert!(watch.error().is_none(), "listener accept");
-        })),
+    let result = generation.run(
+        (),
+        (),
+        |(), _, session| {
+            Brand::with(|brand| {
+                let (install, deadline) = plan.into_install(wire::Identity);
+                let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
+                let prepared = install
+                    .prepare(hash, &mut session.driver())
+                    .expect("listener preparation");
+                let binding = prepared.binding(session.driver().driver_ref());
+                let router = ConnectDispatch::try_new::<wire::Identity, _, _, _, _>(
+                    brand,
+                    &state,
+                    Config::new(server::MAX_CONNECTIONS)
+                        .with_budget(Budget::new(Bound::new(4096), 0)),
+                    sark_core::life::mode::Observed::new(stacks::Probe(
+                        &events,
+                        &audit,
+                        |cause: &dyn std::fmt::Debug| {
+                            state.counters.diagnostics.push(format!("{cause:?}"));
+                        },
+                    )),
+                    binding,
+                    deadline,
+                    &clock,
+                )
+                .expect("duplex app");
+                let watch = native::Watch::new();
+                let listener = prepared
+                    .build(router, &watch, &mut session.driver())
+                    .expect("listener build");
+                let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(
+                    &mut session.driver(),
+                )
+                .expect("Date interval");
+                let root = sark_h1::server::run::Root::new(listener, &clock, date);
+                session
+                    .with_quiesce(root, Duration::from_secs(5), |app| {
+                        Peer::at(address)
+                            .with(client, |peer| {
+                                assert_eq!(
+                                    fibers::TEST
+                                        .try_wait(
+                                            app,
+                                            &stacks::Count {
+                                                events: &events,
+                                                step: stacks::Step::Closed,
+                                            },
+                                            1,
+                                        )
+                                        .expect("closed session"),
+                                    fibers::Wait::Reached
+                                );
+                                peer.finish().expect("peer finish").expect("CONNECT peer");
+                            })
+                            .expect("peer");
+                    })
+                    .expect("runtime");
+                assert!(watch.error().is_none(), "listener accept");
+            })
+        },
         &mut reports,
     );
-    result.as_ref().map_err(|error| error.cause()).expect("server");
+    result
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("server");
     assert!(
         reports.events().expect("reclaimed resources").is_empty(),
         "retirement: {reports:?}"
@@ -126,14 +152,23 @@ fn serve(
 #[test]
 fn drain_writes_completed_response() {
     let (_, staged, _) = serve(false, |socket| {
-        socket.write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\nGET /no-date HTTP/1.1\r\nHost: x\r\n\r\n")?;
+        socket.write_all(
+            b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\nGET /no-date HTTP/1.1\r\nHost: x\r\n\r\n",
+        )?;
         let mut received = Vec::new();
         socket.read_until(&mut received, b"\r\n\r\nok")?;
         assert!(received.starts_with(b"HTTP/1.1 200 OK\r\n"));
-        assert!(received.windows(21).any(|pair| pair == b"pongHTTP/1.1 200 OK\r\n"));
+        assert!(
+            received
+                .windows(21)
+                .any(|pair| pair == b"pongHTTP/1.1 200 OK\r\n")
+        );
         Ok(())
     });
-    assert_eq!(staged, Some(sark_core::life::audit::Snapshot::default().task_slots(1)));
+    assert_eq!(
+        staged,
+        Some(sark_core::life::audit::Snapshot::default().task_slots(1))
+    );
 }
 
 #[test]
@@ -151,7 +186,9 @@ fn connect_admission_keeps_ownership() {
             let mut received = Vec::new();
             socket.read_until(&mut received, b"\r\n\r\nearlyready")?;
             assert!(
-                received.starts_with(format!("{version} 200 Connection Established\r\n\r\n").as_bytes()),
+                received.starts_with(
+                    format!("{version} 200 Connection Established\r\n\r\n").as_bytes()
+                ),
                 "unexpected CONNECT response: {:?}",
                 String::from_utf8_lossy(&received),
             );
@@ -191,7 +228,13 @@ fn websocket_after_http_keeps_split_head_and_frame_order() {
         socket.read_until(&mut received, b"pong")?;
         socket.write_all(b"/w")?;
         socket.read_until(&mut received, b"\r\n\r\nwaited")?;
-        assert_eq!(received.windows(4).filter(|bytes| *bytes == b"pong").count(), 32);
+        assert_eq!(
+            received
+                .windows(4)
+                .filter(|bytes| *bytes == b"pong")
+                .count(),
+            32
+        );
         socket.write_all(&[&WEBSOCKET_OPENING[b"GET /w".len()..], WEBSOCKET_FRAMES].concat())?;
         received.clear();
         socket.read_to_end(&mut received)?;
@@ -200,7 +243,13 @@ fn websocket_after_http_keeps_split_head_and_frame_order() {
     });
     assert_eq!(seen.capability, 1);
     assert_eq!(seen.after_finish, 1);
-    assert_eq!(events.iter().filter(|step| **step == stacks::Step::Pending).count(), 1);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|step| **step == stacks::Step::Pending)
+            .count(),
+        1
+    );
     assert_eq!(seen.dropped, 1);
     assert!(seen.diagnostics.is_empty(), "{seen:?}");
     assert!(seen.websocket_failures.is_empty(), "{seen:?}");
@@ -317,17 +366,14 @@ fn tls_finish_after_switch() {
         harness
             .run(
                 |context, listener| {
-                    let mut reports = Plan::try_reports(&plan).expect("TLS duplex claims");
+                    let reports = Plan::try_reports(&plan).expect("TLS duplex claims");
                     let counters = Duplex::default();
                     let state = State {
                         counters: &counters,
                         finish_output_on_input: false,
                         hold_output_on_finish: false,
                     };
-                    let mut attempt = creation::Attempt::new();
-                    let mut teardown = generation::Teardown::default();
-                    let mut completion = session::Completion::new();
-                    let result = ConnectDispatch::serve_with(
+                                                    let (result, reports) = ConnectDispatch::serve_with_observed(
                         plan.with_bound(listener),
                         endpoint::Config::from(
                             support::tls().server().expect("TLS server config"),
@@ -336,10 +382,13 @@ fn tls_finish_after_switch() {
                         state,
                         Config::new(server::MAX_CONNECTIONS)
                             .with_budget(Budget::new(Bound::new(4096), 0)),
-                        &mut attempt, &mut teardown, &mut completion,
-                        &mut reports,
+                        reports,
                     );
-                    let result = result.expect("TLS duplex server");
+                    if let Err(sark_fiber::server::Error::Run(lending::Error::Build(
+                        sark_fiber::server::Build::Prepare(error),
+                    ))) = &result {
+                        Err::<(), _>(error).expect("TLS duplex server");
+                    }
                     server::completed(&result);
                     drop(result);
                     assert_eq!(counters.snapshot().input_finished, 1);
@@ -385,26 +434,27 @@ fn drain_stops_input() {
     harness
         .run(
             |context, listener| {
-                let mut reports = Plan::try_reports(&plan).expect("draining duplex claims");
+                let reports = Plan::try_reports(&plan).expect("draining duplex claims");
                 let counters = Duplex::default();
                 let state = State {
                     counters: &counters,
                     finish_output_on_input: false,
                     hold_output_on_finish: true,
                 };
-                let mut attempt = creation::Attempt::new();
-                let mut teardown = generation::Teardown::default();
-                let mut completion = executor::session::Completion::new();
-                let result = ConnectDispatch::serve(
+                let (result, reports) = ConnectDispatch::serve_observed(
                     plan.with_bound(listener),
                     context,
                     state,
                     Config::new(server::MAX_CONNECTIONS)
                         .with_budget(Budget::new(Bound::new(4096), 0)),
-                    &mut attempt, &mut teardown, &mut completion,
-                    &mut reports,
+                    reports,
                 );
-                let result = result.expect("draining duplex server");
+                if let Err(sark_fiber::server::Error::Run(lending::Error::Build(
+                    sark_fiber::server::Build::Prepare(error),
+                ))) = &result
+                {
+                    Err::<(), _>(error).expect("draining duplex server");
+                }
                 server::completed(&result);
                 drop(result);
                 let seen = counters.snapshot();
@@ -462,20 +512,17 @@ fn runs_scoped_duplex() {
                     let mut reports =
                         server::Plan::try_reports(&plan).expect("server descriptor claims");
                     let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("server resources");
-                    let mut finish = session::Completion::new();
-                    let mut attempt = creation::Attempt::new();
-                    let generation = match context.try_build(&mut attempt, layout) {
+                                    let generation = match context.try_build(layout) {
                         Ok(generation) => generation,
                         Err(cause) => Err(cause.kind()).expect("driver creation"),
                     };
-                    let mut teardown = generation::Teardown::default();
-                    let result = executor::enter(
-                        generation, &mut teardown, (),
-                        Run::new(|_, mut session| {
+                                    let result = generation.run(
+                        (), (),
+                        |(), _, session| {
                             let state = DUPLEX_STATE;
                             let config = Config::new(server::MAX_CONNECTIONS)
                                 .with_budget(Budget::new(Bound::new(4096), 0));
-                            let (install, deadline) = plan.into_install(domain::Local::new(wire::Identity));
+                            let (install, deadline) = plan.into_install(wire::Identity);
                             let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
                             let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
                             let binding = prepared.binding(session.driver().driver_ref());
@@ -483,19 +530,19 @@ fn runs_scoped_duplex() {
                             let (watch_ref, wait) = watch.split();
                             match kind {
                                 Kind::Multiple => {
-                                        let app = MultiDuplexApplication::try_new(&state, config, binding, deadline, &clock).expect("duplex app");
+                                        let app = MultiDuplexApplication::try_new(&state, config, sark_core::life::mode::Disabled, binding, deadline, &clock).expect("duplex app");
                                         let listener = prepared.build(app, watch_ref, &mut session.driver()).expect("listener build");
                                         let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
                                         let root = sark_h1::server::run::Root::new(listener, &clock, date);
-                                        let completed = match session.admit(None) {
+                                        let completed = match session.admit((), None) {
                                             Ok(session) => session.drive_until::<_, _, Infallible, _>(root, wait),
                                             Err(failed) => {
                                                 drop(root);
                                                 drop(wait);
-                                                failed.complete()
+                                                failed
                                             }
                                         };
-                                        let completed = completed.finish(&mut finish);
+                                        let completed = completed.finish();
                                         watch.finish(completed)
                                             .as_ref().map_err(|error| match error {
                                                 lending::Error::Build(never) => match *never {},
@@ -504,19 +551,19 @@ fn runs_scoped_duplex() {
                                             .expect("session").as_ref().expect("drive");
                                 }
                                 Kind::Single => {
-                                        let app = SingleDuplexApplication::try_new(&state, config, binding, deadline, &clock).expect("duplex app");
+                                        let app = SingleDuplexApplication::try_new(&state, config, sark_core::life::mode::Disabled, binding, deadline, &clock).expect("duplex app");
                                         let listener = prepared.build(app, watch_ref, &mut session.driver()).expect("listener build");
                                         let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
                                         let root = sark_h1::server::run::Root::new(listener, &clock, date);
-                                        let completed = match session.admit(None) {
+                                        let completed = match session.admit((), None) {
                                             Ok(session) => session.drive_until::<_, _, Infallible, _>(root, wait),
                                             Err(failed) => {
                                                 drop(root);
                                                 drop(wait);
-                                                failed.complete()
+                                                failed
                                             }
                                         };
-                                        let completed = completed.finish(&mut finish);
+                                        let completed = completed.finish();
                                         watch.finish(completed)
                                             .as_ref().map_err(|error| match error {
                                                 lending::Error::Build(never) => match *never {},
@@ -529,19 +576,19 @@ fn runs_scoped_duplex() {
                                     let state = branches::State {
                                         bytes: bytes.as_bytes(), source: Cell::new(0), driver: PhantomData,
                                     };
-                                        let app = branches::App::try_new(&state, config, binding, deadline, &clock).expect("duplex app");
+                                        let app = branches::App::try_new(&state, config, sark_core::life::mode::Disabled, binding, deadline, &clock).expect("duplex app");
                                         let listener = prepared.build(app, watch_ref, &mut session.driver()).expect("listener build");
                                         let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
                                         let root = sark_h1::server::run::Root::new(listener, &clock, date);
-                                        let completed = match session.admit(None) {
+                                        let completed = match session.admit((), None) {
                                             Ok(session) => session.drive_until::<_, _, Infallible, _>(root, wait),
                                             Err(failed) => {
                                                 drop(root);
                                                 drop(wait);
-                                                failed.complete()
+                                                failed
                                             }
                                         };
-                                        let completed = completed.finish(&mut finish);
+                                        let completed = completed.finish();
                                         watch.finish(completed)
                                             .as_ref().map_err(|error| match error {
                                                 lending::Error::Build(never) => match *never {},
@@ -551,7 +598,7 @@ fn runs_scoped_duplex() {
                                         assert_eq!(state.source.get(), bytes.len());
                                 }
                             }
-                        }),
+                        },
                         &mut reports,
                     );
                     result.as_ref().map_err(|error| error.cause()).expect("driver retirement");

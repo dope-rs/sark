@@ -10,8 +10,8 @@ use common::client::{
         peer::{self, Conn},
     },
 };
-use dope_fiber::BlockOn as _;
 use dope_test::harness::peer::AcceptScript;
+use o3::buffer::raw::Chunks as _;
 use sark_client::config::Config;
 use sark_http::method::Method;
 
@@ -74,44 +74,49 @@ fn orders_informational() {
         &["/continue", "/continue-buffered"],
         framing::INFO,
         |addr| {
-            let observed = events::read(addr, "/continue",
-                |cause| panic!("{cause:?}"),
-            );
+            let observed = events::read(addr, "/continue", |cause| panic!("{cause:?}"));
             assert_eq!(observed.status, 200);
             assert_eq!(observed.body, b"ok");
             assert_eq!(observed.trailers, 0);
             assert_eq!(observed.info, 1);
 
-            let fixed = Request::get(
+            Request::get(
                 Flavor::Fixed,
                 addr,
                 Config::try_new("127.0.0.1").expect("HTTP host allocation"),
                 "/continue-buffered",
             )
-            .collect(
+            .try_run(
+                |result| {
+                    let response = result.expect("HTTP response");
+                    assert_eq!(response.status().as_u16(), 200);
+                    assert!(response.chunks().flatten().eq(b"ok"));
+                },
                 |cause| panic!("{cause:?}"),
-            );
-            let dynamic = origins::Plan::new(Config::new(addr.to_string()), 2, 1, 2)
+            )
+            .expect("fixed client scope");
+            origins::Plan::new(Config::new(addr.to_string()), 2, 1, 2)
                 .expect("dynamic client plan")
                 .enter(
                     (),
                     |mut app| {
-                        app.app
-                            .block_on(app.handle.collect_with(
+                        let response = app
+                            .app
+                            .drive(app.handle.send_with(
                                 Method::GET,
                                 "/continue-buffered",
                                 &[],
                                 &[],
                             ))
                             .expect("drive HTTP request")
-                            .expect("HTTP response")
+                            .expect("HTTP response");
+                        assert_eq!(response.status().as_u16(), 200);
+                        assert!(response.chunks().flatten().eq(b"ok"));
                     },
                     &mut Shutdown,
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("client scope");
-            assert_eq!(fixed.status(), dynamic.status());
-            assert_eq!(fixed.body().as_slice(), dynamic.body().as_slice());
         },
     );
 }

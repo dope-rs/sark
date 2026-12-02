@@ -1,6 +1,6 @@
 use std::{iter, num};
 
-use dope_fiber::task::time::sleep;
+use dope::core::executor::task::time::sleep;
 use sark_h3::{conn, conn::options, manifold};
 use sark_http::field;
 mod charge;
@@ -8,8 +8,9 @@ pub mod ledger;
 pub mod request;
 use std::{cell, cell::Cell, net, rc, rc::Rc, time::Instant};
 
+use crate::common::h3::proof::request::Spec;
 use dope::{
-    core::{driver::result::SubmitError, io::datagram::ReceiveError},
+    core::{driver::result::SubmitError, executor, io::datagram::ReceiveError},
     manifold::network::datagram::RejectCause,
 };
 use dope_quic::{
@@ -23,7 +24,6 @@ use dope_test::{
     harness::{observe::VecCellExt as _, signals::Progress},
 };
 use ledger::Trace;
-use crate::common::h3::proof::request::Spec;
 
 pub(super) type Result<T> = std::result::Result<T, Failure>;
 
@@ -178,7 +178,14 @@ impl Failures {
 
     pub(crate) fn try_wait<'d>(
         &self,
-        app: &mut impl dope_fiber::BlockOn<'d>,
+        app: &mut executor::session::App<
+            '_,
+            '_,
+            'd,
+            impl executor::raw::App<'d>,
+            impl dope::core::io::Report,
+            impl executor::Startup,
+        >,
     ) -> std::result::Result<(), fibers::Run> {
         match fibers::TEST.try_wait(app, self, 1)? {
             fibers::Wait::Reached => Ok(()),
@@ -301,7 +308,13 @@ impl<'a> Proof<'a> {
             at: split,
         })?;
         self.replies.tails_sent[slot] = true;
-        Ok(Some((stream, request::Data { bytes, ..request.data })))
+        Ok(Some((
+            stream,
+            request::Data {
+                bytes,
+                ..request.data
+            },
+        )))
     }
 
     pub(crate) fn stop_done(&mut self) {

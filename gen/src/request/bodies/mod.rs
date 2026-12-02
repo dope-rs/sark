@@ -36,14 +36,14 @@ impl Plan {
         param: &syn::Ident,
     ) -> Option<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
         match &self.source {
-            Source::Raw {
-                segmented: true, ..
-            } => {
+            Source::Raw { segmented, .. } => {
                 let http = &paths.http;
-                Some((
-                    quote::quote!(#http::request::Segments<'d>),
-                    quote::quote!(#http::request::body::Ref<'req, 'd>),
-                ))
+                let owned = if *segmented {
+                    quote::quote!(::core::option::Option<#http::o3::buffer::segments::raw::Data<'d>>)
+                } else {
+                    quote::quote!(#http::request::Bytes<'d>)
+                };
+                Some((owned, quote::quote!(#param)))
             }
             Source::Json(ty) => {
                 let json = &paths.json;
@@ -53,11 +53,7 @@ impl Plan {
                     quote::quote!(<#ty as #json::parsing::Request>::View<'req>),
                 ))
             }
-            Source::Discarded
-            | Source::AsciiU64(_)
-            | Source::Raw {
-                segmented: false, ..
-            } => None,
+            Source::Discarded | Source::AsciiU64(_) => None,
         }
     }
 
@@ -92,14 +88,13 @@ impl Plan {
             Source::Discarded => {
                 let view = types::View::new(ty);
                 let segmented = view.is_named("Segments");
-                if segmented {
-                    *ty = syn::parse_quote!(#param);
-                } else if !view.is_named("Shared") {
+                if !segmented && !view.is_named("Shared") {
                     return Err(syn::Error::new_spanned(
                         ty,
                         "#[raw_body] field type must be owned::Segments or Shared",
                     ));
                 }
+                *ty = syn::parse_quote!(#param);
                 Source::Raw { ident, segmented }
             }
             Source::Raw { ident: first, .. } => {
@@ -213,7 +208,7 @@ impl Plan {
             } => {
                 quote::quote!(#ns_core::body::Contiguous)
             }
-            Source::Discarded => quote::quote!(#ns_core::body::Discarded),
+            Source::Discarded => quote::quote!(()),
             Source::AsciiU64(_) => quote::quote!(#ns_core::body::AsciiU64),
         };
         (body, &self.source)
@@ -224,46 +219,85 @@ impl Plan {
         paths: &Paths,
         path_error: &proc_macro2::TokenStream,
         input: &syn::Ident,
+        body: &syn::Ident,
+        value: &syn::Ident,
+        ranges: &syn::Ident,
+        loan: &syn::Lifetime,
         fields: &mut Vec<proc_macro2::TokenStream>,
-    ) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+    ) -> (
+        proc_macro2::TokenStream,
+        proc_macro2::TokenStream,
+        proc_macro2::TokenStream,
+        proc_macro2::TokenStream,
+        proc_macro2::TokenStream,
+    ) {
         let ns_core = &paths.core;
         let ns_http = &paths.http;
         let ns_json = &paths.json;
         let parsed = local("__sark_parsed_body");
         let len = local("__sark_body_len");
-        let length = self.length.as_ref().map(|_| {
-            quote::quote!(let #len = #ns_http::request::body::Ref::from(#input).len();)
-        });
-        let (error, read) = match &self.source {
-            Source::Json(ty) => (
-                quote::quote!(#ns_json::parsing::Error<'req>),
-                quote::quote! {
-                    let #parsed = <#ty as #ns_json::parsing::Request>::decode(
-                        #input.as_slice(),
-                    ).map_err(#ns_core::route::Input::Body)?;
-                },
-            ),
-            Source::Raw { segmented, .. } => {
-                let slice = (!*segmented).then(|| quote::quote!(.as_slice()));
+        let bytes = local("__sark_body_bytes");
+        let has_len = self.length.is_some();
+        let (parameters, input_type, bounds, error, read) = match &self.source {
+            Source::Json(ty) => {
+                let length = has_len.then(|| quote::quote!(let #len = #bytes.len();));
                 (
+                    quote::quote!(#loan, #value: ::core::convert::AsRef<[u8]>,),
+                    quote::quote!(&#loan mut #value),
+                    proc_macro2::TokenStream::new(),
+                    quote::quote!(#ns_json::parsing::Error<'req>),
+                    quote::quote! {
+                        let #bytes: &'body [u8] =
+                            <#value as ::core::convert::AsRef<[u8]>>::as_ref(#input);
+                        #length
+                        let #parsed = <#ty as #ns_json::parsing::Request>::decode(#bytes)
+                            .map_err(#ns_core::route::Input::Body)?;
+                    },
+                )
+            }
+            Source::Raw { .. } => {
+                let length = has_len.then(|| quote::quote! {
+                    let #len = <#body as #ns_http::payload::response::Body<'d, #ranges>>::len(&#input);
+                });
+                (
+                    quote::quote!(#body,),
+                    quote::quote!(#body),
+                    quote::quote!(#body: #ns_core::body::Policy<'d, #ranges>,),
                     quote::quote!(::core::convert::Infallible),
-                    quote::quote!(let #parsed = #input #slice;),
+                    quote::quote!(#length let #parsed = #input;),
                 )
             }
             Source::AsciiU64(_) => (
-                quote::quote!(::core::convert::Infallible),
-                quote::quote!(let #parsed = #input.into_result();),
-            ),
-            Source::Discarded => (
-                quote::quote!(::core::convert::Infallible),
+                quote::quote!(#loan,),
+                quote::quote!(&#loan mut #ns_core::body::ascii_u64::Ready),
                 proc_macro2::TokenStream::new(),
+                quote::quote!(::core::convert::Infallible),
+                quote::quote!(let #parsed = (*#input).into_result();),
             ),
+            Source::Discarded => {
+                let parameter = (!has_len).then(|| quote::quote!(#value,));
+                let value = if has_len {
+                    quote::quote!(#ns_core::body::Len)
+                } else {
+                    quote::quote!(#value)
+                };
+                let length = has_len.then(|| quote::quote!(let #len = #input.len();));
+                (
+                    quote::quote!(#loan, #parameter),
+                    quote::quote!(&#loan mut #value),
+                    proc_macro2::TokenStream::new(),
+                    quote::quote!(::core::convert::Infallible),
+                    quote::quote!(#length),
+                )
+            }
         };
         fields.extend(self.fields(paths, parsed, quote::quote!(#len)));
         (
             quote::quote!(#ns_core::route::Input<#path_error, #error>),
-            quote::quote!(#length #read),
+            read,
+            parameters,
+            input_type,
+            bounds,
         )
     }
-
 }

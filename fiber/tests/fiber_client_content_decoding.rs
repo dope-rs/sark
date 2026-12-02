@@ -2,7 +2,7 @@ use common::client::runtime::peer;
 use dope_test::harness::peer::{AcceptScript, Stream};
 pub mod common;
 
-use std::str;
+use o3::buffer::raw::Chunks as _;
 
 use common::client::{config::FLAVORS, gzip, runtime::cases::request::Request};
 use sark_client::{Error, Safety, config::Config, reply::decode::Policy};
@@ -16,22 +16,23 @@ fn decodes_gzip_body() {
     let encoded = [gzip::DECODED, gzip::X, gzip::EMPTY].concat();
     peer::with_body(GZIP, &encoded, |addr| {
         for flavor in FLAVORS {
-            let resp = Request::get(
+            Request::get(
                 flavor,
                 addr,
                 Config::new(addr.to_string()).decode(Policy::Strict),
                 "/",
             )
-            .collect(
+            .try_run(
+                |result| {
+                    let response = result.expect("HTTP response");
+                    assert_eq!(response.status().as_u16(), 200);
+                    assert!(response.chunks().flatten().eq(payload.as_bytes()));
+                    assert!(response.headers().get("content-encoding").is_none());
+                    assert!(response.headers().get("content-length").is_none());
+                },
                 |cause| panic!("{cause:?}"),
-            );
-            assert_eq!(resp.status().as_u16(), 200);
-            assert_eq!(
-                str::from_utf8(resp.body().as_slice()).expect("decoder returns source UTF-8"),
-                payload
-            );
-            assert!(resp.headers().get("content-encoding").is_none());
-            assert!(resp.headers().get("content-length").is_none());
+            )
+            .expect("HTTP request execution");
         }
     });
 }
@@ -71,17 +72,16 @@ fn decodes_fragmented_gzip() {
                         .plain_limit(payload.len())
                         .plain_memory(payload.len())
                 };
-                let response = Request::get(
-                    flavor,
-                    server.addr(),
-                    config(),
-                    "/fragmented",
-                )
-                .collect(
-                    |cause| panic!("{cause:?}"),
-                );
-                assert_eq!(response.body().as_slice(), payload);
-                assert!(response.headers().get("content-encoding").is_none());
+                Request::get(flavor, server.addr(), config(), "/fragmented")
+                    .try_run(
+                        |result| {
+                            let response = result.expect("fragmented response");
+                            assert!(response.chunks().flatten().eq(payload.iter()));
+                            assert!(response.headers().get("content-encoding").is_none());
+                        },
+                        |cause| panic!("{cause:?}"),
+                    )
+                    .expect("fragmented-gzip execution");
                 Request::get(
                     flavor,
                     server.addr(),
@@ -118,18 +118,19 @@ fn strict_rejects_bad_gzip() {
                 Config::new(addr.to_string()).decode(Policy::Strict),
                 "/",
             )
-            .try_run(|outcome| {
-                let failure = outcome.err().expect("strict must reject invalid gzip");
-                assert_eq!(failure.safety(), Safety::PossiblyCommitted);
-                assert!(matches!(
-                    failure.cause(),
-                    Error::Decompression(inflate::DecodeError::Stream(cause))
-                        if matches!(cause.error(), inflate::Error::Header {
-                            cause: inflate::HeaderFault::Magic { actual: [b'n', b'o'] },
-                            ..
-                        })
-                ));
-            },
+            .try_run(
+                |outcome| {
+                    let failure = outcome.err().expect("strict must reject invalid gzip");
+                    assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                    assert!(matches!(
+                        failure.cause(),
+                        Error::Decompression(inflate::DecodeError::Stream(cause))
+                            if matches!(cause.error(), inflate::Error::Header {
+                                cause: inflate::HeaderFault::Magic { actual: [b'n', b'o'] },
+                                ..
+                            })
+                    ));
+                },
                 |cause| panic!("{cause:?}"),
             )
             .expect("HTTP request execution");
@@ -142,43 +143,22 @@ fn rejects_false_zero_size() {
     let mut encoded = gzip::X.to_vec();
     let footer = encoded.len() - 4;
     encoded[footer..].fill(0);
-    AcceptScript::with(
-        move |acceptor| {
-            peer::serve_each(acceptor, move |stream: &mut &Stream<'_>, _: peer::Request<'_>| {
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        encoded.len(),
-                    );
-                    stream.write_all(head.as_bytes())?;
-                    stream.write_all(&encoded)
-            })
-        },
-        |server| {
-            for flavor in FLAVORS {
-                Request::get(
-                    flavor,
-                    server.addr(),
-                    Config::new(server.addr().to_string()),
-                    "/",
-                )
-                .try_run(|result| {
-                    let failure = result.err().expect("false zero gzip size");
-                    assert!(matches!(failure.cause(),
-                        Error::Decompression(inflate::DecodeError::Stream(cause))
-                            if matches!(cause.error(), inflate::Error::Length { expected: 0, actual: 1 })
-                    ));
-                },
+    peer::with_body(GZIP, &encoded, |addr| {
+        for flavor in FLAVORS {
+            Request::get(flavor, addr, Config::new(addr.to_string()), "/")
+                .try_run(
+                    |result| {
+                        let failure = result.err().expect("false zero gzip size");
+                        assert!(matches!(failure.cause(),
+                            Error::Decompression(inflate::DecodeError::Stream(cause))
+                                if matches!(cause.error(), inflate::Error::Length { expected: 0, actual: 1 })
+                        ));
+                    },
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("zero-size gzip execution");
-            }
-            server
-                .stop()
-                .expect("peer thread")
-                .expect("stop zero-size gzip peer");
-        },
-    )
-    .expect("spawn zero-size gzip peer");
+        }
+    });
 }
 
 #[test]
@@ -190,14 +170,15 @@ fn rejects_decode_bomb() {
                 .decode(Policy::Strict)
                 .plain_limit(4096);
             Request::get(flavor, addr, config, "/")
-                .try_run(|outcome| {
-                    let failure = outcome.err().expect("decompression bomb must be rejected");
-                    assert!(matches!(
-                        failure.cause(),
-                        Error::Decompression(inflate::DecodeError::SizeLimit { actual, limit })
-                            if *actual == 1024 * 1024 && *limit == 4096
-                    ));
-                },
+                .try_run(
+                    |outcome| {
+                        let failure = outcome.err().expect("decompression bomb must be rejected");
+                        assert!(matches!(
+                            failure.cause(),
+                            Error::Decompression(inflate::DecodeError::SizeLimit { actual, limit })
+                                if *actual == 1024 * 1024 && *limit == 4096
+                        ));
+                    },
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("HTTP request execution");
@@ -216,19 +197,20 @@ fn honors_decode_memory() {
                 .plain_limit(plain_len)
                 .plain_memory(1024);
             Request::get(flavor, addr, strict, "/")
-                .try_run(|outcome| {
-                    let failure = outcome.err().expect("strict decoded capacity must fail");
-                    assert!(matches!(
-                        failure.cause(),
-                        Error::Decompression(inflate::DecodeError::Allocation {
-                            requested,
-                            available,
-                            cause: o3::buffer::resident::AllocError::Budget(cause),
-                        }) if *requested == plain_len && *available == 1024
-                            && cause.into_parts().0.get() == *requested
-                            && cause.into_parts().1 == *available
-                    ));
-                },
+                .try_run(
+                    |outcome| {
+                        let failure = outcome.err().expect("strict decoded capacity must fail");
+                        assert!(matches!(
+                            failure.cause(),
+                            Error::Decompression(inflate::DecodeError::Allocation {
+                                requested,
+                                available,
+                                cause: o3::buffer::resident::AllocError::Budget(cause),
+                            }) if *requested == plain_len && *available == 1024
+                                && cause.into_parts().0.get() == *requested
+                                && cause.into_parts().1 == *available
+                        ));
+                    },
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("HTTP request execution");
@@ -237,14 +219,19 @@ fn honors_decode_memory() {
                 .decode(Policy::Lenient)
                 .plain_limit(plain_len)
                 .plain_memory(1024);
-            let response = Request::get(flavor, addr, lenient, "/").collect(
-                |cause| panic!("{cause:?}"),
-            );
-            assert_eq!(response.body().as_slice(), encoded);
-            assert_eq!(
-                response.headers().get("content-encoding"),
-                Some(b"gzip".as_slice())
-            );
+            Request::get(flavor, addr, lenient, "/")
+                .try_run(
+                    |result| {
+                        let response = result.expect("retained gzip response");
+                        assert!(response.chunks().flatten().eq(encoded));
+                        assert_eq!(
+                            response.headers().get("content-encoding"),
+                            Some(b"gzip".as_slice())
+                        );
+                    },
+                    |cause| panic!("{cause:?}"),
+                )
+                .expect("lenient gzip execution");
         }
     });
 }
@@ -254,17 +241,21 @@ fn lenient_keeps_bad_gzip() {
     let raw = b"not actually gzip";
     peer::with_body(GZIP, raw, |addr| {
         for flavor in FLAVORS {
-            let resp = Request::get(
+            Request::get(
                 flavor,
                 addr,
                 Config::new(addr.to_string()).decode(Policy::Lenient),
                 "/",
             )
-            .collect(
+            .try_run(
+                |result| {
+                    let response = result.expect("lenient response");
+                    assert_eq!(response.status().as_u16(), 200);
+                    assert!(response.chunks().flatten().eq(raw));
+                },
                 |cause| panic!("{cause:?}"),
-            );
-            assert_eq!(resp.status().as_u16(), 200);
-            assert_eq!(resp.body().as_slice(), raw);
+            )
+            .expect("lenient request execution");
         }
     });
 }
@@ -275,7 +266,11 @@ fn transfer_and_content_codings() {
     const NESTED: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x93\xef\xe6\x60\x00\x01\xa6\xff\xda\x1e\x6b\xce\x9c\xf4\xf7\x61\x64\x10\xcd\xd2\x71\x62\x07\x0a\x01\x00\x1e\x2f\xef\xfa\x1b\x00\x00\x00";
     for (fields, body, coding) in [
         ("Transfer-Encoding: chunked\r\n", MEMBER, None),
-        ("Transfer-Encoding: gzip, chunked\r\n", NESTED, Some(b"gzip".as_slice())),
+        (
+            "Transfer-Encoding: gzip, chunked\r\n",
+            NESTED,
+            Some(b"gzip".as_slice()),
+        ),
         (
             "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
             NESTED,
@@ -290,39 +285,50 @@ fn transfer_and_content_codings() {
         wire.extend_from_slice(NESTED);
         wire.extend_from_slice(b"\r\n0\r\n\r\n");
         peer::with_wire(&[], &wire, |addr| {
-            let response = Request::get(
+            Request::get(
                 FLAVORS[0],
                 addr,
                 Config::new(addr.to_string()).decode(Policy::Strict),
                 "/",
             )
-            .collect(
+            .try_run(
+                |result| {
+                    let response = result.expect("transfer-coded response");
+                    assert!(response.chunks().flatten().eq(body));
+                    assert_eq!(response.headers().get("content-encoding"), coding);
+                },
                 |cause| panic!("{cause:?}"),
-            );
-            assert_eq!(response.body().as_slice(), body);
-            assert_eq!(response.headers().get("content-encoding"), coding);
+            )
+            .expect("transfer-coded request execution");
         });
     }
     for (fields, coding) in [
-        ("Content-Encoding: gzip\r\nContent-Encoding: gzip\r\n", b"gzip".as_slice()),
+        (
+            "Content-Encoding: gzip\r\nContent-Encoding: gzip\r\n",
+            b"gzip".as_slice(),
+        ),
         ("Content-Encoding: gzip, gzip\r\n", b"gzip, gzip".as_slice()),
     ] {
         peer::with_body(fields, NESTED, |addr| {
-            let response = Request::get(
+            Request::get(
                 FLAVORS[0],
                 addr,
                 Config::new(addr.to_string()).decode(Policy::Strict),
                 "/",
             )
-            .collect(
+            .try_run(
+                |result| {
+                    let response = result.expect("nested-coded response");
+                    assert!(response.chunks().flatten().eq(NESTED));
+                    assert_eq!(response.headers().get("content-encoding"), Some(coding));
+                    assert_eq!(
+                        response.headers().get("content-length"),
+                        Some(NESTED.len().to_string().as_bytes()),
+                    );
+                },
                 |cause| panic!("{cause:?}"),
-            );
-            assert_eq!(response.body().as_slice(), NESTED);
-            assert_eq!(response.headers().get("content-encoding"), Some(coding));
-            assert_eq!(
-                response.headers().get("content-length"),
-                Some(NESTED.len().to_string().as_bytes()),
-            );
+            )
+            .expect("nested-coded request execution");
         });
     }
 }
@@ -336,15 +342,17 @@ fn empty_gzip_framing() {
         ),
         (
             Method::GET,
-            b"HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\nContent-Length: 27\r\n\r\n".as_slice(),
+            b"HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\nContent-Length: 27\r\n\r\n"
+                .as_slice(),
         ),
         (
             Method::GET,
-            b"HTTP/1.1 205 Reset Content\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            b"HTTP/1.1 205 Reset Content\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n"
+                .as_slice(),
         ),
     ] {
         peer::with_wire(&[], wire, |addr| {
-            let response = Request::new(
+            Request::new(
                 FLAVORS[0],
                 addr,
                 Config::new(addr.to_string()).decode(Policy::Strict),
@@ -353,14 +361,18 @@ fn empty_gzip_framing() {
                 &[],
                 &[],
             )
-            .collect(
+            .try_run(
+                |result| {
+                    let response = result.expect("body-free coded response");
+                    assert_eq!(response.len(), 0);
+                    assert_eq!(
+                        response.headers().get("content-encoding"),
+                        Some(b"gzip".as_slice()),
+                    );
+                },
                 |cause| panic!("{cause:?}"),
-            );
-            assert!(response.body().as_slice().is_empty());
-            assert_eq!(
-                response.headers().get("content-encoding"),
-                Some(b"gzip".as_slice()),
-            );
+            )
+            .expect("body-free request execution");
         });
     }
     peer::with_body(GZIP, &[], |addr| {
@@ -370,16 +382,17 @@ fn empty_gzip_framing() {
             Config::new(addr.to_string()).decode(Policy::Strict),
             "/",
         )
-        .try_run(|result| {
-            assert!(matches!(
-                result.err().expect("empty coded entity").cause(),
-                Error::Decompression(inflate::DecodeError::Stream(error))
-                    if matches!(error.error(), inflate::Error::Eof {
-                        part: inflate::Part::Header,
-                        ..
-                    })
-            ));
-        },
+        .try_run(
+            |result| {
+                assert!(matches!(
+                    result.err().expect("empty coded entity").cause(),
+                    Error::Decompression(inflate::DecodeError::Stream(error))
+                        if matches!(error.error(), inflate::Error::Eof {
+                            part: inflate::Part::Header,
+                            ..
+                        })
+                ));
+            },
             |cause| panic!("{cause:?}"),
         )
         .expect("empty coded entity execution");
@@ -395,32 +408,35 @@ fn member_limit() {
                 Request::get(
                     FLAVORS[0],
                     addr,
-                    Config::new(addr.to_string()).decode(policy).plain_limit(limit),
+                    Config::new(addr.to_string())
+                        .decode(policy)
+                        .plain_limit(limit),
                     "/",
                 )
-                .try_run(|result| {
-                    if limit == 7 && policy == Policy::Strict {
-                        assert!(matches!(
-                            result.err().expect("member limit").cause(),
-                            Error::Decompression(inflate::DecodeError::SizeLimit {
-                                actual,
-                                limit,
-                            }) if actual > limit
-                        ));
-                    } else {
-                        let response = result.expect("decoded or retained response");
-                        if limit == 7 {
-                            assert_eq!(response.body().as_slice(), encoded);
-                            assert_eq!(
-                                response.headers().get("content-encoding"),
-                                Some(b"gzip".as_slice()),
-                            );
+                .try_run(
+                    |result| {
+                        if limit == 7 && policy == Policy::Strict {
+                            assert!(matches!(
+                                result.err().expect("member limit").cause(),
+                                Error::Decompression(inflate::DecodeError::SizeLimit {
+                                    actual,
+                                    limit,
+                                }) if actual > limit
+                            ));
                         } else {
-                            assert_eq!(response.body().as_slice(), b"decodeddecoded");
-                            assert!(response.headers().get("content-encoding").is_none());
+                            let response = result.expect("decoded or retained response");
+                            if limit == 7 {
+                                assert!(response.chunks().flatten().eq(encoded.iter()));
+                                assert_eq!(
+                                    response.headers().get("content-encoding"),
+                                    Some(b"gzip".as_slice()),
+                                );
+                            } else {
+                                assert!(response.chunks().flatten().eq(b"decodeddecoded"));
+                                assert!(response.headers().get("content-encoding").is_none());
+                            }
                         }
-                    }
-                },
+                    },
                     |cause| panic!("{cause:?}"),
                 )
                 .expect("member limit execution");

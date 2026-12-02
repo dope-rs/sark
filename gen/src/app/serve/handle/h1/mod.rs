@@ -19,23 +19,24 @@ pub(in crate::app::serve) fn build(
     selection: &handle::head::Names,
     direct: &flat::Flat,
 ) -> TokenStream {
-    let module = crate::handler::names::encoded("__sark_head", &context.name);
-    let module = syn::Ident::new(
-        &module.to_string().to_ascii_lowercase(),
-        module.span(),
-    );
-    let tx_name = context.plan.spec.state_generics.ident("__Transaction");
     let definitions = &plan.state.definition;
-    let transaction = transaction::build(paths, context, plan, direct, &tx_name);
-    let application = app::build(
-        paths, context, plan, dispatch, selection, direct, &tx_name,
-    );
-    quote! {
-        mod #module {
-            use super::*;
-            #definitions
-            #transaction
-            #application
+    let transaction = transaction::build(paths, context, direct);
+    let application = app::build(paths, context, plan, dispatch, selection, direct);
+    let body = quote! {
+        #definitions
+        #transaction
+        #application
+    };
+    if matches!(context.plan.spec.scope, crate::app::spec::StateScope::Value) {
+        body
+    } else {
+        let module = crate::handler::names::encoded("__sark_head", &context.name);
+        let module = syn::Ident::new(&module.to_string().to_ascii_lowercase(), module.span());
+        quote! {
+            mod #module {
+                use super::*;
+                #body
+            }
         }
     }
 }

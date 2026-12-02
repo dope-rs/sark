@@ -4,11 +4,8 @@ use crate::common::{
     route::{body::OwnedReply as Reply, chunked::peer::Peer},
     server,
 };
+use dope::core::executor::task::{Fiber, time::sleep};
 use dope::{core::driver::schedule::clock::timer::Timer, manifold::app::receive::Coupled};
-use dope_fiber::{
-    abi::Fiber,
-    task::time::sleep::{self, TimerExt as _},
-};
 use dope_test::harness::{observe::VecCellExt as _, peer, server::Pair};
 use o3::buffer::{segments, storage};
 use sark_fiber::{Config, server::Serve};

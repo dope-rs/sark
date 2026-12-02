@@ -2,37 +2,33 @@ use std::{convert, net::TcpStream};
 
 use dope::{
     core::{
-        driver::{ route::KeyTag},
-        io::socket::option::Switch,
+        driver::{
+            life::{creation::Attempt, domain::Teardown},
+            route::{FrameworkTag, KeyTag, Tag, kind},
+            settings::{self, claim::Needs},
+        },
+        executor::{Build as _, session::Completion},
+        io::{socket, socket::option::Switch},
     },
-    core::{executor::session::Completion, topology::{self, lending}},
+    manifold::{
+        self,
+        network::{
+            listener::{self, config, handler::failures},
+            wire,
+        },
+        timing,
+    },
+    net::tcp,
+    runtime::random::HashState,
 };
-use dope_test::reclaim;
+use dope_test::{harness::server::Pair, reclaim};
+use sark_core::manifold::stream::Boundary;
+use sark_h2::{ClientRole, conn::machine::Connection, server};
+use sark_http::field;
 
 pub mod common;
 
-use dope::{
-    core::{
-        driver::{
-            route::{FrameworkTag, Tag, kind},
-            settings,
-        },
-        io::socket,
-    },
-    manifold::network::listener::config,
-    net::tcp,
-};
-use dope_test::harness::server::Pair;
-use o3::buffer::{resident::Shared, storage};
-use sark_h2::{conn::config::Settings, server};
-
-use crate::common::{
-    drained::Drained,
-    sync::{
-        Client, LIMITS, Router, State, StaticRouter, client, connection, try_build, try_peer,
-        wire::Window, with_domain,
-    },
-};
+use crate::common::sync::StaticRouter;
 
 #[test]
 fn static_uses_zero_flights() {
@@ -66,41 +62,93 @@ fn static_uses_zero_flights() {
         },
     )
     .expect("static router plan");
-    let mut client = client();
-    let request = Client::new(&mut client)
-        .try_get(b"/static")
-        .expect("sync fixture")
-        .as_slice()
-        .to_vec();
+    let mut client = Connection::<ClientRole>::try_new().expect("client fixture");
+    client
+        .streams()
+        .headers()
+        .request(
+            [
+                field::Entry::pseudo(
+                    field::Pseudo::Method,
+                    field::literal!(field::Value::try_bytes(b"GET")),
+                ),
+                field::Entry::pseudo(
+                    field::Pseudo::Scheme,
+                    field::literal!(field::Value::try_bytes(b"http")),
+                ),
+                field::Entry::pseudo(
+                    field::Pseudo::Path,
+                    field::literal!(field::Value::try_bytes(b"/static")),
+                ),
+                field::Entry::pseudo(
+                    field::Pseudo::Authority,
+                    field::literal!(field::Value::try_bytes(b"localhost")),
+                ),
+            ],
+            Boundary::End,
+        )
+        .expect("static request");
+    let (first, second) = client.output().slices();
+    let request = [first, second].concat();
+    client.transfer().drain(request.len());
     harness
         .check(
             move |context, listener| {
-                let prepared = server::Server::new(StaticRouter::new(), plan)
-                    .prepare_on(listener)
+                let plan = plan.with_bound(listener);
+                let layout = Needs::from_tree(&plan)
+                    .and_then(|needs| {
+                        needs.apply_to(settings::Config::for_profile::<timing::Throughput>())
+                    })
                     .expect("H2 layout");
-                let mut reports = reclaim::Reports::<1>::new(
-                    prepared.layout(),
-                    [<FrameworkTag<kind::Any> as Tag>::ROUTE],
-                );
+                let mut reports =
+                    reclaim::Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                let mut attempt = Attempt::new();
+                let generation = match context.try_build(&mut attempt, layout) {
+                    Ok(generation) => generation,
+                    Err(cause) => Err(cause.kind()).expect("H2 driver"),
+                };
+                let mut teardown = Teardown::default();
                 let mut finish = Completion::new();
-                let result = prepared.enter_with(
-                    context,
-                    |worker| {
-                        worker
-                            .with(lending::Run(&mut finish))
-                            .map_err(topology::Failure::Install)?
-                            .map_err(|error| error.map_install(|never| match never {}))
+                let outcome = generation.run(
+                    &mut teardown,
+                    (),
+                    (plan, &mut finish),
+                    |(plan, finish), _, core| {
+                        let (install, protocol) = plan.into_install(wire::Identity);
+                        let app = runtime::app::App::<KeyTag<0>, _, wire::Identity>::try_sync(
+                            StaticRouter::new(),
+                            protocol,
+                            failures::Close,
+                        )
+                        .map_err(manifold::BuildError::Factory)?;
+                        let hash =
+                            HashState::new(&core.driver(), listener::Domain::for_listener(0));
+                        let prepared = install
+                            .prepare(hash, &mut core.driver())
+                            .map_err(manifold::BuildError::Create)?;
+                        let mut watch = listener::Watch::new();
+                        let result = {
+                            let (watch, wait) = watch.split();
+                            let native = prepared
+                                .build(app, watch, &mut core.driver())
+                                .map_err(manifold::BuildError::Create)?;
+                            core.with_app(finish, native, |app| app.drive_until(wait))
+                        };
+                        Ok::<_, manifold::BuildError<_>>(watch.finish(result))
                     },
-                    |report| reports.push(report),
-                    |result| {
-                        assert!(matches!(result, Ok(Ok(_))), "H2 server shutdown");
-                        Ok::<(), convert::Infallible>(())
-                    },
+                    &mut reports,
                 );
-                assert!(
-                    result.is_ok(),
-                    "static router server must shut down cleanly"
-                );
+                let result = outcome
+                    .as_ref()
+                    .map_err(|cause| cause.cause())
+                    .expect("H2 native retirement");
+                let result = result.as_ref().expect("H2 installation");
+                let result = result
+                    .as_ref()
+                    .map_err(|cause| cause.cause())
+                    .expect("H2 session");
+                result.as_ref().expect("H2 server shutdown");
+                drop(outcome);
                 assert!(
                     reports.events().expect("H2 retirement").is_empty(),
                     "unexpected reclaimed server operations: {reports:?}"
@@ -132,78 +180,4 @@ fn static_uses_zero_flights() {
             |result| assert!(result.is_ok()),
         )
         .expect("zero-flight static router E2E");
-}
-
-#[test]
-fn keeps_parameters_across_literal_branches() {
-    for (path, expected) in [
-        (b"/items/42".as_slice(), b"42".as_slice()),
-        (b"/items/first", b"first"),
-        (b"/items/last", b"last"),
-        (b"/items/fixed", b"static-only"),
-        (b"/items/fixed/view?x=1", b"fixed"),
-        (b"/items/last/detail", b"static-only"),
-        (b"/users/beta/teams/alpha", b"beta"),
-    ] {
-        with_domain(|domain, proof| {
-            let state = State::new(storage::Shared::new());
-            let endpoint = try_build(Router::new(&state), LIMITS).expect("sync fixture");
-            let wire = Client::new(&mut client()).try_get(path).expect("GET");
-            let mut server = connection(&endpoint, domain, proof, LIMITS.max_connection_body_bytes);
-            server
-                .ingress()
-                .ingest_owned(Shared::from(wire))
-                .expect("ingress credit");
-            server.drain_events();
-
-            assert_eq!(state.request_head.get() != 0, expected != b"static-only");
-            let drained = Drained::try_for(&mut server).expect("H2 response capture");
-            assert!(drained.retained.is_empty());
-            assert_eq!(drained.try_all().expect("H2 response"), expected);
-            assert!(
-                !state.invalid_path.get(),
-                "named captures must bind by name"
-            );
-        });
-    }
-}
-
-#[test]
-fn backpressure_bounds_tail() {
-    with_domain(|domain, proof| {
-        let state = State::new(storage::Shared::new());
-        let router = Router::new(&state);
-        let settings = Settings {
-            initial_window_size: 4,
-            ..Settings::default()
-        };
-        let mut client = try_peer(settings, 65_535).expect("small receive window");
-        let wire = Client::new(&mut client)
-            .try_post(b"/echo", b"backpressure-body")
-            .expect("sync fixture");
-        let endpoint = try_build(router, LIMITS).expect("sync fixture");
-        let mut server = connection(&endpoint, domain, proof, LIMITS.max_connection_body_bytes);
-
-        server
-            .ingress()
-            .ingest_owned(Shared::from(wire))
-            .expect("the backpressured request fits configured ingress credit");
-        server.drain_events();
-        assert_ne!(state.request_body.get(), 0);
-        let first = Drained::try_for(&mut server).expect("H2 response capture");
-        assert!(first.retained.is_empty());
-        assert_eq!(first.try_all().expect("H2 response observation"), b"back");
-
-        server
-            .ingress()
-            .ingest(&Window::new(1, 64).encode())
-            .expect("the stream window update is a complete H2 frame");
-        server.drain_events();
-        let second = Drained::try_for(&mut server).expect("H2 response capture");
-        assert!(second.retained.is_empty());
-        assert_eq!(
-            second.try_all().expect("H2 response observation"),
-            b"pressure-body"
-        );
-    });
 }

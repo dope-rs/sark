@@ -1,10 +1,10 @@
-use std::{ fmt, net, time};
+use std::{fmt, net, time};
 
 use dope::{
+    core::executor,
     core::{
         BranchError,
         driver::{
-            life::{creation, domain as generation},
             route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn},
             settings::{self, claim::Needs, errors},
         },
@@ -15,7 +15,6 @@ use dope::{
     },
     manifold::{app::receive, network::listener::config},
     net::tcp,
-    core::executor::{self, session::Completion},
 };
 use dope_test::{
     harness::{observe::VecCellExt as _, server::Pair},
@@ -24,25 +23,28 @@ use dope_test::{
 use sark_fiber::{Config, server::Serve};
 use sark_h1::server::{listener, run};
 
-
-pub fn completed<I: fmt::Debug, O, T, Q: executor::Startup>(
-    result: &sark_fiber::server::Outcome<'_, I, O, T, Q>,
+pub fn completed<I: fmt::Debug, O, Q: executor::Startup>(
+    result: &Result<executor::Requested<Q>, sark_fiber::server::Error<O, I, Q>>,
 ) where
     Q::Error: fmt::Debug,
 {
     use dope::core::topology::lending;
+    use sark_fiber::server::Error;
     match result {
-        Ok(Ok(output)) => { output.as_ref().expect("server execution"); }
-        Ok(Err(lending::Error::Build(cause))) => {
+        Ok(_) => {}
+        Err(Error::Output(cause)) => {
+            Err::<(), _>(cause).expect("server execution");
+        }
+        Err(Error::Run(lending::Error::Build(cause))) => {
             Err::<(), _>(cause).expect("server construction");
         }
-        Ok(Err(lending::Error::Run(cause))) => {
+        Err(Error::Run(lending::Error::Run(cause))) => {
             Err::<(), _>(cause.cause()).expect("server session");
         }
-        Err(BranchError::First(error)) => {
-            Err::<(), _>(error.cause.kind()).expect("server creation");
+        Err(Error::Create { cause, .. }) => {
+            Err::<(), _>(cause.kind()).expect("server creation");
         }
-        Err(BranchError::Second(error)) => {
+        Err(error @ Error::Close(_)) => {
             Err::<(), _>(error.cause()).expect("server retirement");
         }
     }
@@ -77,14 +79,20 @@ pub fn try_serve<A, S>(
 where
     A: Serve<S, Input = receive::Coupled, Config = Config>,
 {
-    let mut reports = Plan::try_reports(&plan).map_err(BranchError::Second)?;
-    let mut attempt = creation::Attempt::new();
-    let mut teardown = generation::Teardown::default();
-    let mut completion = Completion::new();
-    let result = A::serve(
-        plan.with_bound(listener), context, state, Config::new(tasks),
-        &mut attempt, &mut teardown, &mut completion, &mut reports,
-    )?;
+    let reports = Plan::try_reports(&plan).map_err(BranchError::Second)?;
+    let (result, reports) = A::serve_observed(
+        plan.with_bound(listener),
+        context,
+        state,
+        Config::new(tasks),
+        reports,
+    );
+    let result = match result {
+        Err(sark_fiber::server::Error::Run(dope::core::topology::lending::Error::Build(
+            sark_fiber::server::Build::Prepare(cause),
+        ))) => return Err(cause),
+        result => result,
+    };
     completed(&result);
     drop(result);
     reclaimed(&reports);

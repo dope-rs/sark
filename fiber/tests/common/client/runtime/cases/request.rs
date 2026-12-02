@@ -1,16 +1,12 @@
 use std::{convert::Infallible, net::SocketAddr};
 
+use dope::core::executor::task::time::sleep;
 use dope::{
-    core::driver::schedule::clock, manifold::client::attempt::queue::mailbox,
-    core::executor::drive,
+    core::driver::schedule::clock, core::executor::drive, manifold::client::attempt::queue::mailbox,
 };
-use dope_fiber::{BlockOn as _, task::time::sleep};
 use o3::alloc;
-use sark_client::{
-    Failure,
-    reply::{Contiguous, Scoped},
-};
 use sark_client::{self as client, config, dynamic::channel};
+use sark_client::{Failure, reply::Scoped};
 use sark_http::method::Method;
 
 use crate::common::client::{
@@ -71,68 +67,7 @@ impl<'a> Request<'a> {
         Self::new(flavor, addr, config, Method::GET, path, &[], &[])
     }
 
-    pub fn collect(self, terminal: fn(&dyn std::fmt::Debug) -> !) -> Contiguous {
-        self.try_run(|result| result.expect("HTTP response"), terminal)
-            .expect("HTTP request execution")
-    }
-
     pub fn try_run<R, C>(
-        self,
-        check: C,
-        terminal: fn(&dyn std::fmt::Debug) -> !,
-    ) -> Result<R, Error>
-    where
-        C: for<'d> FnOnce(Result<Contiguous, Failure<Infallible, mailbox::Error<'d>>>) -> R,
-    {
-        let Self {
-            flavor,
-            addr,
-            config,
-            method,
-            path,
-            headers,
-            body,
-        } = self;
-        match flavor {
-            Flavor::Fixed => pools::Plan::new(addr, config, 1, 1)
-                .map_err(Error::FixedPlan)?
-                .enter(
-                    (),
-                    move |mut app| -> Result<_, Step> {
-                        let client = app.handle;
-                        app.wait().map_err(Step::Wait)?;
-                        let outcome = app
-                            .app
-                            .block_on(client.collect_with(method, path, headers, body))
-                            .map_err(Step::Drive)?
-                            .map_err(Failure::widen);
-                        Ok::<R, Step>(check(outcome))
-                    },
-                    &mut Shutdown,
-                    terminal,
-                )
-                .map_err(Error::Fixed)?
-                .map_err(Error::Step),
-            Flavor::OnDemand => origins::Plan::new(config, 1, 1, 1)
-                .map_err(Error::DynamicPlan)?
-                .enter(
-                    (),
-                    move |mut app| -> Result<_, Step> {
-                        let client = app.handle;
-                        let outcome = app
-                            .app
-                            .block_on(client.collect_with(method, path, headers, body))
-                            .map_err(Step::Drive)?;
-                        Ok::<R, Step>(check(outcome))
-                    },
-                    &mut Shutdown,
-                    terminal,
-                )
-                .map_err(Error::Dynamic)?
-                .map_err(Error::Step),
-        }
-    }
-    pub fn try_scoped<R, C>(
         self,
         check: C,
         terminal: fn(&dyn std::fmt::Debug) -> !,
@@ -161,7 +96,7 @@ impl<'a> Request<'a> {
                         app.wait().map_err(Step::Wait)?;
                         let outcome = app
                             .app
-                            .block_on(client::Request::send_with(
+                            .drive(client::Request::send_with(
                                 &client, method, path, headers, body,
                             ))
                             .map_err(Step::Drive)?
@@ -177,11 +112,11 @@ impl<'a> Request<'a> {
                 .map_err(Error::DynamicPlan)?
                 .enter(
                     (),
-                    move |mut app| -> Result<_, Step> {
+                    move |app| -> Result<_, Step> {
                         let client = app.handle;
                         let outcome = app
                             .app
-                            .block_on(client::Request::send_with(
+                            .drive(client::Request::send_with(
                                 &client, method, path, headers, body,
                             ))
                             .map_err(Step::Drive)?;

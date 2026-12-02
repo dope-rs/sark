@@ -3,10 +3,7 @@ use std::time::Duration;
 use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::{segments, storage};
 use sark_fiber::request::BodyLen;
-use sark_http::{
-    payload::response::{Body as _, status},
-    request::{Bytes, body},
-};
+use sark_http::{payload::response::status, request::Bytes};
 
 use crate::common::retained::{Failure, State};
 use crate::common::route::body::OwnedReply;
@@ -14,7 +11,7 @@ use crate::common::route::body::OwnedReply;
 #[sark_fiber::request]
 pub struct SegmentedReq {
     #[raw_body]
-    pub payload: owned::Segments,
+    pub payload: Segments,
     #[body_len]
     pub len: BodyLen,
 }
@@ -43,9 +40,9 @@ pub struct DiscardReq {
 }
 
 #[sark_fiber::response(raw)]
-pub struct Borrowed<'req, 'd> {
+pub struct Borrowed<B> {
     pub status: status::Code,
-    pub body: body::Ref<'req, 'd>,
+    pub body: B,
 }
 
 #[sark_fiber::response(raw)]
@@ -55,7 +52,10 @@ pub struct HeldReply<'d> {
 }
 
 #[sark_fiber::handler]
-pub fn sync_segments<'state>(request: SegmentedReq, state: &State<'state>) -> Borrowed<'req, 'd> {
+pub fn sync_segments<'state, #[body] B>(
+    request: SegmentedReq,
+    state: &State<'state>,
+) -> Borrowed<B> {
     if request.payload.count() != segments::Count::TWO
         || request.payload.segment(0) != Some(b"abc".as_slice())
         || request.payload.segment(1) != Some(b"defg".as_slice())
@@ -80,33 +80,47 @@ pub async fn async_segments<'state>(
     state: &State<'state>,
     timer: Timer<'_>,
 ) -> OwnedReply {
-    if request.payload.count() != segments::Count::new(3) {
-        state.0.push(Failure::Count {
-            expected: segments::Count::new(3),
-            actual: request.payload.count(),
-        });
-    }
-    let pointers = request
-        .payload
-        .segments()
-        .map(|segment| segment.as_ptr())
-        .collect::<Vec<_>>();
-    state.delay(timer, Duration::from_millis(15)).await;
-    let after = request
-        .payload
-        .segments()
-        .map(|segment| segment.as_ptr())
-        .collect::<Vec<_>>();
-    if pointers != after {
-        state.0.push(Failure::Pointers(pointers, after));
-    }
-    let mut body = Vec::new();
-    for segment in request.payload.segments() {
-        body.extend_from_slice(segment);
-    }
-    OwnedReply {
-        status: status::Code::OK,
-        body,
+    match request.payload {
+        Some(payload) => {
+            let count = payload.count().get();
+            if count != 3 {
+                state.0.push(Failure::Count {
+                    expected: segments::Count::new(3),
+                    actual: segments::Count::new(count),
+                });
+            }
+            let pointers = (&payload)
+                .into_iter()
+                .map(|segment| segment.as_ptr())
+                .collect::<Vec<_>>();
+            state.delay(timer, Duration::from_millis(15)).await;
+            let after = (&payload)
+                .into_iter()
+                .map(|segment| segment.as_ptr())
+                .collect::<Vec<_>>();
+            if pointers != after {
+                state.0.push(Failure::Pointers(pointers, after));
+            }
+            let mut body = Vec::new();
+            for segment in &payload {
+                body.extend_from_slice(segment);
+            }
+            OwnedReply {
+                status: status::Code::OK,
+                body,
+            }
+        }
+        None => {
+            state.0.push(Failure::Count {
+                expected: segments::Count::new(3),
+                actual: segments::Count::new(0),
+            });
+            state.delay(timer, Duration::from_millis(15)).await;
+            OwnedReply {
+                status: status::Code::OK,
+                body: Vec::new(),
+            }
+        }
     }
 }
 
@@ -171,14 +185,15 @@ pub fn large_discard(_request: DiscardReq) -> OwnedReply {
 }
 
 #[sark_fiber::handler]
-pub fn fixed_echo(request: WholeReq) -> OwnedReply {
+pub fn fixed_echo<#[body] B>(request: WholeReq) -> OwnedReply {
+    let len = request.payload.len();
     OwnedReply {
         status: status::Code::OK,
         body: request
             .payload
-            .get(request.offset..)
-            .unwrap_or_default()
-            .to_vec(),
+            .project(0, request.offset..len)
+            .map(|body| body.as_ref().to_vec())
+            .unwrap_or_default(),
     }
 }
 
