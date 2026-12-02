@@ -7,7 +7,7 @@ use common::{
     hpack::Fields,
     protocol::{Session, conn::Controls, session::Frame},
 };
-use sark_core::manifold::stream::{Boundary, Section};
+use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole,
     conn::{Error, config::Config, event::Event, machine::Connection},
@@ -63,20 +63,18 @@ fn keeps_initial_phase() {
         }
         assert!(matches!(
             conn.ingress().poll_event(),
-            Some(Event::Headers {
+            Some(Event::Head {
                 stream_id,
                 head,
-                section: Section::Initial,
                 boundary: Boundary::More,
             }) if stream_id == stream && head.fields().get(b":status") == Some(b"103".as_slice())
         ));
         conn.ingress().resume().expect("resume final response once");
         assert!(matches!(
             conn.ingress().poll_event(),
-            Some(Event::Headers {
+            Some(Event::Head {
                 stream_id,
                 head,
-                section: Section::Initial,
                 boundary: Boundary::More,
             }) if stream_id == stream
                 && head.fields().get(b":status") == Some(b"200".as_slice())
@@ -134,9 +132,8 @@ fn informational_cannot_end() {
             } else {
                 assert!(matches!(
                     event,
-                    Event::Headers {
+                    Event::Head {
                         head,
-                        section: Section::Initial,
                         boundary: Boundary::End,
                         ..
                     } if head.fields().get(b"x-phase") == Some(b"retained".as_slice())

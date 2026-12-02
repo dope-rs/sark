@@ -1,17 +1,11 @@
-use o3::{
-    buffer::{hold, resident},
-};
+use o3::buffer::hold;
 use sark_core::{
     life::{self, exchange},
     manifold::task::response::State,
 };
-use sark_http::{
-    field::metadata::section::rules,
-    owner::{evidence, evidence::Sink as _},
-};
+use sark_http::owner::{evidence, evidence::Sink as _};
 
 use crate::{
-    conn::{event, machine},
     server::{response::Pending, state::Transitions},
     stream,
 };
@@ -28,19 +22,6 @@ pub struct Head<'d> {
     pub(in crate::server) linked: hold::Charge,
     pub(in crate::server) copied: bool,
     pub(in crate::server) count: Count,
-}
-
-pub struct Staged<'a, 'd, F: rules::Policy, E: event::Evidence> {
-    pub connection: &'a mut machine::Connection<
-        'd, crate::ServerRole, F, resident::Shared<'d>, rules::RejectPush, E,
-    >,
-    pub(in crate::server) stream: stream::Key,
-}
-
-impl<F: rules::Policy, E: event::Evidence> Drop for Staged<'_, '_, F, E> {
-    fn drop(&mut self) {
-        self.connection.streams().headers().discard(self.stream);
-    }
 }
 
 impl<'d> Head<'d> {
@@ -68,4 +49,3 @@ impl<'d> Head<'d> {
         }
     }
 }
-

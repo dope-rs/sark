@@ -1,4 +1,4 @@
-use o3::buffer::write;
+use o3::buffer::{pool, write};
 use sark_http::field::{
     Indexing,
     metadata::{
@@ -9,13 +9,18 @@ use sark_http::field::{
         packed::Decoded,
         section::{
             rules,
-            state::{complete, complete::Selection, decode},
+            state::{complete, decode},
             storage,
         },
     },
 };
 
-use crate::qpack::{decoder::Error, identity::Identity, literal};
+use crate::qpack::{
+    self,
+    decoder::{Error, ingress, inputs, lines},
+    identity::Identity,
+    literal,
+};
 
 fn subtract(available: usize, required: usize) -> Result<usize, Error> {
     available.checked_sub(required).ok_or(Error::FieldCapacity {
@@ -45,12 +50,10 @@ impl<'a> RawOutput<'a> {
     ) -> Result<(), Error> {
         let budget = subtract(self.remaining, 32)?;
         let mut field = self.fields.try_field()?;
-        let mut writer = field.payload();
-        let name_len = name.write_to(&mut writer, budget)?;
+        let name_len = name.write_to(&mut field, budget)?;
         let limit = subtract(budget, name_len)?;
-        let data_len = value.write_to(&mut writer, limit)?;
+        let data_len = value.write_to(&mut field, limit)?;
         self.remaining = subtract(limit, data_len)?;
-        writer.commit();
         Ok(field.finish(name_len, indexing)?)
     }
 
@@ -62,20 +65,20 @@ impl<'a> RawOutput<'a> {
         let limit = subtract(subtract(self.remaining, 32)?, name.len())?;
         self.remaining = subtract(limit, value.len())?;
         let mut field = self.fields.try_field()?;
-        let mut writer = field.payload();
         let (name_a, name_b) = name.parts();
-        write::Sink::write_slice(&mut writer, name_a)?;
-        write::Sink::write_slice(&mut writer, name_b)?;
+        write::Sink::write_slice(&mut field, name_a)?;
+        write::Sink::write_slice(&mut field, name_b)?;
         let (value_a, value_b) = value.parts();
-        write::Sink::write_slice(&mut writer, value_a)?;
-        write::Sink::write_slice(&mut writer, value_b)?;
-        writer.commit();
+        write::Sink::write_slice(&mut field, value_a)?;
+        write::Sink::write_slice(&mut field, value_b)?;
         Ok(field.finish(name.len(), Indexing::Allowed)?)
     }
 }
 
-pub(super) struct FieldOutput<'a, P: rules::Policy> {
-    consumer: complete::Decoder<'a, P>,
+pub(crate) struct FieldOutput<'a, P: rules::Policy, C: block::Initial> {
+    state: P::State<C>,
+    writer: storage::Writer<P::Block>,
+    scratch: &'a mut storage::Scratch,
     remaining: usize,
     identity: Option<&'a mut Identity>,
 }
@@ -85,21 +88,58 @@ pub(super) enum Name<'a, S: crate::Source + ?Sized> {
     Literal(literal::Literal<'a, S>),
 }
 
-impl<'a, P: rules::Policy> FieldOutput<'a, P> {
-    pub(super) fn new(
-        consumer: complete::Decoder<'a, P>,
+impl<'a, P: rules::Policy, C: block::Initial> FieldOutput<'a, P, C> {
+    pub(crate) fn try_new(
+        pool: &mut pool::Growing,
+        scratch: &'a mut storage::Scratch,
+        kind: block::Kind,
+        connect: block::Connect,
         left: usize,
         identity: Option<&'a mut Identity>,
-    ) -> Self {
-        Self {
-            consumer,
+    ) -> Result<Self, Error> {
+        let lease = pool.try_acquire()?.ok_or(Error::PoolEmpty)?;
+        let writer =
+            storage::Writer::try_new(lease).map_err(|cause| lower::Error::Capacity { cause })?;
+        scratch.clear();
+        Ok(Self {
+            state: <P::State<C> as complete::Sink<P, C>>::h3(kind, connect),
+            writer,
+            scratch,
             remaining: left,
             identity,
+        })
+    }
+
+    pub(crate) fn decode<'source, A: rules::Push, I: inputs::Input<'source>>(
+        &mut self,
+        plan: inputs::DecodePlan<I>,
+        name: &mut buffer::Names,
+        value: &mut buffer::Values,
+        encoder: &ingress::State,
+    ) -> Result<(), Error> {
+        let (input, required, base) = plan.into_parts();
+        let mut scratch = Scratch::new(name, value);
+        let lines = lines::Lines {
+            input,
+            base,
+            output: lines::Fields::<P, A, C> {
+                output: self,
+                scratch: &mut scratch,
+                push: core::marker::PhantomData,
+            },
+        };
+        match required {
+            qpack::Requirement::Static => lines.decode(lines::Static),
+            qpack::Requirement::Dynamic(required) => {
+                lines.decode(lines::Dynamic::new(&encoder.table(), required))
+            }
         }
     }
 
-    pub(super) fn finish(self) -> Result<decode::Final<P>, Error> {
-        Ok(self.consumer.finish()?)
+    pub(crate) fn finish(self) -> Result<decode::Final<P, C>, Error> {
+        <P::State<C> as complete::Sink<P, C>>::finish(self.state, self.writer, self.scratch)
+            .map_err(Into::<lower::Error>::into)
+            .map_err(Into::into)
     }
 
     /// Lowers an already materialized static or dynamic table entry directly.
@@ -115,11 +155,19 @@ impl<'a, P: rules::Policy> FieldOutput<'a, P> {
         if let Some(identity) = &mut self.identity {
             identity.try_field(name.span(), value.span())?;
         }
-        match self.consumer.select(name) {
-            Selection::Skipped(field) => field.validate(value.validation()),
-            Selection::Buffered(field) => field
-                .push::<A>(value, Indexing::Allowed)
-                .map_err(Into::<lower::Error>::into)?,
+        let decision = <P::State<C> as complete::Sink<P, C>>::select(&mut self.state, name);
+        rules::Validate::value(&mut self.state, value.validation());
+        if let decode::Indexed::Buffered(rule) = decision {
+            <P::State<C> as complete::Sink<P, C>>::push::<A>(
+                &mut self.state,
+                &mut self.writer,
+                self.scratch,
+                rule,
+                name.span(),
+                value.span(),
+                Indexing::Allowed,
+            )
+            .map_err(Into::<lower::Error>::into)?;
         }
         self.remaining = left;
         Ok(())
@@ -137,29 +185,37 @@ impl<'a, P: rules::Policy> FieldOutput<'a, P> {
             Name::Known(name) => (name, subtract(budget, name.span().len())?),
             Name::Literal(name) => name.decode_name(&mut *scratch.name, budget)?,
         };
-        let decision = self.consumer.select(name);
+        let decision = <P::State<C> as complete::Sink<P, C>>::select(&mut self.state, name);
         match decision {
-            Selection::Skipped(field) => {
+            decode::Indexed::Skip => {
                 let left = if let Some(identity) = &mut self.identity {
                     let (value, left) = value.decode_into(&mut *scratch.value, limit)?;
                     identity.try_field(name.span(), value.span())?;
-                    field.validate(value.validation());
+                    rules::Validate::value(&mut self.state, value.validation());
                     left
                 } else {
                     let (len, valid) = value.validate(limit)?;
-                    field.validate(valid);
+                    rules::Validate::value(&mut self.state, valid);
                     subtract(limit, len)?
                 };
                 self.remaining = left;
             }
-            Selection::Buffered(field) => {
+            decode::Indexed::Buffered(rule) => {
                 let (value, left) = value.decode_into(&mut *scratch.value, limit)?;
                 if let Some(identity) = &mut self.identity {
                     identity.try_field(name.span(), value.span())?;
                 }
-                field
-                    .push::<A>(value, indexing)
-                    .map_err(Into::<lower::Error>::into)?;
+                rules::Validate::value(&mut self.state, value.validation());
+                <P::State<C> as complete::Sink<P, C>>::push::<A>(
+                    &mut self.state,
+                    &mut self.writer,
+                    self.scratch,
+                    rule,
+                    name.span(),
+                    value.span(),
+                    indexing,
+                )
+                .map_err(Into::<lower::Error>::into)?;
                 self.remaining = left;
             }
         }

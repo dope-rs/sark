@@ -9,7 +9,7 @@ use o3::{
         storage::{self, provided::account},
         write::consume,
     },
-    depot::{arena::slab::lookup, map::direct, queue::group},
+    depot::{arena::slab::lookup, queue::group},
     mem::rc,
 };
 use sark_core::{
@@ -17,8 +17,7 @@ use sark_core::{
     manifold::client::{event, io},
 };
 use sark_http::{
-    field::metadata::lower,
-    owner::handoff,
+    field::metadata::{hpack::decode, lower},
     payload::{
         owned,
         response::{exact, status::Code},
@@ -29,7 +28,7 @@ use crate::{
     conn::{self, outputs},
     flow,
     frame::{self, numbers},
-    hpack::{decode, encode},
+    hpack::encode,
     stream,
 };
 
@@ -37,13 +36,13 @@ use crate::{
 pub enum Error {
     Egress(group::Error<1>),
     RetainedCharge(hold::Overflow),
-    Incoming(direct::Error<stream::Key>),
+    Incoming(sark_core::manifold::schedule::Insert<stream::Key, ()>),
     IncomingBody {
-        slot: direct::Error<stream::Key>,
+        slot: sark_core::manifold::schedule::Insert<stream::Key, ()>,
         error: body::Error,
     },
     IncomingSegments {
-        slot: direct::Error<stream::Key>,
+        slot: sark_core::manifold::schedule::Insert<stream::Key, ()>,
         error: segments::Error,
     },
     Exhausted(alloc::Exhausted),
@@ -53,7 +52,6 @@ pub enum Error {
     Request(owned::Error),
     Response(owned::Error),
     Informational(Code),
-    Handoff(handoff::Error),
     Build(storage::BuildError<consume::Error>),
     Size(exact::Overflow),
     Deadline(deadline::Error<stream::Key>),
@@ -193,7 +191,7 @@ impl Class {
     }
 
     const fn hold(error: &hold::Error) -> Self {
-        use resident::copy;
+        use o3::buffer::storage::alloc as copy;
 
         match error {
             hold::Error::Range(_) => Self::Protocol(numbers::ErrorCode::InternalError),
@@ -208,8 +206,8 @@ impl Class {
 
     const fn owned(error: &owned::Error) -> Self {
         match error {
-            owned::Error::Metadata(_)
-            | owned::Error::Retain(_)
+            owned::Error::Storage(storage::AllocError::Budget(never)) => match *never {},
+            owned::Error::Retain(_)
             | owned::Error::Storage(storage::AllocError::Exhausted(_))
             | owned::Error::Build(storage::BuildError::Exhausted(_)) => {
                 Self::Unavailable(numbers::ErrorCode::InternalError)
@@ -218,7 +216,7 @@ impl Class {
             | owned::Error::Build(
                 storage::BuildError::Capacity(_) | storage::BuildError::Build(_),
             ) => Self::Capacity,
-            owned::Error::Discarded | owned::Error::Build(storage::BuildError::Length(_)) => {
+            owned::Error::Build(storage::BuildError::Length(_)) => {
                 Self::Protocol(numbers::ErrorCode::InternalError)
             }
         }
@@ -278,20 +276,15 @@ impl Error {
                 segments::Error::SegmentCapacity(_) | segments::Error::ChainCapacity(_) => {
                     Class::Pressure
                 }
-                segments::Error::DifferentPool
-                | segments::Error::Count(_)
+                segments::Error::Count(_)
                 | segments::Error::Logical(_)
                 | segments::Error::Resident(_)
                 | segments::Error::Boundary(_) => {
                     Class::Protocol(numbers::ErrorCode::InternalError)
                 }
             },
-            Self::Request(error)
-            | Self::Response(error)
-            | Self::Handoff(handoff::Error::Retain(error)) => Class::owned(error),
-            Self::Handoff(handoff::Error::Overflow(error)) | Self::RetainedCharge(error) => {
-                Class::overflow(error)
-            }
+            Self::Request(error) | Self::Response(error) => Class::owned(error),
+            Self::RetainedCharge(error) => Class::overflow(error),
             Self::Resident(error) => Class::resident(error),
             Self::Authority(_) | Self::Informational(_) => {
                 Class::Protocol(numbers::ErrorCode::InternalError)

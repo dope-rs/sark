@@ -8,16 +8,9 @@ use dope_quic::{
     errors, stream,
     wire::stream::{Id, Kind},
 };
-use o3::buffer::{
-    hold::{
-        self,
-        evidence::Mode,
-    },
-};
+use o3::buffer::hold::{self, evidence::Mode};
 use resident::Local;
-use sark_core::{
-    life::{self, Observer as _, audit, exchange, mode, owners},
-};
+use sark_core::life::{self, Observer as _, audit, exchange, mode, owners};
 use sark_http::{
     field::metadata::section::rules,
     owner::{self, cause},
@@ -55,12 +48,31 @@ impl<'a, O, C> Projection<'a, O, C> {
 }
 
 impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
-    pub(in crate::manifold) fn close<P: rules::Policy>(
+    pub(in crate::manifold) fn close<
+        P: rules::Policy,
+        H: sark_http::field::metadata::block::Initial,
+    >(
         self,
-        session: manifold::Session<'_, P>,
+        session: manifold::Session<'_, P, H>,
     ) -> Closed {
         if O::ENABLED {
-            session.close(|effect| Projection::new(self.observer, self.handle).unstage(effect));
+            let mut queues = session.h3.queues;
+            let order = [
+                crate::conn::io::write::budget::WriteClass::Critical,
+                crate::conn::io::write::budget::WriteClass::Regular,
+            ]
+            .map(|class| (class.lane(), ()));
+            while let Some((id, charge)) = queues
+                .writes
+                .take_first(order)
+                .map(|((), (write, _))| (write.stream_id(), write.retained()))
+            {
+                Projection::new(self.observer, self.handle).unstage(owner::Effect::new(
+                    id,
+                    charge,
+                    owner::Change::StagingReleased(cause::Staging::Closed),
+                ));
+            }
         } else {
             drop(session);
         }
@@ -110,12 +122,15 @@ where
 
     fn release(
         &mut self,
+        _: (),
         proof: <O::Retention as Mode>::Projection,
         source: admit::Source,
         gone: release::Cause,
     ) {
         let id = source.id();
-        if id.kind() != Kind::ClientBidi { return; }
+        if id.kind() != Kind::ClientBidi {
+            return;
+        }
         let cause = match gone {
             release::Cause::Acked => cause::Transport::Acked,
             release::Cause::ResetAcked => return,
@@ -176,21 +191,21 @@ where
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
     O::Retention: release::Mode,
 {
-    pub(in crate::manifold) fn reset_bound<'conn, B: stream::Recv, const RECONCILE: bool>(
+    pub(in crate::manifold) fn reset_bound<'conn, B: stream::Recv>(
         mut self,
-        quic: &mut scope::Access<'conn, 'd, ID, B, RECONCILE>,
+        quic: &mut scope::Access<'conn, 'd, ID, B>,
         handle: resident::Handle<'conn>,
         code: frame::ErrorCode,
     ) {
         let code = errors::Code::from_u16(code.wire_code());
-        if let Err(error) = quic.streams().try_reset(handle, code, &mut self) {
+        if let Err(error) = quic.try_reset(handle, code, &mut self) {
             manifold::close_connection_scoped(quic, Reset::from(error).code(&mut self));
         }
     }
 
-    pub(in crate::manifold) fn reset<B: stream::Recv, const RECONCILE: bool>(
+    pub(in crate::manifold) fn reset<B: stream::Recv>(
         mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
+        quic: &mut scope::Access<'_, 'd, ID, B>,
         target: crate::stream::Target,
         code: frame::ErrorCode,
     ) {
@@ -199,30 +214,24 @@ where
         }
     }
 
-    fn try_reset<B: stream::Recv, const RECONCILE: bool>(
+    fn try_reset<B: stream::Recv>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
+        quic: &mut scope::Access<'_, 'd, ID, B>,
         target: crate::stream::Target,
         code: frame::ErrorCode,
     ) -> Result<(), Reset> {
         let code = errors::Code::from_u16(code.wire_code());
-        let origin = quic.streams().resident().origin();
+        let origin = quic.resident_origin();
         let id = target.stream_id();
-        let mut table = quic.streams();
         if let Some(key) = target.key() {
             let local = Local::new(id, key);
-            let slots = table.resident();
-            let owner = slots.owner(origin).map_err(Reset::Foreign)?;
-            let bound = slots.bind(owner, local).map_err(Reset::Stale)?;
-            table.try_reset(bound, code, self).map_err(Reset::from)?;
+            let owner = quic.resident_owner(origin).map_err(Reset::Foreign)?;
+            let bound = quic.bind_resident(owner, local).map_err(Reset::Stale)?;
+            quic.try_reset(bound, code, self).map_err(Reset::from)?;
             return Ok(());
         }
-        let id = table.view().resolve_send(id).map_err(Reset::Stream)?;
-        table
-            .send()
-            .reset_with(id, code, self)
-            .map_err(Reset::Stream)?;
+        let id = quic.resolve_send(id).map_err(Reset::Stream)?;
+        quic.reset_with(id, code, self).map_err(Reset::Stream)?;
         Ok(())
     }
 }
-

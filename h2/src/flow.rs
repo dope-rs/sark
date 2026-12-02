@@ -139,10 +139,10 @@ pub struct Pair<'a> {
     pub stream: &'a mut Window,
 }
 
-pub(crate) struct Debit<'a> {
+pub(crate) struct Debit<'a, T = u32> {
     pair: Pair<'a>,
     stream: stream::Key,
-    length: numbers::Length,
+    length: numbers::Length<T>,
 }
 
 #[must_use = "reserved flow credit must be accepted, canceled, or transferred"]
@@ -170,15 +170,40 @@ impl<'a> Pair<'a> {
             stream,
         }
     }
+
+    pub(crate) fn debit(
+        self,
+        stream: stream::Key,
+        frame: numbers::Limit,
+        len: core::num::NonZero<usize>,
+        room: core::num::NonZero<usize>,
+        max: core::num::NonZero<usize>,
+    ) -> core::ops::ControlFlow<crate::conn::DataBlock, Debit<'a, core::num::NonZero<usize>>> {
+        let Some(conn) = core::num::NonZero::new(self.conn.available()) else {
+            return core::ops::ControlFlow::Break(crate::conn::DataBlock::ConnectionFlow);
+        };
+        let Some(window) = core::num::NonZero::new(self.stream.available()) else {
+            return core::ops::ControlFlow::Break(crate::conn::DataBlock::StreamFlow);
+        };
+        let length = frame.take_positive(len.min(room).min(max).min(conn).min(window));
+        core::ops::ControlFlow::Continue(Debit {
+            pair: self,
+            stream,
+            length,
+        })
+    }
 }
 
-impl Debit<'_> {
-    pub(crate) fn length(&self) -> numbers::Length {
+impl<T: Copy> Debit<'_, T>
+where
+    numbers::Length<T>: Into<numbers::Length>,
+{
+    pub(crate) fn length(&self) -> numbers::Length<T> {
         self.length
     }
 
     pub(crate) fn commit(self) {
-        let amount = self.length.into_u32() as i32;
+        let amount = Into::<numbers::Length>::into(self.length).into_u32() as i32;
         self.pair.conn.value -= amount;
         self.pair.conn.committed -= amount;
         self.pair.stream.value -= amount;
@@ -186,7 +211,7 @@ impl Debit<'_> {
     }
 
     pub(crate) fn reserve(self) -> Reserved {
-        let amount = self.length.into_u32();
+        let amount = Into::<numbers::Length>::into(self.length).into_u32();
         self.pair.conn.value -= amount as i32;
         self.pair.stream.value -= amount as i32;
         Reserved {

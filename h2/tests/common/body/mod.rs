@@ -1,14 +1,17 @@
-use std::{convert::Infallible, net, time::Duration};
+use o3::buffer::segments;
+use sark_http::payload::response::dispatch;
+
+use std::{convert::Infallible, net, ops::ControlFlow, time::Duration};
 
 use dope::{
     core::{driver::route::KeyTag, io::socket::option::Switch},
     manifold::app::env::quota::PerIp,
 };
-use sark_h2::{conn::DataOutcome, frame::numbers};
+use sark_h2::{conn::DataBlock, frame::numbers};
 use sark_http::{field, o3::buffer::resident::bound, payload::response::status::Code};
 
 use crate::common::headers::{TEXT, entry};
-use crate::common::session::{Connect, Serve};
+use crate::common::session::{Connect, try_serve};
 
 pub mod fairness;
 
@@ -26,21 +29,15 @@ use dope::{
     net::tcp,
 };
 use dope_test::harness::server::Pair;
-use sark_core::manifold::stream::Boundary;
+use sark_core::manifold::{Invoke, Route, stream::Boundary};
 use sark_h2::{
     ClientRole,
     conn::{Error, event::Event, machine::Connection},
     frame::Ack,
-    server::{
-        self, Config, runtime,
-        service::{Handler, Request},
-    },
+    server::{self, Config, runtime, service::Request},
     stream::Id,
 };
-use sark_http::{
-    payload::response::{Fixed, headers},
-    request::body,
-};
+use sark_http::payload::response::{Fixed, headers};
 
 pub fn headers<'f>(
     path: &'f [u8],
@@ -102,16 +99,16 @@ pub enum ReadError {
     Io(io::Error),
     Protocol(Error),
     Closed,
-    Send(DataOutcome),
+    Send(DataBlock),
 }
 
-pub trait Peer {
+pub trait Peer<'d> {
     fn try_send_all(&mut self, id: Id, bytes: &[u8], fin: bool) -> Result<(), ReadError>;
     fn try_flush(&mut self, socket: &mut TcpStream) -> io::Result<()>;
     fn try_events<T>(
         &mut self,
         socket: &mut TcpStream,
-        visit: impl FnMut(Event) -> Option<T>,
+        visit: impl FnMut(Event<'d, ClientRole>) -> Option<T>,
     ) -> Result<T, ReadError>;
     fn try_ping(&mut self, socket: &mut TcpStream) -> Result<(), ReadError>;
     fn try_read(&mut self, socket: &mut TcpStream, id: Id) -> Result<Vec<u8>, ReadError>;
@@ -122,7 +119,7 @@ pub trait Peer {
     ) -> Result<numbers::ErrorCode, ReadError>;
 }
 
-impl Peer for Connection<ClientRole> {
+impl<'d> Peer<'d> for Connection<'d, ClientRole> {
     fn try_send_all(&mut self, id: Id, bytes: &[u8], fin: bool) -> Result<(), ReadError> {
         let mut offset = 0;
         while offset < bytes.len() {
@@ -135,10 +132,10 @@ impl Peer for Connection<ClientRole> {
                 )
                 .map_err(ReadError::Protocol)?;
             let written = match written {
-                DataOutcome::Sent(count) => count,
-                other => return Err(ReadError::Send(other)),
+                ControlFlow::Continue(count) => count,
+                ControlFlow::Break(block) => return Err(ReadError::Send(block)),
             };
-            offset += written.get();
+            offset += written;
         }
         Ok(())
     }
@@ -158,7 +155,7 @@ impl Peer for Connection<ClientRole> {
     fn try_events<T>(
         &mut self,
         socket: &mut TcpStream,
-        mut visit: impl FnMut(Event) -> Option<T>,
+        mut visit: impl FnMut(Event<'d, ClientRole>) -> Option<T>,
     ) -> Result<T, ReadError> {
         let mut input = [0; 16 * 1024];
         loop {
@@ -195,7 +192,12 @@ impl Peer for Connection<ClientRole> {
     fn try_read(&mut self, socket: &mut TcpStream, id: Id) -> Result<Vec<u8>, ReadError> {
         let mut body = Vec::new();
         self.try_events(socket, |event| match event {
-            Event::Headers {
+            Event::Head {
+                stream_id: seen,
+                boundary,
+                ..
+            }
+            | Event::Trailers {
                 stream_id: seen,
                 boundary,
                 ..
@@ -205,7 +207,9 @@ impl Peer for Connection<ClientRole> {
                 data,
                 boundary,
             } if seen == id => {
-                data.for_each(|segment| body.extend_from_slice(segment));
+                for segment in data.chunks() {
+                    body.extend_from_slice(segment);
+                }
                 matches!(boundary, Boundary::End).then_some(())
             }
             _ => None,
@@ -242,15 +246,14 @@ pub fn serve(
     let bind = pair.addr();
     pair.run(
         move |context, listener| {
-            let reports = Echo
-                .try_serve(
-                    server.try_plan(bind).expect("H2 server plan"),
-                    context,
-                    listener,
-                    crate::common::recover,
-                    terminal,
-                )
-                .expect("H2 server resources");
+            let reports = try_serve(
+                server::service::Route::<_, bound::Unbounded>::new(Echo),
+                server.try_plan(bind).expect("H2 server plan"),
+                context,
+                listener,
+                terminal,
+            )
+            .expect("H2 server resources");
             assert!(
                 reports.events().expect("H2 retirement").is_empty(),
                 "{reports:?}"
@@ -271,18 +274,30 @@ pub fn serve(
 
 pub struct Echo;
 
-impl Handler for Echo {
-    type Egress<'d> = bound::Unbounded;
-    type Output<'req, 'd>
-        = Fixed<[headers::Entry<'req>; 1], body::Ref<'req, 'd>>
-    where
-        Self: 'req,
-        'd: 'req;
+impl Route<Self> for Echo {
+    type Request = Request<'static>;
+    type Kind = dispatch::Sync;
+    type Stream<'d> = dispatch::Never;
+    type Bound<'d> = bound::Unbounded;
+}
 
-    fn handle<'req, 'd>(&'req self, request: Request<'req, 'd>) -> Self::Output<'req, 'd>
+impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
+    for Echo
+{
+    type Response<'req>
+        = Fixed<[headers::Entry<'req>; 1], &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>
     where
         'd: 'req,
+        Self: 'req;
+
+    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+        request: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+        _: &'state Self,
+    ) -> Self::Response<'req>
+    where
+        'state: 'req,
+        'd: 'req,
     {
-        Fixed::new(Code::OK, [TEXT], request.body())
+        Fixed::new(Code::OK, [TEXT], request.body)
     }
 }

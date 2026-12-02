@@ -2,7 +2,7 @@ use std::num;
 
 use o3::buffer::{
     storage,
-    write::{Init as _, SpareExt as _, consume},
+    write::{Init as _, consume},
 };
 
 mod raw;
@@ -309,11 +309,7 @@ impl<'p> Frame<'p> {
     /// written once; freezing transfers the same allocation into egress.
     pub fn try_owned(self) -> Result<storage::Shared, storage::BuildError<consume::Error>> {
         let mut owned = storage::Owned::try_with(self.plan.wire_len)?;
-        let mut spare = owned.spare();
-        let mut writer = spare.bounded();
-        writer.try_init(&self).map_err(storage::BuildError::Build)?;
-        writer.commit();
-        spare.commit();
+        owned.try_init(&self).map_err(storage::BuildError::Build)?;
         Ok(owned.freeze())
     }
 }

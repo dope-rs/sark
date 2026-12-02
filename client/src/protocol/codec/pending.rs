@@ -1,10 +1,11 @@
+use o3::buffer::storage::Shared;
 use o3::{
     alloc,
     buffer::{hold, resident, storage::Owned, write::SpareExt as _},
 };
 
-use crate::protocol::Error;
 use super::output;
+use crate::protocol::Error;
 
 pub(super) struct Pending<'d> {
     owner: Option<Owned<resident::Budget<'d>>>,
@@ -34,28 +35,28 @@ impl<'d> Pending<'d> {
             Some(owner) => owner,
             None => self.owner.insert(
                 Owned::try_allocate(&budget, output::DATA_LIMIT)
-                    .map_err(|error| Error::Retention(hold::Error::Resident(error)))?,
+                    .map_err(|error| Error::Retention(hold::Error::Resident(error.into())))?,
             ),
         };
         let mut spare = owner.spare();
         spare.write(bytes);
-        spare.commit();
+        o3::buffer::write::Commit::commit(spare);
         Ok(())
     }
 
-    pub(super) fn take_full(&mut self) -> Option<resident::Shared<'d>> {
+    pub(super) fn take_full(&mut self) -> Option<Shared<resident::State<'d>>> {
         self.owner
             .take_if(|owner| owner.len() == output::DATA_LIMIT)
-            .map(<Owned<resident::Budget<'d>>>::freeze)
+            .map(Shared::<resident::State<'d>>::from)
     }
 
-    pub(super) fn finish(&mut self) -> Result<Option<resident::Shared<'d>>, Error> {
+    pub(super) fn finish(&mut self) -> Result<Option<Shared<resident::State<'d>>>, Error> {
         if let Some(owner) = self.owner.as_mut()
             && let Err(error) = owner.try_compact()
         {
             return Err(Error::Compact(alloc::Error::from(error)));
         }
-        Ok(self.owner.take().map(<Owned<resident::Budget<'d>>>::freeze))
+        Ok(self.owner.take().map(Shared::<resident::State<'d>>::from))
     }
 }
 

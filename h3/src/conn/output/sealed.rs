@@ -1,11 +1,12 @@
 use o3::buffer::segments;
 use sark_http::payload::response::dispatch::chunk::Chunk;
 
-use crate::conn::output::WritePayload;
+use dope_quic::stream::send::Buffer;
 
 pub trait Sealed {}
 
-impl Sealed for WritePayload<'_> {}
+impl Sealed for Buffer<'_> {}
 impl Sealed for Vec<u8> {}
 impl Sealed for Chunk<'_> {}
-impl Sealed for segments::Source<'_> {}
+impl Sealed for segments::raw::Data<'_, (), core::convert::Infallible> {}
+impl Sealed for &mut Option<segments::raw::Data<'_, (), core::convert::Infallible>> {}

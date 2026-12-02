@@ -2,23 +2,16 @@ use std::{marker, mem};
 
 use dope_quic::{
     conn::stream::resident::Origin,
-    wire::{
-        stream::{Direction, Id},
-        varint,
-    },
+    wire::stream::{Direction, Id},
 };
 use o3::{
     buffer::{hold, segments, storage::inline},
     depot::{array::Index, map, queue::ring},
 };
-use sark_core::manifold::stream::Boundary;
-use sark_http::{
-    field,
-    field::metadata::section::{rules, state::Selected},
-};
+use sark_http::field::metadata::section::{rules, state::Selected};
 
 use self::{
-    io::{ingress::stream::table, outbound, replies, write},
+    io::{ingress::stream::table, replies, write},
     options::plan,
 };
 use crate::{
@@ -36,12 +29,11 @@ pub mod options;
 pub mod output;
 pub mod push;
 pub use discard::Discard;
-pub use error::Error;
+pub use error::{Error, Kind};
 
 pub const INLINE_PREFIX_CAPACITY: usize = inline::CAPACITY;
 
 pub struct Settings {
-    pub(super) role: event::Role,
     pub(super) local_settings: frame::Settings,
     pub(super) peer_settings: Option<frame::Settings>,
     pub(super) max_frame_size: usize,
@@ -59,7 +51,7 @@ impl Settings {
 
 pub(super) struct QpackState {
     pub(super) qpack_encoder: encoder::State,
-    pub(super) pending_encoder: Option<ring::Fifo<(output::WritePrefix, u64)>>,
+    pub(super) pending_encoder: Option<ring::Fifo<(crate::frame::Prefix, u64)>>,
     pub(super) qpack_decoder: decoder::Decoder,
     pub(super) feedback: State,
     blocked: blocked::Blocked,
@@ -241,99 +233,70 @@ pub enum CreditMode {
     Held,
 }
 
-pub(super) struct IngressState<'d> {
+pub(super) struct IngressState<'d, E> {
+    pub(in crate::conn) waiters: io::ingress::wait::Table,
+    pub(in crate::conn) receive_credits: ring::Fifo<(write::Credit, usize)>,
+    pub(in crate::conn) events: ring::Fifo<E>,
+    pub(in crate::conn) cancellations: usize,
     pub(super) budget: ByteBudget,
-    pub(super) segments: segments::source::ContiguousPool<'d>,
+    pub(super) segments: o3::mem::raw::Owner<
+        segments::raw::Header<
+            o3::buffer::storage::NonEmpty<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+        >,
+    >,
     pub(super) data_credit: CreditMode,
 }
 
-pub struct Connection<'d, P: rules::Policy = rules::RetainRaw, A: rules::Push = rules::RejectPush> {
+pub struct Connection<
+    'd,
+    P: rules::Policy = rules::RetainRaw,
+    A: rules::Push = rules::RejectPush,
+    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+> {
     pub(super) settings: Settings,
     pub(super) qpack: QpackState,
     pub(super) session: SessionState,
     streams: table::Table<'d>,
-    pub(super) queues: write::Queues<'d, Selected<P>, P::Block>,
-    pub(super) ingress: IngressState<'d>,
+    pub(super) ingress:
+        IngressState<'d, event::Event<'d, Selected<P>, P::Block, event::Token, Id, H>>,
+    pub(super) queues: write::Queues<'d>,
     pub(super) validation: marker::PhantomData<fn() -> (P, A)>,
 }
 
-impl<'d> Connection<'d> {
-    pub fn with_role(role: event::Role) -> Result<Self, options::Error> {
-        Self::with_config(role, options::Config::default())
+impl<'d, H: sark_http::field::metadata::block::Initial>
+    Connection<'d, rules::RetainRaw, rules::RejectPush, H>
+{
+    pub fn new() -> Result<Self, options::Error> {
+        Self::with_config(options::Config::default())
     }
 
-    pub fn with_config(role: event::Role, config: options::Config) -> Result<Self, options::Error> {
-        plan::Config::new(config)?.build(role)
+    pub fn with_config(config: options::Config) -> Result<Self, options::Error> {
+        plan::Config::new(config)?.build()
     }
 
-    pub fn with_push<A: rules::Push>(
-        role: event::Role,
-    ) -> Result<Connection<'d, rules::RetainRaw, A>, options::Error> {
-        plan::Config::new(options::Config::default())?.build::<rules::RetainRaw, A>(role)
+    pub fn with_push<A: rules::Push>()
+    -> Result<Connection<'d, rules::RetainRaw, A, H>, options::Error> {
+        plan::Config::new(options::Config::default())?.build()
     }
 }
 
-impl<'d, P: rules::Policy, A: rules::Push> Connection<'d, P, A> {
-    pub fn control(&mut self) -> io::Control<'_, 'd, P, A> {
+impl<'d, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
+    Connection<'d, P, A, H>
+{
+    pub fn control(&mut self) -> io::Control<'_, 'd, P, A, H> {
         io::Control::new(self)
     }
 
-    pub fn reply(&mut self) -> replies::Reply<'_, 'd, P, A> {
+    pub fn reply(&mut self) -> replies::Reply<'_, 'd, P, A, H> {
         replies::Reply::new(self)
     }
 
-    pub fn events(&mut self) -> io::Events<'_, 'd, P, A> {
+    pub fn events(&mut self) -> io::Events<'_, 'd, P, A, H> {
         io::Events::new(self)
     }
 
     pub fn settings(&self) -> &Settings {
         &self.settings
-    }
-
-    pub(in crate::conn) fn stage<'a, S: field::Source>(
-        &'a mut self,
-        target: stream::Target,
-        kind: varint::VarInt,
-        leading: Option<varint::VarInt>,
-        source: S,
-        boundary: Boundary,
-    ) -> Result<outbound::Prepared<'a, 'd, P>, Error> {
-        let qpack = self.session.qpack_encoder;
-        // Config already admits the table's byte extent in the u32 domain.
-        let encoder_capacity =
-            o3::depot::capacity::Count::new((self.qpack.qpack_encoder.maximum() / 32) as u32);
-        let (fields, method) = outbound::Section::frame(
-            target,
-            kind,
-            leading,
-            &mut self.qpack.qpack_encoder,
-            self.settings.peer_settings.as_ref(),
-            source,
-            boundary,
-        )?;
-        let method = if self.settings.role == event::Role::Client {
-            method
-        } else {
-            None
-        };
-        let outgoing = match self
-            .streams
-            .outgoing(&self.ingress.segments, target, method)
-        {
-            Ok(outgoing) => outgoing,
-            Err(error) => {
-                fields.discard();
-                return Err(error);
-            }
-        };
-        Ok(outbound::Prepared::new(
-            fields,
-            &mut self.queues,
-            qpack,
-            outgoing,
-            &mut self.qpack.pending_encoder,
-            encoder_capacity,
-        ))
     }
 
     pub(crate) fn origin(&self) -> Option<Origin> {
@@ -362,11 +325,11 @@ impl<'d, P: rules::Policy, A: rules::Push> Connection<'d, P, A> {
     pub fn retained(&self, id: Id) -> Result<hold::Charge, Error> {
         let mut retained = Ok(hold::Charge::default());
         for lane in [Index::at::<0>(), Index::at::<1>()] {
-            self.queues.writes.visit_owner(id.get(), lane, |write| {
+            for write in self.queues.writes.iter_owner(id.get(), lane) {
                 if let Ok(total) = retained {
                     retained = total.try_add(write.retained());
                 }
-            });
+            }
         }
         retained.map_err(Error::Retention)
     }
@@ -379,8 +342,12 @@ impl<'d, P: rules::Policy, A: rules::Push> Connection<'d, P, A> {
 const _: () = assert!(mem::size_of::<ByteBudget>() == 2 * mem::size_of::<usize>());
 const _: () = assert!(mem::size_of::<Option<Origin>>() == mem::size_of::<u64>());
 
-fn start_uni_stream<P: rules::Policy, A: rules::Push>(
-    state: &mut Connection<'_, P, A>,
+fn start_uni_stream<
+    P: rules::Policy,
+    A: rules::Push,
+    H: sark_http::field::metadata::block::Initial,
+>(
+    state: &mut Connection<'_, P, A, H>,
     target: stream::Target,
     stream: frame::Stream<'_>,
 ) -> Result<(), Error> {
@@ -390,7 +357,7 @@ fn start_uni_stream<P: rules::Policy, A: rules::Push>(
             stream_id: id.get(),
         });
     }
-    let prefix = output::WritePrefix::try_encode(&stream)?;
+    let prefix =
+        crate::frame::Prefix::try_encode(&stream, crate::frame::Wire::encoded_len(&stream))?;
     state.queues.enqueue(target, prefix)
 }
-

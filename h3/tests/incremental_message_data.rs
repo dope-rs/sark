@@ -1,3 +1,4 @@
+use sark_http::field::metadata::block;
 pub mod common;
 
 use std::{
@@ -20,11 +21,11 @@ use dope_quic::{
     wire::{stream::Id, varint::VarInt},
 };
 use o3::buffer::{resident, storage};
-use sark_core::manifold::stream::{Boundary, Section};
+use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection, Error,
-        event::{Completion, Event, Rejection, Role},
+        event::{Completion, Event, Rejection},
         io::{Receive, Resume, Step},
         options,
     },
@@ -42,7 +43,7 @@ fn data_releases_fragments() {
     let mut config = options::Config::default();
     config.ingress.retained_bytes = 1 << 20;
     config.ingress.event_capacity = 1;
-    let mut conn = Connection::with_config(Role::Server, config).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
     Receive::new(&mut conn)
         .owned(
             Id::ZERO,
@@ -67,7 +68,7 @@ fn data_releases_fragments() {
         .try_prefix(VarInt::new(2 << 20).expect("DATA length"))
         .expect("DATA header");
     for (index, byte) in header.iter().enumerate() {
-        let bytes = resident::Shared::from(
+        let bytes = storage::Shared::<resident::State<'_>>::from(
             storage::Shared::try_copy(slice::from_ref(byte)).expect("header owner"),
         );
         assert!(matches!(
@@ -88,7 +89,7 @@ fn data_releases_fragments() {
         }
         let mut owner = vec![b'x'; 1 << 20];
         let pointer = owner.as_ptr();
-        let bytes = resident::Shared::from(storage::Shared::try_from(&mut owner).expect("owner"));
+        let bytes = storage::Shared::<resident::State<'_>>::from(storage::Shared::try_from(&mut owner).expect("owner"));
         let expected = if boundary == Boundary::End {
             Status::Suspended
         } else {
@@ -112,13 +113,13 @@ fn data_releases_fragments() {
         }
         let event = next_event(&mut conn).expect("chunk").expect("DATA");
         let (message, data) = match event {
-            Event::Data { message, data } => Some((message, data)),
+            Event::Data { message, data: Some(data) } => Some((message, data)),
             _ => None,
         }
         .expect("DATA");
-        assert_eq!(data.len(), 1 << 20);
+        assert_eq!(data.len().get(), 1 << 20);
         assert_eq!(
-            data.segments().next().expect("original owner").as_ptr(),
+            (&data).into_iter().next().expect("original owner").as_ptr(),
             pointer
         );
         assert!(message.boundary() == boundary);
@@ -169,7 +170,7 @@ fn content_length_rejects_inconsistent_body() {
     ] {
         let mut config = options::Config::default();
         config.ingress.event_capacity = 1;
-        let mut conn = Connection::with_config(Role::Server, config).expect("connection");
+        let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
         Receive::new(&mut conn)
             .owned(
                 Id::ZERO,
@@ -199,7 +200,7 @@ fn content_length_rejects_inconsistent_body() {
                 .expect("body prefix");
             assert!(matches!(
                 next_event(&mut conn).expect("body prefix"),
-                Some(Event::Data { data: body, .. }) if body.len() == data.len()
+                Some(Event::Data { data: Some(body), .. }) if body.len().get() == data.len()
             ));
         }
         Receive::new(&mut conn)
@@ -237,7 +238,7 @@ fn unknown_releases_chunks() {
     for id in [Id::ZERO, Id::new(2).expect("control stream")] {
         let mut config = options::Config::default();
         config.ingress.retained_bytes = 64;
-        let mut conn = Connection::with_config(Role::Server, config).expect("connection");
+        let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
         let initial = if id == Id::ZERO {
             Request(&[]).try_encode().expect("request")
         } else {
@@ -255,7 +256,7 @@ fn unknown_releases_chunks() {
             .expect("unknown header");
         for _ in 0..16 {
             let bytes =
-                resident::Shared::from(storage::Shared::try_copy(&[0x06; 64]).expect("owner"));
+                storage::Shared::<resident::State<'_>>::from(storage::Shared::try_copy(&[0x06; 64]).expect("owner"));
             assert!(matches!(
                 Receive::new(&mut conn).hold(id, bytes, Boundary::More),
                 Handoff::Accepted(Ok(Status::Open))
@@ -281,7 +282,7 @@ fn unknown_releases_chunks() {
                 )
                 .expect("next frame");
             assert!(matches!(next_event(&mut conn).expect("body"),
-                Some(Event::Data { message, data }) if data.len() == 4 && message.boundary() == Boundary::End));
+                Some(Event::Data { message, data: Some(data) }) if data.len().get() == 4 && message.boundary() == Boundary::End));
         } else {
             assert_eq!(
                 Receive::new(&mut conn).borrowed(id, &[], Boundary::End),
@@ -295,7 +296,7 @@ fn unknown_releases_chunks() {
 fn fin_rejects_remainder() {
     for kind in [TYPE_DATA, VarInt::from_u8(0x21)] {
         for tail in [false, true] {
-            let mut conn = Connection::with_role(Role::Server).expect("connection");
+            let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
             Receive::new(&mut conn)
                 .owned(
                     Id::ZERO,
@@ -328,7 +329,7 @@ fn fin_rejects_remainder() {
 
 #[test]
 fn data_stops_at_trailers() {
-    let mut conn = Connection::with_role(Role::Server).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     Receive::new(&mut conn)
         .owned(
             Id::ZERO,
@@ -343,7 +344,7 @@ fn data_stops_at_trailers() {
         .owned(Id::ZERO, first, Boundary::More)
         .expect("first fragment");
     assert!(matches!(next_event(&mut conn).expect("first DATA"),
-        Some(Event::Data { message, data }) if data.len() == 2 && message.boundary() == Boundary::More));
+        Some(Event::Data { message, data: Some(data) }) if data.len().get() == 2 && message.boundary() == Boundary::More));
     let mut last = b"cd".to_vec();
     last.extend(
         [literal!(entry(b"x-trailer", b"done"))]
@@ -354,9 +355,9 @@ fn data_stops_at_trailers() {
         .owned(Id::ZERO, last, Boundary::End)
         .expect("DATA and trailers");
     assert!(matches!(next_event(&mut conn).expect("last DATA"),
-        Some(Event::Data { message, data }) if data.segments().flatten().copied().eq(b"cd".iter().copied()) && message.boundary() == Boundary::More));
+        Some(Event::Data { message, data }) if data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"cd".iter().copied()) && message.boundary() == Boundary::More));
     assert!(matches!(next_event(&mut conn).expect("trailers"),
-        Some(Event::Headers { message, section: Section::Trailing, .. }) if message.boundary() == Boundary::End));
+        Some(Event::Trailers { message, .. }) if message.boundary() == Boundary::End));
     assert!(next_event(&mut conn).expect("one completion").is_none());
 }
 
@@ -365,7 +366,7 @@ fn rejects_oversized_header() {
     for kind in [TYPE_DATA, VarInt::from_u8(0x21)] {
         let mut config = options::Config::default();
         config.protocol.max_frame_bytes = 64;
-        let mut conn = Connection::with_config(Role::Server, config).expect("connection");
+        let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
         let header = kind.try_prefix(VarInt::from_u8(65)).expect("header");
         assert_eq!(
             Receive::new(&mut conn).owned(Id::ZERO, header, Boundary::More),
@@ -381,7 +382,7 @@ fn data_spans_quic_window() {
         mut client,
         mut space,
     } = Pair::try_new(|_| {}).expect("QUIC pair");
-    let mut h3 = Session::with_role(Role::Server).expect("H3 session");
+    let mut h3 = Session::<_, block::Plan>::new().expect("H3 session");
     let mut request = Request(&[]).try_encode().expect("request");
     frame::Payload::encode(TYPE_DATA, &vec![b'x'; 2 << 20], &mut request)
         .expect("large DATA frame");
@@ -399,19 +400,16 @@ fn data_spans_quic_window() {
     let mut finished = false;
     let mut now = Instant::now();
     for _ in 0..4096 {
-        now = client
-            .view()
-            .send_at(now + Duration::from_millis(1));
-        try_send(&mut space, &mut client, &mut server, now, |_| {})
-            .expect("client transfer");
+        now = client.view().send_at(now + Duration::from_millis(1));
+        try_send(&mut space, &mut client, &mut server, now, |_| {}).expect("client transfer");
         try_receive(&mut h3, &mut server).expect("H3 ingress");
         server.with_scope(|mut scope| {
             while let Step::Item(()) | Step::More = h3
                 .ingress()
                 .consume(&mut scope, |event| {
                     if let Event::Data { data, .. } = event {
-                        assert!(data.segments().flatten().all(|byte| *byte == b'x'));
-                        received += data.len();
+                        assert!(data.iter().flat_map(IntoIterator::into_iter).flatten().all(|byte| *byte == b'x'));
+                        received += data.as_ref().map_or(0, |data| data.len().get());
                         chunks += 1;
                     }
                     if matches!(event.completion(), Completion::End(_)) {
@@ -425,11 +423,8 @@ fn data_spans_quic_window() {
         if finished {
             break;
         }
-        now = server
-            .view()
-            .send_at(now + Duration::from_millis(1));
-        try_send(&mut space, &mut server, &mut client, now, |_| {})
-            .expect("credit transfer");
+        now = server.view().send_at(now + Duration::from_millis(1));
+        try_send(&mut space, &mut server, &mut client, now, |_| {}).expect("credit transfer");
     }
     assert!(finished);
     assert_eq!(received, 2 << 20);

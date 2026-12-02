@@ -1,9 +1,8 @@
 use dope::{
-    core::driver::route::Identity,
-    manifold::client::{close, session::turns},
+    core::driver::{self, route::Identity},
+    manifold::client::close,
 };
 use dope_fiber::reply::usage;
-use o3::buffer::pool;
 
 use crate::{
     capacity,
@@ -23,13 +22,12 @@ pub(crate) fn publish<'s, 'd, ID: Identity, P, const N: usize>(
     events: [Option<Result<protocol::response::Event<'d>, protocol::Error>>; N],
     completion: Completion,
     control: Option<sark_http::h1::framing::Control>,
-    ctx: &mut turns::Context<'_, 'd, Reuse, pool::Cursor, ID>,
+    reuse: &mut Reuse,
+    close: &impl close::Request,
+    driver: &mut driver::Local<'d>,
 ) where
-    P: Route<'d, ID>,
+    P: Route<'s, 'd, ID>,
 {
-    let mut parts = ctx.parts();
-    let driver = &mut parts.driver;
-    let reuse = &mut *parts.state;
     let owner = &owner.protocol().transport;
     match control.map(|control| reuse.observe(owner.idle_policy, control)) {
         Some(reuse::Decision::Retire) => owner.pool.seal(driver.region_token(), current),
@@ -73,7 +71,7 @@ pub(crate) fn publish<'s, 'd, ID: Identity, P, const N: usize>(
         owner.waiters.wake(tag);
     }
     if retire {
-        parts.request(close::Directive::reconnect(close::Reason::Local(
+        close.request(close::Directive::reconnect(close::Reason::Local(
             close::LocalOrigin::ScheduledRotation,
         )));
     }

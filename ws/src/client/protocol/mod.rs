@@ -1,29 +1,29 @@
 use std::{marker, mem, num, ops::ControlFlow};
 
-use dope::core::{Backend, Errno, driver};
 use dope::core::dope_sys::thread::Thread as _;
 use dope::core::driver::route::{Identity, KeyTag};
-use dope::core::driver::schedule::app::Work;
-use dope::core::io::{socket, transfer};
-use dope::manifold::network::connection::identity;
-use dope::manifold::client::{app, attempt, close, conn, open, port};
-use dope::manifold::client::app::admit::Registered;
+use dope::core::driver::schedule::{self, app::Work};
+use dope::core::io::transfer;
+use dope::core::{Backend, Errno, driver};
+use dope::manifold::app::receive::Failure;
 use dope::manifold::client::app::connect::Full;
 use dope::manifold::client::app::failure::Observed;
 use dope::manifold::client::app::request;
-use dope::manifold::client::session::app::drain::Ready;
-use dope::manifold::client::session::{codec, policy, response, turns};
-use dope::manifold::client::session::codec::{staging, storage};
+use dope::manifold::client::close::Request as _;
 use dope::manifold::client::session::codec::staging::Buffered;
-use dope::manifold::client::session::protocol::Spec;
-use dope::manifold::service::bindings;
-use dope::manifold::network::connection::egress;
+use dope::manifold::client::session::codec::storage;
+use dope::manifold::client::session::{self, codec, response};
+use dope::manifold::client::{app, attempt, close, conn, open, port};
+use dope::manifold::network::connection::identity;
+use dope::manifold::network::{
+    connection::egress,
+    wire,
+};
 use o3::{
     alloc::StrExt as _,
     base::cell::region,
-    buffer::{self, hold, resident, storage::Shared},
+    buffer::{self, resident, storage::Shared},
 };
-use policy::admit;
 use port::error;
 use sark_http::{
     h1::{
@@ -230,214 +230,136 @@ impl codec::Codec for Codec {
     }
 }
 
-const MAX_CONNECTIONS: usize = u32::MAX as usize;
-
-type Owner<'life, 'd, H, M, ID> =
-    bindings::endpoint::State<'life, 'd, Port<'d, ID>, Logic<H, M, ID>, ID, MAX_CONNECTIONS>;
-
 #[doc(hidden)]
-pub struct Logic<H, M = Local, ID: Identity = KeyTag<0>> {
+pub struct Logic<'s, 'd, H, M = Local, ID: Identity = KeyTag<0>> {
+    root: &'s Port<'d, ID>,
     handler: H,
-    mode: marker::PhantomData<(M, ID)>,
+    mode: marker::PhantomData<M>,
 }
 
-impl<H, M, ID: Identity> Logic<H, M, ID> {
-    pub const fn new(inner: H) -> Self {
+impl<'s, 'd, H, M, ID: Identity + 's> dope::core::client::Provider<'d> for Logic<'s, 'd, H, M, ID> {
+    type Client<'app>
+        = client::Handle<'app, 'app, 'd, Self, ID>
+    where
+        Self: 'app,
+        'd: 'app;
+
+    fn provide<'app>(context: dope::core::client::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
+    where
+        Self: 'app,
+        'd: 'app,
+    {
+        let (source, bound) = context.into_parts();
+        client::Handle {
+            port: source.get_ref().root,
+            _bound: bound,
+        }
+    }
+}
+
+impl<'s, 'd, H, M, ID: Identity> Logic<'s, 'd, H, M, ID> {
+    pub const fn new(root: &'s Port<'d, ID>, handler: H) -> Self
+    where
+        'd: 's,
+    {
         Self {
-            handler: inner,
+            root,
+            handler,
             mode: marker::PhantomData,
         }
     }
 
-    fn close<'d>(
-        parts: &mut turns::Parts<'_, 'd, Connection, Shared, ID>,
-        reason: client::CloseReason,
-    ) {
-        let rule = parts.state.close(reason);
-        parts.request(rule);
+    fn close(state: &mut Connection, close: &impl close::Request, reason: client::CloseReason) {
+        close.request(state.close(reason));
     }
 
-    fn reply<'d>(
+    fn reply(
         port: &Port<'d, ID>,
+        id: conn::Id<'d, ID>,
+        sink: egress::Queue<'_, 'd, Shared>,
+        region: &mut region::Token<region::Identity<'d>>,
         reply: inbound::Reply<'_>,
-        ctx: &mut turns::Context<'_, 'd, Connection, Shared, ID>,
     ) -> Result<(), client::Error> {
-        let parts = ctx.parts();
-        let conn = parts.conn_id;
-        if reply.opcode() == 0x8 && port.shared.is_closing(conn) {
+        if reply.opcode() == 0x8 && port.shared.is_closing(id) {
             return Ok(());
         }
-        send::Sender::new(conn, parts.sink, port, parts.driver.region_token()).reply(reply)
+        send::Sender::new(id, sink, port, region).reply(reply)
     }
 
-    fn reject<'d>(
+    fn reject(
         port: &Port<'d, ID>,
         progress: &mut Progress,
         parser: &mut State,
+        state: &mut Connection,
+        pending: &mut response::flow::Pending<!>,
         error: Fault,
-        ctx: &mut turns::Context<'_, 'd, Connection, Shared, ID>,
-    ) -> response::Direct {
+        id: conn::Id<'d, ID>,
+        close: &impl close::Request,
+        sink: egress::Queue<'_, 'd, Shared>,
+        region: &mut region::Token<region::Identity<'d>>,
+    ) -> bool {
         let sent = if matches!(parser.phase, Phase::Active(_)) {
             let bytes = (error.close_code() as u16).to_be_bytes();
-            Self::reply(port, inbound::Reply::owed(0x8, &bytes), ctx)
+            Self::reply(port, id, sink, region, inbound::Reply::owed(0x8, &bytes))
         } else {
             Ok(())
         };
         match sent {
             Err(client::Error::Admission(_)) => {
                 *progress = Progress::Failed(error);
-                response::Direct::RetryInput
+                *pending = response::flow::Pending::InputBlocked;
+                false
             }
             Err(cause) => {
                 *progress = Progress::Active;
-                Self::close(&mut ctx.parts(), client::CloseReason::Send(cause));
-                response::Direct::Committed
+                Self::close(state, close, client::CloseReason::Send(cause));
+                true
             }
             Ok(()) => {
                 *progress = Progress::Active;
                 parser.phase = Phase::Closed;
-                Self::close(&mut ctx.parts(), client::CloseReason::Decode(error));
-                response::Direct::Committed
+                Self::close(state, close, client::CloseReason::Decode(error));
+                true
             }
         }
     }
 
-    fn opened<'d>(
+    fn opened(
         &mut self,
-        port: &Port<'d, ID>,
         accept: [u8; 28],
-        ctx: &mut turns::Context<'_, 'd, Connection, Shared, ID>,
-    )
-    where
+        id: conn::Id<'d, ID>,
+        state: &mut Connection,
+        close: &conn::Closing,
+        sink: egress::Queue<'_, 'd, Shared>,
+        region: &mut region::Token<region::Identity<'d>>,
+    ) where
         M: Event<'d, H, ID>,
     {
-        let mut parts = ctx.parts();
-        let conn = parts.conn_id;
-        match parts.state.open(accept) {
-            Handshake::Opened => match port.shared.conn_id.bind(conn, channel::Connection::Open) {
+        let port = self.root;
+        match state.open(accept) {
+            Handshake::Opened => match port.shared.conn_id.bind(id, channel::Connection::Open) {
                 identity::Bind::Bound => {}
                 identity::Bind::Occupied => {
                     Self::close(
-                        &mut parts,
+                        state,
+                        close,
                         client::CloseReason::Local(close::LocalOrigin::Superseded),
                     );
                     return;
                 }
             },
             Handshake::Rejected => {
-                Self::close(&mut parts, client::CloseReason::Protocol);
+                Self::close(state, close, client::CloseReason::Protocol);
                 return;
             }
         }
         port.shared.wake_waiter();
         port.shared.wake();
-        M::open(&mut self.handler, port, &mut parts);
+        M::open(&mut self.handler, port, id, sink, region);
     }
 
-    fn frame<'d, S>(
+    fn handshake(
         &mut self,
-        port: &Port<'d, ID>,
-        source: &mut S,
-        limit: staging::Limit,
-        parser: &mut State,
-        progress: &mut Progress,
-        ctx: &mut turns::Context<'_, 'd, Connection, Shared, ID>,
-    ) -> codec::Step<response::Direct>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-        M: Event<'d, H, ID>,
-    {
-        let inbound = match &mut parser.phase {
-            Phase::Active(inbound) => inbound,
-            Phase::Connecting | Phase::Closed => return codec::Step::wait(source, limit, None),
-        };
-        let bytes = source.as_ref();
-        let frame = match inbound.decode(bytes, port.codec.config.max_frame_payload.get()) {
-            Ok(inbound::Decode::Ready(frame)) => frame,
-            Ok(inbound::Decode::NeedMore) => {
-                return codec::Step::wait(source, limit, inbound.required());
-            }
-            Err(error) => {
-                return codec::Step::rejected(Self::reject(port, progress, parser, Fault::Frame(error), ctx));
-            }
-        };
-        let consumed = match buffer::Input::from(source)
-            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, frame.frame_len())
-        {
-            Ok(consumed) => consumed,
-            Err(error) => {
-                return codec::Step::rejected(Self::reject(port, progress, parser, Fault::Input(error), ctx));
-            }
-        };
-        let range = frame.range();
-        // SAFETY: decode admitted this complete frame within the same unchanged
-        // bytes borrow, so its private payload range remains in bounds.
-        let payload = unsafe { consumed.as_slice().get_unchecked(range) };
-        let prepared = match frame.prepare(payload) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                return codec::Step::rejected(Self::reject(port, progress, parser, Fault::Frame(error), ctx));
-            }
-        };
-        match prepared {
-            inbound::Prepared::Message(message) => {
-                let message = message.commit();
-                let message = match &message {
-                    crate::fragment::Message::WholeText(text) => client::Message::Text(text),
-                    crate::fragment::Message::WholeBinary(bytes) => client::Message::Binary(bytes),
-                    crate::fragment::Message::JoinedText(text) => client::Message::Text(text),
-                    crate::fragment::Message::JoinedBinary(bytes) => client::Message::Binary(bytes),
-                };
-                M::message(&mut self.handler, message, &mut ctx.parts());
-            }
-            inbound::Prepared::Fragment(fragment) => fragment.commit(),
-            inbound::Prepared::Pong(pong) => {
-                M::message(
-                    &mut self.handler,
-                    client::Message::Pong(pong.commit()),
-                    &mut ctx.parts(),
-                );
-            }
-            inbound::Prepared::Required(need) => {
-                let sent = Self::reply(port, need.reply(), ctx);
-                if matches!(&sent, Err(client::Error::Admission(_))) {
-                    return codec::Step::item(consumed, response::Direct::RetryInput);
-                }
-                let event = need.commit();
-                if let Err(error) = sent {
-                    Self::close(&mut ctx.parts(), client::CloseReason::Send(error));
-                } else {
-                    let mut parts = ctx.parts();
-                    match event {
-                        inbound::Event::Ping(bytes) => {
-                            M::message(
-                                &mut self.handler,
-                                client::Message::Ping(bytes),
-                                &mut parts,
-                            );
-                        }
-                        inbound::Event::Close(close) => {
-                            parser.phase = Phase::Closed;
-                            port.shared.conn_id.clear(parts.conn_id);
-                            port.shared.wake();
-                            let reason = match close.reason().try_to_owned() {
-                                Ok(reason) => client::CloseReason::RemoteClose {
-                                    code: close.code(),
-                                    reason,
-                                },
-                                Err(error) => client::CloseReason::Allocation(error),
-                            };
-                            Self::close(&mut parts, reason);
-                        }
-                    }
-                }
-            }
-        }
-        codec::Step::item(consumed, response::Direct::Committed)
-    }
-    fn handshake<'d>(
-        &mut self,
-        port: &Port<'d, ID>,
         state: &mut Connection,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<headers::Encoded, client::Error>
@@ -448,140 +370,312 @@ impl<H, M, ID: Identity> Logic<H, M, ID> {
         let nonce = Backend::entropy::<16>(&mut bytes).map_err(client::Error::Entropy)?;
         let key = crate::upgrade::Key::from_nonce(*nonce);
         state.begin(key.accept());
-        let req = headers::Request::new(&port.codec.config, key.as_bytes());
+        let req = headers::Request::new(&self.root.codec.config, key.as_bytes());
         M::handshake(&mut self.handler, req, region)
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
-    Spec<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
+impl<'s, 'w, 'd: 'w, ID: Identity + 'd, H, M, W> session::Parser<'w, 'd, W, ID>
+    for Logic<'s, 'd, H, M, ID>
+where
+    M: Event<'d, H, ID>,
+    W: wire::Spec + 'd,
 {
     type Codec = Codec;
-    type Connect = Full;
-    type ConnState = Connection;
-    type Failure = Observed;
-    type Receipt = ();
-    type Requests = request::Enabled;
-    type Response = response::Immediate;
-    type Send = Shared;
+    type Pending = !;
 
-    fn codec<'a>(owner: &'a Owner<'life, 'd, H, M, ID>) -> &'a Self::Codec {
-        &owner.root().codec
+    fn codec(&self) -> &Self::Codec {
+        &self.root.codec
     }
 
-    fn decode<S>(
-        owner: &mut Owner<'life, 'd, H, M, ID>,
-        _: conn::Id<'d, ID>,
-        storage: &mut Storage<S>,
-        parser: &mut State,
+    fn decode<A: response::work::Admission>(
+        &mut self,
+        conn: &mut session::Connection<'w, 'd, ID, Self, W>,
+        id: conn::Id<'d, ID>,
         _: &resident::Budget<'d>,
-        limit: staging::Limit,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> codec::Step<response::Direct>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        let port = owner.root();
-        let logic = owner.logic_mut();
-        let progress = match storage.progress {
-            Progress::Active => None,
-            _ => Some(mem::replace(&mut storage.progress, Progress::Active)),
-        };
-        let ready = match progress {
-            Some(Progress::Connecting(mut open)) => {
-                use sark_http::h1::head::Limit;
-                let source = storage.source.as_ref();
-                'opening: loop {
-                    // SAFETY: completed heads admit offset in this unchanged input;
-                    // source edits restart Open before another read.
-                    let input = unsafe { source.get_unchecked(open.offset..) };
-                    loop {
-                        let field = match unsafe { open.head.read_from(input) } {
-                            Ok(Some(field)) => field,
-                            Ok(None) => break,
-                            Err(error) => break 'opening Err(Fault::Open(HeadError::Head(error))),
+        work: &mut A,
+        close: &conn::Closing,
+        _: schedule::ready::Target<'d>,
+        sink: egress::Queue<'_, 'd, Shared>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<bool, Failure> {
+        if !conn.next(work, false)? {
+            return Ok(false);
+        }
+        let more = 'decode: {
+            let (storage, parser, state, pending) = conn.parts();
+            let port = self.root;
+            let progress = match storage.progress {
+                Progress::Active => None,
+                _ => Some(mem::replace(&mut storage.progress, Progress::Active)),
+            };
+            let ready = match progress {
+                Some(Progress::Connecting(mut open)) => {
+                    use sark_http::h1::head::Limit;
+                    let source = storage.source.as_ref();
+                    'opening: loop {
+                        // SAFETY: completed heads admit offset in this unchanged input;
+                        // source edits restart Open before another read.
+                        let input = unsafe { source.get_unchecked(open.offset..) };
+                        loop {
+                            let field = match unsafe { open.head.read_from(input) } {
+                                Ok(Some(field)) => field,
+                                Ok(None) => break,
+                                Err(error) => {
+                                    break 'opening Err(Fault::Open(HeadError::Head(error)));
+                                }
+                            };
+                            if let Ok(fields) = &mut open.fields
+                                && let Err(error) = fields.push(field.name(), field.value())
+                            {
+                                open.fields = Err(error);
+                            }
+                        }
+                        let Some(head) = open.head.parts() else {
+                            storage.progress = Progress::Connecting(open);
+                            conn.direct();
+                            return conn.wait(None);
                         };
-                        if let Ok(fields) = &mut open.fields
-                            && let Err(error) = fields.push(field.name(), field.value())
+                        let head = match head.admit() {
+                            Ok(head) => head,
+                            Err(error) => break Err(Fault::Open(HeadError::Framing(error))),
+                        };
+                        let wire = num::NonZero::<usize>::MIN
+                            .saturating_add(open.offset + head.wire_len().get() as usize - 1);
+                        let fields = mem::replace(&mut open.fields, Ok(Admission::default()));
+                        if head.status().is_info() && head.status() != Code::SWITCHING_PROTOCOLS {
+                            open.offset = wire.get();
+                            open.head = http_response::raw::State::new(
+                                Method::Other,
+                                Limit::RESPONSE.with_bytes(headers::MAX_BYTES - open.offset),
+                            );
+                            continue;
+                        }
+                        break fields
+                            .map_err(ParseError::Sink)
+                            .map_err(HeadError::Head)
+                            .map_err(Fault::Open)
+                            .and_then(|fields| {
+                                fields
+                                    .finish(
+                                        head.version(),
+                                        head.status(),
+                                        head.control().connection(),
+                                    )
+                                    .map_err(Fault::Handshake)
+                            })
+                            .map(|accept| (wire, accept));
+                    }
+                }
+                Some(Progress::Failed(error)) => Err(error),
+                None | Some(Progress::Active) => {
+                    let inbound = match &mut parser.phase {
+                        Phase::Active(inbound) => inbound,
+                        Phase::Connecting | Phase::Closed => {
+                            conn.direct();
+                            return conn.wait(None);
+                        }
+                    };
+                    let frame = match inbound.decode(
+                        storage.source.as_ref(),
+                        port.codec.config.max_frame_payload.get(),
+                    ) {
+                        Ok(inbound::Decode::Ready(frame)) => frame,
+                        Ok(inbound::Decode::NeedMore) => {
+                            let required = inbound.required();
+                            conn.direct();
+                            return conn.wait(required);
+                        }
+                        Err(error) => {
+                            Self::reject(
+                                port,
+                                &mut storage.progress,
+                                parser,
+                                state,
+                                pending,
+                                Fault::Frame(error),
+                                id,
+                                close,
+                                sink,
+                                driver.region_token(),
+                            );
+                            break 'decode false;
+                        }
+                    };
+                    let consumed =
+                        match buffer::raw::Input::from(&mut storage.source)
+                            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, frame.frame_len())
                         {
-                            open.fields = Err(error);
+                            Ok(consumed) => consumed,
+                            Err(error) => {
+                                Self::reject(
+                                    port,
+                                    &mut storage.progress,
+                                    parser,
+                                    state,
+                                    pending,
+                                    Fault::Input(error),
+                                    id,
+                                    close,
+                                    sink,
+                                    driver.region_token(),
+                                );
+                                break 'decode false;
+                            }
+                        };
+                    let range = frame.range();
+                    // SAFETY: decode admitted this complete frame within the same unchanged
+                    // bytes borrow, so its private payload range remains in bounds.
+                    let payload = unsafe { consumed.view().as_slice().get_unchecked(range) };
+                    let prepared = match frame.prepare(payload) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            Self::reject(
+                                port,
+                                &mut storage.progress,
+                                parser,
+                                state,
+                                pending,
+                                Fault::Frame(error),
+                                id,
+                                close,
+                                sink,
+                                driver.region_token(),
+                            );
+                            break 'decode false;
+                        }
+                    };
+                    match prepared {
+                        inbound::Prepared::Message(message) => {
+                            let message = message.commit();
+                            let message = match &message {
+                                crate::fragment::Message::WholeText(text) => {
+                                    client::Message::Text(text)
+                                }
+                                crate::fragment::Message::WholeBinary(bytes) => {
+                                    client::Message::Binary(bytes)
+                                }
+                                crate::fragment::Message::JoinedText(text) => {
+                                    client::Message::Text(text)
+                                }
+                                crate::fragment::Message::JoinedBinary(bytes) => {
+                                    client::Message::Binary(bytes)
+                                }
+                            };
+                            M::message(&mut self.handler, message, driver.region_token());
+                        }
+                        inbound::Prepared::Fragment(fragment) => fragment.commit(),
+                        inbound::Prepared::Pong(pong) => {
+                            M::message(
+                                &mut self.handler,
+                                client::Message::Pong(pong.commit()),
+                                driver.region_token(),
+                            );
+                        }
+                        inbound::Prepared::Required(need) => {
+                            let sent =
+                                Self::reply(port, id, sink, driver.region_token(), need.reply());
+                            if matches!(&sent, Err(client::Error::Admission(_))) {
+                                *pending = response::flow::Pending::InputBlocked;
+                                break 'decode false;
+                            }
+                            let event = need.commit();
+                            if let Err(error) = sent {
+                                Self::close(state, close, client::CloseReason::Send(error));
+                            } else {
+                                match event {
+                                    inbound::Event::Ping(bytes) => {
+                                        M::message(
+                                            &mut self.handler,
+                                            client::Message::Ping(bytes),
+                                            driver.region_token(),
+                                        );
+                                    }
+                                    inbound::Event::Close(frame) => {
+                                        parser.phase = Phase::Closed;
+                                        port.shared.conn_id.clear(id);
+                                        port.shared.wake();
+                                        let reason = match frame.reason().try_to_owned() {
+                                            Ok(reason) => client::CloseReason::RemoteClose {
+                                                code: frame.code(),
+                                                reason,
+                                            },
+                                            Err(error) => client::CloseReason::Allocation(error),
+                                        };
+                                        Self::close(state, close, reason);
+                                    }
+                                }
+                            }
                         }
                     }
-                    let Some(head) = open.head.parts() else {
-                        storage.progress = Progress::Connecting(open);
-                        return codec::Step::wait(&storage.source, limit, None);
-                    };
-                    let head = match head.admit() {
-                        Ok(head) => head,
-                        Err(error) => break Err(Fault::Open(HeadError::Framing(error))),
-                    };
-                    let wire = num::NonZero::<usize>::MIN
-                        .saturating_add(open.offset + head.wire_len().get() as usize - 1);
-                    let fields = mem::replace(&mut open.fields, Ok(Admission::default()));
-                    if head.status().is_info() && head.status() != Code::SWITCHING_PROTOCOLS {
-                        open.offset = wire.get();
-                        open.head = http_response::raw::State::new(
-                            Method::Other,
-                            Limit::RESPONSE.with_bytes(headers::MAX_BYTES - open.offset),
-                        );
-                        continue;
-                    }
-                    break fields
-                        .map_err(ParseError::Sink)
-                        .map_err(HeadError::Head)
-                        .map_err(Fault::Open)
-                        .and_then(|fields| {
-                            fields
-                                .finish(head.version(), head.status(), head.control().connection())
-                                .map_err(Fault::Handshake)
-                        })
-                        .map(|accept| (wire, accept));
+                    consumed.commit();
+                    break 'decode true;
                 }
-            }
-            Some(Progress::Failed(error)) => Err(error),
-            None | Some(Progress::Active) => {
-                return logic.frame(
-                    port, &mut storage.source, limit, parser, &mut storage.progress, ctx,
-                );
-            }
+            };
+            let (wire, accept) = match ready {
+                Ok(ready) => ready,
+                Err(error) => {
+                    Self::reject(
+                        port,
+                        &mut storage.progress,
+                        parser,
+                        state,
+                        pending,
+                        error,
+                        id,
+                        close,
+                        sink,
+                        driver.region_token(),
+                    );
+                    break 'decode false;
+                }
+            };
+            let consumed = match buffer::raw::Input::from(&mut storage.source)
+                .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, wire)
+            {
+                Ok(consumed) => consumed,
+                Err(error) => {
+                    Self::reject(
+                        port,
+                        &mut storage.progress,
+                        parser,
+                        state,
+                        pending,
+                        Fault::Input(error),
+                        id,
+                        close,
+                        sink,
+                        driver.region_token(),
+                    );
+                    break 'decode false;
+                }
+            };
+            self.opened(accept, id, state, close, sink, driver.region_token());
+            consumed.commit();
+            parser.phase = Phase::Active(inbound::Inbound::new(
+                port.codec.config.max_message_size.get(),
+            ));
+            true
         };
-        let (wire, accept) = match ready {
-            Ok(ready) => ready,
-            Err(error) => {
-                return codec::Step::rejected(Self::reject(
-                    port, &mut storage.progress, parser, error, ctx,
-                ));
-            }
-        };
-        let consumed = match buffer::Input::from(&mut storage.source)
-            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, wire)
-        {
-            Ok(consumed) => consumed,
-            Err(error) => {
-                return codec::Step::rejected(Self::reject(
-                    port, &mut storage.progress, parser, Fault::Input(error), ctx,
-                ));
-            }
-        };
-        logic.opened(port, accept, ctx);
-        let step = codec::Step::item(consumed, response::Direct::Committed);
-        parser.phase = Phase::Active(inbound::Inbound::new(
-            port.codec.config.max_message_size.get(),
-        ));
-        step
+        conn.direct();
+        Ok(more)
     }
 
-    fn decode_eof<S>(
-        owner: &mut Owner<'life, 'd, H, M, ID>,
-        input: &mut (Storage<S>, State),
+    fn decode_eof<A: response::work::Admission>(
+        &mut self,
+        conn: &mut session::Connection<'w, 'd, ID, Self, W>,
+        id: conn::Id<'d, ID>,
         _: &resident::Budget<'d>,
-        _: staging::Limit,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> Result<codec::Finish<response::Direct>, response::Direct>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        let (storage, parser) = input;
+        work: &mut A,
+        close: &impl close::Request,
+        _: schedule::ready::Target<'d>,
+        sink: egress::Queue<'_, 'd, Shared>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<bool, Failure> {
+        if !conn.admit(work) {
+            return Ok(false);
+        }
+        let (storage, parser, state, pending) = conn.parts();
         let progress = mem::replace(&mut storage.progress, Progress::Active);
         let error = if let Progress::Failed(error) = progress {
             Some(error)
@@ -594,89 +688,94 @@ impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
                 Phase::Connecting | Phase::Active(_) | Phase::Closed => None,
             }
         };
-        match error {
-            Some(error) => Err(Self::reject(
-                owner.root(), &mut storage.progress, parser, error, ctx,
-            )),
-            None => Ok(codec::Finish::Empty),
-        }
-    }
-}
-impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
-    admit::Register<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
-{
-    fn register(
-        owner: &Owner<'life, 'd, H, M, ID>,
-        entry: &conn::Activation<'_, 'd, ID>,
-    ) -> app::Admission {
-        match owner.root().io.try_activate(entry) {
-            Ok(()) => app::Admission::Attached,
-            Err(error::Open::Unknown | error::Open::Exhausted) => app::Admission::Rejected(
-                close::Directive::cut_final(close::Reason::Capacity(close::Capacity::Transport)),
-            ),
-            Err(error::Open::Occupied) => app::Admission::Rejected(close::Directive::cut_final(
-                close::Reason::Local(close::LocalOrigin::ResourceFailure),
-            )),
-        }
-    }
-}
-
-impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
-    policy::Connected<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
-{
-    type Activation = Registered;
-
-    fn connect(
-        owner: &mut Owner<'life, 'd, H, M, ID>,
-        _: attempt::Completion<'_, 'd, ID>,
-        _: socket::Addr,
-        mut ctx: turns::Startup<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) {
-        let port = owner.root();
-        let logic = owner.logic_mut();
-        let req = match logic.handshake(port, ctx.state, ctx.driver.region_token()) {
-            Ok(req) => req,
-            Err(error) => {
-                ctx.close
-                    .request(ctx.state.close(client::CloseReason::Handshake(error)));
-                return;
-            }
-        };
-        match ctx
-            .sink
-            .try_enqueue(ctx.driver.region_token(), req.into_shared())
+        if let Some(error) = error
+            && !Self::reject(
+                self.root,
+                &mut storage.progress,
+                parser,
+                state,
+                pending,
+                error,
+                id,
+                close,
+                sink,
+                driver.region_token(),
+            )
         {
-            Ok(()) => {}
-            Err(rejected) => {
-                ctx.close.request(
-                    ctx.state
-                        .close(client::CloseReason::Egress(*rejected.error())),
-                );
-            }
+            return Ok(false);
         }
+        conn.clear(&self.root.codec);
+        Ok(true)
     }
 }
-
-impl<'life, 'd: 'life, ID: Identity + 'life, H, M: Event<'d, H, ID>>
-    policy::Lifecycle<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
+impl<'s, 'w, 'd: 'w, ID: Identity, H, M, W> app::Application<'w, 'd, W, ID>
+    for Logic<'s, 'd, H, M, ID>
+where
+    M: Event<'d, H, ID>,
+    W: wire::Spec + 'd,
 {
-    type Drain = Ready;
+    type ConnState = Connection;
+    type Continuation = app::resume::Retained;
+    type Receipt = ();
+    type Connect = Full;
+    type Failure = Observed;
+    type Send = Shared;
+    type Requests = request::Enabled;
+
+    fn flush(
+        &mut self,
+        _: conn::Id<'d, ID>,
+        _: &mut Self::ConnState,
+        _: &conn::Closing,
+        _: schedule::ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
+        _: &mut driver::Local<'d>,
+        _: session::Input,
+        _: &W::Connection<'w, ID>,
+    ) {
+        self.root.shared.wake_waiter();
+    }
+
+    fn sent(
+        &mut self,
+        _: conn::Id<'d, ID>,
+        _: egress::Pending,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
+        self.root.shared.wake_waiter();
+    }
+
+    fn cancel(
+        &mut self,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
+        drop(payload);
+        self.root.shared.wake_waiter();
+    }
 
     fn io_fail(
-        _: &mut Owner<'life, 'd, H, M, ID>,
+        &mut self,
         error: Errno,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
+        _: conn::Id<'d, ID>,
+        state: &mut Self::ConnState,
+        close: &impl close::Request,
+        _: schedule::ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
+        _: &mut driver::Local<'d>,
     ) {
-        Self::close(&mut ctx.parts(), client::CloseReason::Io(error));
+        Self::close(state, close, client::CloseReason::Io(error));
     }
 
-    fn clear_send<'turn>(
-        owner: &Owner<'life, 'd, H, M, ID>,
-        conn: conn::Id<'d, ID>,
-        ctx: &mut turns::Retirement<'_, 'turn, 'd>,
+    fn clear_send(
+        &mut self,
+        id: conn::Id<'d, ID>,
+        _: &Self::ConnState,
+        _: close::Reason,
+        work: Work<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        let (work, region) = ctx.parts();
-        let mut drain = match owner.root().io.retire(conn, work, region) {
+        let mut drain = match self.root.io.retire(id, work, driver.region_token()) {
             ControlFlow::Break(done) => return done,
             ControlFlow::Continue(drain) => drain,
         };
@@ -687,8 +786,8 @@ impl<'life, 'd: 'life, ID: Identity + 'life, H, M: Event<'d, H, ID>>
     }
 
     fn quarantine(
-        owner: &Owner<'life, 'd, H, M, ID>,
-        conn: conn::Id<'d, ID>,
+        &self,
+        id: conn::Id<'d, ID>,
         _: &mut Self::ConnState,
         _: close::Reason,
         _: &mut (
@@ -696,74 +795,101 @@ impl<'life, 'd: 'life, ID: Identity + 'life, H, M: Event<'d, H, ID>>
             region::Token<region::Identity<'d, 1>>,
         ),
     ) {
-        let shared = &owner.root().shared;
-        shared.conn_id.clear(conn);
-        shared.wake_waiter();
-        shared.wake();
+        self.root.shared.conn_id.clear(id);
+        self.root.shared.wake_waiter();
+        self.root.shared.wake();
     }
 
     fn disconnect(
-        owner: &mut Owner<'life, 'd, H, M, ID>,
-        mut ctx: turns::Retired<'_, 'd, Self::ConnState, ID, Owner<'life, 'd, H, M, ID>>,
+        &mut self,
+        proof: conn::Retired<'d, ID, Self>,
+        state: &mut Self::ConnState,
+        reason: &close::Reason,
+        transmit: &mut Option<conn::Transmit>,
+        driver: &mut driver::Local<'d>,
     ) {
-        let reason = ctx.reason();
-        let transmit = ctx.take_transmit();
-        let (link, state, region) = ctx.into_parts();
-        let conn = link.connection();
-        let port = owner.root();
-        let logic = owner.logic_mut();
-        port.shared.conn_id.clear(conn);
-        port.shared.wake_waiter();
-        port.shared.wake();
+        let transmit = transmit.take();
+        let id = proof.connection();
+        self.root.shared.conn_id.clear(id);
+        self.root.shared.wake_waiter();
+        self.root.shared.wake();
         let closed = client::Closed {
             reason: state.take_reason(*reason),
             transmit,
         };
-        M::close(&mut logic.handler, closed, region);
+        M::close(&mut self.handler, closed, driver.region_token());
+    }
+
+    fn park(
+        &mut self,
+        work: Work<'_, 'd>,
+        _: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        self.root.shared.flush_wake(work);
+    }
+
+    fn shutdown(&mut self) {
+        self.root.shared.wake_waiter();
+        self.root.shared.wake();
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity + 'life, H, M: Event<'d, H, ID>>
-    policy::Output<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
+impl<'s, 'w, 'd: 'w, ID: Identity, H, M, W> app::Connected<'w, 'd, W, ID>
+    for Logic<'s, 'd, H, M, ID>
+where
+    M: Event<'d, H, ID>,
+    W: wire::Spec + 'd,
 {
-    fn flush<'w, W: dope::manifold::network::wire::Spec + 'w>(
-        owner: &mut Owner<'life, 'd, H, M, ID>,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-        _: dope::manifold::client::session::Input,
-        _: &W::Connection<'w, ID>,
-    ) {
-        owner.root().shared.wake_waiter()
+    fn register(&self, entry: &conn::Activation<'_, 'd, ID>) -> app::Admission {
+        match self.root.io.try_activate(entry) {
+            Ok(()) => app::Admission::Attached,
+            Err(error::Open::Unknown | error::Open::Exhausted) => app::Admission::Rejected(
+                close::Directive::cut_final(close::Reason::Capacity(close::Capacity::Transport)),
+            ),
+            Err(error::Open::Occupied) => app::Admission::Rejected(close::Directive::cut_final(
+                close::Reason::Local(close::LocalOrigin::ResourceFailure),
+            )),
+        }
     }
 
-    fn sent(
-        owner: &mut Owner<'life, 'd, H, M, ID>,
-        _: conn::Id<'d, ID>,
-        _: egress::Pending,
-        _: &mut region::Token<region::Identity<'d, 1>>,
+    fn connect(
+        &mut self,
+        _: conn::Activation<'_, 'd, ID>,
+        state: &mut Self::ConnState,
+        close: &conn::Closing,
+        sink: egress::Queue<'_, 'd, Self::Send>,
+        driver: &mut driver::Local<'d>,
     ) {
-        owner.root().shared.wake_waiter();
-    }
-
-    fn cancel(
-        owner: &Owner<'life, 'd, H, M, ID>,
-        payload: o3::mem::slot::Occupied<'_, Self::Send>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        drop(payload);
-        owner.root().shared.wake_waiter();
+        let req = match self.handshake(state, driver.region_token()) {
+            Ok(req) => req,
+            Err(error) => {
+                close.request(state.close(client::CloseReason::Handshake(error)));
+                return;
+            }
+        };
+        if let Err(rejected) = sink.try_enqueue(driver.region_token(), req.into_shared()) {
+            close.request(state.close(client::CloseReason::Egress(*rejected.error())));
+        }
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
-    policy::Requests<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
+impl<'s, 'w, 'd: 'w, ID: Identity + 'd, H, M, W> app::Requests<'w, 'd, W, ID>
+    for Logic<'s, 'd, H, M, ID>
+where
+    M: Event<'d, H, ID>,
+    W: wire::Spec + 'd,
 {
     fn drain(
-        owner: &Owner<'life, 'd, H, M, ID>,
-        reqs: &mut request::Requests<'_, '_, 'd, Self::Send, ID>,
+        &self,
+        _: &mut session::Connection<'w, 'd, ID, Self, W>,
+        requests: &mut request::Requests<'_, '_, 'd, Self::Send, ID>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
-        let port = owner.root();
-        if port.io.drain_ready(reqs).is_some_and(|sender| {
+        let port = self.root;
+        if port.io.drain_ready(requests).is_some_and(|sender| {
             port.shared
                 .send_plan
                 .get()
@@ -774,48 +900,33 @@ impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
-    policy::Scheduling<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
-{
-    fn park<'turn>(
-        owner: &mut Owner<'life, 'd, H, M, ID>,
-        work: Work<'turn, 'd>,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        owner.root().shared.flush_wake(work);
-    }
-
-    fn shutdown(owner: &mut Owner<'life, 'd, H, M, ID>) {
-        owner.root().shared.wake_waiter();
-        owner.root().shared.wake();
-    }
-}
-
-impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
-    policy::Failed<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
+impl<'s, 'w, 'd: 'w, ID: Identity, H, M, W> app::Failed<'w, 'd, W, ID> for Logic<'s, 'd, H, M, ID>
+where
+    M: Event<'d, H, ID>,
+    W: wire::Spec + 'd,
 {
     fn failed(
-        owner: &mut Owner<'life, 'd, H, M, ID>,
+        &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         _: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        owner.root().shared.wake();
+        self.root.shared.wake();
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity, H, M: Event<'d, H, ID>>
-    policy::Exhausted<'life, 'd, Port<'d, ID>, ID, MAX_CONNECTIONS> for Logic<H, M, ID>
+impl<'s, 'w, 'd: 'w, ID: Identity, H, M, W> app::Exhausted<'w, 'd, W, ID>
+    for Logic<'s, 'd, H, M, ID>
+where
+    M: Event<'d, H, ID>,
+    W: wire::Spec + 'd,
 {
     fn exhaust(
-        owner: &mut Owner<'life, 'd, H, M, ID>,
+        &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         cause: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        owner.root().shared.exhaust(cause);
+        self.root.shared.exhaust(cause);
     }
 }

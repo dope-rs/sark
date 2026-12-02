@@ -12,10 +12,9 @@ pub enum Error {
 impl Error {
     pub const fn code(&self) -> numbers::ErrorCode {
         match self {
-            Self::Body(
-                body::Error::LengthMismatch { .. }
-                | body::Error::InputFinished,
-            ) => numbers::ErrorCode::ProtocolError,
+            Self::Body(body::Error::LengthMismatch { .. } | body::Error::InputFinished) => {
+                numbers::ErrorCode::ProtocolError
+            }
             Self::Body(
                 body::Error::TooLarge { .. }
                 | body::Error::Overflow { .. }
@@ -38,8 +37,7 @@ impl Error {
                 ),
             )
             | Self::Segments(
-                segments::Error::DifferentPool
-                | segments::Error::Count(_)
+                segments::Error::Count(_)
                 | segments::Error::Logical(_)
                 | segments::Error::Resident(_)
                 | segments::Error::Boundary(_),

@@ -1,5 +1,6 @@
 use sark_h3::{conn::io::Step, frame::TYPE_HEADERS};
 use sark_http::field::literal;
+use sark_http::field::metadata::block;
 
 use crate::common::{
     conn::next_event,
@@ -29,7 +30,7 @@ use sark_http::payload::response::Body as _;
 fn quantum_preserves_owner() {
     let stream = Id::new(2).expect("stream id");
     let mut receiver =
-        Connection::with_role(Role::Server).expect("fixed H3 transport scenario must succeed");
+        Connection::<_, _, block::Plan>::new().expect("fixed H3 transport scenario must succeed");
     let mut link = Held::default();
     link.try_push(stream.get(), vec![0x21])
         .expect("retained input");
@@ -70,7 +71,7 @@ fn quantum_preserves_owner() {
 fn quantum_preserves_pending_credit() {
     let stream = Id::new(2).expect("stream id");
     let next = Id::new(6).expect("stream id");
-    let mut receiver = Connection::with_role(Role::Server).expect("server");
+    let mut receiver = Connection::<_, _, block::Plan>::new().expect("server");
     let mut link = Held::default();
     link.try_push(stream.get(), vec![0x21])
         .expect("stream type");
@@ -126,16 +127,13 @@ fn saturation_resumes_owner() {
         .expect("fixed H3 transport scenario must succeed");
     let wire_len = wire.len();
 
-    let mut receiver = Connection::with_config(
-        Role::Server,
-        Config {
-            ingress: Ingress {
-                event_capacity: 1,
-                ..Ingress::default()
-            },
-            ..Config::default()
+    let mut receiver = Connection::<_, _, block::Plan>::with_config(Config {
+        ingress: Ingress {
+            event_capacity: 1,
+            ..Ingress::default()
         },
-    )
+        ..Config::default()
+    })
     .expect("fixed H3 transport scenario must succeed");
     let mut link = Held::default();
     link.try_push(0, wire).expect("retained input");
@@ -154,7 +152,7 @@ fn saturation_resumes_owner() {
         matches!(next_event(&mut receiver).expect("fixed H3 transport scenario must succeed"), Some(Event::Data { message, data })
             if message.stream_id() == Id::new(0).expect("stream id").into()
                 && matches!(message.boundary(), Boundary::End)
-                && data.segments().flatten().copied().eq(b"retained-body".iter().copied()))
+                && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"retained-body".iter().copied()))
     );
     Pump::new(&mut link, &mut receiver)
         .credit()
@@ -185,7 +183,7 @@ fn token_survives_ingress() {
     let wire_len = wire.len();
     let token = Token::new((1 << 62) | 1).expect("fixed H3 transport scenario must succeed");
     let mut receiver =
-        Connection::with_role(Role::Server).expect("fixed H3 transport scenario must succeed");
+        Connection::<_, _, block::Plan>::new().expect("fixed H3 transport scenario must succeed");
     let mut link = Held::default();
     link.try_push(0, wire).expect("retained input");
     link.finished.insert(0);
@@ -212,7 +210,7 @@ fn error_keeps_handoff() {
         .expect("fixed H3 transport scenario must succeed");
     let wire_len = wire.len();
     let mut receiver =
-        Connection::with_role(Role::Server).expect("fixed H3 transport scenario must succeed");
+        Connection::<_, _, block::Plan>::new().expect("fixed H3 transport scenario must succeed");
     let mut link = Held::default();
     link.try_push(0, wire).expect("retained input");
 
@@ -281,19 +279,16 @@ fn pump_commits_credit() {
     wire.extend_from_slice(&setup);
     let wire_len = wire.len();
 
-    let mut receiver = Connection::with_config(
-        Role::Server,
-        Config {
-            qpack: Qpack {
-                decoder: Decode {
-                    table_bytes: 256,
-                    blocked_streams: 2,
-                },
-                ..Qpack::default()
+    let mut receiver = Connection::<_, _, block::Plan>::with_config(Config {
+        qpack: Qpack {
+            decoder: Decode {
+                table_bytes: 256,
+                blocked_streams: 2,
             },
-            ..Config::default()
+            ..Qpack::default()
         },
-    )
+        ..Config::default()
+    })
     .expect("fixed H3 transport scenario must succeed");
     let mut link = Held::default();
     link.try_push(0, request).expect("retained input");
@@ -343,7 +338,7 @@ fn pump_commits_credit() {
             data,
             message,
             ..
-        }) if data.segments().flatten().copied().eq(b"after-unblock".iter().copied())
+        }) if data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"after-unblock".iter().copied())
             && matches!(message.boundary(), Boundary::End))
     );
     assert!(

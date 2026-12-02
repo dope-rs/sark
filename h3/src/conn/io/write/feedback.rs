@@ -12,17 +12,17 @@ use crate::{
     },
 };
 
-pub(in crate::conn) struct Feedback<'a, 'd, S, B> {
+pub(in crate::conn) struct Feedback<'a, 'd> {
     wire: &'a State,
     session: &'a conn::SessionState,
-    queues: &'a Queues<'d, S, B>,
+    queues: &'a Queues<'d>,
 }
 
-impl<'a, 'd, S, B> Feedback<'a, 'd, S, B> {
+impl<'a, 'd> Feedback<'a, 'd> {
     pub(in crate::conn) const fn new(
         wire: &'a State,
         session: &'a conn::SessionState,
-        queues: &'a Queues<'d, S, B>,
+        queues: &'a Queues<'d>,
     ) -> Self {
         Self {
             wire,
@@ -154,12 +154,11 @@ impl<'a> FeedbackMut<'a> {
 
 const _: () = {
     assert!(
-        core::mem::size_of::<Feedback<'static, 'static, (), ()>>()
-            == 3 * core::mem::size_of::<usize>()
+        core::mem::size_of::<Feedback<'static, 'static>>() == 3 * core::mem::size_of::<usize>()
     );
     assert!(
-        core::mem::size_of::<Option<Feedback<'static, 'static, (), ()>>>()
-            == core::mem::size_of::<Feedback<'static, 'static, (), ()>>()
+        core::mem::size_of::<Option<Feedback<'static, 'static>>>()
+            == core::mem::size_of::<Feedback<'static, 'static>>()
     );
     assert!(
         core::mem::size_of::<Prepared<'static, Section>>()

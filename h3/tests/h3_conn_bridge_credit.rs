@@ -1,5 +1,6 @@
 use sark_h3::qpack::encoder::Encoder;
 use sark_http::field::literal;
+use sark_http::field::metadata::block;
 
 use crate::common::{
     conn::bridge::{Pair, certificate, try_receive, try_send},
@@ -13,11 +14,7 @@ use std::time::{Duration, Instant};
 use dope_quic::wire::stream::Id;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
-    conn::{
-        event::{Event, Role},
-        io::Step,
-        options,
-    },
+    conn::{event::Event, io::Step, options},
     frame::{Payload, STREAM_TYPE_QPACK_ENCODER, TYPE_DATA, TYPE_HEADERS},
     manifold::Session,
 };
@@ -70,19 +67,16 @@ fn blocked_credit_is_split() {
         certificate,
     )
     .expect("QUIC bridge fixture");
-    let mut h3 = Session::with_config(
-        Role::Server,
-        options::Config {
-            qpack: options::Qpack {
-                decoder: options::Decode {
-                    table_bytes: 256,
-                    blocked_streams: 1,
-                },
-                ..options::Qpack::default()
+    let mut h3 = Session::<_, block::Plan>::with_config(options::Config {
+        qpack: options::Qpack {
+            decoder: options::Decode {
+                table_bytes: 256,
+                blocked_streams: 1,
             },
-            ..options::Config::default()
+            ..options::Qpack::default()
         },
-    )
+        ..options::Config::default()
+    })
     .expect("fixed bridge scenario must create a server session");
 
     let stream = client.with_scope(|mut scope| {
@@ -174,7 +168,7 @@ fn blocked_credit_is_split() {
             .ingress()
             .consume(&mut scope, |event| {
                 matches!(event, Event::Data { data, message }
-                if data.segments().flatten().copied().eq(b"after-progress".iter().copied())
+                if data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"after-progress".iter().copied())
                     && matches!(message.boundary(), Boundary::End))
             })
             .expect("released request DATA");

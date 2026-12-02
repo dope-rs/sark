@@ -32,11 +32,18 @@ fn rejection_cause_once() {
                     messages: &messages,
                     failures: &failures,
                 },
-            ).expect("listener layout");
+            )
+            .expect("listener layout");
             common::server::run(
-                config, app, bound, layout, ctx,
-                |app, wait| { app.drive_until(wait).expect("server drive"); },
-                |_| {},
+                config,
+                app,
+                bound,
+                layout,
+                ctx,
+                |app, wait| {
+                    app.drive_until(wait).expect("server drive");
+                },
+                &mut (),
             );
             assert_eq!(messages.get(), 0);
             assert!(matches!(
@@ -98,13 +105,22 @@ fn opening_policy_preserves_borrowed_fields_and_rejects_before_frames() {
                 let (config, app, layout) = common::server::try_new(
                     Echo::config(bound.local_addr()),
                     Authorized {
-                        openings: &openings, messages: &messages, failures: &failures,
+                        openings: &openings,
+                        messages: &messages,
+                        failures: &failures,
                     },
-                ).expect("listener");
+                )
+                .expect("listener");
                 common::server::run(
-                    config, app, bound, layout, context,
-                    |app, wait| { app.drive_until(wait).expect("server drive"); },
-                    |_| {},
+                    config,
+                    app,
+                    bound,
+                    layout,
+                    context,
+                    |app, wait| {
+                        app.drive_until(wait).expect("server drive");
+                    },
+                    &mut (),
                 );
                 assert_eq!(openings.get(), 3);
                 assert_eq!(messages.get(), 1);

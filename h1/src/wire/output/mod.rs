@@ -1,5 +1,5 @@
-use sark_http::payload::compress::{Compression, Gzip};
 pub use sark_core::life::response::{Capture, Record};
+use sark_http::payload::compress::{Compression, Gzip};
 
 pub mod sink;
 pub use sink::{Error, Headers, Mode, gzip, head, identity};
@@ -18,18 +18,17 @@ impl Selected for Select<true> {
     type Compression = Gzip;
 }
 
-use std::convert::Infallible;
 use crate::wire::Failure;
 use sark_http::payload::fixed;
+use std::convert::Infallible;
 
-pub enum Continuation<'d, N, U, D, I = Infallible> {
+pub enum Written<'d, N, U, I = Infallible> {
     Inline(N),
     Fixed(N, fixed::Body<'d>),
-    Deferred(N, D),
     External(U),
     Stream(N, I),
     Rejected(N, Failure),
 }
 
 mod egress;
-pub use egress::{Destination, Transaction};
+pub use egress::{Destination, Encoder};

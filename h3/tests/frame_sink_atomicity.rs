@@ -4,9 +4,10 @@ use o3::{alloc, buffer::storage::inline};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     VarInt,
-    conn::{Connection, Error, event::Role, io::Send},
+    conn::{Connection, Error, event::io::Send},
     frame::{EncodeError, Header, Payload, Settings, TYPE_DATA},
 };
+use sark_http::field::metadata::block;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -45,7 +46,7 @@ fn keeps_payload_prefix() {
 
 #[test]
 fn reserves_data_once() {
-    let mut conn = Connection::with_role(Role::Server).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     let stream = Id::new(0).expect("stream");
     let payload = [0xa5; 128];
     let error = Tracker::fail_after(0, || {

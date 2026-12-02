@@ -19,7 +19,7 @@ pub struct Incoming<'a, 'd, R, F, C, A, E>(&'a mut machine::Connection<'d, R, F,
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence;
 
@@ -27,7 +27,7 @@ impl<'d, 'a, R, F, C, A, E> Incoming<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -42,26 +42,19 @@ where
 pub struct Ready<'a, 'd, F, C, E>(Incoming<'a, 'd, crate::ServerRole, F, C, rules::RejectPush, E>)
 where
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     E: event::Evidence;
 
 impl<'d, 'a, F, C, E> Ready<'a, 'd, F, C, E>
 where
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     E: event::Evidence,
 {
     pub(super) const fn new(
         ready: Incoming<'a, 'd, crate::ServerRole, F, C, rules::RejectPush, E>,
     ) -> Self {
         Self(ready)
-    }
-
-    pub(crate) fn data_stream(&self) -> Option<crate::stream::Key> {
-        match self.0.as_ref() {
-            event::Event::Data { stream_id, .. } => Some(*stream_id),
-            _ => None,
-        }
     }
 
     pub(crate) fn rejection(&self) -> Option<&event::Rejected> {
@@ -77,22 +70,29 @@ where
 impl<'d, F, C, E> drain::Ready for Ready<'_, 'd, F, C, E>
 where
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     E: event::Evidence,
 {
-    type Item = server::Event<'d, machine::Connection<'d, crate::ServerRole, F, C, rules::RejectPush, E>>;
+    type Item =
+        server::Event<'d, machine::Connection<'d, crate::ServerRole, F, C, rules::RejectPush, E>>;
 
     fn take(self) -> Self::Item {
         match drain::Ready::take(self.0) {
-            event::Event::Headers {
+            event::Event::Head {
                 stream_id: id,
                 head,
                 boundary,
-                section,
             } => server::Event::Head {
                 message: conn::Message::new(id, boundary),
                 head,
-                section,
+            },
+            event::Event::Trailers {
+                stream_id: id,
+                head,
+                boundary,
+            } => server::Event::Trailers {
+                message: conn::Message::new(id, boundary),
+                head,
             },
             event::Event::Data {
                 stream_id: id,
@@ -120,6 +120,7 @@ where
 }
 
 const _: () = assert!(
-    core::mem::size_of::<Ready<'static, 'static, rules::RetainRaw, storage::Shared, event::Retirement>>()
-        == core::mem::size_of::<usize>()
+    core::mem::size_of::<
+        Ready<'static, 'static, rules::RetainRaw, storage::Shared, event::Retirement>,
+    >() == core::mem::size_of::<usize>()
 );

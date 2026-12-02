@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use dope_fiber::{BlockOn, abi};
+use dope::core::{
+    executor::{self, session, task},
+    io as native,
+};
 use dope_test::fibers;
 use sark_ws::{frame, mask};
 
@@ -24,13 +27,20 @@ pub enum Read {
 }
 
 pub fn try_poll<'d, T>(
-    app: &mut impl BlockOn<'d>,
+    app: &mut session::App<
+        '_,
+        '_,
+        'd,
+        impl executor::raw::App<'d>,
+        impl native::Report,
+        impl executor::Startup,
+    >,
     run: &mut impl FnMut() -> Result<T, Read>,
 ) -> Result<T, Read> {
     fibers::TEST
         .try_run(
             app,
-            abi::poll_fn(|cx| match run() {
+            task::poll_fn(|cx| match run() {
                 Err(Read::Io(error))
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
                 {
@@ -44,7 +54,14 @@ pub fn try_poll<'d, T>(
 }
 
 pub fn try_write<'d>(
-    app: &mut impl BlockOn<'d>,
+    app: &mut session::App<
+        '_,
+        '_,
+        'd,
+        impl executor::raw::App<'d>,
+        impl native::Report,
+        impl executor::Startup,
+    >,
     mut socket: &TcpStream,
     mut bytes: &[u8],
 ) -> Result<(), Read> {

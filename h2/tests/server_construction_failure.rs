@@ -1,5 +1,7 @@
 pub mod common;
 
+use o3::buffer::resident::bound;
+
 use std::{cell::Cell, pin::Pin};
 
 use common::recipe::Lexical;
@@ -31,7 +33,9 @@ fn reports_construction() {
     )
     .expect("server plan");
     let mut app = app::App::<KeyTag<0>, _, wire::Identity, _>::try_sync(
-        Route::new(Lexical(&calls)), plan, report,
+        Route::<_, bound::Unbounded>::new(Lexical(&calls)),
+        plan,
+        report,
     )
     .expect("application admission");
     Application::<KeyTag<0>>::build_failed(

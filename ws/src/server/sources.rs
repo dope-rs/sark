@@ -1,10 +1,14 @@
 use std::mem;
 
-use o3::buffer::write::{Init as _, Sink as _, SpareExt as _, Staged};
+use o3::buffer::write::{Init as _, Sink as _, Staged};
 
 use crate::{
     inbound::{self, ClientPeer},
-    server::{Acc, Error, Phase, app::{Sink, frames::Frames}, output::Output},
+    server::{
+        Acc, Error, Phase,
+        app::{Sink, frames::Frames},
+        output::Output,
+    },
 };
 
 pub(super) enum Mask {
@@ -121,13 +125,7 @@ impl Frame for Borrowed<'_> {
         source.scratch.clear();
         let mut stage =
             Staged::try_reserve(source.scratch, payload.len() as u32).map_err(Error::Reserve)?;
-        {
-            let mut spare = stage.spare();
-            let mut writer = spare.bounded();
-            writer.try_init(&crate::mask::Key::new(frame.mask()).initializer(payload))?;
-            writer.commit();
-            spare.commit();
-        }
+        stage.try_init(&crate::mask::Key::new(frame.mask()).initializer(payload))?;
         stage.commit();
         let result = frames.consume(frame.prepare(source.scratch).map_err(Error::Frame)?, out);
         if matches!(&result, Mask::Commit(_)) {

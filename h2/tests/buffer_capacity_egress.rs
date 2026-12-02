@@ -1,4 +1,4 @@
-use std::iter;
+use std::{iter, ops::ControlFlow};
 
 use o3::buffer::pool;
 use sark_h2::{
@@ -12,16 +12,13 @@ use crate::common::headers::{self, entry};
 
 pub mod common;
 
-use sark_core::manifold::{
-    server::Connection as _,
-    stream::{Boundary, Control, Write as _},
-};
+use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole, ServerRole,
     conn::{
         Error,
         config::{Config, Settings},
-        machine::Connection,
+        machine::{Connection, streams::Writer},
     },
     hpack::encode::fields,
     stream::Id,
@@ -102,7 +99,8 @@ fn continuation_retries() {
         let queued = client.output().len();
         let prefixes = pool::Pool::try_new(1, 256).expect("transfer prefix pool");
         let prepared = client
-            .transfer().prepare(prefixes.cursor().expect("prefix slot"))
+            .transfer()
+            .prepare(prefixes.cursor().expect("prefix slot"))
             .ok()
             .expect("prepare retained headers");
         let offered = prepared.try_bind().expect("bind retained headers");
@@ -112,9 +110,21 @@ fn continuation_retries() {
         assert_eq!(client.output().len(), queued);
 
         let mut prefix = [0; 256];
-        let (len, body) = match client.transfer().take_plain(&mut prefix).expect("retry retained headers") {
-            Write::Split { prefix_len: len, body, .. }
-            | Write::Owned { prefix_len: len, body, .. } => Some((len, body)),
+        let (len, body) = match client
+            .transfer()
+            .take_plain(&mut prefix)
+            .expect("retry retained headers")
+        {
+            Write::Split {
+                prefix_len: len,
+                body,
+                ..
+            }
+            | Write::Owned {
+                prefix_len: len,
+                body,
+                ..
+            } => Some((len, body)),
             Write::Buffered(_) => None,
         }
         .expect("retained headers");
@@ -154,7 +164,7 @@ fn continuation_retries() {
             .expect("decode retained headers");
         let (stream, boundary, fields) = iter::from_fn(|| server.ingress().poll_event())
             .find_map(|event| match event {
-                Event::Headers {
+                Event::Head {
                     stream_id: stream,
                     head,
                     boundary,
@@ -183,7 +193,10 @@ fn request_reuses_id() {
             .ping([opaque; 8])
             .expect("fill request output with a ping");
     }
-    let error = client.streams().headers().request(headers::GET, Boundary::End);
+    let error = client
+        .streams()
+        .headers()
+        .request(headers::GET, Boundary::End);
     assert!(
         error.as_ref().is_err_and(|error| matches!(error,
             Error::OutputAppend(cause)
@@ -243,12 +256,10 @@ fn headers_ignore_headroom() {
         .ingest(client.output().first())
         .expect("ingest headers without consuming egress headroom");
     assert_eq!(server.output().len(), out_len);
-    assert!(
-        matches!(server.ingress().poll_event(), Some(Event::Headers {
+    assert!(matches!(server.ingress().poll_event(), Some(Event::Head {
             stream_id: received,
             ..
-        }) if received == id)
-    );
+        }) if received == id));
 }
 
 #[test]
@@ -333,14 +344,20 @@ fn local_limit_is_atomic() {
             .expect("fill response output");
     }
 
+    let (writer, result) = Writer::headers(
+        &mut server,
+        key,
+        [
+            field::literal!(entry(b":status", b"200")),
+            field::literal!(entry(b"x", b"v")),
+        ],
+        Boundary::End,
+        &mut false,
+    )
+    .expect("response stream");
+    writer.finish().expect("finish the admitted stream");
     assert!(matches!(
-        server.writer(key).headers(
-            [
-                field::literal!(entry(b":status", b"200")),
-                field::literal!(entry(b"x", b"v"))
-            ],
-            Boundary::End,
-        ),
+        result,
         Err(Error::HeaderEncode(fields::Error::List {
             used: 42,
             name: 1,
@@ -352,10 +369,14 @@ fn local_limit_is_atomic() {
     assert_eq!(server.output().len(), 51);
 
     server.transfer().drain(usize::MAX);
-    assert!(matches!(
-        server
-            .writer(key)
-            .headers([field::literal!(entry(b":status", b"200"))], Boundary::End,),
-        Ok(Control::Written)
-    ));
+    let (writer, result) = Writer::headers(
+        &mut server,
+        key,
+        [field::literal!(entry(b":status", b"200"))],
+        Boundary::End,
+        &mut false,
+    )
+    .expect("response stream");
+    writer.finish().expect("finish the admitted stream");
+    assert!(matches!(result, Ok(ControlFlow::Continue(()))));
 }

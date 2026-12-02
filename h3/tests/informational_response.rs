@@ -1,4 +1,5 @@
 use sark_h3::{conn::Error, frame};
+use sark_http::field::metadata::block;
 
 use crate::common::{
     conn::{build::Fields as _, next_event},
@@ -10,11 +11,11 @@ use crate::common::{
 pub mod common;
 
 use dope_quic::wire::stream::Id;
-use sark_core::manifold::stream::{Boundary, Section};
+use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection,
-        event::{Event, Role},
+        event::Event,
         io::{Receive, Send},
     },
     frame::TYPE_HEADERS,
@@ -22,7 +23,7 @@ use sark_h3::{
 
 #[test]
 fn informational_final() {
-    let mut conn = Connection::with_role(Role::Client).expect("connection");
+    let mut conn = Connection::<_, _, block::Response>::new().expect("connection");
     Send::new(&mut conn)
         .headers(Id::ZERO, Authority, Boundary::End)
         .expect("originating request");
@@ -40,14 +41,14 @@ fn informational_final() {
             .owned(Id::ZERO, wire, boundary)
             .expect("receive");
         assert!(matches!(next_event(&mut conn).expect("event"),
-            Some(Event::Headers { message, section: Section::Initial, .. }) if message.boundary() == boundary));
+            Some(Event::Headers { message, .. }) if message.boundary() == boundary));
     }
 }
 
 #[test]
 fn informational_edges() {
     for boundary in [Boundary::End, Boundary::More] {
-        let mut conn = Connection::with_role(Role::Client).expect("connection");
+        let mut conn = Connection::<_, _, block::Response>::new().expect("connection");
         Send::new(&mut conn)
             .headers(Id::ZERO, Authority, Boundary::End)
             .expect("originating request");

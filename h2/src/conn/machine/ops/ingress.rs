@@ -1,8 +1,4 @@
-use o3::buffer::{
-    self,
-    hold::{self, scope},
-    resident, storage,
-};
+use o3::buffer::{self, hold, resident, storage};
 use sark_core::{
     life::session,
     manifold::{server::drain, stream::Boundary},
@@ -28,10 +24,12 @@ impl From<Complete> for frame::Block {
 }
 
 #[repr(transparent)]
-pub struct Ingress<'a, 'd,
+pub struct Ingress<
+    'a,
+    'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
@@ -45,7 +43,7 @@ const _: () = {
     assert!(align_of::<Ingress<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
 };
 
-impl<'d, R, F, A, E> Ingress<'_, 'd, R, F, resident::Shared<'d>, A, E>
+impl<'d, R, F, A, E> Ingress<'_, 'd, R, F, storage::Shared<resident::State<'d>>, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
@@ -67,7 +65,7 @@ where
     /// Decodes one exact receive scope, retaining complete DATA only at its
     /// final payload range. `consumed` is reset and records the committed prefix
     /// of this source, including commits made before a returned error.
-    pub fn borrow_scope<S: buffer::Cursor + hold::raw::Retain<'d>>(
+    pub fn borrow_scope<S: buffer::hold::raw::Retain<'d>>(
         &mut self,
         source: &S,
         budget: &resident::Budget<'d>,
@@ -130,10 +128,18 @@ where
             }
             let count = self.conn.ingress.input.wire_prefix(bytes, max)?;
             let end = *consumed + count.get();
-            let bytes = scope::Deferred::try_plan(source, budget, *consumed..end)
-                .map_err(hold::Error::from)?
-                .bind(crate::INGRESS_RETENTION)
-                .try_into()?;
+            let view = buffer::View::new(source)
+                .try_get(*consumed..end)
+                .map_err(hold::Error::from)?;
+            let choice = crate::INGRESS_RETENTION.can_share(view.len(), &view);
+            let mut bytes = core::mem::MaybeUninit::<storage::Shared<resident::State<'d>>>::uninit();
+            if choice {
+                <S as hold::raw::Retain<'d>>::try_retain(view, budget, &mut bytes)?;
+            } else {
+                <S as hold::raw::Retain<'d>>::try_copy(view, budget, &mut bytes)?;
+            }
+            // SAFETY: either successful Retain operation initialized this exact owner once.
+            let bytes = unsafe { bytes.assume_init() };
             self.conn
                 .ingress
                 .input
@@ -148,11 +154,11 @@ impl<'d, R, F, C, A, E> Ingress<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub fn poll_event(&mut self) -> Option<event::Event<'d, Selected<F>, F::Block, E>> {
+    pub fn poll_event(&mut self) -> Option<event::Event<'d, R, Selected<F>, F::Block, E>> {
         self.ready_event().map(drain::Ready::take)
     }
 
@@ -173,7 +179,7 @@ impl<'d, R, F, C, A, E> Ingress<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {

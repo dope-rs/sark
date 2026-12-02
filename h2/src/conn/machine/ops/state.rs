@@ -165,7 +165,7 @@ impl<R: crate::Role> State<R> {
         egress: &mut outputs::Egress<'d>,
         key: stream::Key,
         error: numbers::ErrorCode,
-        notify: Option<events::Reset<'_, 'd, S, B, E>>,
+        notify: Option<events::Reset<'_, 'd, S, B, E, R>>,
     ) -> Result<(), conn::Error> {
         let retired = self.retire_write::<E>(egress, key.id());
         let outbound = &mut egress.outbound;
@@ -198,7 +198,7 @@ impl<R: crate::Role> State<R> {
     }
 
     pub(in crate::conn::machine) fn admit_push(&self) -> Result<(), conn::Push> {
-        match R::ENDPOINT {
+        match crate::Endpoint::of::<R>() {
             Endpoint::Server => return Err(conn::Push::Server),
             Endpoint::Client => {}
         }
@@ -218,7 +218,7 @@ pub(in crate::conn::machine) struct Settings {
 impl Settings {
     fn for_role<R: crate::Role>(local: config::Settings) -> Self {
         let mut peer = config::Settings::DEFAULT;
-        match R::ENDPOINT {
+        match crate::Endpoint::of::<R>() {
             Endpoint::Client => peer.enable_push = config::Push::Disabled,
             Endpoint::Server => {}
         }
@@ -295,7 +295,7 @@ impl Lifecycle<crate::ServerRole> {
 
 impl<R: crate::Role> Lifecycle<R> {
     pub(in crate::conn::machine) fn keeps_events(&self) -> bool {
-        matches!(R::ENDPOINT, Endpoint::Server) && self.queued
+        matches!(crate::Endpoint::of::<R>(), Endpoint::Server) && self.queued
     }
 
     pub(in crate::conn::machine) fn is_goaway(&self) -> bool {

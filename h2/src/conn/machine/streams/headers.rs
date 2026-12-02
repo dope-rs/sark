@@ -1,19 +1,29 @@
-use core::ops::ControlFlow;
+use core::{
+    ops::ControlFlow,
+    ptr::{self, NonNull},
+};
 
 use o3::buffer::storage;
 use sark_core::{life::session, manifold::stream::Boundary};
-use sark_http::{field, field::metadata::section::rules, payload::response::Method};
+use sark_http::{field, field::metadata::section::rules};
 
 use crate::{
-    conn::{self, event, machine, machine::ops::state, outputs, outputs::headers::Encoded},
+    conn::{
+        self, event, machine,
+        machine::ops::state,
+        outputs,
+        outputs::headers::{self, Encoded},
+    },
     stream,
 };
 
 #[repr(transparent)]
-pub struct Headers<'a, 'd,
+pub struct Headers<
+    'a,
+    'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
@@ -31,7 +41,7 @@ impl<'d, R, F, C, A, E> Headers<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -61,13 +71,18 @@ where
         self.conn.egress.headers.is_idle()
     }
 
-    fn prepared<S: field::Source>(
-        &mut self,
+    /// # Safety
+    /// connection is exclusively borrowed by this Headers call. No selected
+    /// field exists until the returned pointer is issued.
+    unsafe fn prepared<S: field::Source>(
+        connection: *mut machine::Connection<'d, R, F, C, A, E>,
         key: stream::Key,
         source: S,
         boundary: Boundary,
-    ) -> Result<Encoded<stream::Sending>, conn::Error> {
-        if !self.conn.egress.headers.is_idle() {
+    ) -> Result<NonNull<Encoded>, conn::Error> {
+        // SAFETY: no selected field loan exists on entry.
+        let connection = unsafe { &mut *connection };
+        if !connection.egress.headers.is_idle() {
             return Err(conn::Error::HeaderBusy);
         }
         let machine::Connection {
@@ -79,8 +94,7 @@ where
                     ..
                 },
             ..
-        } = &mut *self.conn;
-        let encoder = &mut egress.headers;
+        } = connection;
         let send = {
             let record = active
                 .store
@@ -91,12 +105,11 @@ where
                 Err(error) => return Err(conn::Error::Transition(key.id(), error)),
             }
         };
-        encoder.prepare(
+        egress.headers.prepare(
             source,
             &settings.peer,
             stream::raw::Marked::new(key, matches!(boundary, Boundary::End)),
             send,
-            None,
         )
     }
 
@@ -106,8 +119,10 @@ where
         source: S,
         boundary: Boundary,
     ) -> Result<(), conn::Error> {
-        let prepared = self.prepared(key, source, boundary)?;
-        self.conn.egress.headers.retain(prepared);
+        let root = ptr::from_mut(&mut *self.conn);
+        // SAFETY: this call owns the exclusive root. The returned loan ends
+        // here; its initialized value stays in the original prepared field.
+        unsafe { Self::prepared(root, key, source, boundary) }?;
         Ok(())
     }
 
@@ -117,30 +132,40 @@ where
         source: S,
         boundary: Boundary,
     ) -> Result<ControlFlow<outputs::Full>, conn::Error> {
-        let prepared = self.prepared(key, source, boundary)?;
-        self.publish(prepared)
+        let root = ptr::from_mut(&mut *self.conn);
+        // SAFETY: the original root is exclusively borrowed for this call.
+        let selected = unsafe { Self::prepared(root, key, source, boundary) }?;
+        // SAFETY: no whole-root reference was recreated after selection.
+        unsafe { Self::publish(root, selected) }
     }
 
-    fn publish(
-        &mut self,
-        prepared: Encoded<stream::Sending>,
+    /// # Safety
+    /// selected is connection's sole live prepared field loan. The original
+    /// root remains exclusively borrowed and is not reborrowed until return.
+    unsafe fn publish(
+        connection: *mut machine::Connection<'d, R, F, C, A, E>,
+        selected: NonNull<Encoded>,
     ) -> Result<ControlFlow<outputs::Full>, conn::Error> {
-        let key = prepared.stream();
-        let machine::Connection { egress, state, .. } = &mut *self.conn;
+        let key = unsafe { selected.as_ref() }.stream();
+        // SAFETY: state and outbound are disjoint from the selected field.
+        let state = unsafe { &mut *ptr::addr_of_mut!((*connection).state) };
+        let owner = unsafe { ptr::addr_of_mut!((*connection).egress.headers) };
         let record = match state.active_streams.store.active_mut(key) {
             Some(record) => record,
             None => {
-                egress.headers.rollback(prepared);
+                unsafe { headers::Encoder::discard_selected(owner, selected) };
                 return Err(conn::Error::InactiveStream(key));
             }
         };
-        let outputs::Egress { outbound, headers } = egress;
-        let send = match headers.try_commit(outbound, prepared)? {
+        let send = match unsafe {
+            headers::Encoder::commit_selected(
+                owner,
+                &mut *ptr::addr_of_mut!((*connection).egress.outbound),
+                selected,
+            )
+        }? {
             ControlFlow::Continue(send) => send,
-            ControlFlow::Break((prepared, full)) => {
-                headers.retain(prepared);
-                return Ok(ControlFlow::Break(full));
-            }
+            ControlFlow::Break(full) => return Ok(ControlFlow::Break(full)),
         };
         let next = send.apply(record.state);
         record.state = next;
@@ -154,8 +179,12 @@ where
         &mut self,
         key: stream::Key,
     ) -> Result<ControlFlow<outputs::Full>, conn::Error> {
-        match self.conn.egress.headers.take(key) {
-            Some(prepared) => self.publish(prepared),
+        let root = ptr::from_mut(&mut *self.conn);
+        // SAFETY: this call owns the root before issuing a selected field loan.
+        let selected = unsafe { &mut *ptr::addr_of_mut!((*root).egress.headers) }.select(key);
+        match selected {
+            // SAFETY: the selected field belongs to this unchanged root.
+            Some(selected) => unsafe { Self::publish(root, selected) },
             None if self
                 .conn
                 .state
@@ -184,15 +213,15 @@ where
         }
     }
 
-    pub(crate) fn discard(&mut self, key: stream::Key) {
-        self.conn.egress.headers.discard(key);
+    pub fn discard(&mut self, key: stream::Key) -> bool {
+        self.conn.egress.headers.discard(key)
     }
 }
 
 impl<'d, F, C, A, E> Headers<'_, 'd, crate::ClientRole, F, C, A, E>
 where
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -265,20 +294,10 @@ where
 impl<'d, 'a, F, C, A, E> Headers<'a, 'd, crate::ServerRole, F, C, A, E>
 where
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub(crate) fn method(&self, key: stream::Key) -> Result<Method, conn::Error> {
-        self.conn
-            .state
-            .active_streams
-            .store
-            .record_at(key)
-            .and_then(|record| record.method)
-            .ok_or(conn::Error::InactiveStream(key))
-    }
-
     pub fn respond<S: field::Source>(
         &mut self,
         id: stream::Id,

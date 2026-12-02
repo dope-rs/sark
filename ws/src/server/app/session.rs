@@ -1,5 +1,8 @@
-use o3::buffer::{resident, segments::Source, write::Slice};
-use sark_core::duplex::{self, Action};
+use o3::buffer::storage::Shared;
+use std::convert::Infallible;
+
+use o3::buffer::{resident, segments, storage::NonEmpty, write::{self, consume::Consume as _}};
+use sark_core::duplex::{self, Directive};
 
 use crate::server::{ConnState, Phase, WS_MAX_ACC, WS_MAX_FRAME, output::Output};
 
@@ -44,7 +47,11 @@ impl<H: Sink> Session<H> {
         }
     }
 
-    fn complete<'d>(&mut self, out: Output<'_>) -> Action<'d> {
+    fn complete<'d>(
+        &mut self,
+        out: Output<'_>,
+        pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> Directive {
         let state = &mut self.state;
         let body = out.into_parts(state);
         let resume = matches!(state.phase, Phase::MessageTooBig | Phase::Rejected(_))
@@ -53,30 +60,32 @@ impl<H: Sink> Session<H> {
                     || state
                         .inbound
                         .required()
-                        .is_some_and(|need| need <= state.acc.len())));
-        let action = match (state.phase == Phase::Closed, body) {
-            (true, Some(body)) => Action::send_close(resident::Shared::from(body)),
-            (false, Some(body)) => Action::send(resident::Shared::from(body)),
-            (true, None) => Action::close(),
-            (false, None) => Action::idle(),
-        };
-        if resume { action.activate() } else { action }
+                        .is_some_and(|need| need <= state.acc.remaining())));
+        *pending = body.map(|body| segments::raw::Data::from(NonEmpty::<Shared<resident::State<'d>>>::from(body)));
+        if state.phase == Phase::Closed {
+            Directive::FinishSession
+        } else if resume {
+            Directive::Activate
+        } else {
+            Directive::Wait
+        }
     }
 }
 
 impl<'d, H: Sink> duplex::Session<'d> for Session<H> {
     fn receive(
         &mut self,
-        input: Source<'d>,
-        output: Slice<'_, &mut usize>,
+        input: segments::raw::Data<'d, (), Infallible>,
+        output: write::raw::Slice<'_, &mut usize>,
         scratch: &mut Vec<u8>,
-    ) -> Action<'d> {
+        pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> Directive {
         if self.state.phase != Phase::Active {
-            return self.activate(output, scratch);
+            return self.activate(output, scratch, pending);
         }
         let mut out = Output::new(output);
         let frames = Frames::new(&self.user, self.limit);
-        for chunk in input.segments() {
+        for chunk in &input {
             if self.state.phase != Phase::Active {
                 break;
             }
@@ -86,17 +95,27 @@ impl<'d, H: Sink> duplex::Session<'d> for Session<H> {
                 frames.drive(&mut self.state, &mut out);
             }
         }
-        self.complete(out)
+        self.complete(out, pending)
     }
 
-    fn finish(&mut self, output: Slice<'_, &mut usize>, scratch: &mut Vec<u8>) -> Action<'d> {
+    fn finish(
+        &mut self,
+        output: write::raw::Slice<'_, &mut usize>,
+        scratch: &mut Vec<u8>,
+        pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> Directive {
         self.state.eof = true;
-        self.activate(output, scratch)
+        self.activate(output, scratch, pending)
     }
 
-    fn activate(&mut self, output: Slice<'_, &mut usize>, _: &mut Vec<u8>) -> Action<'d> {
+    fn activate(
+        &mut self,
+        output: write::raw::Slice<'_, &mut usize>,
+        _: &mut Vec<u8>,
+        pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
+    ) -> Directive {
         let mut out = Output::new(output);
         Frames::new(&self.user, self.limit).pump(&mut self.state, &mut out);
-        self.complete(out)
+        self.complete(out, pending)
     }
 }

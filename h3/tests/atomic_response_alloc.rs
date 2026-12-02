@@ -1,4 +1,5 @@
 use dope_quic::wire::stream::Id;
+use sark_http::field::metadata::block;
 
 use crate::common::{atomic::Setup, stream::Stream as _};
 
@@ -14,9 +15,8 @@ use sark_h3::{
         Connection,
         event::Role,
         io::{Receive, Send},
-        output::WritePrefix,
     },
-    frame::TYPE_DATA,
+    frame::{Prefix, TYPE_DATA},
 };
 
 #[global_allocator]
@@ -70,9 +70,9 @@ fn stop_allocates_nothing() {
 
 #[test]
 fn small_writes_are_inline() {
-    let mut server = Connection::with_role(Role::Server)
+    let mut server = Connection::<_, _, block::Plan>::new()
         .expect("default fixture server configuration must be valid");
-    let mut client = Connection::with_role(Role::Client)
+    let mut client = Connection::<_, _, block::Response>::new()
         .expect("default fixture client configuration must be valid");
     server.allow_push(Role::Server, 17).expect("push grant");
     server.promise(17).expect("push promise");
@@ -123,8 +123,13 @@ fn small_writes_are_inline() {
     for write in iter::from_fn(|| server.events().poll_write().expect("write queue")).chain(
         iter::from_fn(|| client.events().poll_write().expect("write queue")),
     ) {
-        assert!(matches!(write.prefix, WritePrefix::Inline(_)));
-        assert!(write.payload.is_none());
+        assert!(matches!(
+            write.content,
+            sark_h3::conn::output::Content::Wire {
+                prefix: Prefix::Inline(_),
+                payload: None,
+            }
+        ));
     }
 }
 
@@ -132,7 +137,7 @@ fn small_writes_are_inline() {
 fn large_allocates_once() {
     const BODY: [u8; 256] = [0x5a; 256];
 
-    let mut conn = Connection::with_role(Role::Server)
+    let mut conn = Connection::<_, _, block::Plan>::new()
         .expect("default fixture server configuration must be valid");
     let expected = usize::from(TYPE_DATA.encoded_len())
         + usize::from(
@@ -153,12 +158,14 @@ fn large_allocates_once() {
         .poll_write()
         .expect("write queue")
         .expect("queued write");
-    let bytes = match write.prefix {
-        WritePrefix::Owned(bytes) => Some(bytes),
+    let bytes = match write.content {
+        sark_h3::conn::output::Content::Wire {
+            prefix: Prefix::Owned(bytes),
+            payload: None,
+        } => Some(bytes),
         _ => None,
     }
     .expect("large borrowed DATA must have one exact owner");
     assert_eq!(bytes.capacity(), expected);
     assert_eq!(&bytes[expected - BODY.len()..], &BODY);
-    assert!(write.payload.is_none());
 }

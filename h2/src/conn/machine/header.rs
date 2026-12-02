@@ -24,11 +24,13 @@ const _: () = assert!(core::mem::size_of::<Stage>() == core::mem::size_of::<bool
 const _: () = assert!(core::mem::align_of::<Stage>() == core::mem::align_of::<bool>());
 
 impl Header {
-    pub(crate) fn read<'d, R, F, C, A, E>(conn: &machine::Connection<'d, R, F, C, A, E>) -> Option<Self>
+    pub(crate) fn read<'d, R, F, C, A, E>(
+        conn: &machine::Connection<'d, R, F, C, A, E>,
+    ) -> Option<Self>
     where
         R: crate::Role,
         F: rules::Policy,
-        C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+        C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
         A: rules::Push,
         E: event::Evidence,
     {

@@ -1,9 +1,6 @@
 use dope_quic::wire::stream::Id;
 use o3::{alloc, buffer::write::Sink};
-use sark_h3::{
-    frame::STREAM_TYPE_QPACK_ENCODER,
-    qpack::encoder::{self, Encoder},
-};
+use sark_h3::{frame::STREAM_TYPE_QPACK_ENCODER, qpack::encoder::Encoder};
 use sark_http::field::literal;
 
 use crate::common::{conn::build, field::entry};
@@ -15,7 +12,10 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub fn try_blocked(self, stream: Id) -> Result<(Vec<u8>, encoder::Wire), build::Error> {
+    pub fn try_blocked(
+        self,
+        stream: Id,
+    ) -> Result<(Vec<u8>, sark_h3::frame::Prefix), build::Error> {
         let field = literal!(entry(b"x-dynamic", b"retained"));
         let mut encoder = Encoder::try_table(256).map_err(build::Error::Encoder)?;
         encoder.set_blocked(1);
@@ -53,7 +53,7 @@ impl Kind {
 pub trait Wire {
     fn try_wire(&self) -> Result<Vec<u8>, alloc::Error>;
 }
-impl Wire for encoder::Wire {
+impl Wire for sark_h3::frame::Prefix {
     fn try_wire(&self) -> Result<Vec<u8>, alloc::Error> {
         let mut wire = Vec::new();
         wire.write_slices([STREAM_TYPE_QPACK_ENCODER.pack().as_ref(), self])?;

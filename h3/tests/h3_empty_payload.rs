@@ -1,10 +1,11 @@
+use sark_http::field::metadata::block;
 pub mod common;
 
 use std::cell::Cell;
 
 use common::conn::bridge::Pair;
 use sark_core::manifold::stream::Boundary;
-use sark_h3::{conn::event::Role, link::Flush, manifold::Session};
+use sark_h3::{conn::event::link::Flush, manifold::Session};
 
 #[test]
 fn empty_payload_transfer() {
@@ -22,7 +23,7 @@ fn empty_payload_transfer() {
     )
     .expect("connected peers");
     assert_eq!(error.into_inner(), None);
-    let mut h3 = Session::with_role(Role::Client).expect("HTTP/3 session");
+    let mut h3 = Session::<_, block::Response>::new().expect("HTTP/3 session");
     let target = h3.egress().open(&mut client).expect("request stream");
     let empty = Vec::with_capacity(64);
     let resident = empty.capacity();

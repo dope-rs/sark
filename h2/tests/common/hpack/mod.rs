@@ -1,68 +1,13 @@
 use sark_h2::hpack::{
     capacity,
-    decode::{Decoder, Error, limit::Admission},
     encode::{self, Encoder},
 };
 use sark_http::field::{
     Indexing,
-    metadata::{
-        huffman::source::Source,
-        integer::PrefixedInt,
-        map::record::{Entry, Span},
-    },
+    metadata::{huffman::source::Source, integer::PrefixedInt, map::record::Entry},
 };
 
-type Values = Vec<(Vec<u8>, Vec<u8>)>;
-
-#[derive(Debug)]
-pub enum CollectError {
-    Decode(Error),
-    Exceeded,
-}
-
-pub struct Encoded<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> Encoded<'a> {
-    pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
-    }
-
-    pub fn try_collect(self, decoder: Decoder) -> Result<(Decoder, Values), CollectError> {
-        let mut fields = Vec::new();
-        let (decoder, admission) = decoder
-            .decode_limit(self.bytes, |name, value| {
-                fields.push(Field::new(name, value).into_parts());
-            })
-            .map_err(CollectError::Decode)?;
-        match admission {
-            Admission::Admitted => Ok((decoder, fields)),
-            Admission::Exceeded => Err(CollectError::Exceeded),
-        }
-    }
-}
-
-pub struct Field<'a> {
-    name: Span<'a>,
-    value: Span<'a>,
-}
-
-impl<'a> Field<'a> {
-    pub const fn new(name: Span<'a>, value: Span<'a>) -> Self {
-        Self { name, value }
-    }
-
-    pub fn into_parts(self) -> (Vec<u8>, Vec<u8>) {
-        (
-            self.name.iter().copied().collect(),
-            self.value.iter().copied().collect(),
-        )
-    }
-}
-
 pub mod bound;
-pub mod rfc;
 pub mod stream;
 
 pub const GET: [Entry<'static>; 4] = [
@@ -84,12 +29,6 @@ pub const SHORTEST_LITERALS: [(Entry<'static>, &[u8]); 3] = [
     ),
 ];
 
-pub const INDEXED_NAMES: &[u8] = b"\x44\x05/sync\x41\x09localhost\x7e\x04next";
-pub const INDEXED_FIELDS: [Entry<'static>; 3] = [
-    Entry::new(b":path", b"/sync"),
-    Entry::new(b":authority", b"localhost"),
-    Entry::new(b":authority", b"next"),
-];
 pub const INDEXED_AUTHORITY: &[u8] = b"\x41\x01x";
 pub const MISSING_INDEXED_NAME: &[u8] = b"\x7e\x01x";
 pub const FIRST_DYNAMIC: &[u8] = b"\xbe";
@@ -108,9 +47,6 @@ pub const DYNAMIC_REFERENCES: [Entry<'static>; 7] = [
     Entry::new(b"x-b", b"v"),
     Entry::new(b"x-a", b"v"),
 ];
-
-pub const RESIZE_128_GET: &[u8] = &[0x3f, 0x61, 0x82];
-pub const RESIZE_64_128_GET: &[u8] = &[0x3f, 0x21, 0x3f, 0x61, 0x82];
 
 pub struct Fields<'a> {
     entries: &'a [Entry<'a>],
@@ -140,12 +76,20 @@ impl<'a> Fields<'a> {
                 if let Ok(measured) = Source::new(bytes).try_measure() {
                     let len = measured.encoded_len();
                     if len < bytes.len() {
-                        assert!(PrefixedInt::<7>::new(len as u64).try_encode(0x80, &mut out).is_ok());
+                        assert!(
+                            PrefixedInt::<7>::new(len as u64)
+                                .try_encode(0x80, &mut out)
+                                .is_ok()
+                        );
                         measured.try_encode(&mut out).expect("huffman output");
                         continue;
                     }
                 }
-                assert!(PrefixedInt::<7>::new(bytes.len() as u64).try_encode(0, &mut out).is_ok());
+                assert!(
+                    PrefixedInt::<7>::new(bytes.len() as u64)
+                        .try_encode(0, &mut out)
+                        .is_ok()
+                );
                 out.extend_from_slice(bytes);
             }
         }

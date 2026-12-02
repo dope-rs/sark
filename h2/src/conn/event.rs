@@ -1,21 +1,18 @@
 use std::convert;
 
-use o3::{
-    buffer::{hold, pool, pool::owners, segments},
-    mem,
-};
-use sark_core::{
-    manifold::stream::{Boundary, Payload, Section},
-};
+use o3::buffer::{hold, pool, pool::owners, segments};
+use sark_core::manifold::stream::Boundary;
 use sark_http::field::metadata::{
-    block, packed,
+    block,
+    hpack::decode,
+    packed,
     section::{
         rules,
         state::{RetainedHead, Selected},
     },
 };
 
-use crate::{conn::outputs::payloads, frame, frame::numbers, hpack::decode::limit, stream};
+use crate::{conn::outputs::payloads, frame, frame::numbers, stream};
 
 /// Smallest contiguous prefix owner that can always join one retained DATA
 /// body without first consuming protocol state.
@@ -29,7 +26,7 @@ pub type Permit = pool::Span<owners::Plain<pool::Width<1>>, pool::Owned, pool::F
 /// Exact header admission and semantic validation that rejected a stream.
 #[derive(Clone, Copy, Debug)]
 pub struct Rejected {
-    pub admit: limit::Admission,
+    pub admit: decode::Admission,
     pub sealed: block::Validation,
     pub finished: block::Validation,
 }
@@ -39,6 +36,7 @@ const _: () = assert!(size_of::<Option<Rejected>>() == 3);
 #[derive(Debug)]
 pub enum Event<
     'd,
+    R: crate::Role,
     S = Selected<rules::RetainRaw>,
     B = packed::Decoded,
     E: Evidence = Retirement,
@@ -55,11 +53,15 @@ pub enum Event<
         error: numbers::ErrorCode,
         debug: DataPayload<'d>,
     },
-    Headers {
+    Head {
         stream_id: stream::Key,
-        head: RetainedHead<B, S, Option<block::Plan>>,
+        head: RetainedHead<B, S, R>,
         boundary: Boundary,
-        section: Section,
+    },
+    Trailers {
+        stream_id: stream::Key,
+        head: RetainedHead<B, S, ()>,
+        boundary: Boundary,
     },
     Data {
         stream_id: stream::Key,
@@ -83,8 +85,32 @@ pub enum Event<
     PushPromise {
         stream_id: stream::Id,
         promised_stream_id: stream::Key,
-        head: RetainedHead<B, S, Option<block::Plan>>,
+        head: RetainedHead<B, S, ()>,
     },
+}
+
+impl<'d, S, B, E: Evidence, R: crate::Role> From<(stream::Key, Boundary, RetainedHead<B, S, R>)>
+    for Event<'d, R, S, B, E>
+{
+    fn from((stream_id, boundary, head): (stream::Key, Boundary, RetainedHead<B, S, R>)) -> Self {
+        Self::Head {
+            stream_id,
+            head,
+            boundary,
+        }
+    }
+}
+
+impl<'d, S, B, E: Evidence, R: crate::Role> From<(stream::Key, Boundary, RetainedHead<B, S, ()>)>
+    for Event<'d, R, S, B, E>
+{
+    fn from((stream_id, boundary, head): (stream::Key, Boundary, RetainedHead<B, S, ()>)) -> Self {
+        Self::Trailers {
+            stream_id,
+            head,
+            boundary,
+        }
+    }
 }
 
 #[must_use = "the returned write owns bytes removed from the connection"]
@@ -93,7 +119,7 @@ pub enum Write<'d, E = Retirement> {
     Owned {
         stream_id: stream::Key,
         prefix_len: usize,
-        body: segments::Source<'d>,
+        body: segments::raw::Data<'d, (), convert::Infallible>,
     },
     Split {
         /// Canonical ownership charge minted by the H2 ledger at the exact
@@ -101,7 +127,7 @@ pub enum Write<'d, E = Retirement> {
         #[doc(hidden)]
         write: E,
         prefix_len: usize,
-        body: segments::Source<'d>,
+        body: segments::raw::Data<'d, (), convert::Infallible>,
     },
 }
 
@@ -149,30 +175,45 @@ impl Evidence for Ignore {
 }
 
 pub trait Receipt: Sized {
-    fn new(stream: stream::Key, bytes: usize, body: &segments::Source<'_>) -> Self;
+    fn new(
+        stream: stream::Key,
+        bytes: usize,
+        body: &segments::raw::Data<'_, (), convert::Infallible>,
+    ) -> Self;
 }
 
 impl Receipt for () {
-    fn new(_: stream::Key, _: usize, _: &segments::Source<'_>) {}
+    fn new(_: stream::Key, _: usize, _: &segments::raw::Data<'_, (), convert::Infallible>) {}
 }
 
 impl Receipt for (stream::Key, usize) {
-    fn new(stream: stream::Key, bytes: usize, _: &segments::Source<'_>) -> Self {
+    fn new(
+        stream: stream::Key,
+        bytes: usize,
+        _: &segments::raw::Data<'_, (), convert::Infallible>,
+    ) -> Self {
         (stream, bytes)
     }
 }
 
 impl Receipt for Retirement {
-    fn new(stream: stream::Key, _: usize, body: &segments::Source<'_>) -> Self {
+    fn new(
+        stream: stream::Key,
+        _: usize,
+        body: &segments::raw::Data<'_, (), convert::Infallible>,
+    ) -> Self {
         Self::from_body(stream, body)
     }
 }
 
 impl Retirement {
-    pub(crate) fn from_body(stream: stream::Key, body: &segments::Source<'_>) -> Self {
+    pub(crate) fn from_body(
+        stream: stream::Key,
+        body: &segments::raw::Data<'_, (), convert::Infallible>,
+    ) -> Self {
         Self {
             stream_id: stream,
-            charge: hold::Charge::from(body),
+            charge: body.charge(),
         }
     }
 }
@@ -183,71 +224,21 @@ const _: () = {
 };
 
 #[derive(Debug)]
+pub struct Buf<'d> {
+    pub(in crate::conn) root: std::mem::MaybeUninit<
+        o3::mem::raw::Owner<
+            o3::buffer::segments::raw::Header<
+                o3::buffer::storage::NonEmpty<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+            >,
+        >,
+    >,
+    pub(in crate::conn) key: o3::buffer::segments::raw::Key,
+}
+
+#[derive(Debug)]
 pub struct DataPayload<'d> {
-    segments: segments::Source<'d>,
-    permit: pool::Span<owners::Plain<pool::Width<1>>, pool::Owned, pool::Frozen>,
+    pub(in crate::conn) bytes: Buf<'d>,
+    pub(in crate::conn) permit: Permit,
 }
 
-impl<'d> DataPayload<'d> {
-    #[doc(hidden)]
-    pub fn new(
-        segments: segments::Source<'d>,
-        permit: pool::Span<owners::Plain<pool::Width<1>>, pool::Owned, pool::Frozen>,
-    ) -> Self {
-        Self { segments, permit }
-    }
-
-    pub fn len(&self) -> usize {
-        self.segments.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.segments.is_empty()
-    }
-
-    pub fn count(&self) -> segments::Count {
-        self.segments.count()
-    }
-
-    pub fn contiguous(&self) -> Option<&[u8]> {
-        self.segments.contiguous()
-    }
-
-    pub fn segments(&self) -> impl Iterator<Item = &[u8]> + core::iter::FusedIterator {
-        self.segments.segments()
-    }
-
-    /// Moves DATA into its body, preserving both owners and the permit on rejection.
-    pub fn try_append(
-        mut self,
-        target: &mut segments::Source<'d>,
-    ) -> Result<(), mem::Rejected<Self, segments::Error>> {
-        match target.try_join(&mut self.segments) {
-            Ok(()) => {
-                drop(self);
-                Ok(())
-            }
-            Err(error) => Err(mem::Rejected::new(self, error)),
-        }
-    }
-
-    /// Releases the retained segments before returning the pool permit.
-    pub fn discard(self) {
-        drop(self);
-    }
-}
-
-impl<'d> Payload<'d> for DataPayload<'d> {
-    type Permit = Permit;
-
-    fn into_parts(self) -> (segments::Source<'d>, Self::Permit) {
-        (self.segments, self.permit)
-    }
-}
-
-impl<'d> From<DataPayload<'d>> for segments::Source<'d> {
-    fn from(data: DataPayload<'d>) -> Self {
-        let (segments, _) = data.into_parts();
-        segments
-    }
-}
+pub mod raw;

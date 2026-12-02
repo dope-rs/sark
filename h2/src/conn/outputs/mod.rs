@@ -10,7 +10,6 @@ use crate::conn::{self, build, config};
 pub(crate) mod headers;
 pub(crate) mod limits;
 pub(crate) mod modes;
-mod owned;
 pub(crate) mod payloads;
 pub(crate) mod transfer;
 mod wire;
@@ -219,7 +218,7 @@ impl<'d> Outbound<'d> {
             }
             .wire_bytes()
         });
-        let preface: &[u8] = match R::ENDPOINT {
+        let preface: &[u8] = match crate::Endpoint::of::<R>() {
             Endpoint::Client => conn::CLIENT_PREFACE,
             Endpoint::Server => &[],
         };

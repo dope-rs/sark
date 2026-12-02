@@ -1,3 +1,7 @@
+use o3::buffer::segments;
+use sark_http::payload::response::dispatch;
+use std::convert::Infallible;
+
 use std::{
     cell::Cell,
     io::{self, Read},
@@ -7,7 +11,7 @@ use std::{
 
 use dope::core::driver::route::KeyTag;
 use o3::alloc;
-use sark_core::manifold::stream::Boundary;
+use sark_core::manifold::{Invoke, Route, stream::Boundary};
 use sark_h2::{
     frame,
     frame::{
@@ -17,17 +21,13 @@ use sark_h2::{
         payload::Continuation,
     },
     hpack::encode::{self, Encoder},
-    server::{
-        self, runtime,
-        service::{Handler, Request},
-    },
+    server::{self, runtime, service::Request},
     stream::Id,
 };
 use sark_http::{
     field::metadata::map::record::Entry,
     o3::buffer::resident::bound,
     payload::response::{Fixed, headers, status::Code},
-    request::body::Ref,
 };
 
 use crate::common::{
@@ -37,20 +37,32 @@ use crate::common::{
 
 pub struct Echo<'a>(pub &'a Cell<usize>);
 
-impl Handler for Echo<'_> {
-    type Egress<'d> = bound::Unbounded;
-    type Output<'req, 'd>
-        = Fixed<[headers::Entry<'req>; 1], Ref<'req, 'd>>
-    where
-        Self: 'req,
-        'd: 'req;
+impl Route<Self> for Echo<'_> {
+    type Request = Request<'static>;
+    type Kind = dispatch::Sync;
+    type Stream<'d> = dispatch::Never;
+    type Bound<'d> = bound::Unbounded;
+}
 
-    fn handle<'req, 'd>(&'req self, request: Request<'req, 'd>) -> Self::Output<'req, 'd>
+impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
+    for Echo<'_>
+{
+    type Response<'req>
+        = Fixed<[headers::Entry<'req>; 1], &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>
     where
         'd: 'req,
+        Self: 'req;
+
+    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+        request: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+        state: &'state Self,
+    ) -> Self::Response<'req>
+    where
+        'state: 'req,
+        'd: 'req,
     {
-        self.0.set(self.0.get() + 1);
-        Fixed::new(Code::OK, [TEXT], request.body())
+        state.0.set(state.0.get() + 1);
+        Fixed::new(Code::OK, [TEXT], request.body)
     }
 }
 

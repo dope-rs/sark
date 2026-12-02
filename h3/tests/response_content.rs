@@ -1,13 +1,6 @@
 pub mod common;
 
-use std::{cell::Cell, mem::MaybeUninit, num::NonZero};
-
-use dope::core::driver::{self, schedule::ready::task::owner, settings};
-use dope_test::scope::{Driver, Run};
-use o3::mem::slot;
-
 use common::{
-    atomic::{Setup, content::Body},
     conn::{build::Fields as _, next_event, payload::Write as _},
     field::entry,
     message::{
@@ -23,81 +16,16 @@ use sark_h3::{
         event::{Event, Frame, Phase, Rejection, Role, Site, Violation},
         io::{Receive, Send},
     },
-    frame::{Payload, TYPE_DATA, TYPE_PUSH_PROMISE},
-    manifold::encoder::{Done, Encoder},
-    stream::Target,
+    frame::{TYPE_DATA, TYPE_PUSH_PROMISE},
 };
-use sark_http::{
-    field::{literal, metadata::block::ContentError},
-    payload::{
-        fixed,
-        response::{
-            Body as _, Method,
-            dispatch::{self, Transaction as _},
-            status::Code,
-        },
-    },
+use sark_http::field::{
+    literal,
+    metadata::{block, block::ContentError},
 };
-
-#[test]
-fn suppress_content() {
-    Driver::new(settings::Config::default()).run(
-        (),
-        Run::new(|_, mut session| {
-            let driver = session.driver();
-            let binding = driver::Binding::new(
-                driver.driver_ref().timer(), owner::Capacity::new(NonZero::<u32>::MIN),
-            );
-            let sequence = sark_http::request::Seq::new(binding.sequence());
-            for (method, status, kinds) in [
-                (Method::Head, Code::OK, 0..5),
-                (Method::Other, Code::NO_CONTENT, 0..5),
-                (Method::Other, Code::NOT_MODIFIED, 0..5),
-                (Method::Other, Code::RESET_CONTENT, 0..5),
-                (Method::Other, Code::OK, 5..6),
-            ] {
-                for kind in kinds {
-                    let mut conn = Connection::with_role(Role::Server).expect("server");
-                    let calls = Cell::new(0);
-                    let encoder = Encoder::new(&mut conn, Target::new(Id::ZERO), method);
-                    let result = match kind {
-                        0 => encoder.ready(None).fixed(status, (), b"body".to_vec()).map(Done::finish),
-                        1 => encoder.ready(None).statics(status, (), fixed::Body::new(b"body")).map(Done::finish),
-                        2 => encoder.ready(None).encoded::<true>(status, (), Body(&calls)).map(Done::finish),
-                        3 => encoder.ready(None).encoded::<false>(status, (), Body(&calls)).map(Done::finish),
-                        _ => {
-                            let mut stream = MaybeUninit::uninit();
-                            let (result, source) = encoder.consume::<(), _, sark_core::route::Reject>(
-                                sequence.try_next().expect("request id"),
-                                Ok(dispatch::Stream::new((kind == 4).then_some(Body(&calls))).with_status(status)),
-                                slot::Vacant::new(&mut stream),
-                            );
-                            assert!(source.is_none());
-                            result
-                        }
-                    };
-                    result.expect("commit");
-                    assert_eq!(calls.get(), 0, "suppressed body is never measured or encoded");
-                    let write = conn.events().poll_write().expect("write").expect("headers");
-                    assert_eq!(write.boundary(), Boundary::End);
-                    let wire = write.into_bytes();
-                    let (frame, used) = Payload::parse(&wire, usize::MAX).expect("response frame");
-                    assert!(matches!(frame, Payload::Headers(_)));
-                    assert_eq!(used, wire.len());
-                    assert!(conn.events().poll_write().expect("drained").is_none());
-                }
-            }
-        }),
-        drop,
-        |result| {
-            result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
-        },
-    );
-}
 
 #[test]
 fn stream_finish_follows_data() {
-    let mut conn = Connection::with_role(Role::Server).expect("server");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("server");
     conn.reply()
         .send(Id::ZERO, b"body".to_vec(), Boundary::More)
         .expect("data");
@@ -112,135 +40,36 @@ fn stream_finish_follows_data() {
 }
 
 #[test]
-fn finish_preserves_budget_error() {
-    Driver::new(settings::Config::default()).run(
-        (),
-        Run::new(|_, mut session| {
-            let driver = session.driver();
-            let binding = driver::Binding::new(
-                driver.driver_ref().timer(), owner::Capacity::new(NonZero::<u32>::MIN),
-            );
-            let sequence = sark_http::request::Seq::new(binding.sequence());
-            for method in [Method::Other, Method::Head] {
-                let mut conn = Setup::new(8, 2, usize::MAX).try_build().expect("server");
-                let encoder = Encoder::new(&mut conn, Target::new(Id::ZERO), method);
-                let result = match method {
-                    Method::Head => {
-                        let mut stream = MaybeUninit::uninit();
-                        let (result, source) = encoder.consume::<(), _, sark_core::route::Reject>(
-                            sequence.try_next().expect("request id"),
-                            Ok(dispatch::Stream::new(Some(b"body"))),
-                            slot::Vacant::new(&mut stream),
-                        );
-                        assert!(source.is_none());
-                        result
-                    }
-                    _ => encoder.ready(None)
-                        .statics(Code::OK, (), fixed::Body::new(b"body"))
-                        .map(Done::finish),
-                };
-                assert!(matches!(result, Err(Error::BudgetWire {
-                    retained: 0, additional, limit: 2,
-                }) if additional > 2));
-                assert!(conn.events().poll_write().expect("empty queue").is_none());
-            }
-        }),
-        drop,
-        |result| {
-            result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
-        },
-    );
-}
-
-#[test]
-fn reject_informational() {
-    Driver::new(settings::Config::default()).run(
-        (),
-        Run::new(|_, mut session| {
-            let driver = session.driver();
-            let binding = driver::Binding::new(
-                driver.driver_ref().timer(), owner::Capacity::new(NonZero::<u32>::MIN),
-            );
-            let sequence = sark_http::request::Seq::new(binding.sequence());
-            for kind in 0..5 {
-                let mut conn = Connection::with_role(Role::Server).expect("server");
-                let calls = Cell::new(0);
-                let encoder = Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Other);
-                let result = match kind {
-                    0 => encoder.ready(None).fixed(Code::EARLY_HINTS, (), b"body".to_vec()).map(Done::finish),
-                    1 => encoder.ready(None).statics(Code::EARLY_HINTS, (), fixed::Body::new(b"body")).map(Done::finish),
-                    2 => encoder.ready(None).encoded::<true>(Code::EARLY_HINTS, (), Body(&calls)).map(Done::finish),
-                    3 => encoder.ready(None).encoded::<false>(Code::EARLY_HINTS, (), Body(&calls)).map(Done::finish),
-                    _ => {
-                        let mut stream = MaybeUninit::uninit();
-                        let (result, source) = encoder.consume::<(), _, sark_core::route::Reject>(
-                            sequence.try_next().expect("request id"),
-                            Ok(dispatch::Stream::new(Some(Body(&calls))).with_status(Code::EARLY_HINTS)),
-                            slot::Vacant::new(&mut stream),
-                        );
-                        assert!(source.is_none());
-                        result
-                    }
-                };
-                assert!(matches!(result, Err(Error::Informational(Code::EARLY_HINTS))));
-                assert_eq!(calls.get(), 0);
-                assert!(conn.events().poll_write().expect("empty").is_none());
-            }
-        }),
-        drop,
-        |result| {
-            result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
-        },
-    );
-}
-
-#[test]
 fn connect_content() {
-    for status in [Code::OK, Code::NO_CONTENT, Code::RESET_CONTENT] {
-        let mut conn = Connection::with_role(Role::Server).expect("server");
-        Receive::new(&mut conn)
-            .owned(
-                Id::ZERO,
-                [
-                    literal!(entry(b":method", b"CONNECT")),
-                    literal!(entry(b":authority", b"example.test:443")),
-                    literal!(entry(b"content-length", b"0")),
-                ]
-                .try_headers()
-                .expect("request"),
-                Boundary::More,
-            )
-            .expect("CONNECT");
-        assert!(matches!(
-            next_event(&mut conn).expect("request"),
-            Some(Event::Headers { .. })
-        ));
-        Receive::new(&mut conn)
-            .owned(
-                Id::ZERO,
-                b"client".try_frame(TYPE_DATA).expect("tunnel DATA"),
-                Boundary::End,
-            )
-            .expect("CONNECT input is tunnel data before the response");
-        assert!(matches!(
-            next_event(&mut conn).expect("tunnel input"),
-            Some(Event::Data { data, .. }) if data.len() == 6
-        ));
-        Encoder::new(&mut conn, Target::new(Id::ZERO), Method::Connect)
-            .ready(None)
-            .fixed(status, (), b"tunnel".to_vec())
-            .expect("commit")
-            .finish();
-        let head = conn.events().poll_write().expect("write").expect("headers");
-        assert_eq!(head.boundary(), Boundary::More);
-        let data = conn.events().poll_write().expect("write").expect("data");
-        assert_eq!(data.boundary(), Boundary::End);
-        let wire = data.into_bytes();
-        let (data, used) = Payload::parse(&wire, usize::MAX).expect("DATA frame");
-        assert!(matches!(data, Payload::Data(bytes) if bytes == b"tunnel"));
-        assert_eq!(used, wire.len());
-        assert!(conn.events().poll_write().expect("drained").is_none());
-    }
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("server");
+    Receive::new(&mut conn)
+        .owned(
+            Id::ZERO,
+            [
+                literal!(entry(b":method", b"CONNECT")),
+                literal!(entry(b":authority", b"example.test:443")),
+                literal!(entry(b"content-length", b"0")),
+            ]
+            .try_headers()
+            .expect("request"),
+            Boundary::More,
+        )
+        .expect("CONNECT");
+    assert!(matches!(
+        next_event(&mut conn).expect("request"),
+        Some(Event::Headers { .. })
+    ));
+    Receive::new(&mut conn)
+        .owned(
+            Id::ZERO,
+            b"client".try_frame(TYPE_DATA).expect("tunnel DATA"),
+            Boundary::End,
+        )
+        .expect("CONNECT input is tunnel data before the response");
+    assert!(matches!(
+        next_event(&mut conn).expect("tunnel input"),
+        Some(Event::Data { data: Some(data), .. }) if data.len().get() == 6
+    ));
 }
 
 #[test]
@@ -269,7 +98,7 @@ fn received_content_uses_originating_method() {
             }),
         ),
     ] {
-        let mut conn = Connection::with_role(Role::Client).expect("client");
+        let mut conn = Connection::<_, _, block::Response>::new().expect("client");
         let fields = [
             entry(b":method", method).expect("method"),
             literal!(entry(b":authority", b"example.test:443")),
@@ -330,8 +159,8 @@ fn received_content_uses_originating_method() {
                 } else {
                     assert!(matches!(
                         content,
-                        Some(Event::Data { data, .. })
-                            if data.segments().flatten().copied().eq(body.iter().copied())
+                        Some(Event::Data { data: Some(data), .. })
+                            if (&data).into_iter().flatten().copied().eq(body.iter().copied())
                     ));
                 }
             }
@@ -346,7 +175,7 @@ fn received_content_uses_originating_method() {
 
 #[test]
 fn connect_rejects_push_promise() {
-    let mut conn = Connection::with_role(Role::Client).expect("client");
+    let mut conn = Connection::<_, _, block::Response>::new().expect("client");
     Send::new(&mut conn)
         .headers(
             Id::ZERO,

@@ -31,7 +31,7 @@ impl Id {
     }
 
     pub const fn new(raw: u32) -> Option<Self> {
-        match bounded::U32::<0, 0x7fff_ffff>::new(raw) {
+        match bounded::raw::U32::<0, 0x7fff_ffff>::new(raw) {
             Some(value) => Some(Self::encode(value.get())),
             None => None,
         }

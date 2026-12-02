@@ -1,7 +1,4 @@
-use o3::{
-    buffer::segments,
-    depot::arena::hash::errors,
-};
+use o3::{buffer::segments, depot::arena::hash::errors};
 use sark_core::{
     body::{self, credit},
     duplex::machine,
@@ -15,8 +12,6 @@ use crate::manifold::requests::entries;
 pub(in crate::manifold) enum Error {
     Lookup(errors::Lookup<entries::Tag>),
     Identity,
-    Malformed,
-    Unsupported,
     Body(body::Error),
     Segments(segments::Error),
     Duplex(machine::FinishError),

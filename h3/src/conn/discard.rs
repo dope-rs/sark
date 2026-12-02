@@ -6,12 +6,14 @@ use crate::conn::{
     event::{Event, Message, Origin, Token},
 };
 
-pub struct Discard<'a, 'd, S, B> {
-    events: &'a mut ring::Fifo<Event<'d, S, B, Token>>,
+pub struct Discard<'a, 'd, S, B, H> {
+    events: &'a mut ring::Fifo<Event<'d, S, B, Token, dope_quic::wire::stream::Id, H>>,
 }
 
-impl<'a, 'd, S, B> Discard<'a, 'd, S, B> {
-    pub fn new(events: &'a mut ring::Fifo<Event<'d, S, B, Token>>) -> Self {
+impl<'a, 'd, S, B, H> Discard<'a, 'd, S, B, H> {
+    pub fn new(
+        events: &'a mut ring::Fifo<Event<'d, S, B, Token, dope_quic::wire::stream::Id, H>>,
+    ) -> Self {
         Self { events }
     }
 
@@ -42,8 +44,13 @@ impl<'a, 'd, S, B> Discard<'a, 'd, S, B> {
             if event.stream_id() != Some(token)
                 || INPUT
                     && (matches!(event, Event::Stopped { .. })
-                        || matches!(event, Event::Reset { origin: Origin::Wire, .. })
-                            != (origin == Origin::Wire))
+                        || matches!(
+                            event,
+                            Event::Reset {
+                                origin: Origin::Wire,
+                                ..
+                            }
+                        ) != (origin == Origin::Wire))
             {
                 vacant.push_back(event);
                 continue;
@@ -58,7 +65,8 @@ impl<'a, 'd, S, B> Discard<'a, 'd, S, B> {
                 (
                     Ok((queued, released)),
                     Event::Data { data, .. } | Event::PushData { data, .. },
-                ) => conn::try_add_credit(queued, data.len()).map(|queued| (queued, released)),
+                ) => conn::try_add_credit(queued, data.as_ref().map_or(0, |data| data.len().get()))
+                    .map(|queued| (queued, released)),
                 (
                     Ok((queued, released)),
                     Event::Reset {

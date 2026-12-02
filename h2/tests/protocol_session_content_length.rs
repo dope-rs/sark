@@ -3,8 +3,7 @@ pub mod common;
 use common::{
     hpack::{Fields, GET},
     protocol::{
-        self,
-        Session,
+        self, Session,
         content_length::{
             BODY, CONNECT_STATUSES, EMPTY_LENGTHS, EMPTY_RESPONSES, FORBIDDEN_LENGTHS, LENGTHS,
         },
@@ -12,7 +11,7 @@ use common::{
     },
     response::CONNECT,
 };
-use sark_core::manifold::stream::{Boundary, Section};
+use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole, ServerRole,
     conn::{CLIENT_PREFACE, Error, config::Config, event::Event, machine::Connection},
@@ -62,7 +61,7 @@ fn requests_count_unpadded_data_once() {
             ));
             assert!(matches!(
                 conn.ingress().poll_event(),
-                Some(Event::Headers { .. })
+                Some(Event::Head { .. })
             ));
             conn.ingress().resume().expect("retry prefix once");
             assert!(matches!(
@@ -114,8 +113,7 @@ fn requests_count_unpadded_data_once() {
             } else if trailers {
                 assert!(matches!(
                     event,
-                    Event::Headers {
-                        section: Section::Trailing,
+                    Event::Trailers {
                         boundary: Boundary::End,
                         ..
                     }
@@ -173,14 +171,14 @@ fn initial_end_requires_empty_content() {
         if empty {
             assert!(matches!(
                 request,
-                Some(Event::Headers {
+                Some(Event::Head {
                     boundary: Boundary::End,
                     ..
                 })
             ));
             assert!(matches!(
                 response,
-                Event::Headers {
+                Event::Head {
                     boundary: Boundary::End,
                     ..
                 }
@@ -233,10 +231,7 @@ fn empty_response_semantics_override_length_metadata() {
                 .expect("response ingress");
             assert!(matches!(
                 conn.ingress().poll_event(),
-                Some(Event::Headers {
-                    section: Section::Initial,
-                    ..
-                })
+                Some(Event::Head { .. })
             ));
             if let Some(body) = body {
                 conn.ingress()
@@ -326,7 +321,7 @@ fn connect_success_retains_tunnel_data() {
                 .expect("response ingress");
             assert!(matches!(
                 conn.ingress().poll_event(),
-                Some(Event::Headers { .. })
+                Some(Event::Head { .. })
             ));
             let boundary = if trailers {
                 Boundary::More
@@ -397,7 +392,7 @@ fn connect_request_data_is_tunnel_before_response() {
         .expect("CONNECT ingress");
     assert!(matches!(
         server.ingress().poll_event(),
-        Some(Event::Headers { .. })
+        Some(Event::Head { .. })
     ));
     server
         .ingress()
@@ -439,7 +434,7 @@ fn connect_failure_response_keeps_exact_content_length() {
             .expect("response ingress");
         assert!(matches!(
             conn.ingress().poll_event(),
-            Some(Event::Headers { .. })
+            Some(Event::Head { .. })
         ));
         conn.ingress()
             .ingest(

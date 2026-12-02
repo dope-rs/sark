@@ -1,5 +1,6 @@
 use sark_h3::conn::Error;
 use sark_http::field::literal;
+use sark_http::field::metadata::block;
 
 use crate::common::{
     conn::bridge::{Pair, certificate, try_receive, try_send},
@@ -12,11 +13,7 @@ use std::time::{Duration, Instant};
 
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
-    conn::{
-        event::{Event, Role},
-        io::Step,
-        options,
-    },
+    conn::{event::Event, io::Step, options},
     link::Flush,
     manifold::Session,
 };
@@ -91,22 +88,19 @@ fn ack_wakes_retry() {
         certificate,
     )
     .expect("QUIC bridge fixture");
-    let mut h3 = Session::with_config(
-        Role::Server,
-        options::Config {
-            ingress: options::Ingress {
-                field_section_bytes: 16_383,
-                ..options::Ingress::default()
-            },
-            egress: options::Egress {
-                wire_bytes: DATA_WIRE_BYTES + 1,
-                ..options::Egress::default()
-            },
-            ..options::Config::default()
+    let mut h3 = Session::<_, block::Plan>::with_config(options::Config {
+        ingress: options::Ingress {
+            field_section_bytes: 16_383,
+            ..options::Ingress::default()
         },
-    )
+        egress: options::Egress {
+            wire_bytes: DATA_WIRE_BYTES + 1,
+            ..options::Egress::default()
+        },
+        ..options::Config::default()
+    })
     .expect("fixed bridge scenario must create a server session");
-    let mut peer = Session::with_role(Role::Client)
+    let mut peer = Session::<_, block::Response>::new()
         .expect("fixed bridge scenario must create a client session");
 
     h3.egress()
@@ -122,9 +116,7 @@ fn ack_wakes_retry() {
     try_send(&mut space, &mut server, &mut client, set_at, certificate)
         .expect("QUIC bridge transfer");
     try_receive(&mut peer, &mut client).expect("HTTP/3 bridge ingress");
-    let set_ack = client
-        .view()
-        .send_at(set_at + Duration::from_millis(1));
+    let set_ack = client.view().send_at(set_at + Duration::from_millis(1));
     try_send(&mut space, &mut client, &mut server, set_ack, certificate)
         .expect("QUIC bridge transfer");
     try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
@@ -221,9 +213,7 @@ fn ack_wakes_retry() {
     try_send(&mut space, &mut server, &mut client, head_at, certificate)
         .expect("QUIC bridge transfer");
     try_receive(&mut peer, &mut client).expect("HTTP/3 bridge ingress");
-    let head_ack = client
-        .view()
-        .send_at(head_at + Duration::from_millis(1));
+    let head_ack = client.view().send_at(head_at + Duration::from_millis(1));
     try_send(&mut space, &mut client, &mut server, head_ack, certificate)
         .expect("QUIC bridge transfer");
     try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
@@ -301,14 +291,12 @@ fn ack_wakes_retry() {
                 matches!(event, Event::Data { message, data }
                 if message.stream_id() == request
                     && message.boundary() == Boundary::More
-                    && data.segments().flatten().copied().eq([1; 8].iter().copied()))
+                    && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq([1; 8].iter().copied()))
             })
             .expect("first response segment");
         assert!(matches!(data, Step::Item(true)));
     });
-    let ack_one = client
-        .view()
-        .send_at(first_at + Duration::from_millis(1));
+    let ack_one = client.view().send_at(first_at + Duration::from_millis(1));
     try_send(&mut space, &mut client, &mut server, ack_one, certificate)
         .expect("QUIC bridge transfer");
     try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
@@ -359,14 +347,12 @@ fn ack_wakes_retry() {
                 matches!(event, Event::Data { message, data }
                 if message.stream_id() == request
                     && message.boundary() == Boundary::More
-                    && data.segments().flatten().copied().eq([2; 8].iter().copied()))
+                    && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq([2; 8].iter().copied()))
             })
             .expect("second response segment");
         assert!(matches!(data, Step::Item(true)));
     });
-    let ack_two = client
-        .view()
-        .send_at(next_at + Duration::from_millis(1));
+    let ack_two = client.view().send_at(next_at + Duration::from_millis(1));
     try_send(&mut space, &mut client, &mut server, ack_two, certificate)
         .expect("QUIC bridge transfer");
     try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
@@ -392,7 +378,7 @@ fn ack_wakes_retry() {
                 matches!(event, Event::Data { message, data }
                 if message.stream_id() == request
                     && matches!(message.boundary(), Boundary::End)
-                    && data.segments().flatten().copied().eq([3].iter().copied()))
+                    && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq([3].iter().copied()))
             })
             .expect("terminal response segment");
         assert!(matches!(data, Step::Item(true)));
@@ -403,9 +389,7 @@ fn ack_wakes_retry() {
             Step::Idle
         ));
     });
-    let ack_last = client
-        .view()
-        .send_at(last_at + Duration::from_millis(1));
+    let ack_last = client.view().send_at(last_at + Duration::from_millis(1));
     try_send(&mut space, &mut client, &mut server, ack_last, certificate)
         .expect("QUIC bridge transfer");
     try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");

@@ -1,20 +1,18 @@
-use dope::core::driver::life::creation::Attempt;
-use dope::core::driver::life::domain::Teardown;
 use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::errors;
+use dope::core::executor;
+use dope::core::executor::session;
 use dope::core::io::socket;
-use dope::manifold::app::{Host, env, receive};
-use dope::manifold::network::{listener, wire};
-use dope::manifold::network::listener::{config, handler};
+use dope::manifold::app::{env, receive};
 use dope::manifold::network::listener::topology::Layout;
+use dope::manifold::network::listener::{config, handler};
+use dope::manifold::network::{listener, wire};
 use dope::manifold::timing::Throughput;
 use dope::net::tcp;
-use dope::core::executor;
-use dope::core::executor::{Build as _, session};
 use dope::runtime::random::HashState;
-use dope_test::{harness::GUARD, scope::Run};
+use dope_test::harness::GUARD;
 use sark_ws::server::{self, app};
 
 pub mod eof;
@@ -35,48 +33,80 @@ pub fn try_new<H: app::Sink>(
 }
 
 pub fn layout(config: &config::Prepared<tcp::Tcp>) -> Result<settings::Config, errors::Claim> {
-    Needs::from_tree(&Layout::<KeyTag<0>, receive::Coupled>::new(config.connections()))
-        .and_then(|needs| needs.resolve::<Throughput>())
+    Needs::from_tree(&Layout::<KeyTag<0>, receive::Coupled>::new(
+        config.connections(),
+    ))
+    .and_then(|needs| needs.resolve::<Throughput>())
 }
 
-pub fn run<A, C>(
+pub fn run<A, C, Report: dope::core::io::Report>(
     config: config::Prepared<tcp::Tcp>,
     app: A,
     bound: socket::Listener,
     layout: settings::Config,
     context: C,
-    body: impl for<'watch, 'app, 'life, 'd> FnOnce(
-        session::App<'app, 'life, 'd, Host<listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, env::Bundle<tcp::Tcp, wire::Identity, Throughput>>>, C::Shutdown>,
+    body: impl for<'watch, 'app, 'env, 'd> FnOnce(
+        &mut session::App<
+            'app,
+            'env,
+            'd,
+            listener::Listener<
+                'watch,
+                'd,
+                'd,
+                KeyTag<0>,
+                A,
+                env::Bundle<tcp::Tcp, wire::Identity, Throughput>,
+            >,
+            Report,
+            C::Shutdown,
+        >,
         listener::Wait<'watch, 'd>,
     ),
-    policy: impl FnMut(dope::core::io::Reclaimed),
-)
-where
+    policy: &mut Report,
+) where
     C: executor::Build,
-    for<'d> A: handler::Application<'d, 'd, KeyTag<0>, Wire = wire::Identity, Input = receive::Coupled>,
+    <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
+    for<'d> A:
+        handler::Application<'d, 'd, KeyTag<0>, Wire = wire::Identity, Input = receive::Coupled>,
 {
-    let mut attempt = Attempt::new();
-    let generation = context.try_build(&mut attempt, layout).expect("driver creation");
-    let mut teardown = Teardown::default();
-    let result = executor::enter(
-        generation, &mut teardown, (),
-        Run::new(|_, mut session| {
-            let install = listener::Install::<KeyTag<0>, env::Bundle<tcp::Tcp, wire::Identity, Throughput>, _>::new(
-                config, wire::domain::Local::new(wire::Identity),
-            ).with_bound(Some(bound));
-            let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
-            let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
+    let generation = match context.try_build(layout) {
+        Ok(generation) => Ok(generation),
+        Err(ref error) => Err(error.kind()),
+    }
+    .expect("driver creation");
+    let result = generation.run(
+        (),
+        (),
+        |(), _, core| {
+            let install = listener::Install::<
+                KeyTag<0>,
+                env::Bundle<tcp::Tcp, wire::Identity, Throughput>,
+                _,
+            >::new(config, wire::Identity)
+            .with_bound(Some(bound));
+            let hash = HashState::new(&core.driver(), listener::Domain::for_listener(0));
+            let prepared = install
+                .prepare(hash, &mut core.driver())
+                .expect("listener preparation");
             let mut watch = listener::Watch::new();
             let (watch_ref, wait) = watch.split();
-            let native = prepared.build(app, watch_ref, &mut session.driver()).expect("listener build");
-            let mut finish = session::Completion::new();
-            let result = session.with_quiesce(&mut finish, Host::new(native), GUARD, |app| body(app, wait));
+            let native = prepared
+                .build(app, watch_ref, &mut core.driver())
+                .expect("listener build");
+            let result = core.with_quiesce(native, GUARD, |app| body(app, wait));
             assert!(watch.error().is_none(), "listener accept");
-            result.as_ref().map_err(session::Error::cause).expect("listener session");
+            result
+                .as_ref()
+                .map_err(session::Error::cause)
+                .expect("listener session");
             result.ok().expect("checked listener session")
-        }),
+        },
         policy,
     );
-    result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
+    result
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
     result.ok().expect("checked driver retirement")
 }

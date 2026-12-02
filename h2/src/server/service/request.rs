@@ -1,27 +1,22 @@
 use sark_core::request::Head;
 use sark_http::{
     field::metadata::packed,
-    request::{Form, body::Ref},
+    request::{Form, Source},
 };
 
 /// Borrowed HTTP/2 fields and body from their original owners.
-pub struct Request<'req, 'd: 'req> {
-    head: &'req Head<packed::Decoded<&'req [u8]>>,
-    body: Ref<'req, 'd>,
+pub struct Request<'req, O: Source + 'req = &'req [u8], B = ()> {
+    head: &'req Head<packed::Decoded<O>>,
+    pub body: B,
 }
 
-impl<'req, 'd: 'req> Request<'req, 'd> {
-    pub(super) fn new<'head: 'req>(
-        head: &'req Head<packed::Decoded<&'head [u8]>>,
-        body: Ref<'req, 'd>,
-    ) -> Self {
+impl<'req, O: Source + 'req, B> Request<'req, O, B> {
+    pub(super) fn new(head: &'req Head<packed::Decoded<O>>, body: B) -> Self {
         Self { head, body }
     }
 
     pub fn header(&self, name: &[u8]) -> Option<&'req [u8]> {
-        self.head.owner().iter()
-            .find(|field| field.name == name)
-            .map(|field| field.value)
+        self.head.owner().get(name)
     }
 
     pub fn path(&self) -> Option<&'req [u8]> {
@@ -33,13 +28,5 @@ impl<'req, 'd: 'req> Request<'req, 'd> {
 
     pub fn authority(&self) -> Option<&'req [u8]> {
         self.head.borrow().authority()
-    }
-
-    pub const fn body(&self) -> Ref<'req, 'd> {
-        self.body
-    }
-
-    pub const fn body_len(&self) -> usize {
-        self.body.len()
     }
 }

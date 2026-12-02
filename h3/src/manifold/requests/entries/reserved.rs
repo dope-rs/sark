@@ -1,4 +1,4 @@
-use sark_http::payload::response::{Method, status::Code};
+use sark_http::payload::response::Method;
 
 use crate::manifold::requests::{Id, entries};
 
@@ -10,7 +10,7 @@ pub(in crate::manifold) struct Reserved<
     M: dope_quic::stream::release::Mode,
     const ID: u8,
 > {
-    pub(super) entry: entries::Detached<'a, 'd, A, M, ID>,
+    pub(super) entry: entries::Occupied<'a, 'd, A, M, ID>,
 }
 
 impl<
@@ -20,21 +20,16 @@ impl<
     const ID: u8,
 > Reserved<'_, 'd, A, M, ID>
 {
-    pub(in crate::manifold::requests) fn id(&self) -> Id {
-        let entry = &self.entry.owner.entry;
+    pub(in crate::manifold) fn id(&self) -> Id {
+        let entry = &self.entry.entry;
         Id::from_entry(entry.get().identity, entry.key())
     }
 
-    pub(in crate::manifold::requests) fn admit(&mut self, method: Method) {
-        self.entry.owner.entry.get_mut().method = method;
+    pub(in crate::manifold) fn admit(&mut self, method: Method) {
+        self.entry.entry.get_mut().method = method;
     }
 
-    pub(in crate::manifold::requests) fn discard(self) {
-        self.entry.owner.entry.discard();
-    }
-
-    pub(in crate::manifold::requests) fn respond(mut self, code: Code) {
-        self.entry.owner.entry.get_mut().entry = entries::Entry::Responding(code);
-        self.entry.push::<false>();
+    pub(in crate::manifold) fn discard(self) {
+        self.entry.entry.discard();
     }
 }

@@ -62,7 +62,7 @@ fn reads_split_headers() {
         }
         let mut seen = 0;
         while let Some(event) = server.ingress().poll_event() {
-            if let Event::Headers { head, .. } = event {
+            if let Event::Head { head, .. } = event {
                 let (headers, _, _) = head.into_parts();
                 assert_eq!(headers.get(b"x-fragments"), Some(b"retained".as_slice()));
                 seen += 1;

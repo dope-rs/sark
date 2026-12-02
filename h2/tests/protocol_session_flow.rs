@@ -76,8 +76,8 @@ fn data_emits_updates() {
     .expect("scenario must emit DATA");
     assert!((id) == (Id::new(1).expect("fixture domain")));
     assert!(
-        data.segments()
-            .flat_map(|part| part.as_ref().iter())
+        data.chunks()
+            .flatten()
             .eq(payload.iter())
     );
     assert!(matches!(end, Boundary::More));

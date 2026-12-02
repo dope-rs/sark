@@ -13,8 +13,6 @@ pub mod protocol;
 
 pub mod recipe;
 
-pub mod response;
-
 pub mod retain;
 
 pub mod session;
@@ -24,4 +22,3 @@ mod repeater;
 pub use repeater::Repeater;
 
 pub mod tls;
-

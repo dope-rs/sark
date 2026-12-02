@@ -1,40 +1,48 @@
-use std::{mem, ops::ControlFlow};
+use std::ops::ControlFlow;
 
 use dope::manifold::network::wire;
-use sark_core::manifold::{schedule, server::drain::Progress};
+use sark_core::manifold::{
+    schedule,
+    server::{
+        self,
+        drain::{self, Progress},
+    },
+};
 
 use crate::{
     conn::{self, event},
     server::{
         app,
-        runtime::{Connection, input::{Fault, Turn}},
+        runtime::{
+            Connection,
+            input::{Fault as _, Turn},
+        },
     },
 };
 
-pub(in crate::server) struct Read<'a, 'work, 'd, A, E, O, H, P>
+pub struct Read<'a, 'work, 'd, A, E, O, H, P, R>
 where
     E: event::Evidence,
-    A: app::Application<'d, E, O>,
+    A: app::Spec<'d, R>,
 {
-    pub(in crate::server) app: &'a mut A,
-    pub(in crate::server) state: &'a mut A::State,
-    pub(in crate::server) connection: &'a mut Connection<'d, A, E>,
+    pub connection: &'a mut Connection<'d, A, E, R>,
     pub(in crate::server) http: &'a mut H,
-    pub(in crate::server) turn: app::Turn<'a, 'work, 'd, O>,
-    pub(in crate::server) egress: schedule::Egress,
-    pub(in crate::server) report: &'a mut P,
+    pub turn: app::Turn<'a, 'work, 'd, O>,
+    pub egress: schedule::Egress,
+    pub report: &'a mut P,
 }
 
-impl<'d, A, E, O, H, P> Read<'_, '_, 'd, A, E, O, H, P>
+impl<'d, A, E, O: Copy, H, P, R> Read<'_, '_, 'd, A, E, O, H, P, R>
 where
     E: event::Evidence,
-    A: app::Application<'d, E, O>,
-    H: app::Exchange<'d, A, E, O>,
+    A: app::Spec<'d, R>,
     P: app::Diagnostic<A::Failure, O>,
-    Self: Drain<A::Failure>,
+    Self: Drain<'d, App = A, Router = R, Evidence = E>,
 {
     pub(in crate::server) fn read<'w, W>(
         &mut self,
+        app: &mut A,
+        state: &mut A::State,
         source: &mut Turn<'_, 'w, 'd, W>,
     ) -> Result<Progress, app::Error<A::Failure>>
     where
@@ -49,16 +57,15 @@ where
             source.discard();
             return Err(error.into());
         }
-        let result = if self.connection.ingress().has_event()
-            || self.connection.ingress().is_blocked()
-        {
-            self.resume_inner::<W>()
-        } else {
-            Ok(Progress::default())
-        };
+        let result =
+            if self.connection.ingress().has_event() || self.connection.ingress().is_blocked() {
+                self.resume_inner::<W>(app, state)
+            } else {
+                Ok(Progress::default())
+            };
         let result = match result {
             Ok(total) if total.is_exhausted() => return Ok(total),
-            Ok(total) => self.drive(total, Some(&mut *source)),
+            Ok(total) => self.drive(app, state, total, Some(&mut *source)),
             Err(error) => Err(error),
         };
         if let Err(error) = &result
@@ -70,23 +77,33 @@ where
         result
     }
 
-    pub(in crate::server) fn resume<W: wire::Spec>(&mut self) -> Result<Progress, app::Error<A::Failure>> {
+    pub(in crate::server) fn resume<W: wire::Spec>(
+        &mut self,
+        app: &mut A,
+        state: &mut A::State,
+    ) -> Result<Progress, app::Error<A::Failure>> {
         if self.connection.status().is_closing() {
             return Ok(Progress::default());
         }
-        self.resume_inner::<W>()
+        self.resume_inner::<W>(app, state)
     }
 
-    fn resume_inner<W: wire::Spec>(&mut self) -> Result<Progress, app::Error<A::Failure>> {
-        let total = self.drain(false)?;
+    fn resume_inner<W: wire::Spec>(
+        &mut self,
+        app: &mut A,
+        state: &mut A::State,
+    ) -> Result<Progress, app::Error<A::Failure>> {
+        let total = self.drain(app, state, false)?;
         if total.is_exhausted() || !self.connection.ingress().is_blocked() {
             return Ok(total);
         }
-        self.drive::<W>(total, None)
+        self.drive::<W>(app, state, total, None)
     }
 
     fn drive<'w, W>(
         &mut self,
+        app: &mut A,
+        state: &mut A::State,
         mut total: Progress,
         mut source: Option<&mut Turn<'_, 'w, 'd, W>>,
     ) -> Result<Progress, app::Error<A::Failure>>
@@ -106,11 +123,11 @@ where
                 Err(error) if error.is_pressure() => error,
                 result => {
                     result?;
-                    total.merge(self.drain(false)?);
+                    total.merge(self.drain(app, state, false)?);
                     return Ok(total);
                 }
             };
-            let drained = self.drain(true)?;
+            let drained = self.drain(app, state, true)?;
             total.merge(drained);
             if drained.is_exhausted() && self.connection.ingress().is_blocked() {
                 return Ok(total);
@@ -122,22 +139,148 @@ where
     }
 }
 
-pub(in crate::server) trait Drain<E> {
-    fn drain(&mut self, retry: bool) -> Result<Progress, app::Error<E>>;
+pub enum Event<'d, C: server::Connection<'d> + ?Sized, Selected> {
+    Head {
+        message: C::Message,
+        head: sark_http::field::metadata::section::state::RetainedHead<C::Fields, C::Selection>,
+    },
+    Data {
+        selected: Selected,
+        data: C::Data,
+        boundary: sark_core::manifold::stream::Boundary,
+    },
+    Trailers {
+        selected: Selected,
+        head: sark_http::field::metadata::section::state::RetainedHead<C::Fields, C::Selection, ()>,
+        boundary: sark_core::manifold::stream::Boundary,
+    },
+    Reset {
+        selected: Selected,
+    },
 }
 
-impl<'d, A, E, O, P> Drain<A::Failure> for Read<'_, '_, 'd, A, E, O, (), P>
+pub trait Calls {
+    type Entry;
+
+    fn entry(self, key: crate::stream::Key) -> Option<Self::Entry>;
+}
+
+impl Calls for () {
+    type Entry = core::convert::Infallible;
+
+    fn entry(self, _: crate::stream::Key) -> Option<Self::Entry> {
+        None
+    }
+}
+
+impl<'s, T> Calls for &'s mut schedule::Runtime<crate::stream::Key, T, conn::DataBlock, 7> {
+    type Entry = schedule::Occupied<'s, crate::stream::Key, T, conn::DataBlock, 7>;
+
+    fn entry(self, key: crate::stream::Key) -> Option<Self::Entry> {
+        schedule::Runtime::entry(self, key)
+    }
+}
+
+pub trait Drain<'d> {
+    type App: app::Spec<'d, Self::Router>;
+    type Router;
+    type Evidence: event::Evidence;
+
+    fn drain(
+        &mut self,
+        app: &mut Self::App,
+        state: &mut <Self::App as app::Spec<'d, Self::Router>>::State,
+        retry: bool,
+    ) -> Result<Progress, app::Error<<Self::App as app::Spec<'d, Self::Router>>::Failure>>;
+
+    fn next<S: Calls>(
+        &mut self,
+        events: &mut drain::Events<'_, 'd>,
+        calls: S,
+    ) -> Result<
+        ControlFlow<
+            (),
+            Option<Event<'d, Connection<'d, Self::App, Self::Evidence, Self::Router>, S::Entry>>,
+        >,
+        conn::Error,
+    >;
+
+    fn poll_wake(&mut self) -> Option<schedule::Wake<crate::stream::Key>>;
+}
+
+impl<'d, A, E, O: Copy, P, R> Drain<'d> for Read<'_, '_, 'd, A, E, O, (), P, R>
 where
     E: event::Evidence,
-    A: app::Application<'d, E, O>,
+    A: app::Spec<'d, R>,
     P: app::Diagnostic<A::Failure, O>,
 {
-    fn drain(&mut self, _: bool) -> Result<Progress, app::Error<A::Failure>> {
+    type App = A;
+    type Router = R;
+    type Evidence = E;
+
+    fn drain(
+        &mut self,
+        app: &mut A,
+        state: &mut A::State,
+        _: bool,
+    ) -> Result<Progress, app::Error<A::Failure>> {
         let _reserve = A::reserve(self.turn.work());
-        self.app.drive(
-            self.state, self.connection, &mut self.turn,
-            mem::replace(&mut self.egress, schedule::Egress::Unchanged),
-            self.http, self.report,
-        )
+        app.drive(state, self)
+    }
+
+    fn next<S: Calls>(
+        &mut self,
+        events: &mut drain::Events<'_, 'd>,
+        calls: S,
+    ) -> Result<ControlFlow<(), Option<Event<'d, Connection<'d, A, E, R>, S::Entry>>>, conn::Error>
+    {
+        use sark_core::manifold::stream::Message as _;
+
+        let Some(event) = events.next(self.connection) else {
+            return Ok(ControlFlow::Break(()));
+        };
+        let event = match event {
+            server::Event::Head { message, head } => Event::Head { message, head },
+            server::Event::Data { message, data } => {
+                let Some(selected) = calls.entry(message.key()) else {
+                    drop(data);
+                    return Ok(ControlFlow::Continue(None));
+                };
+                Event::Data {
+                    selected,
+                    data,
+                    boundary: message.boundary(),
+                }
+            }
+            server::Event::Trailers { message, head } => {
+                let Some(selected) = calls.entry(message.key()) else {
+                    drop(head);
+                    return Ok(ControlFlow::Continue(None));
+                };
+                Event::Trailers {
+                    selected,
+                    head,
+                    boundary: message.boundary(),
+                }
+            }
+            server::Event::Reset {
+                stream, retired, ..
+            } => {
+                let Some(selected) = calls.entry(stream) else {
+                    return Ok(ControlFlow::Continue(None));
+                };
+                drop(retired);
+                Event::Reset { selected }
+            }
+            server::Event::Control | server::Event::Established | server::Event::Retired(_) => {
+                return Ok(ControlFlow::Continue(None));
+            }
+        };
+        Ok(ControlFlow::Continue(Some(event)))
+    }
+
+    fn poll_wake(&mut self) -> Option<schedule::Wake<crate::stream::Key>> {
+        use sark_core::manifold::server::Connection as _;
+        self.connection.poll_wake()
     }
 }

@@ -1,4 +1,4 @@
-use core::{convert::Infallible, marker};
+use core::convert::Infallible;
 
 use dynamic::{mode, plan};
 use ingress::error;
@@ -7,49 +7,20 @@ use o3::{
     buffer::{pool, write::consume},
 };
 use sark_http::{
-    field::metadata::{
-        block,
-        block::buffer,
-        integer, lower,
-        lower::plain,
-        packed,
-        section::{
-            Policy, rules,
-            state::{RetainedHead, Selected, complete, decode},
-            storage,
-        },
-    },
+    field::metadata::{block::buffer, integer, lower, lower::plain, packed, section::storage},
     payload::compress::dynamic,
 };
 
 use crate::{
     qpack,
-    qpack::{dynamics, identity::Identity, statics},
-    sources,
+    qpack::{dynamics, statics},
 };
 
-mod fields;
+pub(crate) mod fields;
 pub mod ingress;
-pub(super) mod inputs;
+pub(crate) mod inputs;
 mod lines;
 pub(crate) mod state;
-
-pub(crate) enum Prepared<'a, S: crate::Source + ?Sized> {
-    ReadyContiguous(inputs::DecodePlan<&'a [u8]>),
-    ReadySegmented(inputs::DecodePlan<inputs::Segmented<'a, S>>),
-    Blocked(qpack::Reference),
-}
-
-pub(crate) enum Message<S, B> {
-    Ready {
-        head: RetainedHead<B, S, Option<block::Plan>>,
-        validation: block::Validation,
-        response: Option<block::Response>,
-    },
-    Blocked(qpack::Reference),
-}
-
-type Decoded<P> = Message<Selected<P>, <P as Policy>::Block>;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -175,12 +146,12 @@ impl Error {
 }
 
 pub struct Decoder {
-    max_field_section_size: usize,
-    encoder_stream: ingress::State,
-    field_pool: pool::Growing,
-    name_scratch: buffer::Names,
-    value_scratch: buffer::Values,
-    head_scratch: storage::Scratch,
+    pub(crate) max_field_section_size: usize,
+    pub(crate) encoder_stream: ingress::State,
+    pub(crate) field_pool: pool::Growing,
+    pub(crate) name_scratch: buffer::Names,
+    pub(crate) value_scratch: buffer::Values,
+    pub(crate) head_scratch: storage::Scratch,
 }
 
 pub(crate) const FEEDBACK_CAPACITY: usize = state::CAPACITY;
@@ -268,61 +239,18 @@ impl Decoder {
     pub fn decode(&mut self, buf: &[u8]) -> Result<packed::Decoded, Error> {
         let prepared = self.prepare(buf, &mut None)?;
         match prepared {
-            Prepared::ReadyContiguous(plan) => self.build_raw(plan),
-            Prepared::ReadySegmented(plan) => self.build_raw(plan),
-            Prepared::Blocked(required) => Err(Error::Blocked { required }),
+            inputs::Prepared::Ready(plan) => self.build_raw(plan),
+            inputs::Prepared::Blocked(required) => Err(Error::Blocked { required }),
         }
     }
 
-    pub(crate) fn decode_head<P: rules::Policy, A: rules::Push, S: crate::Source + ?Sized>(
-        &mut self,
-        prepared: Prepared<'_, S>,
-        kind: rules::Kind,
-        connect: block::Connect,
-        identity: Option<&mut Identity>,
-    ) -> Result<Decoded<P>, Error> {
-        let finished = match prepared {
-            Prepared::ReadyContiguous(plan) => {
-                self.decode_plan::<P, A, _>(plan, kind, connect, identity)?
-            }
-            Prepared::ReadySegmented(plan) => {
-                self.decode_plan::<P, A, _>(plan, kind, connect, identity)?
-            }
-            Prepared::Blocked(required) => {
-                return Ok(Message::Blocked(required));
-            }
-        };
-        let (head, _, validation, response) = finished.into_parts();
-        Ok(Message::Ready {
-            head,
-            validation,
-            response,
-        })
-    }
-
-    pub(crate) fn prepare<'a, S: crate::Source + ?Sized>(
+    pub(crate) fn prepare<'a, I: inputs::Input<'a>>(
         &self,
-        buf: &'a S,
+        input: I,
         retained: &mut Option<qpack::Reference>,
-    ) -> Result<Prepared<'a, S>, Error> {
+    ) -> Result<inputs::Prepared<I>, Error> {
         let table = self.encoder_stream.table();
-        let inserts = table.insert_count();
-        let max = table.max_entries();
-        match buf.form() {
-            sources::Form::Contiguous(bytes) => {
-                match inputs::Prepared::parse(bytes, inserts, max, retained)? {
-                    inputs::Prepared::Ready(plan) => Ok(Prepared::ReadyContiguous(plan)),
-                    inputs::Prepared::Blocked(required) => Ok(Prepared::Blocked(required)),
-                }
-            }
-            sources::Form::Segmented => {
-                match inputs::Prepared::parse(inputs::Segmented::new(buf), inserts, max, retained)?
-                {
-                    inputs::Prepared::Ready(plan) => Ok(Prepared::ReadySegmented(plan)),
-                    inputs::Prepared::Blocked(required) => Ok(Prepared::Blocked(required)),
-                }
-            }
-        }
+        inputs::Prepared::parse(input, table.insert_count(), table.max_entries(), retained)
     }
 
     fn build_raw<'a, I>(&mut self, plan: inputs::DecodePlan<I>) -> Result<packed::Decoded, Error>
@@ -345,44 +273,6 @@ impl Decoder {
             }
         }
         Ok(<packed::Decoded as storage::Block>::from(fields.finish()))
-    }
-
-    fn decode_plan<'a, P, A, I>(
-        &mut self,
-        plan: inputs::DecodePlan<I>,
-        kind: rules::Kind,
-        connect: block::Connect,
-        identity: Option<&mut Identity>,
-    ) -> Result<decode::Final<P>, Error>
-    where
-        P: rules::Policy,
-        A: rules::Push,
-        I: inputs::Input<'a>,
-    {
-        let (input, required, base) = plan.into_parts();
-
-        let fields = self.field_pool.try_acquire()?.ok_or(Error::PoolEmpty)?;
-        let consumer =
-            complete::Decoder::<P>::try_new(fields, &mut self.head_scratch, kind, connect)?;
-        let mut scratch = fields::Scratch::new(&mut self.name_scratch, &mut self.value_scratch);
-        let mut output =
-            fields::FieldOutput::<P>::new(consumer, self.max_field_section_size, identity);
-        let lines = lines::Lines {
-            input,
-            base,
-            output: lines::Fields::<P, A> {
-                output: &mut output,
-                scratch: &mut scratch,
-                push: marker::PhantomData,
-            },
-        };
-        match required {
-            qpack::Requirement::Static => lines.decode(lines::Static)?,
-            qpack::Requirement::Dynamic(required) => {
-                lines.decode(lines::Dynamic::new(&self.encoder_stream.table(), required))?
-            }
-        }
-        output.finish()
     }
 }
 

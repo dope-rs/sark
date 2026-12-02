@@ -1,7 +1,5 @@
 use dope_quic::wire::stream::Id;
-use sark_http::{
-    field::metadata::section::{self, rules, state::Selected},
-};
+use sark_http::field::metadata::section::{self, rules, state::Selected};
 
 use crate::{
     conn,
@@ -12,25 +10,35 @@ use crate::{
     },
 };
 
-type Event<'d, P> = event::Event<'d, Selected<P>, <P as section::Policy>::Block, event::Token>;
+type Event<'d, P, H> =
+    event::Event<'d, Selected<P>, <P as section::Policy>::Block, event::Token, Id, H>;
 
 #[repr(transparent)]
-pub struct Events<'a, 'd, P: rules::Policy, A: rules::Push> {
-    conn: &'a mut conn::Connection<'d, P, A>,
+pub struct Events<
+    'a,
+    'd,
+    P: rules::Policy,
+    A: rules::Push,
+    H: sark_http::field::metadata::block::Initial,
+> {
+    conn: &'a mut conn::Connection<'d, P, A, H>,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push> Events<'a, 'd, P, A> {
-    pub(in crate::conn) const fn new(conn: &'a mut conn::Connection<'d, P, A>) -> Self {
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
+    Events<'a, 'd, P, A, H>
+{
+    pub(in crate::conn) const fn new(conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
 }
 
-impl<'d, P, A> Events<'_, 'd, P, A>
+impl<'d, P, A, H> Events<'_, 'd, P, A, H>
 where
     P: rules::Policy,
     A: rules::Push,
+    H: sark_http::field::metadata::block::Initial,
 {
-    pub fn poll_token(self) -> Result<Step<Event<'d, P>>, conn::Error> {
+    pub fn poll_token(self) -> Result<Step<Event<'d, P, H>>, conn::Error> {
         let conn = self.conn;
         if let Some(event) = Events::new(conn).pop()? {
             return Ok(Step::Item(event));
@@ -47,14 +55,16 @@ where
         }
     }
 
-    fn pop(self) -> Result<Option<Event<'d, P>>, conn::Error> {
+    fn pop(self) -> Result<Option<Event<'d, P, H>>, conn::Error> {
         let conn = self.conn;
-        let Some(front) = conn.queues.events.front_entry() else {
+        let Some(front) = conn.ingress.events.front_entry() else {
             return Ok(None);
         };
         if matches!(conn.ingress.data_credit, conn::CreditMode::Open) {
             let bytes = match front.get() {
-                event::Event::Data { data, .. } | event::Event::PushData { data, .. } => data.len(),
+                event::Event::Data { data, .. } | event::Event::PushData { data, .. } => {
+                    data.as_ref().map_or(0, |data| data.len().get())
+                }
                 _ => 0,
             };
             conn.ingress.budget.release(bytes)?;
@@ -62,7 +72,7 @@ where
         let event = front.remove();
         if matches!(event, event::Event::QpackCancelled { .. }) {
             // Every queued cancellation contributes one count until this removal.
-            conn.queues.cancellations -= 1;
+            conn.ingress.cancellations -= 1;
         }
         Ok(Some(event))
     }
@@ -74,23 +84,31 @@ where
         {
             return Err(error);
         }
-        let feedback = conn.session.qpack_decoder;
-        let Some(front) = conn.queues.front(&mut conn.qpack.feedback, feedback) else {
-            return Ok(None);
-        };
-        let done = front.completion();
-        let write = front.into_output();
-        if done.is_feedback() {
+        if let Some(target) = conn.session.qpack_decoder
+            && !conn.qpack.feedback.is_empty()
+        {
+            let bytes = conn.qpack.feedback.bytes();
+            conn.queues.write_budget.release(
+                crate::conn::io::write::budget::WriteClass::Critical,
+                output::WriteCharge::new(bytes.len(), 0),
+            );
+            conn.qpack.feedback.clear();
+            let write = output::Write::single(
+                target,
+                crate::frame::Prefix::Inline(bytes),
+                sark_core::manifold::stream::Boundary::More,
+            );
             Self::new(conn).resume()?;
+            return Ok(Some(write));
         }
-        Ok(Some(write))
+        Ok(conn.queues.front().map(|front| front.into_output()))
     }
 
     pub fn poll_credit(self) -> Result<Option<(Id, usize, Resume)>, conn::Error> {
         let conn = self.conn;
         Events::new(conn).resume()?;
         Ok(conn
-            .queues
+            .ingress
             .receive_credits
             .pop_front()
             .map(|(credit, bytes)| (credit.id(), bytes, credit.resume())))
@@ -103,6 +121,13 @@ where
 }
 
 const _: () = assert!(
-    size_of::<Events<'static, 'static, rules::RetainRaw, rules::RejectPush>>()
-        == size_of::<usize>()
+    size_of::<
+        Events<
+            'static,
+            'static,
+            rules::RetainRaw,
+            rules::RejectPush,
+            sark_http::field::metadata::block::Response,
+        >,
+    >() == size_of::<usize>()
 );

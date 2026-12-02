@@ -5,27 +5,19 @@ use dope::core::random;
 use o3::buffer::storage;
 use sark_core::{
     life::session,
-    manifold::{
-        client::event::Reset,
-        schedule, server,
-    },
+    manifold::{client::event::Reset, schedule, server},
 };
 use sark_http::{
-    field::metadata::{
-            block,
-            section::{rules, state::Selected},
-    },
+    field::metadata::section::{rules, state::Selected},
     payload::compress::dynamic::hash,
 };
 
 use crate::{ClientRole, ServerRole, conn, frame::numbers, stream};
 
-mod bound;
 pub(crate) mod build;
 mod decoder;
 pub(crate) mod header;
 pub mod ops;
-pub(crate) use bound::Bound;
 pub(in crate::conn) mod ready;
 pub mod streams;
 pub mod view;
@@ -33,14 +25,15 @@ pub mod view;
 use ops::state;
 pub use ready::Ready;
 
-pub struct Connection<'d, 
+pub struct Connection<
+    'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
-    pub(super) ingress: ingress::Ingress<'d, F, C, E>,
+    pub(super) ingress: ingress::Ingress<'d, R, F, C, E>,
     pub(in crate::conn) egress: outputs::Egress<'d>,
     pub(in crate::conn) state: state::State<R>,
     pub(super) push: marker::PhantomData<fn() -> A>,
@@ -71,7 +64,7 @@ impl<'d, R, F, C, A, E> Connection<'d, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -85,7 +78,7 @@ impl<'d, R, F, C, A, E> Connection<'d, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -122,7 +115,12 @@ where
     }
 }
 
-impl<'d, F: rules::Policy, C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>> Connection<'d, ClientRole, F, C> {
+impl<
+    'd,
+    F: rules::Policy,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+> Connection<'d, ClientRole, F, C>
+{
     pub fn cancel(&mut self, stream: stream::Key, reason: numbers::ErrorCode) {
         self.streams().cancel(stream, reason);
         self.ingress.events.cancel(stream);
@@ -132,7 +130,7 @@ impl<'d, F: rules::Policy, C: session::Storage + o3::buffer::raw::Convert<o3::bu
 impl<'d, F, C, E> server::Connection<'d> for Connection<'d, ServerRole, F, C, rules::RejectPush, E>
 where
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     E: event::Evidence,
 {
     type Owner = C;
@@ -141,16 +139,8 @@ where
     type Message = Message;
     type Fields = F::Block;
     type Selection = Selected<F>;
-    type Control = Option<block::Plan>;
-    type Permit = event::Permit;
     type Data = event::DataPayload<'d>;
     type Retired = E::Retired;
-    type Output = storage::Shared;
-    type Error = conn::Error;
-    type Writer<'a>
-        = streams::Writer<'a, 'd, F, C, E>
-    where
-        Self: 'a;
     type Ready<'a>
         = Ready<'a, 'd, F, C, E>
     where
@@ -166,10 +156,6 @@ where
 
     fn poll_wake(&mut self) -> Option<schedule::Wake<Self::Key>> {
         self.flow().poll_wake()
-    }
-
-    fn writer(&mut self, stream: Self::Key) -> Self::Writer<'_> {
-        streams::Writer::new(self, stream)
     }
 
     fn reset(&mut self, stream: Self::Key, reason: Reset) {

@@ -1,7 +1,11 @@
-use core::{mem, ops::ControlFlow};
+use core::{
+    mem::ManuallyDrop,
+    ops::ControlFlow,
+    ptr::{self, NonNull},
+};
 
 use dynamic::{hash, mode, plan};
-use o3::buffer::{pool, write::consume};
+use o3::buffer::{pool, resident, segments, storage, write::consume};
 use sark_core::manifold::stream::Boundary;
 use sark_http::{
     self, field,
@@ -11,25 +15,17 @@ use sark_http::{
 use crate::{
     conn::{
         self, build, config,
-        outputs::{self, limits, owned, wire},
+        outputs::{self, limits, modes, wire},
     },
     hpack::encode,
     stream,
 };
 
 pub(crate) struct Encoder {
-    state: State,
+    prepared: Option<Encoded>,
+    encoder: encode::Encoder,
     blocks: pool::Pool,
     capacity: limits::Block,
-}
-
-enum State {
-    Local(Result<encode::Encoder, (usize, usize)>),
-    Prepared {
-        capacity: usize,
-        limit: usize,
-        encoded: Encoded<stream::Sending>,
-    },
 }
 
 pub(crate) struct Idle<'a> {
@@ -37,47 +33,15 @@ pub(crate) struct Idle<'a> {
 }
 
 /// One validated HPACK block waiting for exact egress admission.
-pub(crate) struct Encoded<T> {
+pub struct Encoded {
     block: wire::Block,
-    commit: encode::Commit,
     target: stream::Key,
-    effect: T,
+    effect: stream::Sending,
 }
 
-impl<T> Encoded<T> {
+impl Encoded {
     pub(crate) fn stream(&self) -> stream::Key {
         self.target
-    }
-}
-
-impl State {
-    fn take(&mut self) -> Option<encode::Encoder> {
-        let Self::Local(local) = self else {
-            return None;
-        };
-        let Ok(encoder) = local else {
-            return None;
-        };
-        let bounds = (encoder.capacity(), encoder.max_size());
-        mem::replace(local, Err(bounds)).ok()
-    }
-
-    fn restore(&mut self, encoder: encode::Encoder) {
-        *self = Self::Local(Ok(encoder));
-    }
-
-    fn capacity(&self) -> usize {
-        match self {
-            Self::Local(Ok(encoder)) => encoder.capacity(),
-            Self::Local(Err((capacity, _))) | Self::Prepared { capacity, .. } => *capacity,
-        }
-    }
-
-    fn limit(&self) -> usize {
-        match self {
-            Self::Local(Ok(encoder)) => encoder.max_size(),
-            Self::Local(Err((_, limit))) | Self::Prepared { limit, .. } => *limit,
-        }
     }
 }
 
@@ -89,186 +53,238 @@ impl Encoder {
         seed: hash::Seed,
     ) -> Result<Self, build::Headers> {
         Ok(Self {
-            state: State::Local(Ok(encode::Encoder::try_with(
+            prepared: None,
+            encoder: encode::Encoder::try_with(
                 table,
                 config::Settings::DEFAULT.header_table_size as usize,
                 capacity.list(),
                 seed,
             )
-            .map_err(build::Headers::Encoder)?)),
+            .map_err(build::Headers::Encoder)?,
             blocks: pool::Pool::try_from(layout).map_err(build::Headers::Blocks)?,
             capacity,
         })
     }
 
     pub(crate) fn idle(&mut self) -> Option<Idle<'_>> {
-        match &mut self.state {
-            State::Local(Ok(encoder)) => Some(Idle { encoder }),
-            State::Local(Err(_)) | State::Prepared { .. } => None,
+        if self.prepared.is_some() {
+            return None;
         }
+        Some(Idle {
+            encoder: &mut self.encoder,
+        })
     }
 
     pub(crate) fn is_idle(&self) -> bool {
-        matches!(&self.state, State::Local(Ok(_)))
+        self.prepared.is_none()
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.state.capacity()
+        self.encoder.capacity()
     }
 
     pub(crate) fn table_limit(&self) -> usize {
-        self.state.limit()
+        self.encoder.max_size()
     }
 
-    pub(crate) fn retain(&mut self, prepared: Encoded<stream::Sending>) {
-        self.state = State::Prepared {
-            capacity: self.state.capacity(),
-            limit: self.state.limit(),
-            encoded: prepared,
-        };
-    }
-
-    pub(crate) fn take(&mut self, key: stream::Key) -> Option<Encoded<stream::Sending>> {
-        let State::Prepared {
-            capacity,
-            limit,
-            encoded,
-        } = &self.state
-        else {
-            return None;
-        };
+    pub(crate) fn select(&mut self, key: stream::Key) -> Option<NonNull<Encoded>> {
+        let encoded = self.prepared.as_mut()?;
         if encoded.stream() != key {
             return None;
         }
-        let local = State::Local(Err((*capacity, *limit)));
-        match mem::replace(&mut self.state, local) {
-            State::Prepared { encoded, .. } => Some(encoded),
-            State::Local(_) => None,
+        Some(NonNull::from(encoded))
+    }
+
+    /// # Safety
+    /// selected is this owner's unique live prepared field. No whole-owner
+    /// reference may be created until this operation returns.
+    pub(crate) unsafe fn discard_selected(owner: *mut Self, selected: NonNull<Encoded>) {
+        unsafe { &mut *ptr::addr_of_mut!((*owner).encoder) }.discard();
+        unsafe {
+            ptr::drop_in_place(selected.as_ptr());
+            ptr::addr_of_mut!((*owner).prepared).write(None);
+        }
+    }
+
+    /// # Safety
+    /// selected is this owner's unique live prepared field; outbound is disjoint.
+    /// The selected loan ends here, including when pressure retains its value.
+    pub(crate) unsafe fn commit_selected(
+        owner: *mut Self,
+        outbound: &mut outputs::Outbound<'_>,
+        selected: NonNull<Encoded>,
+    ) -> Result<ControlFlow<outputs::Full, stream::Sending>, conn::Error> {
+        let stream = unsafe { selected.as_ref() }.stream();
+        let block = unsafe { ptr::addr_of_mut!((*selected.as_ptr()).block) };
+        match unsafe { Self::publish(owner, outbound, stream, block) } {
+            Ok(ControlFlow::Break(full)) => Ok(ControlFlow::Break(full)),
+            Ok(ControlFlow::Continue(())) => {
+                let effect = unsafe { ptr::addr_of!((*selected.as_ptr()).effect).read() };
+                unsafe { ptr::addr_of_mut!((*owner).prepared).write(None) };
+                Ok(ControlFlow::Continue(effect))
+            }
+            Err(error) => {
+                unsafe {
+                    ptr::drop_in_place(ptr::addr_of_mut!((*selected.as_ptr()).effect));
+                    ptr::addr_of_mut!((*owner).prepared).write(None);
+                }
+                Err(error)
+            }
         }
     }
 
     pub(crate) fn pending(&self) -> Option<stream::Key> {
-        match &self.state {
-            State::Local(_) => None,
-            State::Prepared { encoded, .. } => Some(encoded.stream()),
-        }
+        self.prepared.as_ref().map(Encoded::stream)
     }
 
-    pub(crate) fn discard(&mut self, key: stream::Key) {
-        if let Some(prepared) = self.take(key) {
-            self.rollback(prepared);
-        }
+    pub(crate) fn discard(&mut self, key: stream::Key) -> bool {
+        let owner = ptr::from_mut(self);
+        // SAFETY: this exclusive owner has no outstanding selected loan.
+        let Some(selected) = (unsafe { &mut *owner }).select(key) else {
+            return false;
+        };
+        // SAFETY: select issued this owner's sole live field loan.
+        unsafe { Self::discard_selected(owner, selected) };
+        true
     }
 
-    pub(crate) fn prepare<S: field::Source, T>(
+    pub(crate) fn prepare<S: field::Source>(
         &mut self,
         source: S,
         peer: &config::Settings,
         target: stream::raw::Marked,
-        effect: T,
-        method: Option<&mut response::Method>,
-    ) -> Result<Encoded<T>, conn::Error> {
+        effect: stream::Sending,
+    ) -> Result<NonNull<Encoded>, conn::Error> {
+        let wire = self.wire(peer, target)?;
+        let Self {
+            prepared,
+            encoder,
+            capacity,
+            ..
+        } = self;
+        match prepared {
+            vacant @ None => {
+                let block = Self::block(encoder, capacity.list(), source, peer, wire, None)?;
+                Ok(NonNull::from(vacant.insert(Encoded {
+                    block,
+                    target: target.key(),
+                    effect,
+                })))
+            }
+            Some(_) => Err(conn::Error::HeaderBusy),
+        }
+    }
+
+    fn wire(
+        &mut self,
+        peer: &config::Settings,
+        target: stream::raw::Marked,
+    ) -> Result<wire::Wire, conn::Error> {
         let cap = self.blocks.slots();
         let used = cap - self.blocks.available();
         let span = match self.blocks.acquire() {
             Some(span) => span,
-            None => {
-                return Err(conn::Error::HeaderEncodeFull { used, limit: cap });
-            }
+            None => return Err(conn::Error::HeaderEncodeFull { used, limit: cap }),
         };
-        let mut block =
-            wire::Wire::new(span, peer.max_frame_size, target).map_err(conn::Error::HeaderWire)?;
+        wire::Wire::new(span, peer.max_frame_size, target).map_err(conn::Error::HeaderWire)
+    }
+
+    fn block<S: field::Source>(
+        encoder: &mut encode::Encoder,
+        capacity: usize,
+        source: S,
+        peer: &config::Settings,
+        mut wire: wire::Wire,
+        method: Option<&mut response::Method>,
+    ) -> Result<wire::Block, conn::Error> {
         let limit = peer
             .max_header_list_size
-            .map_or(self.capacity.list(), |limit| {
-                self.capacity.list().min(limit as usize)
-            });
-        let encoder = self.state.take().ok_or(conn::Error::HeaderBusy)?;
-        let (result, commit) = encoder.prepare(
+            .map_or(capacity, |limit| capacity.min(limit as usize));
+        match encoder.prepare(
             source,
-            &mut block,
+            &mut wire,
             limit,
             peer.enable_connect_protocol,
             method,
-        );
-        let block = match result {
-            Ok(()) => block.finish(),
+        ) {
+            Ok(()) => Ok(wire.finish()),
             Err(encode::fields::Error::Write(error)) => {
-                drop(block);
-                self.state.restore(commit.discard());
-                return Err(conn::Error::HeaderWire(error));
+                drop(wire);
+                encoder.discard();
+                Err(conn::Error::HeaderWire(error))
             }
             Err(error) => {
-                self.state.restore(commit.discard());
-                return Err(conn::Error::HeaderEncode(error));
+                encoder.discard();
+                Err(conn::Error::HeaderEncode(error))
             }
-        };
-        Ok(Encoded {
-            block,
-            commit,
-            target: target.key(),
-            effect,
-        })
+        }
     }
 
-    pub(crate) fn rollback<T>(&mut self, encoded: Encoded<T>) {
-        self.state.restore(encoded.commit.discard());
+    fn apply(encoder: &mut encode::Encoder) {
+        // SAFETY: the same finished journal remains exclusive until publication.
+        unsafe { dynamic::table::delta::raw::apply(encoder) };
+        encoder.finish_block();
     }
 
-    pub(crate) fn try_commit<T>(
-        &mut self,
+    /// # Safety
+    /// block is initialized, exclusively held, and belongs to owner's finished
+    /// journal. Continue and Err consume it; Break leaves it initialized.
+    unsafe fn publish(
+        owner: *mut Self,
         outbound: &mut outputs::Outbound<'_>,
-        encoded: Encoded<T>,
-    ) -> Result<ControlFlow<(Encoded<T>, outputs::Full), T>, conn::Error> {
-        let stream = encoded.stream();
-        let wire_len = encoded.block.as_ref().len();
-        let (encoded, full) = if wire_len >= self.blocks.capacity().get().div_ceil(2) as usize {
-            let Encoded {
-                block,
-                commit,
-                target,
-                effect,
-            } = encoded;
-            match owned::Owned::try_new(outbound, stream, block) {
-                Ok(ControlFlow::Continue(output)) => {
-                    output.commit();
-                    self.state.restore(commit.apply());
-                    return Ok(ControlFlow::Continue(effect));
+        stream: stream::Key,
+        block: *mut wire::Block,
+    ) -> Result<ControlFlow<outputs::Full>, conn::Error> {
+        let positive = unsafe { &*block }.len();
+        let wire_len = positive.get();
+        // SAFETY: codec and pool metadata are disjoint from the selected block.
+        let encoder = unsafe { &mut *ptr::addr_of_mut!((*owner).encoder) };
+        let capacity = unsafe { &*ptr::addr_of!((*owner).blocks) }.capacity();
+        let full = if wire_len >= capacity.get().div_ceil(2) as usize {
+            if !outbound
+                .room::<modes::Retained>()
+                .is_some_and(|room| wire_len <= room)
+            {
+                outbound.full::<modes::Retained>(wire_len)
+            } else {
+                let mark = outbound.head.after(outbound.bytes.len());
+                let mut slot = match outbound.payloads.try_reserve(u64::MAX) {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        encoder.discard();
+                        unsafe { ptr::drop_in_place(block) };
+                        return Err(conn::Error::Egress(error));
+                    }
+                };
+                unsafe {
+                    slot.wire_body()
+                        .write(segments::raw::Data::from(storage::NonEmpty::<
+                            storage::Shared<resident::State<'_>>,
+                        >::from(
+                            block.read().into_shared()
+                        )));
+                    slot.publish_wire(stream, mark, positive);
                 }
-                Ok(ControlFlow::Break((block, full))) => (
-                    Encoded {
-                        block,
-                        commit,
-                        target,
-                        effect,
-                    },
-                    full,
-                ),
-                Err((error, block)) => {
-                    self.rollback(Encoded {
-                        block,
-                        commit,
-                        target,
-                        effect,
-                    });
-                    return Err(conn::Error::Egress(error));
-                }
+                Self::apply(encoder);
+                return Ok(ControlFlow::Continue(()));
             }
         } else {
-            match outbound.try_append([encoded.block.as_ref()]) {
+            match outbound.try_append([unsafe { &*block }.as_ref()]) {
                 Ok(output) => {
                     output.commit();
-                    self.state.restore(encoded.commit.apply());
-                    return Ok(ControlFlow::Continue(encoded.effect));
+                    Self::apply(encoder);
+                    unsafe { ptr::drop_in_place(block) };
+                    return Ok(ControlFlow::Continue(()));
                 }
-                Err(full) => (encoded, full),
+                Err(full) => full,
             }
         };
         if let Err(error) = consume::Error::check(wire_len, outbound.limit()) {
-            self.rollback(encoded);
+            encoder.discard();
+            unsafe { ptr::drop_in_place(block) };
             return Err(conn::Error::HeaderWire(error));
         }
-        Ok(ControlFlow::Break((encoded, full)))
+        Ok(ControlFlow::Break(full))
     }
 
     pub(crate) fn encode<S: field::Source>(
@@ -279,18 +295,38 @@ impl Encoder {
         boundary: Boundary,
         peer: &config::Settings,
     ) -> Result<response::Method, conn::Error> {
-        let mut method = response::Method::Other;
-        let encoded = self.prepare(
-            source,
+        let wire = self.wire(
             peer,
             stream::raw::Marked::new(stream, matches!(boundary, Boundary::End)),
-            (),
-            Some(&mut method),
         )?;
-        match self.try_commit(outbound, encoded)? {
+        let mut method = response::Method::Other;
+        let block = match &self.prepared {
+            None => Self::block(
+                &mut self.encoder,
+                self.capacity.list(),
+                source,
+                peer,
+                wire,
+                Some(&mut method),
+            )?,
+            Some(_) => return Err(conn::Error::HeaderBusy),
+        };
+        let mut block = ManuallyDrop::new(block);
+        // SAFETY: this local block came from the same exclusive finished journal.
+        // The leaf consumes it on Continue/Err and leaves it live only on Break.
+        match unsafe {
+            Self::publish(
+                ptr::from_mut(self),
+                outbound,
+                stream,
+                ptr::from_mut(&mut *block),
+            )
+        }? {
             ControlFlow::Continue(()) => Ok(method),
-            ControlFlow::Break((encoded, full)) => {
-                self.rollback(encoded);
+            ControlFlow::Break(full) => {
+                self.encoder.discard();
+                // SAFETY: pressure left this original local block initialized.
+                unsafe { ManuallyDrop::drop(&mut block) };
                 Err(full.into())
             }
         }

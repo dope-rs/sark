@@ -1,6 +1,7 @@
 use dope_quic::errors::Code;
 use sark_h3::VarInt;
 use sark_http::field::literal;
+use sark_http::field::metadata::block;
 
 use crate::common::{
     conn::{Connection as _, next_event},
@@ -16,10 +17,7 @@ pub mod common;
 use std::num::NonZero;
 
 use dope_quic::wire::stream::Id;
-use sark_core::{
-    manifold,
-    manifold::stream::{Boundary, Section},
-};
+use sark_core::{manifold, manifold::stream::Boundary};
 use sark_h3::{
     conn::{
         Connection, Error,
@@ -38,7 +36,7 @@ use sark_http::{field::metadata::section::rules::RetainRaw, payload::response::B
 
 #[test]
 fn reuses_bounded_queues() {
-    let mut events = Connection::try_bounded().expect("capacity connection");
+    let mut events = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
     let result =
         Receive::new(&mut events).stop(Id::new(0).expect("stream ID"), None, Code::from_u16(1));
     assert!(result.is_ok(), "first stop must fit the event queue");
@@ -61,7 +59,7 @@ fn reuses_bounded_queues() {
         "second stop must reuse the drained event queue"
     );
 
-    let mut writes = Connection::try_bounded().expect("capacity connection");
+    let mut writes = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
     (Send::new(&mut writes).data(Id::new(0).expect("stream ID"), b"a", Boundary::More))
         .expect("capacity fixture satisfies its declared invariants");
     assert!(
@@ -83,7 +81,7 @@ fn reuses_bounded_queues() {
     (Send::new(&mut writes).data(Id::new(0).expect("stream ID"), b"c", Boundary::More))
         .expect("capacity fixture satisfies its declared invariants");
 
-    let mut critical = Connection::try_bounded().expect("capacity connection");
+    let mut critical = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
     Send::new(&mut critical)
         .data(Id::ZERO, b"a", Boundary::More)
         .expect("regular slot occupied");
@@ -113,7 +111,7 @@ fn reuses_bounded_queues() {
 
 #[test]
 fn headers_share_slot() {
-    let mut conn = Connection::try_bounded().expect("capacity connection");
+    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
     (Receive::new(&mut conn).owned(
         Id::new(0).expect("stream ID"),
         Request(&[]).try_encode().expect("capacity headers"),
@@ -126,7 +124,7 @@ fn headers_share_slot() {
 
 #[test]
 fn coalesced_is_atomic() {
-    let mut conn = Connection::try_bounded().expect("capacity connection");
+    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
     (Receive::new(&mut conn).owned(
         Id::new(0).expect("stream ID"),
         Request(&[b"body"]).try_encode().expect("capacity data"),
@@ -138,7 +136,7 @@ fn coalesced_is_atomic() {
         matches!(next_event(&mut conn).expect("capacity event"), Some(Event::Data { message, data })
             if message.stream_id() == Id::new(0).expect("stream ID").into()
                 && message.boundary() == Boundary::End
-                && data.segments().flatten().copied().eq(b"body".iter().copied()))
+                && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"body".iter().copied()))
     );
     assert!(next_event(&mut conn).expect("capacity event").is_none());
 }
@@ -150,7 +148,7 @@ fn step_yields_before_event() {
     Payload::encode(VarInt::from_u8(0x22), &[], &mut wire).expect("capacity frame");
     wire.extend_from_slice(&Request(&[]).try_encode().expect("capacity headers"));
 
-    let mut conn = Connection::try_bounded().expect("capacity connection");
+    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
     (Receive::new(&mut conn).owned(Id::new(0).expect("stream ID"), wire, Boundary::End))
         .expect("capacity fixture satisfies its declared invariants");
 
@@ -175,7 +173,7 @@ fn step_yields_before_idle() {
     Payload::encode(TYPE_SETTINGS, &[], &mut wire).expect("capacity frame");
     Payload::encode(VarInt::from_u8(0x21), &[], &mut wire).expect("capacity frame");
 
-    let mut conn = Connection::try_bounded().expect("capacity connection");
+    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
     (Receive::new(&mut conn).owned(Id::new(2).expect("stream ID"), wire, Boundary::More))
         .expect("capacity fixture satisfies its declared invariants");
 
@@ -199,17 +197,14 @@ fn step_yields_before_idle() {
 
 #[test]
 fn ready_streams_rotate() {
-    let mut conn = (Connection::with_config(
-        Role::Server,
-        Config {
-            streams: Streams { capacity: 2 },
-            ingress: Ingress {
-                event_capacity: 1,
-                ..Ingress::default()
-            },
-            ..Config::default()
+    let mut conn = (Connection::<_, _, block::Plan>::with_config(Config {
+        streams: Streams { capacity: 2 },
+        ingress: Ingress {
+            event_capacity: 1,
+            ..Ingress::default()
         },
-    ))
+        ..Config::default()
+    }))
     .expect("capacity fixture satisfies its declared invariants");
     (Receive::new(&mut conn).owned(
         Id::new(0).expect("stream ID"),
@@ -227,13 +222,13 @@ fn ready_streams_rotate() {
     headers(&mut conn, Id::new(0).expect("stream ID"), Boundary::More);
     assert!(
         matches!(next_event(&mut conn).expect("capacity event"), Some(Event::Data { message, data })
-            if message.stream_id() == Id::new(0).expect("stream ID").into() && data.segments().flatten().copied().eq(b"a".iter().copied()))
+            if message.stream_id() == Id::new(0).expect("stream ID").into() && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"a".iter().copied()))
     );
     headers(&mut conn, Id::new(4).expect("stream ID"), Boundary::End);
     assert!(
         matches!(next_event(&mut conn).expect("capacity event"), Some(Event::Data { message, data })
             if message.stream_id() == Id::new(0).expect("stream ID").into()
-                && data.segments().flatten().copied().eq(b"b".iter().copied())
+                && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"b".iter().copied())
                 && matches!(message.boundary(), Boundary::End))
     );
     assert!(next_event(&mut conn).expect("capacity event").is_none());
@@ -241,7 +236,14 @@ fn ready_streams_rotate() {
 
 #[test]
 fn segmentation_matches() {
-    fn drain(conn: &mut Connection<'static>) -> Vec<(u8, Boundary, Vec<u8>)> {
+    fn drain(
+        conn: &mut Connection<
+            'static,
+            sark_http::field::metadata::section::rules::RetainRaw,
+            sark_http::field::metadata::section::rules::RejectPush,
+            block::Plan,
+        >,
+    ) -> Vec<(u8, Boundary, Vec<u8>)> {
         let mut events = Vec::new();
         while let Some(event) = next_event(conn).expect("capacity event") {
             match event {
@@ -252,7 +254,7 @@ fn segmentation_matches() {
                     events.push((
                         1,
                         message.boundary(),
-                        data.segments().flatten().copied().collect::<Vec<_>>(),
+                        data.iter().flat_map(IntoIterator::into_iter).flatten().copied().collect::<Vec<_>>(),
                     ));
                 }
                 other => assert!(matches!(other, Event::Headers { .. } | Event::Data { .. })),
@@ -261,7 +263,7 @@ fn segmentation_matches() {
         events
     }
 
-    let mut joined = Connection::try_bounded().expect("capacity connection");
+    let mut joined = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
     (Receive::new(&mut joined).owned(
         Id::new(0).expect("stream ID"),
         Request(&[b"same-wire"])
@@ -272,7 +274,7 @@ fn segmentation_matches() {
     .expect("capacity fixture satisfies its declared invariants");
     let joined = drain(&mut joined);
 
-    let mut split = Connection::try_bounded().expect("capacity connection");
+    let mut split = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
     (Receive::new(&mut split).owned(
         Id::new(0).expect("stream ID"),
         Request(&[]).try_encode().expect("capacity headers"),
@@ -361,7 +363,7 @@ fn push_is_atomic() {
             data,
         }) if message.stream_id() == Id::new(3).expect("stream ID").into()
             && matches!(message.boundary(), Boundary::End)
-            && data.segments().flatten().copied().eq(b"push-body".iter().copied()))
+            && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"push-body".iter().copied()))
     );
     assert!(next_event(&mut conn).expect("capacity event").is_none());
 }
@@ -370,7 +372,7 @@ fn push_is_atomic() {
 fn resume_reports_error() {
     let mut wire = Request(&[]).try_encode().expect("capacity headers");
     Payload::encode(TYPE_SETTINGS, &[], &mut wire).expect("capacity frame");
-    let mut conn = Connection::try_bounded().expect("capacity connection");
+    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
 
     (Receive::new(&mut conn).owned(Id::new(0).expect("stream ID"), wire, Boundary::End))
         .expect("capacity fixture satisfies its declared invariants");
@@ -387,7 +389,7 @@ fn resume_reports_error() {
 
 #[test]
 fn fin_uses_fallback() {
-    let mut conn = Connection::try_bounded().expect("capacity connection");
+    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
     (Receive::new(&mut conn).owned(
         Id::new(0).expect("stream ID"),
         Request(&[]).try_encode().expect("capacity headers"),
@@ -406,7 +408,7 @@ fn fin_uses_fallback() {
 
 #[test]
 fn stream_slots_are_reused() {
-    let mut conn = Connection::try_bounded().expect("capacity connection");
+    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
     (Receive::new(&mut conn).borrowed(Id::new(0).expect("stream ID"), &[], Boundary::More))
         .expect("capacity fixture satisfies its declared invariants");
     assert!(
@@ -429,7 +431,7 @@ fn stream_slots_are_reused() {
 
 #[test]
 fn critical_is_singleton() {
-    let mut conn = Connection::try_bounded().expect("capacity connection");
+    let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
     let mut kind = Vec::new();
     STREAM_TYPE_CONTROL.encode(&mut kind).expect("varint");
     (Receive::new(&mut conn).borrowed(Id::new(2).expect("stream ID"), &kind, Boundary::More))
@@ -449,11 +451,20 @@ fn critical_is_singleton() {
     );
 }
 
-fn headers(conn: &mut Connection<'_>, stream: Id, boundary: Boundary) {
+fn headers(
+    conn: &mut Connection<
+        '_,
+        sark_http::field::metadata::section::rules::RetainRaw,
+        sark_http::field::metadata::section::rules::RejectPush,
+        block::Plan,
+    >,
+    stream: Id,
+    boundary: Boundary,
+) {
     let event = next_event(conn)
         .expect("capacity event")
         .expect("request headers event is present");
     assert!(matches!(&event, Event::Headers {
-        message, section: Section::Initial, ..
+        message, ..
     } if message.stream_id() == stream.into() && message.boundary() == boundary));
 }

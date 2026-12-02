@@ -3,17 +3,16 @@ use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection,
-        event::{Event, Role},
+        event::Event,
         io::Receive,
         options::{self, Config},
     },
     frame::Settings,
 };
+use sark_http::field::metadata::block;
 use sark_http::field::metadata::block::Connect;
 
 use crate::common::conn::{build::Settings as _, next_event};
-
-pub mod content;
 
 pub struct Setup {
     egress: options::Egress,
@@ -39,18 +38,33 @@ impl Setup {
         }
     }
 
-    pub fn try_build<'d>(self) -> Result<Connection<'d>, options::Error> {
-        Connection::with_config(
-            Role::Server,
-            Config {
-                egress: self.egress,
-                ..Config::default()
-            },
-        )
+    pub fn try_build<'d>(
+        self,
+    ) -> Result<
+        Connection<
+            'd,
+            sark_http::field::metadata::section::rules::RetainRaw,
+            sark_http::field::metadata::section::rules::RejectPush,
+            block::Plan,
+        >,
+        options::Error,
+    > {
+        Connection::<_, _, block::Plan>::with_config(Config {
+            egress: self.egress,
+            ..Config::default()
+        })
     }
 }
 
-pub fn dynamic_sender<'d>(writes: usize, bytes: usize) -> Connection<'d> {
+pub fn dynamic_sender<'d>(
+    writes: usize,
+    bytes: usize,
+) -> Connection<
+    'd,
+    sark_http::field::metadata::section::rules::RetainRaw,
+    sark_http::field::metadata::section::rules::RejectPush,
+    block::Plan,
+> {
     let mut conn = Setup::new(writes, bytes, options::Egress::default().resident_bytes)
         .try_build()
         .expect("dynamic configuration");

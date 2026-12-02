@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use sark_h2::{
     conn::{DataBlock, event::Event},
     stream::State,
@@ -9,9 +11,9 @@ use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole,
     conn::{
-        DataOutcome, Error,
+        Error,
         config::{Config, Settings},
-        machine::Connection,
+        machine::{Connection, streams::Writer},
     },
     frame::numbers::Type,
 };
@@ -36,6 +38,7 @@ fn rejected_data_is_atomic() {
     }
 
     let bytes = Shared::try_copy(b"x").expect("owned DATA fixture");
+    let key = client.status().stream_key(id).expect("active stream");
     let out_len = client.output().len();
     let conn_win = client.status().send_window();
     let flow = client
@@ -45,11 +48,14 @@ fn rejected_data_is_atomic() {
     let state = client.status().stream_state(id);
     assert!(matches!(
         client.streams().try_parts(id, b"x", &[], Boundary::End),
-        Ok(DataOutcome::Blocked(DataBlock::Egress))
+        Ok(ControlFlow::Break(DataBlock::Egress))
     ));
     assert!(matches!(
-        client.streams().try_shared(id, &bytes, Boundary::End),
-        Ok(DataOutcome::Blocked(DataBlock::Egress))
+        {
+            let mut retained = bytes.try_clone().expect("retained DATA fixture");
+            Writer::try_parts(&mut client, key, &[], &mut retained, 0, Boundary::End)
+        },
+        Ok(ControlFlow::Break(DataBlock::Egress))
     ));
     assert_eq!(client.output().len(), out_len);
     assert!((client.status().send_window()) == (conn_win));
@@ -58,10 +64,11 @@ fn rejected_data_is_atomic() {
 
     client.transfer().drain(usize::MAX);
     assert!(matches!(
-        client
-            .streams()
-            .try_shared(id, &bytes, Boundary::End),
-        Ok(DataOutcome::Sent(written)) if written.get() == 1
+        {
+            let mut retained = bytes.try_clone().expect("retained DATA fixture");
+            Writer::try_parts(&mut client, key, &[], &mut retained, 0, Boundary::End)
+        },
+        Ok(ControlFlow::Continue(written)) if written == 1
     ));
     assert_eq!(client.status().send_window().value(), conn_win.value() - 1);
     assert_eq!(
@@ -96,14 +103,14 @@ fn data_ignores_headroom() {
     assert!(matches!(client
         .streams()
         .try_send(id, b"small", Boundary::More)
-        .expect("queue data that needs no window update"), DataOutcome::Sent(n) if n.get() == 5));
+        .expect("queue data that needs no window update"), ControlFlow::Continue(n) if n == 5));
     server
         .ingress()
         .ingest(client.output().first())
         .expect("ingest data without consuming egress headroom");
     assert_eq!(server.output().len(), out_len);
     assert!(
-        matches!(server.ingress().poll_event(), Some(Event::Data { data, .. }) if data.segments().flat_map(|part| part.as_ref().iter()).eq(b"small".iter()))
+        matches!(server.ingress().poll_event(), Some(Event::Data { data, .. }) if data.chunks().flatten().eq(b"small".iter()))
     );
 }
 
@@ -130,7 +137,7 @@ fn end_reserves_conn_update() {
     assert!(matches!(client
         .streams()
         .try_send(id, &[7; 10], Boundary::End)
-        .expect("queue the final data frame"), DataOutcome::Sent(n) if n.get() == 10));
+        .expect("queue the final data frame"), ControlFlow::Continue(n) if n == 10));
     server
         .ingress()
         .ingest(client.output().first())
@@ -174,7 +181,7 @@ fn window_batch_is_atomic() {
     assert!(matches!(client
         .streams()
         .try_send(id, &[9; 10], Boundary::More)
-        .expect("queue data that needs two window updates"), DataOutcome::Sent(n) if n.get() == 10));
+        .expect("queue data that needs two window updates"), ControlFlow::Continue(n) if n == 10));
     let error = server.ingress().ingest(client.output().first());
     assert!(
         error
@@ -204,6 +211,6 @@ fn window_batch_is_atomic() {
     assert!((server.status().recv_window()) == (conn_win));
     assert!((server.status().recv_for(id)) == (Some(flow)));
     assert!(
-        matches!(server.ingress().poll_event(), Some(Event::Data { data, .. }) if data.segments().flat_map(|part| part.as_ref().iter()).eq([9; 10].iter()))
+        matches!(server.ingress().poll_event(), Some(Event::Data { data, .. }) if data.chunks().flatten().eq([9; 10].iter()))
     );
 }

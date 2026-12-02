@@ -1,18 +1,15 @@
-use std::{convert::Infallible, num::NonZero, pin, task};
+use std::{convert::Infallible, num::NonZero, task};
 
+use crate::{Error, Failure, Safety, capacity, protocol::response, timeout};
 use dope::core::driver::schedule::clock::Check;
+use dope::core::executor::task::{Context, Fiber, PollCall, time::budget};
 use dope::{
+    core::client,
     core::driver::route::Identity,
     manifold::client::{close, conn, port},
-    core::client,
 };
-use dope_fiber::{
-    abi, context,
-    reply::recv,
-    task::time::budget,
-};
+use dope_fiber::reply::recv;
 use o3::buffer::pool;
-use crate::{Error, Failure, Safety, capacity, protocol::response, timeout};
 
 use crate::{
     config::report,
@@ -25,16 +22,24 @@ use crate::{
 
 #[must_use = "the response stream must be consumed to observe the response"]
 pub struct Stream<
-    'app, 'd: 'app, B: ?Sized, ID: Identity,
-    E: 'app = Infallible, F: report::Policy<E> = report::Never,
+    'app,
+    'd: 'app,
+    B: ?Sized,
+    ID: Identity,
+    E: 'app = Infallible,
+    F: report::Policy<E> = report::Never,
 > {
     conn: conn::Id<'d, ID>,
-    reply: Option<recv::Registration<
-        'app, 'd,
-        net::Outcome<'d, <F as report::Policy<E>>::Stored>,
-        net::Outcome<'d, <F as report::Policy<E>>::Stored>,
-        Kind,
-    >>,
+    reply: Option<
+        recv::Registration<
+            'app,
+            'd,
+            net::Outcome<'d, <F as report::Policy<E>>::Stored>,
+            dope_fiber::reply::usage::Usage,
+            net::Outcome<'d, <F as report::Policy<E>>::Stored>,
+            Kind,
+        >,
+    >,
     io: &'app port::Port<'d, pool::Cursor, ID>,
     state: client::Bound<'app, 'd, B, NonZero<u8>>,
 }
@@ -81,30 +86,40 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Stream<'app, 'd, B, ID> {
         let conn = claim.connection();
         let lane = claim.lane();
         let (wire, kind) = req.into_parts();
-        let item = match io.try_reserve(claim.region(), conn, wire, ()) {
+        let mut slot_storage = std::mem::MaybeUninit::uninit();
+        let item = match io.try_reserve(
+            claim.region(),
+            conn,
+            wire,
+            (),
+            o3::mem::slot::raw::Vacant::new(&mut slot_storage),
+        ) {
             Ok(item) => item,
             Err(rejected) => {
                 let (wire, cause) = rejected.into_parts();
                 drop(wire);
                 return Err(match cause {
-                    port::write::Error::Unknown | port::write::Error::Inactive =>
-                        Error::NotConnected,
-                    port::write::Error::Rejected(cause) =>
-                        Error::Capacity(capacity::Error::RequestEgress(cause)),
+                    port::write::Error::Unknown | port::write::Error::Inactive => {
+                        Error::NotConnected
+                    }
+                    port::write::Error::Rejected(cause) => {
+                        Error::Capacity(capacity::Error::RequestEgress(cause))
+                    }
                 });
             }
         };
-        let item = match item.validate() {
+        let mut item = match item {
             Ok(item) => item,
             Err(wire) => {
                 drop(wire);
                 return Err(Error::NotConnected);
             }
         };
-        let mut item = item.begin();
-        check.check()
+        check
+            .check()
             .map_err(|elapsed| Error::Timeout(timeout::Phase::Dispatch.expire(elapsed)))?;
-        let reply = lane.register(item.token(), recv::Accepted::Payload, kind)
+        let reply = lane
+            .register(item.get_mut().token(), [recv::Accepted::Payload], kind)
             .map_err(Error::Reply)?;
         let stream = Stream {
             conn,
@@ -112,25 +127,24 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Stream<'app, 'd, B, ID> {
             io,
             state: bound.bind(NonZero::<u8>::MIN),
         };
-        item.publish();
+        port::write::Slot::publish(item);
         Ok(stream)
     }
 }
 
-impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E>>
-    Stream<'app, 'd, B, ID, E, F>
+impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E>> Fiber<'d>
+    for &mut Stream<'app, 'd, B, ID, E, F>
 {
-    pub fn next_event(
-        &mut self,
-    ) -> impl abi::Fiber<'d, Output = Option<Result<response::Event<'d>, Failure<F::Detail<'app>>>>> + '_ {
-        abi::poll_fn(move |cx: pin::Pin<&mut context::Context<'_, 'd>>| {
-            phases::Events::poll_next(self, cx)
-        })
+    type Output = Option<Result<response::Event<'d>, Failure<F::Detail<'app>>>>;
+
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+        let (stream, context) = call.into_parts();
+        phases::Events::poll_next(&mut **stream.get_mut(), context)
     }
 }
 
-impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E>>
-    phases::Events<'d> for Stream<'app, 'd, B, ID, E, F>
+impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E>> phases::Events<'d>
+    for Stream<'app, 'd, B, ID, E, F>
 {
     type Error = F::Detail<'app>;
 
@@ -140,13 +154,13 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E>>
 
     fn poll_next(
         &mut self,
-        mut cx: pin::Pin<&mut context::Context<'_, 'd>>,
+        cx: &mut Context<'_, 'd>,
     ) -> task::Poll<Option<Result<response::Event<'d>, Failure<Self::Error>>>> {
         let Some(reply) = self.reply.as_ref() else {
             return task::Poll::Ready(None);
         };
-        let wake = cx.as_ref().waker().completion();
-        let outcome = match reply.poll_next(cx.as_mut().region_token(), Some(wake)) {
+        let wake = cx.waker().completion();
+        let outcome = match reply.poll_next(cx.region_token(), Some(wake)) {
             task::Poll::Pending => return task::Poll::Pending,
             task::Poll::Ready(Some(outcome)) => outcome,
             task::Poll::Ready(None) => {
@@ -166,14 +180,12 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E>>
             }
         };
         task::Poll::Ready(Some(Err(
-            Failure::new(cause, Safety::PossiblyCommitted).attempted(*self.state),
+            Failure::new(cause, Safety::PossiblyCommitted).attempted(*self.state)
         )))
     }
 }
 
-impl<B: ?Sized, ID: Identity, E, F: report::Policy<E>> Drop
-    for Stream<'_, '_, B, ID, E, F>
-{
+impl<B: ?Sized, ID: Identity, E, F: report::Policy<E>> Drop for Stream<'_, '_, B, ID, E, F> {
     fn drop(&mut self) {
         if let Some(reply) = self.reply.take() {
             use close::{Directive, LocalOrigin, Reason};
@@ -187,6 +199,10 @@ impl<B: ?Sized, ID: Identity, E, F: report::Policy<E>> Drop
 }
 
 const _: () = {
-    assert!(size_of::<client::Bound<'static, 'static, (), NonZero<u8>>>() == size_of::<NonZero<u8>>());
-    assert!(align_of::<client::Bound<'static, 'static, (), NonZero<u8>>>() == align_of::<NonZero<u8>>());
+    assert!(
+        size_of::<client::Bound<'static, 'static, (), NonZero<u8>>>() == size_of::<NonZero<u8>>()
+    );
+    assert!(
+        align_of::<client::Bound<'static, 'static, (), NonZero<u8>>>() == align_of::<NonZero<u8>>()
+    );
 };

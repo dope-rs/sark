@@ -1,12 +1,12 @@
 use std::{num::NonZero, time};
 
 use dope::core::driver::result::SubmitCause;
+use dope::core::executor::task::time::budget;
 use dope::manifold::client::attempt;
 use dope::manifold::client::close::LocalOrigin;
 use dope::manifold::client::conn::Transmit;
 use dope::manifold::client::port::error::Open;
 use dope::manifold::network::connection::event;
-use dope_fiber::task::time::budget;
 use sark_http::method::Method;
 
 use crate::{Error, Failure, Safety, connect, timeout};

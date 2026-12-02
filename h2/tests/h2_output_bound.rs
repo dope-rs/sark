@@ -1,3 +1,6 @@
+use o3::buffer::resident::bound;
+use sark_h2::server::service::Route;
+
 use std::{cell::Cell, convert::Infallible, io::Read, time::Duration};
 
 use dope_test::harness::server::Pair;
@@ -12,7 +15,7 @@ pub mod common;
 use common::{
     body::{self, Configure, Peer, headers},
     bounded::{BODY_LEN, Oversized},
-    session::{Connect, Serve},
+    session::{Connect, try_serve},
 };
 
 #[test]
@@ -22,15 +25,14 @@ fn rejects_oversized_owner() {
     pair.run(
         move |context, listener| {
             let calls = Cell::new(0);
-            let reports = Oversized::<0>(&calls)
-                .try_serve(
-                    body::LIMITS.try_plan(bind).expect("H2 server plan"),
-                    context,
-                    listener,
-                    common::recover,
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("H2 server resources");
+            let reports = try_serve(
+                Route::<_, bound::AtMost<0>>::new(Oversized::<0>(&calls)),
+                body::LIMITS.try_plan(bind).expect("H2 server plan"),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
+            .expect("H2 server resources");
             assert!(
                 reports.events().expect("H2 retirement").is_empty(),
                 "{reports:?}"
@@ -75,15 +77,14 @@ fn accepts_bounded_owner() {
     pair.run(
         move |context, listener| {
             let calls = Cell::new(0);
-            let reports = Oversized::<BODY_LEN>(&calls)
-                .try_serve(
-                    body::LIMITS.try_plan(bind).expect("H2 server plan"),
-                    context,
-                    listener,
-                    common::recover,
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("H2 server resources");
+            let reports = try_serve(
+                Route::<_, bound::AtMost<BODY_LEN>>::new(Oversized::<BODY_LEN>(&calls)),
+                body::LIMITS.try_plan(bind).expect("H2 server plan"),
+                context,
+                listener,
+                |cause| panic!("{cause:?}"),
+            )
+            .expect("H2 server resources");
             assert!(
                 reports.events().expect("H2 retirement").is_empty(),
                 "{reports:?}"

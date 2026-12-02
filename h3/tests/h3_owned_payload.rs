@@ -1,11 +1,9 @@
+use dope_quic::stream::send::Buffer;
 use sark_http::field::literal;
+use sark_http::field::metadata::block;
 
 use crate::common::{
-    conn::{
-        next_event,
-        payload::{Data as _, Write as _},
-        request,
-    },
+    conn::{next_event, payload::Write as _, request},
     field::entry,
     stream::Stream as _,
 };
@@ -19,9 +17,9 @@ use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection, INLINE_PREFIX_CAPACITY,
-        event::Role,
+        event::{Event, Role},
         io::{Receive, Send},
-        output::{Content, WritePayload, WritePrefix},
+        output::Content,
     },
     frame::{Header, Payload, TYPE_DATA, TYPE_HEADERS, TYPE_PUSH_PROMISE},
 };
@@ -30,7 +28,7 @@ use sark_h3::{
 fn owned_data_segments() {
     let stream = Id::ZERO;
     let mut sender =
-        Connection::with_role(Role::Server).expect("fixed owned-payload scenario must succeed");
+        Connection::<_, _, block::Plan>::new().expect("fixed owned-payload scenario must succeed");
     let body = b"owned response body".to_vec();
     let body_ptr = body.as_ptr();
 
@@ -43,14 +41,14 @@ fn owned_data_segments() {
         .poll_write()
         .expect("fixed owned-payload scenario must succeed")
         .expect("fixed owned-payload scenario must succeed");
-    assert_eq!(size_of::<WritePrefix>(), 32);
+    assert_eq!(size_of::<sark_h3::frame::Prefix>(), 32);
     assert!(matches!(
         &write.content,
-        Content::Data { length, payload: WritePayload::Owned(_) } if length.get() == 19
+        Content::Data { length, payload: Some(Buffer::Owned(_)) } if length.get() == 19
     ));
     let boundary = write.boundary();
     if let Content::Data {
-        payload: WritePayload::Owned(body),
+        payload: Some(Buffer::Owned(body)),
         ..
     } = write.content
     {
@@ -64,7 +62,7 @@ fn owned_data_segments() {
 fn small_fields_inline() {
     let stream = Id::ZERO;
     let mut sender =
-        Connection::with_role(Role::Server).expect("fixed owned-payload scenario must succeed");
+        Connection::<_, _, block::Plan>::new().expect("fixed owned-payload scenario must succeed");
 
     let charge = Send::new(&mut sender)
         .headers(
@@ -87,7 +85,7 @@ fn small_fields_inline() {
     if let Content::Wire { prefix, payload } = write.content {
         let frame = Header::parse(&prefix).expect("fixed owned-payload scenario must succeed");
         assert!(frame.kind == TYPE_HEADERS);
-        assert!(matches!(&prefix, WritePrefix::Inline(_)));
+        assert!(matches!(&prefix, sark_h3::frame::Prefix::Inline(_)));
         assert_eq!(frame.length.get() as usize, prefix.len() - frame.header_len);
         assert!(payload.is_none());
     }
@@ -97,7 +95,7 @@ fn small_fields_inline() {
 fn large_fields_segmented() {
     let stream = Id::ZERO;
     let mut sender =
-        Connection::with_role(Role::Server).expect("fixed owned-payload scenario must succeed");
+        Connection::<_, _, block::Plan>::new().expect("fixed owned-payload scenario must succeed");
     let value = [b'x'; INLINE_PREFIX_CAPACITY];
 
     let charge = Send::new(&mut sender)
@@ -121,7 +119,7 @@ fn large_fields_segmented() {
     if let Content::Wire { prefix, payload } = write.content {
         let frame = Header::parse(&prefix).expect("fixed owned-payload scenario must succeed");
         let fields = payload.expect("large QPACK field line owns its segment");
-        assert!(matches!(&prefix, WritePrefix::Inline(_)));
+        assert!(matches!(&prefix, sark_h3::frame::Prefix::Inline(_)));
         assert_eq!(
             frame.length.get() as usize,
             prefix.len() - frame.header_len + fields.len()
@@ -133,7 +131,7 @@ fn large_fields_segmented() {
 fn small_push_inline() {
     let stream = Id::ZERO;
     let mut sender =
-        Connection::with_role(Role::Server).expect("fixed owned-payload scenario must succeed");
+        Connection::<_, _, block::Plan>::new().expect("fixed owned-payload scenario must succeed");
     sender.allow_push(Role::Server, 64).expect("push grant");
 
     let charge = Send::new(&mut sender)
@@ -157,7 +155,7 @@ fn small_push_inline() {
     if let Content::Wire { prefix, payload } = write.content {
         let frame = Header::parse(&prefix).expect("fixed owned-payload scenario must succeed");
         assert!(frame.kind == TYPE_PUSH_PROMISE);
-        assert!(matches!(&prefix, WritePrefix::Inline(_)));
+        assert!(matches!(&prefix, sark_h3::frame::Prefix::Inline(_)));
         let (push_id, id_len) = VarInt::decode(&prefix[frame.header_len..])
             .expect("fixed owned-payload scenario must succeed");
         assert_eq!(push_id.get(), 64);
@@ -175,9 +173,9 @@ fn small_push_inline() {
 #[test]
 fn owned_event_keeps_alloc() {
     let stream = Id::ZERO;
-    let mut sender =
-        Connection::with_role(Role::Client).expect("fixed owned-payload scenario must succeed");
-    let mut receiver = Connection::with_role(Role::Server).expect("request server");
+    let mut sender = Connection::<_, _, block::Response>::new()
+        .expect("fixed owned-payload scenario must succeed");
+    let mut receiver = Connection::<_, _, block::Plan>::new().expect("request server");
     request(&mut sender, &mut receiver);
 
     Send::new(&mut sender)
@@ -198,11 +196,13 @@ fn owned_event_keeps_alloc() {
         .owned(stream, wire, Boundary::More)
         .expect("fixed owned-payload scenario must succeed");
 
-    let data = next_event(&mut receiver)
-        .expect("fixed owned-payload scenario must succeed")
-        .into_data()
-        .expect("complete DATA frame emits one data event");
-    let mut segments = data.segments();
+    let Some(Event::Data {
+        data: Some(data), ..
+    }) = next_event(&mut receiver).expect("fixed owned-payload scenario must succeed")
+    else {
+        panic!("complete DATA frame emits one data event");
+    };
+    let mut segments = (&data).into_iter();
     let segment = segments
         .next()
         .expect("fixed owned-payload scenario must succeed");
@@ -216,8 +216,8 @@ fn fragment_keeps_alloc() {
     let stream = Id::ZERO;
     let mut receiver;
     {
-        let mut sender = Connection::with_role(Role::Client).expect("request client");
-        receiver = Connection::with_role(Role::Server).expect("request server");
+        let mut sender = Connection::<_, _, block::Response>::new().expect("request client");
+        receiver = Connection::<_, _, block::Plan>::new().expect("request server");
         request(&mut sender, &mut receiver);
     }
     let mut wire = Vec::with_capacity(128);
@@ -233,11 +233,13 @@ fn fragment_keeps_alloc() {
     Receive::new(&mut receiver)
         .owned(stream, wire, Boundary::More)
         .expect("fixed owned-payload scenario must succeed");
-    let first = next_event(&mut receiver)
-        .expect("first fragment event")
-        .into_data()
-        .expect("DATA streams before the entire frame arrives");
-    let mut segments = first.segments();
+    let Some(Event::Data {
+        data: Some(first), ..
+    }) = next_event(&mut receiver).expect("first fragment event")
+    else {
+        panic!("DATA streams before the entire frame arrives");
+    };
+    let mut segments = (&first).into_iter();
     let data = segments.next().expect("first fragment");
     assert_eq!(data, b"fra");
     assert_eq!(data.as_ptr(), data_ptr);
@@ -246,11 +248,13 @@ fn fragment_keeps_alloc() {
         .owned(stream, tail, Boundary::More)
         .expect("fixed owned-payload scenario must succeed");
 
-    let data = next_event(&mut receiver)
-        .expect("fixed owned-payload scenario must succeed")
-        .into_data()
-        .expect("the remaining DATA emits a second event");
-    let mut segments = data.segments();
+    let Some(Event::Data {
+        data: Some(data), ..
+    }) = next_event(&mut receiver).expect("fixed owned-payload scenario must succeed")
+    else {
+        panic!("the remaining DATA emits a second event");
+    };
+    let mut segments = (&data).into_iter();
     let second = segments
         .next()
         .expect("fixed owned-payload scenario must succeed");
@@ -264,8 +268,8 @@ fn adjacent_events_share() {
     let stream = Id::ZERO;
     let mut receiver;
     {
-        let mut sender = Connection::with_role(Role::Client).expect("request client");
-        receiver = Connection::with_role(Role::Server).expect("request server");
+        let mut sender = Connection::<_, _, block::Response>::new().expect("request client");
+        receiver = Connection::<_, _, block::Plan>::new().expect("request server");
         request(&mut sender, &mut receiver);
     }
     let first = vec![b'a'; 300];
@@ -288,20 +292,24 @@ fn adjacent_events_share() {
         .owned(stream, wire, Boundary::More)
         .expect("fixed owned-payload scenario must succeed");
 
-    let first = next_event(&mut receiver)
-        .expect("fixed owned-payload scenario must succeed")
-        .into_data()
-        .expect("first frame emits the first data event");
-    let second = next_event(&mut receiver)
-        .expect("fixed owned-payload scenario must succeed")
-        .into_data()
-        .expect("second frame emits the second data event");
-    let first = first
-        .segments()
+    let Some(Event::Data {
+        data: Some(first), ..
+    }) = next_event(&mut receiver).expect("fixed owned-payload scenario must succeed")
+    else {
+        panic!("first frame emits the first data event");
+    };
+    let Some(Event::Data {
+        data: Some(second), ..
+    }) = next_event(&mut receiver).expect("fixed owned-payload scenario must succeed")
+    else {
+        panic!("second frame emits the second data event");
+    };
+    let first = (&first)
+        .into_iter()
         .next()
         .expect("fixed owned-payload scenario must succeed");
-    let second = second
-        .segments()
+    let second = (&second)
+        .into_iter()
         .next()
         .expect("fixed owned-payload scenario must succeed");
     assert_eq!(first.as_ptr(), base.wrapping_add(first_h));

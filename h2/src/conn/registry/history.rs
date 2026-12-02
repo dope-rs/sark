@@ -19,7 +19,7 @@ pub(crate) struct History<R: crate::Role> {
 
 impl<R: crate::Role> History<R> {
     pub(crate) fn new() -> Self {
-        let first = match R::ENDPOINT {
+        let first = match crate::Endpoint::of::<R>() {
             Endpoint::Server => stream::Nonzero::FIRST_SERVER,
             Endpoint::Client => stream::Nonzero::FIRST_CLIENT,
         };
@@ -32,7 +32,7 @@ impl<R: crate::Role> History<R> {
     }
 
     pub(crate) fn is_peer(id: stream::Id) -> bool {
-        match R::ENDPOINT {
+        match crate::Endpoint::of::<R>() {
             Endpoint::Server => id.is_client(),
             Endpoint::Client => id.is_server(),
         }

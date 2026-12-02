@@ -4,64 +4,40 @@ use dope_test::harness::observe::VecCellExt as _;
 use sark_core::{
     body,
     request::{self, frame::proof},
-    route::{
-        self,
-        field::query,
-    },
+    route::{self, field::query},
 };
+use sark_h1::wire::head::Source;
+use sark_http::h1::{field::Cursor, head};
 use sark_http::{
     field::metadata::{map::record, section::storage},
-    h1::{framing::RequestBody, head::line},
+    h1::head::line,
     request::span::Span,
 };
-use sark_h1::wire::head::{Source, Storage};
-use sark_http::h1::{
-    field::{self, Cursor, End},
-    head::{self, Error},
-};
 
-pub fn parsed(bytes: &[u8], methods: u8) -> line::Request<'_> {
+pub fn parsed(bytes: &[u8], methods: u8) -> line::Request<&[u8]> {
     line::Request::parse_with(bytes, methods)
         .expect("valid request line")
         .expect("complete request line")
 }
 
-pub fn resume<R: route::Schema, A: head::Admission, const N: bool>(
-    source: &mut Source,
-    cursor: &mut Cursor,
-    raw: &mut R::RawHeaders,
-    admission: &mut A,
-    canonical: &mut head::request::Fields,
-    flags: &mut sark_http::field::head::Flags,
-    incoming: &[u8],
-) -> Result<Option<End>, Error<R::Error, A::Error>> {
-    let base = cursor.next();
-    let maximum = A::MAX_BYTES.min(head::MAX_BYTES);
-    let prefix = &incoming[..incoming.len().min(maximum.saturating_sub(base))];
-    let prefix = <request::raw::Wire as Storage<R, line::Parts>>::append(source, prefix)
-        .map_err(Error::Storage)?;
-    let mut token = ();
-    loop {
-        let unread = match prefix.get(cursor.next() - base..) {
-            Some(bytes) => bytes,
-            None => &[],
-        };
-        match cursor.read(unread).map_err(Error::Syntax)? {
-            field::Progress::Field(field) => {
-                let wire = <request::raw::Wire as Storage<R, line::Parts>>::field::<A::Error>(
-                    source, &mut token, prefix, base, &field,
-                )?;
-                let entry = field.bind(wire).map_err(Error::Syntax)?;
-                field::apply::<R, A, N>(
-                    raw, admission, canonical, flags, entry, source.request().version(),
-                )?;
-            }
-            field::Progress::More if incoming.len() > prefix.len() => {
-                return Err(Error::Length { len: base.saturating_add(incoming.len()) });
-            }
-            field::Progress::More => return Ok(None),
-            field::Progress::End(end) => return Ok(Some(end)),
-        }
+pub fn captured<A>(
+    source: Source,
+    cursor: Cursor,
+    admission: A,
+    canonical: head::request::Fields,
+    flags: sark_http::field::head::Flags,
+) -> sark_h1::wire::head::Header<Source, (), (), A, (), sark_http::field::head::Flags> {
+    let method = sark_h1::wire::head::method(&source.request());
+    sark_h1::wire::head::Header {
+        source,
+        cursor,
+        admission,
+        canonical,
+        flags,
+        method,
+        raw: (),
+        token: (),
+        params: (),
     }
 }
 
@@ -74,14 +50,11 @@ pub struct Request<const START: usize = 0>;
 #[derive(Clone, Copy, Default)]
 pub struct Admission {
     pub fields: usize,
-    pub finishes: usize,
     pub other: Option<Span>,
 }
 
 impl sark_http::h1::head::Admission for Admission {
     type Error = Infallible;
-    type Input<'a> = ();
-    type Admitted = Self;
     const MAX_BYTES: usize = 16 * 1024;
 
     fn field(&mut self, name: &[u8], _: &[u8], span: Span) -> Result<(), Infallible> {
@@ -90,16 +63,6 @@ impl sark_http::h1::head::Admission for Admission {
             self.other = Some(span);
         }
         Ok(())
-    }
-
-    fn finish<'a>(
-        mut self,
-        _: Self::Input<'a>,
-        _: &sark_http::h1::head::request::Fields,
-        _: RequestBody,
-    ) -> Result<Self::Admitted, Infallible> {
-        self.finishes += 1;
-        Ok(self)
     }
 }
 
@@ -245,25 +208,32 @@ impl<const START: usize> sark_http::request::Fields for Request<START> {
 impl<const START: usize> route::Schema for Request<START> {
     type Query = query::Discard;
     type RawParams = ();
-    type Body = body::Discarded;
+    type Body = ();
     type Frame = proof::Maybe;
     type Head = request::raw::Wire;
-}
-
-impl<const START: usize> route::Project for Request<START> {
-    type Error<'req> = Infallible;
-    type View<'req, 'd>
+    type View<'req, 'd, O: sark_http::request::Source + 'req, B>
         = usize
     where
         'd: 'req;
-    fn reject(error: Infallible) -> route::Reject {
-        match error {}
-    }
-    fn try_view<'req, 'head: 'req, 'body: 'req, 'd: 'body>(
-        _: &request::raw::Parsed<request::Head<&'head [u8]>, Self>,
-        body: <body::Discarded as body::Policy>::Ready<'body, 'd>,
-    ) -> Result<usize, Infallible> {
-        Ok(sark_http::request::body::Ref::from(body).len())
-    }
 }
 
+impl<'d, 'value, Ranges: Copy + 'd, const START: usize>
+    route::Project<'d, &'value mut body::Len, Ranges> for Request<START>
+{
+    type Error<'body> = Infallible;
+
+    fn reject<'body>(error: Infallible) -> route::Reject {
+        match error {}
+    }
+
+    fn try_view<'req, 'body: 'req, O: sark_http::request::Source + 'req>(
+        _: &'req request::raw::Parsed<request::Head<O>, Self>,
+        body: &'value mut body::Len,
+    ) -> Result<usize, Infallible>
+    where
+        'd: 'body,
+        &'value mut body::Len: 'body,
+    {
+        Ok(body.len())
+    }
+}

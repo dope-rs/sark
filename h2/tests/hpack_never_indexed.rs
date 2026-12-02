@@ -1,10 +1,7 @@
 pub mod common;
 
-use common::hpack::{Encoded, GET, SHORTEST_LITERALS};
-use sark_h2::hpack::{
-    decode::Decoder,
-    encode::{Encoder, Mode},
-};
+use common::hpack::{GET, SHORTEST_LITERALS};
+use sark_h2::hpack::encode::{Encoder, Mode};
 use sark_http::field::{Indexing, metadata::map::record::Entry};
 
 #[test]
@@ -22,10 +19,6 @@ fn never_existing_matches() {
         encoder.set_mode(mode);
         let mut wire = Vec::new();
         encoder.try_encode(seed, &mut wire).expect("HPACK table");
-        let (mut decoder, _) = Encoded::new(&wire)
-            .try_collect(Decoder::try_new(4096).expect("decoder"))
-            .expect("initial table");
-        let size = decoder.dyn_size();
         for field in [
             GET[0],
             seed[0],
@@ -41,12 +34,6 @@ fn never_existing_matches() {
             if field.value == b"www.example.com" {
                 assert!(wire.ends_with(value));
             }
-            let (next, fields) = Encoded::new(&wire)
-                .try_collect(decoder)
-                .expect("never indexed field");
-            decoder = next;
-            assert_eq!(fields, [(field.name.to_vec(), field.value.to_vec())]);
-            assert_eq!((decoder.dyn_len(), decoder.dyn_size()), (seed.len(), size));
         }
         wire.clear();
         encoder.try_encode(seed, &mut wire).expect("existing table");

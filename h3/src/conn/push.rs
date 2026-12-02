@@ -76,7 +76,7 @@ impl History {
         let id = id.get();
         let entries = entries(&mut self.entries, self.plan)?;
         match entries.try_entry(id, |stored| stored.id == id) {
-            Some(flat::Entry::Occupied(entry)) => {
+            Some(map::Entry::Occupied(entry)) => {
                 let entry = entry.into_mut();
                 if entry.stream.is_some() {
                     return Err(Error::Duplicate { push_id: id });
@@ -84,7 +84,7 @@ impl History {
                 entry.stream = Some(stream);
                 Ok(entry.fields.as_ref().map(|(_, method)| *method))
             }
-            Some(flat::Entry::Vacant(slot)) => {
+            Some(map::Entry::Vacant(slot)) => {
                 slot.insert(Entry {
                     id,
                     stream: Some(stream),
@@ -107,8 +107,8 @@ impl History {
     ) -> Result<Option<Id>, Error> {
         let prepared = self.prepare(id, fields, method)?;
         let wake = match &prepared.slot {
-            flat::Entry::Occupied(entry) if entry.get().fields.is_none() => entry.get().stream,
-            flat::Entry::Occupied(_) | flat::Entry::Vacant(_) => None,
+            map::Entry::Occupied(entry) if entry.get().fields.is_none() => entry.get().stream,
+            map::Entry::Occupied(_) | map::Entry::Vacant(_) => None,
         };
         prepared.commit();
         Ok(wake)
@@ -143,8 +143,8 @@ impl History {
                 capacity: self.plan.capacity().get(),
             })?;
         let prior = match &slot {
-            flat::Entry::Occupied(entry) => entry.get().fields.as_ref(),
-            flat::Entry::Vacant(_) => None,
+            map::Entry::Occupied(entry) => entry.get().fields.as_ref(),
+            map::Entry::Vacant(_) => None,
         };
         let next = match prior {
             Some(prior) if *prior == fields => self.retained,
@@ -170,7 +170,7 @@ impl History {
 }
 
 pub(in crate::conn) struct Prepared<'a> {
-    slot: flat::Entry<'a, Entry>,
+    slot: map::Entry<map::Found<&'a mut flat::Table<Entry>>, map::Vacancy<&'a mut flat::Table<Entry>, u64>>,
     id: u64,
     fields: (Identity, Method),
     retained: &'a mut usize,
@@ -180,10 +180,10 @@ pub(in crate::conn) struct Prepared<'a> {
 impl Prepared<'_> {
     pub(in crate::conn) fn commit(self) {
         match self.slot {
-            flat::Entry::Occupied(entry) => {
+            map::Entry::Occupied(entry) => {
                 entry.into_mut().fields.get_or_insert(self.fields);
             }
-            flat::Entry::Vacant(slot) => {
+            map::Entry::Vacant(slot) => {
                 slot.insert(Entry {
                     id: self.id,
                     stream: None,

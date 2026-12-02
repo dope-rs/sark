@@ -1,76 +1,40 @@
-use decode::mode::Discard;
 use sark_http::field::metadata::{
+    hpack::decode,
     lower,
     section::{rules, storage},
 };
 
-use crate::{
-    conn::ingress::{Decode, header::sink, headers::Pending},
-    hpack::decode::{self, limit::Budget, phase::Phase},
-};
+use crate::conn::ingress::headers::Pending;
 
-pub(super) struct Active<P: rules::Policy> {
+pub(super) struct Active<P: rules::Policy, K: crate::Role> {
     pub(super) pending: Pending,
-    pub(super) source: Source<P>,
+    pub(super) source: Source<P, K>,
     pub(super) wire_len: usize,
 }
 
-pub(super) enum Source<P: rules::Policy> {
-    Store {
-        block: Phase<Decode>,
-        budget: Budget,
-        sink: sink::Header<P>,
-    },
-    Discard(Phase<Discard>, Budget, storage::Scratch),
+pub(super) enum Source<P: rules::Policy, K: crate::Role> {
+    Store(decode::Block<P, K>),
+    Discard(decode::Discard, storage::Scratch),
 }
 
-impl<P: rules::Policy> Source<P> {
-    fn decode<'a, A, I>(self, parts: I) -> Result<Self, decode::Failure<lower::Error>>
-    where
-        A: rules::Push,
-        I: IntoIterator<Item = &'a [u8]>,
-    {
-        match self {
-            Self::Store {
-                block,
-                mut budget,
-                mut sink,
-            } => match block.feed_all(&mut budget, parts, sink.hpack::<A>()) {
-                Ok((block, _)) => Ok(Self::Store {
-                    block,
-                    budget,
-                    sink,
-                }),
-                Err((_, cause)) => {
-                    drop(sink.recycle());
-                    Err(cause)
-                }
-            },
-            Self::Discard(block, mut budget, scratch) => {
-                match block.feed_all(&mut budget, parts, ()) {
-                    Ok((block, ())) => Ok(Self::Discard(block, budget, scratch)),
-                    Err(((), cause)) => {
-                        drop(scratch);
-                        Err(cause.into())
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl<P: rules::Policy> Active<P> {
-    pub(super) fn decode<'a, A, I>(
+impl<P: rules::Policy, K: crate::Role> Active<P, K> {
+    pub(super) fn decode<'a, A: rules::Push>(
         self,
-        parts: I,
+        parts: impl IntoIterator<Item = &'a [u8]>,
         wire_len: usize,
-    ) -> Result<Self, decode::Failure<lower::Error>>
-    where
-        A: rules::Push,
-        I: IntoIterator<Item = &'a [u8]>,
-    {
-        let pending = self.pending;
-        let source = self.source.decode::<A, I>(parts)?;
+    ) -> Result<Self, decode::Failure<lower::Error>> {
+        let Self {
+            pending,
+            source,
+            wire_len: _,
+        } = self;
+        let source = match source {
+            Source::Store(block) => Source::Store(block.feed_all::<A>(parts)?),
+            Source::Discard(block, scratch) => {
+                let block = block.feed_all(parts)?;
+                Source::Discard(block, scratch)
+            }
+        };
         Ok(Self {
             pending,
             source,

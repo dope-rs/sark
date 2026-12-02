@@ -21,7 +21,7 @@ fn scatter_matches_wire() {
     for &(body, expected) in chunks::FRAMING {
         let owner = storage::Shared::try_copy(body);
         let owner = owner.expect("test chunk allocation succeeds");
-        let body = Chunk::try_new(resident::Shared::from(owner));
+        let body = Chunk::try_new(storage::Shared::<resident::State<'_>>::from(owner));
         let body = body.expect("chunk fixture must be non-empty");
         let frame = Frame::chunk(body);
         assert_eq!(frame.len(), expected.len());
@@ -40,7 +40,7 @@ fn scatter_matches_wire() {
 fn offsets_match_suffix() {
     let owner = storage::Shared::try_copy(b"123456789abcdef0");
     let owner = owner.expect("test chunk allocation succeeds");
-    let body = Chunk::try_new(resident::Shared::from(owner));
+    let body = Chunk::try_new(storage::Shared::<resident::State<'_>>::from(owner));
     let body = body.expect("chunk fixture must be non-empty");
     let frame = Frame::chunk(body);
     let expected = b"10\r\n123456789abcdef0\r\n";
@@ -63,8 +63,8 @@ fn offsets_match_suffix() {
 #[test]
 fn frames_retain_owners_without_allocation() {
     let owner = storage::Shared::try_copy(b"same body through every retry").expect("chunk owner");
-    let pointer = owner.as_slice().as_ptr();
-    let chunk = Chunk::try_new(resident::Shared::from(owner)).expect("non-empty chunk");
+    let pointer = owner.as_ref().as_ptr();
+    let chunk = Chunk::try_new(storage::Shared::<resident::State<'_>>::from(owner)).expect("non-empty chunk");
     let ((body, end), allocations) = Tracker::count(|| {
         (Frame::chunk(chunk), Frame::terminator())
     });

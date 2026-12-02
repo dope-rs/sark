@@ -1,11 +1,12 @@
+use o3::buffer::storage::Shared;
 use dope_quic::wire::stream::{Direction, Id, Kind};
 use o3::{
     alloc,
-    buffer::segments::source::ContiguousPool,
+    buffer::{resident, segments, storage::NonEmpty},
     depot::map::{self, flat},
 };
 use sark_core::manifold::stream::Boundary;
-use sark_http::{field::metadata::section::rules, payload::response::Method};
+use sark_http::payload::response::Method;
 
 use crate::{
     conn::{
@@ -57,7 +58,8 @@ pub(in crate::conn) struct Entry<'d> {
     state: State,
 }
 
-const _: () = assert!(size_of::<Entry<'static>>() == size_of::<Recv<'static>>() + 5 * size_of::<usize>());
+const _: () =
+    assert!(size_of::<Entry<'static>>() == size_of::<Recv<'static>>() + 5 * size_of::<usize>());
 
 /// A receive identity whose originating request becomes visible with its output.
 pub(in crate::conn) enum Outgoing<'a, 'd> {
@@ -156,7 +158,7 @@ impl<'d> Table<'d> {
 
     pub(in crate::conn::io::ingress) fn receive(
         &mut self,
-        pool: &ContiguousPool<'d>,
+        pool: &segments::raw::Header<NonEmpty<Shared<resident::State<'d>>>>,
         id: Id,
         supplied: Option<event::Token>,
     ) -> Result<&mut Recv<'d>, conn::Error> {
@@ -170,12 +172,12 @@ impl<'d> Table<'d> {
         let active = self.entries.len();
         let limit = self.limit.capacity().get();
         match self.entries.try_entry(id.number(), |entry| entry.id == id) {
-            Some(flat::Entry::Occupied(slot)) => {
+            Some(map::Entry::Occupied(slot)) => {
                 let recv = &mut slot.into_mut().recv;
                 recv.verify(supplied)?;
                 Ok(recv)
             }
-            Some(flat::Entry::Vacant(slot)) => {
+            Some(map::Entry::Vacant(slot)) => {
                 if matches!(dir, Direction::Bidi) && active >= limit {
                     return Err(conn::Error::StreamCapacity {
                         stream_id: id.get(),
@@ -223,7 +225,7 @@ impl<'d> Table<'d> {
 
     pub(in crate::conn) fn outgoing(
         &mut self,
-        pool: &ContiguousPool<'d>,
+        pool: &segments::raw::Header<NonEmpty<Shared<resident::State<'d>>>>,
         target: stream::Target,
         method: Option<Method>,
     ) -> Result<Option<Outgoing<'_, 'd>>, conn::Error> {
@@ -245,7 +247,7 @@ impl<'d> Table<'d> {
         let active = self.entries.len();
         let limit = self.limit.capacity().get();
         match self.entries.try_entry(id.number(), |entry| entry.id == id) {
-            Some(flat::Entry::Occupied(entry)) => {
+            Some(map::Entry::Occupied(entry)) => {
                 let entry = entry.into_mut();
                 entry.recv.verify(Some(token))?;
                 let State::Request(state) = &mut entry.state else {
@@ -256,12 +258,12 @@ impl<'d> Table<'d> {
                 if state.method.is_some() {
                     return Err(conn::Error::Malformed {
                         stream_id: id.get(),
-                        kind: rules::Kind::Request,
+                        kind: conn::Kind::Request,
                     });
                 }
                 Ok(Some(Outgoing::Existing { state, method }))
             }
-            Some(flat::Entry::Vacant(slot)) if active < limit => {
+            Some(map::Entry::Vacant(slot)) if active < limit => {
                 let entry = Entry {
                     id,
                     recv: Recv::try_new(pool, token)?,
@@ -269,7 +271,7 @@ impl<'d> Table<'d> {
                 };
                 Ok(Some(Outgoing::New { slot, entry }))
             }
-            Some(flat::Entry::Vacant(_)) | None => Err(conn::Error::StreamCapacity {
+            Some(map::Entry::Vacant(_)) | None => Err(conn::Error::StreamCapacity {
                 stream_id: id.get(),
                 active,
                 capacity: limit,
@@ -291,8 +293,8 @@ impl<'d> Table<'d> {
         }
         let active = self.entries.len();
         let slot = match self.entries.try_entry(id.number(), |entry| entry.id == id) {
-            Some(flat::Entry::Occupied(slot)) => slot,
-            Some(flat::Entry::Vacant(_)) | None => return None,
+            Some(map::Entry::Occupied(slot)) => slot,
+            Some(map::Entry::Vacant(_)) | None => return None,
         };
         if matches!(slot.get().state, State::Uni) {
             return Some(Uni::Unclassified(Unclassified {
@@ -435,7 +437,7 @@ impl<'d> Table<'d> {
         waiters: &mut wait::Table,
         retain: bool,
     ) -> Result<Option<(event::Token, usize)>, conn::Error> {
-        let Some(flat::Entry::Occupied(mut slot)) =
+        let Some(map::Entry::Occupied(mut slot)) =
             self.entries.try_entry(id.number(), |entry| entry.id == id)
         else {
             return Ok(None);

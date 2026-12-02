@@ -2,10 +2,7 @@ use std::mem;
 
 use o3::buffer::write::consume;
 use sark_http::{
-    h1::head::{
-        line,
-        request::Coding,
-    },
+    h1::head::{line, request::Coding},
     payload::response::Method,
 };
 
@@ -16,7 +13,6 @@ pub mod framing;
 mod head;
 
 pub use head::{Count, Writer};
-pub(in crate::wire) use head::Head;
 
 /// Request semantics and persistence retained until the corresponding response is emitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

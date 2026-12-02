@@ -25,7 +25,7 @@ pub(in crate::conn) trait Stage<'d>: Sized {
 impl<'d> Entry<'d> {
     pub(in crate::conn) fn single(
         class: budget::WriteClass,
-        prefix: output::WritePrefix,
+        prefix: crate::frame::Prefix,
         boundary: Boundary,
     ) -> Self {
         Self {
@@ -41,7 +41,7 @@ impl<'d> Entry<'d> {
 
     pub(in crate::conn) fn frame(
         class: budget::WriteClass,
-        prefix: output::WritePrefix,
+        prefix: crate::frame::Prefix,
         payload: Vec<u8>,
         boundary: Boundary,
     ) -> Self {

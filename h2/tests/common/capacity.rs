@@ -1,11 +1,11 @@
-use std::num::NonZero;
+use std::{num::NonZero, ops::ControlFlow};
 
 use o3::alloc;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole, ServerRole,
     conn::{
-        self, CLIENT_PREFACE, DataOutcome, config,
+        self, CLIENT_PREFACE, config,
         config::{Config, capacity},
         machine::Connection,
     },
@@ -33,7 +33,7 @@ pub fn try_start(client: &mut Connection<ClientRole>) -> Result<Id, conn::Error>
     client.streams().headers().request(POST, Boundary::More)
 }
 
-type Pair = (Connection<ClientRole>, Connection<ServerRole>, Id);
+type Pair = (Connection<'static, ClientRole>, Connection<'static, ServerRole>, Id);
 
 pub struct Upload {
     config: Config,
@@ -210,7 +210,7 @@ pub fn try_wire() -> Result<(Vec<u8>, usize), Error> {
         .streams()
         .try_send(stream, b"retained-payload", Boundary::End)
         .map_err(Error::Connection)?;
-    if !matches!(sent, DataOutcome::Sent(written) if written.get() == b"retained-payload".len()) {
+    if !matches!(sent, ControlFlow::Continue(written) if written == b"retained-payload".len()) {
         return Err(Error::Data(sent));
     }
     let wire = client.output().first().to_vec();

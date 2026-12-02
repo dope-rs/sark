@@ -5,10 +5,7 @@ use sark_http::{field, payload::response::Method};
 
 use crate::{
     conn,
-    conn::{
-        io::write::{Entry, budget},
-        output,
-    },
+    conn::io::write::{Entry, budget},
     frame,
     qpack::encoder,
     stream,
@@ -63,7 +60,7 @@ impl<'q, 'd> Section<'q, 'd> {
             }
         };
         let lines = section.into_lines();
-        let entry = if let output::WritePrefix::Inline(bytes) = &mut prefix
+        let entry = if let frame::Prefix::Inline(bytes) = &mut prefix
             && bytes.write_slice(&lines).is_ok()
         {
             qpack.recycle(lines);
@@ -84,35 +81,71 @@ impl<'q, 'd> Section<'q, 'd> {
         section: &crate::qpack::Section,
         kind: varint::VarInt,
         lead: Option<varint::VarInt>,
-    ) -> Result<output::WritePrefix, conn::Error> {
+    ) -> Result<frame::Prefix, conn::Error> {
         let lead_len = match lead {
             Some(value) => usize::from(value.encoded_len()),
             None => 0,
         };
         let fields = section.encoded_len();
-        let len = lead_len.checked_add(fields).ok_or(conn::Error::SectionLength {
-            leading: lead_len, fields,
-        })?;
+        let len = lead_len
+            .checked_add(fields)
+            .ok_or(conn::Error::SectionLength {
+                leading: lead_len,
+                fields,
+            })?;
         let fields = fields - section.lines().len();
-        let head_len = lead_len.checked_add(fields).ok_or(conn::Error::SectionPrefix {
-            leading: lead_len, fields,
-        })?;
+        let head_len = lead_len
+            .checked_add(fields)
+            .ok_or(conn::Error::SectionPrefix {
+                leading: lead_len,
+                fields,
+            })?;
         let header = frame::Header::for_payload(kind, len).map_err(conn::Error::Parse)?;
-        let cap = header.header_len.checked_add(head_len).ok_or(conn::Error::PrefixOverflow {
-            len: header.header_len, additional: head_len,
-        })?;
-        let mut prefix = output::WritePrefix::new(cap);
-        let mut writer = prefix.writer(cap)?;
-        writer.extend([header.kind.pack().as_ref(), header.length.pack().as_ref()]);
-        if let Some(value) = lead {
-            writer.extend([value.pack().as_ref()]);
+        let cap = header
+            .header_len
+            .checked_add(head_len)
+            .ok_or(conn::Error::PrefixOverflow {
+                len: header.header_len,
+                additional: head_len,
+            })?;
+        let mut prefix = frame::Prefix::new(cap);
+        match &mut prefix {
+            frame::Prefix::Inline(bytes) => {
+                let mut output = bytes.fit(cap);
+                let mut writer = o3::buffer::write::raw::Slice::new(output.as_mut());
+                Self::write_prefix(section, &header, lead, &mut writer)
+                    .map_err(|error| conn::Error::prefix_write(cap, error))?;
+                writer.try_complete().map_err(conn::Error::prefix_length)?;
+                output.commit();
+            }
+            frame::Prefix::Owned(bytes) => {
+                let mut writer = o3::buffer::write::Reserved::try_exact(bytes, cap)
+                    .map_err(|error| conn::Error::Prefix {
+                        required: cap,
+                        error,
+                    })?
+                    .into_staged();
+                Self::write_prefix(section, &header, lead, &mut writer)
+                    .map_err(|error| conn::Error::prefix_write(cap, error))?;
+                writer
+                    .try_complete()
+                    .map_err(conn::Error::prefix_length)?
+                    .commit();
+            }
         }
-        match section.try_prefix(&mut writer) {
-            Ok(()) => {}
-            Err(never) => match never {},
-        }
-        writer.finish()?;
         Ok(prefix)
     }
 
+    fn write_prefix<W: Sink>(
+        section: &crate::qpack::Section,
+        header: &frame::Header,
+        lead: Option<varint::VarInt>,
+        output: &mut W,
+    ) -> Result<(), W::Error> {
+        header.encode(output)?;
+        if let Some(value) = lead {
+            output.write_slice(value.pack().as_ref())?;
+        }
+        section.try_prefix(output)
+    }
 }

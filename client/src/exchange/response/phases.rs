@@ -1,9 +1,9 @@
-use std::{num::NonZero, ops::ControlFlow, pin, task};
+use std::{num::NonZero, task};
 
-use dope_fiber::{abi, context};
-use o3::buffer::segments;
-use o3::mem::slot;
-use crate::{Failure, Safety, protocol::response, reply, reply::assembly};
+use crate::{Failure, Safety, protocol::response, reply};
+use dope::core::executor::task::{Context, Continue, Fiber, PollCall};
+use o3::buffer::{resident, segments, storage};
+use o3::mem;
 
 pub(crate) trait Events<'d>: Unpin {
     type Error;
@@ -12,17 +12,17 @@ pub(crate) trait Events<'d>: Unpin {
 
     fn poll_next(
         &mut self,
-        context: pin::Pin<&mut context::Context<'_, 'd>>,
+        context: &mut Context<'_, 'd>,
     ) -> task::Poll<Option<Result<response::Event<'d>, Failure<Self::Error>>>>;
 }
 
 impl<'app, 'd, S> Head<'app, 'd, S> {
     pub(crate) fn new(
         stream: S,
-        pool: &'app segments::source::ContiguousPool<'d>,
+        pool: &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
     ) -> Self {
         Self {
-            state: Some((stream, assembly::Assembly::new(pool))),
+            state: mem::raw::Storage::filled((stream, pool), ()),
         }
     }
 }
@@ -30,52 +30,46 @@ impl<'app, 'd, S> Head<'app, 'd, S> {
 /// Reads until the response head is complete.
 #[must_use = "a response head is not read unless this fiber is polled"]
 pub(crate) struct Head<'app, 'd, S> {
-    state: Option<(S, assembly::Assembly<'app, 'd>)>,
+    state: mem::raw::Storage<(S, &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>)>,
 }
 
-impl<'app, 'd, S: Events<'d>> abi::Fiber<'d> for Head<'app, 'd, S> {
-    type Output = Result<(S, assembly::Body<'app, 'd>), Failure<S::Error>>;
+impl<'app, 'd, S: Events<'d>> Fiber<'d> for Head<'app, 'd, S> {
+    type Output = Result<(S, reply::Scoped<'app, 'd>), Failure<S::Error>>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, mut context) = call.into_parts();
-        let this = this.get_mut();
-        let Some((mut stream, mut assembly)) = this.state.take() else {
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+        let (this, context) = call.into_parts();
+        let Some(mut state) = this.get_mut().state.occupied() else {
             return task::Poll::Pending;
         };
-        loop {
-            match stream.poll_next(context.as_mut()) {
-                task::Poll::Pending => {
-                    this.state = Some((stream, assembly));
-                    return task::Poll::Pending;
-                }
-                task::Poll::Ready(Some(Ok(event))) => {
-                    assembly = match assembly.accept(event) {
-                        Ok(ControlFlow::Break(body)) => {
-                            return task::Poll::Ready(Ok((stream, body)));
+        let failure = loop {
+            let (stream, pool) = state.get_mut();
+            match task::ready!(stream.poll_next(context)) {
+                Some(Ok(event)) => {
+                    match reply::Scoped::try_head(pool, event) {
+                        Ok(Some(response)) => {
+                            let ((stream, _), _) = state.take();
+                            return task::Poll::Ready(Ok((stream, response)));
                         }
-                        Ok(ControlFlow::Continue(assembly)) => assembly,
+                        Ok(None) => {}
                         Err(error) => {
-                            return task::Poll::Ready(Err(Failure::new(
-                                error.generalize(),
-                                Safety::PossiblyCommitted,
-                            )));
+                            break Failure::new(error.generalize(), Safety::PossiblyCommitted);
                         }
-                    };
-                    if let context::Continue::Exhausted = context.as_ref().try_continue() {
-                        this.state = Some((stream, assembly));
+                    }
+                    if let Continue::Exhausted = context.try_continue() {
                         return task::Poll::Pending;
                     }
                 }
-                task::Poll::Ready(Some(Err(error))) => return task::Poll::Ready(Err(error)),
-                task::Poll::Ready(None) => {
-                    let cause = assembly.missing();
-                    return task::Poll::Ready(Err(Failure::new(
-                        cause.generalize(),
+                Some(Err(error)) => break error,
+                None => {
+                    break Failure::new(
+                        reply::Scoped::missing_head().generalize(),
                         Safety::PossiblyCommitted,
-                    )));
+                    );
                 }
             }
-        }
+        };
+        state.clear();
+        task::Poll::Ready(Err(failure))
     }
 }
 
@@ -83,39 +77,39 @@ impl<'app, 'd, S: Events<'d>> abi::Fiber<'d> for Head<'app, 'd, S> {
 #[must_use = "a response body is not read unless this fiber is polled"]
 pub(crate) struct Body<'app, 'd, S> {
     stream: S,
-    assembly: slot::Storage<assembly::Body<'app, 'd>>,
+    assembly: mem::raw::Storage<reply::Scoped<'app, 'd>>,
 }
 
 impl<'app, 'd, S> Body<'app, 'd, S> {
-    pub(crate) fn new(stream: S, assembly: assembly::Body<'app, 'd>) -> Self {
+    pub(crate) fn new(stream: S, assembly: reply::Scoped<'app, 'd>) -> Self {
         Self {
             stream,
-            assembly: slot::Storage::filled(assembly, ()),
+            assembly: mem::raw::Storage::filled(assembly, ()),
         }
     }
 }
 
-impl<'app, 'd, S: Events<'d>> abi::Fiber<'d> for Body<'app, 'd, S> {
+impl<'app, 'd, S: Events<'d>> Fiber<'d> for Body<'app, 'd, S> {
     type Output = Result<reply::Scoped<'app, 'd>, Failure<S::Error>>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, mut context) = call.into_parts();
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+        let (this, context) = call.into_parts();
         let this = this.get_mut();
         let Some(mut assembly) = this.assembly.occupied() else {
             return task::Poll::Pending;
         };
         let failure = loop {
-            match task::ready!(this.stream.poll_next(context.as_mut())) {
+            match task::ready!(this.stream.poll_next(context)) {
                 Some(Ok(event)) => {
                     if let Err(error) = assembly.get_mut().accept(event) {
                         break Failure::new(error.generalize(), Safety::PossiblyCommitted);
                     }
-                    if let context::Continue::Exhausted = context.as_ref().try_continue() {
+                    if let Continue::Exhausted = context.try_continue() {
                         return task::Poll::Pending;
                     }
                 }
                 Some(Err(error)) => break error,
-                None => return task::Poll::Ready(Ok(assembly.take().0.finish())),
+                None => return task::Poll::Ready(Ok(assembly.take().0)),
             }
         };
         assembly.clear();

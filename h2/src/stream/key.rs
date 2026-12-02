@@ -9,7 +9,7 @@ use crate::stream::{Id, Nonzero};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
     pub(in crate::stream) id: Nonzero,
-    pub(in crate::stream) slot: bounded::U32<0, { u32::MAX - 1 }>,
+    pub(in crate::stream) slot: bounded::raw::U32<0, { u32::MAX - 1 }>,
 }
 
 impl Key {
@@ -29,7 +29,7 @@ impl Key {
     pub(crate) const fn from_parts(id: Nonzero, index: links::Index) -> Self {
         Self {
             id,
-            slot: bounded::U32::from_one(index.position()),
+            slot: bounded::raw::U32::from_one(index.position()),
         }
     }
 

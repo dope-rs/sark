@@ -3,25 +3,23 @@ use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection, Error,
-        event::{Event, Role},
+        event::Event,
         io::{Receive, Step},
         options::{Config, Ingress},
     },
     qpack::stream,
 };
+use sark_http::field::metadata::block;
 
 #[test]
 fn fragmented_cancel() {
-    let mut conn = Connection::with_config(
-        Role::Server,
-        Config {
-            ingress: Ingress {
-                event_capacity: 1,
-                ..Ingress::default()
-            },
-            ..Config::default()
+    let mut conn = Connection::<_, _, block::Plan>::with_config(Config {
+        ingress: Ingress {
+            event_capacity: 1,
+            ..Ingress::default()
         },
-    )
+        ..Config::default()
+    })
     .expect("connection");
     let id = Id::new(2).expect("decoder stream");
     Receive::new(&mut conn)
@@ -47,9 +45,13 @@ fn fragmented_cancel() {
 
 #[test]
 fn cancellation_rejects_non_stream_id() {
-    let mut conn = Connection::with_role(Role::Server).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     let mut wire = vec![3];
-    assert!(stream::Instruction::StreamCancellation { stream_id: 1 << 62 }.try_encode(&mut wire).is_ok());
+    assert!(
+        stream::Instruction::StreamCancellation { stream_id: 1 << 62 }
+            .try_encode(&mut wire)
+            .is_ok()
+    );
     assert_eq!(
         Receive::new(&mut conn).owned(Id::new(2).expect("decoder"), wire, Boundary::More),
         Err(Error::QpackDecoderStream(stream::Error::StreamId(

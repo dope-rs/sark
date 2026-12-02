@@ -1,5 +1,6 @@
 use sark_h3::{conn::io::Send, frame::ErrorCode};
 use sark_http::field::literal;
+use sark_http::field::metadata::block;
 
 use crate::common::{
     conn::{build::Fields as _, next_event},
@@ -40,7 +41,7 @@ fn promise_requires_request() {
         .expect("push id")
         .try_stream(&promise)
         .expect("push wire");
-    let mut conn = Connection::with_push::<Authority>(Role::Client)
+    let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
         .expect("client push authority configuration must be valid");
     conn.allow_push(Role::Client, 17).expect("push grant");
     Send::new(&mut conn)
@@ -57,7 +58,7 @@ fn promise_requires_request() {
         }) if message.stream_id() == Id::ZERO.into())
     );
 
-    let mut conn = Connection::with_push::<Authority>(Role::Client)
+    let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
         .expect("client push authority configuration must be valid");
     conn.allow_push(Role::Client, 17).expect("push grant");
     Send::new(&mut conn)
@@ -101,7 +102,7 @@ fn final_promise_owns_fin() {
             .try_promise(&Authority.try_request().expect("message fixture"))
             .expect("push fixture"),
     );
-    let mut conn = Connection::with_push::<Authority>(Role::Client)
+    let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
         .expect("client push authority configuration must be valid");
     conn.allow_push(Role::Client, 17).expect("push grant");
     Send::new(&mut conn)
@@ -143,7 +144,8 @@ fn reset_preserves_admitted_promise() {
         .try_promise(&Authority.try_request().expect("promised request"))
         .expect("promise frame");
     for boundary in [Boundary::More, Boundary::End] {
-        let mut conn = Connection::with_push::<Authority>(Role::Client).expect("connection");
+        let mut conn =
+            Connection::<_, _, block::Response>::with_push::<Authority>().expect("connection");
         conn.allow_push(Role::Client, push.get())
             .expect("push grant");
         Send::new(&mut conn)
@@ -188,8 +190,8 @@ fn reset_preserves_admitted_promise() {
 
 #[test]
 fn missing_policy_cancels() {
-    let mut conn =
-        Connection::with_role(Role::Client).expect("default H3 client configuration must be valid");
+    let mut conn = Connection::<_, _, block::Response>::new()
+        .expect("default H3 client configuration must be valid");
     conn.control()
         .open(Id::new(2).expect("stream id"))
         .expect("client control stream id must be valid");
@@ -246,7 +248,7 @@ fn invalid_origin_cancels() {
         if let Some(host) = host {
             fields.push(entry(b":authority", host).expect("field fixture"));
         }
-        let mut conn = Connection::with_push::<Authority>(Role::Client)
+        let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
             .expect("client push authority configuration must be valid");
         conn.control()
             .open(Id::new(2).expect("stream id"))
@@ -315,7 +317,7 @@ fn unsafe_promise_cancels() {
             .expect("push id")
             .try_promise(&fields.try_block().expect("message fixture"))
             .expect("push fixture");
-        let mut conn = Connection::with_push::<Authority>(Role::Client)
+        let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
             .expect("default H3 client configuration must be valid");
         conn.control()
             .open(Id::new(2).expect("stream id"))
@@ -366,8 +368,8 @@ fn settings_lead_control() {
             .try_cancel()
             .expect("push fixture"),
     );
-    let mut conn =
-        Connection::with_role(Role::Server).expect("default H3 server configuration must be valid");
+    let mut conn = Connection::<_, _, block::Plan>::new()
+        .expect("default H3 server configuration must be valid");
 
     assert!(
         Receive::new(&mut conn).owned(Id::new(2).expect("stream id"), wire, Boundary::More)
@@ -386,8 +388,8 @@ fn settings_are_unique() {
     STREAM_TYPE_CONTROL.encode(&mut wire).expect("varint");
     Payload::encode(TYPE_SETTINGS, &[], &mut wire).expect("first settings frame must encode");
     Payload::encode(TYPE_SETTINGS, &[], &mut wire).expect("second settings frame must encode");
-    let mut conn =
-        Connection::with_role(Role::Server).expect("default H3 server configuration must be valid");
+    let mut conn = Connection::<_, _, block::Plan>::new()
+        .expect("default H3 server configuration must be valid");
 
     Receive::new(&mut conn)
         .owned(Id::new(2).expect("stream id"), wire, Boundary::More)
@@ -408,8 +410,8 @@ fn settings_are_unique() {
 
 #[test]
 fn cancellation_ids() {
-    let mut conn =
-        Connection::with_role(Role::Client).expect("default H3 client configuration must be valid");
+    let mut conn = Connection::<_, _, block::Response>::new()
+        .expect("default H3 client configuration must be valid");
     conn.allow_push(Role::Client, 17).expect("push grant");
     Receive::new(&mut conn)
         .owned(
@@ -430,8 +432,8 @@ fn cancellation_ids() {
         Ok(Some(Event::CancelPush { push_id: 17 }))
     ));
 
-    let mut conn =
-        Connection::with_role(Role::Server).expect("default H3 server configuration must be valid");
+    let mut conn = Connection::<_, _, block::Plan>::new()
+        .expect("default H3 server configuration must be valid");
     conn.allow_push(Role::Server, 17).expect("push grant");
     conn.promise(17).expect("push promise");
     Receive::new(&mut conn)

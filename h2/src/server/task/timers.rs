@@ -1,4 +1,5 @@
 //! Static deadline policies and connection-local timer state.
+use o3::buffer::storage::Shared;
 use core::{convert::Infallible, mem};
 
 use dope::core::driver::schedule::clock;
@@ -98,7 +99,7 @@ pub struct Controller<'d> {
 impl<'d> Controller<'d> {
     pub(in crate::server) fn observe_head<F>(
         &mut self,
-        conn: &machine::Connection<'d, crate::ServerRole, F, resident::Shared<'d>>,
+        conn: &machine::Connection<'d, crate::ServerRole, F, Shared<resident::State<'d>>>,
         now: clock::Moment<'d>,
     ) -> Result<Change, deadline::Error<stream::Key>>
     where

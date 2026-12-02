@@ -3,9 +3,9 @@
 use dope::core::driver::schedule::clock::Check;
 use std::num::NonZero;
 
-use dope::core::driver::route::{Identity, KeyTag};
-use dope_fiber::{abi, task::time::budget};
 use crate::{Request, reply};
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::core::executor::task::{Fiber, time::budget};
 use sark_http::method::Method;
 
 /// Exact application failure or cooperative deadline expiration.
@@ -43,9 +43,13 @@ pub trait Process<'app, 'd: 'app, ID: Identity = KeyTag<0>>: Request<'app, 'd, I
         headers: &'r [(&'r str, &'r str)],
         body: &'r [u8],
         process: F,
-    ) -> impl abi::Fiber<'d, Output = Result<Result<T, E>, Self::Error>> + 'r
+    ) -> impl Fiber<'d, Output = Result<Result<T, E>, Self::Error>> + 'r
     where
-        F: FnOnce(reply::Scoped<'app, 'd>, Check<'d, budget::Elapsed>, NonZero<u8>) -> Result<T, Error<E>>
+        F: FnOnce(
+                reply::Scoped<'app, 'd>,
+                Check<'d, budget::Elapsed>,
+                NonZero<u8>,
+            ) -> Result<T, Error<E>>
             + 'r,
         T: 'r,
         E: 'r,
@@ -64,10 +68,14 @@ pub trait Process<'app, 'd: 'app, ID: Identity = KeyTag<0>>: Request<'app, 'd, I
         body: &'r [u8],
         observe: O,
         process: F,
-    ) -> impl abi::Fiber<'d, Output = Result<Result<T, E>, Self::Error>> + 'r
+    ) -> impl Fiber<'d, Output = Result<Result<T, E>, Self::Error>> + 'r
     where
         O: FnMut(&Self::Error) + 'r,
-        F: FnOnce(reply::Scoped<'app, 'd>, Check<'d, budget::Elapsed>, NonZero<u8>) -> Result<T, Error<E>>
+        F: FnOnce(
+                reply::Scoped<'app, 'd>,
+                Check<'d, budget::Elapsed>,
+                NonZero<u8>,
+            ) -> Result<T, Error<E>>
             + 'r,
         T: 'r,
         E: 'r;

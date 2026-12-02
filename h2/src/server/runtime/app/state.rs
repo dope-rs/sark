@@ -1,6 +1,6 @@
-use crate::server::app::{self, Capacity, Spec};
-use dope::{core::driver::route::Identity, manifold::network::listener::conn::Id};
 use super::Http;
+use crate::server::app::{self, Capacity, Spec};
+use dope::core::driver::route::Identity;
 
 use sark_core::manifold::schedule;
 use sark_http::payload::compress::dynamic::hash;
@@ -9,22 +9,22 @@ use crate::{
     conn::{config, event, ingress::PrefacePhase, machine},
     server::runtime::{
         self, Connection,
-        output::{self, flush::End},
+        output::{self, End},
     },
 };
 
-pub struct State<'d, ID: Identity, A, H: Http<'d, ID> = ()>
+pub struct State<'d, ID: Identity, A, H: Http<'d, ID> = (), G = ()>
 where
-    A: app::Application<'d, H::Evidence, Id<'d, ID>>,
+    A: Spec<'d, G>,
 {
-    pub(in crate::server) carrier: Connection<'d, A, H::Evidence>,
+    pub(in crate::server) carrier: Connection<'d, A, H::Evidence, G>,
     pub(in crate::server) http: H::State,
-    pub(in crate::server) app: <A as app::Application<'d, H::Evidence, Id<'d, ID>>>::State,
+    pub(in crate::server) app: <A as Spec<'d, G>>::State,
 }
 
-impl<'d, ID: Identity, A> State<'d, ID, A>
+impl<'d, ID: Identity, A, G> State<'d, ID, A, (), G>
 where
-    A: app::Application<'d, crate::conn::event::Ignore, Id<'d, ID>>,
+    A: app::Spec<'d, G>,
 {
     pub(super) fn try_new(
         app: &A,
@@ -32,8 +32,9 @@ where
         seed: hash::Seed,
         preface: PrefacePhase,
     ) -> Result<Self, runtime::Build<A::Build>> {
-        let carrier = Connection::<'d, A>::from_runtime_seed(machine, seed, preface)
-            .map_err(runtime::Build::Connection)?;
+        let carrier =
+            Connection::<'d, A, event::Ignore, G>::from_runtime_seed(machine, seed, preface)
+                .map_err(runtime::Build::Connection)?;
         let capacity = Capacity::new(machine.stream_count(), machine.data_events().raw());
         let app = app.state(capacity).map_err(runtime::Build::App)?;
         Ok(Self {
@@ -58,14 +59,14 @@ where
     }
 }
 
-impl<'d, ID: Identity, A> output::State<'d> for State<'d, ID, A>
+impl<'d, ID: Identity, A, G> output::State<'d> for State<'d, ID, A, (), G>
 where
-    A: app::Application<'d, crate::conn::event::Ignore, Id<'d, ID>>,
+    A: app::Spec<'d, G>,
 {
-    type Fields = <A as Spec<'d>>::Fields;
+    type Fields = <A as Spec<'d, G>>::Fields;
     type Evidence = event::Ignore;
 
-    fn protocol(&mut self) -> &mut Connection<'d, A> {
+    fn protocol(&mut self) -> &mut Connection<'d, A, event::Ignore, G> {
         &mut self.carrier
     }
 

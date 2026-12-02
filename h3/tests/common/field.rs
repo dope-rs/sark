@@ -10,13 +10,13 @@ pub struct Switching<S> {
 }
 
 impl<S: field::Source> field::Source for Switching<S> {
-    fn emit<'field>(&'field self, sink: &mut impl field::Sink<'field>) {
+    fn emit<'field, Out: field::Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
         let calls = self.calls.get();
         self.calls.set(calls.saturating_add(1));
         if calls == 0 {
-            self.first.emit(sink);
+            self.first.emit(sink)
         } else {
-            self.next.emit(sink);
+            self.next.emit(sink)
         }
     }
 }

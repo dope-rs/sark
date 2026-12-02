@@ -1,10 +1,9 @@
 use common::{
     hpack::Fields,
     protocol::{
-        self,
-        Session,
-        rules::{INVALID_RESPONSES, Settings, Wire},
-        session::Frame,
+        self, Session,
+        rules::Settings,
+        session::{Frame, Wire},
     },
 };
 use sark_h2::conn::event::Event;
@@ -32,7 +31,7 @@ fn accepts_status() {
         .ingest(&frame)
         .expect("response HEADERS frame fits ingress");
     let ev = conn.ingress().poll_event().expect("Headers event");
-    assert!(matches!(ev, Event::Headers { .. }));
+    assert!(matches!(ev, Event::Head { .. }));
     assert!(
         Wire::new(conn.output().first())
             .try_reset()
@@ -73,8 +72,15 @@ fn rejects_header_limit() {
 }
 
 #[test]
-fn rejects_invalid_response_fields() {
-    for &fields in INVALID_RESPONSES {
+fn rejects_missing_status() {
+    for fields in [
+        [Entry::new(b"content-type", b"text/plain")].as_slice(),
+        [
+            Entry::new(b":status", b"200"),
+            Entry::new(b"te", b"trailers"),
+        ]
+        .as_slice(),
+    ] {
         let mut conn = protocol::try_connection::<ClientRole>().expect("protocol fixture");
         let id = Session::new(&mut conn)
             .try_open()

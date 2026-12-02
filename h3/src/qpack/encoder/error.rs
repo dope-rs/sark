@@ -1,12 +1,12 @@
 use core::mem;
 
-use o3::alloc;
+use o3::{alloc, buffer::write::consume};
 use sark_http::{
     field::metadata::huffman::source,
     payload::compress::dynamic::table::delta::{self, buffer},
 };
 
-use crate::{frame, qpack::dynamics};
+use crate::qpack::dynamics;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -64,19 +64,21 @@ impl From<buffer::Error> for Error {
     }
 }
 
-impl From<frame::WriteError> for Error {
-    fn from(error: frame::WriteError) -> Self {
-        match error {
-            frame::WriteError::Write {
-                expected,
-                written,
-                additional: added,
-            } => Self::WireWrite {
-                expected,
-                written,
-                additional: added,
-            },
-            frame::WriteError::Length { expected, actual } => Self::WireLength { expected, actual },
+impl Error {
+    pub(crate) fn wire(expected: usize, error: consume::Error) -> Self {
+        let (additional, room) = error.into_parts();
+        Self::WireWrite {
+            expected,
+            written: expected - room,
+            additional: additional.get(),
+        }
+    }
+
+    pub(crate) fn length(error: consume::Error) -> Self {
+        let (expected, actual) = error.into_parts();
+        Self::WireLength {
+            expected: expected.get(),
+            actual,
         }
     }
 }

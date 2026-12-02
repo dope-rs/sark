@@ -1,3 +1,4 @@
+use crate::{conn::event, flow, frame, stream};
 use dope::core::io::transfer;
 use o3::{
     alloc,
@@ -6,11 +7,10 @@ use o3::{
         array::Index,
         queue::{
             group,
-            group::{capacity, vacant},
+            group::capacity,
         },
     },
 };
-use crate::{conn::event, flow, frame, stream};
 
 /// gRPC's fixed message prefix is the only copied prefix on the retained DATA
 /// path. Keeping this exact avoids inflating every staged record.
@@ -30,88 +30,45 @@ pub(crate) enum Inline {
     Five([u8; INLINE_PREFIX]),
 }
 
+#[repr(u8)]
 pub(in crate::conn) enum Shared<'d> {
-    Data(Data<segments::Source<'d>>),
-    Wire(Wire<segments::Source<'d>>),
+    Prefix(Data) = 0,
+    Data {
+        data: Data,
+        body: segments::raw::Data<'d, (), core::convert::Infallible>,
+    } = 1,
+    Wire {
+        stream: stream::Key,
+        mark: Mark,
+        body: segments::raw::Data<'d, (), core::convert::Infallible>,
+    } = 2,
 }
 
-pub(in crate::conn) struct Data<B> {
+#[repr(C)]
+pub(super) struct DataSlot<'d> {
+    pub(super) tag: u8,
+    pub(super) data: Data,
+    pub(super) body: segments::raw::Data<'d, (), core::convert::Infallible>,
+}
+
+#[repr(C)]
+pub(super) struct WireSlot<'d> {
+    pub(super) tag: u8,
+    pub(super) stream: stream::Key,
+    pub(super) mark: Mark,
+    pub(super) body: segments::raw::Data<'d, (), core::convert::Infallible>,
+}
+
+pub(super) enum Kind {
+    Data(Data),
+    Wire { stream: stream::Key, mark: Mark },
+}
+
+pub(in crate::conn) struct Data {
     pub(in crate::conn) credit: flow::Reserved,
     mark: Mark,
     pub(super) header: [u8; frame::HEADER_LEN],
     pub(super) inline: Inline,
-    pub(in crate::conn) body: B,
-}
-
-pub(in crate::conn) struct Wire<C> {
-    pub(super) stream: stream::Key,
-    mark: Mark,
-    pub(super) body: C,
-}
-
-impl<B> Data<B> {
-    pub(super) fn into_parts(self) -> (Data<()>, B) {
-        let Self {
-            credit,
-            mark,
-            header,
-            inline,
-            body,
-        } = self;
-        (
-            Data {
-                credit,
-                mark,
-                header,
-                inline,
-                body: (),
-            },
-            body,
-        )
-    }
-}
-
-impl Data<()> {
-    pub(super) fn with<B>(self, body: B) -> Data<B> {
-        let Self {
-            credit,
-            mark,
-            header,
-            inline,
-            body: (),
-        } = self;
-        Data {
-            credit,
-            mark,
-            header,
-            inline,
-            body,
-        }
-    }
-}
-
-impl<C> Wire<C> {
-    pub(super) fn into_parts(self) -> (Wire<()>, C) {
-        let Self { stream, mark, body } = self;
-        (
-            Wire {
-                stream,
-                mark,
-                body: (),
-            },
-            body,
-        )
-    }
-}
-
-impl Wire<()> {
-    pub(super) fn with<C>(self, body: C) -> Wire<C> {
-        Wire {
-            stream: self.stream,
-            mark: self.mark,
-            body,
-        }
-    }
 }
 
 pub(super) type Vacancy<'a, 'd> = group::Vacancy<'a, Shared<'d>, 1>;
@@ -125,24 +82,24 @@ pub(crate) struct Ledger<'d> {
 
 /// One admitted destination and the byte account of that exact ledger.
 pub(in crate::conn) struct Entry<'a, 'd> {
-    slot: vacant::Entry<'a, Shared<'d>, 1>,
+    slot: group::raw::Entry<'a, Shared<'d>, 1>,
     bytes: &'a mut usize,
     resident: &'a mut usize,
 }
 
 /// The selected native head and its ledger remain borrowed together.
 pub(super) struct Front<'a, 'd> {
-    slot: Option<group::Front<'a, Shared<'d>, 1>>,
-    bytes: &'a mut usize,
-    resident: &'a mut usize,
+    pub(super) slot: Option<group::Front<'a, Shared<'d>, 1>>,
+    pub(super) bytes: &'a mut usize,
+    pub(super) resident: &'a mut usize,
 }
 
 /// The exact charge extracted from a native head, awaiting commit or restore.
 pub(super) struct Taken<'a> {
-    bytes: &'a mut usize,
-    resident: &'a mut usize,
-    charge: usize,
-    retained: usize,
+    pub(super) bytes: &'a mut usize,
+    pub(super) resident: &'a mut usize,
+    pub(super) charge: usize,
+    pub(super) retained: usize,
 }
 
 pub(crate) enum Write<'d> {
@@ -153,12 +110,12 @@ pub(crate) enum Write<'d> {
     Split {
         prefix_len: usize,
         credit: flow::Reserved,
-        body: segments::Source<'d>,
+        body: segments::raw::Data<'d, (), core::convert::Infallible>,
     },
     Owned {
         stream: stream::Key,
         prefix_len: usize,
-        body: segments::Source<'d>,
+        body: segments::raw::Data<'d, (), core::convert::Infallible>,
     },
 }
 
@@ -203,7 +160,7 @@ impl Mark {
 impl<'d> Shared<'d> {
     pub(super) fn head_len(&self) -> transfer::Len {
         match self {
-            Self::Data(data) => match &data.inline {
+            Self::Prefix(data) | Self::Data { data, .. } => match &data.inline {
                 Inline::Empty(_) => transfer::Len::fixed::<{ frame::HEADER_LEN }>(),
                 Inline::One(_) => transfer::Len::fixed::<{ frame::HEADER_LEN + 1 }>(),
                 Inline::Two(_) => transfer::Len::fixed::<{ frame::HEADER_LEN + 2 }>(),
@@ -211,12 +168,12 @@ impl<'d> Shared<'d> {
                 Inline::Four(_) => transfer::Len::fixed::<{ frame::HEADER_LEN + 4 }>(),
                 Inline::Five(_) => transfer::Len::fixed::<{ frame::HEADER_LEN + INLINE_PREFIX }>(),
             },
-            Self::Wire(_) => transfer::Len::ZERO,
+            Self::Wire { .. } => transfer::Len::ZERO,
         }
     }
 
     pub(super) fn body_len(&self) -> usize {
-        self.body().len()
+        self.body().map_or(0, |body| body.len().get())
     }
 
     pub(in crate::conn) fn data_len(&self) -> usize {
@@ -225,43 +182,23 @@ impl<'d> Shared<'d> {
 
     fn resident(&self) -> usize {
         match self {
-            Self::Data(data) => data.body.resident(),
-            Self::Wire(_) => 0,
+            Self::Data { body, .. } => body.resident(),
+            Self::Prefix(_) | Self::Wire { .. } => 0,
         }
     }
 
     pub(super) const fn prefix_len(&self, head: Mark) -> usize {
         match self {
-            Self::Data(data) => data.mark.distance(head),
-            Self::Wire(wire) => wire.mark.distance(head),
+            Self::Prefix(data) | Self::Data { data, .. } => data.mark.distance(head),
+            Self::Wire { mark, .. } => mark.distance(head),
         }
     }
 
-    pub(super) fn body(&self) -> &segments::Source<'d> {
+    pub(super) fn body(&self) -> Option<&segments::raw::Data<'d, (), core::convert::Infallible>> {
         match self {
-            Self::Data(data) => &data.body,
-            Self::Wire(wire) => &wire.body,
+            Self::Prefix(_) => None,
+            Self::Data { body, .. } | Self::Wire { body, .. } => Some(body),
         }
-    }
-
-    pub(in crate::conn) fn data(
-        mark: Mark,
-        header: [u8; frame::HEADER_LEN],
-        inline: Inline,
-        body: segments::Source<'d>,
-        credit: flow::Reserved,
-    ) -> Self {
-        Self::Data(Data {
-            credit,
-            mark,
-            header,
-            inline,
-            body,
-        })
-    }
-
-    pub(super) fn wire(stream: stream::Key, mark: Mark, body: segments::Source<'d>) -> Self {
-        Self::Wire(Wire { stream, mark, body })
     }
 }
 
@@ -306,31 +243,45 @@ impl<'d> Ledger<'d> {
         state: &mut crate::conn::machine::ops::state::State<R>,
         connection: I,
         mode: &mut M,
-    )
-    where
+    ) where
         R: crate::Role,
         I: Copy,
         M: sark_core::life::Mode<I, stream::Key>,
     {
-        self.records.clear(|payload| match payload {
-            Shared::Wire(_) => {}
-            Shared::Data(data) => {
-                let charge = if M::ENABLED {
-                    hold::Charge::from(&data.body)
-                } else {
-                    hold::Charge::default()
-                };
-                drop(data.body);
-                let stream = data.credit.stream();
-                state.cancel_flow(data.credit);
-                sark_core::life::owners::Projection::new(mode).apply(
-                    sark_http::owner::Effect::new(
-                        sark_core::life::exchange::Id::new(connection, stream),
-                        charge,
-                        sark_http::owner::Change::StagingReleased(sark_http::owner::cause::Staging::Closed),
-                    ),
-                );
-            }
+        self.records.clear(|payload| {
+            let mut payload = payload.into_uninit();
+            let pointer = payload.get_mut().as_mut_ptr();
+            let (stream, charge) = unsafe {
+                match &mut *pointer {
+                    Shared::Wire { body, .. } => {
+                        std::ptr::drop_in_place(body);
+                        return;
+                    }
+                    Shared::Prefix(data) => {
+                        let credit = std::ptr::addr_of!(data.credit).read();
+                        let stream = credit.stream();
+                        state.cancel_flow(credit);
+                        (stream, hold::Charge::default())
+                    }
+                    Shared::Data { data, body } => {
+                        let charge = if M::ENABLED {
+                            body.charge()
+                        } else {
+                            hold::Charge::default()
+                        };
+                        std::ptr::drop_in_place(body);
+                        let credit = std::ptr::addr_of!(data.credit).read();
+                        let stream = credit.stream();
+                        state.cancel_flow(credit);
+                        (stream, charge)
+                    }
+                }
+            };
+            sark_core::life::owners::Projection::new(mode).apply(sark_http::owner::Effect::new(
+                sark_core::life::exchange::Id::new(connection, stream),
+                charge,
+                sark_http::owner::Change::StagingReleased(sark_http::owner::cause::Staging::Closed),
+            ));
         });
         self.bytes = 0;
         self.resident = 0;
@@ -344,8 +295,13 @@ impl<'d> Ledger<'d> {
         let bytes = &mut self.bytes;
         let resident = &mut self.resident;
         let mut retired: Option<event::Retirement> = None;
-        self.records
-            .drain_owner(u64::from(id.into_u32()), Index::at::<0>(), |payload| {
+        if let Some(mut drain) = group::drain::Drain::new(
+            &mut self.records,
+            u64::from(id.into_u32()),
+            Index::at::<0>(),
+        ) {
+            while let Some(item) = drain.next_entry() {
+                let payload = item.remove();
                 let charge = payload.data_len();
                 let retained = payload.resident();
                 Taken {
@@ -355,25 +311,57 @@ impl<'d> Ledger<'d> {
                     retained,
                 }
                 .commit();
-                if let Shared::Data(data) = payload {
-                    if E::OBSERVED {
-                        let released = hold::Charge::from(&data.body);
-                        let charge = match &retired {
-                            Some(event::Retirement { charge: total, .. }) => hold::Charge::from_commit(
-                                total.logical_bytes.wrapping_add(released.logical_bytes),
-                                total.resident_bytes.wrapping_add(released.resident_bytes),
-                                total.owners.wrapping_add(released.owners),
-                            ),
-                            None => released,
-                        };
-                        retired = Some(event::Retirement {
-                            stream_id: data.credit.stream(),
-                            charge,
-                        });
+                let mut payload = payload.into_uninit();
+                let pointer = payload.get_mut().as_mut_ptr();
+                unsafe {
+                    match &mut *pointer {
+                        Shared::Wire { body, .. } => {
+                            std::ptr::drop_in_place(body);
+                        }
+                        Shared::Prefix(data) => {
+                            let credit = std::ptr::addr_of!(data.credit).read();
+                            if E::OBSERVED {
+                                let charge = match &retired {
+                                    Some(event::Retirement { charge, .. }) => *charge,
+                                    None => hold::Charge::default(),
+                                };
+                                retired = Some(event::Retirement {
+                                    stream_id: credit.stream(),
+                                    charge,
+                                });
+                            }
+                            state.cancel_flow(credit);
+                        }
+                        Shared::Data { data, body } => {
+                            let credit = std::ptr::addr_of!(data.credit).read();
+                            if E::OBSERVED {
+                                let released = body.charge();
+                                let charge = match &retired {
+                                    Some(event::Retirement { charge: total, .. }) => {
+                                        hold::Charge::from_commit(
+                                            total
+                                                .logical_bytes
+                                                .wrapping_add(released.logical_bytes),
+                                            total
+                                                .resident_bytes
+                                                .wrapping_add(released.resident_bytes),
+                                            total.owners.wrapping_add(released.owners),
+                                        )
+                                    }
+                                    None => released,
+                                };
+                                retired = Some(event::Retirement {
+                                    stream_id: credit.stream(),
+                                    charge,
+                                });
+                            }
+                            state.cancel_flow(credit);
+                            std::ptr::drop_in_place(body);
+                        }
                     }
-                    state.cancel_flow(data.credit);
                 }
-            });
+            }
+        }
         retired.and_then(E::project)
     }
 
@@ -405,18 +393,99 @@ impl<'d> Ledger<'d> {
 }
 
 impl<'d> Entry<'_, 'd> {
-    pub(in crate::conn) fn insert(self, payload: Shared<'d>) {
-        *self.bytes += payload.data_len();
-        *self.resident += payload.resident();
-        self.slot.insert([payload]);
+    /// # Safety
+    /// Publish this vacant DATA field only after it has been initialized.
+    pub(in crate::conn) unsafe fn body(
+        &mut self,
+    ) -> &mut core::mem::MaybeUninit<segments::raw::Data<'d, (), core::convert::Infallible>> {
+        let value = unsafe { self.slot.value_ptr(0) }.cast::<DataSlot<'d>>();
+        unsafe {
+            &mut *core::ptr::addr_of_mut!((*value.as_ptr()).body)
+                .cast::<core::mem::MaybeUninit<segments::raw::Data<'d, (), core::convert::Infallible>>>()
+        }
+    }
+
+    /// # Safety
+    /// Publish this vacant wire field only after it has been initialized.
+    pub(super) unsafe fn wire_body(
+        &mut self,
+    ) -> &mut core::mem::MaybeUninit<segments::raw::Data<'d, (), core::convert::Infallible>> {
+        let value = unsafe { self.slot.value_ptr(0) }.cast::<WireSlot<'d>>();
+        unsafe {
+            &mut *core::ptr::addr_of_mut!((*value.as_ptr()).body)
+                .cast::<core::mem::MaybeUninit<segments::raw::Data<'d, (), core::convert::Infallible>>>()
+        }
+    }
+
+    /// # Safety
+    /// The positive body and its exact charges are admitted in this reservation.
+    pub(in crate::conn) unsafe fn publish_data(
+        mut self,
+        mark: Mark,
+        header: [u8; frame::HEADER_LEN],
+        inline: Inline,
+        credit: flow::Reserved,
+        body_len: core::num::NonZero<usize>,
+        resident: usize,
+    ) {
+        *self.bytes += frame::HEADER_LEN + inline.as_slice().len() + body_len.get();
+        *self.resident += resident;
+        let value = unsafe { self.slot.value_ptr(0) }.cast::<DataSlot<'d>>();
+        unsafe {
+            core::ptr::addr_of_mut!((*value.as_ptr()).data).write(Data {
+                credit,
+                mark,
+                header,
+                inline,
+            });
+            core::ptr::addr_of_mut!((*value.as_ptr()).tag).write(1);
+            self.slot.assume_init();
+        }
+    }
+
+    /// # Safety
+    /// The original byte admission covers this frame and its inline prefix.
+    pub(in crate::conn) unsafe fn publish_prefix(
+        mut self,
+        mark: Mark,
+        header: [u8; frame::HEADER_LEN],
+        inline: Inline,
+        credit: flow::Reserved,
+    ) {
+        *self.bytes += frame::HEADER_LEN + inline.as_slice().len();
+        let value = unsafe { self.slot.value_ptr(0) }.cast::<DataSlot<'d>>();
+        unsafe {
+            core::ptr::addr_of_mut!((*value.as_ptr()).data).write(Data {
+                credit,
+                mark,
+                header,
+                inline,
+            });
+            core::ptr::addr_of_mut!((*value.as_ptr()).tag).write(0);
+            self.slot.assume_init();
+        }
+    }
+
+    /// # Safety
+    /// The positive wire field and its exact extent are admitted.
+    pub(super) unsafe fn publish_wire(
+        mut self,
+        stream: stream::Key,
+        mark: Mark,
+        body_len: core::num::NonZero<usize>,
+    ) {
+        *self.bytes += body_len.get();
+        let value = unsafe { self.slot.value_ptr(0) }.cast::<WireSlot<'d>>();
+        unsafe {
+            core::ptr::addr_of_mut!((*value.as_ptr()).stream).write(stream);
+            core::ptr::addr_of_mut!((*value.as_ptr()).mark).write(mark);
+            core::ptr::addr_of_mut!((*value.as_ptr()).tag).write(2);
+            self.slot.assume_init();
+        }
     }
 }
 
 impl<'a, 'd> Front<'a, 'd> {
-    pub(super) fn bytes(&self) -> usize {
-        *self.bytes
-    }
-
     pub(super) fn get(&self) -> Option<&Shared<'d>> {
         self.slot.as_ref().map(group::Front::get)
     }
@@ -482,13 +551,15 @@ const _: () = {
     use core::mem::size_of;
     type Payload = Shared<'static>;
 
-    assert!(
-        size_of::<Ledger<'static>>()
-            == size_of::<(group::Ledger<Payload, 1>, usize, usize)>()
-    );
+    assert!(size_of::<Payload>() >= size_of::<DataSlot<'static>>());
+    assert!(size_of::<Payload>() >= size_of::<WireSlot<'static>>());
+    assert!(core::mem::align_of::<Payload>() >= core::mem::align_of::<DataSlot<'static>>());
+    assert!(core::mem::align_of::<Payload>() >= core::mem::align_of::<WireSlot<'static>>());
+
+    assert!(size_of::<Ledger<'static>>() == size_of::<(group::Ledger<Payload, 1>, usize, usize)>());
     assert!(
         size_of::<Entry<'static, 'static>>()
-            == size_of::<(vacant::Entry<'static, Payload, 1>, &mut usize, &mut usize)>()
+            == size_of::<(group::raw::Entry<'static, Payload, 1>, &mut usize, &mut usize)>()
     );
     assert!(
         size_of::<Front<'static, 'static>>()

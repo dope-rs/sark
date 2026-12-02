@@ -1,28 +1,22 @@
 use std::time;
 
+use crate::{Error, Failure, capacity, reply};
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::ready::wake::queue;
+use dope::core::executor::task::{Context, Fiber, poll_fn, time::sleep};
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::terminal;
-use dope_fiber::{abi, reply::recv::attach, task::time::sleep};
-use crate::{Error, Failure, capacity, reply};
+use dope_fiber::reply::recv::attach;
 use sark_http::method::Method;
 
 use crate::{Request, Stream, channel, config::report, exchange::Call};
 
 /// Copyable HTTP operations scoped to the installed connector application.
-pub type Handle<
-    'app,
-    'w,
-    'd,
-    B,
-    ID = KeyTag<0>,
-    W = wire::Identity,
-    F = report::Never,
-> = super::Handle<'app, 'd, B, channel::Port<'w, 'd, ID, W, F>>;
+pub type Handle<'app, 'w, 'd, B, ID = KeyTag<0>, W = wire::Identity, F = report::Never> =
+    super::Handle<'app, 'd, B, channel::Port<'w, 'd, ID, W, F>>;
 
-impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w>
-    crate::Host<'app> for Handle<'app, 'w, 'd, B, ID, W, F>
+impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w> crate::Host<'app>
+    for Handle<'app, 'w, 'd, B, ID, W, F>
 where
     F: report::Policy<terminal::Error<'w, W>>,
 {
@@ -43,13 +37,13 @@ where
         path: &'r str,
         headers: &'r [(&'r str, &'r str)],
         body: &'r [u8],
-    ) -> impl abi::Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Self::Error>> + 'r {
+    ) -> impl Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Self::Error>> + 'r {
         Call::new(*self, method, path, headers, body).scoped::<false>()
     }
 }
 
-impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w>
-    crate::Ready<'d> for Handle<'app, 'w, 'd, B, ID, W, F>
+impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w> crate::Ready<'d>
+    for Handle<'app, 'w, 'd, B, ID, W, F>
 where
     F: report::Policy<terminal::Error<'w, W>>,
 {
@@ -59,14 +53,12 @@ where
         self.port.protocol.transport.pool.directory.len()
     }
 
-    fn wait_active<'r>(&'r self) -> impl abi::Fiber<'d, Output = Result<(), Self::Error>> + 'r {
-        use std::{pin, task::Poll};
-
-        use dope_fiber::context;
+    fn wait_active<'r>(&'r self) -> impl Fiber<'d, Output = Result<(), Self::Error>> + 'r {
+        use std::task::Poll;
 
         let net = &self.port.protocol.transport;
         let mut entry = queue::Registration::new();
-        abi::poll_fn(move |cx: pin::Pin<&mut context::Context<'_, 'd>>| {
+        poll_fn(move |cx: &mut Context<'_, 'd>| {
             if net.pool.responses.is_exhausted() {
                 entry.clear();
                 net.waiters.begin_drain();
@@ -80,7 +72,7 @@ where
                 entry.clear();
                 return Poll::Ready(Err(Error::Connect(cause.into())));
             }
-            match net.waiters.register_io(&mut entry, cx.as_ref()) {
+            match net.waiters.register_io(&mut entry, cx) {
                 Ok(()) => Poll::Pending,
                 Err(cause) => {
                     entry.clear();
@@ -104,20 +96,13 @@ where
         path: &'r str,
         headers: &'r [(&'r str, &'r str)],
         body: &'r [u8],
-    ) -> impl abi::Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Self::Error>> + 'r {
+    ) -> impl Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Self::Error>> + 'r {
         Call::new(*self, method, path, headers, body).scoped::<true>()
     }
 }
 
-impl<
-    'app,
-    'w: 'app,
-    'd: 'app,
-    B: ?Sized,
-    ID: Identity,
-    W: wire::Spec + 'w,
-    F: 'w,
-> Handle<'app, 'w, 'd, B, ID, W, F>
+impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w>
+    Handle<'app, 'w, 'd, B, ID, W, F>
 where
     F: report::Policy<terminal::Error<'w, W>>,
 {
@@ -128,7 +113,7 @@ where
     pub fn get<'r>(
         &'r self,
         path: &'r str,
-    ) -> impl abi::Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Failure<F::Detail<'app>>>> + 'r
+    ) -> impl Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Failure<F::Detail<'app>>>> + 'r
     {
         self.send(Method::GET, path, &[])
     }
@@ -138,37 +123,9 @@ where
         method: Method,
         path: &'r str,
         body: &'r [u8],
-    ) -> impl abi::Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Failure<F::Detail<'app>>>> + 'r
+    ) -> impl Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Failure<F::Detail<'app>>>> + 'r
     {
         self.send_with(method, path, &[], body)
-    }
-
-    pub fn retain<'r>(
-        &'r self,
-        method: Method,
-        path: &'r str,
-        body: &'r [u8],
-    ) -> impl abi::Fiber<'d, Output = Result<reply::Retained, Failure<F::Detail<'app>>>> + 'r {
-        Call::new(*self, method, path, &[], body).retained()
-    }
-
-    pub fn collect<'r>(
-        &'r self,
-        method: Method,
-        path: &'r str,
-        body: &'r [u8],
-    ) -> impl abi::Fiber<'d, Output = Result<reply::Contiguous, Failure<F::Detail<'app>>>> + 'r {
-        self.collect_with(method, path, &[], body)
-    }
-
-    pub fn collect_with<'r>(
-        &'r self,
-        method: Method,
-        path: &'r str,
-        headers: &'r [(&'r str, &'r str)],
-        body: &'r [u8],
-    ) -> impl abi::Fiber<'d, Output = Result<reply::Contiguous, Failure<F::Detail<'app>>>> + 'r {
-        Call::new(*self, method, path, headers, body).contiguous()
     }
 
     pub fn stream<'r>(
@@ -176,9 +133,12 @@ where
         method: Method,
         path: &'r str,
         body: &'r [u8],
-    ) -> impl abi::Fiber<
+    ) -> impl Fiber<
         'd,
-        Output = Result<Stream<'app, 'd, B, ID, terminal::Error<'w, W>, F>, Failure<F::Detail<'app>>>,
+        Output = Result<
+            Stream<'app, 'd, B, ID, terminal::Error<'w, W>, F>,
+            Failure<F::Detail<'app>>,
+        >,
     > + 'r {
         self.stream_with(method, path, &[], body)
     }
@@ -189,9 +149,12 @@ where
         path: &'r str,
         headers: &'r [(&'r str, &'r str)],
         body: &'r [u8],
-    ) -> impl abi::Fiber<
+    ) -> impl Fiber<
         'd,
-        Output = Result<Stream<'app, 'd, B, ID, terminal::Error<'w, W>, F>, Failure<F::Detail<'app>>>,
+        Output = Result<
+            Stream<'app, 'd, B, ID, terminal::Error<'w, W>, F>,
+            Failure<F::Detail<'app>>,
+        >,
     > + 'r {
         Call::new(*self, method, path, headers, body).stream()
     }
@@ -201,9 +164,12 @@ where
     pub fn stream_get<'r>(
         &'r self,
         path: &'r str,
-    ) -> impl abi::Fiber<
+    ) -> impl Fiber<
         'd,
-        Output = Result<Stream<'app, 'd, B, ID, terminal::Error<'w, W>, F>, Failure<F::Detail<'app>>>,
+        Output = Result<
+            Stream<'app, 'd, B, ID, terminal::Error<'w, W>, F>,
+            Failure<F::Detail<'app>>,
+        >,
     > + 'r {
         self.stream(Method::GET, path, &[])
     }

@@ -1,5 +1,7 @@
+use dope_quic::stream::send::Buffer;
 use sark_h3::conn::push;
 use sark_http::field::literal;
+use sark_http::field::metadata::block;
 
 use crate::common::{
     atomic::dynamic_sender,
@@ -24,7 +26,7 @@ use sark_h3::{
         io::{Receive, Send, replies},
         options,
         options::Config,
-        output::WritePayload,
+        output::Content,
     },
     frame::{Header, STREAM_TYPE_QPACK_ENCODER, TYPE_HEADERS},
 };
@@ -72,8 +74,11 @@ fn headers_wait_for_section() {
         .expect("fixed atomic QPACK scenario must succeed")
         .expect("one static HEADERS write");
     assert!(headers.stream_id() == Id::new(4).expect("stream id"));
+    let Content::Wire { prefix, .. } = &headers.content else {
+        panic!("HEADERS");
+    };
     assert!(
-        Header::parse(&headers.prefix)
+        Header::parse(prefix)
             .expect("fixed atomic QPACK scenario must succeed")
             .kind
             == TYPE_HEADERS
@@ -202,11 +207,12 @@ fn dynamic_batch_decodes() {
             ],
         )
         .expect("fixed atomic QPACK scenario must succeed");
-    let done =
-        replies::Data::try_new(WritePayload::Owned(body)).map(|body| (prepared, body));
+    let done = replies::Data::try_new(Buffer::Owned(body)).map(|body| (prepared, body));
     assert!(done.is_ok(), "fixture body fits one DATA frame");
     if let Ok((prepared, body)) = done {
-        let charge = prepared.commit(Some(body), Boundary::End).expect("dynamic batch must commit");
+        let charge = prepared
+            .commit(Some(body), Boundary::End)
+            .expect("dynamic batch must commit");
         assert_eq!(charge, sender.retained(Id::ZERO).expect("response owners"));
 
         let qpack = sender
@@ -227,30 +233,26 @@ fn dynamic_batch_decodes() {
         assert!(qpack.stream_id() == Id::new(3).expect("stream id"));
         assert!(headers.stream_id() == Id::new(0).expect("stream id"));
         assert!(data.stream_id() == Id::new(0).expect("stream id"));
-        let payload = data
-            .payload
-            .as_ref()
-            .expect("DATA must retain its owned payload");
+        let Content::Data { payload, .. } = &data.content else {
+            panic!("DATA must retain its owned payload");
+        };
         assert!(
-            matches!(&payload, WritePayload::Owned(_)),
+            matches!(&payload, Some(Buffer::Owned(_))),
             "DATA must retain its owned payload"
         );
-        if let WritePayload::Owned(body) = payload {
+        if let Some(Buffer::Owned(body)) = payload {
             assert_eq!(body.as_ptr(), pointer);
 
-            let mut receiver = Connection::with_config(
-                Role::Client,
-                Config {
-                    qpack: options::Qpack {
-                        decoder: options::Decode {
-                            table_bytes: 256,
-                            blocked_streams: 1,
-                        },
-                        ..options::Qpack::default()
+            let mut receiver = Connection::<_, _, block::Response>::with_config(Config {
+                qpack: options::Qpack {
+                    decoder: options::Decode {
+                        table_bytes: 256,
+                        blocked_streams: 1,
                     },
-                    ..Config::default()
+                    ..options::Qpack::default()
                 },
-            )
+                ..Config::default()
+            })
             .expect("fixed atomic QPACK scenario must succeed");
             Send::new(&mut receiver)
                 .headers(Id::ZERO, Authority, Boundary::End)

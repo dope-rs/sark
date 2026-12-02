@@ -116,7 +116,7 @@ impl Settings {
                 numbers::SettingId::HeaderTableSize,
                 self.header_table_size,
             )),
-            match R::ENDPOINT {
+            match crate::Endpoint::of::<R>() {
                 Endpoint::Client => Some(Self::param(
                     numbers::SettingId::EnablePush,
                     match self.enable_push {
@@ -268,7 +268,7 @@ impl<R: crate::Role> Validated<R> {
             max: flow::Window::MAX as u32,
         })?;
         let mut local = local;
-        match R::ENDPOINT {
+        match crate::Endpoint::of::<R>() {
             Endpoint::Server => local.enable_push = Push::Disabled,
             Endpoint::Client => {}
         }

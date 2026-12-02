@@ -1,4 +1,5 @@
 use core::slice;
+use sark_http::field::metadata::block;
 
 use crate::common::qpack::Instruction;
 pub mod common;
@@ -8,7 +9,7 @@ use dope_test::alloc::Tracker;
 use o3::buffer::{resident, storage};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
-    conn::{Connection, event::Role, io::Receive, options::Config},
+    conn::{Connection, event::io::Receive, options::Config},
     frame::{STREAM_TYPE_CONTROL, STREAM_TYPE_QPACK_DECODER, STREAM_TYPE_QPACK_ENCODER},
     qpack::decoder,
 };
@@ -71,7 +72,7 @@ fn cold_fragments_no_alloc() {
 
 #[test]
 fn cold_streams_no_alloc() {
-    let mut conn = Connection::with_config(Role::Server, Config::default())
+    let mut conn = Connection::<_, _, block::Plan>::with_config(Config::default())
         .expect("fixed QPACK test contract must hold");
     let mut control = Vec::with_capacity(1);
     let mut encoder = Vec::with_capacity(1);
@@ -85,7 +86,7 @@ fn cold_streams_no_alloc() {
         .expect("varint");
     let [control, encoder, decoder] = [control, encoder, decoder].map(|mut wire| {
         storage::Shared::try_from(&mut wire)
-            .map(resident::Shared::from)
+            .map(storage::Shared::<resident::State<'_>>::from)
             .expect("fixed QPACK test contract must hold")
     });
 

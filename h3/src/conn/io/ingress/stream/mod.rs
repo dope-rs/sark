@@ -30,8 +30,13 @@ pub(in crate::conn) enum Barrier {
     Discarding,
 }
 
-pub(super) fn drive<'d, P: rules::Policy, A: rules::Push>(
-    conn: &mut conn::Connection<'d, P, A>,
+pub(super) fn drive<
+    'd,
+    P: rules::Policy,
+    A: rules::Push,
+    H: sark_http::field::metadata::block::Initial,
+>(
+    conn: &mut conn::Connection<'d, P, A, H>,
     id: Id,
     resume: Resume,
 ) -> Result<Status, conn::Error> {
@@ -45,7 +50,7 @@ pub(super) fn drive<'d, P: rules::Policy, A: rules::Push>(
         Err(conn::Error::Malformed { kind, .. }) => event::Rejection::Malformed { kind },
         result => return result,
     };
-    let vacancy = conn.queues.try_event()?;
+    let vacancy = conn::io::ingress::try_event(&mut conn.ingress.events)?;
     let token = conn.streams.reject(id)?;
     vacancy.push_front(event::Event::Rejected {
         stream_id: token,
@@ -54,8 +59,8 @@ pub(super) fn drive<'d, P: rules::Policy, A: rules::Push>(
     Ok(Status::Suspended)
 }
 
-fn request<'d, P: rules::Policy, A: rules::Push>(
-    conn: &mut conn::Connection<'d, P, A>,
+fn request<'d, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>(
+    conn: &mut conn::Connection<'d, P, A, H>,
     id: Id,
     resume: Resume,
 ) -> Result<Status, conn::Error> {
@@ -68,7 +73,7 @@ fn request<'d, P: rules::Policy, A: rules::Push>(
         ingress,
         ..
     } = conn;
-    let mut parts: Parts<'_, 'd, P, A> = Parts {
+    let mut parts: Parts<'_, 'd, P, A, H> = Parts {
         settings,
         qpack,
         session,
@@ -82,7 +87,7 @@ fn request<'d, P: rules::Policy, A: rules::Push>(
         })?;
         let boundary = recv.boundary;
         let mut released = 0;
-        let wake = match state::ingest::<false, _, _>(
+        let wake = match state::ingest::<false, _, _, _>(
             &mut parts,
             id,
             recv,

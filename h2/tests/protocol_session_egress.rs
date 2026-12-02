@@ -14,13 +14,12 @@ use crate::common::headers::{self, entry};
 pub mod common;
 
 use o3::buffer::storage;
-use sark_core::manifold::{
-    server::Connection as _,
-    stream::{Boundary, Data, Write as _},
-};
+use std::ops::ControlFlow;
+
+use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ServerRole,
-    conn::Error,
+    conn::{Error, machine::streams::Writer},
     frame,
     frame::{layout::Header, numbers::ErrorCode},
     stream,
@@ -170,7 +169,7 @@ fn trailers_emit_final() {
         .expect("protocol scenario precondition");
     let event = conn.ingress().poll_event();
     assert!(event.is_some(), "scenario emits the expected event");
-    let Some(Event::Headers { stream_id: key, .. }) = event else {
+    let Some(Event::Head { stream_id: key, .. }) = event else {
         panic!("expected request headers");
     };
     conn.streams()
@@ -185,13 +184,13 @@ fn trailers_emit_final() {
 
     let mut payload = storage::Shared::try_copy(&[b'x'; 16_384]).expect("response owner");
     assert!(matches!(
-        conn.writer(key).data(b"head", &mut payload, 0, Boundary::More),
-        Ok(Data::Written(bytes)) if bytes.get() == 16_384
+        Writer::try_parts(&mut conn, key, b"head", &mut payload, 0, Boundary::More),
+        Ok(ControlFlow::Continue(bytes)) if bytes == 16_384
     ));
     assert_eq!(payload.len(), 16_384);
     assert!(matches!(
-        conn.writer(key).data(b"head", &mut payload, 16_384, Boundary::More),
-        Ok(Data::Written(bytes)) if bytes.get() == 4
+        Writer::try_parts(&mut conn, key, &[], &mut payload, 16_380, Boundary::More),
+        Ok(ControlFlow::Continue(bytes)) if bytes == 4
     ));
     assert!(payload.is_empty());
     for expected in [16_380, 4] {

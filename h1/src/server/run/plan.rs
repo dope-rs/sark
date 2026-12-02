@@ -1,6 +1,5 @@
 use std::marker;
 
-use dope::{core, net};
 use dope::core::driver;
 use dope::core::driver::route::Identity;
 use dope::core::driver::settings;
@@ -9,14 +8,15 @@ use dope::core::io::socket::Listener;
 use dope::manifold::app::{creation, env, receive};
 use dope::manifold::network::connection::egress::exec;
 use dope::manifold::network::connection::pool::change;
+use dope::manifold::network::connection::pool::recv::input;
+use dope::manifold::network::wire::domain;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::timing;
 use dope::manifold::timing::interval;
 use dope::net::link::egress::data;
-use dope::manifold::network::connection::pool::recv::input;
 use dope::net::tcp;
-use dope::manifold::network::wire::domain;
 use dope::runtime::random::HashState;
+use dope::{core, net};
 use sark_core::life::session;
 
 use crate::server::{
@@ -90,11 +90,16 @@ where
 
     pub fn prepare(
         self,
-    ) -> Result<(Self, date::Clock, settings::Config), core::BranchError<prepare::Error, errors::Claim>> {
+    ) -> Result<
+        (Self, date::Clock, settings::Config),
+        core::BranchError<prepare::Error, errors::Claim>,
+    > {
         let clock = date::Clock::new()
             .map_err(|cause| core::BranchError::First(prepare::Error::Date(cause)))?;
         let needs = claim::Needs::from_tree(&self).map_err(core::BranchError::Second)?;
-        let config = needs.apply_to(self.config()).map_err(core::BranchError::Second)?;
+        let config = needs
+            .apply_to(self.config())
+            .map_err(core::BranchError::Second)?;
         Ok((self, clock, config))
     }
 
@@ -106,20 +111,25 @@ where
     pub fn into_install<'w, 'd, W, R>(
         self,
         wire: R,
-    ) -> (listener::Install<'w, ListenerId, env::Bundle<tcp::Tcp, W, P>, R>, D)
+    ) -> (
+        listener::Install<'w, ListenerId, env::Bundle<tcp::Tcp, W, P>, R>,
+        D,
+    )
     where
-        W: input::Execution,
+        W: wire::Spec,
         D: policies::Policy<'d, ListenerId>,
     {
         let deadline = self.deadline;
-        (self.listener.into_install(self.bound, wire, deadline), deadline)
+        (
+            self.listener.into_install(self.bound, wire, deadline),
+            deadline,
+        )
     }
 
     pub fn prepare_in<'w, 'd: 'w, W, R, B, K: Copy + 'd, M: exec::Mode>(
         self,
         wire: R,
         clock: &'w date::Clock,
-        hash: HashState<'d>,
         driver: &mut driver::Local<'d>,
     ) -> Result<
         (
@@ -130,16 +140,25 @@ where
     >
     where
         ListenerId: 'd,
-        W: input::Execution + 'd,
+        W: wire::Spec + 'd,
         R: change::Prepare<'w, 'd, ListenerId, W>,
         B: data::raw::Payload<'d> + 'd,
         D: policies::Policy<'d, ListenerId>,
         I: input::Mode<W>,
     {
+        let hash = HashState::new(driver, listener::Domain::for_listener(ListenerId::ID.raw()));
         let (install, deadline) = self.into_install(wire);
         let listener = install.prepare(hash, driver)?;
         let date = interval::Interval::<DateId>::every_second(driver)?;
-        Ok((Prepared { listener, clock, date, input: marker::PhantomData }, deadline))
+        Ok((
+            Prepared {
+                listener,
+                clock,
+                date,
+                input: marker::PhantomData,
+            },
+            deadline,
+        ))
     }
 }
 

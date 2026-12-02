@@ -113,8 +113,8 @@ fn receives_goaway() {
     assert!((error) == (ErrorCode::InternalError));
     assert!(
         debug
-            .segments()
-            .flat_map(|part| part.as_ref().iter())
+            .chunks()
+            .flatten()
             .eq(b"down".iter())
     );
 }

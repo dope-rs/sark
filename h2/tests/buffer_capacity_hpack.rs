@@ -6,16 +6,13 @@ use crate::common::headers::entry;
 
 pub mod common;
 
-use sark_core::manifold::{
-    server::Connection as _,
-    stream::{Boundary, Control, Write as _},
-};
+use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole, ServerRole,
     conn::{
         DataBlock, Error,
         config::{self, Config, Settings},
-        machine::Connection,
+        machine::{Connection, streams::Writer},
     },
     frame::{
         Ack, Block,
@@ -99,7 +96,7 @@ fn rejection_keeps_hpack() {
         .ingest(wire)
         .expect("decode the accepted response HEADERS frame");
     let decoded = iter::from_fn(|| client.ingress().poll_event()).find_map(|event| match event {
-        Event::Headers { head, .. } => Some(head.into_parts().0),
+        Event::Head { head, .. } => Some(head.into_parts().0),
         _ => None,
     });
     assert!(
@@ -137,31 +134,39 @@ fn prepared_header_owner() {
         ];
         let calls = Cell::new(0);
         let emits = Cell::new(0);
+        let (writer, result) = Writer::headers(
+            &mut server,
+            key,
+            Counted {
+                calls: &calls,
+                source: headers,
+            },
+            Boundary::End,
+            &mut false,
+        )
+        .expect("first stream");
+        writer.finish().expect("finish the admitted stream");
+        assert!(matches!(result, Ok(ControlFlow::Break(DataBlock::Egress))));
         assert!(matches!(
-            server.writer(key).headers(
-                Counted {
-                    calls: &calls,
-                    source: headers
-                },
-                Boundary::End
-            ),
-            Ok(Control::Prepared(DataBlock::Egress))
-        ));
-        assert!(matches!(
-            server.writer(next).headers(
+            Writer::headers(
+                &mut server,
+                next,
                 Counted {
                     calls: &emits,
-                    source: headers
+                    source: headers,
                 },
                 Boundary::End,
+                &mut false,
             ),
-            Ok(Control::Blocked(DataBlock::Egress))
+            Err(Error::HeaderBusy)
         ));
-        server.writer(next).discard();
+        let mut writer = Writer::new(&mut server, next).expect("second stream");
+        writer.discard_pending();
+        writer.finish().expect("finish the admitted stream");
         for _ in 0..2 {
             assert!(matches!(
-                server.writer(key).commit(),
-                Ok(ControlFlow::Break(DataBlock::Egress))
+                server.streams().headers().try_commit(key),
+                Ok(ControlFlow::Break(_))
             ));
         }
         assert_eq!((calls.get(), emits.get()), (1, 0));
@@ -174,25 +179,30 @@ fn prepared_header_owner() {
         ));
         assert_eq!(server.settings().peer().header_table_size, 4096);
         if discard {
-            server.writer(key).discard();
+            let mut writer = Writer::new(&mut server, key).expect("first stream");
+            writer.discard_pending();
+            writer.finish().expect("finish the admitted stream");
         }
         server.transfer().drain(usize::MAX);
         let expected = if discard {
             server.ingress().resume().expect("settings after discard");
-            assert!(matches!(
-                server.writer(next).headers(
-                    Counted {
-                        calls: &emits,
-                        source: headers
-                    },
-                    Boundary::End,
-                ),
-                Ok(Control::Written)
-            ));
+            let (writer, result) = Writer::headers(
+                &mut server,
+                next,
+                Counted {
+                    calls: &emits,
+                    source: headers,
+                },
+                Boundary::End,
+                &mut false,
+            )
+            .expect("second stream");
+            writer.finish().expect("finish the admitted stream");
+            assert!(matches!(result, Ok(ControlFlow::Continue(()))));
             other
         } else {
             assert!(matches!(
-                server.writer(key).commit(),
+                server.streams().headers().try_commit(key),
                 Ok(ControlFlow::Continue(()))
             ));
             server.ingress().resume().expect("settings after commit");
@@ -209,7 +219,7 @@ fn prepared_header_owner() {
         }
         let mut decoded: Vec<_> = iter::from_fn(|| client.ingress().poll_event())
             .filter_map(|event| match event {
-                Event::Headers {
+                Event::Head {
                     stream_id: stream,
                     head,
                     ..
@@ -259,15 +269,19 @@ fn oversized_header_rolls_back() {
         Session::new(&mut client).try_prime().expect("peer preface");
         let key = server.status().stream_key(id).expect("request stream");
         let calls = Cell::new(0);
-        let error = server
-            .writer(key)
-            .headers(
-                Counted {
-                    calls: &calls,
-                    source: oversized,
-                },
-                Boundary::End,
-            )
+        let (writer, result) = Writer::headers(
+            &mut server,
+            key,
+            Counted {
+                calls: &calls,
+                source: oversized,
+            },
+            Boundary::End,
+            &mut false,
+        )
+        .expect("request stream");
+        writer.finish().expect("finish the admitted stream");
+        let error = result
             .err()
             .expect("an oversized block cannot become temporary pressure");
         assert!(!error.is_pressure());
@@ -279,10 +293,11 @@ fn oversized_header_rolls_back() {
         assert_eq!(available, 64);
         assert_eq!(calls.get(), 1);
         assert!(server.output().is_empty());
-        assert!(matches!(
-            server.writer(key).headers(headers, Boundary::End),
-            Ok(Control::Written)
-        ));
+        let (writer, result) =
+            Writer::headers(&mut server, key, headers, Boundary::End, &mut false)
+                .expect("request stream");
+        writer.finish().expect("finish the admitted stream");
+        assert!(matches!(result, Ok(ControlFlow::Continue(()))));
         let (first, second) = server.output().slices();
         for wire in [first, second] {
             client
@@ -292,7 +307,7 @@ fn oversized_header_rolls_back() {
         }
         let decoded = iter::from_fn(|| client.ingress().poll_event())
             .find_map(|event| match event {
-                Event::Headers {
+                Event::Head {
                     stream_id, head, ..
                 } => Some((stream_id, head.into_parts().0)),
                 _ => None,
@@ -382,7 +397,7 @@ fn reset_commits_hpack_once() {
         .ingest(&next)
         .expect("decode the next valid header block");
     let headers = iter::from_fn(|| server.ingress().poll_event()).find_map(|event| match event {
-        Event::Headers { head, .. } => Some(head.into_parts().0),
+        Event::Head { head, .. } => Some(head.into_parts().0),
         _ => None,
     });
     assert!(
@@ -422,7 +437,7 @@ fn refusal_advances_hpack() {
         .expect("ingest the admitted header block");
     assert!(matches!(
         server.ingress().poll_event(),
-        Some(Event::Headers { stream_id, .. }) if stream_id.id() == Id::FIRST_CLIENT
+        Some(Event::Head { stream_id, .. }) if stream_id.id() == Id::FIRST_CLIENT
     ));
     assert!(server.ingress().poll_event().is_none());
 
@@ -500,7 +515,7 @@ fn refusal_advances_hpack() {
         )
         .expect("decode the header block after refusal");
     let headers = iter::from_fn(|| server.ingress().poll_event()).find_map(|event| match event {
-        Event::Headers { head, .. } => Some(head.into_parts().0),
+        Event::Head { head, .. } => Some(head.into_parts().0),
         _ => None,
     });
     assert!(

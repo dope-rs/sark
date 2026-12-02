@@ -1,25 +1,18 @@
 use std::num::NonZero;
 
-use conn::{event, outputs::modes, registry};
-use o3::buffer::{resident, segments, storage};
-use sark_core::{life::{mode, owners, session}, manifold::stream::Boundary};
+use conn::{event, registry};
+use o3::buffer::storage;
+use sark_core::{life::session, manifold::stream::Boundary};
 use sark_http::{self, field::metadata::section::rules};
 
-use crate::{
-    conn,
-    conn::machine,
-    frame::{layout, numbers},
-    stream,
-};
+use crate::{conn, conn::machine, frame::numbers, stream};
 
 mod headers;
-mod prepared;
-mod retained;
+mod raw;
 mod writer;
 
 pub use headers::Headers;
-use prepared::{Outcome, Prepared, Source};
-pub use retained::Retained;
+pub use writer::PreparedWriter;
 pub use writer::Writer;
 
 #[repr(transparent)]
@@ -36,10 +29,12 @@ impl Limit {
 }
 
 #[repr(transparent)]
-pub struct Set<'a, 'd,
+pub struct Set<
+    'a,
+    'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>> = storage::Shared,
+    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
@@ -59,16 +54,11 @@ impl<'d, R, F, C, A, E> Set<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+    C: session::Storage
+        + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
-    pub fn retained(&mut self) -> Retained<'_, 'd, R, F, C, A, E> {
-        Retained {
-            conn: &mut *self.conn,
-        }
-    }
-
     pub fn headers(&mut self) -> Headers<'_, 'd, R, F, C, A, E> {
         Headers {
             conn: &mut *self.conn,
@@ -131,7 +121,7 @@ where
         id: stream::Id,
         data: &[u8],
         boundary: Boundary,
-    ) -> Result<conn::DataOutcome, conn::Error> {
+    ) -> Result<core::ops::ControlFlow<conn::DataBlock, usize>, conn::Error> {
         let key = self
             .conn
             .status()
@@ -146,7 +136,7 @@ where
         first: &[u8],
         second: &[u8],
         boundary: Boundary,
-    ) -> Result<conn::DataOutcome, conn::Error> {
+    ) -> Result<core::ops::ControlFlow<conn::DataBlock, usize>, conn::Error> {
         let key = self
             .conn
             .status()
@@ -162,41 +152,12 @@ where
         second: &[u8],
         boundary: Boundary,
         max: Limit,
-    ) -> Result<conn::DataOutcome, conn::Error> {
-        let parts = layout::Parts::new(first, second);
-        let ready = match Prepared::<modes::Buffered, _>::prepare::<0, _, _, _, _, _>(
-            self.conn, key, parts, boundary, max,
-        ) {
-            Outcome::Ready(ready) => ready,
-            Outcome::Blocked(block) => {
-                return Ok(conn::DataOutcome::Blocked(block));
-            }
-            Outcome::Failed(error) => return Err(error),
-        };
-        let sent = ready.send()?;
-        if matches!(sent.state, stream::State::Closed) {
-            self.conn.state.active_streams.remove_key(key, false);
+    ) -> Result<core::ops::ControlFlow<conn::DataBlock, usize>, conn::Error> {
+        let mut writer = Writer::new(self.conn, key)?;
+        let sent = writer.send_parts(first, second, boundary, max)?;
+        if matches!(sent, core::ops::ControlFlow::Continue(_)) {
+            writer.finish()?;
         }
-        Ok(conn::DataOutcome::sent(sent.length.into_usize()))
-    }
-
-    pub fn try_shared(
-        &mut self,
-        id: stream::Id,
-        data: &storage::Shared,
-        boundary: Boundary,
-    ) -> Result<conn::DataOutcome, conn::Error> {
-        let key = self
-            .conn
-            .status()
-            .stream_key(id)
-            .ok_or(conn::Error::UnknownStream(id))?;
-        let mut owner = segments::Source::from(resident::Shared::from(
-            data.try_clone().map_err(conn::Error::Retain)?,
-        ));
-        let mut mode = mode::Disabled;
-        self.try_source::<false, _, _>(
-            key, &mut owner, boundary, Limit::MAX, &mut owners::Sink::new(&mut mode, ()),
-        )
+        Ok(sent)
     }
 }

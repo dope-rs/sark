@@ -27,8 +27,13 @@ impl State {
     }
 }
 
-pub(super) fn ingest<'d, P: rules::Policy, A: rules::Push>(
-    parts: &mut Parts<'_, 'd, P, A>,
+pub(super) fn ingest<
+    'd,
+    P: rules::Policy,
+    A: rules::Push,
+    H: sark_http::field::metadata::block::Initial,
+>(
+    parts: &mut Parts<'_, 'd, P, A, H>,
     id: Id,
     recv: &mut Recv<'d>,
     state: &mut State,
@@ -77,7 +82,7 @@ pub(super) fn ingest<'d, P: rules::Policy, A: rules::Push>(
     if state.is_waiting() {
         return Ok(None);
     }
-    state::ingest::<true, _, _>(
+    state::ingest::<true, _, _, _>(
         parts,
         id,
         recv,

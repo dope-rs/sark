@@ -1,4 +1,5 @@
 use core::slice;
+use sark_http::field::metadata::block;
 
 use dope_quic::wire::{stream::Id, varint::VarInt};
 use sark_http::field::literal;
@@ -15,7 +16,7 @@ use crate::common::{
 
 pub mod common;
 
-use sark_core::manifold::stream::{Boundary, Section};
+use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection,
@@ -46,8 +47,8 @@ fn fragmented_decode() {
         )
         .expect("fixed fragmented request must encode");
     let wire = (&block).try_frame(TYPE_HEADERS).expect("message fixture");
-    let mut conn =
-        Connection::with_role(Role::Server).expect("default H3 server configuration must be valid");
+    let mut conn = Connection::<_, _, block::Plan>::new()
+        .expect("default H3 server configuration must be valid");
     for (index, byte) in wire.iter().enumerate() {
         let boundary = if index + 1 == wire.len() {
             Boundary::End
@@ -65,7 +66,6 @@ fn fragmented_decode() {
 
     assert!(matches!(next_event(&mut conn)
             .expect("fragmented request must poll"), Some(Event::Headers {
-            section: Section::Initial,
             message,
             ..
         }) if matches!(message.boundary(), Boundary::End)));
@@ -102,14 +102,13 @@ fn streams_share_states() {
             .expect("message fixture"),
     );
 
-    let mut conn =
-        Connection::with_role(Role::Server).expect("default H3 server configuration must be valid");
+    let mut conn = Connection::<_, _, block::Plan>::new()
+        .expect("default H3 server configuration must be valid");
     Receive::new(&mut conn)
         .owned(Id::new(0).expect("stream id"), wire, Boundary::End)
         .expect("fixed request stream must be valid");
     assert!(matches!(next_event(&mut conn)
             .expect("request headers must poll"), Some(Event::Headers {
-            section: Section::Initial,
             message,
             ..
         }) if message.boundary() == Boundary::More));
@@ -118,10 +117,9 @@ fn streams_share_states() {
             data,
             message,
             ..
-        }) if data.segments().flatten().copied().eq(b"body".iter().copied()) && message.boundary() == Boundary::More));
+        }) if data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"body".iter().copied()) && message.boundary() == Boundary::More));
     assert!(matches!(next_event(&mut conn)
-            .expect("request trailers must poll"), Some(Event::Headers {
-            section: Section::Trailing,
+            .expect("request trailers must poll"), Some(Event::Trailers {
             message,
             ..
         }) if matches!(message.boundary(), Boundary::End)));
@@ -142,7 +140,8 @@ fn streams_share_states() {
             .try_frame(TYPE_HEADERS)
             .expect("message fixture"),
     );
-    let mut conn = Connection::with_push::<Authority>(Role::Client).expect("client push authority");
+    let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
+        .expect("client push authority");
     conn.allow_push(Role::Client, 9).expect("push grant");
     Send::new(&mut conn)
         .headers(Id::ZERO, Authority, Boundary::End)
@@ -180,7 +179,6 @@ fn streams_share_states() {
     assert!(matches!(next_event(&mut conn)
             .expect("push headers must poll"), Some(Event::PushHeaders {
             push_id: 9,
-            section: Section::Initial,
             message,
             ..
         }) if message.boundary() == Boundary::More));
@@ -190,11 +188,10 @@ fn streams_share_states() {
             data,
             message,
             ..
-        }) if data.segments().flatten().copied().eq(b"body".iter().copied()) && message.boundary() == Boundary::More));
+        }) if data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"body".iter().copied()) && message.boundary() == Boundary::More));
     assert!(matches!(next_event(&mut conn)
-            .expect("push trailers must poll"), Some(Event::PushHeaders {
+            .expect("push trailers must poll"), Some(Event::PushTrailers {
             push_id: 9,
-            section: Section::Trailing,
             message,
             ..
         }) if matches!(message.boundary(), Boundary::End)));

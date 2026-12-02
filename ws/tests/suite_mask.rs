@@ -5,37 +5,11 @@ use sark_ws::mask;
 use crate::common::Mask as _;
 
 #[test]
-fn matches_naive_aligned() {
-    for &len in &[
-        0usize, 1, 3, 4, 7, 15, 16, 17, 31, 32, 33, 64, 65, 1024, 4096,
-    ] {
-        let data: Vec<u8> = (0u8..=255).cycle().take(len).collect();
-        let mask = [0xCA, 0xFE, 0xBA, 0xBE];
-
-        let mut a = data.clone();
-        let mut b = data.clone();
-        let output = mask::Key::new(mask).apply(&mut a);
-        b.unmask(mask);
-        assert_eq!(output, b, "mismatch at len={len}");
-    }
-}
-
-#[test]
-fn round_trip() {
-    let mask = [0x12, 0x34, 0x56, 0x78];
-    let input: Vec<u8> = (0u8..=255).cycle().take(2003).collect();
-    let mut buf = input.clone();
-    let masked = mask::Key::new(mask).apply(&mut buf);
-    let clear = mask::Key::new(mask).apply(masked);
-    assert_eq!(clear, input);
-}
-
-#[test]
 fn spans_match_naive() {
     const GUARD: u8 = 0xA5;
     let mask = [0x01, 0x80, 0x7f, 0xfe];
 
-    for len in (0..=257).chain([383, 384, 385, 447, 448, 449]) {
+    for len in (0..=257).chain([383, 384, 385, 447, 448, 449, 1024, 2003, 4096]) {
         for shift in 0..=15 {
             let mut bytes = vec![GUARD; shift + len + 8];
             for (index, byte) in bytes[shift..shift + len].iter_mut().enumerate() {

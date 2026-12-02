@@ -11,12 +11,27 @@ use crate::{
     frame,
 };
 
-pub(super) struct Control<'a, 'parts, 'd, P: rules::Policy, A: rules::Push> {
-    parts: &'a mut Parts<'parts, 'd, P, A>,
+pub(super) struct Control<
+    'a,
+    'parts,
+    'd,
+    P: rules::Policy,
+    A: rules::Push,
+    H: sark_http::field::metadata::block::Initial,
+> {
+    parts: &'a mut Parts<'parts, 'd, P, A, H>,
 }
 
-impl<'a, 'parts, 'd, P: rules::Policy, A: rules::Push> Control<'a, 'parts, 'd, P, A> {
-    pub(super) const fn new(parts: &'a mut Parts<'parts, 'd, P, A>) -> Self {
+impl<
+    'a,
+    'parts,
+    'd,
+    P: rules::Policy,
+    A: rules::Push,
+    H: sark_http::field::metadata::block::Initial,
+> Control<'a, 'parts, 'd, P, A, H>
+{
+    pub(super) const fn new(parts: &'a mut Parts<'parts, 'd, P, A, H>) -> Self {
         Self { parts }
     }
 
@@ -24,7 +39,11 @@ impl<'a, 'parts, 'd, P: rules::Policy, A: rules::Push> Control<'a, 'parts, 'd, P
         event::Frame {
             stream_id: id.get(),
             kind,
-            role: self.parts.settings.role,
+            role: if H::REQUEST {
+                event::Role::Server
+            } else {
+                event::Role::Client
+            },
             site: event::Site::Control,
         }
     }
@@ -37,8 +56,8 @@ impl<'a, 'parts, 'd, P: rules::Policy, A: rules::Push> Control<'a, 'parts, 'd, P
         released: &mut usize,
     ) -> Result<(), conn::Error> {
         if !recv.buf.is_empty() || recv.decoder.is_pending() {
-            if self.parts.queues.events.is_full()
-                || recv.has_credit() && self.parts.queues.receive_credits.is_full()
+            if self.parts.ingress.events.is_full()
+                || recv.has_credit() && self.parts.ingress.receive_credits.is_full()
             {
                 self.parts.park(id, recv)?;
                 return Ok(());
@@ -56,9 +75,7 @@ impl<'a, 'parts, 'd, P: rules::Policy, A: rules::Push> Control<'a, 'parts, 'd, P
             {
                 return Err(conn::Error::MissingSettings(self.observe(id, frame.kind())));
             }
-            if self.parts.settings.role == event::Role::Client
-                && matches!(&frame, frame::Decoded::MaxPushId { .. })
-            {
+            if !H::REQUEST && matches!(&frame, frame::Decoded::MaxPushId { .. }) {
                 return Err(conn::Error::FrameUnexpected(event::Violation::Receive(
                     self.observe(id, frame.kind()),
                 )));
@@ -70,7 +87,7 @@ impl<'a, 'parts, 'd, P: rules::Policy, A: rules::Push> Control<'a, 'parts, 'd, P
                             self.observe(id, frame::TYPE_SETTINGS.get()),
                         ));
                     }
-                    let vacancy = self.parts.queues.try_event()?;
+                    let vacancy = conn::io::ingress::try_event(&mut self.parts.ingress.events)?;
                     self.parts.qpack.qpack_encoder.allow(settings.table().get());
                     self.parts.settings.peer_settings = Some(settings.clone());
                     self.parts
@@ -80,20 +97,24 @@ impl<'a, 'parts, 'd, P: rules::Policy, A: rules::Push> Control<'a, 'parts, 'd, P
                     vacancy.push_back(event::Event::Settings(settings));
                 }
                 frame::Decoded::CancelPush { push_id } => {
-                    self.parts
-                        .session
-                        .check_cancel(push_id.get(), self.parts.settings.role)?;
-                    self.parts
-                        .queues
-                        .try_event()?
-                        .push_back(event::Event::CancelPush {
+                    self.parts.session.check_cancel(
+                        push_id.get(),
+                        if H::REQUEST {
+                            event::Role::Server
+                        } else {
+                            event::Role::Client
+                        },
+                    )?;
+                    conn::io::ingress::try_event(&mut self.parts.ingress.events)?.push_back(
+                        event::Event::CancelPush {
                             push_id: push_id.get(),
-                        });
+                        },
+                    );
                 }
                 frame::Decoded::GoAway { id } => {
                     let id = id.get();
                     self.parts.check_goaway(id)?;
-                    let vacancy = self.parts.queues.try_event()?;
+                    let vacancy = conn::io::ingress::try_event(&mut self.parts.ingress.events)?;
                     self.parts.session.goaway_id = Some(id);
                     vacancy.push_back(event::Event::GoAway { id });
                 }

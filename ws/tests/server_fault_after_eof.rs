@@ -6,19 +6,17 @@ use std::{
     time::Duration,
 };
 
-use dope::{
-    core::{
-        Backend,
-        dope_sys::io::socket::option::{Kind, Source as _, Value},
-        io::socket::{Listener, option},
-    },
+use dope::core::{
+    Backend,
+    dope_sys::io::socket::option::{Kind, Source as _, Value},
+    io::socket::{Listener, option},
 };
 use dope_test::{
     alloc::Tracker,
     fibers,
     harness::{GUARD, scenario::process::Deadline, signals::LocalGate},
 };
-use o3::buffer::{resident, storage, write::Slice};
+use o3::buffer::{resident, segments, storage, write};
 use sark_core::duplex::Session as _;
 use sark_http::h1::head::{Boundary, ParseError};
 use sark_ws::{
@@ -63,17 +61,19 @@ fn reports_fault_before_deferred_close() {
         let mut session = server::Session::new(sink, 1024, 1024);
         let mut scratch = Vec::new();
         let mut bytes = [0; 3];
-        let mut output = Slice::new(&mut bytes);
+        let mut output = write::raw::Slice::new(&mut bytes);
         for chunk in [&wire[..split], &wire[split..]] {
             let input = storage::Shared::try_copy(chunk).expect("frame owner");
-            let _ = session.receive(resident::Shared::from(input).into(), output.reborrow(), &mut scratch);
+            if let Some(input) = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(input)) {
+                let _ = session.receive(input, output.reborrow(), &mut scratch, &mut None);
+            }
         }
         assert!(output.is_empty());
         assert_eq!(failure.get(), Some(fault));
         if retry {
             let mut output = [0; 4];
-            let mut writer = Slice::new(&mut output);
-            let _ = session.activate(writer.reborrow(), &mut scratch);
+            let mut writer = write::raw::Slice::new(&mut output);
+            let _ = session.activate(writer.reborrow(), &mut scratch, &mut None);
             assert_eq!(writer.len(), 4);
             assert_eq!(output, [0x88, 0x02, 0x03, 0xef]);
         }
@@ -115,67 +115,60 @@ fn fault_survives_eof() {
             .expect("listener configuration");
             let layout = common::server::layout(&config).expect("listener layout");
             common::server::run(
-                config, App::new(sink, "/".into(), 16 * 1024 * 1024, 16 * 1024 * 1024), bound, layout, (),
-                |mut app, _wait| {
-                                        let mut socket =
-                                            TcpStream::try_socket(bind).expect("connection");
-                                        socket
-                                            .set_write_timeout(Some(GUARD))
-                                            .expect("input deadline");
-                                        socket.write_all(OPENING).expect("opening");
-                                        socket.set_nonblocking(true).expect("nonblocking peer");
-                                        let mut buffered = Vec::new();
-                                        buffered = peer::try_poll(&mut app, &mut || {
-                                            socket.try_upgrade(&mut buffered)
-                                        })
-                                        .expect("upgrade");
-                                        let ping = [0x5a; 125];
-                                        let mut batch =
-                                            b"start".try_masked(0x2, true).expect("request");
-                                        for _ in 0..129 {
-                                            batch.extend(ping.try_masked(0x9, true).expect("ping"));
-                                        }
-                                        batch.extend_from_slice(tail);
-                                        socket.set_nonblocking(false).expect("bounded batch");
-                                        socket.write_all(&batch).expect("request and controls");
-                                        socket.shutdown(Shutdown::Write).expect("peer EOF");
-                                        socket.set_nonblocking(true).expect("nonblocking peer");
-                                        assert_eq!(
-                                            peer::try_poll(&mut app, &mut || {
-                                                socket.try_next(&mut buffered)
-                                            })
-                                            .expect("large response"),
-                                            (0x2, vec![0xa7; 4 * 1024 * 1024])
-                                        );
-                                        for _ in 0..129 {
-                                            assert_eq!(
-                                                peer::try_poll(&mut app, &mut || {
-                                                    socket.try_next(&mut buffered)
-                                                })
-                                                .expect("ordered pong"),
-                                                (0xa, ping.to_vec())
-                                            );
-                                        }
-                                        if expected.is_some() {
-                                            assert_eq!(
-                                                peer::try_poll(&mut app, &mut || {
-                                                    socket.try_next(&mut buffered)
-                                                })
-                                                .expect("protocol close"),
-                                                (0x8, 1002u16.to_be_bytes().to_vec())
-                                            );
-                                        }
-                                        assert!(buffered.is_empty());
-                                        assert_eq!(
-                                            peer::try_poll(&mut app, &mut || {
-                                                socket.read(&mut [0; 1]).map_err(peer::Read::Io)
-                                            })
-                                            .expect("server EOF"),
-                                            0
-                                        );
-
+                config,
+                App::new(sink, "/".into(), 16 * 1024 * 1024, 16 * 1024 * 1024),
+                bound,
+                layout,
+                (),
+                |app, _wait| {
+                    let mut socket = TcpStream::try_socket(bind).expect("connection");
+                    socket
+                        .set_write_timeout(Some(GUARD))
+                        .expect("input deadline");
+                    socket.write_all(OPENING).expect("opening");
+                    socket.set_nonblocking(true).expect("nonblocking peer");
+                    let mut buffered = Vec::new();
+                    buffered = peer::try_poll(app, &mut || socket.try_upgrade(&mut buffered))
+                        .expect("upgrade");
+                    let ping = [0x5a; 125];
+                    let mut batch = b"start".try_masked(0x2, true).expect("request");
+                    for _ in 0..129 {
+                        batch.extend(ping.try_masked(0x9, true).expect("ping"));
+                    }
+                    batch.extend_from_slice(tail);
+                    socket.set_nonblocking(false).expect("bounded batch");
+                    socket.write_all(&batch).expect("request and controls");
+                    socket.shutdown(Shutdown::Write).expect("peer EOF");
+                    socket.set_nonblocking(true).expect("nonblocking peer");
+                    assert_eq!(
+                        peer::try_poll(app, &mut || { socket.try_next(&mut buffered) })
+                            .expect("large response"),
+                        (0x2, vec![0xa7; 4 * 1024 * 1024])
+                    );
+                    for _ in 0..129 {
+                        assert_eq!(
+                            peer::try_poll(app, &mut || { socket.try_next(&mut buffered) })
+                                .expect("ordered pong"),
+                            (0xa, ping.to_vec())
+                        );
+                    }
+                    if expected.is_some() {
+                        assert_eq!(
+                            peer::try_poll(app, &mut || { socket.try_next(&mut buffered) })
+                                .expect("protocol close"),
+                            (0x8, 1002u16.to_be_bytes().to_vec())
+                        );
+                    }
+                    assert!(buffered.is_empty());
+                    assert_eq!(
+                        peer::try_poll(app, &mut || {
+                            socket.read(&mut [0; 1]).map_err(peer::Read::Io)
+                        })
+                        .expect("server EOF"),
+                        0
+                    );
                 },
-                |_| {},
+                &mut (),
             );
             assert_eq!(calls.get(), 1);
             assert_eq!(failure.get(), expected);
@@ -226,112 +219,97 @@ fn overflow_survives_eof() {
             .expect("listener configuration");
             let layout = common::server::layout(&config).expect("listener layout");
             common::server::run(
-                config, app, bound, layout, (),
-                |mut app, _wait| {
-                                        let held =
-                                            TcpStream::try_socket(bind).expect("held connection");
-                                        let mut socket =
-                                            TcpStream::try_socket(bind).expect("input connection");
-                                        let mut response = Vec::new();
-                                        let mut buffered = Vec::new();
-                                        for (mut stream, pending, upgrade) in [
-                                            (&held, &mut response, true),
-                                            (&socket, &mut buffered, upgraded),
-                                        ] {
-                                            if upgrade {
-                                                stream
-                                                    .set_write_timeout(Some(GUARD))
-                                                    .expect("input deadline");
-                                                stream.write_all(OPENING).expect("opening");
-                                            }
-                                            stream.set_nonblocking(true).expect("nonblocking peer");
-                                            if upgrade {
-                                                *pending = peer::try_poll(&mut app, &mut || {
-                                                    stream.try_upgrade(pending)
-                                                })
-                                                .expect("upgrade");
-                                            }
-                                        }
-                                        Backend::set(
-                                            held.as_fd(),
-                                            Kind::RecvBuffer,
-                                            &Value::new(256 * 1024),
-                                        )
-                                        .expect("bounded receive window");
-                                        assert!(response.is_empty());
-                                        peer::try_write(
-                                            &mut app,
-                                            &held,
-                                            &b"start".try_masked(0x2, true).expect("request"),
-                                        )
-                                        .expect("start held response");
-                                        let mut header = (&held).take(10);
-                                        peer::try_poll(&mut app, &mut || {
-                                            header
-                                                .read_to_end(&mut response)
-                                                .map_err(peer::Read::Io)
-                                        })
-                                        .expect("held frame header");
-                                        assert_eq!(response, [0x82, 127, 0, 0, 0, 0, 0, 64, 0, 0]);
+                config,
+                app,
+                bound,
+                layout,
+                (),
+                |app, _wait| {
+                    let held = TcpStream::try_socket(bind).expect("held connection");
+                    let mut socket = TcpStream::try_socket(bind).expect("input connection");
+                    let mut response = Vec::new();
+                    let mut buffered = Vec::new();
+                    for (mut stream, pending, upgrade) in [
+                        (&held, &mut response, true),
+                        (&socket, &mut buffered, upgraded),
+                    ] {
+                        if upgrade {
+                            stream
+                                .set_write_timeout(Some(GUARD))
+                                .expect("input deadline");
+                            stream.write_all(OPENING).expect("opening");
+                        }
+                        stream.set_nonblocking(true).expect("nonblocking peer");
+                        if upgrade {
+                            *pending = peer::try_poll(app, &mut || stream.try_upgrade(pending))
+                                .expect("upgrade");
+                        }
+                    }
+                    Backend::set(held.as_fd(), Kind::RecvBuffer, &Value::new(256 * 1024))
+                        .expect("bounded receive window");
+                    assert!(response.is_empty());
+                    peer::try_write(
+                        app,
+                        &held,
+                        &b"start".try_masked(0x2, true).expect("request"),
+                    )
+                    .expect("start held response");
+                    let mut header = (&held).take(10);
+                    peer::try_poll(app, &mut || {
+                        header.read_to_end(&mut response).map_err(peer::Read::Io)
+                    })
+                    .expect("held frame header");
+                    assert_eq!(response, [0x82, 127, 0, 0, 0, 0, 0, 64, 0, 0]);
 
-                                        let input = if upgraded {
-                                            vec![0; length]
-                                        } else {
-                                            let mut input = try_padded(5).expect("padded opening");
-                                            input.truncate(length);
-                                            input
-                                        };
-                                        peer::try_write(&mut app, &socket, &input)
-                                            .expect("overflow the blocked accumulator");
-                                        let end = socket.shutdown(Shutdown::Write);
-                                        if upgraded {
-                                            end.expect("input EOF");
-                                        }
-                                        assert_eq!(
-                                            fibers::TEST
-                                                .try_wait(&mut app, &observed.handle(), 1)
-                                                .expect("input settled before releasing output"),
-                                            fibers::Wait::Reached
-                                        );
+                    let input = if upgraded {
+                        vec![0; length]
+                    } else {
+                        let mut input = try_padded(5).expect("padded opening");
+                        input.truncate(length);
+                        input
+                    };
+                    peer::try_write(app, &socket, &input)
+                        .expect("overflow the blocked accumulator");
+                    let end = socket.shutdown(Shutdown::Write);
+                    if upgraded {
+                        end.expect("input EOF");
+                    }
+                    assert_eq!(
+                        fibers::TEST
+                            .try_wait(app, &observed.handle(), 1)
+                            .expect("input settled before releasing output"),
+                        fibers::Wait::Reached
+                    );
 
-                                        assert_eq!(
-                                            peer::try_poll(&mut app, &mut || held
-                                                .try_next(&mut response))
-                                            .expect("held response"),
-                                            (0x2, vec![0xa7; 4 * 1024 * 1024])
-                                        );
-                                        if upgraded {
-                                            assert_eq!(
-                                                peer::try_poll(&mut app, &mut || {
-                                                    socket.try_next(&mut buffered)
-                                                })
-                                                .expect("message-too-big close"),
-                                                (0x8, 1009u16.to_be_bytes().to_vec())
-                                            );
-                                        } else {
-                                            let (head, tail) =
-                                                peer::try_poll(&mut app, &mut || {
-                                                    socket
-                                                        .try_head(&mut buffered)
-                                                        .map_err(peer::Read::Io)
-                                                })
-                                                .expect("deferred opening rejection");
-                                            assert!(
-                                                head.starts_with(b"HTTP/1.1 400 Bad Request\r\n")
-                                            );
-                                            assert!(tail.is_empty());
-                                        }
-                                        assert!(buffered.is_empty());
-                                        assert_eq!(
-                                            peer::try_poll(&mut app, &mut || {
-                                                socket.read(&mut [0; 1]).map_err(peer::Read::Io)
-                                            })
-                                            .expect("server EOF"),
-                                            0
-                                        );
-
+                    assert_eq!(
+                        peer::try_poll(app, &mut || held.try_next(&mut response))
+                            .expect("held response"),
+                        (0x2, vec![0xa7; 4 * 1024 * 1024])
+                    );
+                    if upgraded {
+                        assert_eq!(
+                            peer::try_poll(app, &mut || { socket.try_next(&mut buffered) })
+                                .expect("message-too-big close"),
+                            (0x8, 1009u16.to_be_bytes().to_vec())
+                        );
+                    } else {
+                        let (head, tail) = peer::try_poll(app, &mut || {
+                            socket.try_head(&mut buffered).map_err(peer::Read::Io)
+                        })
+                        .expect("deferred opening rejection");
+                        assert!(head.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+                        assert!(tail.is_empty());
+                    }
+                    assert!(buffered.is_empty());
+                    assert_eq!(
+                        peer::try_poll(app, &mut || {
+                            socket.read(&mut [0; 1]).map_err(peer::Read::Io)
+                        })
+                        .expect("server EOF"),
+                        0
+                    );
                 },
-                |_| {},
+                &mut (),
             );
             assert_eq!(calls.get(), 1);
             let failure = failure.take();

@@ -1,7 +1,7 @@
 use std::{io::Read, net::TcpListener, str};
 
 use common::{app, client::Probe, upgrade::OWNED_HEADERS};
-use dope::core::{ io::Reclaimed};
+use dope::core::io::Reclaimed;
 use sark_http::field;
 use sark_ws::{client, client::headers};
 
@@ -77,43 +77,48 @@ fn config_rejects_injection() {
 
 #[test]
 fn owned_headers_are_unique() {
-    let mut retired = Vec::new();
+    let mut retired = dope_test::reclaim::Events(Vec::new());
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind handshake probe");
         let addr = sock.local_addr().expect("handshake probe address");
-        let ((), req) = dope::core::platform::thread::raw::scope(move || {
-            let (mut stream, _) = sock.accept().expect("accept handshake probe");
-            let req = app::Upgrade::new(&stream).try_head().expect("request head");
-            app::Upgrade::new(&stream)
-                .try_respond(&app::Head::new(&req).try_accept().expect("opening accept"))
-                .expect("opening response");
-            while stream.read(&mut [0; 64]).expect("client close") != 0 {}
-            req
-        }, dope::runtime::process::STACK, |join| {
-            let result = (|| {
-            let config = {
-                let agent = String::from("sark\tcafé");
-                let name = String::from("X-Configured");
-                let value = String::from("config");
-                let config = client::Config::new("[::1]:443", "/ws/%2F?q=%0D%0A");
-                let config = config.expect("endpoint");
-                let config = config.user_agent(agent.as_str());
-                let config = config.expect("agent");
-                let config = config.with_header(name.as_str(), value.as_str());
-                let config = config.expect("header");
-                let config = config.with_header("X-Removed", "gone");
-                config.expect("header")
-            };
-            let probe =
-                Probe::new(addr, config).with_headers(vec![("X-Dynamic".into(), "handler".into())]);
-            let probe = probe.expect("headers");
-            drop(probe.omit(vec!["x-removed".into()]).run(
-                common::client::Goal::Open,
-                |event| retired.push(event),
-            ));
-        })();
-            (result, join.finish())
-        })
+        let ((), req) = dope::core::platform::thread::raw::scope(
+            move || {
+                let (mut stream, _) = sock.accept().expect("accept handshake probe");
+                let req = app::Upgrade::new(&stream).try_head().expect("request head");
+                app::Upgrade::new(&stream)
+                    .try_respond(&app::Head::new(&req).try_accept().expect("opening accept"))
+                    .expect("opening response");
+                while stream.read(&mut [0; 64]).expect("client close") != 0 {}
+                req
+            },
+            dope::runtime::process::STACK,
+            |join| {
+                let result = (|| {
+                    let config = {
+                        let agent = String::from("sark\tcafé");
+                        let name = String::from("X-Configured");
+                        let value = String::from("config");
+                        let config = client::Config::new("[::1]:443", "/ws/%2F?q=%0D%0A");
+                        let config = config.expect("endpoint");
+                        let config = config.user_agent(agent.as_str());
+                        let config = config.expect("agent");
+                        let config = config.with_header(name.as_str(), value.as_str());
+                        let config = config.expect("header");
+                        let config = config.with_header("X-Removed", "gone");
+                        config.expect("header")
+                    };
+                    let probe = Probe::new(addr, config)
+                        .with_headers(vec![("X-Dynamic".into(), "handler".into())]);
+                    let probe = probe.expect("headers");
+                    drop(
+                        probe
+                            .omit(vec!["x-removed".into()])
+                            .run(common::client::Goal::Open, &mut retired),
+                    );
+                })();
+                (result, join.finish())
+            },
+        )
         .expect("handshake probe");
         let req = str::from_utf8(&req).expect("ASCII handshake request");
         assert!(req.starts_with("GET /ws/%2F?q=%0D%0A HTTP/1.1\r\nHost: [::1]:443\r\n"));
@@ -149,6 +154,7 @@ fn owned_headers_are_unique() {
             1
         );
     };
+    let retired = retired.0;
     assert!(
         retired
             .iter()

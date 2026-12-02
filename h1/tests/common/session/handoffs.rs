@@ -1,7 +1,10 @@
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, pin::Pin};
 
 use dope::{
-    core::{driver::{self, route}, random},
+    core::{
+        driver::{self, route},
+        random,
+    },
     manifold::{
         app::receive,
         network::{
@@ -17,7 +20,7 @@ use dope::{
 use dope_test::harness::signals::Gate;
 use o3::buffer::{bytes::TryRetain, resident::bound, storage};
 use sark_core::manifold::Content;
-use sark_h1::switch::{self, Engine as _};
+use sark_h1::switch;
 use sark_http::{h1::switch::Kind, payload::fixed};
 
 const SWITCH_LEN: usize = 1024 * 1024;
@@ -117,21 +120,35 @@ impl<'w, 'observe: 'd, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for 
         assert_eq!(chunk.as_ref().first(), Some(&b'R'));
         let length = chunk.as_ref().len();
         let mut output = MaybeUninit::uninit();
-        let output = native.try_output(driver, &mut output).expect("native output");
-        state.try_stage(switch::Transition::new(
-            Kind::Connect,
-            Staged { owner: 7, tail: None },
-        )).ok().expect("HTTP transition");
-        let output = conn::write::Output::stage(
-            output,
-            fixed::Body::new(&SWITCH_BYTES),
+        let output = native
+            .try_output(driver, &mut output)
+            .expect("native output");
+        state
+            .try_stage(switch::Transition::new(
+                Kind::Connect,
+                Staged {
+                    owner: 7,
+                    tail: None,
+                },
+            ))
+            .ok()
+            .expect("HTTP transition");
+        let output = conn::write::Output::stage(output, fixed::Body::new(&SWITCH_BYTES));
+        assert!(
+            conn::write::Output::try_publish(output, (), conn::write::End::Open).is_ok(),
+            "native publication"
         );
-        assert!(conn::write::Output::try_publish(output, (), conn::write::End::Open).is_ok(),
-            "native publication");
-        let tail = chunk.try_retain().expect("retain tail")
-            .project(1..length).map_err(o3::mem::Rejected::discard).expect("restrict tail");
+        let tail = chunk
+            .try_retain()
+            .expect("retain tail")
+            .project(1..length)
+            .map_err(o3::mem::Rejected::discard)
+            .expect("restrict tail");
         let staged = state.staged_mut().expect("switching before drain");
-        assert!(staged.tail.replace(tail).is_none(), "one affine switch tail");
+        assert!(
+            staged.tail.replace(tail).is_none(),
+            "one affine switch tail"
+        );
         this.sent.hit();
         receive::Outcome::Continue
     }

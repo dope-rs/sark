@@ -1,21 +1,24 @@
 use dope_quic::wire::stream::Direction;
 use sark_http::{self, field::metadata::section::rules};
 
-use crate::{
-    conn,
-    conn::{io::write::feedback::FeedbackMut, output},
-    frame, stream,
-};
+use crate::{conn, conn::io::write::feedback::FeedbackMut, frame, stream};
 
 /// Exclusive capability for mutating one connection's critical H3 streams.
 #[repr(transparent)]
-pub struct Control<'a, 'd, P: rules::Policy = rules::RetainRaw, A: rules::Push = rules::RejectPush>
-{
-    conn: &'a mut conn::Connection<'d, P, A>,
+pub struct Control<
+    'a,
+    'd,
+    P: rules::Policy = rules::RetainRaw,
+    A: rules::Push = rules::RejectPush,
+    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+> {
+    conn: &'a mut conn::Connection<'d, P, A, H>,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push> Control<'a, 'd, P, A> {
-    pub(in crate::conn) const fn new(conn: &'a mut conn::Connection<'d, P, A>) -> Self {
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
+    Control<'a, 'd, P, A, H>
+{
+    pub(in crate::conn) const fn new(conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
 
@@ -37,7 +40,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Control<'a, 'd, P, A> {
         let prefix = {
             let stream = frame::Stream::control(&conn.settings.local_settings)
                 .map_err(conn::Error::Parse)?;
-            output::WritePrefix::try_encode(&stream)?
+            crate::frame::Prefix::try_encode(&stream, crate::frame::Wire::encoded_len(&stream))?
         };
         conn.queues.enqueue(target, prefix)?;
         conn.session.control = Some(target);
@@ -95,7 +98,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Control<'a, 'd, P, A> {
             .qpack_encoder
             .plan_limit(capacity)
             .map_err(conn::Error::Encode)?;
-        let prefix = output::WritePrefix::from(&limit);
+        let prefix = crate::frame::Prefix::from(&limit);
         conn.queues.enqueue(target, prefix)?;
         limit.commit();
         Ok(())

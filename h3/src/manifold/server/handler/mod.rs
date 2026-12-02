@@ -1,42 +1,32 @@
 //! QUIC mux handler that drives generated HTTP/3 tasks.
-use dope::core::{
-    driver::{result::SubmitCause, schedule},
-    io::datagram::{ReceiveError, Residency},
+use std::{marker, net::SocketAddr, pin::Pin};
+
+use dope::{
+    core::{
+        driver::{result::SubmitCause, route, schedule, schedule::clock},
+        io::datagram::{ReceiveError, Residency},
+    },
+    manifold::network::datagram::{RejectCause, send},
 };
-
-use crate::manifold::server::deadline::state::State;
-pub(super) mod mode;
-pub(super) mod tasks;
-use std::marker;
-
 use dope_quic::{
-    conn::id,
+    conn::{id, scope, stream::BoundEvent},
+    errors,
     runtime::{mux, mux::handler},
-    stream::Retain,
+    stream::{self, Retain},
     wire::stream::Id,
 };
-use handler::{
-    hook::{
-        data::{release, stream},
-        life::{close, closing, create, ready},
-        wire::{cert, endpoint, packet, socket},
-    },
-    net,
-};
-use mux::app;
+use o3::buffer::hold::evidence;
 use sark_core::{
     duplex,
     life::{
         self,
-        endpoint::{Event, Mode, Observer, Outcome, Snapshot},
-        mode::Observed,
+        endpoint::{Event, Mode, Outcome, Snapshot},
         session,
     },
     manifold::task::app::Spec,
 };
 use sark_http::{field::metadata::block, payload::compress::dynamic::hash};
 use schedule::ready::task::owner;
-use task::receive;
 
 use crate::{
     frame, manifold,
@@ -45,16 +35,13 @@ use crate::{
         server::{self, deadline, failure, rotation, task},
     },
 };
+use task::receive;
+
+pub(super) mod mode;
+pub(super) mod tasks;
 
 #[pin_project::pin_project(!Unpin)]
-pub struct Handler<
-    'd,
-    R: Spec<'d>,
-    O,
-    L = session::Disabled,
-    E = deadline::Disabled,
-    Q = packet::On,
-> {
+pub struct Handler<'d, R: Spec<'d>, O, L = session::Disabled, E = deadline::Disabled> {
     #[pin]
     pub(super) router: R,
     observer: O,
@@ -63,9 +50,8 @@ pub struct Handler<
     lifetime: L,
     deadline: E,
     driver: marker::PhantomData<fn(&'d ()) -> &'d ()>,
-    packet: marker::PhantomData<fn() -> Q>,
 }
-impl<'d, R, M, L, E, Q> Handler<'d, R, M, L, E, Q>
+impl<'d, R, M, L, E> Handler<'d, R, M, L, E>
 where
     R: Spec<'d>,
 {
@@ -89,397 +75,391 @@ where
             lifetime,
             deadline,
             driver: marker::PhantomData,
-            packet: marker::PhantomData,
         }
     }
-    fn accept<const ID: u8, const FLUSH: bool, B>(
-        event: stream::Event<'_, 'd, Self, ID, B, id::Driver<'d>>,
+    fn accept<'scope, const ID: u8, const FLUSH: bool, B>(
+        self: Pin<&'scope mut Self>,
+        state: &'scope mut server::Session<'d, R, ID, L, E::State, M::Retention>,
+        mut conn: scope::Access<'scope, 'd, ID, B>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+        event: BoundEvent<'scope>,
+        now: clock::Moment<'d>,
     ) -> mux::Disposition
     where
         L: rotation::Policy<'d>,
         E: deadline::Policy<'d>,
-        E::State: State<'d>,
         R: server::Application<'d, ID>,
-        M: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        M::Retention: dope_quic::stream::release::Mode,
+        M: server::Mode<'d, ID>,
         B: Retain<'d>,
-        Self: handler::Handler<
-                'd,
-                ID,
-                B,
-                id::Driver<'d>,
-                Connection = server::Session<'d, R, ID, L, E::State, M::Retention>,
-            >,
     {
-        let (this, mut slot, handle, event, now) = event.into();
-        let (ready, result) = {
-            let (state, conn) = slot.split();
-            let this = this.project();
-            let result = receive::accept::<FLUSH, R, M, L, E::State, ID, B, true>(
-                state,
-                this.router,
-                this.observer,
-                conn,
-                handle,
-                manifold::Notification::resident(event),
-                now,
-            );
-            conn.application().sync(state.deadline());
-            (state.has_work(), result)
-        };
-        slot.set_ready(ready);
+        let this = self.project();
+        let result = receive::accept::<FLUSH, R, M, L, E::State, ID, B>(
+            state,
+            this.router,
+            this.observer,
+            &mut conn,
+            handle,
+            manifold::Notification::resident(event),
+            now,
+        );
+        conn.sync_deadline(state.deadline());
+        conn.set_ready(state.has_work());
         result
     }
+
+    fn settled<const ID: u8>(
+        self: Pin<&mut Self>,
+        owner: send::Owner<'d, route::KeyTag<ID>>,
+        outcome: &send::Outcome,
+        bytes: usize,
+    ) where
+        M: server::Mode<'d, ID>,
+    {
+        let observer = self.project().observer;
+        let outcome = match outcome {
+            send::Outcome::Sent(bytes) => Outcome::Sent { bytes: *bytes },
+            send::Outcome::Failed(errno) | send::Outcome::GsoFailed(errno) => {
+                Outcome::Failed { errno: *errno }
+            }
+            send::Outcome::Submit(error) => {
+                if error.cause() == SubmitCause::IdentityExhausted {
+                    failure::Sink::failure(observer, failure::Event::Submit(*error));
+                }
+                Outcome::Submit(*error)
+            }
+            send::Outcome::Shutdown => Outcome::Shutdown,
+        };
+        Mode::observe(
+            observer,
+            Event::Settled {
+                owner,
+                bytes,
+                outcome,
+            },
+        );
+    }
 }
-impl<'d, R, O, L, E, Q, const ID: u8, B> handler::Handler<'d, ID, B, id::Driver<'d>>
-    for Handler<'d, R, O, L, E, Q>
+
+impl<'d, R, O, L, E, const ID: u8, B> handler::Handler<'d, ID, B, id::Driver<'d>>
+    for Handler<'d, R, O, L, E>
 where
     R: server::Application<'d, ID>,
-    Q: packet::Mode<'d, Self, ID, B, id::Driver<'d>>,
     O: server::Mode<'d, ID>,
     L: rotation::Policy<'d>,
     E: deadline::Policy<'d>,
     B: Retain<'d>,
 {
     type Connection = server::Session<'d, R, ID, L, E::State, O::Retention>;
-    type Create = Self;
-    type Events = O::Events<R, L, E, Q, B>;
-}
+    type Writable = handler::writable::Off;
 
-impl<'d, R, O, L, E, Q, const ID: u8, B> socket::Sink<'d, ID, B, id::Driver<'d>>
-    for Handler<'d, R, O, L, E, Q>
-where
-    R: Spec<'d>,
-    B: Retain<'d>,
-    Self: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    O: Mode<id::Domain<id::Driver<'d>, ID>, net::Owner<id::Driver<'d>, ID>>
-        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-{
-    fn socket(event: socket::Event<'_, Self, ID, id::Driver<'d>>) {
-        let (this, event) = event.into_parts();
-        let observer = this.project().observer;
-        let event = match event {
-            net::Event::Transmit(error) => {
-                let (conn, error) = error.into_parts();
-                failure::Sink::failure(observer, failure::Event::Transmit { conn, error });
-                return;
-            }
-            net::Event::Rejected { error, .. } => {
-                failure::Sink::failure(observer, failure::Event::Rejected(error));
-                return;
-            }
-            net::Event::Receive { endpoint, error } => {
-                if matches!(error, ReceiveError::Submit(error)
-                    if error.cause() == SubmitCause::IdentityExhausted)
-                {
-                    failure::Sink::failure(observer, failure::Event::Receive(error));
-                }
-                Event::Receive { endpoint, error }
-            }
-            net::Event::Accepted(accepted) => Event::Accepted {
-                owner: accepted.owner(),
-                bytes: accepted.bytes(),
-                datagrams: accepted.shape().datagrams(),
-                segmented: accepted.shape().is_segmented(),
-            },
-            net::Event::Transferred(transfer) => Event::Transferred {
-                from: transfer.from(),
-                to: transfer.to(),
-            },
-            net::Event::Settled(settled) => {
-                let outcome = match settled.outcome() {
-                    net::Outcome::Sent(bytes) => Outcome::Sent { bytes: *bytes },
-                    net::Outcome::Failed(errno) | net::Outcome::GsoFailed(errno) => {
-                        Outcome::Failed { errno: *errno }
-                    }
-                    net::Outcome::Submit(error) => {
-                        if error.cause() == SubmitCause::IdentityExhausted {
-                            failure::Sink::failure(observer, failure::Event::Submit(*error));
-                        }
-                        Outcome::Submit(*error)
-                    }
-                    net::Outcome::Shutdown => Outcome::Shutdown,
-                };
-                Event::Settled {
-                    owner: settled.owner(),
-                    bytes: settled.payload().len(),
-                    outcome,
-                }
-            }
-        };
-        Mode::observe(observer, event);
-    }
-}
+    const ESTABLISHED: bool = true;
+    const STREAMS: bool = true;
+    const CLOSING: bool = <O as life::Mode<id::Handle<id::Driver<'d>, ID>, Id>>::ENABLED;
+    const SOCKET: bool = true;
+    const ENDPOINT: bool =
+        <O as Mode<id::Domain<id::Driver<'d>, ID>, send::Owner<'d, route::KeyTag<ID>>>>::ENABLED;
 
-impl<'d, R, O, L, E, Q, const ID: u8, B> closing::Sink<'d, ID, B, id::Driver<'d>>
-    for Handler<'d, R, O, L, E, Q>
-where
-    R: Spec<'d>,
-    B: Retain<'d>,
-    Self: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
-    O::Retention: dope_quic::stream::release::Mode,
-{
-    fn closing(event: closing::Event<'_, 'd, Self, ID, B, id::Driver<'d>>) {
-        let (this, _, handle) = event.into();
-        life::Mode::observe(this.project().observer, life::Event::SessionClosing(handle));
-    }
-}
-
-impl<'d, R, O, L, E, Q, const ID: u8, B> close::Sink<'d, ID, B, id::Driver<'d>>
-    for Handler<'d, R, O, L, E, Q>
-where
-    R: server::Application<'d, ID>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
-    O::Retention: dope_quic::stream::release::Mode,
-    Self: handler::Handler<
-            'd,
-            ID,
-            B,
-            id::Driver<'d>,
-            Connection = server::Session<'d, R, ID, L, E::State, O::Retention>,
-            Create = Self,
-        >,
-    L: rotation::Policy<'d>,
-    E: deadline::Policy<'d>,
-    E::State: State<'d>,
-    B: Retain<'d>,
-{
-    /// QUIC has ended application access and released stream owners; terminal transport may remain.
-    fn close(event: close::Event<'_, 'd, Self, ID, B, id::Driver<'d>>) {
-        let (this, _, state, handle) = event.into_parts();
-        let mut this = this.project();
-        let snapshot = state.cancel_owned(this.router.as_mut(), this.observer, handle);
-        if let Err(cause) =
-            server::Application::try_retire(this.router.as_ref(), owner::Owner::from(handle))
-        {
-            life::Mode::diagnostic(this.observer, &cause);
-        }
-        life::Mode::close(this.observer, handle, move || snapshot.wire_bytes(0));
-    }
-}
-
-impl<'d, R, O, L, E, Q, const ID: u8, B> endpoint::Sink<'d, ID, B, id::Driver<'d>>
-    for Handler<'d, R, Observed<O>, L, E, Q>
-where
-    R: Spec<'d>,
-    B: Retain<'d>,
-    Self: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    O: Observer<id::Domain<id::Driver<'d>, ID>, net::Owner<id::Driver<'d>, ID>>,
-{
-    fn endpoint(event: endpoint::Event<'_, Self, ID, id::Driver<'d>>) {
-        match event {
-            endpoint::Event::Opened { handler, endpoint } => {
-                Observer::observe(
-                    handler.project().observer.observer_mut(),
-                    Event::Opened(endpoint),
-                );
-            }
-            endpoint::Event::Finalized {
-                handler,
-                endpoint,
-                receive,
-            } => {
-                let snapshot = Snapshot {
-                    receive_capacity_bytes: receive.map(Residency::capacity),
-                    receive_resident_bytes: receive.map(Residency::resident),
-                };
-                let observer = handler.project().observer.observer_mut();
-                Observer::observe(&mut *observer, Event::Audit { endpoint, snapshot });
-                Observer::observe(observer, Event::Closed(endpoint));
-            }
-        }
-    }
-}
-
-impl<'d, R, O, L, E, Q, const ID: u8, B> release::Sink<'d, ID, B, id::Driver<'d>>
-    for Handler<'d, R, O, L, E, Q>
-where
-    R: Spec<'d>,
-    B: Retain<'d>,
-    Self: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = o3::buffer::hold::evidence::On>,
-{
-    fn release(event: release::Event<'_, Self, ID, id::Driver<'d>>) -> app::Readiness {
-        let (this, handle, release) = event.into_parts();
-        let mut proof = owners::Projection::new(this.project().observer, handle);
-        dope_quic::stream::release::Sink::release(
-            &mut proof,
-            release.charge,
-            release.source,
-            release.cause,
-        );
-        app::Readiness::Preserve
-    }
-}
-
-impl<'d, R, O, L, E, Q, const ID: u8, B> ready::Sink<'d, ID, B, id::Driver<'d>>
-    for Handler<'d, R, O, L, E, Q>
-where
-    R: server::Application<'d, ID>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: dope_quic::stream::release::Mode,
-    Self: handler::Handler<
-            'd,
-            ID,
-            B,
-            id::Driver<'d>,
-            Connection = server::Session<'d, R, ID, L, E::State, O::Retention>,
-            Create = Self,
-        >,
-    L: rotation::Policy<'d>,
-    E: deadline::Policy<'d>,
-    E::State: State<'d>,
-    B: Retain<'d>,
-{
-    fn established(event: ready::Event<'_, 'd, Self, ID, B, id::Driver<'d>>) {
-        let (this, mut slot, handle, now) = event.into();
-        let ready = {
-            let (state, conn) = slot.split();
-            let this = this.project();
-            let report = match (|| {
-                let owner = state.h3.bind_scope(conn)?.owner();
-                for identity in state.requests.reserved() {
-                    let bound = conn.streams().resident().bind(owner, identity.local())?;
-                    conn.streams().binding().try_prepare(bound)?;
-                }
-                state.h3.egress().start_with(conn, this.observer, handle)
-            })() {
-                Ok(report) => report,
-                Err(error) => {
-                    this.observer.failure(failure::Event::Connection {
-                        conn: handle,
-                        error: &error,
-                    });
-                    manifold::close_connection_scoped(conn, error.code());
-                    return;
-                }
-            };
-            state.account(report);
-            if let Err(error) = rotation::State::try_open(&mut state.rotation, this.lifetime, now) {
-                this.observer.failure(failure::Event::Connection {
-                    conn: handle,
-                    error: &error,
-                });
-                manifold::close_connection_scoped(conn, frame::ErrorCode::Internal);
-                return;
-            }
-            conn.application().sync(state.deadline());
-            life::Mode::observe(this.observer, life::Event::SessionEstablished(handle));
-            state.has_work()
-        };
-        slot.set_ready(ready);
-    }
-}
-
-impl<'d, R, O, L, E, Q, const ID: u8, B> create::Mode<'d, Self, ID, B, id::Driver<'d>>
-    for Handler<'d, R, O, L, E, Q>
-where
-    R: server::Application<'d, ID>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: dope_quic::stream::release::Mode,
-    Self: handler::Handler<
-            'd,
-            ID,
-            B,
-            id::Driver<'d>,
-            Connection = server::Session<'d, R, ID, L, E::State, O::Retention>,
-            Create = Self,
-        >,
-    L: rotation::Policy<'d>,
-    E: deadline::Policy<'d>,
-    E::State: State<'d>,
-    B: Retain<'d>,
-{
-    fn create(
-        event: create::Event<'_, 'd, Self, ID, B, id::Driver<'d>>,
-    ) -> create::Decision<server::Session<'d, R, ID, L, E::State, O::Retention>> {
-        let (this, mut conn, handle) = event.into_parts();
-        let view = this.as_ref().project_ref();
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        mut conn: scope::Access<'scope, 'd, ID, B>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+    ) -> Option<Self::Connection> {
+        let view = self.as_ref().project_ref();
         let session = match server::Session::try_new(view.config, view.deadline, view.seed.clone())
         {
             Ok(session) => session,
             Err(error) => {
                 failure::Sink::failure(
-                    this.project().observer,
+                    self.project().observer,
                     failure::Event::Create {
                         conn: handle,
                         error: &error,
                     },
                 );
                 manifold::close_connection_scoped(&mut conn, frame::ErrorCode::Internal);
-                return create::Decision::Reject;
+                return None;
             }
         };
         if let Err(cause) = server::Application::register(
-            this.as_ref().project_ref().router,
+            self.as_ref().project_ref().router,
             owner::Owner::from(handle),
         ) {
-            life::Mode::diagnostic(this.project().observer, &cause);
+            life::Mode::diagnostic(self.project().observer, &cause);
             manifold::close_connection_scoped(&mut conn, frame::ErrorCode::Internal);
-            return create::Decision::Reject;
+            return None;
         }
-        life::Mode::observe(this.project().observer, life::Event::SessionOpened(handle));
-        create::Decision::Install(session)
+        life::Mode::observe(self.project().observer, life::Event::SessionOpened(handle));
+        Some(session)
+    }
+
+    fn established<'scope>(
+        self: Pin<&'scope mut Self>,
+        state: &'scope mut Self::Connection,
+        mut conn: scope::Access<'scope, 'd, ID, B>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+        now: clock::Moment<'d>,
+    ) {
+        let this = self.project();
+        let started = 'start: {
+            let owner = match state.h3.bind_scope(&mut conn) {
+                Ok(scope) => scope.owner(),
+                Err(error) => break 'start Err(error),
+            };
+            for identity in state.requests.entries.reserved() {
+                let bound = match conn.bind_resident(owner, identity.local()) {
+                    Ok(bound) => bound,
+                    Err(error) => break 'start Err(error.into()),
+                };
+                if let Err(error) = conn.try_prepare(bound) {
+                    break 'start Err(error.into());
+                }
+            }
+            state
+                .h3
+                .egress()
+                .start_with(&mut conn, this.observer, handle)
+        };
+        let report = match started {
+            Ok(report) => report,
+            Err(error) => {
+                this.observer.failure(failure::Event::Connection {
+                    conn: handle,
+                    error: &error,
+                });
+                manifold::close_connection_scoped(&mut conn, error.code());
+                return;
+            }
+        };
+        state.account(report);
+        if let Err(error) = rotation::State::try_open(&mut state.rotation, this.lifetime, now) {
+            this.observer.failure(failure::Event::Connection {
+                conn: handle,
+                error: &error,
+            });
+            manifold::close_connection_scoped(&mut conn, frame::ErrorCode::Internal);
+            return;
+        }
+        conn.sync_deadline(state.deadline());
+        life::Mode::observe(this.observer, life::Event::SessionEstablished(handle));
+        conn.set_ready(state.has_work());
+    }
+
+    fn stream<'scope>(
+        self: Pin<&'scope mut Self>,
+        state: &'scope mut Self::Connection,
+        conn: scope::Access<'scope, 'd, ID, B>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+        event: BoundEvent<'scope>,
+        now: clock::Moment<'d>,
+    ) -> mux::Disposition {
+        self.accept::<ID, true, B>(state, conn, handle, event, now)
+    }
+
+    fn early_stream<'scope>(
+        self: Pin<&'scope mut Self>,
+        state: &'scope mut Self::Connection,
+        conn: scope::Access<'scope, 'd, ID, B>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+        event: BoundEvent<'scope>,
+        now: clock::Moment<'d>,
+    ) -> mux::Disposition {
+        self.accept::<ID, false, B>(state, conn, handle, event, now)
+    }
+
+    fn closing<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut Self::Connection,
+        _: scope::Access<'scope, 'd, ID, B>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+    ) {
+        life::Mode::observe(self.project().observer, life::Event::SessionClosing(handle));
+    }
+
+    fn close(
+        self: Pin<&mut Self>,
+        _: handler::Close<'_>,
+        state: Self::Connection,
+        handle: id::Handle<id::Driver<'d>, ID>,
+    ) {
+        let mut this = self.project();
+        let snapshot = state.cancel_owned(this.router.as_mut(), this.observer, handle);
+        if let Err(cause) =
+            server::Application::try_retire(this.router.as_ref(), owner::Owner::from(handle))
+        {
+            life::Mode::diagnostic(this.observer, &cause);
+        }
+        if let Some(observer) = life::Mode::observer(this.observer) {
+            life::Observer::audit(observer, handle, snapshot.wire_bytes(0));
+            life::Observer::observe(observer, life::Event::SessionClosed(handle));
+        }
+    }
+
+    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
+        failure::Packet::receive(self.project().observer, from, len, error);
+    }
+
+    fn transmit(self: Pin<&mut Self>, error: errors::Transmit<id::Driver<'d>, ID>) {
+        let (conn, error) = error.into_parts();
+        self.project()
+            .observer
+            .failure(failure::Event::Transmit { conn, error });
+    }
+
+    fn rejected(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, ID>, error: RejectCause) {
+        self.project()
+            .observer
+            .failure(failure::Event::Rejected(error));
+    }
+
+    fn receive_error(
+        self: Pin<&mut Self>,
+        endpoint: id::Domain<id::Driver<'d>, ID>,
+        error: ReceiveError,
+    ) {
+        let observer = self.project().observer;
+        if matches!(error, ReceiveError::Submit(error)
+            if error.cause() == SubmitCause::IdentityExhausted)
+        {
+            failure::Sink::failure(observer, failure::Event::Receive(error));
+        }
+        Mode::observe(observer, Event::Receive { endpoint, error });
+    }
+
+    fn accepted(
+        self: Pin<&mut Self>,
+        endpoint: id::Domain<id::Driver<'d>, ID>,
+        owner: send::owners::Queued<'d, route::KeyTag<ID>>,
+        _: SocketAddr,
+        bytes: usize,
+        shape: handler::Shape,
+    ) {
+        let (datagrams, segmented) = match shape {
+            handler::Shape::Plain => (std::num::NonZero::<usize>::MIN, false),
+            handler::Shape::Segmented { datagrams, .. } => (datagrams, true),
+        };
+        Mode::observe(
+            self.project().observer,
+            Event::Accepted {
+                endpoint,
+                owner: send::Owner::Queued(owner),
+                bytes,
+                datagrams,
+                segmented,
+            },
+        );
+    }
+
+    fn transferred(
+        self: Pin<&mut Self>,
+        endpoint: id::Domain<id::Driver<'d>, ID>,
+        queued: send::owners::Queued<'d, route::KeyTag<ID>>,
+        flight: send::owners::Flight<'d, route::KeyTag<ID>>,
+    ) {
+        Mode::observe(
+            self.project().observer,
+            Event::Transferred {
+                endpoint,
+                from: send::Owner::Queued(queued),
+                to: send::Owner::Flight(flight),
+            },
+        );
+    }
+
+    fn settled_queued(
+        self: Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, ID>,
+        owner: send::owners::Queued<'d, route::KeyTag<ID>>,
+        _: SocketAddr,
+        outcome: &send::Outcome,
+        payload: &[u8],
+        _: clock::Moment<'d>,
+    ) {
+        self.settled::<ID>(send::Owner::Queued(owner), outcome, payload.len());
+    }
+
+    fn settled_flight(
+        self: Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, ID>,
+        owner: send::owners::Flight<'d, route::KeyTag<ID>>,
+        _: SocketAddr,
+        outcome: &send::Outcome,
+        payload: &[u8],
+        _: clock::Moment<'d>,
+    ) {
+        self.settled::<ID>(send::Owner::Flight(owner), outcome, payload.len());
+    }
+
+    fn opened(self: Pin<&mut Self>, endpoint: id::Domain<id::Driver<'d>, ID>) {
+        Mode::observe(self.project().observer, Event::Opened(endpoint));
+    }
+
+    fn finalized(
+        self: Pin<&mut Self>,
+        endpoint: id::Domain<id::Driver<'d>, ID>,
+        receive: Option<Residency>,
+    ) {
+        let snapshot = Snapshot {
+            receive_capacity_bytes: receive.map(Residency::capacity),
+            receive_resident_bytes: receive.map(Residency::resident),
+        };
+        let observer = self.project().observer;
+        Mode::observe(observer, Event::Audit { endpoint, snapshot });
+        Mode::observe(observer, Event::Closed(endpoint));
     }
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8, B> stream::Sink<'d, ID, B, id::Driver<'d>>
-    for Handler<'d, R, O, L, E, Q>
-where
-    R: server::Application<'d, ID>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-        + Mode<id::Domain<id::Driver<'d>, ID>, net::Owner<id::Driver<'d>, ID>>
-        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    Self: handler::Handler<
-            'd,
-            ID,
-            B,
-            id::Driver<'d>,
-            Connection = server::Session<'d, R, ID, L, E::State, O::Retention>,
-            Create = Self,
-        >,
-    O::Retention: dope_quic::stream::release::Mode,
-    L: rotation::Policy<'d>,
-    E: deadline::Policy<'d>,
-    E::State: State<'d>,
-    B: Retain<'d>,
-{
-    fn stream(event: stream::Event<'_, 'd, Self, ID, B, id::Driver<'d>>) -> mux::Disposition {
-        Self::accept::<ID, true, B>(event)
-    }
-
-    fn early(event: stream::Event<'_, 'd, Self, ID, B, id::Driver<'d>>) -> mux::Disposition {
-        Self::accept::<ID, false, B>(event)
-    }
-}
-
-impl<'d, R, O, L, E, Q, const ID: u8, B> packet::Sink<'d, ID, B, id::Driver<'d>>
-    for Handler<'d, R, O, L, E, Q>
+impl<'d, R, O, L, E, const ID: u8> stream::release::Sink<id::Handle<id::Driver<'d>, ID>>
+    for Pin<&mut Handler<'d, R, O, L, E>>
 where
     R: Spec<'d>,
-    B: Retain<'d>,
-    O: failure::Packet,
+    O: server::Mode<'d, ID>,
 {
-    fn packet(event: packet::Event<'_, Self>) {
-        let (handler, from, error, len) = event.into_parts();
-        handler.project().observer.packet(from, len, error);
+    type Mode = O::Retention;
+
+    fn release(
+        &mut self,
+        handle: id::Handle<id::Driver<'d>, ID>,
+        charge: <Self::Mode as evidence::Mode>::Projection,
+        source: stream::send::admit::Source,
+        cause: stream::release::Cause,
+    ) {
+        stream::release::Sink::release(
+            &mut owners::Projection::new(self.as_mut().project().observer, handle),
+            (),
+            charge,
+            source,
+            cause,
+        );
     }
 }
 
-impl<'d, R, O, L, E, Q, const ID: u8> cert::Sink<ID, id::Driver<'d>> for Handler<'d, R, O, L, E, Q>
+impl<'peer, 'd, R, O, L, E, const ID: u8>
+    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
+    for Pin<&mut Handler<'d, R, O, L, E>>
 where
     R: Spec<'d>,
-    O: failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+    O: server::Mode<'d, ID>,
 {
-    fn certificate(event: cert::Event<'_, '_, Self, ID, id::Driver<'d>>) {
-        let (handler, _, _, error) = event.into_parts();
-        handler
+    const DIAGNOSTICS: bool = true;
+
+    fn certificate(
+        &mut self,
+        _: id::Handle<id::Driver<'d>, ID>,
+        _: &'peer SocketAddr,
+        error: &dope_quic::rustls::Error,
+    ) {
+        self.as_mut()
             .project()
             .observer
             .failure(failure::Event::Certificate(error));
+    }
+
+    fn diagnostic(
+        &mut self,
+        from: &'peer SocketAddr,
+        len: usize,
+        error: &errors::detail::Diagnostic,
+    ) {
+        failure::Packet::diagnostic(self.as_mut().project().observer, *from, len, error);
     }
 }

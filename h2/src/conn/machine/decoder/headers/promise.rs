@@ -5,7 +5,13 @@ use conn::{
 };
 use registry::store;
 use sark_core::life::session;
-use sark_http::field::metadata::section::rules;
+use sark_http::field::metadata::{
+    block,
+    section::{
+        rules,
+        state::decode::{Final, Head},
+    },
+};
 
 use crate::{
     conn,
@@ -35,12 +41,12 @@ impl Promise {
         assoc: registry::Association,
         outbound: &mut outputs::Outbound<'d>,
         state: &mut state::State<R>,
-        prepared: header::Prepared<'_, 'd, F, C, E>,
+        prepared: header::Prepared<'_, 'd, F, C, E, R>,
     ) -> Result<(), conn::Error>
     where
         R: crate::Role,
         F: rules::Policy,
-        C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+        C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
         E: event::Evidence,
     {
         let state::State {
@@ -79,7 +85,7 @@ impl Promise {
                 return Err(conn::Error::Protocol(conn::Protocol::Peer {
                     actual: target,
                     last: seen.last_peer_id(),
-                    endpoint: R::ENDPOINT,
+                    endpoint: crate::Endpoint::of::<R>(),
                 }));
             }
             store::Admission::Full(opening) => {
@@ -98,16 +104,88 @@ impl Promise {
                 return outbound.reset(target, numbers::ErrorCode::RefusedStream);
             }
         };
-        match prepared.validation() {
-            header::Validation::Valid => {}
-            header::Validation::Rejected(_) => {
-                prepared.discard();
-                opening.commit();
-                return outbound.reset(target, numbers::ErrorCode::ProtocolError);
-            }
+        let header::Prepared {
+            frame,
+            event,
+            head,
+            validation,
+        } = prepared;
+        match head {
+            Final::Initial(head, framing) => Self::reserve(
+                vacant,
+                opening,
+                header::Prepared {
+                    frame,
+                    event,
+                    head,
+                    validation,
+                },
+                framing,
+                peer,
+                local,
+                outbound,
+                id,
+                target,
+            ),
+            Final::Other(head, framing) => Self::reserve(
+                vacant,
+                opening,
+                header::Prepared {
+                    frame,
+                    event,
+                    head,
+                    validation,
+                },
+                framing,
+                peer,
+                local,
+                outbound,
+                id,
+                target,
+            ),
+            Final::Rejected(head) => super::refuse(
+                header::Prepared {
+                    frame,
+                    event,
+                    head,
+                    validation,
+                },
+                opening,
+                outbound,
+                target,
+                numbers::ErrorCode::ProtocolError,
+            ),
+        }
+    }
+
+    fn reserve<'d, R, F, C, E, T>(
+        vacant: store::Vacant<'_>,
+        opening: registry::Peer<'_, R>,
+        prepared: header::Prepared<'_, 'd, F, C, E, R, Head<F, T>>,
+        framing: block::Framing,
+        peer: &conn::config::Settings,
+        local: &conn::config::Settings,
+        outbound: &mut outputs::Outbound<'d>,
+        id: stream::Id,
+        target: stream::Id,
+    ) -> Result<(), conn::Error>
+    where
+        R: crate::Role,
+        F: rules::Policy,
+        C: session::Storage,
+        E: event::Evidence,
+    {
+        if matches!(prepared.validation(), header::Validation::Rejected(_)) {
+            return super::refuse(
+                prepared,
+                opening,
+                outbound,
+                target,
+                numbers::ErrorCode::ProtocolError,
+            );
         }
         let mut lifecycle = stream::Lifecycle::reserved();
-        lifecycle.method = prepared.method();
+        lifecycle.method = framing.method();
         let key = vacant.insert(
             lifecycle,
             peer.initial_window_size,
@@ -124,7 +202,7 @@ impl Promise {
         'd,
         R: crate::Role,
         F: rules::Policy,
-        C: session::Storage + o3::buffer::raw::Convert<o3::buffer::resident::Shared<'d>>,
+        C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
         A: rules::Push,
         E: event::Evidence,
     >(
@@ -171,7 +249,7 @@ impl Promise {
                     start,
                     len,
                     total,
-                    kind: rules::Kind::PushPromise,
+                    kind: block::Kind::PushPromise,
                 },
             )?;
             Self {
@@ -193,14 +271,14 @@ impl Promise {
         let ingress::Ingress { input, headers, .. } = ingress;
         let mut input = header::Input::Queued(input);
         headers.begin::<C, A>(
-            Some(rules::Kind::PushPromise),
+            Some(block::Kind::PushPromise),
             pending,
             &mut input,
             headers::Fragment {
                 start,
                 len,
                 total,
-                kind: rules::Kind::PushPromise,
+                kind: block::Kind::PushPromise,
             },
         )
     }

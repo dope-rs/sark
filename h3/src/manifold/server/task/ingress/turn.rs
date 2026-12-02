@@ -1,7 +1,7 @@
 use core::ops::ControlFlow;
 use dope::core::driver::schedule::ready;
 use dope_quic::{conn::id, stream, wire::stream::Id};
-use sark_core::{body, life};
+use sark_core::life;
 
 use crate::{
     conn::io::ingress::schedule,
@@ -19,18 +19,8 @@ use crate::{
     },
 };
 
-pub(in crate::manifold::server) fn drive<
-    'scope,
-    'd,
-    R,
-    O,
-    L,
-    E,
-    B,
-    const ID: u8,
-    const RECONCILE: bool,
->(
-    item: Item<'_, 'scope, 'd, R, O, L, E, B, ID, RECONCILE>,
+pub(in crate::manifold::server) fn drive<'scope, 'd, R, O, L, E, B, const ID: u8>(
+    item: Item<'_, 'scope, 'd, R, O, L, E, B, ID>,
     lifetime: &L,
     parent: ready::Target<'d>,
 ) where
@@ -105,57 +95,14 @@ pub(in crate::manifold::server) fn drive<
             return;
         }
         Some(Work::Resume) => {
-            state.requests.resume();
+            state.requests.entries.resume();
             return;
         }
         None => {}
     }
-    let input = match state.requests.next() {
-        Ok(Some(raw::Ready::Reply(request))) => {
-            let flush = request.poll_response::<false, false, false, 0, _, _, _, RECONCILE>(
-                &mut state.h3,
-                &mut state.deadline,
-                router.as_mut(),
-                life,
-                conn,
-                handle,
-                now,
-                [],
-            );
-            if flush {
-                state.flush_h3(life, conn, handle);
-            }
-            return;
-        }
-        Ok(Some(raw::Ready::Duplex(mut request))) => {
-            let next = session::connect::poll(request.duplex(), &mut state.h3, life, conn, handle);
-            let done = request.complete_duplex(next);
-            session::connect::finish(done, state, life, conn, handle, now);
-            return;
-        }
-        Ok(Some(raw::Ready::Input(request))) => {
-            match request.drive(
-                router.as_mut(),
-                server::Head {
-                    h3: &mut state.h3,
-                    deadline: &mut state.deadline,
-                    life,
-                    conn,
-                    handle,
-                    now,
-                },
-                body::DEFAULT_BUILD_STEP_BUDGET,
-                parent,
-            ) {
-                ControlFlow::Break(()) => return,
-                ControlFlow::Continue(input) => input,
-            }
-        }
-        Ok(None) => None,
-        Err(error) => {
-            manifold::close_connection_scoped(conn, server::request_error_code(error));
-            return;
-        }
+    let input = match raw::drive(state, router.as_mut(), life, conn, handle, now, parent) {
+        ControlFlow::Break(()) => return,
+        ControlFlow::Continue(input) => input,
     };
     if let Some(id) = input
         && schedule::Status::new(state.h3.h3()).data_held(id.stream_id())

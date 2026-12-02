@@ -1,12 +1,12 @@
 use o3::buffer::{
     storage,
-    write::{Init as _, Sink as _, Slice, SpareExt as _, consume},
+    write::{self, Init as _, Sink as _, consume},
 };
 
 use crate::{frame, inbound};
 
 enum Target<'a> {
-    Inline(Slice<'a, &'a mut usize>),
+    Inline(write::raw::Slice<'a, &'a mut usize>),
     Owned(&'a mut storage::Owned),
 }
 
@@ -22,7 +22,7 @@ impl<'a> Response<'a> {
     pub const FORBIDDEN: &'static [u8] =
         b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
-    pub(super) fn new(write: Slice<'a, &'a mut usize>) -> Self {
+    pub(super) fn new(write: write::raw::Slice<'a, &'a mut usize>) -> Self {
         let user = write.remaining();
         Self {
             target: Target::Inline(write),
@@ -50,7 +50,7 @@ impl<'a> Response<'a> {
 
     /// Writes the complete opening response into already reserved output.
     pub fn upgrade_into(
-        write: Slice<'a, &'a mut usize>,
+        write: write::raw::Slice<'a, &'a mut usize>,
         accept: &[u8; 28],
     ) -> Result<usize, consume::Error> {
         let mut out = Self::new(write);
@@ -61,7 +61,7 @@ impl<'a> Response<'a> {
     pub(super) fn put_raw(&mut self, src: &[u8]) -> Result<(), consume::Error> {
         match &mut self.target {
             Target::Inline(write) => write.write_slice(src)?,
-            Target::Owned(owner) => owner.try_extend(src)?,
+            Target::Owned(owner) => owner.write_slice(src)?,
         }
         self.written += src.len();
         self.user = self.user.saturating_sub(src.len());
@@ -83,13 +83,7 @@ impl<'a> Response<'a> {
         consume::Error::check(required, room)?;
         match &mut self.target {
             Target::Inline(write) => write.try_init(&frame)?,
-            Target::Owned(owner) => {
-                let mut spare = owner.spare();
-                let mut writer = spare.bounded();
-                writer.try_init(&frame)?;
-                writer.commit();
-                spare.commit();
-            }
+            Target::Owned(owner) => owner.try_init(&frame)?,
         }
         self.written += required;
         self.user = self.user.saturating_sub(required);

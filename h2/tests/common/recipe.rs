@@ -1,3 +1,8 @@
+use o3::buffer::segments;
+use sark_core::manifold::{Invoke, Route};
+use sark_http::payload::response::dispatch;
+use std::convert::Infallible;
+
 use std::{cell::Cell, net::SocketAddr};
 
 use dope::{
@@ -12,11 +17,7 @@ use dope::{
     net::tcp,
 };
 use o3::buffer::resident::bound;
-use sark_h2::server::{
-    self,
-    runtime::Plan,
-    service::{Handler, Request},
-};
+use sark_h2::server::{self, runtime::Plan, service::Request};
 use sark_http::payload::{
     fixed,
     response::{Static, headers::Entry, status::Code},
@@ -54,27 +55,6 @@ pub const fn config() -> server::Config {
 
 pub struct Lexical<'a>(pub &'a Cell<usize>);
 
-pub struct Named;
-
-impl Handler for Named {
-    type Egress<'d> = bound::AtMost<4096>;
-    type Output<'req, 'd> = Static<'d, [Entry<'req>; 0]>
-    where
-        Self: 'req,
-        'd: 'req;
-
-    fn handle<'req, 'd>(&'req self, request: Request<'req, 'd>) -> Self::Output<'req, 'd>
-    where
-        'd: 'req,
-    {
-        let body = match request.path() {
-            Some(b"/") => fixed::Body::new(b"named"),
-            _ => fixed::Body::new(b"missing"),
-        };
-        Static::new(Code::OK, [], body)
-    }
-}
-
 impl Lexical<'_> {
     pub fn try_plan() -> Result<Plan<KeyTag<ROUTE>>, server::ConfigError> {
         Plan::new(
@@ -91,19 +71,31 @@ impl Lexical<'_> {
     }
 }
 
-impl Handler for Lexical<'_> {
-    type Egress<'d> = bound::Unbounded;
-    type Output<'req, 'd>
+impl Route<Self> for Lexical<'_> {
+    type Request = Request<'static>;
+    type Kind = dispatch::Sync;
+    type Stream<'d> = dispatch::Never;
+    type Bound<'d> = bound::AtMost<0>;
+}
+
+impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
+    for Lexical<'_>
+{
+    type Response<'req>
         = Static<'d, [Entry<'req>; 1]>
     where
-        Self: 'req,
-        'd: 'req;
+        'd: 'req,
+        Self: 'req;
 
-    fn handle<'req, 'd>(&'req self, _: Request<'req, 'd>) -> Self::Output<'req, 'd>
+    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+        _: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+        state: &'state Self,
+    ) -> Self::Response<'req>
     where
+        'state: 'req,
         'd: 'req,
     {
-        self.0.set(self.0.get() + 1);
+        state.0.set(state.0.get() + 1);
         Static::new(Code::OK, [TEXT], fixed::Body::new(b""))
     }
 }
@@ -113,12 +105,20 @@ pub struct Construction<'a>(pub &'a Cell<bool>);
 impl<O> server::app::Response<O> for Construction<'_> {}
 impl<E, O> server::app::Diagnostic<E, O> for Construction<'_> {}
 
-impl<'d> server::runtime::app::Fault<
-    'd, dope::manifold::network::wire::Identity, std::convert::Infallible,
-    KeyTag<0>, server::runtime::Build<o3::alloc::Error>,
-> for Construction<'_> {
+impl<'d>
+    server::runtime::app::Fault<
+        'd,
+        dope::manifold::network::wire::Identity,
+        std::convert::Infallible,
+        KeyTag<0>,
+        server::runtime::Build<o3::alloc::Error>,
+    > for Construction<'_>
+{
     fn construction(&mut self, cause: server::runtime::Build<o3::alloc::Error>) {
-        assert_eq!(cause, server::runtime::Build::App(o3::alloc::Error::Overflow));
+        assert_eq!(
+            cause,
+            server::runtime::Build::App(o3::alloc::Error::Overflow)
+        );
         self.0.set(true);
     }
 }

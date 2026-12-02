@@ -1,3 +1,4 @@
+use sark_http::field::metadata::block;
 use std::cell::Cell;
 
 use crate::common::{
@@ -20,7 +21,7 @@ use sark_http::field::literal;
 
 #[test]
 fn push_grant_commit() {
-    let mut conn = Connection::with_role(Role::Client).expect("connection");
+    let mut conn = Connection::<_, _, block::Response>::new().expect("connection");
     assert!(matches!(
         Send::new(&mut conn).max_push(1),
         Err(Error::ControlMissing)
@@ -53,7 +54,7 @@ fn push_grant_commit() {
 fn push_history() {
     let mut config = options::Config::default();
     config.streams.capacity = 1;
-    let mut conn = Connection::with_config(Role::Server, config).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
     conn.allow_push(Role::Server, 2).expect("grant");
     conn.control()
         .open(Id::new(3).expect("control"))
@@ -83,7 +84,7 @@ fn push_history() {
 
 #[test]
 fn promise_mismatch_atomic() {
-    let mut conn = Connection::with_role(Role::Server).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     conn.allow_push(Role::Server, 0).expect("grant");
     let mut fields = [
         literal!(entry(b":method", b"GET")),
@@ -110,7 +111,7 @@ fn promise_mismatch_atomic() {
 
 #[test]
 fn promise_source_once() {
-    let mut conn = Connection::with_role(Role::Server).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     conn.allow_push(Role::Server, 0).expect("grant");
     let first = [
         literal!(entry(b":method", b"GET")),
@@ -143,7 +144,7 @@ fn promise_source_once() {
 
 #[test]
 fn goaway_stops_new_pushes() {
-    let mut conn = Connection::with_role(Role::Server).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     conn.allow_push(Role::Server, 2).expect("grant");
     conn.promise(0).expect("initial promise");
     Receive::new(&mut conn)
@@ -173,7 +174,7 @@ fn goaway_stops_new_pushes() {
 fn promise_history_bound() {
     let mut config = options::Config::default();
     config.egress.resident_bytes = 512;
-    let mut conn = Connection::with_config(Role::Server, config).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
     conn.allow_push(Role::Server, 2).expect("grant");
     for id in [0, 1] {
         conn.promise(id).expect("retained promise");

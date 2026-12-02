@@ -4,7 +4,6 @@ use crate::manifold::{
     Phase,
     server::{deadline::state::State, failure::Build},
 };
-pub(super) mod connect;
 pub(super) mod egress;
 pub(in crate::manifold) mod finish;
 pub(super) mod input;
@@ -22,7 +21,7 @@ use io::ingress::schedule;
 use owners::Projection;
 use requests::{
     book,
-    exchange::{Reset, Stop, Termination},
+    exchange::{Reset, Termination},
 };
 use retire::Retire;
 use sark_core::{
@@ -31,7 +30,7 @@ use sark_core::{
 };
 
 use crate::{
-    conn::{event, io, io::write::Gate},
+    conn::{io, io::write::Gate},
     frame,
     link::Flush,
     manifold,
@@ -53,7 +52,7 @@ pub(super) enum Drive {
 }
 
 pub(in crate::manifold) fn discard_response<C: Copy>(
-    h3: &mut manifold::Session<'_, impl rules::Policy>,
+    h3: &mut manifold::Session<'_, impl rules::Policy, sark_http::field::metadata::block::Plan>,
     life: &mut impl life::Mode<C, Id>,
     handle: C,
     stream: Id,
@@ -74,10 +73,11 @@ pub struct Session<
     E = deadline::Disabled,
     M: dope_quic::stream::release::Mode = o3::buffer::hold::evidence::Off,
 > {
-    pub(super) h3: manifold::Session<'d, A::Plan>,
-    pub(super) requests: book::Book<'d, A, M, ID>,
+    pub(in crate::manifold) h3:
+        manifold::Session<'d, A::Plan, sark_http::field::metadata::block::Plan>,
+    pub(in crate::manifold) requests: book::Book<'d, A, M, ID>,
     pub(super) rotation: L::Drain,
-    pub(super) deadline: E,
+    pub(in crate::manifold) deadline: E,
 }
 
 impl<
@@ -95,8 +95,7 @@ impl<
         seed: hash::Seed,
     ) -> Result<Self, Build> {
         let mut h3 =
-            manifold::Session::from_seed(event::Role::Server, config.protocol.clone(), seed)
-                .map_err(Build::Protocol)?;
+            manifold::Session::from_seed(config.protocol.clone(), seed).map_err(Build::Protocol)?;
         let requests = book::Book::try_new(config.requests).map_err(Build::Requests)?;
         let deadline = policy
             .try_state(config.requests.capacity())
@@ -122,38 +121,32 @@ impl<
     }
 
     /// Reads the request phase under its connection's resident identity proof.
-    pub fn phase<R: stream::Recv, const RECONCILE: bool>(
+    pub fn phase<R: stream::Recv>(
         &self,
-        quic: &mut scope::Access<'_, 'd, ID, R, RECONCILE>,
+        quic: &mut scope::Access<'_, 'd, ID, R>,
         id: Id,
     ) -> Result<Phase, manifold::Error> {
         let Some(origin) = self.h3.h3().origin() else {
             return Ok(Phase::Missing);
         };
-        let mut streams = quic.streams();
-        let slots = streams.resident();
-        slots.owner(origin)?;
-        let Some(handle) = slots.handle(id) else {
+        quic.resident_owner(origin)?;
+        let Some(handle) = quic.resident_handle(id) else {
             return Ok(Phase::Missing);
         };
         let Some(owner) = requests::Identity::new(handle.local()) else {
             return Ok(Phase::Missing);
         };
-        let Some(index) = streams.binding().try_slot(handle)? else {
+        let Some(index) = quic.try_slot(handle)? else {
             return Ok(Phase::Missing);
         };
-        Ok(self.requests.phase(owner, index))
+        Ok(self.requests.entries.phase(owner, index))
     }
 
-    pub(super) fn expire_due<
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
-        R,
-        const RECONCILE: bool,
-    >(
+    pub(super) fn expire_due<O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>, R>(
         &mut self,
         mut app: pin::Pin<&mut A>,
         life: &mut O,
-        conn: &mut scope::Access<'_, 'd, ID, R, RECONCILE>,
+        conn: &mut scope::Access<'_, 'd, ID, R>,
         handle: id::Handle<id::Driver<'d>, ID>,
         now: clock::Moment<'d>,
     ) -> Result<Drive, deadline::Expire>
@@ -177,31 +170,25 @@ impl<
             .map_err(deadline::Expire::Target)?;
         discard_response(&mut self.h3, life, handle, id.stream_id())
             .map_err(|error| deadline::Expire::Credit(error.into()))?;
-        let held = self.requests.head(id);
+        let held = match self.requests.entries.entry(id) {
+            Ok(entry) => entry.reserve().ok(),
+            Err(_) => None,
+        };
         self.h3
             .ingress()
             .reject(conn, id.stream_id())
             .map_err(deadline::Expire::Credit)?;
         let code = frame::ErrorCode::RequestCancelled;
         let reason = errors::Code::from_u16(code.wire_code());
-        conn.streams()
-            .try_stop(resident, reason)
+        conn.try_stop(resident, reason)
             .map_err(|error| deadline::Expire::Stop(error.into()))?;
         Projection::new(life, handle).reset_bound(conn, resident, code);
         match held {
-            Some(book::claim::Head::Reserved(claim)) => claim.discard(),
-            Some(book::claim::Head::Stopped) | None => {
-                let proof = life.body(flow);
-                let stop = self
-                    .requests
-                    .stop(id, proof)
+            Some(reserved) => reserved.discard(),
+            None => {
+                self.requests
+                    .stop::<_, _, false>(id, &mut self.h3, app.as_mut(), life, conn, resident, flow)
                     .map_err(deadline::Expire::Request)?;
-                match stop {
-                    Stop::Task(task) => {
-                        task.cancel::<false, _, _>(&mut self.h3, app.as_mut(), life, flow);
-                    }
-                    Stop::Exchange(_) | Stop::Ignored => {}
-                }
             }
         }
         let retired = finish::release(self, conn, id, now).map_err(|error| match error {
@@ -213,9 +200,9 @@ impl<
         Ok(Drive::Progress)
     }
 
-    pub(in crate::manifold::server) fn finish<R, O, const RECONCILE: bool>(
+    pub(in crate::manifold::server) fn finish<R, O>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, R, RECONCILE>,
+        quic: &mut scope::Access<'_, 'd, ID, R>,
         id: requests::Id,
         life: &mut O,
         flow: exchange::Id<id::Handle<id::Driver<'d>, ID>, Id>,
@@ -231,15 +218,14 @@ impl<
         retired
     }
 
-    pub(in crate::manifold::server) fn flush_h3<
+    pub(in crate::manifold) fn flush_h3<
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
         R,
-        const RECONCILE: bool,
     >(
         &mut self,
         life: &mut O,
-        quic: &mut scope::Access<'_, 'd, ID, R, RECONCILE>,
+        quic: &mut scope::Access<'_, 'd, ID, R>,
         handle: id::Handle<id::Driver<'d>, ID>,
     ) where
         R: stream::Retain<'d>,
@@ -288,7 +274,7 @@ impl<
 
     pub(in crate::manifold::server) fn has_work(&self) -> bool {
         schedule::Status::new(self.h3.h3()).has_work()
-            || self.requests.has_ready()
+            || !self.requests.entries.is_empty::<false>()
             || self.egress_work().is_some()
     }
 
@@ -297,7 +283,7 @@ impl<
         match (
             h3.queues.has_write(&h3.qpack.feedback) || h3.qpack.has_pending_encoder(),
             h3.session.write_gate(),
-            self.requests.has_blocked(),
+            !self.requests.entries.is_empty::<true>(),
         ) {
             (true, Gate::Open, _) => Some(egress::Work::Flush),
             (false, _, true) => Some(egress::Work::Resume),
@@ -307,7 +293,7 @@ impl<
 
     pub(super) fn account(&mut self, report: Report) {
         if report.has_release() || report.flush() == Flush::Drained {
-            self.requests.resume();
+            self.requests.entries.resume();
         }
     }
 
@@ -315,12 +301,11 @@ impl<
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
         R: stream::Recv,
-        const RECONCILE: bool,
     >(
         &mut self,
         app: &A,
         life: &mut O,
-        quic: &mut scope::Access<'_, 'd, ID, R, RECONCILE>,
+        quic: &mut scope::Access<'_, 'd, ID, R>,
         handle: id::Handle<id::Driver<'d>, ID>,
         id: requests::Id,
         now: clock::Moment<'d>,
@@ -366,11 +351,10 @@ impl<
     pub(in crate::manifold::server) fn reject<
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
         R: stream::Recv,
-        const RECONCILE: bool,
     >(
         &mut self,
         life: &mut O,
-        quic: &mut scope::Access<'_, 'd, ID, R, RECONCILE>,
+        quic: &mut scope::Access<'_, 'd, ID, R>,
         handle: id::Handle<id::Driver<'d>, ID>,
         id: requests::Id,
         code: frame::ErrorCode,
@@ -390,7 +374,7 @@ impl<
             return;
         }
         let app = errors::Code::from_u16(code.wire_code());
-        if let Err(error) = quic.streams().try_stop(resident, app) {
+        if let Err(error) = quic.try_stop(resident, app) {
             let error: manifold::Error = error.into();
             manifold::close_connection_scoped(quic, error.code());
             return;
@@ -420,11 +404,10 @@ impl<
         'scope,
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
         R: stream::Recv,
-        const RECONCILE: bool,
     >(
         &mut self,
         life: &mut O,
-        quic: &mut scope::Access<'scope, 'd, ID, R, RECONCILE>,
+        quic: &mut scope::Access<'scope, 'd, ID, R>,
         handle: id::Handle<id::Driver<'d>, ID>,
         resident: Handle<'scope>,
         code: frame::ErrorCode,
@@ -435,7 +418,7 @@ impl<
         let rejected = (|| -> Result<(), manifold::Error> {
             self.h3.ingress().reject(quic, stream)?;
             let app = errors::Code::from_u16(code.wire_code());
-            quic.streams().try_stop(resident, app)?;
+            quic.try_stop(resident, app)?;
             Projection::new(life, handle).reset_bound(quic, resident, code);
             Ok(())
         })();

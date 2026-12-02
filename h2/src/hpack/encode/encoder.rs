@@ -8,6 +8,7 @@ use sark_http::{
         self,
         metadata::{
             block::Connect,
+            hpack::statics,
             integer,
             map::record::{Entry, Match},
         },
@@ -18,8 +19,7 @@ use table::delta;
 
 use crate::hpack::{
     capacity,
-    encode::{Commit, Create, Error, Mode, fields, literal},
-    statics,
+    encode::{Create, Error, Mode, fields, literal},
 };
 
 pub struct Encoder {
@@ -141,25 +141,44 @@ impl Encoder {
         Ok(())
     }
 
-    pub(in crate::hpack::encode) fn finish_block(&mut self) {
+    pub(crate) fn finish_block(&mut self) {
         self.pending_minimum = None;
     }
 
     pub(crate) fn prepare<S, W>(
-        self,
+        &mut self,
         source: S,
         out: &mut W,
         limit: usize,
         connect: Connect,
         method: Option<&mut response::Method>,
-    ) -> (Result<(), fields::Error<W::Error>>, Commit)
+    ) -> Result<(), fields::Error<W::Error>>
     where
         S: field::Source,
         W: write::Sink,
     {
-        let mut sink = fields::Sink::new(self, out, limit, connect, method);
-        source.emit(&mut sink);
-        sink.finish()
+        let prefix = self.prefix(out).map_err(fields::Error::Write);
+        let mode = self.mode;
+        let draft = delta::Draft::new(delta::Borrow::new(&mut self.dyn_table, &mut self.buffer));
+        let mut sink = fields::Sink::new(draft, mode, out, limit, connect, method);
+        let result = match prefix {
+            Ok(()) => source.emit(&mut sink),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(_) => {
+                sink.finish();
+                Ok(())
+            }
+            Err(cause) => {
+                sink.finish();
+                Err(cause)
+            }
+        }
+    }
+
+    pub(crate) fn discard(&mut self) {
+        self.buffer.clear();
     }
 
     pub(in crate::hpack::encode) fn encode_field<W, T: delta::raw::Source>(

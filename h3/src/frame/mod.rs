@@ -16,7 +16,6 @@ mod decode;
 mod settings;
 mod stream;
 mod wire;
-mod writer;
 
 pub(crate) use control::Control;
 pub(crate) use data::Data;
@@ -24,7 +23,30 @@ pub(crate) use decode::{Decoder, Read};
 pub use settings::Settings;
 pub(crate) use stream::Stream;
 pub(crate) use wire::Wire;
-pub(crate) use writer::{WriteError, Writer};
+#[derive(PartialEq, Eq)]
+pub enum Prefix {
+    Inline(o3::buffer::storage::inline::Bytes),
+    Owned(Vec<u8>),
+}
+
+impl ops::Deref for Prefix {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline(bytes) => bytes.as_ref(),
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+impl From<Vec<u8>> for Prefix {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Owned(bytes)
+    }
+}
+
+const _: () = assert!(size_of::<Prefix>() <= 4 * size_of::<usize>());
 
 pub const TYPE_DATA: varint::VarInt = varint::VarInt::from_u8(0x00);
 pub const TYPE_HEADERS: varint::VarInt = varint::VarInt::from_u8(0x01);
@@ -143,8 +165,7 @@ impl Header {
         })
     }
 
-    pub fn 
-    encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
+    pub fn encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
         out.write_slices([self.kind.pack().as_ref(), self.length.pack().as_ref()])
     }
 }

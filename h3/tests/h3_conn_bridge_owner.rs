@@ -1,5 +1,6 @@
 use sark_h3::{conn::Error, stream::Mismatch};
 use sark_http::field::literal;
+use sark_http::field::metadata::block;
 
 use crate::common::{
     conn::bridge::{Pair, certificate, try_receive, try_send},
@@ -17,11 +18,7 @@ use dope_quic::{
 use dope_test::alloc::Tracker;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
-    conn::{
-        event::{Event, Role},
-        io::Step,
-        options,
-    },
+    conn::{event::Event, io::Step, options},
     manifold,
     manifold::Session,
 };
@@ -40,9 +37,9 @@ fn settings_round_trip() {
         mut client,
         mut space,
     } = Pair::try_new(certificate).expect("QUIC bridge fixture");
-    let mut h3 = Session::with_role(Role::Server)
+    let mut h3 = Session::<_, block::Plan>::new()
         .expect("fixed bridge scenario must create a server session");
-    let mut peer = Session::with_role(Role::Client)
+    let mut peer = Session::<_, block::Response>::new()
         .expect("fixed bridge scenario must create a client session");
 
     h3.egress()
@@ -124,7 +121,7 @@ fn settings_round_trip() {
                 matches!(event, Event::Data { message, data }
                 if message.stream_id() == Id::ZERO
                     && matches!(message.boundary(), Boundary::End)
-                    && data.segments().flatten().copied().eq(b"hello".iter().copied()))
+                    && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"hello".iter().copied()))
             })
             .expect("request body");
         assert!(matches!(data, Step::Item(true)));
@@ -197,11 +194,11 @@ fn qpack_limits() {
         let mut config = options::Config::default();
         config.qpack.encoder.table_bytes = 4096;
         config.qpack.decoder.table_bytes = 8192;
-        let mut peer =
-            Session::with_config(Role::Client, config.clone()).expect("peer QPACK configuration");
+        let mut peer = Session::<_, block::Response>::with_config(config.clone())
+            .expect("peer QPACK configuration");
         config.qpack.decoder.table_bytes = decoder;
         let mut h3 =
-            Session::with_config(Role::Server, config).expect("asymmetric QPACK configuration");
+            Session::<_, block::Plan>::with_config(config).expect("asymmetric QPACK configuration");
         h3.egress()
             .start(&mut server)
             .expect("server control stream");
@@ -228,10 +225,10 @@ fn foreign_target_rejected() {
     let Pair {
         client: mut second, ..
     } = Pair::try_new(certificate).expect("QUIC bridge fixture");
-    let mut h3 = Session::with_role(Role::Client)
+    let mut h3 = Session::<_, block::Response>::new()
         .expect("fixed bridge scenario must create a client session");
-    let mut peer =
-        Session::with_role(Role::Client).expect("fixed bridge scenario must create a peer session");
+    let mut peer = Session::<_, block::Response>::new()
+        .expect("fixed bridge scenario must create a peer session");
     let target = h3
         .egress()
         .open(&mut first)
@@ -260,7 +257,7 @@ fn target_keeps_owner() {
     let Pair {
         client: mut first, ..
     } = Pair::try_new(certificate).expect("QUIC bridge fixture");
-    let mut h3 = Session::with_role(Role::Client)
+    let mut h3 = Session::<_, block::Response>::new()
         .expect("fixed bridge scenario must create a client session");
     let target = h3
         .egress()
@@ -290,7 +287,7 @@ fn foreign_flush_is_atomic() {
     let Pair {
         client: mut second, ..
     } = Pair::try_new(certificate).expect("QUIC bridge fixture");
-    let mut h3 = Session::with_role(Role::Client)
+    let mut h3 = Session::<_, block::Response>::new()
         .expect("fixed bridge scenario must create a client session");
     let target = h3
         .egress()
@@ -342,7 +339,7 @@ fn failed_flush_keeps_owner() {
     let Pair {
         client: mut quic, ..
     } = Pair::try_new(certificate).expect("QUIC bridge fixture");
-    let mut h3 = Session::with_role(Role::Client).expect("client session");
+    let mut h3 = Session::<_, block::Response>::new().expect("client session");
     let id = Id::new(3).expect("remote unidirectional stream");
     h3.send()
         .owned(id, vec![1, 2, 3], Boundary::End)
@@ -376,19 +373,16 @@ fn failed_flush_keeps_owner() {
 #[test]
 fn decoder_control_is_exact() {
     let Pair { mut server, .. } = Pair::try_new(certificate).expect("QUIC bridge fixture");
-    let mut h3 = Session::with_config(
-        Role::Server,
-        options::Config {
-            qpack: options::Qpack {
-                decoder: options::Decode {
-                    table_bytes: 256,
-                    ..options::Decode::default()
-                },
-                ..options::Qpack::default()
+    let mut h3 = Session::<_, block::Plan>::with_config(options::Config {
+        qpack: options::Qpack {
+            decoder: options::Decode {
+                table_bytes: 256,
+                ..options::Decode::default()
             },
-            ..options::Config::default()
+            ..options::Qpack::default()
         },
-    )
+        ..options::Config::default()
+    })
     .expect("fixed QPACK decoder configuration must be valid");
 
     let control = h3
@@ -402,7 +396,7 @@ fn decoder_control_is_exact() {
 #[test]
 fn control_has_no_alloc() {
     let Pair { mut server, .. } = Pair::try_new(certificate).expect("QUIC bridge fixture");
-    let mut h3 = Session::with_role(Role::Server)
+    let mut h3 = Session::<_, block::Plan>::new()
         .expect("fixed bridge scenario must create a server session");
 
     let (control, allocs) = Tracker::count(|| h3.egress().start(&mut server));

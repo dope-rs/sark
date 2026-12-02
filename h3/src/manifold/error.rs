@@ -2,7 +2,6 @@
 
 use dope_quic::conn::stream::{
     self,
-    access::bindings,
     recv::{credit, hold},
     resident,
 };
@@ -15,7 +14,7 @@ pub enum Error {
     QuicStream(stream::Error),
     Abandon(stream::abandon::Error),
     Resident(resident::Error),
-    Binding(bindings::Fault),
+    Binding(resident::Fault),
     Stale(resident::Stale),
     Foreign(resident::Foreign),
     Origin {
@@ -64,8 +63,8 @@ impl From<stream::abandon::Error> for Error {
     }
 }
 
-impl From<bindings::Fault> for Error {
-    fn from(error: bindings::Fault) -> Self {
+impl From<resident::Fault> for Error {
+    fn from(error: resident::Fault) -> Self {
         Self::Binding(error)
     }
 }

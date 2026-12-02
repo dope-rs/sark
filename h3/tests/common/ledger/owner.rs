@@ -16,7 +16,7 @@ use sark_h3::{
 
 #[derive(Default)]
 pub struct Held<'d> {
-    pub incoming: BTreeMap<u64, VecDeque<resident::Shared<'d>>>,
+    pub incoming: BTreeMap<u64, VecDeque<storage::Shared<resident::State<'d>>>>,
     pub finished: BTreeSet<u64>,
     pub accepted: Vec<(u64, usize)>,
     pub rejected: Vec<(u64, usize)>,
@@ -36,7 +36,7 @@ impl Held<'_> {
         self.incoming
             .entry(stream)
             .or_default()
-            .push_back(resident::Shared::from(owner));
+            .push_back(storage::Shared::<resident::State<'_>>::from(owner));
         Ok(())
     }
 }

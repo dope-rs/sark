@@ -2,14 +2,15 @@ use dope_quic::{errors::Code, wire::stream::Id};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::conn::{
     Connection, Error,
-    event::{Role, Token},
+    event::Token,
     io::{Receive, Send, Step},
     options,
 };
+use sark_http::field::metadata::block;
 
 #[test]
 fn critical_stop() {
-    let mut conn = Connection::with_role(Role::Server).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     let control = Id::new(3).expect("control");
     let encoder = Id::new(7).expect("encoder");
     let decoder = Id::new(11).expect("decoder");
@@ -28,10 +29,10 @@ fn critical_stop() {
 
 #[test]
 fn peer_critical_stop() {
-    for (role, first) in [(Role::Client, 3), (Role::Server, 2)] {
+    fn check<H: block::Initial>(first: u64) {
         let mut config = options::Config::default();
         config.streams.capacity = 1;
-        let mut conn = Connection::with_config(role, config).expect("connection");
+        let mut conn = Connection::<_, _, H>::with_config(config).expect("connection");
         Receive::new(&mut conn)
             .borrowed(Id::ZERO, &[], Boundary::More)
             .expect("only ordinary slot occupied");
@@ -54,6 +55,8 @@ fn peer_critical_stop() {
         }
         assert!(matches!(conn.events().poll_token(), Ok(Step::Idle)));
     }
+    check::<block::Response>(3);
+    check::<block::Plan>(2);
 }
 
 #[test]
@@ -61,7 +64,8 @@ fn critical_headroom() {
     for kind in [1, 0x21] {
         let mut config = options::Config::default();
         config.streams.capacity = 1;
-        let mut conn = Connection::with_config(Role::Client, config).expect("connection");
+        let mut conn =
+            Connection::<_, _, block::Response>::with_config(config).expect("connection");
         Receive::new(&mut conn)
             .borrowed(Id::ZERO, &[], Boundary::More)
             .expect("only ordinary slot occupied");
@@ -84,7 +88,7 @@ fn critical_headroom() {
 fn token_rollback() {
     let mut config = options::Config::default();
     config.streams.capacity = 1;
-    let mut conn = Connection::with_config(Role::Server, config).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
     Receive::new(&mut conn)
         .borrowed(Id::ZERO, &[], Boundary::More)
         .expect("receive stream");

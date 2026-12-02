@@ -8,6 +8,7 @@ use sark_h3::{
         options,
     },
 };
+use sark_http::field::metadata::block;
 use sark_http::field::{literal, metadata::section::rules};
 
 use crate::common::field::entry;
@@ -25,7 +26,7 @@ pub trait Stream {
     fn allow_push(&mut self, role: Role, maximum: u64) -> Result<(), Error>;
     fn promise(&mut self, id: u64) -> Result<(), conn::Error>;
 }
-impl<P: rules::Policy, A: rules::Push> Stream for conn::Connection<'_, P, A> {
+impl<P: rules::Policy, A: rules::Push, H: block::Initial> Stream for conn::Connection<'_, P, A, H> {
     fn allow_push(&mut self, role: Role, maximum: u64) -> Result<(), Error> {
         match role {
             Role::Client => {
@@ -39,7 +40,8 @@ impl<P: rules::Policy, A: rules::Push> Stream for conn::Connection<'_, P, A> {
                 let _ = self.events().poll_write().map_err(Error::Connection)?;
             }
             Role::Server => {
-                let mut peer = conn::Connection::with_role(Role::Client).map_err(Error::Config)?;
+                let mut peer =
+                    conn::Connection::<_, _, block::Response>::new().map_err(Error::Config)?;
                 peer.control()
                     .open(Id::new(2).ok_or(Error::Connection(conn::Error::Identity { raw: 2 }))?)
                     .map_err(Error::Connection)?;

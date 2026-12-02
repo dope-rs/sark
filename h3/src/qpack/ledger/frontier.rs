@@ -12,14 +12,14 @@ pub(super) struct Heads([u32; 65]);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-struct Bucket(bounded::U32<0, { u64::BITS }>);
+struct Bucket(bounded::raw::U32<0, { u64::BITS }>);
 
 impl Bucket {
     fn new(frontier: u64, key: u64) -> Self {
         Self::from_raw(u64::BITS - (frontier ^ key).leading_zeros())
     }
     fn from_raw(raw: u32) -> Self {
-        Self(bounded::U32::clamp(raw as usize))
+        Self(bounded::raw::U32::clamp(raw as usize))
     }
     /// Only keys above the frontier are linked, so bucket zero stays empty.
     fn iter(frontier: u64, key: u64) -> impl Iterator<Item = Self> {

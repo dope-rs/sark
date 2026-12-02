@@ -1,5 +1,6 @@
 use std::{convert::Infallible, mem};
 
+use crate::{Error, capacity, conn};
 use dope::{
     core::{
         driver,
@@ -10,7 +11,6 @@ use dope::{
 use dope_fiber::reply::{self, recv::attach};
 use net::pools::entries;
 use o3::{base::cell::region, buffer::pool};
-use crate::{Error, capacity, conn};
 
 use crate::{
     config::report,
@@ -35,15 +35,8 @@ pub(super) enum Arm<T, D> {
 
 /// One connection owned for exactly one application poll.
 #[repr(C)]
-pub(crate) struct Claim<
-    's,
-    'turn,
-    'd,
-    ID: Identity,
-    Tag = (),
-    E = Infallible,
-    F = report::Never,
-> where
+pub(crate) struct Claim<'s, 'turn, 'd, ID: Identity, Tag = (), E = Infallible, F = report::Never>
+where
     Tag: net::PoolTag<'d, ID>,
     F: report::Policy<E>,
     E: 's,
@@ -53,8 +46,7 @@ pub(crate) struct Claim<
     owner: &'s net::Transport<'d, ID, Tag, E, F>,
 }
 
-impl<'s, 'turn, 'd, ID: Identity, Tag, E, F>
-    Claim<'s, 'turn, 'd, ID, Tag, E, F>
+impl<'s, 'turn, 'd, ID: Identity, Tag, E, F> Claim<'s, 'turn, 'd, ID, Tag, E, F>
 where
     Tag: net::PoolTag<'d, ID>,
     F: report::Policy<E>,
@@ -125,6 +117,7 @@ where
         's,
         'd,
         net::Outcome<'d, F::Stored>,
+        reply::usage::Usage,
         net::Outcome<'d, F::Stored>,
         request::Kind,
     > {
@@ -180,11 +173,9 @@ const _: () = {
             == mem::size_of::<entries::Bound<'static, 'static, KeyTag<0>, (), ()>>()
     );
     assert!(
-        mem::size_of::<
-            Claim<'static, 'static, 'static, KeyTag<0>>,
-        >() == mem::size_of::<&mut driver::Local<'static>>()
-            + mem::size_of::<entries::Bound<'static, 'static, KeyTag<0>, (), ()>>()
-            + mem::size_of::<&net::Transport<'static, KeyTag<0>>>(
-            )
+        mem::size_of::<Claim<'static, 'static, 'static, KeyTag<0>>>()
+            == mem::size_of::<&mut driver::Local<'static>>()
+                + mem::size_of::<entries::Bound<'static, 'static, KeyTag<0>, (), ()>>()
+                + mem::size_of::<&net::Transport<'static, KeyTag<0>>>()
     );
 };

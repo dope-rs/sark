@@ -18,7 +18,7 @@ pub(super) fn drive(
     match admit(path, state.acc.as_ref()) {
         Ok(None) => {
             let error = Error::OpenTail {
-                actual: state.acc.len(),
+                actual: state.acc.remaining(),
             };
             state.phase = reject(out, Response::REJECTION, error, user)?;
         }
@@ -26,7 +26,7 @@ pub(super) fn drive(
             state.phase = reject(out, Response::REJECTION, error, user)?;
         }
         Ok(Some((tail, accept, opening))) => {
-            let head = state.acc.len() - tail.len();
+            let head = state.acc.remaining() - tail.len();
             state.phase = upgrade(user, opening, out, &accept)?;
             state.acc.consume_max(head);
         }

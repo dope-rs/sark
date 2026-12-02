@@ -1,6 +1,6 @@
 use core::{mem, num::NonZero};
 
-use sark_core::body::{Codec, Intake};
+use sark_core::body::{Buffer, Codec, Intake};
 
 use sark_core::body::ingress::{self, Ranges, Shape};
 
@@ -21,18 +21,20 @@ impl Fixed {
         bytes: &[u8],
         declared: NonZero<usize>,
         remaining: NonZero<usize>,
-        scan: &mut C::Scan,
-        pages: &mut ingress::Ingress<'d, C::Buffer>,
+        scan: &mut <C::Buffer as sark_core::body::Buffer<'d>>::Scan,
+        pages: &mut <C::Buffer as Buffer<'d>>::Ingress,
         ranges: &mut Ranges,
     ) -> Result<Self, ingress::Error> {
-        match C::INTAKE {
+        match <C::Buffer as sark_core::body::Buffer<'d>>::INTAKE {
             Intake::Discard => {}
-            Intake::Scan => C::scan(scan, bytes),
+            Intake::Scan => {
+                <C::Buffer as Buffer<'d>>::scan(scan, bytes)
+            }
             Intake::Retain => {
                 // SAFETY: the caller owns the unchanged request-root pair.
                 unsafe {
-                    pages.start(ranges, Shape::Flat);
-                    pages.push_flat(ranges, bytes, declared)?;
+                    ingress::Ingress::<'d, C::Buffer>::start(pages, ranges, Shape::Flat);
+                    ingress::Ingress::<'d, C::Buffer>::push_flat(pages, ranges, bytes, declared)?;
                 }
             }
         }
@@ -45,29 +47,29 @@ impl Fixed {
         &mut self,
         wire: &[u8],
         declared: NonZero<usize>,
-        scan: &mut C::Scan,
-        pages: &mut ingress::Ingress<'d, C::Buffer>,
+        scan: &mut <C::Buffer as sark_core::body::Buffer<'d>>::Scan,
+        pages: &mut <C::Buffer as Buffer<'d>>::Ingress,
         ranges: &mut Ranges,
     ) -> Result<Option<Complete>, ingress::Error> {
         let data = match wire.get(..self.remaining.get()) {
             Some(data) => data,
             None => wire,
         };
-        match C::INTAKE {
+        match <C::Buffer as sark_core::body::Buffer<'d>>::INTAKE {
             Intake::Discard => {}
-            Intake::Scan => C::scan(scan, data),
+            Intake::Scan => {
+                <C::Buffer as Buffer<'d>>::scan(scan, data)
+            }
             Intake::Retain => {
                 // SAFETY: the original root keeps both fields exclusively borrowed.
-                unsafe { pages.push_flat(ranges, data, declared)?; }
-            },
+                unsafe {
+                    ingress::Ingress::<'d, C::Buffer>::push_flat(pages, ranges, data, declared)?;
+                }
+            }
         }
         if let Some(remaining) = NonZero::new(self.remaining.get() - data.len()) {
             self.remaining = remaining;
             return Ok(None);
-        }
-        if C::INTAKE == Intake::Retain {
-            // SAFETY: finish consumes no ranges loan beyond this root borrow.
-            unsafe { pages.finish(ranges)?; }
         }
         Ok(Some(Complete {
             consumed: data.len(),

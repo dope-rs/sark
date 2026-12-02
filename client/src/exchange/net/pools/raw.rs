@@ -2,11 +2,11 @@ use dope::{core::driver::route::Identity, manifold::client::conn};
 use dope_fiber::reply;
 use o3::depot;
 
+use super::{Pool, entries::Entry};
 use crate::{
     config::report,
     exchange::{net, request},
 };
-use super::{Pool, entries::Entry};
 
 impl<'d, ID: Identity, Tag, E, F> Pool<'d, ID, Tag, E, F>
 where
@@ -16,11 +16,21 @@ where
     pub(crate) fn lane(
         &self,
         position: conn::Id<'d, ID>,
-    ) -> reply::Lane<'_, 'd, net::Outcome<'d, F::Stored>, net::Outcome<'d, F::Stored>, request::Kind> {
+    ) -> reply::Lane<
+        '_,
+        'd,
+        net::Outcome<'d, F::Stored>,
+        reply::usage::Usage,
+        net::Outcome<'d, F::Stored>,
+        request::Kind,
+    > {
         // Every caller uses this directory's admitted generation. Its immutable
         // entry count is the capacity of this same reply arena.
         reply::Arena::lane(unsafe {
-            depot::raw::Proof::new((&self.responses, reply::LaneIndex::from_conn(position.lane())))
+            depot::raw::Proof::new((
+                &self.responses,
+                reply::LaneIndex::from_conn(position.lane()),
+            ))
         })
     }
 

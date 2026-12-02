@@ -11,7 +11,7 @@ use dope::{
 use sark_h2::{
     conn::config::{Error, capacity::Payload, payload::Error::RetentionOverflow},
     frame,
-    server::{self, runtime, sync},
+    server::{self, runtime},
 };
 
 pub mod common;
@@ -121,10 +121,10 @@ fn receives_after_partial() {
             .expect("fragment followed by full receive buffer");
         while let Some(event) = server.ingress().poll_event() {
             if let Event::Data { data, .. } = event {
-                data.for_each(|part| {
+                for part in data.chunks() {
                     assert!(part.iter().all(|byte| *byte == b'a'));
                     total += part.len();
-                });
+                }
             }
         }
     }
@@ -169,27 +169,6 @@ fn rejects_chunk_overflow() {
 
     assert!(matches!(
         result.err().expect("retained segment overflow must fail"),
-        Error::PayloadCapacity(RetentionOverflow {
-            extra: usize::MAX,
-            ..
-        })
-    ));
-}
-
-#[test]
-fn endpoint_rejects_plan() {
-    let plan = server::Plan::new(
-        server::Config {
-            max_connection_body_chunks: usize::MAX,
-            ..config()
-        },
-        settings::Receive::fixed::<2, { 64 << 10 }>(),
-    )
-    .expect("unbounded retained chunks are a valid preliminary plan");
-    let result = sync::Endpoint::try_new((), plan);
-
-    assert!(matches!(
-        result.err().expect("endpoint must retain the plan failure"),
         Error::PayloadCapacity(RetentionOverflow {
             extra: usize::MAX,
             ..

@@ -1,3 +1,9 @@
+use o3::buffer::segments;
+use sark_core::manifold::{Invoke, Route};
+use sark_http::payload::response::Body as _;
+use sark_http::payload::response::dispatch;
+use std::convert::Infallible;
+
 use std::{
     cell::Cell,
     io::{self, Read, Write},
@@ -8,11 +14,11 @@ use std::{
 
 use dope_tls::rustls::{self, ClientConnection, StreamOwned, pki_types::ServerName};
 use o3::{base::marker::ThreadBound, buffer::resident::bound};
-use sark_h2::{
-    ClientRole, conn::machine::Connection,
-    server::service::{Handler, Request},
+use sark_h2::{ClientRole, conn::machine::Connection, server::service::Request};
+use sark_http::payload::{
+    fixed::Body,
+    response::{Static, headers::Entry, status::Code},
 };
-use sark_http::payload::{fixed::Body, response::{Static, headers::Entry, status::Code}};
 
 pub const SEED: [u8; 32] = [11; 32];
 pub const RECORDS: usize = 65;
@@ -23,20 +29,38 @@ pub const RESPONSE: &[u8] = b"retained";
 
 pub struct Retained<'a>(pub &'a Cell<usize>);
 
-impl Handler for Retained<'_> {
-    type Egress<'d> = bound::Unbounded;
-    type Output<'req, 'd> = Static<'d, [Entry<'req>; 0]>
-    where
-        Self: 'req,
-        'd: 'req;
+impl Route<Self> for Retained<'_> {
+    type Request = Request<'static>;
+    type Kind = dispatch::Sync;
+    type Stream<'d> = dispatch::Never;
+    type Bound<'d> = bound::AtMost<0>;
+}
 
-    fn handle<'req, 'd>(&'req self, request: Request<'req, 'd>) -> Self::Output<'req, 'd>
+impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
+    for Retained<'_>
+{
+    type Response<'req>
+        = Static<'d, [Entry<'req>; 0]>
     where
         'd: 'req,
+        Self: 'req;
+
+    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+        request: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+        state: &'state Self,
+    ) -> Self::Response<'req>
+    where
+        'state: 'req,
+        'd: 'req,
     {
-        assert_eq!(request.body_len(), BODY_LEN);
-        assert!(request.body().segments().flatten().all(|byte| *byte == b'x'));
-        self.0.set(self.0.get() + 1);
+        assert_eq!(request.body.len(), BODY_LEN);
+        assert!(
+            request
+                .body
+                .segments()
+                .all(|part| part.as_ref().iter().all(|byte| *byte == b'x'))
+        );
+        state.0.set(state.0.get() + 1);
         Static::new(Code::OK, [], Body::new(RESPONSE))
     }
 }
@@ -144,7 +168,7 @@ pub trait Output {
     fn flush(&mut self, wire: &mut Peer) -> io::Result<()>;
 }
 
-impl Output for Connection<ClientRole> {
+impl Output for Connection<'_, ClientRole> {
     fn flush(&mut self, wire: &mut Peer) -> io::Result<()> {
         loop {
             let bytes = self.output().first();
@@ -179,9 +203,11 @@ pub enum Unexpected {
 
 pub struct Diagnostic<'a>(pub &'a Cell<Result<usize, Unexpected>>);
 
-impl<'d> sark_h2::server::app::Response<
-    dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
-> for Diagnostic<'_> {
+impl<'d>
+    sark_h2::server::app::Response<
+        dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
+    > for Diagnostic<'_>
+{
     fn response(
         &mut self,
         _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
@@ -192,10 +218,12 @@ impl<'d> sark_h2::server::app::Response<
     }
 }
 
-impl<'d> sark_h2::server::app::Diagnostic<
-    std::convert::Infallible,
-    dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
-> for Diagnostic<'_> {
+impl<'d>
+    sark_h2::server::app::Diagnostic<
+        std::convert::Infallible,
+        dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
+    > for Diagnostic<'_>
+{
     fn diagnostic(
         &mut self,
         _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
@@ -203,11 +231,14 @@ impl<'d> sark_h2::server::app::Diagnostic<
     ) {
         assert!(matches!(
             cause,
-            sark_h2::server::app::Error::Connection(
-                sark_h2::conn::Error::HeaderEncode(sark_h2::hpack::encode::fields::Error::List {
-                    used: 0, name: 7, value: 3, limit: 1,
-                })
-            )
+            sark_h2::server::app::Error::Connection(sark_h2::conn::Error::HeaderEncode(
+                sark_h2::hpack::encode::fields::Error::List {
+                    used: 0,
+                    name: 7,
+                    value: 3,
+                    limit: 1,
+                }
+            ))
         ));
         self.0.set(match self.0.get() {
             Ok(count) => Ok(count + 1),
@@ -216,19 +247,24 @@ impl<'d> sark_h2::server::app::Diagnostic<
     }
 }
 
-impl<'d> sark_h2::server::runtime::app::Fault<
-    'd,
-    dope_tls::tls::Tls<dope_tls::tls::roles::Server>,
-    std::convert::Infallible,
-    dope::core::driver::route::KeyTag<0>,
-    sark_h2::server::runtime::Build<o3::alloc::Error>,
-> for Diagnostic<'_> {
+impl<'d>
+    sark_h2::server::runtime::app::Fault<
+        'd,
+        dope_tls::tls::Tls<dope_tls::tls::roles::Server>,
+        std::convert::Infallible,
+        dope::core::driver::route::KeyTag<0>,
+        sark_h2::server::runtime::Build<o3::alloc::Error>,
+    > for Diagnostic<'_>
+{
     fn open<'w>(
         &mut self,
         _: dope::manifold::network::wire::open::Error<
-            'w, dope_tls::tls::Tls<dope_tls::tls::roles::Server>,
+            'w,
+            dope_tls::tls::Tls<dope_tls::tls::roles::Server>,
         >,
-    ) where 'd: 'w {
+    ) where
+        'd: 'w,
+    {
         self.0.set(self.0.get().and(Err(Unexpected::Open)));
     }
 
@@ -236,9 +272,12 @@ impl<'d> sark_h2::server::runtime::app::Fault<
         &mut self,
         _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
         _: dope::manifold::network::wire::terminal::Error<
-            'w, dope_tls::tls::Tls<dope_tls::tls::roles::Server>,
+            'w,
+            dope_tls::tls::Tls<dope_tls::tls::roles::Server>,
         >,
-    ) where 'd: 'w {
+    ) where
+        'd: 'w,
+    {
         self.0.set(self.0.get().and(Err(Unexpected::Wire)));
     }
 

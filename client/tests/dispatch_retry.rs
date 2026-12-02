@@ -1,7 +1,7 @@
 pub mod common;
 
 use common::retry::aggressive;
-use dope_fiber::task::time::budget;
+use dope::core::executor::task::time::budget;
 use sark_client::{Error, Failure, Safety, protocol::retry::State, timeout};
 use sark_http::method::Method;
 

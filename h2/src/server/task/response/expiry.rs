@@ -8,11 +8,7 @@ use crate::{
     frame::numbers,
     server::{
         state::Transitions,
-        task::{
-            self, Book, ingress, registry,
-            response::{self, deadline::Deadline},
-            timers::Due,
-        },
+        task::{self, Requests, registry, response::deadline::Deadline, timers::Due},
     },
 };
 
@@ -22,12 +18,17 @@ pub(in crate::server::task) fn apply<'d, ID: Identity + 'd, R, Q, F>(
     tasks: &mut registry::Table,
     conn: conn::Id<'d, ID>,
     index: &mut registry::Index<R::Task>,
-    state: &mut Book<'d, ID, R>,
-    connection: &mut crate::conn::machine::Connection<'d, crate::ServerRole, F, o3::buffer::resident::Shared<'d>>,
+    state: &mut Requests<'d, R, 9>,
+    connection: &mut crate::conn::machine::Connection<
+        'd,
+        crate::ServerRole,
+        F,
+        o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>,
+    >,
     mode: &mut Q,
 ) -> Deadline
 where
-    R: crate::server::task::Application<'d, ID>,
+    R: crate::server::task::Worker<'d, ID>,
     Q: Transitions<conn::Id<'d, ID>>,
     F: rules::Policy,
 {
@@ -47,37 +48,34 @@ where
                     mode.observe(life::Event::TaskCancelled(xchg));
                 }
             }
-            let book = &mut *state;
-            let code = match book.incoming.entry(key) {
-                None => numbers::ErrorCode::Cancel,
-                Some(occupied) => {
+            match state.requests.entry(key) {
+                Some(entry) => {
                     if expiry.is_none() {
                         expiry = Some(xchg.begin_expiry(mode, phase));
                     }
-                    match ingress::discard(
-                        occupied, &mut book.build_ready, &mut book.admission_ready,
-                        &mut book.body_credit, mode.body(xchg),
-                    ) {
-                        Ok(()) => numbers::ErrorCode::Cancel,
-                        Err(error) => error.code(),
+                    unsafe {
+                        crate::server::response::raw::entry::<_, _, _, _, 9, true, false>(
+                            entry.into_inner(),
+                            &mut state.body_credit,
+                            connection,
+                            conn,
+                            key,
+                            mode,
+                            numbers::ErrorCode::Cancel,
+                        );
                     }
                 }
-            };
-            let reply = state.responses.entry(key).map(|entry| entry.into_inner().into_owner());
-            if reply.is_some() && expiry.is_none() {
-                expiry = Some(xchg.begin_expiry(mode, phase));
-            }
-            let done = if expiry.is_some() {
-                connection.streams().retire(key, code)
-            } else {
-                mode.cancel(key);
-                connection.cancel_ingress(key, code)
-            };
-            if let Some(write) = done {
-                task::release_retired(mode, conn, write, cause::Staging::Reset);
-            }
-            if let Some(reply) = reply {
-                response::discard(reply, connection, xchg, mode, cause::Staging::Reset);
+                None => {
+                    let done = if expiry.is_some() {
+                        connection.streams().retire(key, numbers::ErrorCode::Cancel)
+                    } else {
+                        mode.cancel(key);
+                        connection.cancel_ingress(key, numbers::ErrorCode::Cancel)
+                    };
+                    if let Some(write) = done {
+                        task::release_retired(mode, conn, write, cause::Staging::Reset);
+                    }
+                }
             }
             if let Some(expiry) = expiry {
                 expiry.finish(mode);

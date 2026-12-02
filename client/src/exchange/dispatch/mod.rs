@@ -3,22 +3,13 @@
 use dope::core::driver::schedule::clock::Check;
 mod admit;
 mod backend;
-mod prepared;
-
-use std::{ops::ControlFlow, task};
 
 pub(crate) use admit::Admit;
 pub(crate) use backend::Backend;
 use dope::core::driver::schedule::ready::wake::queue;
-use dope_fiber::{
-    abi,
-    context,
-    task::time::budget,
-};
-pub(crate) use prepared::Prepared;
-use crate::Error;
+use dope::core::executor::task::time::budget;
 
-use crate::exchange::request::{Admitted, Headers};
+use crate::exchange::request::{Admitted, Encoded, Headers};
 
 enum State<'scope, 'request, 'app, 'd: 'app, R, D, L: 'app> {
     Prepare {
@@ -26,10 +17,10 @@ enum State<'scope, 'request, 'app, 'd: 'app, R, D, L: 'app> {
         headers: Headers<'request>,
     },
     Wait {
-        prepared: Prepared<R>,
+        prepared: (R, Encoded),
         registration: queue::Registration<'app, 'd, L>,
     },
-    Dial(D),
+    Dial(D, Encoded),
 }
 
 #[must_use = "a request is not dispatched unless this fiber is polled"]
@@ -41,11 +32,17 @@ pub(crate) struct Dispatch<'scope, 'request, 'app, 'd, B: Backend<'app, 'd>> {
 
 impl<'app, 'd, B: Backend<'app, 'd>> Drop for Dispatch<'_, '_, 'app, 'd, B> {
     fn drop(&mut self) {
-        if let Some(State::Wait {
-            mut registration, ..
-        }) = self.state.take()
-        {
-            self.backend.cancel(&mut registration);
+        match self.state.take() {
+            Some(State::Wait {
+                mut registration, ..
+            }) => {
+                self.backend.cancel(&mut registration);
+            }
+            Some(State::Dial(connecting, encoded)) => {
+                self.backend.cancel_connecting(connecting);
+                drop(encoded);
+            }
+            _ => {}
         }
     }
 }
@@ -65,69 +62,97 @@ impl<'scope, 'request, 'app, 'd, B: Backend<'app, 'd>> Dispatch<'scope, 'request
     }
 }
 
-impl<'app, 'd, B: Backend<'app, 'd>> abi::Fiber<'d> for Dispatch<'_, '_, 'app, 'd, B> {
-    type Output = Result<B::Stream, Error<B::Cause, B::Mailbox>>;
+mod raw {
+    use std::{pin::Pin, ptr, task};
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, mut admit) = call.into_admit();
-        let this = this.get_mut();
-        let backend = this.backend;
-        let check = this.check;
-        let Some(mut state) = this.state.take() else {
-            return task::Poll::Pending;
-        };
-        loop {
-            state = match state {
-                State::Prepare { request, headers } => {
-                    match backend.prepare(request, headers) {
-                        Ok(prepared) => State::Wait {
-                            prepared,
-                            registration: queue::Registration::new(),
-                        },
-                        Err(error) => {
-                            return task::Poll::Ready(Err(error));
+    use dope::core::executor::task::{Fiber, PollCall, context};
+
+    use crate::Error;
+
+    use super::{Admit, Backend, Dispatch, State, queue};
+
+    impl<'app, 'd, B: Backend<'app, 'd>> Fiber<'d> for Dispatch<'_, '_, 'app, 'd, B> {
+        type Output = Result<B::Stream, Error<B::Cause, B::Mailbox>>;
+
+        fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+            let (this, mut admit) = call.into_admit();
+            let this = this.get_mut();
+            let backend = this.backend;
+            let check = this.check;
+            let state = &mut this.state;
+            loop {
+                match state {
+                    None => return task::Poll::Pending,
+                    Some(State::Prepare { request, headers }) => {
+                        let (request, headers) = (*request, *headers);
+                        *state = None;
+                        match backend.prepare(request, headers) {
+                            Ok(prepared) => {
+                                *state = Some(State::Wait {
+                                    prepared,
+                                    registration: queue::Registration::new(),
+                                });
+                            }
+                            Err(error) => return task::Poll::Ready(Err(error)),
                         }
+                    }
+                    Some(State::Wait {
+                        prepared,
+                        registration,
+                    }) => {
+                        // SAFETY: move exactly this variant's fields, then end
+                        // their old drop ownership before invoking admission.
+                        let (prepared, mut reg) = unsafe {
+                            let fields = (ptr::read(prepared), ptr::read(registration));
+                            ptr::write(state, None);
+                            fields
+                        };
+                        match backend.admit(prepared, check, admit.context().driver()) {
+                            Ok(Admit::Stream(stream)) => return task::Poll::Ready(Ok(stream)),
+                            Ok(Admit::Dial(connecting, encoded)) => {
+                                *state = Some(State::Dial(connecting, encoded));
+                            }
+                            Ok(Admit::Wait(prepared)) => {
+                                if let Err(error) =
+                                    backend.try_register(&prepared.0, &mut reg, admit.context())
+                                {
+                                    backend.cancel(&mut reg);
+                                    return task::Poll::Ready(Err(Error::Capacity(error)));
+                                }
+                                *state = Some(State::Wait {
+                                    prepared,
+                                    registration: reg,
+                                });
+                                return task::Poll::Pending;
+                            }
+                            Err(error) => {
+                                backend.cancel(&mut reg);
+                                return task::Poll::Ready(Err(error));
+                            }
+                        }
+                    }
+                    Some(State::Dial(connecting, encoded)) => {
+                        // SAFETY: Pending retains this final child; Ready drops
+                        // it below before its output is consumed.
+                        let (poll, context) =
+                            unsafe { context::raw::poll(Pin::new(&mut *connecting), admit) };
+                        let task::Poll::Ready(outcome) = poll else {
+                            return task::Poll::Pending;
+                        };
+                        // SAFETY: end this variant's child, move Encoded once,
+                        // and clear the parent after both field loans end.
+                        let encoded = unsafe {
+                            ptr::drop_in_place(connecting);
+                            let encoded = ptr::read(encoded);
+                            ptr::write(state, None);
+                            encoded
+                        };
+                        return task::Poll::Ready(
+                            backend.connect(outcome, encoded, check, context),
+                        );
                     }
                 }
-                State::Wait {
-                    prepared,
-                    registration: mut reg,
-                } => match backend.admit(prepared, check, admit.context().driver()) {
-                    Ok(Admit::Stream(stream)) => {
-                        return task::Poll::Ready(Ok(stream));
-                    }
-                    Ok(Admit::Dial(connecting)) => State::Dial(connecting),
-                    Ok(Admit::Wait(prepared)) => {
-                        if let Err(error) = backend.try_register(
-                            prepared.route(),
-                            &mut reg,
-                            admit.context().as_ref(),
-                        ) {
-                            backend.cancel(&mut reg);
-                            return task::Poll::Ready(Err(Error::Capacity(error)));
-                        }
-                        this.state = Some(State::Wait {
-                            prepared,
-                            registration: reg,
-                        });
-                        return task::Poll::Pending;
-                    }
-                    Err(error) => {
-                        backend.cancel(&mut reg);
-                        return task::Poll::Ready(Err(error));
-                    }
-                },
-                State::Dial(connecting) => {
-                    return match backend.connect(connecting, check, admit) {
-                        ControlFlow::Break(result) => task::Poll::Ready(result),
-                        ControlFlow::Continue(connecting) => {
-                            this.state = Some(State::Dial(connecting));
-                            task::Poll::Pending
-                        }
-                    };
-                }
-            };
+            }
         }
-
     }
 }

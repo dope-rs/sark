@@ -1,13 +1,16 @@
 use std::convert::Infallible;
 
+use crate::protocol::codec::Codec;
+use crate::reply;
 use dope::{
     core::driver::{route::Identity, schedule::clock::timer},
     manifold::client::{port, session},
 };
-use o3::buffer::{pool, segments};
+use o3::{
+    buffer::{pool, resident, segments, storage},
+    mem::raw::Owner,
+};
 use reply::decode::Decoder;
-use crate::reply;
-use crate::protocol::codec::Codec;
 use session::ingress;
 
 use crate::{
@@ -15,13 +18,8 @@ use crate::{
     exchange::{net, request},
 };
 
-pub(crate) struct Protocol<
-    'd,
-    ID: Identity,
-    Tag = (),
-    E = Infallible,
-    F = report::Never,
-> where
+pub(crate) struct Protocol<'d, ID: Identity, Tag = (), E = Infallible, F = report::Never>
+where
     Tag: net::PoolTag<'d, ID>,
     F: report::Policy<E>,
 {
@@ -31,6 +29,6 @@ pub(crate) struct Protocol<
     pub(crate) ingress: ingress::Plan<ingress::Local>,
     pub(crate) transport: net::Transport<'d, ID, Tag, E, F>,
     pub(crate) requests: request::Request,
-    pub(crate) response_segments: segments::source::ContiguousPool<'d>,
+    pub(crate) response_segments: Owner<segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>>,
     pub(crate) timer: timer::Timer<'d>,
 }

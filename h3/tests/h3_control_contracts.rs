@@ -3,24 +3,25 @@ use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection, Error,
-        event::{Event, Role},
+        event::Event,
         io::{Receive, Send, Step},
         options,
     },
     frame::{ParseError, Settings},
 };
+use sark_http::field::metadata::block;
 
 #[test]
 fn settings_identifiers() {
     let control = Id::new(2).expect("peer control");
     for setting in [0, 2, 3, 4, 5] {
-        let mut conn = Connection::with_role(Role::Server).expect("connection");
+        let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
         assert_eq!(
             Receive::new(&mut conn).borrowed(control, &[0, 4, 2, setting, 0], Boundary::More),
             Err(Error::Parse(ParseError::BadSettings))
         );
     }
-    let mut conn = Connection::with_role(Role::Server).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     Receive::new(&mut conn)
         .borrowed(control, &[0, 4, 2, 0x21, 0], Boundary::More)
         .expect("unknown setting ignored");
@@ -30,10 +31,8 @@ fn settings_identifiers() {
 
 #[test]
 fn received_goaway_order() {
-    for (role, control, first, next, invalid) in
-        [(Role::Client, 3, 8, 4, 8), (Role::Server, 2, 9, 5, 6)]
-    {
-        let mut conn = Connection::with_role(role).expect("connection");
+    fn check<H: block::Initial>(control: u64, first: u8, next: u8, invalid: u8) {
+        let mut conn = Connection::<_, _, H>::new().expect("connection");
         let control = Id::new(control).expect("peer control");
         Receive::new(&mut conn)
             .borrowed(control, &[0, 4, 0], Boundary::More)
@@ -57,7 +56,9 @@ fn received_goaway_order() {
             })
         );
     }
-    let mut conn = Connection::with_role(Role::Client).expect("connection");
+    check::<block::Response>(3, 8, 4, 8);
+    check::<block::Plan>(2, 9, 5, 6);
+    let mut conn = Connection::<_, _, block::Response>::new().expect("connection");
     let control = Id::new(3).expect("peer control");
     Receive::new(&mut conn)
         .borrowed(control, &[0, 4, 0], Boundary::More)
@@ -70,14 +71,12 @@ fn received_goaway_order() {
 
 #[test]
 fn sent_goaway_order() {
-    for (role, control, first, next, invalid) in
-        [(Role::Client, 2, 9, 5, 6), (Role::Server, 3, 8, 4, 8)]
-    {
-        let mut conn = Connection::with_role(role).expect("connection");
+    fn check<H: block::Initial>(control: u64, first: u64, next: u64, invalid: u64) {
+        let mut conn = Connection::<_, _, H>::new().expect("connection");
         conn.control()
             .open(Id::new(control).expect("local control"))
             .expect("control");
-        if role == Role::Server {
+        if H::REQUEST {
             assert_eq!(Send::new(&mut conn).goaway(3), Err(Error::GoAwayId(3)));
         }
         for id in [first, next, next] {
@@ -95,13 +94,15 @@ fn sent_goaway_order() {
         );
         assert_eq!(conn.wire_len(), queued);
     }
+    check::<block::Response>(2, 9, 5, 6);
+    check::<block::Plan>(3, 8, 4, 8);
 }
 
 #[test]
 fn goaway_rollback() {
     let mut config = options::Config::default();
     config.egress.write_capacity = 2;
-    let mut conn = Connection::with_config(Role::Server, config).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
     conn.control()
         .open(Id::new(3).expect("local control"))
         .expect("control");

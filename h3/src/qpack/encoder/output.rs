@@ -1,13 +1,10 @@
-use o3::buffer::write::{Reserved, Sink as _, Staged};
+use o3::buffer::write::Staged;
 use sark_http::{
     field,
     field::metadata::{integer, map::record::Entry, strings},
 };
 
-use crate::{
-    frame,
-    qpack::{self, encoder, literal, statics},
-};
+use crate::qpack::{self, encoder, literal, statics};
 
 pub(crate) struct Output {
     lines: Vec<u8>,
@@ -21,8 +18,11 @@ impl Output {
     pub(crate) fn use_static(&mut self, index: statics::Index) -> Result<(), encoder::Error> {
         let index = integer::PrefixedInt::<6>::new(index.get());
         let mut out = self.writer(index.encoded_len().get())?;
-        index.encode(0xc0, &mut out);
-        out.finish().map_err(Into::into)
+        index
+            .try_encode(0xc0, &mut out)
+            .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
+        out.try_complete().map_err(encoder::Error::length)?.commit();
+        Ok(())
     }
 
     pub(crate) fn use_dynamic(
@@ -34,13 +34,19 @@ impl Output {
         if absolute < base {
             let index = integer::PrefixedInt::<6>::new(base - absolute - 1);
             let mut out = self.writer(index.encoded_len().get())?;
-            index.encode(0x80, &mut out);
-            out.finish().map_err(Into::into)
+            index
+                .try_encode(0x80, &mut out)
+                .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
+            out.try_complete().map_err(encoder::Error::length)?.commit();
+            Ok(())
         } else {
             let index = integer::PrefixedInt::<4>::new(absolute - base);
             let mut out = self.writer(index.encoded_len().get())?;
-            index.encode(0x10, &mut out);
-            out.finish().map_err(Into::into)
+            index
+                .try_encode(0x10, &mut out)
+                .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
+            out.try_complete().map_err(encoder::Error::length)?.commit();
+            Ok(())
         }
     }
 
@@ -54,9 +60,13 @@ impl Output {
         let value = literal::Raw::try_new(field.value, encoding)?;
         let size = literal_len::<7>(&value)?;
         let mut out = self.writer(sum(name_len, size)?)?;
-        name.encode::<3>(literal_prefix(field.indexing), &mut out);
-        value.encode::<7>(0, &mut out);
-        out.finish().map_err(Into::into)
+        name.encode::<3, _>(literal_prefix(field.indexing), &mut out)
+            .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
+        value
+            .encode::<7, _>(0, &mut out)
+            .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
+        out.try_complete().map_err(encoder::Error::length)?.commit();
+        Ok(())
     }
 
     pub(crate) fn copy_static(
@@ -97,9 +107,14 @@ impl Output {
         let value = literal::Raw::try_new(value, encoding)?;
         let size = literal_len::<7>(&value)?;
         let mut out = self.writer(sum(index.encoded_len().get(), size)?)?;
-        index.encode(prefix, &mut out);
-        value.encode::<7>(0, &mut out);
-        out.finish().map_err(Into::into)
+        index
+            .try_encode(prefix, &mut out)
+            .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
+        value
+            .encode::<7, _>(0, &mut out)
+            .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
+        out.try_complete().map_err(encoder::Error::length)?.commit();
+        Ok(())
     }
 
     pub(crate) fn name(
@@ -110,15 +125,20 @@ impl Output {
     ) -> Result<(), encoder::Error> {
         let name = literal::Raw::try_new(name, encoding)?;
         let mut out = self.writer(literal_len::<3>(&name)?)?;
-        name.encode::<3>(literal_prefix(indexing), &mut out);
-        out.finish().map_err(Into::into)
+        name.encode::<3, _>(literal_prefix(indexing), &mut out)
+            .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
+        out.try_complete().map_err(encoder::Error::length)?.commit();
+        Ok(())
     }
 
     pub(crate) fn static_name(&mut self, index: statics::Index) -> Result<(), encoder::Error> {
         let index = integer::PrefixedInt::<4>::new(index.get());
         let mut out = self.writer(index.encoded_len().get())?;
-        index.encode(0x50, &mut out);
-        out.finish().map_err(Into::into)
+        index
+            .try_encode(0x50, &mut out)
+            .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
+        out.try_complete().map_err(encoder::Error::length)?.commit();
+        Ok(())
     }
 
     pub(crate) fn dynamic_name(
@@ -130,20 +150,24 @@ impl Output {
         if absolute < base {
             let index = integer::PrefixedInt::<4>::new(base - absolute - 1);
             let mut out = self.writer(index.encoded_len().get())?;
-            index.encode(0x40, &mut out);
-            out.finish().map_err(Into::into)
+            index
+                .try_encode(0x40, &mut out)
+                .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
+            out.try_complete().map_err(encoder::Error::length)?.commit();
+            Ok(())
         } else {
             let index = integer::PrefixedInt::<3>::new(absolute - base);
             let mut out = self.writer(index.encoded_len().get())?;
-            index.encode(0, &mut out);
-            out.finish().map_err(Into::into)
+            index
+                .try_encode(0, &mut out)
+                .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
+            out.try_complete().map_err(encoder::Error::length)?.commit();
+            Ok(())
         }
     }
 
-    fn writer(&mut self, len: usize) -> Result<frame::Writer<'_>, encoder::Error> {
-        Ok(frame::Writer::owned(
-            Reserved::try_grow(&mut self.lines, len)?.into_staged(),
-        ))
+    fn writer(&mut self, len: usize) -> Result<Staged<&mut Vec<u8>, usize>, encoder::Error> {
+        Staged::try_grow(&mut self.lines, len).map_err(Into::into)
     }
 
     pub(crate) fn encoded<E: field::Encode>(
@@ -152,11 +176,12 @@ impl Output {
         len: usize,
     ) -> Result<&[u8], encoder::Error> {
         let wire = len as u64;
-        let prefix = integer::PrefixedInt::<7>::new(wire).pack::<11>(0);
-        let expected = sum(prefix.len(), len)?;
+        let prefix = integer::PrefixedInt::<7>::new(wire);
+        let prefix_len = prefix.encoded_len().get();
+        let expected = sum(prefix_len, len)?;
         let mut writer = Staged::try_grow(&mut self.lines, expected)?;
-        writer
-            .write_slice(prefix.as_ref())
+        prefix
+            .try_encode(0, &mut writer)
             .and_then(|()| value.try_write(&mut writer))
             .map_err(|error| {
                 let (required, room) = error.into_parts();
@@ -173,7 +198,7 @@ impl Output {
                 encoder::Error::WireLength { expected, actual }
             })?
             .commit();
-        Ok(&suffix[prefix.len()..])
+        Ok(&suffix[prefix_len..])
     }
 
     pub(crate) fn into_vec(self) -> Vec<u8> {

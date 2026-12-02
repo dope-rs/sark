@@ -1,6 +1,7 @@
 use dope_quic::{conn::id, stream, wire::stream::Id};
-use o3::buffer::segments::source::Sequence;
+use o3::buffer::segments;
 use sark_core::{life, manifold::stream::Boundary};
+use std::convert::Infallible;
 
 use crate::manifold::{
     Phase,
@@ -21,12 +22,12 @@ pub(in crate::manifold) enum Push {
 impl<'d, A: crate::manifold::server::Application<'d, ID>, M: stream::release::Mode, const ID: u8>
     Book<'d, A, M, ID>
 {
-    pub(in crate::manifold) fn push<'scope, O, D, B, const RECONCILE: bool>(
+    pub(in crate::manifold) fn push<'scope, O, D, B>(
         &mut self,
         id: requests::Id,
-        data: Sequence<'d>,
+        data: Option<segments::raw::Data<'d, (), Infallible>>,
         boundary: Boundary,
-        native: server::Head<'_, 'scope, 'd, A::Plan, O, D, B, ID, RECONCILE>,
+        native: server::Head<'_, 'scope, 'd, A::Plan, O, D, B, ID>,
     ) -> Push
     where
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>
@@ -36,7 +37,7 @@ impl<'d, A: crate::manifold::server::Application<'d, ID>, M: stream::release::Mo
     {
         let request = self.limits.request();
         let connection = self.limits.connection();
-        let feed = match self.entries.identify(id) {
+        let feed = match self.entries.entry(id) {
             Ok(feed) => feed,
             Err(error) => return Push::Rejected(error),
         };

@@ -17,7 +17,7 @@ use stages::{Borrowed, View, Write};
 
 type Loan<'a, S> = stages::Loan<'a, S, Ready, strings::Cursor, Value>;
 
-pub(super) struct State {
+pub(crate) struct State {
     core: dynamics::Core,
     phase: Phase,
     /// Bytes this ingest has committed into its caller's feedback wire.

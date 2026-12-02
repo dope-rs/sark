@@ -1,9 +1,12 @@
 pub mod common;
 
+use o3::buffer::resident::bound;
+
 use std::{
     cell::Cell,
     io::{Read, Write},
     net::Ipv4Addr,
+    ops::ControlFlow,
     sync::Arc,
 };
 
@@ -13,22 +16,21 @@ use common::{
 };
 use dope::core::driver::life::creation::Attempt;
 use dope::core::driver::life::domain::Teardown;
-use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope::core::driver::route::table::conn::Capacity;
+use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
+use dope::core::executor::{Build as _, session};
 use dope::core::io::socket;
 use dope::core::io::socket::option::Switch;
+use dope::core::topology::lending;
 use dope::manifold;
 use dope::manifold::network::listener;
 use dope::manifold::network::listener::config;
+use dope::manifold::network::wire::domain;
 use dope::manifold::timing;
 use dope::net::tcp;
-use dope::manifold::network::wire::domain;
-use dope::core::executor;
-use dope::core::executor::{Build as _, session};
 use dope::runtime::random::HashState;
-use dope::core::topology::lending;
 use dope_test::{harness::server::Pair, reclaim::Reports};
 use dope_tls::{
     config::raw::Identity,
@@ -41,7 +43,7 @@ use dope_tls::{
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole,
-    conn::{self, DataOutcome, event::Event, machine::Connection},
+    conn::{self, event::Event, machine::Connection},
     frame::{Ack, layout::Data, numbers::ErrorCode, payload::Ping},
     server::{
         self,
@@ -49,7 +51,6 @@ use sark_h2::{
         service,
     },
 };
-
 
 #[test]
 fn retains_across_records() {
@@ -97,48 +98,74 @@ fn retains_across_records() {
                     let handler = tls::Retained(&done);
                     let fault = tls::Diagnostic(&reported);
                     let layout = Needs::from_tree(&plan)
-                        .and_then(|needs| needs.apply_to(settings::Config::for_profile::<timing::Throughput>()))
+                        .and_then(|needs| {
+                            needs.apply_to(settings::Config::for_profile::<timing::Throughput>())
+                        })
                         .expect("H2 TLS setup");
                     let mut reports =
                         Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                     let mut finish = session::Completion::new();
                     let mut attempt = Attempt::new();
                     let mut teardown = Teardown::default();
-                    let generation = context.try_build(&mut attempt, layout)
+                    let generation = context
+                        .try_build(&mut attempt, layout)
                         .unwrap_or_else(|cause| panic!("driver: {:?}", cause.kind()));
-                    let outcome = executor::enter(
-                        generation, &mut teardown, (),
-                        dope_test::scope::Run::new(|_, mut session| {
-                            let wire = owner.bind(wire)
-                                .map_err(dope::core::BranchError::First).map_err(lending::Error::Build)?;
+                    let outcome = generation.run(
+                        &mut teardown,
+                        (),
+                        (),
+                        |(), _, session| {
+                            let wire = owner
+                                .bind(wire)
+                                .map_err(dope::core::BranchError::First)
+                                .map_err(lending::Error::Build)?;
                             let (install, protocol) = plan.into_install(wire);
                             let app = app::App::<KeyTag<0>, _, Tls<roles::Server>, _>::try_sync(
-                                service::Route::new(handler), protocol, fault,
-                            ).map_err(manifold::BuildError::Factory)
-                                .map_err(dope::core::BranchError::Second).map_err(lending::Error::Build)?;
-                            let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
-                            let prepared = install.prepare(hash, &mut session.driver())
+                                service::Route::<_, bound::Unbounded>::new(handler),
+                                protocol,
+                                fault,
+                            )
+                            .map_err(manifold::BuildError::Factory)
+                            .map_err(dope::core::BranchError::Second)
+                            .map_err(lending::Error::Build)?;
+                            let hash = HashState::new(
+                                &session.driver(),
+                                listener::Domain::for_listener(0),
+                            );
+                            let prepared = install
+                                .prepare(hash, &mut session.driver())
                                 .map_err(manifold::BuildError::Create)
-                                .map_err(dope::core::BranchError::Second).map_err(lending::Error::Build)?;
+                                .map_err(dope::core::BranchError::Second)
+                                .map_err(lending::Error::Build)?;
                             let mut watch = listener::Watch::new();
                             let completed = {
                                 let (watch, wait) = watch.split();
-                                let native = prepared.build(app, watch, &mut session.driver())
+                                let native = prepared
+                                    .build(app, watch, &mut session.driver())
                                     .map_err(manifold::BuildError::Create)
-                                    .map_err(dope::core::BranchError::Second).map_err(lending::Error::Build)?;
-                                match session.admit(None) {
-                                    Ok(session) => session.drive_until(manifold::app::Host::new(native), wait),
-                                    Err(failed) => failed.complete(),
+                                    .map_err(dope::core::BranchError::Second)
+                                    .map_err(lending::Error::Build)?;
+                                match session.admit((), None) {
+                                    Ok(session) => {
+                                        session.drive_until(manifold::app::Host::new(native), wait)
+                                    }
+                                    Err(failed) => failed,
                                 }
                             };
                             watch.finish(completed.finish(&mut finish))
-                        }),
-                        |event| reports.push(event),
+                        },
+                        &mut reports,
                     );
                     match &outcome {
-                        Ok(Ok(result)) => { result.as_ref().expect("H2 TLS execution"); }
-                        Ok(Err(lending::Error::Build(cause))) => panic!("H2 TLS construction: {cause:?}"),
-                        Ok(Err(lending::Error::Run(cause))) => panic!("H2 TLS session: {:?}", cause.cause()),
+                        Ok(Ok(result)) => {
+                            result.as_ref().expect("H2 TLS execution");
+                        }
+                        Ok(Err(lending::Error::Build(cause))) => {
+                            panic!("H2 TLS construction: {cause:?}")
+                        }
+                        Ok(Err(lending::Error::Run(cause))) => {
+                            panic!("H2 TLS session: {:?}", cause.cause())
+                        }
                         Err(cause) => panic!("H2 TLS retirement: {:?}", cause.cause()),
                     }
                     drop(outcome);
@@ -231,7 +258,7 @@ fn retains_across_records() {
                             .streams()
                             .try_send(stream, &[], Boundary::End)
                             .expect("H2 peer send"),
-                        DataOutcome::Ended,
+                        ControlFlow::Continue(0),
                     );
                     client
                         .flush(&mut wire)
@@ -249,7 +276,7 @@ fn retains_across_records() {
                             .expect("H2 response");
                         while let Some(event) = client.ingress().poll_event() {
                             match event {
-                                Event::Headers {
+                                Event::Head {
                                     stream_id: id,
                                     head,
                                     boundary,
@@ -270,7 +297,9 @@ fn retains_across_records() {
                                     boundary,
                                 } => {
                                     assert_eq!(id, stream);
-                                    data.for_each(|bytes| body.extend_from_slice(bytes));
+                                    for bytes in data.chunks() {
+                                        body.extend_from_slice(bytes);
+                                    }
                                     ended |= matches!(boundary, Boundary::End);
                                 }
                                 Event::StreamReset {

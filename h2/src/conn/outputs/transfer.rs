@@ -22,10 +22,7 @@ pub(crate) struct Transfer<'a, 'd> {
     outbound: &'a mut outputs::Outbound<'d>,
 }
 
-pub(crate) struct Prepared<'a, 'd, const PREFIX: usize> {
-    selected: Selected<'a, 'd>,
-    plan: demand::Plan<segments::Source<'d>, PREFIX>,
-}
+pub(crate) mod raw;
 
 pub(crate) struct Pooled<'a, 'd> {
     selected: Selected<'a, 'd>,
@@ -38,7 +35,7 @@ pub(crate) enum Offer<'a, 'd> {
         owner: Prefix<'a, 'd>,
     },
     Body {
-        value: NonEmpty<pair::Source<segments::Source<'d>>>,
+        value: NonEmpty<pair::Source<segments::raw::Data<'d, (), core::convert::Infallible>>>,
         owner: Body<'a, 'd>,
     },
 }
@@ -52,18 +49,13 @@ struct Pending<'a> {
 
 pub(crate) struct Prefix<'a, 'd> {
     pending: Pending<'a>,
-    source: Option<payloads::Restorable<'a, 'd, payloads::Data<()>>>,
+    source: Option<payloads::Restorable<'a, 'd, payloads::Data>>,
 }
 
 pub(crate) struct Body<'a, 'd> {
     pending: Pending<'a>,
     slot: payloads::Vacancy<'a, 'd>,
-    source: Source,
-}
-
-enum Source {
-    Data(payloads::Data<()>),
-    Wire(payloads::Wire<()>),
+    kind: payloads::Kind,
 }
 
 struct Selected<'a, 'd> {
@@ -77,20 +69,6 @@ pub(crate) struct Tail<'a> {
     bytes: &'a mut reserve::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
     retained: &'a usize,
     barrier: &'a mut outputs::Barrier,
-}
-
-impl<'a, 'd, const PREFIX: usize> Prepared<'a, 'd, PREFIX> {
-    pub(crate) fn is_drained(&self) -> bool {
-        self.selected.bytes.total() + self.selected.bound.bytes()
-            == self.plan.wire_len().widen().get()
-    }
-
-    pub(crate) fn commit_to<W: write::Sink>(
-        self,
-        target: &mut W,
-    ) -> Result<(payloads::Write<'d>, Tail<'a>), W::Error> {
-        self.selected.commit_to(target)
-    }
 }
 
 impl<'a, 'd> Pooled<'a, 'd> {
@@ -138,33 +116,23 @@ impl<'a, 'd> Pooled<'a, 'd> {
                 source: None,
             }
             .bind(self.prefix),
-            Some((payload, slot)) => match payload {
-                payloads::Shared::Data(data) => {
-                    let (source, body) = data.into_parts();
-                    if body.is_empty() {
-                        Prefix {
-                            pending,
-                            source: Some((source, slot)),
-                        }.bind(self.prefix)
-                    } else {
-                        Body {
-                            pending,
-                            slot,
-                            source: Source::Data(source),
-                        }
-                        .bind(self.prefix, body)
-                    }
-                }
-                payloads::Shared::Wire(wire) => {
-                    let (source, body) = wire.into_parts();
-                    Body {
-                        pending,
-                        slot,
-                        source: Source::Wire(source),
-                    }
-                    .bind(self.prefix, body)
-                }
-            },
+            Some((payloads::Shared::Prefix(data), slot)) => Prefix {
+                pending,
+                source: Some((data, slot)),
+            }
+            .bind(self.prefix),
+            Some((payloads::Shared::Data { data, body }, slot)) => Body {
+                pending,
+                slot,
+                kind: payloads::Kind::Data(data),
+            }
+            .bind(self.prefix, body),
+            Some((payloads::Shared::Wire { stream, mark, body }, slot)) => Body {
+                pending,
+                slot,
+                kind: payloads::Kind::Wire { stream, mark },
+            }
+            .bind(self.prefix, body),
         }
     }
 }
@@ -195,7 +163,7 @@ impl<'a, 'd> Prefix<'a, 'd> {
 
     fn restore(self) {
         if let Some((source, slot)) = self.source {
-            slot.restore(payloads::Shared::Data(source.with(segments::Source::EMPTY)));
+            slot.restore(payloads::Shared::Prefix(source));
         }
     }
 
@@ -214,7 +182,11 @@ impl Return for Prefix<'_, '_> {
 }
 
 impl<'a, 'd> Body<'a, 'd> {
-    fn bind(self, prefix: pool::Cursor, body: segments::Source<'d>) -> Result<Offer<'a, 'd>, io::Failure> {
+    fn bind(
+        self,
+        prefix: pool::Cursor,
+        body: segments::raw::Data<'d, (), core::convert::Infallible>,
+    ) -> Result<Offer<'a, 'd>, io::Failure> {
         match pair::Source::try_new(prefix, body) {
             Ok(value) => Ok(Offer::Body { value, owner: self }),
             Err(rejected) => {
@@ -225,28 +197,26 @@ impl<'a, 'd> Body<'a, 'd> {
         }
     }
 
-    fn restore(self, body: segments::Source<'d>) {
-        let payload = match self.source {
-            Source::Data(source) => payloads::Shared::Data(source.with(body)),
-            Source::Wire(source) => payloads::Shared::Wire(source.with(body)),
+    fn restore(self, body: segments::raw::Data<'d, (), core::convert::Infallible>) {
+        let payload = match self.kind {
+            payloads::Kind::Data(data) => payloads::Shared::Data { data, body },
+            payloads::Kind::Wire { stream, mark } => payloads::Shared::Wire { stream, mark, body },
         };
         self.slot.restore(payload);
     }
 
     pub(crate) fn commit(self) -> (Option<flow::Reserved>, Tail<'a>) {
-        let Self {
-            pending, source, ..
-        } = self;
-        let credit = match source {
-            Source::Data(source) => Some(source.credit),
-            Source::Wire(_) => None,
+        let Self { pending, kind, .. } = self;
+        let credit = match kind {
+            payloads::Kind::Data(data) => Some(data.credit),
+            payloads::Kind::Wire { .. } => None,
         };
         (credit, pending.commit())
     }
 }
 
 impl<'d> Return for Body<'_, 'd> {
-    type Item = NonEmpty<pair::Source<segments::Source<'d>>>;
+    type Item = NonEmpty<pair::Source<segments::raw::Data<'d, (), core::convert::Infallible>>>;
 
     fn return_item(self, value: Self::Item) {
         self.restore(value.into_inner().into_parts().1);
@@ -257,10 +227,10 @@ impl<'a, 'd> Selected<'a, 'd> {
     fn slices(&self) -> [&[u8]; 4] {
         let (first, second) = self.bytes.as_slices();
         let (header, inline) = match self.bound.get() {
-            Some(payload) => match payload {
-                payloads::Shared::Data(data) => (data.header.as_slice(), data.inline.as_slice()),
-                payloads::Shared::Wire(_) => (&[][..], &[][..]),
-            },
+            Some(payloads::Shared::Prefix(data) | payloads::Shared::Data { data, .. }) => {
+                (data.header.as_slice(), data.inline.as_slice())
+            }
+            Some(payloads::Shared::Wire { .. }) => (&[][..], &[][..]),
             None => (&[][..], &[][..]),
         };
         [first, second, header, inline]
@@ -290,26 +260,19 @@ impl<'a, 'd> Selected<'a, 'd> {
                 written: prefix,
                 accepted: None,
             },
-            Some(payload) => match payload {
-                payloads::Shared::Wire(wire) => payloads::Write::Owned {
-                    stream: wire.stream,
-                    prefix_len: prefix,
-                    body: wire.body,
-                },
-                payloads::Shared::Data(data) => {
-                    if data.body.is_empty() {
-                        payloads::Write::Buffered {
-                            written: prefix,
-                            accepted: Some(data.credit),
-                        }
-                    } else {
-                        payloads::Write::Split {
-                        prefix_len: prefix,
-                        credit: data.credit,
-                        body: data.body,
-                        }
-                    }
-                },
+            Some(payloads::Shared::Prefix(data)) => payloads::Write::Buffered {
+                written: prefix,
+                accepted: Some(data.credit),
+            },
+            Some(payloads::Shared::Data { data, body }) => payloads::Write::Split {
+                prefix_len: prefix,
+                credit: data.credit,
+                body,
+            },
+            Some(payloads::Shared::Wire { stream, body, .. }) => payloads::Write::Owned {
+                stream,
+                prefix_len: prefix,
+                body,
             },
         };
         (
@@ -369,36 +332,6 @@ impl<'a, 'd> Transfer<'a, 'd> {
         Pooled::new(selected, prefix)
     }
 
-    pub(crate) fn bind_link<const PREFIX: usize>(
-        self,
-    ) -> Result<Option<Prepared<'a, 'd, PREFIX>>, io::Error> {
-        use demand::Body;
-        use dope::net::link::egress::load::Error;
-
-        let (selected, prefix) = self.select(demand::Prefix::<PREFIX>::FULL);
-        let body = match selected.bound.get() {
-            None => None,
-            Some(payload) => match Body::try_new(payload.body()) {
-                    Ok(body) => Some(body),
-                    Err(Error::Empty(_)) => None,
-                    Err(error @ (Error::Transfer(_) | Error::Resident(_))) => {
-                        return Err(io::Error::Body(error));
-                    }
-            },
-        };
-        let demand = match body {
-            Some(body) => demand::Plan::with_body(prefix, body).map_err(io::Error::Overflow)?,
-            None => match demand::Plan::prefix(prefix) {
-                Ok(plan) => plan,
-                Err(_) => return Ok(None),
-            },
-        };
-        Ok(Some(Prepared {
-            plan: demand,
-            selected,
-        }))
-    }
-
     fn select<const PREFIX: usize>(
         self,
         capacity: demand::Prefix<PREFIX>,
@@ -442,12 +375,15 @@ impl<'a, 'd> Transfer<'a, 'd> {
         )
     }
 
-    pub(crate) fn take_write(&mut self, write: &mut [u8]) -> Result<payloads::Write<'d>, io::Error> {
+    pub(crate) fn take_write(
+        &mut self,
+        write: &mut [u8],
+    ) -> Result<payloads::Write<'d>, io::Error> {
         let transfer = Transfer::new(&mut *self.outbound);
         let capacity = transfer::Len::prefix(write.len(), transfer::Len::MAX);
         let capacity = demand::Prefix::<{ payloads::MAX_PREFIX }>::FULL.min(capacity);
         let (selected, _) = transfer.select(capacity);
-        let mut target = write::Slice::new(write);
+        let mut target = write::raw::Slice::new(write);
         let (write, _) = selected
             .commit_to(&mut target)
             .map_err(io::Error::Capacity)?;

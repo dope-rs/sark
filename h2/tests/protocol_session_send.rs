@@ -7,6 +7,7 @@ use common::{
     },
 };
 use sark_http::field;
+use std::ops::ControlFlow;
 
 use crate::common::headers::entry;
 
@@ -15,7 +16,7 @@ pub mod common;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole, ServerRole,
-    conn::{DataBlock, DataOutcome, Error, config::Config, machine::Connection},
+    conn::{DataBlock, Error, config::Config, machine::Connection},
     frame,
     frame::{Ack, numbers::SettingId},
     stream,
@@ -90,11 +91,11 @@ fn stalled_data_chunks() {
         .try_send(id, &to_send, Boundary::More)
         .expect("protocol scenario precondition");
     let n1 = match n1 {
-        DataOutcome::Sent(n) => Some(n),
+        ControlFlow::Continue(n) => Some(n),
         _ => None,
     }
     .expect("first DATA makes progress");
-    assert_eq!(n1.get(), 16_384);
+    assert_eq!(n1, 16_384);
     let output = conn.output().len();
     let credit = conn.status().send_window();
     let flow = conn.status().send_for(id);
@@ -102,15 +103,15 @@ fn stalled_data_chunks() {
 
     assert!(matches!(
         conn.streams()
-            .try_send(id, &to_send[n1.get()..], Boundary::More)
+            .try_send(id, &to_send[n1..], Boundary::More)
             .expect("stalled stream remains writable"),
-        DataOutcome::Blocked(DataBlock::Egress)
+        ControlFlow::Break(DataBlock::Egress)
     ));
     assert!(matches!(
         conn.streams()
             .try_send(id, &to_send, Boundary::More)
             .expect("stalled stream remains writable"),
-        DataOutcome::Blocked(DataBlock::Egress)
+        ControlFlow::Break(DataBlock::Egress)
     ));
     assert_eq!(conn.output().len(), output);
     assert!((conn.status().send_window()) == (credit));
@@ -120,9 +121,9 @@ fn stalled_data_chunks() {
     conn.transfer().drain(usize::MAX);
     assert!(matches!(
         conn.streams()
-            .try_send(id, &to_send[n1.get()..], Boundary::More)
+            .try_send(id, &to_send[n1..], Boundary::More)
             .expect("drained output admits another DATA frame"),
-        DataOutcome::Sent(sent) if sent.get() == 16_384
+        ControlFlow::Continue(16_384)
     ));
 }
 
@@ -148,14 +149,14 @@ fn window_resumes_data() {
             .try_send(id, &buf[sent..], Boundary::More)
             .expect("protocol scenario precondition");
         match n {
-            DataOutcome::Sent(n) => {
-                sent += n.get();
+            ControlFlow::Continue(n) => {
+                sent += n;
                 conn.transfer().drain(usize::MAX);
             }
             blocked => {
                 assert!(matches!(
                     blocked,
-                    DataOutcome::Blocked(DataBlock::ConnectionFlow)
+                    ControlFlow::Break(DataBlock::ConnectionFlow)
                 ));
                 break;
             }
@@ -182,7 +183,7 @@ fn window_resumes_data() {
         .streams()
         .try_send(id, &buf[sent..], Boundary::End)
         .expect("protocol scenario precondition");
-    assert!(matches!(n, DataOutcome::Sent(_)));
+    assert!(matches!(n, ControlFlow::Continue(count) if count != 0));
 }
 
 #[test]

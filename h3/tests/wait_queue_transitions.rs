@@ -2,18 +2,14 @@ use crate::common::{
     conn::next_event,
     message::{Frame as _, promise::Authority},
 };
+use sark_http::field::metadata::block;
 
 pub mod common;
 
 use dope_quic::{errors::Code, wire::stream::Id};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
-    conn::{
-        Connection,
-        event::{Event, Role},
-        io::Receive,
-        options,
-    },
+    conn::{Connection, event::Event, io::Receive, options},
     frame::TYPE_HEADERS,
 };
 
@@ -21,7 +17,7 @@ use sark_h3::{
 fn waiter_removal() {
     let mut config = options::Config::default();
     config.ingress.event_capacity = 1;
-    let mut conn = Connection::with_config(Role::Server, config).expect("connection");
+    let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
     let first = Id::ZERO;
     let second = Id::new(4).expect("stream");
     assert!(

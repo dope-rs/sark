@@ -5,62 +5,57 @@ use dope_quic::{
         stream::resident::{Handle, Local},
     },
     stream::Recv,
-    wire::stream::Id,
 };
-use sark_http::{field::metadata::section::rules, owner, payload::compress::dynamic::hash};
+use sark_http::{field::metadata::section::rules, payload::compress::dynamic::hash};
 
 use crate::{
-    conn::{Connection, event, io, options, options::plan},
+    conn::{Connection, io, options, options::plan},
     manifold::{Binding, Error, credits, flow},
 };
 
-pub struct Session<'d, P: rules::Policy = rules::RetainRaw> {
-    pub(in crate::manifold) h3: Connection<'d, P>,
+pub struct Session<
+    'd,
+    P: rules::Policy = rules::RetainRaw,
+    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+> {
+    pub(in crate::manifold) h3: Connection<'d, P, rules::RejectPush, H>,
     pub(in crate::manifold) receive_credits: credits::Ledger,
 }
 
-impl Session<'_> {
+impl<H: sark_http::field::metadata::block::Initial> Session<'_, rules::RetainRaw, H> {
     pub fn new() -> Result<Self, options::Error> {
-        Self::with_role(event::Role::Client)
+        Self::with_config(options::Config::default())
     }
 
-    pub fn with_role(role: event::Role) -> Result<Self, options::Error> {
-        Self::with_config(role, options::Config::default())
-    }
-
-    pub fn with_config(role: event::Role, config: options::Config) -> Result<Self, options::Error> {
-        Self::from_plan(role, plan::Config::new(config)?)
+    pub fn with_config(config: options::Config) -> Result<Self, options::Error> {
+        Self::from_plan(plan::Config::new(config)?)
     }
 }
 
-impl<'d, P: rules::Policy> Session<'d, P> {
-    pub fn from_plan(role: event::Role, config: plan::Config) -> Result<Self, options::Error> {
+impl<'d, P: rules::Policy, H: sark_http::field::metadata::block::Initial> Session<'d, P, H> {
+    pub fn from_plan(config: plan::Config) -> Result<Self, options::Error> {
         let seed = random::Seed::acquire().map_err(options::Error::Entropy)?;
-        Self::from_seed(role, config, hash::Seed::new(&seed))
+        Self::from_seed(config, hash::Seed::new(&seed))
     }
 
-    pub fn from_seed(
-        role: event::Role,
-        config: plan::Config,
-        seed: hash::Seed,
-    ) -> Result<Self, options::Error> {
+    pub fn from_seed(config: plan::Config, seed: hash::Seed) -> Result<Self, options::Error> {
         let ready = config.ready_plan();
         Ok(Self {
-            h3: config.build_seeded(role, seed)?,
+            h3: config.build_seeded(seed)?,
             receive_credits: credits::Ledger::try_new(ready)?,
         })
     }
 }
 
-impl<'d, P: rules::Policy> Session<'d, P> {
-    pub(in crate::manifold) fn validate<const ID: u8, B, const RECONCILE: bool>(
+impl<'d, P: rules::Policy, H: sark_http::field::metadata::block::Initial> Session<'d, P, H> {
+    pub(in crate::manifold) fn validate<const ID: u8, B>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B, RECONCILE>,
+        quic: &mut scope::Access<'_, 'd, ID, B>,
     ) -> Result<(), Error>
     where
         B: Recv,
     {
-        let current = quic.streams().resident().origin();
+        let current = quic.resident_origin();
         match self.h3.origin() {
             Some(found) => {
                 if found == current {
@@ -76,66 +71,52 @@ impl<'d, P: rules::Policy> Session<'d, P> {
         }
     }
 
-    pub(in crate::manifold) fn bind_scope<'scope, const ID: u8, B, const RECONCILE: bool>(
+    pub(in crate::manifold) fn bind_scope<'scope, const ID: u8, B>(
         &mut self,
-        quic: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
+        quic: &mut scope::Access<'scope, 'd, ID, B>,
     ) -> Result<Binding<'scope>, Error>
     where
         B: Recv,
     {
         let bound = self.h3.origin();
-        let table = quic.streams();
-        let slots = table.resident();
+
         match bound {
-            Some(origin) => Ok(Binding::new(origin, slots.owner(origin)?)),
+            Some(origin) => Ok(Binding::new(origin, quic.resident_owner(origin)?)),
             None => {
-                let origin = slots.origin();
-                let owner = slots.owner(origin)?;
+                let origin = quic.resident_origin();
+                let owner = quic.resident_owner(origin)?;
                 self.h3.bind(origin)?;
                 Ok(Binding::new(origin, owner))
             }
         }
     }
 
-    pub(in crate::manifold) fn bind<'scope, const ID: u8, B: Recv, const RECONCILE: bool>(
+    pub(in crate::manifold) fn bind<'scope, const ID: u8, B: Recv>(
         &mut self,
-        quic: &mut scope::Access<'scope, 'd, ID, B, RECONCILE>,
+        quic: &mut scope::Access<'scope, 'd, ID, B>,
         local: Local,
     ) -> Result<Handle<'scope>, Error> {
         let owner = self.bind_scope(quic)?.owner();
-        Ok(quic.streams().resident().bind(owner, local)?)
+        Ok(quic.bind_resident(owner, local)?)
     }
 
-    pub fn h3(&self) -> &Connection<'d, P> {
+    pub fn h3(&self) -> &Connection<'d, P, rules::RejectPush, H> {
         &self.h3
     }
 
-    pub(in crate::manifold) fn h3_mut(&mut self) -> &mut Connection<'d, P> {
+    pub(in crate::manifold) fn h3_mut(&mut self) -> &mut Connection<'d, P, rules::RejectPush, H> {
         &mut self.h3
     }
 
-    pub fn send(&mut self) -> io::Send<'_, 'd, P> {
+    pub fn send(&mut self) -> io::Send<'_, 'd, P, rules::RejectPush, H> {
         io::Send::new(&mut self.h3)
     }
 
-    pub fn ingress(&mut self) -> flow::Ingress<'_, 'd, P> {
+    pub fn ingress(&mut self) -> flow::Ingress<'_, 'd, P, H> {
         flow::Ingress::new(self)
     }
 
-    pub fn egress(&mut self) -> flow::Egress<'_, 'd, P> {
+    pub fn egress(&mut self) -> flow::Egress<'_, 'd, P, H> {
         flow::Egress::new(self)
-    }
-
-    /// Consumes staged output before reporting each original owner's release.
-    pub fn close(self, mut release: impl FnMut(owner::Effect<Id>)) {
-        use owner::{Change, Effect, cause};
-
-        self.h3.queues.close(|id, charge| {
-            release(Effect::new(
-                id,
-                charge,
-                Change::StagingReleased(cause::Staging::Closed),
-            ));
-        });
     }
 }

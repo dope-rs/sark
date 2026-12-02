@@ -3,7 +3,7 @@ use core::marker;
 use o3::{
     alloc,
     depot::{
-        arena::{slab, slab::entries},
+        arena::slab,
         map,
         map::flat,
         queue::{indexed::keyed, links},
@@ -18,12 +18,14 @@ use crate::{
     stream,
 };
 
+#[repr(u8)]
 enum State {
     Active(Active),
-    Reset(ResetState, Option<Closed>),
+    Reset(ResetState, Closed),
     Closed(Closed),
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy)]
 pub(super) enum Live {
     Initial,
@@ -33,8 +35,10 @@ pub(super) enum Live {
     DuplexEnd,
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy)]
 enum Closed {
+    None,
     Duplex,
     End,
     DuplexEnd,
@@ -53,19 +57,18 @@ pub(crate) enum Notice {
     End,
     Reset,
     Cancel,
-    Duplex,
 }
 
 impl Live {
-    fn retire(self, reset: bool) -> Option<Closed> {
-        Some(match (self, reset) {
-            (Self::Initial | Self::Trailing, false) => return None,
+    fn retire(self, reset: bool) -> Closed {
+        match (self, reset) {
+            (Self::Initial | Self::Trailing, false) => Closed::None,
             (Self::Duplex, false) => Closed::Duplex,
             (Self::End, false) => Closed::End,
             (Self::DuplexEnd, false) => Closed::DuplexEnd,
             (Self::Initial | Self::Trailing | Self::End, true) => Closed::Reset,
             (Self::Duplex | Self::DuplexEnd, true) => Closed::DuplexReset,
-        })
+        }
     }
 }
 
@@ -73,13 +76,9 @@ impl Closed {
     fn release(&mut self, notice: Notice) -> bool {
         *self = match (*self, notice) {
             (Self::End, Notice::End | Notice::Cancel)
-            | (Self::Reset, Notice::Reset | Notice::Cancel)
-            | (Self::Duplex, Notice::Duplex) => return true,
+            | (Self::Reset, Notice::Reset | Notice::Cancel) => return true,
             (Self::DuplexEnd, Notice::End | Notice::Cancel)
             | (Self::DuplexReset, Notice::Reset | Notice::Cancel) => Self::Duplex,
-            (Self::DuplexEnd, Notice::Duplex) => Self::End,
-            (Self::DuplexReset, Notice::Duplex) => Self::Reset,
-            (_, Notice::Duplex) => unreachable!("stream"),
             (phase, _) => phase,
         };
         false
@@ -109,27 +108,7 @@ impl State {
     }
 
     fn owns_exchange(&self) -> bool {
-        !matches!(self, Self::Reset(_, None))
-    }
-
-    fn close(&mut self, reset: bool) -> bool {
-        let owner = match self {
-            Self::Active(active) => active.peer.retire(reset),
-            Self::Reset(_, owner) => *owner,
-            Self::Closed(_) => unreachable!("stream"),
-        };
-        match owner {
-            Some(owner) => *self = Self::Closed(owner),
-            None => return true,
-        }
-        false
-    }
-
-    fn begin_reset(&mut self, reset: ResetState, notify: bool) {
-        let Self::Active(active) = self else {
-            unreachable!("stream")
-        };
-        *self = Self::Reset(reset, active.peer.retire(notify));
+        !matches!(self, Self::Reset(_, Closed::None))
     }
 
     fn release(&mut self, notice: Notice) -> bool {
@@ -138,39 +117,21 @@ impl State {
                 active.peer = match (active.peer, notice) {
                     (Live::End, Notice::End | Notice::Cancel) => Live::Trailing,
                     (Live::DuplexEnd, Notice::End | Notice::Cancel) => Live::Duplex,
-                    (Live::Duplex, Notice::Duplex) => Live::Trailing,
-                    (Live::DuplexEnd, Notice::Duplex) => Live::End,
-                    (_, Notice::Duplex) => unreachable!("stream"),
                     (phase, _) => phase,
                 };
             }
             Self::Reset(_, owner) => {
-                if let Some(phase) = owner {
-                    if phase.release(notice) {
-                        *owner = None;
-                    }
-                } else if matches!(notice, Notice::Duplex) {
-                    unreachable!("stream");
+                if owner.release(notice) {
+                    *owner = Closed::None;
                 }
             }
             Self::Closed(owner) => return owner.release(notice),
         }
         false
     }
-
-    fn hold_duplex(&mut self) {
-        let Self::Active(active) = self else {
-            unreachable!("stream")
-        };
-        active.peer = match active.peer {
-            Live::Trailing => Live::Duplex,
-            Live::End => Live::DuplexEnd,
-            _ => unreachable!("stream"),
-        };
-    }
 }
 
-pub(super) struct Record {
+pub(in crate::conn) struct Record {
     pub(super) key: stream::Key,
     pub(super) send: keyed::Link<stream::Key, Send>,
     state: State,
@@ -196,7 +157,7 @@ impl Wake<'_> {
     }
 }
 
-pub(super) enum Send {}
+pub(in crate::conn) enum Send {}
 
 pub(crate) enum Lookup<'a> {
     Active(stream::Key, &'a mut Active),
@@ -219,26 +180,19 @@ pub(crate) enum Action<T> {
     Reset(numbers::ErrorCode, bool, T),
 }
 
-type Occupied<'a> = slab::Occupied<
-    entries::Busy<'a, Record, { u32::MAX }, entries::Exclusive<false>, 1, ()>,
-    (),
-    true,
->;
+type Occupied<'a> = slab::Occupied<'a, Record>;
 
 pub(crate) struct Vacant<'a> {
     id: stream::Nonzero,
     index: map::Vacancy<&'a mut flat::Table<stream::Key>, u64>,
-    slot: slab::Vacant<
-        entries::Pending<'a, Record, { u32::MAX }, entries::Exclusive<false>, 1, ()>,
-        (),
-        true,
-    >,
+    slot: slab::raw::Vacant<'a, Record>,
     count: &'a mut usize,
 }
 
-pub(super) struct Transition<'a> {
-    index: map::Found<&'a mut flat::Table<stream::Key>>,
-    slot: keyed::Slot<Wake<'a>, Send, false>,
+pub(in crate::conn) struct Transition<'a, I = map::Found<&'a mut flat::Table<stream::Key>>> {
+    index: I,
+    slot: Occupied<'a>,
+    wakes: &'a mut keyed::Fifo<stream::Key, Send>,
     count: &'a mut usize,
 }
 
@@ -287,7 +241,8 @@ impl<R: crate::Role> Store<R> {
             Action::Remove(value) => {
                 Transition {
                     index,
-                    slot: Wake::clear(slot, changes.wakes),
+                    slot,
+                    wakes: changes.wakes,
                     count,
                 }
                 .remove(false);
@@ -296,7 +251,8 @@ impl<R: crate::Role> Store<R> {
             Action::Reset(error, notify, value) => {
                 Transition {
                     index,
-                    slot: Wake::clear(slot, changes.wakes),
+                    slot,
+                    wakes: changes.wakes,
                     count,
                 }
                 .reset(error, *changes.head, notify);
@@ -312,7 +268,7 @@ impl<R: crate::Role> Store<R> {
         &mut self,
         nonzero: stream::Nonzero,
     ) -> Result<Vacant<'_>, conn::Admission> {
-        use flat::Entry;
+        use map::Entry;
 
         let id = nonzero.get();
         let Self {
@@ -332,7 +288,7 @@ impl<R: crate::Role> Store<R> {
             Some(Entry::Occupied(_)) => return Err(conn::Admission::Duplicate(id)),
             None => return Err(full),
         };
-        let slot = streams.try_vacant().map_err(|error| match error {
+        let slot = slab::raw::Vacant::try_new(streams).map_err(|error| match error {
             slab::Vacancy::Full => full,
             slab::Vacancy::IdentityExhausted => conn::Admission::IdentityExhausted(id),
         })?;
@@ -402,7 +358,7 @@ impl<R: crate::Role> Store<R> {
             ..
         } = self;
         let index = by_id.occupied(u64::from(key.id().into_u32()), |entry| *entry == key)?;
-        let slot = streams.entry_at(key.index() as u32)?;
+        let slot = slab::Occupied::at(streams, key.index() as u32)?;
         if slot.get().state.active().is_none() {
             return None;
         }
@@ -413,15 +369,49 @@ impl<R: crate::Role> Store<R> {
         };
         Some(Transition {
             index,
-            slot: Wake::clear(slot, wakes),
+            slot,
+            wakes,
             count,
         })
+    }
+
+    /// # Safety
+    /// This key remains active under the same exclusive connection loan.
+    pub(in crate::conn) unsafe fn selected<'a>(
+        &'a mut self,
+        key: stream::Key,
+        wakes: &'a mut keyed::Fifo<stream::Key, Send>,
+    ) -> Transition<'a, &'a mut flat::Table<stream::Key>> {
+        let Self {
+            by_id,
+            streams,
+            local_count,
+            peer_count,
+            ..
+        } = self;
+        let slot = slab::Occupied::from_live(unsafe {
+            o3::depot::raw::Proof::<_, o3::depot::index::Initialized<()>>::new((
+                streams,
+                links::Index::from(key),
+            ))
+        });
+        let count = if History::<R>::is_local(key.id()) {
+            local_count
+        } else {
+            peer_count
+        };
+        Transition {
+            index: by_id,
+            slot,
+            wakes,
+            count,
+        }
     }
 
     pub(super) fn reset(&mut self, key: stream::Key) -> Option<Reset<'_>> {
         let Self { by_id, streams, .. } = self;
         let index = by_id.occupied(u64::from(key.id().into_u32()), |entry| *entry == key)?;
-        let slot = streams.entry_at(key.index() as u32)?;
+        let slot = slab::Occupied::at(streams, key.index() as u32)?;
         let ResetState { error, next } = slot.get().state.reset()?;
         Some(Reset {
             index,
@@ -448,22 +438,54 @@ impl<R: crate::Role> Store<R> {
             .is_some_and(|record| record.state.owns_exchange())
     }
 
-    pub(crate) fn hold_duplex(&mut self, key: stream::Key) {
+    /// # Safety
+    /// This key has its first prepared duplex response and no intervening registry transition.
+    pub(crate) unsafe fn hold_duplex(&mut self, key: stream::Key) {
         if let Some(record) = self.slot_mut(key) {
-            record.state.hold_duplex();
+            let active = unsafe { raw::active(&mut record.state) };
+            unsafe { raw::hold(&mut active.peer) };
         }
     }
 
     pub(crate) fn release(&mut self, key: stream::Key, notice: Notice) {
-        let Some(mut slot) = self.streams.entry_at(key.slot()) else {
+        let Some(mut slot) = self.release_slot(key) else {
             return;
         };
-        if slot.get().key != key {
-            return;
-        }
         if slot.get_mut().state.release(notice) {
             slot.discard();
         }
+    }
+
+    /// # Safety
+    /// The same key's unique DuplexHead/Duplex input has just been consumed.
+    pub(crate) unsafe fn release_duplex(&mut self, key: stream::Key) {
+        let Some(mut slot) = self.release_slot(key) else {
+            return;
+        };
+        let released = match &mut slot.get_mut().state {
+            State::Active(active) => {
+                unsafe { raw::release_live(&mut active.peer) };
+                false
+            }
+            State::Reset(_, owner) => {
+                if unsafe { raw::release_closed(owner) } {
+                    *owner = Closed::None;
+                }
+                false
+            }
+            State::Closed(owner) => unsafe { raw::release_closed(owner) },
+        };
+        if released {
+            slot.discard();
+        }
+    }
+
+    fn release_slot(&mut self, key: stream::Key) -> Option<Occupied<'_>> {
+        let slot = slab::Occupied::at(&mut self.streams, key.slot())?;
+        if slot.get().key != key {
+            return None;
+        }
+        Some(slot)
     }
 
     fn slot(&self, key: stream::Key) -> Option<&Record> {
@@ -472,7 +494,7 @@ impl<R: crate::Role> Store<R> {
     }
 
     fn slot_mut(&mut self, key: stream::Key) -> Option<&mut Record> {
-        let record = self.streams.entry_at(key.slot())?.into_mut();
+        let record = slab::Occupied::at(&mut self.streams, key.slot())?.into_mut();
         (record.key == key).then_some(record)
     }
 }
@@ -485,7 +507,7 @@ impl<R: crate::Role> Registry<R> {
         limit: usize,
         edit: impl FnOnce(stream::Key, &mut Active) -> Result<Action<T>, E>,
     ) -> Result<Admission<'s, 'h, R, T>, E> {
-        use flat::Entry;
+        use map::Entry;
 
         let id = proof.get();
         let Store {
@@ -498,7 +520,7 @@ impl<R: crate::Role> Registry<R> {
         let index = match by_id.try_entry(u64::from(id.into_u32()), |key| key.id() == id) {
             Some(Entry::Occupied(entry)) => {
                 let key = *entry.get();
-                let Some(slot) = streams.entry_at(key.slot()) else {
+                let Some(slot) = slab::Occupied::at(streams, key.slot()) else {
                     return Ok(Admission::Past(history.classify(proof)));
                 };
                 let count = if History::<R>::is_local(id) {
@@ -540,7 +562,7 @@ impl<R: crate::Role> Registry<R> {
         if *count >= limit {
             return Ok(Admission::Full(peer));
         }
-        let slot = match streams.try_vacant() {
+        let slot = match slab::raw::Vacant::try_new(streams) {
             Ok(slot) => slot,
             Err(slab::Vacancy::Full) => return Ok(Admission::Full(peer)),
             Err(slab::Vacancy::IdentityExhausted) => return Ok(Admission::Exhausted(id)),
@@ -572,7 +594,7 @@ impl<R: crate::Role> Registry<R> {
             return Ok(Err((history.classify(proof), input)));
         };
         let key = *index.get();
-        let Some(slot) = self.store.streams.entry_at(key.slot()) else {
+        let Some(slot) = slab::Occupied::at(&mut self.store.streams, key.slot()) else {
             return Ok(Err((history.classify(proof), input)));
         };
         let count = if History::<R>::is_local(id) {
@@ -645,18 +667,67 @@ impl Vacant<'_> {
     }
 }
 
-impl Transition<'_> {
-    pub(super) fn remove(self, reset: bool) {
-        let Self { index, slot, count } = self;
-        finish(index, slot.release(), reset);
-        *count -= 1;
+pub(in crate::conn) trait Remove {
+    type Output;
+    fn remove(self, key: stream::Key) -> Self::Output;
+}
+
+impl Remove for map::Found<&mut flat::Table<stream::Key>> {
+    type Output = ();
+    fn remove(self, _: stream::Key) {
+        self.remove();
+    }
+}
+
+impl Remove for &mut flat::Table<stream::Key> {
+    type Output = Result<(), conn::Error>;
+    fn remove(self, key: stream::Key) -> Self::Output {
+        self.occupied(u64::from(key.id().into_u32()), |entry| *entry == key)
+            .map(|entry| {
+                entry.remove();
+            })
+            .ok_or(conn::Error::InactiveStream(key))
+    }
+}
+
+impl<I: Remove> Transition<'_, I> {
+    pub(in crate::conn) fn get(&self) -> &Active {
+        // SAFETY: both issuers retain this original active slot exclusively.
+        unsafe { raw::active_ref(&self.slot.get().state) }
     }
 
-    pub(super) fn reset(self, error: numbers::ErrorCode, next: Option<stream::Key>, notify: bool) {
-        let mut slot = self.slot.release();
-        slot.get_mut()
-            .state
-            .begin_reset(ResetState { error, next }, notify);
+    pub(in crate::conn) fn active(&mut self) -> &mut Active {
+        // SAFETY: both issuers retain this original active slot exclusively.
+        unsafe { raw::active(&mut self.slot.get_mut().state) }
+    }
+
+    pub(in crate::conn) fn remove(self, reset: bool) -> I::Output {
+        let Self {
+            index,
+            slot,
+            wakes,
+            count,
+        } = self;
+        let mut slot = Wake::clear(slot, wakes).release();
+        let owner = unsafe { raw::active(&mut slot.get_mut().state) }
+            .peer
+            .retire(reset);
+        let result = finish(index, slot, owner);
+        *count -= 1;
+        result
+    }
+
+    pub(in crate::conn) fn reset(
+        self,
+        error: numbers::ErrorCode,
+        next: Option<stream::Key>,
+        notify: bool,
+    ) {
+        let mut slot = Wake::clear(self.slot, self.wakes).release();
+        let owner = unsafe { raw::active(&mut slot.get_mut().state) }
+            .peer
+            .retire(notify);
+        slot.get_mut().state = State::Reset(ResetState { error, next }, owner);
         *self.count -= 1;
     }
 }
@@ -675,13 +746,130 @@ impl Reset<'_> {
     }
 
     pub(super) fn finish(self) {
-        finish(self.index, self.slot, false);
+        let owner = unsafe { raw::reset_owner(&self.slot.get().state) };
+        finish(self.index, self.slot, owner);
     }
 }
 
-fn finish(index: map::Found<&mut flat::Table<stream::Key>>, mut slot: Occupied<'_>, reset: bool) {
-    index.remove();
-    if slot.get_mut().state.close(reset) {
-        slot.discard();
+fn finish<I: Remove>(index: I, mut slot: Occupied<'_>, owner: Closed) -> I::Output {
+    let result = index.remove(slot.get().key);
+    match owner {
+        Closed::None => slot.discard(),
+        owner => slot.get_mut().state = State::Closed(owner),
     }
+    result
+}
+
+pub(super) mod raw {
+    use super::{Active, Closed, Live, ResetState, State};
+
+    #[repr(C)]
+    struct ActiveState {
+        tag: u8,
+        value: Active,
+    }
+
+    #[repr(C)]
+    struct ResetRecord {
+        tag: u8,
+        value: ResetState,
+        owner: Closed,
+    }
+
+    #[repr(u8)]
+    enum Ending {
+        Trailing = Live::Trailing as u8,
+        Duplex = Live::Duplex as u8,
+    }
+
+    #[repr(u8)]
+    enum Holding {
+        Trailing = Live::Trailing as u8,
+        End = Live::End as u8,
+    }
+
+    #[repr(u8)]
+    enum DuplexLive {
+        Duplex = Live::Duplex as u8,
+        End = Live::DuplexEnd as u8,
+    }
+
+    #[repr(u8)]
+    enum DuplexClosed {
+        Duplex = Closed::Duplex as u8,
+        End = Closed::DuplexEnd as u8,
+        Reset = Closed::DuplexReset as u8,
+    }
+
+    pub(super) unsafe fn active_ref(state: &State) -> &Active {
+        unsafe { &(*std::ptr::from_ref(state).cast::<ActiveState>()).value }
+    }
+
+    pub(super) unsafe fn active(state: &mut State) -> &mut Active {
+        unsafe { &mut (*std::ptr::from_mut(state).cast::<ActiveState>()).value }
+    }
+
+    pub(super) unsafe fn reset_owner(state: &State) -> Closed {
+        unsafe {
+            std::ptr::addr_of!((*std::ptr::from_ref(state).cast::<ResetRecord>()).owner).read()
+        }
+    }
+
+    pub(in crate::conn::registry) unsafe fn queue_end(peer: &mut Live) {
+        let ending = unsafe { &*std::ptr::from_mut(peer).cast::<Ending>() };
+        *peer = match ending {
+            Ending::Trailing => Live::End,
+            Ending::Duplex => Live::DuplexEnd,
+        };
+    }
+
+    pub(super) unsafe fn hold(peer: &mut Live) {
+        let holding = unsafe { &*std::ptr::from_mut(peer).cast::<Holding>() };
+        *peer = match holding {
+            Holding::Trailing => Live::Duplex,
+            Holding::End => Live::DuplexEnd,
+        };
+    }
+
+    pub(super) unsafe fn release_live(peer: &mut Live) {
+        let duplex = unsafe { &*std::ptr::from_mut(peer).cast::<DuplexLive>() };
+        *peer = match duplex {
+            DuplexLive::Duplex => Live::Trailing,
+            DuplexLive::End => Live::End,
+        };
+    }
+
+    pub(super) unsafe fn release_closed(owner: &mut Closed) -> bool {
+        let duplex = unsafe { &*std::ptr::from_mut(owner).cast::<DuplexClosed>() };
+        *owner = match duplex {
+            DuplexClosed::Duplex => return true,
+            DuplexClosed::End => Closed::End,
+            DuplexClosed::Reset => Closed::Reset,
+        };
+        false
+    }
+
+    const _: () = {
+        assert!(Ending::Trailing as u8 == Live::Trailing as u8);
+        assert!(Ending::Duplex as u8 == Live::Duplex as u8);
+        assert!(Holding::Trailing as u8 == Live::Trailing as u8);
+        assert!(Holding::End as u8 == Live::End as u8);
+        assert!(DuplexLive::Duplex as u8 == Live::Duplex as u8);
+        assert!(DuplexLive::End as u8 == Live::DuplexEnd as u8);
+        assert!(DuplexClosed::Duplex as u8 == Closed::Duplex as u8);
+        assert!(DuplexClosed::End as u8 == Closed::DuplexEnd as u8);
+        assert!(DuplexClosed::Reset as u8 == Closed::DuplexReset as u8);
+        assert!(std::mem::size_of::<Live>() == std::mem::size_of::<Ending>());
+        assert!(std::mem::size_of::<Live>() == std::mem::size_of::<Holding>());
+        assert!(std::mem::size_of::<Live>() == std::mem::size_of::<DuplexLive>());
+        assert!(std::mem::size_of::<Closed>() == std::mem::size_of::<DuplexClosed>());
+        assert!(std::mem::align_of::<Live>() == std::mem::align_of::<Ending>());
+        assert!(std::mem::align_of::<Live>() == std::mem::align_of::<Holding>());
+        assert!(std::mem::align_of::<Live>() == std::mem::align_of::<DuplexLive>());
+        assert!(std::mem::align_of::<Closed>() == std::mem::align_of::<DuplexClosed>());
+        assert!(std::mem::size_of::<State>() >= std::mem::size_of::<ActiveState>());
+        assert!(std::mem::size_of::<State>() >= std::mem::size_of::<ResetRecord>());
+        assert!(std::mem::align_of::<State>() >= std::mem::align_of::<ActiveState>());
+        assert!(std::mem::align_of::<State>() >= std::mem::align_of::<ResetRecord>());
+    };
 }

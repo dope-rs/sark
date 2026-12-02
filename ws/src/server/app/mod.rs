@@ -422,7 +422,7 @@ mod raw {
                 // SAFETY: the matched Some initializes this exact field. No state access
                 // occurs until admit returns the same loan or consumes it.
                 let value = unsafe {
-                    slot::Vacant::new(&mut *ptr::from_mut(value).cast::<mem::MaybeUninit<_>>())
+                    slot::raw::Vacant::new(&mut *ptr::from_mut(value).cast::<mem::MaybeUninit<_>>())
                         .assume_init()
                 };
                 match conn.admit::<storage::Shared, 0>(value, driver) {

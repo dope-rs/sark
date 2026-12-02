@@ -1,5 +1,6 @@
 //! Private connection state shared by H2 execution adapters.
 
+use o3::buffer::storage::Shared;
 use core::marker;
 
 use dope::core::driver::schedule::clock;
@@ -82,7 +83,7 @@ where
 
     pub(crate) fn observe_head<F>(
         &mut self,
-        conn: &machine::Connection<'d, crate::ServerRole, F, resident::Shared<'d>>,
+        conn: &machine::Connection<'d, crate::ServerRole, F, Shared<resident::State<'d>>>,
     ) where
         F: rules::Policy,
     {

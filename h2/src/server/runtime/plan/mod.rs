@@ -14,17 +14,14 @@ use dope::core::driver::route::table::conn;
 use dope::core::driver::settings;
 use dope::manifold::app::{env, receive};
 use dope::manifold::network::listener;
-use dope::manifold::network::listener::{config, handler};
 use dope::manifold::network::listener::topology::Layout;
+use dope::manifold::network::listener::{config, handler};
+use dope::manifold::network::wire::Spec;
 use dope::manifold::timing;
-use dope::manifold::network::connection::pool::recv::input;
 use dope::net::tcp;
 use tasks::Tasks;
 
-use crate::{
-    conn::config::Config,
-    server,
-};
+use crate::{conn::config::Config, server};
 
 /// HTTP/2 listener inputs whose protocol is admitted before connections open.
 ///
@@ -85,7 +82,7 @@ impl<ID: Identity> Plan<ID> {
     }
 
     #[doc(hidden)]
-    pub fn into_install<'w, W: input::Execution, B>(
+    pub fn into_install<'w, W: Spec, B>(
         self,
         wire: B,
     ) -> (
@@ -93,7 +90,11 @@ impl<ID: Identity> Plan<ID> {
         server::Plan,
     ) {
         let Self {
-            listener, connection: protocol, bound, lifetime, route: _,
+            listener,
+            connection: protocol,
+            bound,
+            lifetime,
+            route: _,
         } = self;
         let install = listener::Install::new(listener, wire).with_bound(bound);
         let install = match lifetime {

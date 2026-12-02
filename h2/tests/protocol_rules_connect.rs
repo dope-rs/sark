@@ -33,16 +33,11 @@ fn uses_local_policy() {
         .poll_event()
         .expect("standard CONNECT must be admitted")
     {
-        Event::Headers { head, .. } => Some(head.into_parts().2),
+        Event::Head { head, .. } => Some(head.into_parts().2),
         _ => None,
     }
     .expect("standard CONNECT must be admitted");
-    assert!(
-        (control
-            .expect("standard CONNECT carries an admission plan")
-            .form())
-            == (Form::Connect)
-    );
+    assert!((control.form()) == (Form::Connect));
 
     let extended = Fields::new(&[
         Entry::new(b":method", b"CONNECT"),
@@ -80,16 +75,11 @@ fn uses_local_policy() {
         .poll_event()
         .expect("enabled Extended CONNECT must be admitted")
     {
-        Event::Headers { head, .. } => Some(head.into_parts().2),
+        Event::Head { head, .. } => Some(head.into_parts().2),
         _ => None,
     }
     .expect("enabled Extended CONNECT must be admitted");
-    assert!(
-        (control
-            .expect("extended CONNECT carries an admission plan")
-            .form())
-            == (Form::ExtendedConnect)
-    );
+    assert!((control.form()) == (Form::ExtendedConnect));
 }
 
 #[test]

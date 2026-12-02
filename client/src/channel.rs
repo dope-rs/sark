@@ -2,28 +2,28 @@
 
 use std::{cell::Cell, marker, num, time};
 
+use dope::core::client;
 use dope::core::driver;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, errors};
 use dope::manifold::app::creation;
+use dope::manifold::client::open as opening;
 use dope::manifold::client::{conn, port, session};
-use dope::manifold::client::session::policy::{end, start};
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::connection::egress::metadata::arena;
-use dope::manifold::client::open as opening;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::{failure, terminal};
-use dope::core::client;
+use dope::manifold::service::bindings::failures::{end, start};
 use dope_fiber::reply;
 use o3::{base::cell::region, buffer::segments};
 use session::ingress;
 
 use crate::{
     config::{self, report},
-    session::{Connector, open},
     exchange::{net, protocol::Protocol, request},
     request::Handle,
+    session::{Connector, open},
 };
 
 #[repr(transparent)]
@@ -103,13 +103,12 @@ pub struct Port<
     target: Target,
 }
 
-impl<'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w>
-    Port<'w, 'd, ID, W, F>
+impl<'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w> Port<'w, 'd, ID, W, F>
 where
     F: report::Policy<terminal::Error<'w, W>>,
 {
     /// Binds this channel's protocol storage without an open-failure sink.
-    pub fn bind(&self) -> session::Setup<'d, Connector<'_, ID, Self>, ingress::Local>
+    pub fn bind(&self) -> (ingress::Plan<ingress::Local>, Connector<'_, ID, Self>)
     where
         W: wire::Spec<OpenFailure = failure::Never>,
     {
@@ -120,12 +119,11 @@ where
     pub fn bind_with<'s, O>(
         &'s self,
         open: O,
-    ) -> session::Setup<'d, Connector<'s, ID, Self, O>, ingress::Local>
+    ) -> (ingress::Plan<ingress::Local>, Connector<'s, ID, Self, O>)
     where
         O: start::Sink<'w, 'd, W, ID>,
     {
-        let session = Connector::bind(self, open);
-        session::Setup::new(session, self.protocol.ingress)
+        (self.protocol.ingress, Connector::bind(self, open))
     }
 }
 
@@ -148,18 +146,13 @@ where
     }
 }
 
-impl<
-    'life,
-    'w: 'life,
-    'd: 'life,
-    ID: Identity + 'life,
-    W: wire::Spec + 'w,
-    F: 'w,
-> client::Provider<'d> for &'life Port<'w, 'd, ID, W, F>
+impl<'life, 'w: 'life, 'd: 'life, ID: Identity + 'life, W: wire::Spec + 'w, F: 'w>
+    client::Provider<'d> for &'life Port<'w, 'd, ID, W, F>
 where
     F: report::Policy<terminal::Error<'w, W>>,
 {
-    type Client<'app> = Handle<'app, 'w, 'd, Self, ID, W, F>
+    type Client<'app>
+        = Handle<'app, 'w, 'd, Self, ID, W, F>
     where
         Self: 'app,
         'd: 'app;
@@ -170,7 +163,10 @@ where
         'd: 'app,
     {
         let (source, bound) = context.into_parts();
-        Handle { port: *source.get_ref(), bound }
+        Handle {
+            port: *source.get_ref(),
+            bound,
+        }
     }
 }
 
@@ -217,8 +213,7 @@ impl<ID: Identity, W: wire::Spec, F> settings::Resource for Plan<ID, W, F> {
     }
 }
 
-impl<'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w>
-    Port<'w, 'd, ID, W, F>
+impl<'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w> Port<'w, 'd, ID, W, F>
 where
     F: report::Policy<terminal::Error<'w, W>> + report::Class,
 {
@@ -252,7 +247,12 @@ impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
         W: 'w,
         F: report::Policy<terminal::Error<'w, W>> + report::Class + 'w,
     {
-        let Self { timers, target, plan, wire: _ } = self;
+        let Self {
+            timers,
+            target,
+            plan,
+            wire: _,
+        } = self;
         let config::Plan {
             codec,
             decode,
@@ -270,17 +270,16 @@ impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
             .map_err(creation::Error::Allocation)?;
         let builder = &mut driver.storage();
         let ingress = ingress::Plan::local(ingress::Bytes::new(resident), parts);
-        let parts = segments::source::ContiguousPool::try_new(segments::Plan {
+        let parts = segments::raw::Header::try_new(segments::Plan {
             segments: parts.get(),
             chains: parts.get() / 2,
         })
         .map_err(creation::Error::Allocation)?;
         let transport = net::Transport::try_new(net, timers, reports, builder, replies)?;
         let decode = decode.try_build(builder)?;
-        let io = port::Port::try_new(egress, builder.region())
-            .map_err(creation::Error::Allocation)?;
-        let requests = request::Request::try_new(requests)
-            .map_err(creation::Error::Exhausted)?;
+        let io =
+            port::Port::try_new(egress, builder.region()).map_err(creation::Error::Allocation)?;
+        let requests = request::Request::try_new(requests).map_err(creation::Error::Exhausted)?;
         Ok(Port {
             protocol: Protocol {
                 io,
@@ -298,8 +297,8 @@ impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
     }
 }
 
-impl<'s, 'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w, O>
-    client::Provider<'d> for Connector<'s, ID, Port<'w, 'd, ID, W, F>, O>
+impl<'s, 'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w, O> client::Provider<'d>
+    for Connector<'s, ID, Port<'w, 'd, ID, W, F>, O>
 where
     F: report::Policy<terminal::Error<'w, W>>,
 {

@@ -3,9 +3,7 @@ use std::cell::Cell;
 use sark_h1::wire::response::Context;
 use sark_http::{
     field,
-    h1::head::{
-        line::Version,
-    },
+    h1::head::line::Version,
     payload::response::{Method, headers},
 };
 
@@ -44,12 +42,15 @@ pub struct Counted<'a> {
 }
 
 impl field::Source<headers::Application> for Counted<'_> {
-    fn emit<'field>(&'field self, sink: &mut impl field::Sink<'field, headers::Application>) {
+    fn emit<'field, Out: field::Sink<'field, headers::Application>>(
+        &'field self,
+        sink: Out,
+    ) -> Result<Out, Out::Error> {
         self.emissions.set(self.emissions.get() + 1);
         sink.entry(headers::Entry::new(
             field::literal!(headers::Name::try_bytes(b"x-actual")),
             field::literal!(field::Value::try_bytes(b"present")),
-        ));
+        ))
     }
 }
 
@@ -64,8 +65,10 @@ pub const GENERATED_IDENTITY: Generated<'static> = Generated {
 };
 
 impl field::Source<headers::Application> for Generated<'_> {
-    fn emit<'field>(&'field self, sink: &mut impl field::Sink<'field, headers::Application>) {
-        sink.generated(self.name, self.value);
+    fn emit<'field, Out: field::Sink<'field, headers::Application>>(
+        &'field self,
+        sink: Out,
+    ) -> Result<Out, Out::Error> {
+        sink.generated(self.name, self.value)
     }
 }
-

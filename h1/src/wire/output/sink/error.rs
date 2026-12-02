@@ -1,9 +1,6 @@
 use core::mem;
 
-use o3::{
-    alloc,
-    buffer::{storage, write::consume},
-};
+use o3::buffer::{storage, write::consume};
 use sark_http::{
     h1::{
         codec::canned,
@@ -37,7 +34,6 @@ impl Error {
     pub fn body<'a>(&self) -> fixed::Body<'a> {
         match self {
             Self::Build(storage::BuildError::Exhausted(_))
-            | Self::Owner(owned::Error::Metadata(alloc::Error::Exhausted))
             | Self::Owner(owned::Error::Retain(_))
             | Self::Owner(owned::Error::Storage(storage::AllocError::Exhausted(_)))
             | Self::Owner(owned::Error::Build(storage::BuildError::Exhausted(_)))

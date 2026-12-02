@@ -25,7 +25,7 @@ fn borrows_without_alloc() {
     assert_eq!(allocs, 0);
     assert!(input.is_empty());
     assert!(
-        matches!(server.ingress().poll_event(), Some(Event::Headers { stream_id, .. }) if stream_id.id() == id)
+        matches!(server.ingress().poll_event(), Some(Event::Head { stream_id, .. }) if stream_id.id() == id)
     );
 }
 
@@ -52,14 +52,14 @@ fn preserves_pressure_input() {
     for _ in 0..2 {
         assert!(matches!(
             server.ingress().poll_event(),
-            Some(Event::Headers { .. })
+            Some(Event::Head { .. })
         ));
     }
     server.ingress().borrow(&mut rest).expect("resume headers");
     assert!(rest.is_empty());
     assert!(matches!(
         server.ingress().poll_event(),
-        Some(Event::Headers { .. })
+        Some(Event::Head { .. })
     ));
     assert!(server.ingress().poll_event().is_none());
 }
@@ -74,9 +74,9 @@ fn retains_continuations() {
         .try_split()
         .expect("fragments");
     for owner in [first, second] {
-        let mut rest = owner.as_slice();
+        let mut rest = owner.as_ref();
         server.ingress().borrow(&mut rest).expect("defer fragment");
-        assert_eq!(rest, owner.as_slice());
+        assert_eq!(rest, owner.as_ref());
         server
             .ingress()
             .ingest_owned(owner)
@@ -84,6 +84,6 @@ fn retains_continuations() {
     }
     assert!(matches!(
         server.ingress().poll_event(),
-        Some(Event::Headers { .. })
+        Some(Event::Head { .. })
     ));
 }

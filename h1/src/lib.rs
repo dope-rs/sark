@@ -10,7 +10,7 @@ pub mod session;
 pub mod switch;
 pub mod wire;
 
-pub use input::Input;
+pub use input::{Cursor, Input, View};
 use sark_http::h1;
 
 /// Canonical zero-copy interim response emitted only when an admitted request

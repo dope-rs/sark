@@ -7,13 +7,10 @@ pub const OPENING: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n
 
 use dope::{
     core::{
-        driver::{
-            route::{FrameworkTag, Tag, kind},
-        },
+        driver::route::{FrameworkTag, Tag, kind},
         io::socket::Backlog,
     },
     manifold::app::env::quota,
-
 };
 use dope_test::{
     alloc::{Activity, Tracker},
@@ -129,14 +126,18 @@ pub fn run_echo(
                     config.max_message_size = limit;
                 }
                 let (config, app, layout) = server::try_new(config, sink)?;
-                let mut reports = reclaim::Reports::new(
-                    layout,
-                    [<FrameworkTag<kind::Any> as Tag>::ROUTE],
-                );
+                let mut reports =
+                    reclaim::Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                 server::run(
-                    config, app, bound, layout, ctx,
-                    |app, wait| { app.drive_until(wait).expect("echo server drive"); },
-                    |event| reports.push(event),
+                    config,
+                    app,
+                    bound,
+                    layout,
+                    ctx,
+                    |app, wait| {
+                        drop(app.drive_until(wait).expect("echo server drive"));
+                    },
+                    &mut reports,
                 );
                 let events = reports.events().expect("valid reclamation");
                 assert!(events.is_empty(), "{reports:?}");

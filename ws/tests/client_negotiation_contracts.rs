@@ -38,29 +38,27 @@ fn handshake_error_survives() -> Result<(), common::client::Failure> {
     };
     dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
         let result = (|| {
-        let config = client::Config::new("localhost", "/");
-        let config = config.expect("endpoint");
-        let probe = Probe::new(address, config)
-            .with_headers(vec![("X-Large".into(), "x".repeat(16 * 1024))]);
-        let probe = probe.expect("headers");
-        let seen = probe.run(
-            common::client::Goal::Close,
-            |_| {},
-        )?;
-        assert!(matches!(
-            seen.close(),
-            Some(client::CloseReason::Handshake(client::Error::Header(
-                headers::Error::Length {
-                    additional: 16384,
-                    maximum: 16384,
-                    ..
-                }
-            )))
-        ));
-        Ok::<_, common::client::Failure>(())
-    })();
+            let config = client::Config::new("localhost", "/");
+            let config = config.expect("endpoint");
+            let probe = Probe::new(address, config)
+                .with_headers(vec![("X-Large".into(), "x".repeat(16 * 1024))]);
+            let probe = probe.expect("headers");
+            let seen = probe.run(common::client::Goal::Close, &mut ())?;
+            assert!(matches!(
+                seen.close(),
+                Some(client::CloseReason::Handshake(client::Error::Header(
+                    headers::Error::Length {
+                        additional: 16384,
+                        maximum: 16384,
+                        ..
+                    }
+                )))
+            ));
+            Ok::<_, common::client::Failure>(())
+        })();
         (result, join.finish())
     })
-    .expect("peer").0?;
+    .expect("peer")
+    .0?;
     Ok(())
 }

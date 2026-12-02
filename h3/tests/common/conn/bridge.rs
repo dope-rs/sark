@@ -1,3 +1,5 @@
+use o3::buffer::storage::Shared;
+use sark_http::field::metadata::block;
 use std::{
     fs::File,
     io::{self, Write as _},
@@ -42,7 +44,7 @@ pub fn certificate(error: &rustls::Error) {
     writeln!(stderr, "certificate: {error:?}").expect("diagnostic output");
 }
 
-type Native<'d> = Connection<0, Vec<u8>, resident::Shared<'d>>;
+type Native<'d> = Connection<0, Vec<u8>, Shared<resident::State<'d>>>;
 
 #[derive(Debug)]
 pub enum Transfer {
@@ -66,13 +68,15 @@ pub fn try_send<'d>(
     Ok(())
 }
 
-pub fn try_receive<'d>(
-    session: &mut manifold::Session<'d>,
+pub fn try_receive<'d, H: block::Initial>(
+    session: &mut manifold::Session<'d, sark_http::field::metadata::section::rules::RetainRaw, H>,
     quic: &mut Native<'d>,
 ) -> Result<(), manifold::Error> {
     quic.with_scope(|mut scope| {
         while let Some(event) = scope.streams().events().poll() {
-            session.ingress().ingest(&mut scope, manifold::Notification::from(event))?;
+            session
+                .ingress()
+                .ingest(&mut scope, manifold::Notification::from(event))?;
         }
         Ok(())
     })
@@ -128,13 +132,13 @@ impl<'d> Pair<'d> {
         let config = identity.server().map_err(Build::Tls)?;
         let mut server = accept::Authority::<0>::new(config, accept)
             .map_err(Build::Authority)?
-            .accept::<resident::Shared<'d>>(accept::Ids::initial(cid, cid, cid))
+            .accept::<Shared<resident::State<'d>>>(accept::Ids::initial(cid, cid, cid))
             .map_err(Build::Accept)?;
         let client = config::raw::Identity::client(pubkey).map_err(Build::Tls)?;
         let name = ServerName::IpAddress(Ipv4Addr::LOCALHOST.into());
         let mut client = Authority::try_new(client, name)
             .map_err(|error| Build::Tls(error.into()))?
-            .connect::<0, Vec<u8>, resident::Shared<'d>>(cid, cid, connect, routing::Plain)
+            .connect::<0, Vec<u8>, Shared<resident::State<'d>>>(cid, cid, connect, routing::Plain)
             .map_err(Build::Connect)?;
         let now = Instant::now();
         let mut space = conn::Workspace::try_new().map_err(Build::Workspace)?;

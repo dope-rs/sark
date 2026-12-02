@@ -1,16 +1,13 @@
 use std::{mem, time};
 
-use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings;
+use dope::core::driver::{life::creation, route::KeyTag};
 use dope::core::io::Reclaimed;
 use dope::manifold::service::health;
 use dope::manifold::timing::Balanced;
-use dope::manifold::network::connection::egress;
-use dope::core::executor::session;
-use dope_test::scope::{Driver, Run};
 use sark_ws::client::{
     self, Config, Error, Layout,
-    channel::{Factory, PlanError, Port},
+    channel::{PlanError, Port},
 };
 
 #[test]
@@ -20,7 +17,7 @@ fn handles_are_one_pointer() {
         mem::size_of::<&'static ()>()
     );
     assert_eq!(
-        mem::size_of::<(client::Logic<()>, &())>(),
+        mem::size_of::<client::Logic<'static, 'static, ()>>(),
         mem::size_of::<&()>()
     );
 }
@@ -28,54 +25,55 @@ fn handles_are_one_pointer() {
 #[test]
 fn ws_storage_layout() {
     use dope::manifold::network::client::topology::plan;
-    let mut retired = Vec::new();
+    let mut retired = dope_test::reclaim::Events(Vec::new());
     {
         let config = Config::new("127.0.0.1", "/");
         let config = config.expect("WebSocket configuration");
         let plan = Port::factory(config.message(1).outbound(1), 1, 1);
         let plan = plan.expect("WebSocket factory");
-        Driver::new(settings::Config::for_profile::<Balanced>()).try_run(
+        creation::try_run(
+            settings::Config::for_profile::<Balanced>(),
             plan,
-            Run::new(|storage: dope::core::driver::storage::Loan<'_, '_, '_, Factory>, _: session::Session<'_, '_, '_, ()>| {
-                    assert!(matches!(
-                        storage.pinned().get_ref()
-                            .plan(time::Duration::ZERO, time::Duration::ZERO),
-                        Err(PlanError::Backoff(health::Error::Base))
-                    ));
-                    let base = time::Duration::from_millis(1);
-                    let max = time::Duration::from_millis(2);
-                    let actual = storage.pinned().get_ref().plan(base, max);
-                    let expected = plan::Plan::<KeyTag<0>, { u32::MAX as usize }>::new(
-                        1,
-                        plan::Spec::new(base, max)
-                            .expect("valid backoff")
-                            .with_egress(dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::new(
+            (),
+            |(), storage, _| {
+                assert!(matches!(
+                    storage
+                        .pinned()
+                        .get_ref()
+                        .plan(time::Duration::ZERO, time::Duration::ZERO),
+                    Err(PlanError::Backoff(health::Error::Base))
+                ));
+                let base = time::Duration::from_millis(1);
+                let max = time::Duration::from_millis(2);
+                let actual = storage.pinned().get_ref().plan(base, max);
+                let expected = plan::Plan::<KeyTag<0>, { u32::MAX as usize }>::new(
+                    1,
+                    plan::Spec::new(base, max)
+                        .expect("valid backoff")
+                        .with_egress(dope::net::link::egress::Config::shared(
+                            dope::net::link::egress::Credit::new(
                                 dope::net::link::egress::Entries::new(2),
                                 dope::net::link::egress::Resident::new(16_523),
-                            ))),
-                    );
-                    let actual = actual.expect("installed WebSocket plan");
-                    let expected = expected.expect("expected WebSocket plan");
-                    assert!(
-                        actual == expected,
-                        "the installed WebSocket port retains its exact egress plan"
-                    );
-            }),
-            |event| retired.push(event),
+                            ),
+                        )),
+                );
+                let actual = actual.expect("installed WebSocket plan");
+                let expected = expected.expect("expected WebSocket plan");
+                assert!(
+                    actual == expected,
+                    "the installed WebSocket port retains its exact egress plan"
+                );
+            },
+            &mut retired,
             |result| {
-                match &result {
-                    Ok(()) => {}
-                    Err(dope_test::scope::Error::Create(cause)) => {
-                        Err::<(), _>(cause.kind()).expect("WebSocket driver");
-                    }
-                    Err(dope_test::scope::Error::Close(cause)) => {
-                        Err::<(), _>(cause.cause().map_storage(|rejected| &rejected.cause))
-                            .expect("WebSocket storage");
-                    }
-                }
+                result
+                    .as_ref()
+                    .map_err(creation::Error::cause)
+                    .expect("WebSocket storage lifecycle");
             },
         );
     };
+    let retired = retired.0;
     assert!(
         retired
             .iter()
