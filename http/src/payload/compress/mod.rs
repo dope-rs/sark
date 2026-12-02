@@ -89,7 +89,7 @@ impl Gzip {
 
     fn try_compress(&mut self, src: &[u8], maximum: usize) -> Result<Frozen, Error> {
         let mut lease = self.pool.acquire().ok_or(Error::Exhausted)?;
-        let mut output = lease.output();
+        let mut output = o3::buffer::raw::Output::from(&mut lease);
         let capacity = output.len();
         let bytes = output.as_mut_slice();
         let room = capacity.checked_sub(FRAMING).ok_or(Error::Extent {

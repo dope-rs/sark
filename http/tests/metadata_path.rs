@@ -10,8 +10,8 @@ use sark_http::field::{
 fn compressed_paths() {
     for &(value, expected) in PATH_VALUES {
         for split in 0..=value.len() {
-            let mut gate = block::Gate::new(
-                block::Kind::Request,
+            let mut gate = block::Gate::<block::Plan>::new(
+                block::Kind::Initial,
                 block::Connect::Disabled,
                 block::Version::Two,
             );

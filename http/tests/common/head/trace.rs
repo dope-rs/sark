@@ -1,4 +1,7 @@
-use o3::buffer::{storage, write::consume};
+use o3::buffer::{
+    storage,
+    write::{Sink as _, consume},
+};
 use sark_http::h1::head::{
     Limit, ParseError,
     request::{Parts, trace},
@@ -73,7 +76,7 @@ impl Read for trace::Owned {
             spare,
         })?;
         let mut bytes = storage::Owned::try_with(capacity).map_err(Build::Allocation)?;
-        bytes.try_extend(wire).map_err(Build::Write)?;
+        bytes.write_slice(wire).map_err(Build::Write)?;
         let parts = Parts::traced(bytes, Limit::DEFAULT).map_err(Build::Parse)?;
         Ok(parts.map(Parts::into_owned))
     }

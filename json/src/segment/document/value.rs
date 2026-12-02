@@ -121,7 +121,7 @@ impl<'a, 'd> Value<'a, 'd> {
             Stored::Copied(shared) => {
                 let mut token = Token::new();
                 let end = shared.len() - tail;
-                for byte in shared.as_slice().get(head..end).ok_or(Error::Invalid)? {
+                for byte in shared.as_ref().get(head..end).ok_or(Error::Invalid)? {
                     token.push(*byte)?;
                 }
                 Ok(token)

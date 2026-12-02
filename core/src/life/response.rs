@@ -1,4 +1,4 @@
-use sark_http::owner::evidence;
+use sark_http::{owner::evidence, payload::response::dispatch};
 
 use crate::life::{self, exchange};
 
@@ -10,19 +10,25 @@ pub enum Record {
     Linked,
 }
 
-pub trait Capture: Default {
+pub trait Capture<K>: Default {
     fn record(&mut self) -> Option<&mut Record>;
 }
 
-impl Capture for () {
+impl Capture<dispatch::Sync> for () {
     fn record(&mut self) -> Option<&mut Record> {
         None
     }
 }
 
-impl Capture for Record {
+impl Capture<dispatch::Sync> for Record {
     fn record(&mut self) -> Option<&mut Record> {
         Some(self)
+    }
+}
+
+impl<T: Capture<dispatch::Sync>, const KNOWN: bool> Capture<dispatch::Polled<KNOWN>> for T {
+    fn record(&mut self) -> Option<&mut Record> {
+        None
     }
 }
 

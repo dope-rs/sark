@@ -7,6 +7,13 @@ pub struct Reject;
 impl Sink for Reject {
     type Error = u8;
 
+    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), u8> {
+        match bytes.first() {
+            Some(&byte) => Err(byte),
+            None => Ok(()),
+        }
+    }
+
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), u8> {
         match slices.into_iter().flatten().next() {
             Some(&byte) => Err(byte),

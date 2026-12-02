@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use o3::buffer::{write, write::consume};
-use sark_http::payload::response::{Encode, bounded, exact};
+use sark_http::payload::response::{Encode, bounded, encoded, exact};
 pub struct Counted<'a> {
     pub bytes: &'a [u8],
     pub bound: usize,
@@ -32,10 +32,10 @@ pub struct Checked<'a> {
     pub encodes: &'a Cell<usize>,
 }
 
-impl bounded::TryBody for Checked<'_> {
+impl encoded::Source<false> for Checked<'_> {
     type Error = exact::Overflow;
 
-    fn try_max_len(&self) -> Result<usize, Self::Error> {
+    fn try_limit(&self) -> Result<usize, Self::Error> {
         self.bounds.set(self.bounds.get() + 1);
         self.bound
     }

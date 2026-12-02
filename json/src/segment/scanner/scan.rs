@@ -32,7 +32,7 @@ impl<'d> Selection<'d> {
     pub(in crate::segment) fn try_values(
         fields: &[Field<'_>],
     ) -> Result<Vec<Option<state::Value>>, alloc::Error> {
-        Ok(array::Block::try_new(fields.len(), ())?
+        Ok(array::raw::Block::try_new(fields.len(), ())?
             .init(|_| None)
             .into_vec())
     }

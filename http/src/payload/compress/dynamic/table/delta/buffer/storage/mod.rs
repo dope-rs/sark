@@ -133,24 +133,40 @@ impl Storage {
     }
 
     pub(in crate::payload::compress::dynamic::table::delta) fn exact<'a, 'field>(
-        &'a self, probe: hash::Probe<'field>, oldest: usize,
+        &'a self,
+        probe: hash::Probe<'field>,
+        oldest: usize,
     ) -> impl Iterator<Item = usize> + use<'a, 'field> {
         let field = probe.field();
-        Search::new(Lookup { view: self.view(), key: Key::Exact },
-            probe.digest().exact(), [field.name, field.value], self.len().saturating_sub(oldest))
+        Search::new(
+            Lookup {
+                view: self.view(),
+                key: Key::Exact,
+            },
+            probe.digest().exact(),
+            [field.name, field.value],
+            self.len().saturating_sub(oldest),
+        )
     }
 
     pub(in crate::payload::compress::dynamic::table::delta) fn needle<'a, 'field>(
-        &'a self, needle: hash::Needle<'field>, oldest: usize,
+        &'a self,
+        needle: hash::Needle<'field>,
+        oldest: usize,
     ) -> impl Iterator<Item = usize> + use<'a, 'field> {
         Search::new(
-            Lookup { view: self.view(), key: Key::Name }, needle.hash(),
-            [needle.name()], self.len().saturating_sub(oldest),
+            Lookup {
+                view: self.view(),
+                key: Key::Name,
+            },
+            needle.hash(),
+            [needle.name()],
+            self.len().saturating_sub(oldest),
         )
     }
 
     /// Count publication follows both indices; zero proves both empty.
-    pub(in crate::payload::compress::dynamic::table::delta) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         if self.header().len == 0 {
             return;
         }

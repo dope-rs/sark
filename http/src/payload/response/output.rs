@@ -6,9 +6,9 @@ use super::{Body, dispatch, encoded, headers::Application, status::Code};
 use crate::{field, payload};
 
 pub struct Output<H, B, F> {
-    status: Code,
-    fields: H,
-    body: B,
+    pub status: Code,
+    pub fields: H,
+    pub body: B,
     form: PhantomData<fn() -> F>,
 }
 
@@ -42,8 +42,8 @@ pub enum Fixed {}
 pub enum Static {}
 pub struct Encoded<const EXACT: bool>;
 
-impl<'req, 'd, D, H: field::Source<Application>, B: Body<'d>> dispatch::Response<'req, 'd, D>
-    for Output<H, B, Fixed>
+impl<'req, 'd, Ranges: Copy + 'd, D, H: field::Source<Application>, B: Body<'d, Ranges>>
+    dispatch::Response<'req, 'd, D, Ranges> for Output<H, B, Fixed>
 {
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
@@ -51,16 +51,16 @@ impl<'req, 'd, D, H: field::Source<Application>, B: Body<'d>> dispatch::Response
 
     const BODY: payload::Kind = payload::Kind::Inline;
 
-    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+    fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
         self,
         writer: W,
     ) -> W::Done {
-        writer.fixed(self.status, self.fields, self.body)
+        writer.fixed::<Code, _, _>(self.status, self.fields, self.body)
     }
 }
 
-impl<'body: 'd, 'req, 'd, D, H: field::Source<Application>> dispatch::Response<'req, 'd, D>
-    for Output<H, payload::fixed::Body<'body>, Static>
+impl<'body: 'd, 'req, 'd, Ranges: Copy + 'd, D, H: field::Source<Application>>
+    dispatch::Response<'req, 'd, D, Ranges> for Output<H, payload::fixed::Body<'body>, Static>
 {
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
@@ -68,16 +68,16 @@ impl<'body: 'd, 'req, 'd, D, H: field::Source<Application>> dispatch::Response<'
 
     const BODY: payload::Kind = payload::Kind::Static;
 
-    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+    fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
         self,
         writer: W,
     ) -> W::Done {
-        writer.statics(self.status, self.fields, self.body)
+        writer.statics::<Code, _>(self.status, self.fields, self.body)
     }
 }
 
-impl<'body: 'd, 'req, 'd, D, H: field::Source<Application>, const N: usize>
-    dispatch::Response<'req, 'd, D> for Output<H, &'body [u8; N], Static>
+impl<'body: 'd, 'req, 'd, Ranges: Copy + 'd, D, H: field::Source<Application>, const N: usize>
+    dispatch::Response<'req, 'd, D, Ranges> for Output<H, &'body [u8; N], Static>
 {
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
@@ -85,16 +85,23 @@ impl<'body: 'd, 'req, 'd, D, H: field::Source<Application>, const N: usize>
 
     const BODY: payload::Kind = payload::Kind::Static;
 
-    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+    fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
         self,
         writer: W,
     ) -> W::Done {
-        writer.sized_static(self.status, self.fields, self.body)
+        writer.sized_static::<Code, _, N>(self.status, self.fields, self.body)
     }
 }
 
-impl<'req, 'd, D, H: field::Source<Application>, B: encoded::Source<EXACT>, const EXACT: bool>
-    dispatch::Response<'req, 'd, D> for Output<H, B, Encoded<EXACT>>
+impl<
+    'req,
+    'd,
+    Ranges: Copy + 'd,
+    D,
+    H: field::Source<Application>,
+    B: encoded::Source<EXACT>,
+    const EXACT: bool,
+> dispatch::Response<'req, 'd, D, Ranges> for Output<H, B, Encoded<EXACT>>
 {
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
@@ -102,10 +109,10 @@ impl<'req, 'd, D, H: field::Source<Application>, B: encoded::Source<EXACT>, cons
 
     const BODY: payload::Kind = payload::Kind::Inline;
 
-    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+    fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
         self,
         writer: W,
     ) -> W::Done {
-        writer.encoded::<EXACT>(self.status, self.fields, self.body)
+        writer.encoded::<EXACT, Code>(self.status, self.fields, self.body)
     }
 }

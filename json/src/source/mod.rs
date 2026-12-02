@@ -4,7 +4,10 @@ use std::ops;
 
 use o3::{
     alloc::VecExt as _,
-    buffer::{storage, write::Sink as _},
+    buffer::{
+        storage,
+        write::{Sink as _, SpareExt as _},
+    },
 };
 
 pub(crate) mod outputs;
@@ -105,7 +108,7 @@ impl Source for &storage::Shared {
     type Slice = storage::Shared;
 
     fn input(&self) -> &[u8] {
-        self.as_slice()
+        self.as_ref()
     }
 
     fn get_frame(self, range: ops::Range<usize>) -> crate::Result<Self::Frame> {
@@ -119,21 +122,14 @@ impl Source for &storage::Shared {
     }
 
     fn decode_frame(span: input::StringSpan<'_>) -> crate::Result<Self::Frame> {
-        let decoded = storage::Exact::try_build(span.decoded_len, |writer| {
-            for byte in outputs::Decoder::new(span.content) {
-                writer.write_byte(byte)?;
-            }
-            Ok(())
-        })
-        .map_err(|error| match error {
-            storage::BuildError::Capacity(error) | storage::BuildError::Build(error) => {
-                Error::from(storage::AllocError::Capacity(error))
-            }
-            storage::BuildError::Exhausted(error) => {
-                Error::from(storage::AllocError::Exhausted(error))
-            }
-            storage::BuildError::Length(error) => Error::OutputLength(error),
-        })?;
+        let mut decoded = storage::Owned::try_with(span.decoded_len).map_err(Error::from)?;
+        let mut out = decoded.spare();
+        for byte in outputs::Decoder::new(span.content) {
+            out.write_byte(byte)
+                .map_err(|error| Error::from(storage::AllocError::Capacity(error)))?;
+        }
+        o3::buffer::write::Commit::commit(out);
+        let decoded = storage::Exact::try_from(decoded).map_err(Error::OutputLength)?;
         Ok(decoded.into_shared())
     }
 }

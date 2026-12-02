@@ -26,7 +26,10 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    pub fn after<P: Borrow<Parts>>(request: &Request<'_, P>, count: usize) -> Result<Self, Error> {
+    pub fn after<S: o3::buffer::raw::Source, P: Borrow<Parts>>(
+        request: &Request<S, P>,
+        count: usize,
+    ) -> Result<Self, Error> {
         Self::seed(request.end(), 0, Limit::new(count, MAX_HEADER_LINE_BYTES))
     }
 
@@ -39,9 +42,8 @@ impl Cursor {
     }
 
     pub const fn next(&self) -> usize {
-        (self.cursor as usize).saturating_add(
-            matches!(self.phase, Phase::ValueLf { .. } | Phase::EndLf) as usize,
-        )
+        (self.cursor as usize)
+            .saturating_add(matches!(self.phase, Phase::ValueLf { .. } | Phase::EndLf) as usize)
     }
 
     pub(super) fn seed(start: usize, seen: usize, limit: Limit) -> Result<Self, Error> {
@@ -85,7 +87,10 @@ impl Cursor {
                 scan::Outcome::Found((colon, b':')) => {
                     let at = base.checked_add(colon).ok_or(Error::TooLarge)?;
                     if at == self.line as usize {
-                        return Err(Error::Name { offset: at, actual: b':' });
+                        return Err(Error::Name {
+                            offset: at,
+                            actual: b':',
+                        });
                     }
                     let raw = Self::try_narrow(at.checked_add(1).ok_or(Error::TooLarge)?)?;
                     self.value(bytes, base, colon + 1, raw)
@@ -102,7 +107,10 @@ impl Cursor {
             },
             Phase::Value { raw } => self.value(bytes, base, 0, raw),
             Phase::ValueLf { raw } if byte == b'\n' => self.admit(raw, self.cursor),
-            Phase::ValueLf { .. } => Err(Error::Value { offset: base, actual: byte }),
+            Phase::ValueLf { .. } => Err(Error::Value {
+                offset: base,
+                actual: byte,
+            }),
             Phase::EndLf => self.ending(Some(byte)),
         }
     }
@@ -141,7 +149,10 @@ impl Cursor {
                 let wire = NonZero::<u32>::MIN.checked_add(lf).ok_or(Error::TooLarge)?;
                 Ok(Progress::End(End::new(self.cursor, wire)))
             }
-            Some(actual) => Err(Error::Ending { offset: lf as usize, actual }),
+            Some(actual) => Err(Error::Ending {
+                offset: lf as usize,
+                actual,
+            }),
             None => self.partial(self.cursor as usize, Phase::EndLf),
         }
     }
@@ -154,7 +165,11 @@ impl Cursor {
         if self.seen == self.limit.count {
             return Err(Error::TooMany);
         }
-        let line = Line { start: self.line, raw, end };
+        let line = Line {
+            start: self.line,
+            raw,
+            end,
+        };
         self.line = next;
         self.cursor = next;
         self.seen += 1;

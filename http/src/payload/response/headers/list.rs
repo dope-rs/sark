@@ -47,7 +47,7 @@ impl<'field, N> List<'field, N> {
     }
 
     fn try_append(&mut self, field: Field<'field, N>) -> Result<(), alloc::Error> {
-        alloc::try_vacant(&mut self.entries)?.insert(field);
+        alloc::VecExt::try_vacant(&mut self.entries)?.insert(field);
         Ok(())
     }
 }
@@ -66,10 +66,14 @@ impl<'field, N: AsRef<[u8]>> List<'field, N> {
 }
 
 impl<Scope: Copy> field::Source<Scope> for List<'_, storage::Lower<Cow<'_, str>, Scope>> {
-    fn emit<'field>(&'field self, sink: &mut impl field::Sink<'field, Scope>) {
+    fn emit<'field, Out: field::Sink<'field, Scope>>(
+        &'field self,
+        mut sink: Out,
+    ) -> Result<Out, Out::Error> {
         for (name, value) in &self.entries {
-            sink.field(name.borrow(), value.borrow());
+            sink = sink.field(name.borrow(), value.borrow())?;
         }
+        Ok(sink)
     }
 }
 
@@ -77,8 +81,7 @@ impl List<'_> {
     pub fn try_push(&mut self, name: &[u8], value: &[u8]) -> Result<(), Error> {
         let name = Lower::try_copy(name).map_err(Error::Name)?;
         let value = Value::try_copy(value).map_err(Error::Value)?;
-        self.try_append((name, value))
-            .map_err(Error::Allocation)
+        self.try_append((name, value)).map_err(Error::Allocation)
     }
 
     pub fn try_entry(&mut self, field: Entry<'_>) -> Result<(), Error> {
@@ -88,8 +91,7 @@ impl List<'_> {
         let value = Value::try_entry(field)
             .map_err(storage::Error::Allocation)
             .map_err(Error::Value)?;
-        self.try_append((name, value))
-            .map_err(Error::Allocation)
+        self.try_append((name, value)).map_err(Error::Allocation)
     }
 }
 

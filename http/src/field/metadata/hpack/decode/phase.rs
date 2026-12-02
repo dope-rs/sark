@@ -1,0 +1,396 @@
+use crate::{
+    field::metadata::{section::rules, strings::Completion},
+    payload::compress::dynamic::insert::stages,
+};
+
+use super::{
+    self as decode,
+    decoder::{Core, complete, literal, payload, repr},
+    limit::{self, Integer, LengthState, Literal, Named, Number, StringState},
+    mode, strings,
+};
+
+pub(super) struct Phase<M: mode::Kind> {
+    state: State<M>,
+    core: Core,
+}
+
+impl<M: mode::Kind> Phase<M> {
+    pub(super) fn new(decoder: decode::Decoder) -> Self {
+        let decode::Decoder { dyn_table, core } = decoder;
+        Self {
+            state: State::Representation(dyn_table),
+            core,
+        }
+    }
+
+    pub(super) fn feed_all<'a, A: rules::Push>(
+        mut self,
+        budget: &mut limit::Budget,
+        parts: impl IntoIterator<Item = &'a [u8]>,
+        sink: &mut M::Sink,
+    ) -> Result<Self, M::Error> {
+        for input in parts {
+            self.state = self
+                .state
+                .decode::<A>(&mut self.core, budget, input, sink)?;
+        }
+        Ok(self)
+    }
+
+    pub(super) fn finish(self, sink: &mut M::Sink) -> Result<decode::Decoder, decode::Error> {
+        match self.state {
+            State::Representation(dyn_table) => decode::Decoder {
+                dyn_table,
+                core: self.core,
+            }
+            .finish(),
+            state => {
+                state.recycle(sink);
+                Err(decode::Error::NeedMore)
+            }
+        }
+    }
+}
+
+pub(super) enum State<M: mode::Kind> {
+    Representation(stages::Ready),
+    Integer(stages::Ready, Number, Integer),
+    ReadyNamePrefix(stages::Ready, Literal<M>),
+    StagedNamePrefix(stages::Name, Literal<M>),
+    ReadyValuePrefix(stages::Ready, Named<M>),
+    StagedValuePrefix(stages::Value, Named<M>),
+    ReadyNameLength(stages::Ready, Literal<M>, LengthState),
+    StagedNameLength(stages::Name, Literal<M>, LengthState),
+    ReadyValueLength(stages::Ready, Named<M>, LengthState),
+    StagedValueLength(stages::Value, Named<M>, LengthState),
+    ReadyNameString(stages::Ready, Literal<M>, StringState),
+    StagedNameString(stages::Name, Literal<M>, StringState),
+    ReadyValueString(stages::Ready, Named<M>, StringState),
+    StagedValueString(stages::Value, Named<M>, StringState),
+}
+
+impl<M: mode::Kind> State<M> {
+    fn recycle(self, sink: &mut M::Sink) {
+        match self {
+            Self::ReadyValuePrefix(table, context)
+            | Self::ReadyValueLength(table, context, _)
+            | Self::ReadyValueString(table, context, _) => {
+                drop(table);
+                M::rollback(context.mode, sink);
+            }
+            Self::StagedValuePrefix(table, context)
+            | Self::StagedValueLength(table, context, _)
+            | Self::StagedValueString(table, context, _) => {
+                drop(table);
+                M::rollback(context.mode, sink);
+            }
+            Self::Representation(_)
+            | Self::Integer(..)
+            | Self::ReadyNamePrefix(..)
+            | Self::StagedNamePrefix(..)
+            | Self::ReadyNameLength(..)
+            | Self::StagedNameLength(..)
+            | Self::ReadyNameString(..)
+            | Self::StagedNameString(..) => {}
+        }
+    }
+
+    fn decode<A: rules::Push>(
+        self,
+        core: &mut Core,
+        budget: &mut limit::Budget,
+        mut input: &[u8],
+        sink: &mut M::Sink,
+    ) -> Result<Self, M::Error> {
+        let mut phase = self;
+        while let Some((&first, rest)) = input.split_first() {
+            phase = match phase {
+                State::Representation(decoder) => {
+                    match complete::run::<M, A>(core, decoder, &mut input, budget, sink) {
+                        complete::Outcome::Complete(decoder) => State::Representation(decoder),
+                        complete::Outcome::Failed(cause) => return Err(cause),
+                        complete::Outcome::NeedMore(first, decoder) => {
+                            let (mask, target) = if first & 0x80 != 0 {
+                                (0x7f, limit::Integer::Indexed)
+                            } else if first & 0xC0 == 0x40 {
+                                (0x3f, limit::Integer::LiteralName(mode::Index::Indexed))
+                            } else if first & 0xE0 == 0x20 {
+                                (0x1f, limit::Integer::DynamicSize)
+                            } else {
+                                let kind = if first & 0x10 != 0 {
+                                    mode::Index::Never
+                                } else {
+                                    mode::Index::Plain
+                                };
+                                (0x0f, limit::Integer::LiteralName(kind))
+                            };
+                            repr::start::<M, A>(core, decoder, budget, first, mask, target, sink)?
+                        }
+                    }
+                }
+                State::Integer(decoder, mut number, target) => match number.feed(&mut input)? {
+                    limit::Progress::Complete => {
+                        repr::apply::<M, A>(core, decoder, budget, number.value(), target, sink)?
+                    }
+                    limit::Progress::Pending => State::Integer(decoder, number, target),
+                },
+                State::ReadyNamePrefix(decoder, context) => {
+                    input = rest;
+                    repr::name_prefix(core, decoder, context, first, sink)?
+                }
+                State::StagedNamePrefix(decoder, context) => {
+                    input = rest;
+                    repr::staged_name_prefix(core, decoder, context, first, sink)?
+                }
+                State::ReadyValuePrefix(decoder, context) => {
+                    input = rest;
+                    repr::value_prefix::<M, A>(core, decoder, budget, context, first, sink)?
+                }
+                State::StagedValuePrefix(decoder, context) => {
+                    input = rest;
+                    repr::staged_value_prefix::<M, A>(core, decoder, budget, context, first, sink)?
+                }
+                State::ReadyNameLength(decoder, context, mut length) => match length
+                    .number
+                    .feed(&mut input)?
+                {
+                    limit::Progress::Complete => repr::name_length(
+                        core,
+                        decoder,
+                        context,
+                        length.number.value(),
+                        length.encoding,
+                        sink,
+                    )?,
+                    limit::Progress::Pending => State::ReadyNameLength(decoder, context, length),
+                },
+                State::StagedNameLength(decoder, context, mut length) => match length
+                    .number
+                    .feed(&mut input)?
+                {
+                    limit::Progress::Complete => repr::staged_name_length(
+                        core,
+                        decoder,
+                        context,
+                        length.number.value(),
+                        length.encoding,
+                        sink,
+                    )?,
+                    limit::Progress::Pending => State::StagedNameLength(decoder, context, length),
+                },
+                State::ReadyValueLength(decoder, context, mut length) => match length
+                    .number
+                    .feed(&mut input)
+                {
+                    Ok(limit::Progress::Complete) => repr::value_length::<M, A>(
+                        core,
+                        decoder,
+                        budget,
+                        context,
+                        length.number.value(),
+                        length.encoding,
+                        sink,
+                    )?,
+                    Ok(limit::Progress::Pending) => {
+                        State::ReadyValueLength(decoder, context, length)
+                    }
+                    Err(error) => return Err(M::failed(decoder, context.mode, sink, error.into())),
+                },
+                State::StagedValueLength(decoder, context, mut length) => match length
+                    .number
+                    .feed(&mut input)
+                {
+                    Ok(limit::Progress::Complete) => repr::staged_value_length::<M, A>(
+                        core,
+                        decoder,
+                        budget,
+                        context,
+                        length.number.value(),
+                        length.encoding,
+                        sink,
+                    )?,
+                    Ok(limit::Progress::Pending) => {
+                        State::StagedValueLength(decoder, context, length)
+                    }
+                    Err(error) => return Err(M::failed(decoder, context.mode, sink, error.into())),
+                },
+                State::ReadyNameString(decoder, context, mut string) => {
+                    let amount = input.len().min(string.string.remaining());
+                    let bytes = &input[..amount];
+                    input = &input[amount..];
+                    core.feed_name(&mut string, &context, bytes)?;
+                    Self::ready_name(core, decoder, context, string, sink)?
+                }
+                State::StagedNameString(mut decoder, context, mut string) => {
+                    let amount = input.len().min(string.string.remaining());
+                    let bytes = &input[..amount];
+                    input = &input[amount..];
+                    match payload::feed(&mut decoder, &mut string, bytes)? {
+                        payload::Outcome::Stored => {
+                            Self::staged_name(decoder, context, string, sink)?
+                        }
+                        payload::Outcome::Overflow => {
+                            let retain = match context.route() {
+                                mode::NameRoute::Retain => {
+                                    match context.retention().admit(string.string.decoded_len()) {
+                                        limit::Admission::Admitted => strings::Retention::Retained,
+                                        limit::Admission::Exceeded => strings::Retention::Counted,
+                                    }
+                                }
+                                mode::NameRoute::Count => strings::Retention::Counted,
+                            };
+                            core.name_scratch.clear();
+                            if matches!(retain, strings::Retention::Retained) {
+                                let prefix = decoder.prefix().map_err(decode::Error::from)?;
+                                core.name_scratch
+                                    .copy_prefix(prefix)
+                                    .map_err(decode::Error::Allocation)?;
+                            }
+                            let decoder = decoder.discard();
+                            string.retention = retain;
+                            core.feed_name(&mut string, &context, bytes)?;
+                            Self::ready_name(core, decoder, context, string, sink)?
+                        }
+                    }
+                }
+                State::ReadyValueString(decoder, mut context, mut string) => {
+                    let amount = input.len().min(string.string.remaining());
+                    let bytes = &input[..amount];
+                    input = &input[amount..];
+                    if let Err(error) = core.feed_value::<M>(&mut string, &mut context, bytes, sink)
+                    {
+                        return Err(M::failed(decoder, context.mode, sink, error));
+                    }
+                    Self::ready_value::<A>(core, decoder, context, string, budget, sink)?
+                }
+                State::StagedValueString(mut decoder, mut context, mut string) => {
+                    let amount = input.len().min(string.string.remaining());
+                    let bytes = &input[..amount];
+                    input = &input[amount..];
+                    let outcome = match payload::feed(&mut decoder, &mut string, bytes) {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            return Err(M::failed(decoder, context.mode, sink, error.into()));
+                        }
+                    };
+                    match outcome {
+                        payload::Outcome::Stored => {
+                            Self::staged_value::<A>(decoder, context, string, budget, sink)?
+                        }
+                        payload::Outcome::Overflow => {
+                            let limit = context.limit();
+                            let retain = match context.route() {
+                                mode::Route::Retain => {
+                                    match limit.admit(string.string.decoded_len()) {
+                                        limit::Admission::Admitted => strings::Retention::Retained,
+                                        limit::Admission::Exceeded => strings::Retention::Counted,
+                                    }
+                                }
+                                mode::Route::Count
+                                | mode::Route::Validate
+                                | mode::Route::Direct(_)
+                                | mode::Route::Scratch(_) => strings::Retention::Counted,
+                            };
+                            core.name_scratch.clear();
+                            core.value_scratch.clear();
+                            if matches!(retain, strings::Retention::Retained) {
+                                core.name_scratch
+                                    .copy_from(decoder.named().map_err(decode::Error::from)?)
+                                    .map_err(decode::Error::Allocation)?;
+                                core.value_scratch
+                                    .copy_prefix(
+                                        decoder.value_prefix().map_err(decode::Error::from)?,
+                                    )
+                                    .map_err(decode::Error::Allocation)?;
+                            }
+                            let decoder = decoder.discard();
+                            string.retention = retain;
+                            if let Err(error) =
+                                core.feed_value::<M>(&mut string, &mut context, bytes, sink)
+                            {
+                                return Err(M::failed(decoder, context.mode, sink, error));
+                            }
+                            Self::ready_value::<A>(core, decoder, context, string, budget, sink)?
+                        }
+                    }
+                }
+            };
+        }
+        Ok(phase)
+    }
+
+    fn ready_name(
+        core: &mut Core,
+        decoder: stages::Ready,
+        context: limit::Literal<M>,
+        string: limit::StringState,
+        sink: &mut M::Sink,
+    ) -> Result<State<M>, M::Error> {
+        match string.string.completion() {
+            Completion::Pending => return Ok(State::ReadyNameString(decoder, context, string)),
+            Completion::Complete => {}
+        }
+        let len = string.string.finish().map_err(decode::Error::from)?;
+        let (decoder, context) =
+            literal::name(core, decoder, context, len, string.retention, sink)?;
+        Ok(State::ReadyValuePrefix(decoder, context))
+    }
+
+    fn ready_value<A: rules::Push>(
+        core: &mut Core,
+        decoder: stages::Ready,
+        mut context: limit::Named<M>,
+        string: limit::StringState,
+        budget: &mut limit::Budget,
+        sink: &mut M::Sink,
+    ) -> Result<State<M>, M::Error> {
+        match string.string.completion() {
+            Completion::Pending => return Ok(State::ReadyValueString(decoder, context, string)),
+            Completion::Complete => {}
+        }
+        let len = match string.string.finish().map_err(decode::Error::from) {
+            Ok(len) => len,
+            Err(error) => return Err(M::failed(decoder, context.mode, sink, error.into())),
+        };
+        if matches!(context.route(), mode::Route::Validate) {
+            M::validate(sink, string.validation.finish());
+        }
+        let decoder =
+            literal::value::<M, A>(core, decoder, budget, context, len, string.retention, sink)?;
+        Ok(State::Representation(decoder))
+    }
+
+    fn staged_name(
+        decoder: stages::Name,
+        context: limit::Literal<M>,
+        string: limit::StringState,
+        sink: &mut M::Sink,
+    ) -> Result<State<M>, M::Error> {
+        match string.string.completion() {
+            Completion::Pending => return Ok(State::StagedNameString(decoder, context, string)),
+            Completion::Complete => {}
+        }
+        string.string.finish().map_err(decode::Error::from)?;
+        let (decoder, context) = literal::staged_name(decoder, context, sink)?;
+        Ok(State::StagedValuePrefix(decoder, context))
+    }
+
+    fn staged_value<A: rules::Push>(
+        decoder: stages::Value,
+        context: limit::Named<M>,
+        string: limit::StringState,
+        budget: &mut limit::Budget,
+        sink: &mut M::Sink,
+    ) -> Result<State<M>, M::Error> {
+        match string.string.completion() {
+            Completion::Pending => return Ok(State::StagedValueString(decoder, context, string)),
+            Completion::Complete => {}
+        }
+        if let Err(error) = string.string.finish().map_err(decode::Error::from) {
+            return Err(M::failed(decoder, context.mode, sink, error.into()));
+        }
+        let decoder = literal::staged_value::<M, A>(decoder, budget, context, sink)?;
+        Ok(State::Representation(decoder))
+    }
+}

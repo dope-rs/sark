@@ -1,10 +1,12 @@
 pub mod common;
 
-use core::convert::Infallible;
-use std::mem::{self, MaybeUninit};
-use o3::buffer::{pool, resident, segments::Source};
-use sark_core::body::{Receiving, Segmented, credit, credit::raw::Account};
+use o3::buffer::storage::Shared;
 use common::{CREDIT, LIMITS, trace::Trace};
+
+use core::convert::Infallible;
+use o3::buffer::{pool, resident, segments};
+use sark_core::body::{Body, Release as _, Segmented, credit, credit::raw::Account};
+use std::mem::{self, MaybeUninit};
 
 #[test]
 fn constructs_by_policy() {
@@ -45,13 +47,13 @@ fn release_follows_drop() {
         let (mut body, _) = common::start::<Segmented, _>(
             &mut storage, common::retained(3).expect("admitted body"), &ledger,
         );
-        assert!(Receiving::<Segmented>::append(
+        assert!(Body::<'_, Segmented>::append(
             &mut body.reborrow(), &mut ledger, &mut credit::Disabled,
-            Source::from(resident::Shared::from(source.into_shared())), LIMITS, LIMITS,
+            segments::raw::Data::new(Shared::<resident::State<'_>>::from(source.into_shared())), LIMITS, LIMITS,
         ).is_ok());
-        let mut event = Released { pool: &pool, available: None };
+        let mut event = Released { pool: &pool, available: None ,};
         assert!(matches!(
-            Receiving::release(body).try_discard(&mut ledger, &mut event),
+            Body::release(body).try_discard(&mut ledger, &mut event),
             credit::Discard::Applied,
         ));
         assert_eq!(event.available, Some(1));

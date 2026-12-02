@@ -1,8 +1,9 @@
+use o3::buffer::storage::Shared;
 use std::{cell::Cell, collections::VecDeque};
 
 use o3::buffer::{
     resident,
-    write::{Sink as _, Slice},
+    write::{self, Sink as _},
 };
 pub mod common;
 use sark_core::{
@@ -130,27 +131,32 @@ fn fin_preempts_reactivation_and_waits_for_admission() {
     let events = Cell::new(Vec::new());
     let mut machine = machine::Machine::new(Ending(&events));
     assert!(matches!(
-        commit(machine.prepare(Slice::new(&mut []).stage(), &mut Vec::new())),
+        commit(machine.prepare(write::raw::Slice::new(&mut []).stage(), &mut Vec::new())),
         machine::Transaction::Committed { .. }
     ));
     machine.finish(()).expect("first input finish").0.commit();
 
     for pending in [true, true, false] {
         let mut bytes = [];
-        let mut output = Slice::new(&mut bytes);
+        let mut output = write::raw::Slice::new(&mut bytes);
         let turn = match machine.prepare(output.stage(), &mut Vec::new()) {
-            Ok(Some(emit)) => {
-                let (payload, end) = emit.into_parts();
-                assert!(matches!(end, machine::End::FinishOutput));
-                match payload {
-                    machine::Payload::Present { output, permit } if pending =>
-                        permit.pending::<(), ()>(output, ()),
-                    machine::Payload::Present { output, permit } => {
-                        assert_eq!(output.into_shape().contiguous(), Some(b"end".as_slice()));
-                        machine::Transaction::Committed { receipt: (), after: permit.commit() }
+            Ok(Some(mut emit)) => {
+                assert!(matches!(emit.end(), machine::End::FinishOutput));
+                if emit.output().is_none() {
+                    machine::Transaction::Rejected(emit.reject(()))
+                } else if pending {
+                    emit.pending::<(), ()>(())
+                } else {
+                    let output = emit.output().take();
+                    assert_eq!(
+                        output.as_ref().and_then(|data| data.contiguous()),
+                        Some(b"end".as_slice())
+                    );
+                    drop(output);
+                    machine::Transaction::Committed {
+                        receipt: (),
+                        after: emit.commit(),
                     }
-                    machine::Payload::Vacant(permit) =>
-                        machine::Transaction::Rejected(permit.reject(())),
                 }
             }
             Ok(None) => machine::Transaction::Idle,
@@ -205,18 +211,17 @@ fn late_input_finish_does_not_repeat_output_fin() {
             }
             std::ops::ControlFlow::Continue(machine) => {
                 let mut bytes = [];
-                let mut output = Slice::new(&mut bytes);
+                let mut output = write::raw::Slice::new(&mut bytes);
                 match machine.prepare(output.stage(), &mut Vec::new()) {
-                    Ok(Some(emit)) => {
-                        let (payload, actual) = emit.into_parts();
-                        assert!(actual == end);
-                        match payload {
-                            machine::Payload::Vacant(permit) =>
-                                machine::Transaction::Committed {
-                                    receipt: (), after: permit.commit(),
-                                },
-                            machine::Payload::Present { output, permit } =>
-                                machine::Transaction::Rejected(permit.returned((), output)),
+                    Ok(Some(mut emit)) => {
+                        assert!(emit.end() == end);
+                        if emit.output().is_none() {
+                            machine::Transaction::Committed {
+                                receipt: (),
+                                after: emit.commit(),
+                            }
+                        } else {
+                            machine::Transaction::Rejected(emit.reject(()))
                         }
                     }
                     Ok(None) => machine::Transaction::Idle,
@@ -241,15 +246,18 @@ fn rejects_output_after_finish_before_admission() {
         body: false,
     });
     assert!(matches!(
-        commit(machine.prepare(Slice::new(&mut []).stage(), &mut Vec::new())),
+        commit(machine.prepare(write::raw::Slice::new(&mut []).stage(), &mut Vec::new())),
         machine::Transaction::Committed { .. }
     ));
     let machine::Access::Vacant(input) = machine.input() else {
         panic!("vacant input");
     };
-    input.commit(resident::Shared::from(b"input".as_slice()).into());
+    input.commit(
+        o3::buffer::segments::raw::Data::new(Shared::<resident::State<'_>>::from(b"input".as_slice()))
+            .expect("nonempty input"),
+    );
     let mut bytes = [0; 2];
-    let mut output = Slice::new(&mut bytes);
+    let mut output = write::raw::Slice::new(&mut bytes);
     output.write_byte(b'q').expect("prior prefix");
     let turn = commit(machine.prepare(output.stage(), &mut Vec::new()));
     assert!(matches!(
@@ -260,7 +268,7 @@ fn rejects_output_after_finish_before_admission() {
     assert_eq!(calls.get(), 1);
     assert!(matches!(machine.progress(), machine::Progress::Finished));
     assert!(matches!(
-        commit(machine.prepare(Slice::new(&mut []).stage(), &mut Vec::new())),
+        commit(machine.prepare(write::raw::Slice::new(&mut []).stage(), &mut Vec::new())),
         machine::Transaction::Idle
     ));
 }
@@ -277,19 +285,17 @@ fn prefix_cannot_be_pending_or_blocked() {
         let machine::Access::Vacant(input) = machine.input() else {
             panic!("vacant input");
         };
-        input.commit(resident::Shared::from(b"input".as_slice()).into());
+        input.commit(
+            o3::buffer::segments::raw::Data::new(Shared::<resident::State<'_>>::from(b"input".as_slice()))
+                .expect("nonempty input"),
+        );
         machine.finish(()).expect("input finish").0.commit();
         let mut bytes = [0];
-        let mut output = Slice::new(&mut bytes);
+        let mut output = write::raw::Slice::new(&mut bytes);
         let turn = match machine.prepare(output.stage(), &mut Vec::new()) {
             Ok(Some(emit)) => {
-                let (payload, end) = emit.into_parts();
-                assert!(matches!(end, machine::End::FinishOutput));
-                match payload {
-                    machine::Payload::Present { output, permit } =>
-                        permit.pending::<(), ()>(output, ()),
-                    machine::Payload::Vacant(permit) => permit.blocked::<(), ()>(()),
-                }
+                assert!(matches!(emit.end(), machine::End::FinishOutput));
+                emit.pending::<(), ()>(())
             }
             Ok(None) => machine::Transaction::Idle,
             Err(error) => machine::Transaction::Violation(error),
@@ -305,7 +311,7 @@ fn prefix_cannot_be_pending_or_blocked() {
         assert!(matches!(machine.progress(), machine::Progress::Finished));
         machine.retire();
         assert!(matches!(
-            commit(machine.prepare(Slice::new(&mut []).stage(), &mut Vec::new())),
+            commit(machine.prepare(write::raw::Slice::new(&mut []).stage(), &mut Vec::new())),
             machine::Transaction::Idle
         ));
     }

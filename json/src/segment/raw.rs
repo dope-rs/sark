@@ -1,4 +1,11 @@
-use std::{convert::Infallible, marker, mem::{ManuallyDrop, MaybeUninit}, ops::ControlFlow, ptr, task::Poll};
+use std::{
+    convert::Infallible,
+    marker,
+    mem::{ManuallyDrop, MaybeUninit},
+    ops::ControlFlow,
+    ptr,
+    task::Poll,
+};
 
 use o3::{base::marker::ThreadBound, buffer::segments, mem::slot};
 
@@ -17,7 +24,7 @@ struct Scan<'d> {
 }
 
 pub(super) fn initialize<'a, 'd, T: Decode<C>, C: Copy, E, W>(
-    mut output: slot::Vacant<'a, Decoder<'d, T, C, E, W>>,
+    mut output: slot::raw::Vacant<'a, Decoder<'d, T, C, E, W>>,
     input: Input<'d>,
     fields: &'d [Field<'d>],
     order: Order,
@@ -53,18 +60,21 @@ pub(super) fn close<'a, 'd, T: Decode<C>, C: Copy>(
     owner: slot::Occupied<'a, Decoder<'d, T, C, Infallible, ()>>,
 ) -> slot::Occupied<'a, Decoder<'d, T, C>> {
     const {
-        assert!(std::mem::size_of::<Phase<'d, T::State<'d>, Infallible>>()
-            == std::mem::size_of::<Phase<'d, T::State<'d>, ()>>());
-        assert!(std::mem::align_of::<Phase<'d, T::State<'d>, Infallible>>()
-            == std::mem::align_of::<Phase<'d, T::State<'d>, ()>>());
+        assert!(
+            std::mem::size_of::<Phase<'d, T::State<'d>, Infallible>>()
+                == std::mem::size_of::<Phase<'d, T::State<'d>, ()>>()
+        );
+        assert!(
+            std::mem::align_of::<Phase<'d, T::State<'d>, Infallible>>()
+                == std::mem::align_of::<Phase<'d, T::State<'d>, ()>>()
+        );
     }
-    let mut vacant = owner.into_uninit();
+    let mut vacant = ManuallyDrop::new(owner.into_uninit());
     let value = vacant.get_mut().as_mut_ptr().cast::<Decoder<'d, T, C>>();
-    drop(vacant);
     // SAFETY: both zero-sized tokens have alignment one. repr(C) Decoder and the
     // repr(u8) variants have identical layouts. Open inhabits only Empty, Scan,
     // or Release, which contain neither token and remain valid without writes.
-    unsafe { slot::Vacant::new(&mut *value.cast::<MaybeUninit<Decoder<'d, T, C>>>()).assume_init() }
+    unsafe { slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<Decoder<'d, T, C>>>()).assume_init() }
 }
 
 const _: () = {
@@ -83,15 +93,22 @@ pub(super) unsafe fn take<S, E, T>(phase: *mut Phase<'_, S, E>, value: &mut T) -
 
 // SAFETY: Build and ReleaseBuild carry the same ordered (S, E) fields.
 pub(super) unsafe fn cancel<S, E>(phase: *mut Phase<'_, S, E>) {
-    unsafe { phase.cast::<u8>().write(const { tag(Phase::ReleaseBuild((), ())) }) };
+    unsafe {
+        phase
+            .cast::<u8>()
+            .write(const { tag(Phase::ReleaseBuild((), ())) })
+    };
 }
 
 // SAFETY: state is the exact Build payload; the parent is inaccessible during step.
 pub(super) unsafe fn materialize<'d, S: super::Materialize<'d, T>, T, E, W>(
-    phase: *mut Phase<'d, S, E>, state: &mut S, end: E, budget: std::num::NonZero<usize>,
+    phase: *mut Phase<'d, S, E>,
+    state: &mut S,
+    end: E,
+    budget: std::num::NonZero<usize>,
 ) -> Poll<Result<ControlFlow<(E, T), W>, crate::parsing::Error<'d>>> {
     let value = ptr::from_mut(state).cast::<MaybeUninit<S>>();
-    let owner = unsafe { slot::Vacant::new(&mut *value).assume_init() };
+    let owner = unsafe { slot::raw::Vacant::new(&mut *value).assume_init() };
     let output = match S::step(owner, budget) {
         super::Outcome::Pending(owner) => {
             drop(owner.into_uninit());
@@ -118,7 +135,8 @@ pub(super) fn ready<'d, T>(
 
 // The document is transferred; completed projection storage is retired in place.
 pub(super) fn project<'d>(
-    owner: slot::Occupied<'_, super::Project<'d>>, input: Input<'d>,
+    owner: slot::Occupied<'_, super::Project<'d>>,
+    input: Input<'d>,
 ) -> (super::Document<'d>, super::Admitted<'d>) {
     let mut vacant = owner.into_uninit();
     let owner = vacant.get_mut().as_mut_ptr();

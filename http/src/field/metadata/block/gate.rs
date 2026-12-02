@@ -1,4 +1,4 @@
-use core::num::NonZero;
+use core::{marker::PhantomData, num::NonZero};
 
 use crate::{
     field,
@@ -18,7 +18,6 @@ const AUTHORITY: u32 = 1 << 4;
 const HOST: u32 = 1 << 5;
 const PROTOCOL: u32 = 1 << 6;
 const SAW_REGULAR: u32 = 1 << 7;
-const KIND_SHIFT: u32 = 8;
 const VALIDATION_SHIFT: u32 = 10;
 const VALIDATION_MASK: u32 = 0b11 << VALIDATION_SHIFT;
 const METHOD_SHIFT: u32 = 12;
@@ -71,17 +70,40 @@ impl Dibit {
     }
 }
 
+mod sealed {
+    pub trait Initial {}
+
+    impl Initial for super::block::Plan {}
+    impl Initial for super::block::Response {}
+}
+
+pub trait Initial: Copy + Eq + sealed::Initial {
+    const REQUEST: bool;
+
+    fn finish(gate: Gate<Self>) -> block::Outcome<Self>;
+
+    fn informational(&self) -> bool {
+        false
+    }
+
+    fn connect(&self) -> bool {
+        false
+    }
+}
+
 /// Field-order-independent compressed-head admission with exact framing values.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Gate {
+pub struct Gate<C: Initial = block::Plan> {
     word: u32,
     length: u64,
     status: Option<NonZero<u16>>,
+    kind: block::Kind,
+    control: PhantomData<C>,
 }
 
-impl Gate {
+impl<C: Initial> Gate<C> {
     pub const fn new(kind: block::Kind, connect: block::Connect, version: block::Version) -> Self {
-        let mut word = (kind as u32) << KIND_SHIFT;
+        let mut word = 0;
         match connect {
             block::Connect::Disabled => {}
             block::Connect::Enabled => word |= EXTENDED_ENABLED,
@@ -94,19 +116,20 @@ impl Gate {
             word,
             length: 0,
             status: None,
+            kind,
+            control: PhantomData,
         }
     }
 
-    pub fn kind(self) -> block::Kind {
-        match Dibit::read(self.word, KIND_SHIFT) {
-            Dibit::Zero => block::Kind::Request,
-            Dibit::One => block::Kind::Response,
-            Dibit::Two => block::Kind::Trailers,
-            Dibit::Three => block::Kind::PushPromise,
-        }
+    pub const fn kind(&self) -> block::Kind {
+        self.kind
     }
 
-    pub fn validation(self) -> block::Validation {
+    pub(crate) fn is_request(&self) -> bool {
+        C::REQUEST && self.kind == block::Kind::Initial
+    }
+
+    pub fn validation(&self) -> block::Validation {
         match Dibit::read(self.word, VALIDATION_SHIFT) {
             Dibit::Zero => block::Validation::Valid,
             Dibit::One | Dibit::Three => block::Validation::Malformed,
@@ -114,7 +137,7 @@ impl Gate {
         }
     }
 
-    pub fn scheme(self) -> uri::Scheme {
+    pub fn scheme(&self) -> uri::Scheme {
         match Dibit::read(self.word, SCHEME_SHIFT) {
             Dibit::Zero => uri::Scheme::None,
             Dibit::One => uri::Scheme::Http,
@@ -123,7 +146,7 @@ impl Gate {
         }
     }
 
-    pub(crate) const fn framing(self) -> block::Framing {
+    pub(crate) const fn framing(&self) -> block::Framing {
         let method = if self.word & METHOD != 0 {
             Some(self.method().response())
         } else {
@@ -137,7 +160,7 @@ impl Gate {
         )
     }
 
-    const fn method(self) -> Method {
+    const fn method(&self) -> Method {
         match Dibit::read(self.word, METHOD_SHIFT) {
             Dibit::Zero => Method::Other,
             Dibit::One => Method::Options,
@@ -194,9 +217,7 @@ impl Gate {
             head::Name::ContentLength if self.kind() == block::Kind::Trailers => {
                 self.reject_with(block::Validation::Malformed)
             }
-            head::Name::Te
-                if !matches!(self.kind(), block::Kind::Request | block::Kind::PushPromise) =>
-            {
+            head::Name::Te if !(self.is_request() || self.kind == block::Kind::PushPromise) => {
                 self.reject_with(block::Validation::Malformed)
             }
             head::Name::Regular | head::Name::ContentLength | head::Name::Te => {
@@ -207,28 +228,22 @@ impl Gate {
                 self.word |= SAW_REGULAR;
                 self.mark(HOST)
             }
-            head::Name::Method
-                if matches!(self.kind(), block::Kind::Request | block::Kind::PushPromise) =>
-            {
+            head::Name::Method if self.is_request() || self.kind == block::Kind::PushPromise => {
                 self.mark(METHOD)
             }
-            head::Name::Scheme
-                if matches!(self.kind(), block::Kind::Request | block::Kind::PushPromise) =>
-            {
+            head::Name::Scheme if self.is_request() || self.kind == block::Kind::PushPromise => {
                 self.mark(SCHEME)
             }
-            head::Name::Path
-                if matches!(self.kind(), block::Kind::Request | block::Kind::PushPromise) =>
-            {
+            head::Name::Path if self.is_request() || self.kind == block::Kind::PushPromise => {
                 self.mark(PATH)
             }
-            head::Name::Authority
-                if matches!(self.kind(), block::Kind::Request | block::Kind::PushPromise) =>
-            {
+            head::Name::Authority if self.is_request() || self.kind == block::Kind::PushPromise => {
                 self.mark(AUTHORITY)
             }
-            head::Name::Protocol if self.kind() == block::Kind::Request => self.mark(PROTOCOL),
-            head::Name::Status if self.kind() == block::Kind::Response => self.mark(STATUS),
+            head::Name::Protocol if self.is_request() => self.mark(PROTOCOL),
+            head::Name::Status if !C::REQUEST && self.kind == block::Kind::Initial => {
+                self.mark(STATUS)
+            }
             _ => self.reject_with(block::Validation::Malformed),
         }
     }
@@ -305,41 +320,30 @@ impl Gate {
         }
     }
 
-    pub fn finish(self) -> block::Outcome {
-        if self.validation() != block::Validation::Valid {
-            return block::Outcome::Rejected(self.validation());
+    fn finish_validation(&self) -> block::Validation {
+        let validation = self.validation();
+        if validation != block::Validation::Valid {
+            return validation;
         }
         if self.word & CONTENT_LENGTH != 0 && self.status.is_some_and(|status| status.get() < 200) {
-            return block::Outcome::Rejected(block::Validation::Malformed);
+            return block::Validation::Malformed;
         }
         if self.word & PATH_ASTERISK != 0
             && self.word & METHOD_MASK != (Method::Options as u32) << METHOD_SHIFT
         {
-            return block::Outcome::Rejected(block::Validation::Malformed);
+            return block::Validation::Malformed;
         }
-        match self.kind() {
-            block::Kind::Response if self.word & STATUS == 0 => {
-                block::Outcome::Rejected(block::Validation::Malformed)
-            }
-            block::Kind::Trailers => block::Outcome::Other,
-            block::Kind::PushPromise => {
-                let required = METHOD | SCHEME | PATH | AUTHORITY;
-                if self.word & required == required && self.word & PROTOCOL == 0 {
-                    block::Outcome::Other
-                } else if self.word & (METHOD | SCHEME | PATH) != METHOD | SCHEME | PATH {
-                    block::Outcome::Rejected(block::Validation::Malformed)
-                } else {
-                    block::Outcome::Rejected(block::Validation::RejectPush)
-                }
-            }
-            block::Kind::Request => self.plan_request(),
-            block::Kind::Response => match Dibit::read(self.word, RESPONSE_SHIFT) {
-                Dibit::One => block::Outcome::Response(block::Response::Informational),
-                Dibit::Two => block::Outcome::Response(block::Response::Final),
-                Dibit::Zero | Dibit::Three => {
-                    block::Outcome::Rejected(block::Validation::Malformed)
-                }
-            },
+        block::Validation::Valid
+    }
+
+    fn finish_promise(&self) -> block::Outcome<C> {
+        let required = METHOD | SCHEME | PATH | AUTHORITY;
+        if self.word & required == required && self.word & PROTOCOL == 0 {
+            block::Outcome::Other
+        } else if self.word & (METHOD | SCHEME | PATH) != METHOD | SCHEME | PATH {
+            block::Outcome::Rejected(block::Validation::Malformed)
+        } else {
+            block::Outcome::Rejected(block::Validation::RejectPush)
         }
     }
 
@@ -424,8 +428,10 @@ impl Gate {
         self.word = (self.word & !METHOD_MASK) | ((method as u32) << METHOD_SHIFT);
         block::Validation::Valid
     }
+}
 
-    fn plan_request(self) -> block::Outcome {
+impl Gate<block::Plan> {
+    fn plan_request(&self) -> block::Outcome<block::Plan> {
         if self.word & METHOD == 0 {
             return block::Outcome::Rejected(block::Validation::Malformed);
         }
@@ -449,11 +455,12 @@ impl Gate {
             if has(SCHEME) || has(PATH) || !has(AUTHORITY) || !has(AUTHORITY_PORT) {
                 return block::Outcome::Rejected(block::Validation::Malformed);
             }
-            return block::Outcome::Request(block::Plan::new(
+            return block::Outcome::Initial(block::Plan::new(
                 block::Form::Connect,
                 uri::Scheme::None,
                 block::Authority::Target,
                 method.response(),
+                has(CONTENT_LENGTH).then_some(self.length),
             ));
         }
 
@@ -461,11 +468,12 @@ impl Gate {
             if self.word & EXTENDED_ENABLED == 0 || !has(SCHEME) || !has(PATH) || !allowed(source) {
                 return block::Outcome::Rejected(block::Validation::Malformed);
             }
-            return block::Outcome::Request(block::Plan::new(
+            return block::Outcome::Initial(block::Plan::new(
                 block::Form::ExtendedConnect,
                 scheme,
                 source,
                 method.response(),
+                has(CONTENT_LENGTH).then_some(self.length),
             ));
         }
 
@@ -477,11 +485,67 @@ impl Gate {
         } else {
             block::Form::Asterisk
         };
-        block::Outcome::Request(block::Plan::new(form, scheme, source, method.response()))
+        block::Outcome::Initial(block::Plan::new(
+            form,
+            scheme,
+            source,
+            method.response(),
+            has(CONTENT_LENGTH).then_some(self.length),
+        ))
+    }
+}
+
+impl Initial for block::Plan {
+    const REQUEST: bool = true;
+
+    fn finish(gate: Gate<Self>) -> block::Outcome<Self> {
+        let validation = gate.finish_validation();
+        if validation != block::Validation::Valid {
+            return block::Outcome::Rejected(validation);
+        }
+        match gate.kind {
+            block::Kind::Initial => gate.plan_request(),
+            block::Kind::Trailers => block::Outcome::Other,
+            block::Kind::PushPromise => gate.finish_promise(),
+        }
+    }
+
+    fn connect(&self) -> bool {
+        self.form() == block::Form::Connect
+    }
+}
+
+impl Initial for block::Response {
+    const REQUEST: bool = false;
+
+    fn finish(gate: Gate<Self>) -> block::Outcome<Self> {
+        let validation = gate.finish_validation();
+        if validation != block::Validation::Valid {
+            return block::Outcome::Rejected(validation);
+        }
+        match gate.kind {
+            block::Kind::Initial if gate.word & STATUS == 0 => {
+                block::Outcome::Rejected(block::Validation::Malformed)
+            }
+            block::Kind::Initial => match Dibit::read(gate.word, RESPONSE_SHIFT) {
+                Dibit::One => block::Outcome::Initial(Self::Informational),
+                Dibit::Two => block::Outcome::Initial(Self::Final),
+                Dibit::Zero | Dibit::Three => {
+                    block::Outcome::Rejected(block::Validation::Malformed)
+                }
+            },
+            block::Kind::Trailers => block::Outcome::Other,
+            block::Kind::PushPromise => gate.finish_promise(),
+        }
+    }
+
+    fn informational(&self) -> bool {
+        *self == Self::Informational
     }
 }
 
 const _: () = {
     assert!(core::mem::size_of::<Dibit>() == 1);
-    assert!(core::mem::size_of::<Gate>() == 16);
+    assert!(core::mem::size_of::<Gate<block::Plan>>() == 16);
+    assert!(core::mem::size_of::<Gate<block::Response>>() == 16);
 };

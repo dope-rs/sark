@@ -163,7 +163,12 @@ fn content_length_framing() {
     use sark_http::h1::field;
 
     let length = (Known::ContentLength, b"5".as_slice());
-    assert_eq!(try_headers(&[length]), Ok(RequestBody::Fixed(5)));
+    assert_eq!(
+        try_headers(&[length]),
+        Ok(RequestBody::Fixed(
+            core::num::NonZero::new(5).expect("positive")
+        ))
+    );
     let duplicate = head::Error::Message(field::Error::DuplicateContentLength);
     for value in [b"7", b"5"] {
         assert_eq!(

@@ -1,6 +1,6 @@
 use crate::manifold::{
     self,
-    schedule::{Block, ControlTurn, Entry, Report, Runtime, Step, Wait, WorkClass, policy::Policy},
+    schedule::{Block, Entry, Report, Runtime, Wait, WorkClass, policy::Policy},
 };
 use core::{cell, marker};
 use o3::depot::array::Index;
@@ -138,24 +138,67 @@ impl<K> State<K> {
     }
 }
 
-impl<K: Eq, B: Block> Advance<'_, K, B> {
+impl<K: manifold::raw::Key, B: Block> Advance<'_, K, B> {
+    /// Records one already applied native turn after every resident loan ended.
+    pub fn account(self, turn: super::ControlTurn<B>) {
+        turn.account(self.policy);
+        if matches!(turn.step, super::DataTurn::Complete) {
+            self.completed(turn.activity);
+        } else {
+            self.record(turn.activity);
+        }
+    }
+
     pub fn class(&self) -> WorkClass {
         self.source
     }
 
-    pub fn record(self, turn: ControlTurn<B>) {
-        let (step, activity) = turn.into_parts();
+    pub fn complete<T, const N: usize>(self, slot: Entry<'_, K, T, N>, activity: WorkClass) {
+        slot.unlink::<true>();
+        self.completed(activity);
+    }
+
+    pub fn completed(self, activity: WorkClass) {
+        self.state.report.completed += 1;
+        self.record(activity);
+    }
+
+    pub fn idle<T, const N: usize>(self, slot: Entry<'_, K, T, N>, activity: WorkClass) {
+        slot.unlink::<false>();
+        self.record(activity);
+    }
+
+    pub fn progress<T, const N: usize>(
+        self,
+        mut slot: Entry<'_, K, T, N>,
+        next: WorkClass,
+        activity: WorkClass,
+    ) {
+        slot.move_to_back(next.ready_lane());
+        self.record(activity);
+    }
+
+    pub fn blocked<T, const N: usize>(
+        self,
+        mut slot: Entry<'_, K, T, N>,
+        block: B,
+        activity: WorkClass,
+    ) {
+        let wait = block.wait();
+        if matches!((wait, activity), (Wait::Egress, WorkClass::Data)) {
+            if slot.lane() != Some(Index::<N>::at::<1>()) {
+                slot.move_to_back(Index::<N>::at::<1>());
+            }
+            self.policy.block_data();
+        } else {
+            slot.move_to_back(activity.blocked_lane(Some(wait)));
+        }
+        self.record(activity);
+    }
+
+    pub fn record(self, activity: WorkClass) {
         if matches!(self.source, WorkClass::Data) && self.state.tail == Some(self.stream) {
             self.state.tail = None;
-        }
-        match step {
-            Step::Complete => self.state.report.completed += 1,
-            Step::Blocked(block)
-                if matches!((activity, block.wait()), (WorkClass::Data, Wait::Egress)) =>
-            {
-                self.policy.block_data();
-            }
-            Step::Progress(_) | Step::Blocked(_) | Step::Idle => {}
         }
         self.state.activity = Some(activity);
         self.state.report.turns += 1;

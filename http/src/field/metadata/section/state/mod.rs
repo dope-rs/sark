@@ -27,7 +27,6 @@ pub struct RetainedHead<B, S, C = block::Plan> {
     fields: B,
     pick: S,
     control: C,
-    framing: Option<block::Framing>,
 }
 
 /// Preserves the exact policy that selected bytes from the retained owner.
@@ -61,13 +60,12 @@ impl<B, S, C> RetainedHead<B, S, C> {
         &self.pick
     }
 
-    /// Absent when a rejected section was returned through `Final::into_parts`.
-    pub const fn framing(&self) -> Option<block::Framing> {
-        self.framing
-    }
-
     pub fn into_parts(self) -> (B, S, C) {
         (self.fields, self.pick, self.control)
+    }
+
+    pub fn discard_control(self) -> RetainedHead<B, S, ()> {
+        self.bind(())
     }
 
     fn bind<T>(self, control: T) -> RetainedHead<B, S, T> {
@@ -75,36 +73,7 @@ impl<B, S, C> RetainedHead<B, S, C> {
             fields: self.fields,
             pick: self.pick,
             control,
-            framing: self.framing,
         }
-    }
-}
-
-impl<B, S> RetainedHead<B, S, Option<block::Plan>> {
-    pub fn try_request(self) -> Result<RetainedHead<B, S>, Self> {
-        let Some(control) = self.control else {
-            return Err(self);
-        };
-        Ok(self.bind(control))
-    }
-}
-
-impl<B, S> From<RetainedHead<B, S>> for RetainedHead<B, S, Option<block::Plan>> {
-    fn from(head: RetainedHead<B, S>) -> Self {
-        let control = Some(head.control);
-        head.bind(control)
-    }
-}
-
-impl<B, S> From<RetainedHead<B, S, block::Response>> for RetainedHead<B, S, Option<block::Plan>> {
-    fn from(head: RetainedHead<B, S, block::Response>) -> Self {
-        head.bind(None)
-    }
-}
-
-impl<B, S> From<RetainedHead<B, S, ()>> for RetainedHead<B, S, Option<block::Plan>> {
-    fn from(head: RetainedHead<B, S, ()>) -> Self {
-        head.bind(None)
     }
 }
 
@@ -117,63 +86,35 @@ impl<const PREFIX: usize> field::Source
         block::Plan,
     >
 {
-    fn emit<'field>(&'field self, sink: &mut impl field::Sink<'field>) {
+    fn emit<'field, Out: field::Sink<'field>>(
+        &'field self,
+        mut sink: Out,
+    ) -> Result<Out, Out::Error> {
         for field in self.fields.iter() {
-            sink.entry(field::Entry::from_record(field));
+            sink = sink.entry(field::Entry::from_record(field))?;
         }
+        Ok(sink)
     }
 }
 
 #[doc(hidden)]
-pub struct Decoder<P: section::Policy> {
-    core: Core,
+pub struct Decoder<P: section::Policy, C: block::Initial = block::Plan> {
+    core: Core<C>,
     policy: P,
 }
 
-struct Core {
-    control: block::Gate,
+struct Core<C: block::Initial> {
+    control: block::Gate<C>,
     authority: Authority,
 }
 
-impl<P: section::Policy> rules::Validate for Decoder<P> {
+impl<P: section::Policy, C: block::Initial> rules::Validate for Decoder<P, C> {
     fn value(&mut self, check: block::Validation) {
         self.core.value(check);
     }
 }
 
-impl<P: section::Policy> Decoder<P> {
-    pub fn new(kind: rules::Kind, policy: P) -> Self {
-        Self::with(kind, block::Connect::Disabled, block::Version::Two, policy)
-    }
-
-    pub fn h3(kind: rules::Kind, connect: block::Connect, policy: P) -> Self {
-        Self::with(kind, connect, block::Version::Three, policy)
-    }
-
-    pub fn finish(self) -> (P::Selection, block::Validation) {
-        let status = self.core.control.finish().validation();
-        (self.policy.finish(), status)
-    }
-
-    pub fn finish_plan(self) -> (P::Selection, block::Validation, Option<block::Plan>) {
-        let (plan, status) = self.core.control.finish().into_parts();
-        (self.policy.finish(), status, plan)
-    }
-
-    fn with(
-        kind: rules::Kind,
-        connect: block::Connect,
-        version: block::Version,
-        policy: P,
-    ) -> Self {
-        Self {
-            core: Core::new(kind, connect, version),
-            policy,
-        }
-    }
-}
-
-impl Core {
+impl<C: block::Initial> Core<C> {
     fn value(&mut self, check: block::Validation) {
         match check {
             block::Validation::Valid => {}
@@ -182,20 +123,9 @@ impl Core {
         }
     }
 
-    fn new(kind: rules::Kind, connect: block::Connect, version: block::Version) -> Self {
+    fn new(kind: block::Kind, connect: block::Connect, version: block::Version) -> Self {
         Self {
-            control: block::Gate::new(
-                match kind {
-                    rules::Kind::Request => block::Kind::Request,
-                    rules::Kind::Response => block::Kind::Response,
-                    rules::Kind::RequestTrailers | rules::Kind::ResponseTrailers => {
-                        block::Kind::Trailers
-                    }
-                    rules::Kind::PushPromise => block::Kind::PushPromise,
-                },
-                connect,
-                version,
-            ),
+            control: block::Gate::new(kind, connect, version),
             authority: Authority::absent(),
         }
     }
@@ -243,7 +173,7 @@ impl Core {
             Ok(value) => value,
             Err(_) => return block::Validation::Malformed,
         };
-        if self.control.kind() != block::Kind::Request {
+        if !self.control.is_request() {
             return block::Validation::Valid;
         }
         let (saved, owner) = match self.authority.source() {
@@ -329,56 +259,68 @@ impl Core {
     }
 }
 
-impl<P: rules::Plan> Decoder<P> {
-    pub fn seal(
-        &mut self,
-        retained: &mut pool::Span,
+impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
+    pub(super) fn finish_fields(
+        mut self,
+        mut writer: storage::Writer<P::Block>,
         scratch: &mut storage::Scratch,
-    ) -> Result<block::Validation, lower::Error> {
-        match self.core.authority.stage() {
-            Stage::Absent | Stage::Retained => {}
-            Stage::Staged(saved) => {
-                let Some(value) = scratch.authority().get(saved.range()) else {
-                    self.core.control.reject();
-                    scratch.clear();
-                    return Ok(self.core.control.validation());
-                };
-                let (plan, check) = self.core.control.finish().into_parts();
-                if check == block::Validation::Valid
-                    && plan.is_some_and(|plan| plan.form() == block::Form::Connect)
-                {
-                    let prefix = storage::Tag::AUTHORITY
-                        .prefix_with(value.len(), scratch.indexing)
-                        .ok_or(lower::Error::Prefix(storage::Tag::AUTHORITY, value.len()))?;
-                    let start = retained.len();
-                    let append = pool::Append::try_prefixed(retained, prefix, [value])
-                        .map_err(lower::Error::Write)?;
-                    let value_at = start + storage::Tag::PREFIX_LEN;
-                    let (retained, _) = append.commit();
-                    let value = value_at..retained.len();
-                    let status = P::commit(rules::Commit::new(
-                        &mut self.policy,
-                        storage::Tag::AUTHORITY,
-                        value.clone(),
-                        retained.as_slice(),
-                    ));
-                    self.core.value(status);
-                    match Authority::retained(value) {
-                        Some(saved) => self.core.authority = saved,
-                        None => self.core.control.reject(),
+    ) -> Result<decode::Final<P, C>, lower::Error> {
+        let outcome = 'seal: {
+            match self.core.authority.stage() {
+                Stage::Absent | Stage::Retained => {}
+                Stage::Staged(saved) => {
+                    let Some(value) = scratch.authority().get(saved.range()) else {
+                        self.core.control.reject();
+                        scratch.clear();
+                        break 'seal block::Outcome::Rejected(self.core.control.validation());
+                    };
+                    let mut outcome = C::finish(self.core.control);
+                    if matches!(outcome, block::Outcome::Initial(control) if control.connect()) {
+                        let prefix = storage::Tag::AUTHORITY
+                            .prefix_with(value.len(), scratch.indexing)
+                            .ok_or(lower::Error::Prefix(storage::Tag::AUTHORITY, value.len()))?;
+                        let start = writer.lease.len();
+                        let append = pool::Append::try_prefixed(&mut writer.lease, prefix, [value])
+                            .map_err(lower::Error::Write)?;
+                        let value_at = start + storage::Tag::PREFIX_LEN;
+                        append.commit();
+                        let value = value_at..writer.lease.len();
+                        let status = P::commit(rules::Commit::new(
+                            &mut self.policy,
+                            storage::Tag::AUTHORITY,
+                            value.clone(),
+                            writer.lease.as_slice(),
+                        ));
+                        self.core.value(status);
+                        match Authority::retained(value) {
+                            Some(saved) => self.core.authority = saved,
+                            None => self.core.control.reject(),
+                        }
+                        let check = self.core.control.validation();
+                        if check != block::Validation::Valid {
+                            outcome = block::Outcome::Rejected(check);
+                        }
+                    } else {
+                        self.core.authority = Authority::absent();
                     }
-                } else {
-                    self.core.authority = Authority::absent();
+                    scratch.clear();
+                    break 'seal outcome;
                 }
-                scratch.clear();
             }
-        }
-        Ok(self.core.control.validation())
+            C::finish(self.core.control)
+        };
+        Ok(decode::Final::new(
+            writer.finish(),
+            self.policy.finish(),
+            self.core.control.validation(),
+            outcome,
+            self.core.control.framing(),
+        ))
     }
 }
 
-impl<P: rules::Plan> Decoder<P> {
-    pub fn decide(
+impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
+    pub(in crate::field::metadata) fn decide(
         &mut self,
         name: record::Span<'_>,
         proof: block::Name,
@@ -395,7 +337,7 @@ impl<P: rules::Plan> Decoder<P> {
         &mut self,
         name: record::Span<'_>,
         known: head::Name,
-        control: block::Gate,
+        control: block::Gate<C>,
         check: block::Validation,
     ) -> rules::Decision<P::Inspect> {
         if check != block::Validation::Valid {
@@ -404,11 +346,11 @@ impl<P: rules::Plan> Decoder<P> {
         let action = P::disposition(rules::Candidate::new(&mut self.policy, name, known));
         match action {
             rules::Disposition::Discard
-                if control.kind() == block::Kind::Request && known == head::Name::Authority =>
+                if control.is_request() && known == head::Name::Authority =>
             {
                 rules::Decision::Scratch
             }
-            rules::Disposition::Discard if P::SKIP_DISCARDED && !Core::is_checked(known) => {
+            rules::Disposition::Discard if P::SKIP_DISCARDED && !Core::<C>::is_checked(known) => {
                 rules::Decision::Skip
             }
             rules::Disposition::Discard => rules::Decision::Discard(known),
@@ -417,7 +359,7 @@ impl<P: rules::Plan> Decoder<P> {
         }
     }
 
-    pub fn inspect<A: rules::Push>(
+    pub(in crate::field::metadata) fn inspect<A: rules::Push>(
         &mut self,
         token: P::Inspect,
         known: head::Name,
@@ -434,7 +376,7 @@ impl<P: rules::Plan> Decoder<P> {
         }
     }
 
-    pub fn retain<A: rules::Push>(
+    pub(in crate::field::metadata) fn retain<A: rules::Push>(
         &mut self,
         known: head::Name,
         field: record::View<'_>,
@@ -444,7 +386,7 @@ impl<P: rules::Plan> Decoder<P> {
         self.core.check::<A>(known, field, retained, scratch)
     }
 
-    pub fn store(
+    pub(in crate::field::metadata) fn store(
         &mut self,
         known: head::Name,
         store: rules::Store,
@@ -453,9 +395,7 @@ impl<P: rules::Plan> Decoder<P> {
     ) {
         match store {
             rules::Store::Scratch => {
-                if known == head::Name::Authority
-                    && self.core.control.kind() == block::Kind::Request
-                {
+                if known == head::Name::Authority && self.core.control.is_request() {
                     match Authority::staged(range) {
                         Some(saved) => self.core.authority = saved,
                         None => self.core.control.reject(),
@@ -463,9 +403,7 @@ impl<P: rules::Plan> Decoder<P> {
                 }
             }
             rules::Store::Tagged(tag) => {
-                if known == head::Name::Authority
-                    && self.core.control.kind() == block::Kind::Request
-                {
+                if known == head::Name::Authority && self.core.control.is_request() {
                     match Authority::retained(range.clone()) {
                         Some(saved) => self.core.authority = saved,
                         None => self.core.control.reject(),
@@ -478,4 +416,7 @@ impl<P: rules::Plan> Decoder<P> {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<Core>() == 24);
+const _: () = {
+    assert!(core::mem::size_of::<Core<block::Plan>>() == 24);
+    assert!(core::mem::size_of::<Core<block::Response>>() == 24);
+};

@@ -1,6 +1,6 @@
 use sark_http::field::metadata::section::state::RetainedHead;
 
-use crate::manifold::{client::event::Reset, server, stream};
+use crate::manifold::{client::event::Reset, server};
 
 /// One request-side event produced by an HTTP server carrier.
 pub enum Event<'d, C: server::Connection<'d> + ?Sized> {
@@ -10,8 +10,11 @@ pub enum Event<'d, C: server::Connection<'d> + ?Sized> {
     Established,
     Head {
         message: C::Message,
-        head: RetainedHead<C::Fields, C::Selection, C::Control>,
-        section: stream::Section,
+        head: RetainedHead<C::Fields, C::Selection>,
+    },
+    Trailers {
+        message: C::Message,
+        head: RetainedHead<C::Fields, C::Selection, ()>,
     },
     Data {
         message: C::Message,

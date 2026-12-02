@@ -110,7 +110,7 @@ impl Bytes for Vec<u8> {
 
 impl Bytes for Shared {
     fn as_bytes(&self) -> &[u8] {
-        self
+        self.as_ref()
     }
 }
 

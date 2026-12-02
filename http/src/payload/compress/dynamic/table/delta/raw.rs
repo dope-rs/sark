@@ -19,3 +19,21 @@ unsafe impl Source for Borrow<'_> {
         (self.table, self.pending)
     }
 }
+
+/// Applies the original admitted journal without moving its owner.
+///
+/// # Safety
+/// The pair must be unchanged since its Draft finished. Apply that journal
+/// exactly once; no table, limit, or journal mutation may intervene.
+pub unsafe fn apply<T: Source>(owner: &mut T) {
+    let (table, pending) = owner.parts_mut();
+    for item in pending.iter() {
+        table::Input {
+            table,
+            field: item.0,
+            digest: item.1,
+            size: item.2,
+        }
+        .insert();
+    }
+}

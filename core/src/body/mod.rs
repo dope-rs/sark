@@ -1,7 +1,6 @@
-use core::{convert::Infallible, fmt::Debug, num::NonZero, ops::ControlFlow};
+use core::num::NonZero;
 
-use o3::{buffer::{resident, segments::Source}, mem::Rejected};
-use sark_http::{owner::handoff::{self, stage}, payload::owned, request::body};
+use o3::{buffer::segments, mem::Rejected};
 
 pub mod admit;
 pub mod ascii_u64;
@@ -11,184 +10,235 @@ pub mod ingress;
 pub mod stream;
 
 pub use ascii_u64::AsciiU64;
-pub use flow::{PushError, Receiving};
-pub use stream::{Buffered, Codec, Intake};
+pub use flow::PushError;
+pub use stream::{Buffer, Codec, Intake};
 
 pub const DEFAULT_MAX_REQUEST_CHUNKS: usize = 4 * 1024;
 pub const DEFAULT_MAX_CONNECTION_CHUNKS: usize = 16 * 1024;
-pub const DEFAULT_BUILD_STEP_BUDGET: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(4 * 1024 - 1);
-
-mod sealed {
-    pub trait Policy {}
-    impl Policy for super::Contiguous {}
-    impl Policy for super::Segmented {}
-    impl Policy for super::Discarded {}
-    impl Policy for super::AsciiU64 {}
-}
-
-pub trait Policy: sealed::Policy {
-    type Codec<'d>: Buffered<'d>;
-    type Ready<'a, 'd>: Copy where 'd: 'a;
-    type Deferred<'d>;
-    type Handoff<'a, 'd>: stage::Body<'a, 'd, Deferred = Self::Deferred<'d>> where 'd: 'a;
-    type FreshError: Debug;
-
-    const RETENTION: admit::Retention;
-
-    fn fresh<'a, 'd: 'a>(
-        value: body::Ref<'a, 'd>,
-        scan: <Self::Codec<'d> as Codec<'d>>::Scan,
-        len: usize,
-    ) -> Result<ControlFlow<<Self::Codec<'d> as Codec<'d>>::Output, Self::Ready<'a, 'd>>, Self::FreshError>;
-
-    fn borrow<'a, 'd: 'a>(value: &'a <Self::Codec<'d> as Codec<'d>>::Output) -> Self::Ready<'a, 'd>;
-    fn input<'a, 'd: 'a>(value: &'a <Self::Codec<'d> as Codec<'d>>::Output) -> handoff::Slot<'a, 'd, (), Self::Handoff<'a, 'd>>;
-    fn into_body<'d, F>(value: <Self::Codec<'d> as Codec<'d>>::Output, selected: &Self::Deferred<'d>) -> crate::manifold::Content<'d, F>;
-    fn empty_at<'a, 'd: 'a>(origin: &'a [u8]) -> Self::Ready<'a, 'd>;
-    fn reject_fresh(error: &Self::FreshError) -> crate::route::Reject;
-}
+pub const DEFAULT_BUILD_STEP_BUDGET: NonZero<usize> =
+    NonZero::<usize>::MIN.saturating_add(4 * 1024 - 1);
 
 pub enum Contiguous {}
-pub enum Discarded {}
 pub enum Segmented {}
 
-impl Policy for Contiguous {
-    type Codec<'d> = Self;
-    type Ready<'a, 'd> = body::View<'a, 'd> where 'd: 'a;
-    type Deferred<'d> = ();
-    type Handoff<'a, 'd> = body::Retained<'a, 'd> where 'd: 'a;
-    type FreshError = owned::Error;
-    const RETENTION: admit::Retention = admit::Retention::Retained;
+pub trait Release: Sized {
+    fn release<O: credit::Origin>(
+        loan: credit::raw::Loan<o3::mem::slot::Occupied<'_, Self>, O>,
+    ) -> credit::Release<O>;
+}
 
-    fn fresh<'a, 'd: 'a>(value: body::Ref<'a, 'd>, _: (), _: usize)
-        -> Result<ControlFlow<resident::Shared<'d>, body::View<'a, 'd>>, owned::Error>
-    {
-        if let Some(bytes) = value.as_slice() {
-            return Ok(ControlFlow::Continue(body::View::Slice(bytes)));
+pub trait Policy<'d, Ranges: Copy + 'd>: sark_http::payload::response::Body<'d, Ranges> {
+    type Part: AsRef<[u8]> + sark_http::payload::response::Body<'d, Ranges>;
+
+    fn count(&self) -> o3::buffer::segments::Count;
+    fn segment(&self, index: usize) -> Option<&[u8]>;
+    fn project(self, index: usize, range: core::ops::Range<usize>) -> Option<Self::Part>;
+}
+
+impl<'a, 'd, I: Copy, R: Copy + 'd> Policy<'d, R>
+    for &'a mut Option<o3::buffer::segments::raw::Data<'d, I, R>>
+{
+    type Part = o3::buffer::segments::raw::View<'a, 'd, R>;
+
+    fn count(&self) -> o3::buffer::segments::Count {
+        match (**self).as_ref() {
+            Some(source) => o3::buffer::segments::Count::new(source.count().get()),
+            None => o3::buffer::segments::Count::EMPTY,
         }
-        let owner = value.try_copy()?;
-        Ok(ControlFlow::Break(resident::Shared::from(owner)))
     }
-
-    fn borrow<'a, 'd: 'a>(value: &'a resident::Shared<'d>) -> body::View<'a, 'd> {
-        body::View::Resident(value)
+    fn segment(&self, index: usize) -> Option<&[u8]> {
+        (**self).as_ref()?.into_iter().nth(index)
     }
-
-    fn input<'a, 'd: 'a>(value: &'a resident::Shared<'d>) -> handoff::Slot<'a, 'd> {
-        handoff::Slot::retained(body::Retained::Resident(value))
-    }
-
-    fn into_body<'d, F>(value: <Self::Codec<'d> as Codec<'d>>::Output, _: &Self::Deferred<'d>) -> crate::manifold::Content<'d, F> {
-        crate::manifold::Content::Retained(Source::from(value))
-    }
-
-    fn empty_at<'a, 'd: 'a>(origin: &'a [u8]) -> body::View<'a, 'd> {
-        body::View::Slice(&origin[..0])
-    }
-
-    fn reject_fresh(_: &owned::Error) -> crate::route::Reject {
-        crate::route::Reject::Unavailable
+    fn project(self, index: usize, range: core::ops::Range<usize>) -> Option<Self::Part> {
+        o3::buffer::segments::raw::View::new(self.as_mut()?, index)?.project(range)
     }
 }
 
-impl Policy for Segmented {
-    type Codec<'d> = Self;
-    type Ready<'a, 'd> = body::Ref<'a, 'd> where 'd: 'a;
-    type Deferred<'d> = ();
-    type Handoff<'a, 'd> = body::Retained<'a, 'd> where 'd: 'a;
-    type FreshError = Infallible;
-    const RETENTION: admit::Retention = admit::Retention::Retained;
+impl<'a, 'frame, 'd, Ranges: Copy + 'd> Policy<'d, Ranges> for &'a mut &'frame [u8] {
+    type Part = &'frame [u8];
 
-    fn fresh<'a, 'd: 'a>(value: body::Ref<'a, 'd>, _: (), _: usize)
-        -> Result<ControlFlow<Source<'d>, body::Ref<'a, 'd>>, Infallible>
-    {
-        Ok(ControlFlow::Continue(value))
+    fn count(&self) -> o3::buffer::segments::Count {
+        o3::buffer::segments::Count::new(u32::from(!self.is_empty()))
     }
-
-    fn borrow<'a, 'd: 'a>(value: &'a Source<'d>) -> body::Ref<'a, 'd> { body::Ref::from(value) }
-
-    fn input<'a, 'd: 'a>(value: &'a Source<'d>) -> handoff::Slot<'a, 'd> {
-        handoff::Slot::retained(body::Retained::Segments(value))
+    fn segment(&self, index: usize) -> Option<&[u8]> {
+        (index == 0 && !self.is_empty()).then_some(**self)
     }
-
-    fn into_body<'d, F>(value: <Self::Codec<'d> as Codec<'d>>::Output, _: &Self::Deferred<'d>) -> crate::manifold::Content<'d, F> {
-        crate::manifold::Content::Retained(value)
+    fn project(self, index: usize, range: core::ops::Range<usize>) -> Option<Self::Part> {
+        if index != 0 || self.is_empty() {
+            return None;
+        }
+        (**self).get(range)
     }
-
-    fn empty_at<'a, 'd: 'a>(origin: &'a [u8]) -> body::Ref<'a, 'd> {
-        body::Ref::from_slice(&origin[..0])
-    }
-
-    fn reject_fresh(error: &Infallible) -> crate::route::Reject { match *error {} }
 }
 
-impl Policy for Discarded {
-    type Codec<'d> = ();
-    type Ready<'a, 'd> = Len where 'd: 'a;
-    type Deferred<'d> = Infallible;
-    type Handoff<'a, 'd> = Infallible where 'd: 'a;
-    type FreshError = Infallible;
-    const RETENTION: admit::Retention = admit::Retention::Discarded;
+impl<'a, 'ranges, 'frame, 'd, N: o3::buffer::raw::Length, Ranges: Copy + 'd> Policy<'d, Ranges>
+    for &'a mut o3::buffer::hold::raw::Set<'ranges, &'frame [u8], N>
+{
+    type Part = &'a [u8];
 
-    fn fresh<'a, 'd: 'a>(_: body::Ref<'a, 'd>, _: (), len: usize)
-        -> Result<ControlFlow<Len, Len>, Infallible>
-    {
-        Ok(ControlFlow::Continue(Len(len)))
+    fn count(&self) -> o3::buffer::segments::Count {
+        (**self).count()
     }
+    fn segment(&self, index: usize) -> Option<&[u8]> {
+        let part = (**self).get(index)?;
+        Some(part.as_slice())
+    }
+    fn project(self, index: usize, range: core::ops::Range<usize>) -> Option<Self::Part> {
+        self.get(index)?.as_slice().get(range)
+    }
+}
 
-    fn borrow<'a, 'd: 'a>(value: &'a Len) -> Len { *value }
-    fn input<'a, 'd: 'a>(_: &'a Len) -> handoff::Slot<'a, 'd, (), Infallible> { handoff::Slot::ready(None) }
-    fn into_body<'d, F>(_: <Self::Codec<'d> as Codec<'d>>::Output, selected: &Self::Deferred<'d>) -> crate::manifold::Content<'d, F> { match *selected {} }
-    fn empty_at<'a, 'd: 'a>(_: &'a [u8]) -> Len { Len(0) }
-    fn reject_fresh(error: &Infallible) -> crate::route::Reject { match *error {} }
+impl<'a, 'd, Ranges: Copy + 'd> Policy<'d, Ranges> for &'a mut o3::buffer::storage::Shared<o3::buffer::resident::State<'d>> {
+    type Part =
+        o3::buffer::raw::Input<&'a mut o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>, core::ops::Range<usize>>;
+
+    fn count(&self) -> o3::buffer::segments::Count {
+        o3::buffer::segments::Count::new(u32::from(!self.is_empty()))
+    }
+    fn segment(&self, index: usize) -> Option<&[u8]> {
+        (index == 0 && !self.is_empty()).then_some((**self).as_ref())
+    }
+    fn project(self, index: usize, range: core::ops::Range<usize>) -> Option<Self::Part> {
+        o3::buffer::raw::Input::from(self).project(index, range)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct Len(usize);
 
-impl<'req, 'd> From<Len> for body::Ref<'req, 'd> {
-    fn from(length: Len) -> Self { Self::discarded(length.0) }
+impl Len {
+    pub const fn len(&self) -> usize {
+        self.0
+    }
 }
 
-pub struct Body<'d, C: Codec<'d> = Segmented, A = <C as Codec<'d>>::Parts> {
-    source: Source<'d>,
-    len: usize,
+#[repr(C)]
+pub struct Body<
+    'd,
+    C: Codec<'d>,
+    I: Copy = (),
+    R: Copy = (),
+    P: admit::Phase = admit::Open,
+    A = <<C as Codec<'d>>::Buffer as Buffer<'d>>::Credit,
+    B: admit::Extent = usize,
+> {
+    source: P::Storage<'d, C, I, R>,
+    scan: <C::Buffer as Buffer<'d>>::Scan,
+    length: P::Track<B>,
+    account: A,
+    marker: core::marker::PhantomData<fn(C, segments::raw::Data<'d, I, R>, P, B) -> (C, segments::raw::Data<'d, I, R>, P, B)>,
+}
+impl<'d, C: Codec<'d>, I: Copy, R: Copy, P: admit::Phase, A, B: admit::Extent>
+    Body<'d, C, I, R, P, A, B>
+{
+    pub fn len(&self) -> usize {
+        P::len::<B>(&self.length)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn scan(&mut self) -> &mut <C::Buffer as Buffer<'d>>::Scan {
+        &mut self.scan
+    }
+}
+impl<'d, C: Codec<'d>, I: Copy, R: Copy, A, B: admit::Extent> Body<'d, C, I, R, admit::Open, A, B> {
+    pub fn max_body(&self) -> usize {
+        self.length.bound()
+    }
+    pub fn discard(&mut self, len: usize) -> Result<(), Error> {
+        self.length.try_advance(len)?.commit();
+        Ok(())
+    }
+}
+impl<'d, C: Codec<'d>, I: Copy, R: Copy, A> Body<'d, C, I, R, admit::Open, A, NonZero<usize>> {
+    pub const fn declared(&self) -> NonZero<usize> {
+        self.length.declared()
+    }
+}
+impl<'d, C: Codec<'d>, I: Copy, R: Copy, P: admit::Phase, A: credit::Balance, B: admit::Extent>
+    Release for Body<'d, C, I, R, P, A, B>
+{
+    fn release<O: credit::Origin>(
+        loan: credit::raw::Loan<o3::mem::slot::Occupied<'_, Self>, O>,
+    ) -> credit::Release<O> {
+        let credit::raw::Loan { value, origin } = loan;
+        let amount = credit::Balance::amount(value.account);
+        drop(value);
+        credit::Release::new(amount, origin)
+    }
+}
+pub fn try_new<'d, C: Buffer<'d>, I: Copy, R: Copy, B: admit::Extent>(
+    proof: admit::Track<admit::Finished, B>,
+    source: segments::raw::Data<'d, I, R>,
+) -> Result<
+    Body<'d, C, I, R, admit::Buffered, C::Parts>,
+    Rejected<(admit::Track<admit::Finished, B>, segments::raw::Data<'d, I, R>), Error>,
+> {
+    let len = proof.len();
+    if let Err(error) = proof.try_storage(source.len().get()) {
+        return Err(Rejected::new((proof, source), error));
+    }
+    let account = C::source_parts(&source);
+    Ok(Body {
+        source: C::from_source(source),
+        length: len,
+        scan: C::Scan::default(),
+        account,
+        marker: core::marker::PhantomData,
+    })
+}
+pub fn try_empty<'d, C: Buffer<'d>, I: Copy, R: Copy, B: admit::Extent>(
+    proof: admit::Track<admit::Finished, B>,
     scan: C::Scan,
-    parts: A,
-}
-
-impl<'d, C: Codec<'d>, A> Body<'d, C, A> {
-    pub const fn len(&self) -> usize { self.len }
-    pub const fn is_empty(&self) -> bool { self.len == 0 }
-}
-
-impl<'d, C: Codec<'d>> Body<'d, C> {
-    pub fn try_new<B: admit::Extent>(
-        proof: admit::Track<admit::Finished, B>, source: Source<'d>,
-    ) -> Result<Self, Rejected<(admit::Track<admit::Finished, B>, Source<'d>), Error>> {
-        let len = proof.len();
-        if let Err(error) = proof.try_storage(source.len()) {
-            return Err(Rejected::new((proof, source), error));
-        }
-        let parts = C::source_parts(&source);
-        Ok(Self { source, len, scan: C::Scan::default(), parts })
+) -> Result<
+    Body<'d, C, I, R, admit::Buffered, C::Parts>,
+    Rejected<admit::Track<admit::Finished, B>, Error>,
+> {
+    if let Err(error) = proof.try_storage(0) {
+        return Err(Rejected::new(proof, error));
     }
-
-    pub fn retained(&self) -> credit::Amount { C::measure(&self.source, &self.parts) }
+    Ok(Body {
+        source: C::empty::<I, R>(),
+        length: proof.len(),
+        scan,
+        account: C::Parts::default(),
+        marker: core::marker::PhantomData,
+    })
 }
-
-impl<'d, C: Buffered<'d>> Body<'d, C> {
-    pub fn complete(self) -> Result<C::Output, Rejected<Self, C::Error>> {
-        C::complete(self)
+pub fn empty<'a, 'd, C: Buffer<'d>, I: Copy, R: Copy>(
+    output: o3::mem::slot::raw::Vacant<'a, Body<'d, C, I, R, admit::Buffered>>,
+    _: admit::Empty,
+) -> o3::mem::slot::Occupied<'a, Body<'d, C, I, R, admit::Buffered>> {
+    output.insert(Body {
+        source: C::empty::<I, R>(),
+        length: 0,
+        scan: C::Scan::default(),
+        account: C::Credit::default(),
+        marker: core::marker::PhantomData,
+    })
+}
+impl<'d, C: Buffer<'d>, I: Copy, R: Copy, P, B: admit::Extent> Body<'d, C, I, R, P, C::Parts, B>
+where
+    P: admit::Phase<Storage<'d, C, I, R> = C::Storage<I, R>>,
+{
+    pub fn retained(&self) -> credit::Amount {
+        C::retained::<I, R>(&self.source, self.len(), &self.account)
+    }
+    pub fn release_buffered(owner: o3::mem::slot::Occupied<'_, Self>) -> credit::Amount {
+        let amount = owner.retained();
+        drop(owner);
+        amount
     }
 }
-
-impl<'d> Body<'d, Segmented> {
-    pub fn into_source(self) -> Source<'d> { self.source }
-    pub fn into_parts(self) -> (Source<'d>, usize) { (self.source, self.len) }
+impl<'d, I: Copy, R: Copy, A> Body<'d, Segmented, I, R, admit::Buffered, A> {
+    pub fn into_source(self) -> Option<segments::raw::Data<'d, I, R>> {
+        self.source
+    }
+    pub fn into_parts(self) -> (Option<segments::raw::Data<'d, I, R>>, usize) {
+        (self.source, self.length)
+    }
 }
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
     TooLarge { actual: usize, limit: usize },

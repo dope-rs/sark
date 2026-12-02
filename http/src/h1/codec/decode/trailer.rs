@@ -156,7 +156,7 @@ impl<'d, P> Plan<'_, 'd, P> {
         &mut self,
         mut target: Owned<resident::Budget<'d>>,
     ) -> Result<(), Rejected<Owned<resident::Budget<'d>>, StoreError>> {
-        if let Err(error) = StoreError::copy(&mut target, self.state.source.as_slice()) {
+        if let Err(error) = StoreError::copy(&mut target, self.state.source.as_ref()) {
             return Err(Rejected::new(target, error));
         }
         self.state.source = target;
@@ -168,7 +168,7 @@ impl<'d> Plan<'_, 'd, More> {
     pub fn try_append(&mut self) -> Result<(), consume::Error> {
         let mut spare = self.state.source.spare();
         spare.write_slice(self.bytes)?;
-        spare.commit();
+        o3::buffer::write::Commit::commit(spare);
         self.state.parser = self.next.cursor;
         self.bytes = &[];
         Ok(())
@@ -178,7 +178,7 @@ impl<'d> Plan<'_, 'd, More> {
 impl<'input, 'd> Plan<'input, 'd, Ready> {
     /// Borrows completed field lines before appending or releasing either source.
     pub fn fields(&self) -> [&[u8]; 2] {
-        let prefix = self.state.source.as_slice();
+        let prefix = self.state.source.as_ref();
         let left = prefix.len() - 2usize.saturating_sub(self.bytes.len());
         let right = self.bytes.len().saturating_sub(2);
         // SAFETY: Ready is constructed only from the completed trailer phase,
@@ -220,7 +220,7 @@ impl<'input, 'd> Append<'input, 'd> {
                     .as_ptr()
                     .copy_to_nonoverlapping(source.as_mut_ptr().add(start), bytes.len() - 2);
             }
-            source.set_len(start + bytes.len() - 2);
+            o3::buffer::raw::Target::set_len(&mut source, start + bytes.len() - 2);
         }
         Complete { source }
     }
@@ -228,7 +228,7 @@ impl<'input, 'd> Append<'input, 'd> {
 
 impl<'d> Complete<'d> {
     pub fn fields(&self) -> Fields<'_> {
-        Fields::new(self.source.as_slice())
+        Fields::new(self.source.as_ref())
     }
 
     pub fn into_owner(self) -> Owned<resident::Budget<'d>> {
@@ -241,7 +241,7 @@ impl StoreError {
         if let Some(len) = NonZero::new(target.len()) {
             return Err(Self::Prefix(len));
         }
-        target.try_extend(bytes).map_err(Self::Capacity)
+        target.write_slice(bytes).map_err(Self::Capacity)
     }
 }
 

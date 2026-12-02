@@ -1,26 +1,12 @@
 pub mod common;
 
-use std::convert::Infallible;
-
-use common::response::handoff::Tasks;
+use common::response::handoff::{Destination, Tasks};
 use dope_core::driver::settings;
-use dope_test::{
-    alloc::Tracker,
-    reclaim,
-    scope::{Driver, Error},
-};
-use o3::buffer::{
-    Residency as _, bytes::scope, hold, pool, resident,
-    segments::{self, Source},
-    storage,
-};
+use dope_test::alloc::Tracker;
+use o3::buffer::{Residency as _, pool, resident, segments, storage};
 use sark_http::{
-    owner::handoff,
-    payload::{fixed, response::Body as _},
-    request::{
-        self,
-        body::{Ref, Retained},
-    },
+    payload::{fixed, response::Body},
+    request,
 };
 
 #[global_allocator]
@@ -28,208 +14,206 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn projects_request_owner() {
-    ids(|ids| {
+    dope_test::run(settings::Config::for_profile::<Tasks>(), |(), _, core| {
+        let ids = Tasks::ids(core.driver_ref());
         let id = ids.try_next().expect("request identity");
         let bytes = storage::Shared::try_copy(b"prefixpongtrailer").expect("request fixture");
         let resident = bytes.resident();
         let body = request::Bytes::from_shared(id, bytes);
-        let expected = body.as_slice()[6..].as_ptr();
-        let ((selected, charge), allocs) = Tracker::count(|| {
+        let pointer = body.as_slice()[6..].as_ptr();
+        let ((selected, owner), allocs) = Tracker::count(|| {
             let rejected = body.project(6..64).err().expect("range exceeds request");
             let (body, error) = rejected.into_parts();
             assert_eq!((error.start(), error.end(), error.len()), (6, 64, 17));
             assert_eq!(body.as_slice(), b"prefixpongtrailer");
             assert!(body.id() == id);
-            let body = body.project(6..10).ok().expect("response range fits request");
-            assert_eq!(body.as_slice(), b"pong");
-            assert_eq!(body.as_slice().as_ptr(), expected);
-            assert!(body.id() == id);
-            let selected = body.try_resolve(&handoff::Slot::task(id))
-                .expect("request projection resolves");
-            let charge = match &selected {
-                handoff::Selection::Linked(body) => Some(Retained::Segments(body).charge()),
-                _ => None,
-            }.expect("request projection stays linked");
-            (selected, charge)
+            let body = body
+                .project(6..10)
+                .ok()
+                .expect("response range fits request");
+            <request::Bytes<'_> as Body<'_>>::try_prepare(body)
+                .expect("prepare request projection")
+                .expect("nonempty projection")
         });
         assert_eq!(allocs, 0);
-        assert!(matches!(selected, handoff::Selection::Linked(_)));
-        assert!(charge == hold::Charge::from_owner(4, resident));
+        assert!(selected == id);
+        assert_eq!(owner.as_ref(), b"pong");
+        assert_eq!(owner.as_ref().as_ptr(), pointer);
+        assert_eq!(owner.resident(), resident);
+        assert!(<request::Bytes<'_> as Body<'_>>::store::<
+            false,
+            (),
+            Destination,
+        >(Some((selected, owner)), (), Some(id),));
     });
 }
 
 #[test]
-fn segments_foreign_request() {
-    ids(|ids| {
+fn preserves_foreign_request_identity() {
+    dope_test::run(settings::Config::for_profile::<Tasks>(), |(), _, core| {
+        let ids = Tasks::ids(core.driver_ref());
         let expected = ids.try_next().expect("expected request identity");
         let foreign = ids.try_next().expect("foreign request identity");
-        let body = storage::Shared::try_copy(b"foreign")
-            .expect("the foreign request fixture must allocate");
-        let body = request::Segments::new(foreign, Source::from(resident::Shared::from(body)));
-        let slot = handoff::Slot::task(expected);
-        let selected = body.try_resolve(&slot).expect("the response body must resolve");
-        let body = match selected {
-            handoff::Selection::Segmented(body) => Some(body),
-            _ => None,
-        }.expect("a foreign request remains independent");
-        assert!(slot.linked_segments(&body) == hold::Charge::default());
+        let owner = storage::Shared::try_copy(b"foreign").expect("foreign request fixture");
+        let pointer = owner.as_ref().as_ptr();
+        let body = request::Bytes::from_shared(foreign, owner);
+        let (selected, owner) = <request::Bytes<'_> as Body<'_>>::try_prepare(body)
+            .expect("prepare foreign request")
+            .expect("nonempty request");
+        assert!(selected == foreign && selected != expected);
+        assert_eq!(owner.as_ref(), b"foreign");
+        assert_eq!(owner.as_ref().as_ptr(), pointer);
+        assert!(!<request::Bytes<'_> as Body<'_>>::store::<
+            false,
+            (),
+            Destination,
+        >(Some((selected, owner)), (), Some(expected),));
     });
 }
 
 #[test]
-fn releases_empty_response_at_selection() {
+fn releases_empty_response_at_preparation() {
     let body = Vec::<u8>::with_capacity(1);
     let measurement = Tracker::begin();
-    let selected = body.try_resolve(&handoff::Slot::empty()).expect("select empty body");
+    let prepared = <Vec<u8> as Body<'_>>::try_prepare(body).expect("prepare empty body");
     assert_eq!(measurement.finish().deallocations, 1);
-    let selected: handoff::Selection<'_, Infallible, Infallible> = selected.into();
-    assert!(matches!(selected, handoff::Selection::Empty));
+    assert!(prepared.is_none());
 }
 
 #[test]
 fn releases_unrelated_head() {
-    let pool = pool::Pool::try_new(1, 16).expect("the request head pool must allocate");
-    let mut lease = pool.acquire().expect("the unused pool must provide its lease");
-    let append = lease.try_append(b"request-head").expect("the request head must fit its lease");
-    append.commit();
-    scope::Owner::with(lease.freeze().into_shared(), |head| {
-        let slot = handoff::Slot::empty().with_head(head.view());
-        let selected = fixed::Body::new(b"static")
-            .try_resolve(&slot).expect("the static response must resolve");
-        assert!(pool.acquire().is_none());
-        let body = match selected {
-            handoff::Selection::Fixed(body) => Some(body),
-            _ => None,
-        }.expect("the static body must remain fixed");
-        drop(head);
-        pool.acquire().expect("released head returns its lease");
-        assert_eq!(body.as_slice(), b"static");
-    });
+    let pool = pool::Pool::try_new(1, 16).expect("request head pool");
+    let mut lease = pool.acquire().expect("unused pool lease");
+    lease
+        .try_append(b"request-head")
+        .expect("head fits lease")
+        .commit();
+    let head = lease.freeze().into_shared();
+    let body = <fixed::Body<'_> as Body<'_>>::try_prepare(fixed::Body::new(b"static"))
+        .expect("prepare static response")
+        .expect("nonempty response");
+    assert!(pool.acquire().is_none());
+    drop(head);
+    pool.acquire().expect("released head returns its lease");
+    assert_eq!(body.as_ref(), b"static");
 }
 
 #[test]
 fn defers_request_owner() {
-    let owner = storage::Shared::try_copy(b"request").expect("the request fixture must allocate");
+    let owner = storage::NonEmpty::<storage::Shared>::try_from(storage::NonEmpty::try_new(b"request".as_slice())
+        .expect("nonempty request"))
+        .expect("request fixture");
     let pointer = owner.as_ref().as_ptr();
-    let owner = Source::from(resident::Shared::from(owner));
+    let mut owner: Option<segments::raw::Data<'_>> = Some(segments::raw::Data::from(
+        storage::NonEmpty::<storage::Shared<resident::State<'_>>>::from(owner),
+    ));
     {
-        let view = Ref::from(&owner);
-        let selected = view.try_resolve(&handoff::Slot::new(view))
-            .expect("the response body must resolve");
-        assert!(matches!(selected, handoff::Selection::Body(_)));
+        let prepared = <&mut Option<segments::raw::Data<'_>> as Body<'_>>::try_prepare(&mut owner)
+            .expect("prepare borrowed request");
+        let prepared = prepared.as_ref().expect("nonempty request");
+        assert_eq!(prepared.contiguous(), Some(b"request".as_slice()));
+        assert_eq!(prepared.contiguous().map(<[u8]>::as_ptr), Some(pointer));
     }
-    let body = owner;
-    let bytes = body.contiguous().expect("the original request remains contiguous");
-    assert_eq!(bytes, b"request");
-    assert_eq!(bytes.as_ptr(), pointer);
+    assert_eq!(
+        owner
+            .as_ref()
+            .and_then(segments::raw::Data::contiguous)
+            .map(<[u8]>::as_ptr),
+        Some(pointer),
+    );
 }
 
 #[test]
 fn retains_request_slice() {
-    let owner = storage::Shared::try_copy(b"abcdef").expect("the request fixture must allocate");
-    let owner = Source::from(resident::Shared::from(owner));
-    let source = owner.contiguous().expect("the single request segment must be contiguous");
-    let slice = &source[1..5];
-    let slot = handoff::Slot::new(Ref::from(&owner));
-    let selected = slice.try_resolve(&slot).expect("the response body must resolve");
-    let retained = match selected {
-        handoff::Selection::Linked(retained) => Some(retained),
-        _ => None,
-    }.expect("the request slice must stay linked");
-    let bytes = retained.contiguous().expect("the retained request slice must stay contiguous");
-    assert_eq!(bytes, b"bcde");
-    assert_eq!(bytes.as_ptr(), slice.as_ptr());
+    let owner = storage::NonEmpty::<storage::Shared>::try_from(storage::NonEmpty::try_new(b"abcdef".as_slice())
+        .expect("nonempty request"))
+        .expect("request fixture");
+    let pointer = owner.as_ref()[1..].as_ptr();
+    let mut owner: segments::raw::Data<'_> = segments::raw::Data::from(storage::NonEmpty::<storage::Shared<resident::State<'_>>>::from(owner));
+    let input = segments::raw::View::new(&mut owner, 0)
+        .expect("first segment")
+        .project(1..5)
+        .expect("request range");
+    let part = <_ as Body<'_>>::try_prepare(input)
+        .expect("prepare request range")
+        .expect("nonempty range");
+    let body = segments::raw::Data::from(part);
+    assert_eq!(body.contiguous(), Some(b"bcde".as_slice()));
+    assert_eq!(body.contiguous().map(<[u8]>::as_ptr), Some(pointer));
 }
 
 #[test]
 fn retains_head_offsets() {
-    let owner = storage::Shared::try_copy(b"GET /items HTTP/1.1\r\n\r\n")
-        .expect("the request head fixture must allocate");
+    let owner =
+        storage::Shared::try_copy(b"GET /items HTTP/1.1\r\n\r\n").expect("request head fixture");
     let pointer = owner.as_ref()[4..10].as_ptr();
+    let mut owner = storage::Shared::<resident::State<'_>>::from(owner);
     let (body, allocs) = Tracker::count(|| {
-        scope::Owner::with(owner, |head| {
-            let slot = handoff::Slot::empty().with_head(head.view());
-            let selected = head.as_ref()[4..10].try_resolve(&slot)
-                .expect("the selected head must resolve without a copy");
-            let range = match selected {
-                handoff::Selection::Head(range) => Some(range),
-                _ => None,
-            }.expect("the response selects the original header");
-            head.project(range)
-        })
+        let input = o3::buffer::raw::Input::from(&mut owner)
+            .project(0, 4..10)
+            .expect("head range");
+        <_ as Body<'_>>::try_prepare(input)
+            .expect("prepare head range")
+            .expect("nonempty head")
     });
     assert_eq!(allocs, 0);
+    drop(owner);
     assert_eq!(body.as_ref(), b"/items");
     assert_eq!(body.as_ref().as_ptr(), pointer);
 }
 
 #[test]
 fn copies_foreign_borrow() {
-    let request = Source::<'static>::EMPTY;
     let foreign = Vec::from(&b"foreign"[..]);
-    let source = foreign.as_ptr();
-    let slot = handoff::Slot::new(Ref::from(&request));
-    let selected = foreign.as_slice().try_resolve(&slot).expect("the response body must resolve");
-    let body = match selected {
-        handoff::Selection::Copied(body) => Some(body),
-        _ => None,
-    }.expect("the foreign borrow must become an owned copy");
+    let pointer = foreign.as_ptr();
+    let body = <&[u8] as Body<'_>>::try_prepare(foreign.as_slice())
+        .expect("prepare foreign borrow")
+        .expect("nonempty borrow");
     assert_eq!(body.as_ref(), b"foreign");
-    assert_ne!(body.as_ref().as_ptr(), source);
+    assert_ne!(body.as_ref().as_ptr(), pointer);
 }
 
 #[test]
 fn keeps_response_segments() {
-    let first = storage::Shared::try_copy(b"abc").expect("first response segment");
-    let second = storage::Shared::try_copy(b"def").expect("second response segment");
+    let first = storage::NonEmpty::<storage::Shared>::try_from(storage::NonEmpty::try_new(b"abc".as_slice())
+        .expect("nonempty first response segment"))
+        .expect("first response segment");
+    let second = storage::NonEmpty::<storage::Shared>::try_from(storage::NonEmpty::try_new(b"def".as_slice())
+        .expect("nonempty second response segment"))
+        .expect("second response segment");
     let pointers = [first.as_ref().as_ptr(), second.as_ref().as_ptr()];
-    let mut response = Source::from(resident::Shared::from(first));
-    assert!(response.try_append(Source::from(resident::Shared::from(second))).is_ok(),
-        "response segment assembly must succeed");
-    let request = Source::<'static>::EMPTY;
-    let slot = handoff::Slot::new(Ref::from(&request));
-    let selected = response.try_resolve(&slot).expect("the response body must resolve");
-    let retained = match selected {
-        handoff::Selection::Segmented(retained) => Some(retained),
-        _ => None,
-    }.expect("the segmented response must retain its segments");
-    assert!(retained.count() == segments::Count::TWO);
-    assert!(retained.segments().map(|part| part.as_ptr()).eq(pointers));
+    let mut response: Option<segments::raw::Data<'_>> = Some(segments::raw::Data::from(storage::NonEmpty::<storage::Shared<resident::State<'_>>>::from(first)));
+    segments::raw::Data::try_extend(&mut response, segments::raw::Data::from(storage::NonEmpty::<storage::Shared<resident::State<'_>>>::from(
+            second,
+        )))
+        .expect("response segment assembly");
+    let body = <segments::raw::Data<'_> as Body<'_>>::try_prepare(response.expect("nonempty response")).expect("prepare response segments");
+    assert_eq!(body.count().get(), 2);
+    assert!((&body).into_iter().map(|part| part.as_ptr()).eq(pointers));
 }
 
 #[test]
 fn keeps_request_segments() {
-    let first = storage::Shared::try_copy(b"abc").expect("first request segment");
-    let second = storage::Shared::try_copy(b"def").expect("second request segment");
+    let first = storage::NonEmpty::<storage::Shared>::try_from(storage::NonEmpty::try_new(b"abc".as_slice())
+        .expect("nonempty first request segment"))
+        .expect("first request segment");
+    let second = storage::NonEmpty::<storage::Shared>::try_from(storage::NonEmpty::try_new(b"def".as_slice())
+        .expect("nonempty second request segment"))
+        .expect("second request segment");
     let pointers = [first.as_ref().as_ptr(), second.as_ref().as_ptr()];
-    let mut request = Source::from(resident::Shared::from(first));
-    assert!(request.try_append(Source::from(resident::Shared::from(second))).is_ok(),
-        "request segment assembly must succeed");
+    let mut request: Option<segments::raw::Data<'_>> = Some(segments::raw::Data::from(storage::NonEmpty::<storage::Shared<resident::State<'_>>>::from(first)));
+    segments::raw::Data::try_extend(&mut request, segments::raw::Data::from(storage::NonEmpty::<storage::Shared<resident::State<'_>>>::from(
+            second,
+        )))
+        .expect("request segment assembly");
     {
-        let view = Ref::from(&request);
-        let slot = handoff::Slot::new(view);
-        let selected = view.try_resolve(&slot).expect("the response body must resolve");
-        assert!(matches!(selected, handoff::Selection::Body(_)));
+        let prepared = <&mut Option<segments::raw::Data<'_>> as Body<'_>>::try_prepare(&mut request)
+            .expect("prepare borrowed request");
+        let prepared = prepared.as_ref().expect("nonempty request");
+        assert_eq!(prepared.count().get(), 2);
+        assert!(prepared.into_iter().map(|part| part.as_ptr()).eq(pointers));
     }
-    let retained = request;
-    assert!(retained.count() == segments::Count::TWO);
-    assert!(retained.segments().map(|part| part.as_ptr()).eq(pointers));
-}
-
-fn ids(run: impl for<'d> FnOnce(request::Seq<'d>)) {
-    let mut reports = reclaim::Events(Vec::new());
-    Driver::new(settings::Config::for_profile::<Tasks>()).with_driver(
-        |driver| Tasks::with_ids(driver, run),
-        &mut reports,
-        |result| {
-            result
-                .as_ref()
-                .map_err(Error::cause)
-                .expect("identity scope lifetime");
-        },
-    );
-    assert!(
-        reports.0.is_empty(),
-        "identity-only scope returned I/O: {:?}", reports.0
-    );
+    let request = request.as_ref().expect("request owner remains");
+    assert_eq!(request.count().get(), 2);
+    assert!(request.into_iter().map(|part| part.as_ptr()).eq(pointers));
 }

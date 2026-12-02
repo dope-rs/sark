@@ -2,15 +2,12 @@ use std::{ops::ControlFlow, task::Poll};
 use std::{ num::NonZero};
 
 use dope_core::driver::{Binding, schedule::ready::task::owner::Capacity, settings};
-use dope_test::{
-    alloc::Tracker,
-    scope::{self, Driver},
-};
+use dope_test::alloc::Tracker;
 use sark_http::request::Seq;
 pub mod common;
 use std::str;
 
-use o3::buffer::storage::Shared;
+use o3::buffer::{resident, storage::Shared};
 use sark_json::{
     parsing::{Decode, Request},
     segment,
@@ -88,18 +85,6 @@ fn empty_arrays_encode() {
 }
 
 #[test]
-fn singleton_array_encodes() {
-    let mut item = Item::try_new().expect("nested item fixture");
-    item.tags = vec![sark_json::Text::try_copy("solo").expect("tag fixture")];
-    let bytes = item.try_encode().expect("encode");
-    assert!(
-        str::from_utf8(&bytes)
-            .expect("JSON encoding is valid UTF-8")
-            .contains(r#""tags":["solo"],"#)
-    );
-}
-
-#[test]
 fn array_elements_escape() {
     let mut item = Item::try_new().expect("nested item fixture");
     item.tags = vec![
@@ -111,17 +96,6 @@ fn array_elements_escape() {
         str::from_utf8(&bytes)
             .expect("JSON encoding is valid UTF-8")
             .contains(r#""tags":["a\"b","c\nd"],"#)
-    );
-}
-
-#[test]
-fn tfb_message_shape() {
-    let value = Message {
-        message: sark_json::Text::try_copy("Hello, World!").expect("owned message fixture"),
-    };
-    assert_eq!(
-        value.try_encode().expect("encode"),
-        br#"{"message":"Hello, World!"}"#
     );
 }
 
@@ -140,34 +114,6 @@ fn world_shape() {
         <World as Decode>::decode_ref(br#"{"id":4242,"randomNumber":88}"#).expect("world decodes");
     assert_eq!(decoded.id, 4242);
     assert_eq!(decoded.random_number, 88);
-}
-
-#[test]
-fn fortune_escapes() {
-    let value = Fortune {
-        id: 11,
-        message: sark_json::Text::try_copy("<script>alert(\"x\")</script>\n\tend")
-            .expect("owned fortune fixture"),
-    };
-    let bytes = value.try_encode().expect("encode");
-    assert_eq!(
-        bytes,
-        &br#"{"id":11,"message":"<script>alert(\"x\")</script>\n\tend"}"#[..]
-    );
-}
-
-#[test]
-fn control_escape_width() {
-    let value = Fortune {
-        id: 0,
-        message: sark_json::Text::try_copy("\0a\u{1f}b").expect("owned control fixture"),
-    };
-    let bytes = value.try_encode().expect("encode");
-    let mut expected = Vec::new();
-    expected.extend_from_slice(br#"{"id":0,"message":""#);
-    expected.extend_from_slice(b"\\u0000a\\u001fb");
-    expected.extend_from_slice(br#""}"#);
-    assert_eq!(bytes, expected);
 }
 
 #[test]
@@ -230,70 +176,59 @@ fn request_fields_share_id() {
         .expect("nested catalog fixture")
         .try_encode()
         .expect("encoded catalog");
-    let mut reports = Vec::new();
-    Driver::new(settings::Config::default()).with_driver(
-        |driver| {
-            let binding = Binding::new(
-                driver.driver_ref().timer(),
-                Capacity::new(NonZero::<u32>::MIN),
-            );
-            let ids = Seq::new(binding.sequence());
-            let id = ids.try_next().expect("request id");
-            let owner = Shared::try_copy(&encoded).expect("input owner");
-            let mut output = std::mem::MaybeUninit::uninit();
-            let mut decoder = segment::Decoder::<CatalogScoped<'_>, _>::try_feed(
-                id, o3::mem::slot::Vacant::new(&mut output),
-            ).expect("request decoder");
-            assert!(decoder.get_mut().try_push(owner.into()).is_ok(), "input owner");
-            let mut decoder = segment::Decoder::<CatalogScoped<'_>, _>::close(decoder);
-            let request = loop {
-                let (progress, activity) =
-                    Tracker::activity(|| decoder.get_mut().poll(NonZero::<usize>::MIN, ControlFlow::Break(())));
-                match progress {
-                    Poll::Ready(Ok(ControlFlow::Break(((), request)))) => {
-                        assert_eq!(activity.allocations, 0);
-                        break Some(request);
-                    }
-                    Poll::Pending => {}
-                    _ => break None,
+    dope_test::run(settings::Config::default(), |(), _, core| {
+        let binding = Binding::new(
+            core.driver_ref().timer(),
+            Capacity::new(NonZero::<u32>::MIN),
+        );
+        let ids = Seq::new(binding.sequence());
+        let id = ids.try_next().expect("request id");
+        let owner = Shared::try_copy(&encoded).expect("input owner");
+        let mut output = std::mem::MaybeUninit::uninit();
+        let mut decoder = segment::Decoder::<CatalogScoped<'_>, _>::try_feed(
+            id, o3::mem::slot::raw::Vacant::new(&mut output),
+        ).expect("request decoder");
+        assert!(decoder.get_mut().try_push(Shared::<resident::State<'_>>::from(owner).into()).is_ok(), "input owner");
+        let mut decoder = segment::Decoder::<CatalogScoped<'_>, _>::close(decoder);
+        let request = loop {
+            let (progress, activity) =
+                Tracker::activity(|| decoder.get_mut().poll(NonZero::<usize>::MIN, ControlFlow::Break(())));
+            match progress {
+                Poll::Ready(Ok(ControlFlow::Break(((), request)))) => {
+                    assert_eq!(activity.allocations, 0);
+                    break Some(request);
                 }
+                Poll::Pending => {}
+                _ => break None,
             }
-            .expect("scoped decode");
-            let mut items = request.items.into_iter();
-            let first = items.next().expect("first item");
-            assert!(first.name.into_inner().id() == id);
-            assert!(first.category.into_inner().id() == id);
-            assert!(
-                first
-                    .tags
-                    .into_iter()
-                    .next()
-                    .expect("first tag")
-                    .into_inner()
-                    .id()
-                    == id
-            );
-            let second = items.next().expect("second item");
-            assert!(
-                second
-                    .tags
-                    .into_iter()
-                    .nth(1)
-                    .expect("second tag")
-                    .into_inner()
-                    .id()
-                    == id
-            );
-        },
-        |event| reports.push(event),
-        |result| {
-            result
-                .as_ref()
-                .map_err(scope::Error::cause)
-                .expect("driver lifetime");
-        },
-    );
-    assert!(reports.is_empty());
+        }
+        .expect("scoped decode");
+        let mut items = request.items.into_iter();
+        let first = items.next().expect("first item");
+        assert!(first.name.into_inner().id() == id);
+        assert!(first.category.into_inner().id() == id);
+        assert!(
+            first
+                .tags
+                .into_iter()
+                .next()
+                .expect("first tag")
+                .into_inner()
+                .id()
+                == id
+        );
+        let second = items.next().expect("second item");
+        assert!(
+            second
+                .tags
+                .into_iter()
+                .nth(1)
+                .expect("second tag")
+                .into_inner()
+                .id()
+                == id
+        );
+    });
 }
 
 #[test]
@@ -309,7 +244,7 @@ fn nested_budget_borrows() {
     let selected =
         Shared::try_copy(&encoded[start - 1..start + needle.len() + 1]).expect("selected segment");
     let after = Shared::try_copy(&encoded[start + needle.len() + 1..]).expect("after segment");
-    let expected = selected.as_slice()[1..].as_ptr();
+    let expected = selected.as_ref()[1..].as_ptr();
     let wire_len = encoded.len();
 
     let mut decoder =

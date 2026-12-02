@@ -90,13 +90,8 @@ pub struct Fields {
 pub enum Error {
     Reserve(alloc::Error),
     Write(consume::Error),
-    ComponentTooLarge {
-        len: usize,
-    },
-    ValueLengthMismatch {
-        expected: usize,
-        actual: usize,
-    },
+    ComponentTooLarge { len: usize },
+    ValueLengthMismatch { expected: usize, actual: usize },
 }
 
 fn packed_len(len: usize) -> Result<u32, usize> {
@@ -158,7 +153,10 @@ impl Fields {
         stage
             .write_slices([&Prefix::new(nwire, vwire, indexing).to_bytes(), name])
             .map_err(Error::Write)?;
-        Ok(ValueWriter { stage, expected: vlen })
+        Ok(ValueWriter {
+            stage,
+            expected: vlen,
+        })
     }
 
     pub fn iter(&self) -> Iter<'_> {
@@ -208,6 +206,10 @@ impl ValueWriter<'_> {
 
 impl write::Sink for ValueWriter<'_> {
     type Error = consume::Error;
+
+    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.stage.write_slice(bytes)
+    }
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
         self.stage.write_slices(slices)

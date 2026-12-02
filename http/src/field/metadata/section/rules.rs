@@ -17,18 +17,6 @@ use crate::field::{
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
-#[derive(Debug)]
-pub enum Kind {
-    Request,
-    Response,
-    RequestTrailers,
-    ResponseTrailers,
-    PushPromise,
-}
-
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
 pub enum Retention {
     Retain,
     Discard,
@@ -168,7 +156,7 @@ impl<'a, P: ?Sized> Commit<'a, P> {
 
 pub trait Policy: section::Policy {
     #[doc(hidden)]
-    type State: decode::Sink<Self> + complete::Sink<Self>;
+    type State<C: block::Initial>: decode::Sink<Self, C> + complete::Sink<Self, C>;
 }
 
 /// Applies value validity carried by a decoded or indexed field.
@@ -186,7 +174,7 @@ pub trait Plan: section::Policy<Block = storage::Fields> + Default {
 }
 
 impl<P: Plan> Policy for P {
-    type State = state::Decoder<P>;
+    type State<C: block::Initial> = state::Decoder<P, C>;
 }
 
 #[derive(Clone, Copy, Default)]
@@ -204,7 +192,7 @@ impl<const PREFIX: usize> section::Policy for RetainRaw<PREFIX> {
 }
 
 impl<const PREFIX: usize> Policy for RetainRaw<PREFIX> {
-    type State = fixed::Raw;
+    type State<C: block::Initial> = fixed::Raw<C>;
 }
 
 #[derive(Clone, Copy, Default)]
@@ -222,7 +210,7 @@ impl section::Policy for Discard {
 }
 
 impl Policy for Discard {
-    type State = fixed::Discard;
+    type State<C: block::Initial> = fixed::Discard<C>;
 }
 
 const _: () = {

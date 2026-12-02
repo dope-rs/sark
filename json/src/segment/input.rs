@@ -1,7 +1,7 @@
 use std::{mem, num::NonZero, ops, task::Poll};
 
 use o3::{
-    alloc::{self, BoxUninitExt as _, VecExt as _},
+    alloc::{self, BoxSliceExt as _, VecExt as _},
     buffer::{resident, segments, storage},
     mem::{Rejected, raw},
 };
@@ -23,9 +23,9 @@ struct Part<'d> {
 }
 
 enum Kind<'d> {
-    Plain(resident::Shared<'d>),
+    Plain(storage::Shared<resident::State<'d>>),
     Ranges {
-        owner: Option<raw::Owner<segments::source::Header<'d>>>,
+        owner: Option<raw::Owner<segments::ranges::raw::Header<'d>>>,
         extra: ops::Range<u32>,
         first_start: u32,
         first_live: Option<NonZero<u32>>,
@@ -71,9 +71,9 @@ pub(super) struct Entry<'a, 'd> {
 }
 
 enum Release<'a, 'd> {
-    Plain(&'a mut resident::Shared<'d>),
+    Plain(&'a mut storage::Shared<resident::State<'d>>),
     Ranges {
-        owner: &'a mut Option<raw::Owner<segments::source::Header<'d>>>,
+        owner: &'a mut Option<raw::Owner<segments::ranges::raw::Header<'d>>>,
         remaining: &'a mut usize,
         live: &'a mut Option<NonZero<u32>>,
     },
@@ -102,7 +102,7 @@ impl Entry<'_, '_> {
 }
 
 fn retire(
-    owner: &mut Option<raw::Owner<segments::source::Header<'_>>>,
+    owner: &mut Option<raw::Owner<segments::ranges::raw::Header<'_>>>,
     remaining: &mut usize,
     live: &mut Option<NonZero<u32>>,
 ) -> usize {
@@ -141,7 +141,7 @@ impl<'d> Part<'d> {
         &'a self,
         rows: &'a [Row],
         row: u32,
-    ) -> Option<(&'a resident::Shared<'d>, ops::Range<usize>)> {
+    ) -> Option<(&'a storage::Shared<resident::State<'d>>, ops::Range<usize>)> {
         Some(match &self.kind {
             Kind::Plain(owner) => (owner, 0..owner.len()),
             Kind::Ranges {
@@ -240,7 +240,7 @@ impl<'d> Split<'d> {
             let output_end = self.output.len + len;
             match &part.kind {
                 Kind::Plain(_) => {
-                    let owner = owner
+                    let owner = o3::buffer::View::new(owner)
                         .get(physical)
                         .ok_or(Error::Invalid)?
                         .try_retain()
@@ -383,7 +383,7 @@ impl<'d> Input<'d> {
     where
         I: IntoIterator<Item = O>,
         I::IntoIter: ExactSizeIterator,
-        resident::Shared<'d>: From<O>,
+        storage::Shared<resident::State<'d>>: From<O>,
     {
         let owners = owners.into_iter();
         let mut input = Self {
@@ -391,7 +391,7 @@ impl<'d> Input<'d> {
             ..Self::empty()
         };
         for owner in owners {
-            let owner = resident::Shared::from(owner);
+            let owner = storage::Shared::<resident::State<'_>>::from(owner);
             if owner.is_empty() {
                 continue;
             }
@@ -406,7 +406,7 @@ impl<'d> Input<'d> {
                 current: input.len,
                 add,
             })?;
-            alloc::try_vacant(&mut input.parts)
+            alloc::VecExt::try_vacant(&mut input.parts)
                 .map_err(Error::Allocation)?
                 .insert(Part {
                     kind: Kind::Plain(owner),
@@ -417,46 +417,141 @@ impl<'d> Input<'d> {
         Ok(input)
     }
 
-    pub(super) fn try_new(source: segments::Source<'d>) -> Result<Self, alloc::Error> {
-        let parts = source.part_count().into_raw() as usize;
-        let extra = source.count().into_raw() as usize - parts;
+    pub(super) fn try_new<I: Copy, R: Copy>(
+        source: segments::raw::Data<'d, I, R>,
+    ) -> Result<Self, alloc::Error> {
+        let parts = source.part_count().get() as usize;
+        let extra = source.count().get() as usize - parts;
         let mut input = Self {
             parts: Vec::try_new(parts)?,
             extra: Vec::try_new(extra)?,
             ..Self::empty()
         };
-        input.extend(source);
+        input.extend(Some(source));
         Ok(input)
     }
 
-    pub(super) fn push(
+    pub(super) fn push<I: Copy, R: Copy>(
         &mut self,
-        source: segments::Source<'d>,
-    ) -> Result<(), Rejected<segments::Source<'d>, PushError>> {
-        if source.is_empty() {
+        source: Option<segments::raw::Data<'d, I, R>>,
+    ) -> Result<(), Rejected<Option<segments::raw::Data<'d, I, R>>, PushError>> {
+        let Some(source) = source else {
             return Ok(());
+        };
+        if let Err(error) = self.check_length(source.len().get()) {
+            return Err(Rejected::new(Some(source), error));
         }
-        let add = source.len();
-        if self.len.checked_add(add).is_none() {
-            return Err(Rejected::new(
-                source,
-                PushError::Length { len: self.len, add },
-            ));
+        let added = segments::Count::new(source.count().get());
+        if let Err(error) = self.check_count(added) {
+            return Err(Rejected::new(Some(source), error));
         }
-        let count = (self.parts.len() + self.extra.len()) as u32;
-        if count.checked_add(source.count().into_raw()).is_none() {
-            let error = PushError::Segments {
-                current: segments::Count::new(count),
-                add: source.count(),
-            };
-            return Err(Rejected::new(source, error));
+        let parts = source.part_count().get() as usize;
+        if let Err(error) = self.reserve(parts, added.into_raw() as usize - parts) {
+            return Err(Rejected::new(Some(source), PushError::Allocation(error)));
         }
-        let parts = source.part_count().into_raw() as usize;
-        let extra = source.count().into_raw() as usize - parts;
-        if let Err(error) = self.reserve(parts, extra) {
-            return Err(Rejected::new(source, PushError::Allocation(error)));
+        self.extend(Some(source));
+        Ok(())
+    }
+
+    pub(super) fn push_page<'a, N: o3::buffer::raw::Length>(
+        &mut self,
+        input: o3::buffer::raw::Input<
+            (
+                Option<segments::raw::Data<'d>>,
+                o3::base::Either<
+                    o3::buffer::storage::NonEmpty<storage::Shared<resident::State<'d>>>,
+                    o3::buffer::raw::Input<
+                        o3::mem::raw::Owner<segments::ranges::raw::Header<'d>>,
+                        &'a [(N, N)],
+                    >,
+                >,
+            ),
+            (NonZero<usize>, NonZero<u32>, NonZero<u32>),
+        >,
+    ) -> Result<
+        (),
+        Rejected<
+            o3::buffer::raw::Input<
+                (
+                    Option<segments::raw::Data<'d>>,
+                    o3::base::Either<
+                        o3::buffer::storage::NonEmpty<storage::Shared<resident::State<'d>>>,
+                        o3::buffer::raw::Input<
+                            o3::mem::raw::Owner<segments::ranges::raw::Header<'d>>,
+                            &'a [(N, N)],
+                        >,
+                    >,
+                ),
+                (NonZero<usize>, NonZero<u32>, NonZero<u32>),
+            >,
+            PushError,
+        >,
+    > {
+        let end = match self.check_length(input.as_parts().1.0.get()) {
+            Ok(end) => end,
+            Err(error) => return Err(Rejected::new(input, error)),
+        };
+        let added = segments::Count::new(input.as_parts().1.1.get());
+        if let Err(error) = self.check_count(added) {
+            return Err(Rejected::new(input, error));
         }
+        let parts = input.as_parts().1.2.get() as usize;
+        if let Err(error) = self.reserve(parts, added.into_raw() as usize - parts) {
+            return Err(Rejected::new(input, PushError::Allocation(error)));
+        }
+        let ((source, last), _) = input.into_parts();
         self.extend(source);
+        let kind = match last {
+            o3::base::Either::Left(owner) => Kind::Plain(owner.into_storage()),
+            o3::base::Either::Right(input) => {
+                let (owner, ranges) = input.into_parts();
+                // SAFETY: the same batch issuer admitted at least two unchanged ranges.
+                let &(first_start, first_end) = unsafe { &*ranges.as_ptr() };
+                let first_start = first_start.into_usize() as u32;
+                let first_end = first_end.into_usize() as u32;
+                let extra = self.extra.len() as u32;
+                let mut offset = self.len + (first_end - first_start) as usize;
+                for &(start, finish) in ranges.iter().skip(1) {
+                    let start = start.into_usize() as u32;
+                    let finish = finish.into_usize() as u32;
+                    let row = Row {
+                        physical_start: start,
+                        live: NonZero::new(finish - start),
+                        start: offset,
+                    };
+                    offset += (finish - start) as usize;
+                    // SAFETY: one joint admission reserved every final logical row.
+                    (unsafe { alloc::raw::Vacant::new(&mut self.extra) }).insert(row);
+                }
+                Kind::Ranges {
+                    owner: Some(owner),
+                    extra: extra..self.extra.len() as u32,
+                    first_start,
+                    first_live: NonZero::new(first_end - first_start),
+                    remaining: end - self.len,
+                }
+            }
+        };
+        // SAFETY: the same joint admission reserved this final physical group.
+        (unsafe { alloc::raw::Vacant::new(&mut self.parts) }).insert(Part { kind, end });
+        self.len = end;
+        Ok(())
+    }
+
+    fn check_length(&self, add: usize) -> Result<usize, PushError> {
+        self.len
+            .checked_add(add)
+            .ok_or(PushError::Length { len: self.len, add })
+    }
+
+    fn check_count(&self, added: segments::Count) -> Result<(), PushError> {
+        let count = (self.parts.len() + self.extra.len()) as u32;
+        count
+            .checked_add(added.into_raw())
+            .ok_or(PushError::Segments {
+                current: segments::Count::new(count),
+                add: added,
+            })?;
         Ok(())
     }
 
@@ -477,16 +572,16 @@ impl<'d> Input<'d> {
         Ok(())
     }
 
-    fn extend(&mut self, mut source: segments::Source<'d>) {
-        while let Some(part) = source.pop_part::<false>() {
+    fn extend<I: Copy, R: Copy>(&mut self, mut source: Option<segments::raw::Data<'d, I, R>>) {
+        while let Some(part) = segments::raw::Part::next(&mut source) {
             let kind = match part {
-                segments::source::Part::Contiguous(owner) => {
+                segments::raw::Part::Contiguous(owner) => {
                     let owner = owner.into_storage();
                     self.len += owner.len();
                     Kind::Plain(owner)
                 }
-                segments::source::Part::Ranges(owner) => {
-                    let origin = owner.source().as_slice().as_ptr() as usize;
+                segments::raw::Part::Ranges(owner, _) => {
+                    let origin = owner.source().as_ref().as_ptr() as usize;
                     let (first, rest) = owner.split_first();
                     let first_start = (first.as_ptr() as usize - origin) as u32;
                     let first_live = NonZero::new(first.len() as u32);
@@ -500,7 +595,7 @@ impl<'d> Input<'d> {
                             start: self.len,
                         };
                         self.len += bytes.len();
-                        // SAFETY: both vectors were reserved for this complete Source.
+                        // SAFETY: both vectors were reserved for this complete input.
                         (unsafe { alloc::raw::Vacant::new(&mut self.extra) }).insert(row);
                     }
                     Kind::Ranges {
@@ -570,7 +665,7 @@ impl<'d> Input<'d> {
         }
     }
 
-    fn view(&self, position: Position) -> Option<(&resident::Shared<'d>, ops::Range<usize>)> {
+    fn view(&self, position: Position) -> Option<(&storage::Shared<resident::State<'d>>, ops::Range<usize>)> {
         let part = self.parts.get(position.group as usize)?;
         part.view(&self.extra, position.row)
     }
@@ -579,7 +674,7 @@ impl<'d> Input<'d> {
         let part = self.parts.get(position.group as usize)?;
         let (owner, range) = part.view(&self.extra, position.row)?;
         Some((
-            owner.as_slice().get(range)?.get(local..)?,
+            owner.as_ref().get(range)?.get(local..)?,
             part.group_end(position.row),
         ))
     }
@@ -643,7 +738,7 @@ impl<'d> Input<'d> {
         if range.len() > physical.len() - local {
             return Ok(None);
         }
-        owner
+        o3::buffer::View::new(owner)
             .get(physical.start + local..physical.start + local + range.len())
             .ok_or(Error::Invalid)?
             .try_own()
@@ -658,7 +753,7 @@ impl<'d> Input<'d> {
         let (mut position, mut local) = self.locate(range.start).ok_or(Error::Invalid)?;
         let (owner, physical) = self.view(position).ok_or(Error::Invalid)?;
         if len.get() <= physical.len() - local {
-            let view = owner
+            let view = o3::buffer::View::new(owner)
                 .get(physical.start + local..physical.start + local + len.get())
                 .ok_or(Error::Invalid)?;
             return match view.try_own().map_err(Error::Retain)? {

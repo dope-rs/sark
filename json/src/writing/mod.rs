@@ -13,11 +13,9 @@ use sark_http::{
     field::{Value, literal},
     h1::codec::numbers,
     payload::response::{
-        Encode, bounded, dispatch,
-        encoded::Plan,
-        exact,
+        Encode, bounded, dispatch, exact,
         headers::{Entry, Name},
-        status::Code,
+        status::{self, Code},
     },
 };
 
@@ -294,13 +292,24 @@ impl TryEncode for usize {
 pub struct Body<T>(T);
 
 /// A checked JSON response retaining only its bound and original encoder owner.
-#[repr(transparent)]
-pub struct Response<T>(Plan<Body<T>, false>);
+pub struct Response<T> {
+    body: Body<T>,
+    limit: usize,
+}
 
 static HEAD: [Entry<'static>; 1] = [Entry::new(
     literal!(Name::try_bytes(b"content-type")),
     literal!(Value::try_bytes(b"application/json")),
 )];
+
+impl<T> status::Source for Response<T> {
+    type Value = ();
+
+    #[inline]
+    fn code((): ()) -> Code {
+        Code::OK
+    }
+}
 
 impl<T> Body<T> {
     pub fn new(value: T) -> Self {
@@ -312,22 +321,27 @@ impl<T: TryEncode + TryMaxSize> Body<T> {
     /// Prepares an OK JSON response, checking its upper bound once before emission.
     /// The static JSON header imposes no lifetime requirement on the body.
     pub fn try_response(self) -> Result<Response<T>, Rejected<Self, T::Error>> {
-        Ok(Response(Plan::try_bounded(self)?))
+        match self.0.try_max_size() {
+            Ok(limit) => Ok(Response { body: self, limit }),
+            Err(error) => Err(Rejected::new(self, error)),
+        }
     }
 }
 
-impl<'req, 'd, D, T: TryEncode + TryMaxSize> dispatch::Response<'req, 'd, D> for Response<T> {
+impl<'req, 'd, Ranges: Copy + 'd, D, T: TryEncode> dispatch::Response<'req, 'd, D, Ranges>
+    for Response<T>
+{
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
     type Bound = o3::buffer::resident::bound::Unbounded;
 
     const BODY: sark_http::payload::Kind = sark_http::payload::Kind::Inline;
 
-    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+    fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
         self,
         writer: W,
     ) -> W::Done {
-        writer.encoded::<false>(Code::OK, &HEAD, self.0)
+        writer.encoded::<false, Self>((), &HEAD, self)
     }
 }
 
@@ -346,10 +360,17 @@ impl<T: TryEncode> Encode for Body<T> {
     }
 }
 
-impl<T: TryEncode + TryMaxSize> bounded::TryBody for Body<T> {
-    type Error = T::Error;
+impl<T: TryEncode> bounded::Body for Response<T> {
+    fn max_len(&self) -> usize {
+        self.limit
+    }
+}
 
-    fn try_max_len(&self) -> Result<usize, Self::Error> {
-        self.0.try_max_size()
+impl<T: TryEncode> Encode for Response<T> {
+    fn encode<W>(self, out: &mut W) -> Result<(), consume::Error>
+    where
+        W: write::Sink<Error = consume::Error>,
+    {
+        self.body.encode(out)
     }
 }

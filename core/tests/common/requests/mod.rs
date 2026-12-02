@@ -1,22 +1,14 @@
 use std::{convert::Infallible, ops::Range};
 
-use dope_test::scope;
-use o3::{
-    buffer::{resident, segments::Source, storage::{self, range}},
-    mem::{self, rc},
-};
 use sark_core::{
-    body::{
-        self, Body, Discarded,
-        admit::{self, Length, Retention},
-    },
-    request::{self, BindError, Head, Retained, View, frame::proof},
+    body::admit::{self, Length, Retention},
+    request::{self, BindError, Head, frame::proof},
     route,
     route::field::query,
 };
 use sark_http::{
     method::Method,
-    request::{Error, Form, Id, Layout, Seq, Target, span},
+    request::{Error, Form, Layout, Target, span},
 };
 
 pub const WIRE: &[u8] = b"POST /items HTTP/1.1\r\n\r\nbody";
@@ -42,51 +34,10 @@ pub const FIELDS: &[[(&[u8], Range<usize>); 2]] = &[
     [(b"bare", 31..35), (b"", 35..35)],
 ];
 
-pub fn ids<R>(
-    run: impl for<'d> FnOnce(Seq<'d>),
-    policy: impl FnMut(dope_core::io::Reclaimed),
-    finish: impl for<'owner> FnOnce(Result<(), scope::Error<'owner, ()>>) -> R,
-) -> R {
-    use std::num::NonZero;
-
-    use dope_core::driver::{self, schedule::ready::task::owner, settings};
-    use scope::Driver;
-
-    Driver::new(settings::Config::default()).with_driver(
-        |driver| {
-            let owners = owner::Capacity::new(NonZero::<u32>::MIN);
-            let binding = driver::Binding::new(driver.driver_ref().timer(), owners);
-            run(Seq::new(binding.sequence()))
-        },
-        policy,
-        finish,
-    )
-}
-
-pub fn try_layout<'d>() -> Result<Layout, Build<'d>> {
+pub fn try_layout() -> Result<Layout, Build> {
     let span = span::Span::checked(5, 6).map_err(Build::Span)?;
     let target = Target::from_span(Form::Path, span).map_err(Build::Target)?;
     Ok(Layout::new(target, None, Some(span)))
-}
-
-pub fn try_retain<'d>(id: Id<'d>, request: storage::Shared) -> Result<Retained<'d>, Build<'d>> {
-    let body = request
-        .try_clone()
-        .map_err(Build::Retain)?
-        .project(HEAD_LEN..WIRE.len())
-        .map_err(Build::Range)?;
-    let head = request.project(0..HEAD_LEN).map_err(Build::Range)?;
-    let head = Head::bind(head, try_layout()?).map_err(Build::Head)?;
-    let track = Retention::Retained
-        .plan(4)
-        .try_admit(4, 4)
-        .map_err(Build::Admission)?;
-    let body = Body::try_new(track, Source::from(resident::Shared::from(body))).map_err(Build::Body)?;
-    Ok(Retained::from_head(id, head, body))
-}
-
-pub fn shorten<'short>(request: View<'static, 'static>, _: &'short ()) -> View<'short, 'static> {
-    request
 }
 
 pub struct Schema;
@@ -121,24 +72,24 @@ impl sark_http::request::Fields for Schema {
 impl route::Schema for Schema {
     type Query = query::Discard;
     type RawParams = ();
-    type Body = Discarded;
+    type Body = ();
     type Frame = proof::Maybe;
     type Head = request::raw::Wire;
+    type View<'req, 'd, O: sark_http::request::Source + 'req, B>
+        = ()
+    where
+        'd: 'req;
 }
 
 #[derive(Debug)]
-pub enum Build<'d> {
+pub enum Build {
     Span(span::Error),
     Target(Error),
     Head(BindError),
-    Retain(rc::Error),
-    Range(mem::Rejected<storage::Shared, range::Error>),
-    Admission(body::Error),
-    Body(mem::Rejected<(admit::Track<admit::Finished>, Source<'d>), body::Error>),
 }
 
 impl Schema {
-    pub fn try_parse(bytes: &[u8]) -> Result<request::raw::Parsed<Head<&[u8]>, Self>, Build<'_>> {
+    pub fn try_parse(bytes: &[u8]) -> Result<request::raw::Parsed<Head<&[u8]>, Self>, Build> {
         let span = span::Span::checked(0, bytes.len()).map_err(Build::Span)?;
         let target = Target::from_span(Form::Path, span).map_err(Build::Target)?;
         let head = Head::bind(bytes, Layout::new(target, None, Some(span))).map_err(Build::Head)?;

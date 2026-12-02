@@ -1,7 +1,4 @@
-use crate::payload::compress::dynamic::{
-    Field,
-    table::{self, delta},
-};
+use crate::payload::compress::dynamic::{Field, table::delta};
 
 /// Retains the original transaction owner until commit or rollback.
 pub struct Commit<T: delta::raw::Source> {
@@ -16,16 +13,8 @@ impl<T: delta::raw::Source> Commit<T> {
     }
 
     pub fn apply(mut self) -> T {
-        let (table, pending) = self.owner.parts_mut();
-        for item in pending.iter() {
-            table::Input {
-                table,
-                field: item.0,
-                digest: item.1,
-                size: item.2,
-            }
-            .insert();
-        }
+        // SAFETY: finish retained this exact pair, excluding intervening access.
+        unsafe { delta::raw::apply(&mut self.owner) };
         self.owner
     }
 

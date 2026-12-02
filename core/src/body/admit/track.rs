@@ -5,13 +5,16 @@ use crate::{body, body::admit};
 #[derive(Debug)]
 #[repr(C)]
 pub struct Track<P, B: admit::Extent = usize> {
-    bound: admit::Bound<P, B>,
+    bound: B,
+    kind: B::Kind,
+    retention: admit::Retention,
+    _phase: P,
     pub(super) len: usize,
 }
 
 impl<P, B: admit::Extent> Track<P, B> {
     pub fn bound(&self) -> usize {
-        self.bound.value.value()
+        self.bound.value()
     }
 
     pub const fn len(&self) -> usize {
@@ -23,7 +26,7 @@ impl<P, B: admit::Extent> Track<P, B> {
     }
 
     pub const fn retention(&self) -> admit::Retention {
-        self.bound.retention
+        self.retention
     }
 
     pub(in crate::body) fn try_storage(&self, seen: usize) -> Result<(), body::Error> {
@@ -31,11 +34,15 @@ impl<P, B: admit::Extent> Track<P, B> {
             admit::Retention::Discarded => seen == 0,
             admit::Retention::Retained => seen == self.len(),
         };
-        if valid { Ok(()) } else { Err(body::Error::SegmentMismatch) }
+        if valid {
+            Ok(())
+        } else {
+            Err(body::Error::SegmentMismatch)
+        }
     }
 
     pub(in crate::body) fn try_check(&self) -> Result<(), body::Error> {
-        if B::exact(self.bound.kind) && self.len != self.bound() {
+        if B::exact(self.kind) && self.len != self.bound() {
             return Err(body::Error::LengthMismatch {
                 actual: self.len,
                 declared: self.bound(),
@@ -50,7 +57,7 @@ impl<P, B: admit::Extent> Track<P, B> {
             added,
         })?;
         if next > self.bound() {
-            return Err(if B::exact(self.bound.kind) {
+            return Err(if B::exact(self.kind) {
                 body::Error::LengthMismatch {
                     actual: next,
                     declared: self.bound(),
@@ -67,11 +74,20 @@ impl<P, B: admit::Extent> Track<P, B> {
 }
 
 impl<B: admit::Extent> Track<admit::Open, B> {
-    pub(super) const fn new(bound: admit::Bound<admit::Open, B>) -> Self {
-        Self { bound, len: 0 }
+    pub fn new(bound: admit::Bound<B>, retention: admit::Retention) -> Self {
+        Self {
+            bound: bound.value,
+            kind: bound.kind,
+            retention,
+            _phase: admit::Open,
+            len: 0,
+        }
     }
 
-    pub(super) fn try_admit(mut self, len: usize) -> Result<Track<admit::Finished, B>, body::Error> {
+    pub(super) fn try_admit(
+        mut self,
+        len: usize,
+    ) -> Result<Track<admit::Finished, B>, body::Error> {
         self.len = self.try_next(len)?;
         self.try_complete()
     }
@@ -79,7 +95,10 @@ impl<B: admit::Extent> Track<admit::Open, B> {
     pub(super) fn try_complete(self) -> Result<Track<admit::Finished, B>, body::Error> {
         self.try_check()?;
         Ok(Track {
-            bound: self.bound.with_phase(admit::Finished),
+            bound: self.bound,
+            kind: self.kind,
+            retention: self.retention,
+            _phase: admit::Finished,
             len: self.len,
         })
     }
@@ -97,33 +116,35 @@ impl<B: admit::Extent> Track<admit::Open, B> {
             admit::Retention::Retained if self.len != len => Err(body::Error::SegmentMismatch),
             admit::Retention::Retained => Ok(()),
             admit::Retention::Discarded => {
-                let added = len.checked_sub(self.len).ok_or(body::Error::SegmentMismatch)?;
+                let added = len
+                    .checked_sub(self.len)
+                    .ok_or(body::Error::SegmentMismatch)?;
                 self.try_advance(added)?.commit();
                 Ok(())
             }
         }
     }
-
 }
 
 impl Track<admit::Open, core::num::NonZero<usize>> {
-    pub fn try_fixed(
-        declared: core::num::NonZero<usize>,
-        limit: usize,
-        retention: admit::Retention,
-    ) -> Result<Self, body::Error> {
-        if declared.get() > limit {
-            return Err(body::Error::TooLarge { actual: declared.get(), limit });
-        }
-        Ok(Self::new(admit::Bound {
-            value: declared,
-            kind: (),
-            retention,
-            phase: admit::Open,
-        }))
+    pub const fn declared(&self) -> core::num::NonZero<usize> {
+        self.bound
     }
+}
 
-    pub const fn declared(&self) -> core::num::NonZero<usize> { self.bound.value }
+impl admit::Bound<core::num::NonZero<usize>> {
+    pub fn complete(
+        &self,
+        retention: admit::Retention,
+    ) -> Track<admit::Finished, core::num::NonZero<usize>> {
+        Track {
+            bound: self.value,
+            kind: self.kind,
+            retention,
+            _phase: admit::Finished,
+            len: self.value.get(),
+        }
+    }
 }
 
 const _: () = {

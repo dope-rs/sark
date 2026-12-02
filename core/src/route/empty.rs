@@ -11,46 +11,52 @@ impl Schema for () {
     type Head = Values<()>;
     type Query = field::query::Discard;
     type RawParams = ();
-    type Body = body::Discarded;
+    type Body = ();
     type Frame = proof::Maybe;
+    type View<'req, 'd, O: sark_http::request::Source + 'req, B>
+        = ()
+    where
+        'd: 'req;
 }
 
-impl Project for () {
-    type Error<'req> = Infallible;
-    type View<'req, 'd> = () where 'd: 'req;
+impl<'d, 'value, V, Ranges: Copy + 'd> Project<'d, &'value mut V, Ranges> for () {
+    type Error<'body> = Infallible;
 
-    fn reject<'req>(error: <Self as Project>::Error<'req>) -> Reject {
+    fn reject<'body>(error: <Self as Project<'d, &'value mut V, Ranges>>::Error<'body>) -> Reject {
         match error {}
     }
 
-    fn try_view<'req, 'head: 'req, 'body: 'req, 'd: 'body>(
-        _: &(),
-        _: <Self::Body as body::Policy>::Ready<'body, 'd>,
-    ) -> Result<Self::View<'req, 'd>, <Self as Project>::Error<'body>> {
+    fn try_view<'req, 'body: 'req, O: sark_http::request::Source + 'req>(
+        _: &'req (),
+        _: &'value mut V,
+    ) -> Result<
+        Self::View<'req, 'd, O, &'value mut V>,
+        <Self as Project<'d, &'value mut V, Ranges>>::Error<'body>,
+    >
+    where
+        'd: 'body,
+        &'value mut V: 'body,
+    {
         Ok(())
     }
 }
 
-impl Own for () {
-    type Fields<'d> = ();
-    type Codec<'d> = ();
-    type Ready<'d> = ();
-    type Input<'d> = ();
-    type Error<'d> = Infallible;
+impl<'d, I: Copy, R: Copy> Own<'d, I, R> for () {
+    type Fields = ();
+    type Codec = ();
+    type Ready = ();
+    type Input = ();
+    type Error = Infallible;
 
-    fn empty_task<'d>() -> Option<Self::Ready<'d>> {
+    fn empty_task() -> Option<Self::Ready> {
         Some(())
     }
-
-    fn reject<'d>(error: Infallible) -> Reject {
+    fn reject(error: Infallible) -> Reject {
         match error {}
     }
-
-    fn fields<'d>(_: (), _: Id<'d>) -> Result<(), Infallible> {
+    fn fields(_: (), _: Id<'d>) -> Result<(), Infallible> {
         Ok(())
     }
-
-    fn finish<'d>(_: (), _: body::Len, _: usize, _: Id<'d>) {}
-
-    fn buffered<'d>(_: (), _: Id<'d>, _: body::Body<'d, Self::Codec<'d>>) {}
+    fn finish(_: (), _: body::Len, _: usize, _: Id<'d>) {}
+    fn buffered(_: (), _: Id<'d>, _: body::Body<'d, (), I, R, body::admit::Buffered>) {}
 }

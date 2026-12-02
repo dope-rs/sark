@@ -120,7 +120,7 @@ enum State {
 }
 
 impl<'d> Frames<'d> {
-    pub fn from_scoped(input: Vec<resident::Shared<'d>>) -> crate::Result<Self> {
+    pub fn from_scoped(input: Vec<storage::Shared<resident::State<'d>>>) -> crate::Result<Self> {
         Ok(Self::with_input(Input::new(input)?, ()))
     }
 }

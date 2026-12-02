@@ -2,7 +2,7 @@ use std::num::NonZero;
 
 use o3::buffer::{
     storage,
-    write::{self, consume},
+    write::{self, SpareExt as _, consume},
 };
 use offers::{Iter, Owned};
 
@@ -38,8 +38,12 @@ impl<'a> View<'a> {
     }
 
     pub fn retain(self) -> Result<Owned, storage::BuildError<consume::Error>> {
-        let bytes =
-            storage::Exact::try_build(self.bound.get() as usize, |writer| self.write_into(writer))?;
+        let mut bytes = storage::Owned::try_with(self.bound.get() as usize)?;
+        let mut out = bytes.spare();
+        self.write_into(&mut out)
+            .map_err(storage::BuildError::Build)?;
+        o3::buffer::write::Commit::commit(out);
+        let bytes = storage::Exact::try_from(bytes).map_err(storage::BuildError::Length)?;
         Ok(Owned { bytes })
     }
 }
@@ -63,7 +67,7 @@ impl<'a> View<'a, ()> {
 
     pub(super) fn from_owned(owner: &'a Owned) -> Self {
         Self {
-            source: Source::Compact(owner.bytes.as_slice()),
+            source: Source::Compact(owner.bytes.as_ref()),
             bound: (),
         }
     }

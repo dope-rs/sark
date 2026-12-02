@@ -17,6 +17,7 @@ dope-net.workspace = true
 sark-http.workspace = true
 sark-json.workspace = true
 o3.workspace = true
+pin-project.workspace = true
 
 [dev-dependencies]
 dope-test.workspace = true

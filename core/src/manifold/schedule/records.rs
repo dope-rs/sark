@@ -46,10 +46,6 @@ impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
         self.slots.key_at(index)
     }
 
-    pub fn entry_at(&self, index: usize) -> Option<(K, &T)> {
-        self.slots.entry_at(index)
-    }
-
     pub fn has_work(&self) -> bool {
         [
             o3::depot::array::Index::<N>::at::<0>(),
@@ -64,11 +60,11 @@ impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
         .any(|&queue| !self.slots.is_vacant(queue))
     }
 
-    pub(super) fn try_vacant<I>(
+    pub fn try_vacant<I>(
         &mut self,
         stream: K,
         value: I,
-    ) -> Result<(entry::Vacancy<'_, K, T, N>, I), Insert<K, I>> {
+    ) -> Result<(entry::raw::Slot<'_, K, T, N, false>, I), Insert<K, I>> {
         let used = self.slots.len();
         let limit = self.limit.get();
         let vacant = match self.slots.try_vacant(stream) {
@@ -99,10 +95,10 @@ impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
     }
 
     pub fn get_mut(&mut self, stream: K) -> Option<&mut T> {
-        self.slots.entry(stream).map(entry::Slot::into_mut)
+        self.slots.entry(stream).map(entry::raw::Slot::into_mut)
     }
 
     pub fn remove(&mut self, stream: K) -> Option<T> {
-        self.slots.entry(stream).map(entry::Slot::remove)
+        self.slots.entry(stream).map(entry::raw::Slot::remove)
     }
 }

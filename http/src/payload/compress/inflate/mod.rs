@@ -2,7 +2,7 @@ use std::{convert::Infallible, mem};
 
 use dope_core::driver::schedule::clock;
 use miniz_oxide::inflate::TINFLStatus;
-use o3::buffer::resident;
+use o3::{buffer::storage, mem::credit};
 
 use crate::payload::crc32::Hasher;
 
@@ -98,8 +98,7 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Plan<'a, I> {
     /// Validates the header while retaining the segmented source.
     /// `hint` is the untrusted final member size, not the combined decoded size.
     pub fn try_segments(segments: I, hint: usize) -> Result<Self, Failure> {
-        Self::try_header::<0, Infallible>(segments, hint, None, &[])
-            .map_err(Checked::into_work)
+        Self::try_header::<0, Infallible>(segments, hint, None, &[]).map_err(Checked::into_work)
     }
 
     fn try_limit(self, limit: usize) -> Result<Self, DecodeError> {
@@ -146,7 +145,7 @@ pub enum DecodeError {
     Allocation {
         requested: usize,
         available: usize,
-        cause: resident::AllocError,
+        cause: storage::AllocError<credit::Error>,
     },
 }
 

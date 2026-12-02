@@ -23,8 +23,6 @@ pub use limit::Limit;
 pub const MAX_BYTES: usize = 64 * 1024;
 
 pub trait Admission: Default {
-    type Input<'a>;
-    type Admitted: Copy;
     type Error;
 
     const MAX_BYTES: usize = crate::h1::head::MAX_BYTES;
@@ -33,41 +31,38 @@ pub trait Admission: Default {
     fn field(&mut self, _: &[u8], _: &[u8], _: span::Span) -> Result<(), Self::Error> {
         Ok(())
     }
-
-    fn finish<'a>(
-        self,
-        request: Self::Input<'a>,
-        fields: &request::Fields,
-        body: framing::RequestBody,
-    ) -> Result<Self::Admitted, Self::Error>;
 }
 
 impl Admission for () {
-    type Input<'a> = ();
-    type Admitted = ();
     type Error = core::convert::Infallible;
-
     const FIELDS: bool = false;
-
-    fn finish<'a>(
-        self,
-        _: Self::Input<'a>,
-        _: &request::Fields,
-        _: framing::RequestBody,
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
 }
 
 #[derive(Debug)]
 pub enum Error<E, A> {
     Storage(o3::buffer::storage::AllocError),
     Syntax(syntax::Error),
-    Name { offset: usize, actual: u8 },
-    Value { offset: usize, actual: u8 },
-    Point { base: usize, relative: usize, available: usize },
-    Ending { start: usize, available: usize },
-    Limit { observed: usize, limit: usize },
+    Name {
+        offset: usize,
+        actual: u8,
+    },
+    Value {
+        offset: usize,
+        actual: u8,
+    },
+    Point {
+        base: usize,
+        relative: usize,
+        available: usize,
+    },
+    Ending {
+        start: usize,
+        available: usize,
+    },
+    Limit {
+        observed: usize,
+        limit: usize,
+    },
     Field {
         start: usize,
         available: usize,
@@ -76,15 +71,24 @@ pub enum Error<E, A> {
     Header(E),
     Admission(A),
     Span(crate::request::Error),
-    Offset { base: usize, relative: usize, suffix: usize, available: usize },
-    Fields { actual: usize, limit: usize },
-    Length { len: usize },
+    Offset {
+        base: usize,
+        relative: usize,
+        suffix: usize,
+        available: usize,
+    },
+    Fields {
+        actual: usize,
+        limit: usize,
+    },
+    Length {
+        len: usize,
+    },
     Target(Semantic),
     Method(Semantic),
     Layout(target::Error),
     UnsupportedTransferEncoding,
 }
-
 
 /// Returns the new bytes through the first CRLFCRLF after an incomplete head.
 pub fn through_end<'a>(retained: &[u8], incoming: &'a [u8]) -> Option<&'a [u8]> {

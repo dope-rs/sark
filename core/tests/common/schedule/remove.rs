@@ -36,35 +36,36 @@ pub struct Reject<'a> {
 impl Reject<'_> {
     fn settle(
         &mut self,
-        slot: schedule::Entry<'_, key::Handle, Box<usize>>,
+        mut slot: schedule::Entry<'_, key::Handle, Box<usize>>,
         terminal: Result<(), usize>,
-    ) -> schedule::ControlTurn<Blocked> {
+    ) {
         self.repeat |= self
             .settled
-            .replace((**slot.get(), self.calls, terminal, self.dropped.get()))
+            .replace((**slot.get_mut(), self.calls, terminal, self.dropped.get()))
             .is_some();
         if self.retain {
-            slot.unlink();
+            slot.unlink::<false>();
         } else {
-            slot.discard();
+            slot.unlink::<true>();
         }
-        schedule::ControlTurn::idle()
     }
 }
 
 impl<'a> Reject<'a> {
-
     pub fn drive(
-        &mut self, run: &mut schedule::Runtime<key::Handle, Box<usize>, Blocked>,
+        &mut self,
+        run: &mut schedule::Runtime<key::Handle, Box<usize>, Blocked>,
     ) -> schedule::Report {
         let mut round = run.round::<false>();
         while let Some((entry, advance)) = round.next() {
-            let Some(permit) = self.permit() else { break; };
-            let class = advance.class();
-            advance.record(self.turn(permit, entry, class));
+            let Some(permit) = self.permit() else {
+                break;
+            };
+            self.turn(permit, entry, advance);
         }
         round.finish().1
     }
+
     fn permit(&mut self) -> Option<Permit<'a>> {
         (self.calls == 0).then(|| Permit(self.dropped))
     }
@@ -73,24 +74,21 @@ impl<'a> Reject<'a> {
         &mut self,
         permit: Permit<'a>,
         slot: schedule::Entry<'_, key::Handle, Box<usize>>,
-        class: schedule::WorkClass,
-    ) -> schedule::ControlTurn<Blocked> {
-        match class {
+        advance: schedule::Advance<'_, key::Handle, Blocked>,
+    ) {
+        match advance.class() {
             schedule::WorkClass::Control => {
-        self.calls += 1;
-        self.live = !permit.0.get();
-        drop(permit);
-        self.settle(slot, Err(13))
-    
+                self.calls += 1;
+                self.live = !permit.0.get();
+                drop(permit);
+                self.settle(slot, Err(13));
             }
             schedule::WorkClass::Data => {
-        self.data = true;
-        drop(permit);
-        self.settle(slot, Ok(()))
-    
+                self.data = true;
+                drop(permit);
+                self.settle(slot, Ok(()));
             }
         }
+        advance.record(schedule::WorkClass::Control);
     }
-
-
 }

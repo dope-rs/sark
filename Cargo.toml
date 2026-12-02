@@ -27,20 +27,20 @@ license = "MIT"
 authors = ["inq <gofiri@gmail.com>"]
 
 [workspace.dependencies]
-dope-manifold = { path = "../dope/layer1/manifold", version = "0.75.0" }
+dope-manifold = { path = "../dope/layer1/manifold", version = "0.76.0" }
 clap = { version = "4.6.6", default-features = false, features = ["std", "help", "usage", "error-context", "env"] }
 cartel-pg = { path = "../cartel/pg", version = "0.45.0" }
 cartel-redis = { path = "../cartel/redis", version = "0.45.0" }
-dope = { path = "../dope/layer1/dope", version = "0.75.0" }
-dope-core = { path = "../dope/layer0/core", version = "0.75.0" }
-dope-fiber = { path = "../dope/layer2/fiber", version = "0.75.0" }
-dope-gen = { path = "../dope/layer1/gen", version = "0.75.0" }
-dope-net = { path = "../dope/layer1/net", version = "0.75.0" }
-dope-runtime = { path = "../dope/layer1/runtime", version = "0.75.0" }
-dope-tls = { path = "../dope/layer2/tls", version = "0.75.0" }
-dope-quic = { path = "../dope/layer2/quic", version = "0.76.0" }
-o3 = { path = "../o3", version = "0.60.0" }
-dope-test = { path = "../dope/layer2/test", version = "0.75.0" }
+dope = { path = "../dope/layer1/dope", version = "0.76.0" }
+dope-core = { path = "../dope/layer0/core", version = "0.76.0" }
+dope-fiber = { path = "../dope/layer2/fiber", version = "0.76.0" }
+dope-gen = { path = "../dope/layer1/gen", version = "0.76.0" }
+dope-net = { path = "../dope/layer1/net", version = "0.76.0" }
+dope-runtime = { path = "../dope/layer1/runtime", version = "0.76.0" }
+dope-tls = { path = "../dope/layer2/tls", version = "0.76.0" }
+dope-quic = { path = "../dope/layer2/quic", version = "0.77.0" }
+o3 = { path = "../o3", version = "0.61.0" }
+dope-test = { path = "../dope/layer2/test", version = "0.76.0" }
 pin-project = "1"
 prost = { version = "=0.14.4", default-features = false, features = ["std"] }
 prost-build = "=0.14.4"

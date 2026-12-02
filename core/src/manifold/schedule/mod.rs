@@ -17,8 +17,8 @@ pub use vacant::Vacant;
 use crate::manifold;
 
 pub const LANES: usize = 7;
-pub type Entry<'a, K, T, const N: usize = LANES> = lanes::entry::Occupied<'a, K, T, N>;
-pub type Vacancy<'a, K, T, const N: usize = LANES> = lanes::entry::Vacancy<'a, K, T, N>;
+pub type Entry<'a, K, T, const N: usize = LANES> = lanes::entry::raw::Slot<'a, K, T, N, true>;
+pub type Vacancy<'a, K, T, const N: usize = LANES> = lanes::entry::raw::Slot<'a, K, T, N, false>;
 
 /// Physical resource that owns a blocked stream's next wakeup.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,10 +142,6 @@ impl<B> ControlTurn<B> {
             activity: WorkClass::Control,
         }
     }
-
-    fn into_parts(self) -> (Step<B>, WorkClass) {
-        (self.step, self.activity)
-    }
 }
 
 impl<B: Copy> ControlTurn<B> {
@@ -166,11 +162,25 @@ impl<B: Copy> ControlTurn<B> {
 }
 
 impl<B: Block> ControlTurn<B> {
+    fn account(&self, policy: &mut policy::Policy) {
+        if let Step::Blocked(block) = self.step {
+            if matches!(
+                (block.wait(), self.activity),
+                (Wait::Egress, WorkClass::Data)
+            ) {
+                policy.block_data();
+            }
+        }
+    }
+
     /// Applies the selected turn to the same resident slot.
-    pub fn apply<K: manifold::raw::Key, T, const N: usize>(self, mut slot: Entry<'_, K, T, N>) -> Self {
+    pub fn apply<K: manifold::raw::Key, T, const N: usize>(
+        self,
+        mut slot: Entry<'_, K, T, N>,
+    ) -> Self {
         match self.step {
-            Step::Complete => slot.discard(),
-            Step::Idle => slot.unlink(),
+            Step::Complete => slot.unlink::<true>(),
+            Step::Idle => slot.unlink::<false>(),
             Step::Progress(next) => slot.move_to_back(next.ready_lane()),
             Step::Blocked(block) => {
                 let wait = block.wait();
@@ -257,7 +267,7 @@ pub type InsertResult<K, T> = Result<(), Insert<K, T>>;
 
 /// Exact rejection from one bounded resident-domain insertion.
 #[must_use = "a rejected resident owner must be handled"]
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Insert<K, T> {
     Full {
         stream: K,

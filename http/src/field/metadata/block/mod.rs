@@ -11,7 +11,7 @@ pub mod table;
 mod value;
 
 pub use framing::{Content, ContentError, Framing};
-pub use gate::Gate;
+pub use gate::{Gate, Initial};
 pub use name::Name;
 pub use outcome::Outcome;
 pub use plan::Plan;
@@ -76,11 +76,10 @@ impl<'a> Valued<'a> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Kind {
-    Request,
-    Response,
+    Initial,
     Trailers,
     PushPromise,
 }

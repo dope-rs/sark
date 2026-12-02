@@ -1,5 +1,5 @@
 use core::{
-    mem::{self, MaybeUninit},
+    mem::MaybeUninit,
     ptr::{self, NonNull},
 };
 
@@ -9,11 +9,14 @@ use o3::{
     mem::slot,
 };
 
-use crate::body::{
-    credit::{Amount, Loan, Origin},
-};
+use crate::body::credit::{Amount, Origin};
 
 mod bind;
+
+pub struct Loan<T, O: Origin> {
+    pub(in crate::body) value: T,
+    pub(in crate::body) origin: O,
+}
 
 /// Persisted credit whose issuing account remains in its exclusive carrier owner.
 #[derive(Clone, Copy, Debug)]
@@ -124,7 +127,7 @@ impl<'a, T, O: Origin> Loan<&'a mut T, O> {
         let pointer = ptr::from_mut(self.value);
         Loan {
             value: unsafe {
-                slot::Vacant::new(&mut *pointer.cast::<MaybeUninit<T>>()).assume_init()
+                slot::raw::Vacant::new(&mut *pointer.cast::<MaybeUninit<T>>()).assume_init()
             },
             origin: self.origin,
         }
@@ -138,7 +141,7 @@ impl<'a, T, O: Origin> Loan<slot::Occupied<'a, T>, O> {
         Loan { value: self.value.get_mut(), origin: self.origin }
     }
 
-    pub fn into_uninit(self) -> Loan<slot::Vacant<'a, T>, O> {
+    pub fn into_uninit(self) -> Loan<slot::raw::Vacant<'a, T>, O> {
         Loan { value: self.value.into_uninit(), origin: self.origin }
     }
 
@@ -150,21 +153,50 @@ impl<'a, T, O: Origin> Loan<slot::Occupied<'a, T>, O> {
     /// The issuing root retains every other live field until it is consumed or
     /// recombined with this exact selected field. No parent destructor remains active.
     pub unsafe fn project<U>(self, pointer: NonNull<U>) -> Loan<slot::Occupied<'a, U>, O> {
-        let Loan { value, origin } = self;
-        mem::forget(value.into_uninit());
+        unsafe { self.into_uninit().project(pointer) }
+    }
+
+    /// # Safety
+    /// The pointer selects vacant backing in this root; its live fields retain
+    /// their sole owners and no parent destructor remains active.
+    pub unsafe fn vacate<U>(
+        self,
+        pointer: NonNull<MaybeUninit<U>>,
+    ) -> Loan<slot::raw::Vacant<'a, U>, O> {
+        let backing = self.into_uninit();
+        Loan {
+            value: slot::raw::Vacant::new(unsafe { &mut *pointer.as_ptr() }),
+            origin: backing.origin,
+        }
+    }
+}
+
+impl<'a, T, O: Origin> Loan<slot::raw::Vacant<'a, T>, O> {
+    pub fn as_mut_ptr(&mut self) -> NonNull<MaybeUninit<T>> {
+        NonNull::from(self.value.get_mut())
+    }
+
+    pub fn reborrow(&mut self) -> Loan<&mut MaybeUninit<T>, O> {
+        Loan { value: self.value.get_mut(), origin: self.origin }
+    }
+
+    /// # Safety
+    /// The pointer selects an initialized field in this exact exclusive backing.
+    /// Its issuing root retains every other live field until consumed or recombined.
+    pub unsafe fn project<U>(self, pointer: NonNull<U>) -> Loan<slot::Occupied<'a, U>, O> {
         Loan {
             value: unsafe {
-                slot::Vacant::new(&mut *pointer.as_ptr().cast::<MaybeUninit<U>>()).assume_init()
+                slot::raw::Vacant::new(&mut *pointer.as_ptr().cast::<MaybeUninit<U>>()).assume_init()
             },
-            origin,
+            origin: self.origin,
         }
     }
 }
 
 impl<'a, T, O: Origin> Loan<&'a mut MaybeUninit<T>, O> {
-    pub fn into_vacant(self) -> Loan<slot::Vacant<'a, T>, O> {
+    pub fn into_vacant(self) -> Loan<slot::raw::Vacant<'a, T>, O> {
         Loan {
-            value: slot::Vacant::new(self.value),
+            value: slot::raw::Vacant::new(self.value),
             origin: self.origin,
         }
     }

@@ -33,12 +33,14 @@ pub enum Event<E, O> {
         error: ReceiveError,
     },
     Accepted {
+        endpoint: E,
         owner: O,
         bytes: usize,
         datagrams: NonZero<usize>,
         segmented: bool,
     },
     Transferred {
+        endpoint: E,
         from: O,
         to: O,
     },

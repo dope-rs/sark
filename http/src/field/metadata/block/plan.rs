@@ -6,6 +6,7 @@ pub struct Plan {
     scheme: uri::Scheme,
     authority: block::Authority,
     method: response::Method,
+    length: Option<u64>,
 }
 
 impl Plan {
@@ -14,12 +15,14 @@ impl Plan {
         scheme: uri::Scheme,
         source: block::Authority,
         method: response::Method,
+        length: Option<u64>,
     ) -> Self {
         Self {
             form,
             scheme,
             authority: source,
             method,
+            length,
         }
     }
 
@@ -37,5 +40,9 @@ impl Plan {
 
     pub const fn method(self) -> response::Method {
         self.method
+    }
+
+    pub const fn content_length(self) -> Option<u64> {
+        self.length
     }
 }

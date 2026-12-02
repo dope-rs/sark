@@ -1,5 +1,6 @@
 //! Carrier-generic duplex input ownership and terminal ordering.
-use o3::buffer::segments::Source;
+use o3::buffer::segments;
+use std::convert::Infallible;
 
 use crate::{
     duplex::{self, machine},
@@ -15,10 +16,7 @@ pub trait Buf<'d> {
     type Receipt;
     fn state(&self) -> Buffer;
 
-    fn push(
-        &mut self,
-        input: Self::Input,
-    ) -> Result<(), Rejected<Self::Input, Self::Error>>;
+    fn push(&mut self, input: Self::Input) -> Result<(), Rejected<Self::Input, Self::Error>>;
 
     fn take(&mut self) -> Take<'d, Self::Receipt>;
 }
@@ -35,7 +33,7 @@ pub enum Buffer {
 pub enum Take<'d, R> {
     Empty,
     Item {
-        input: Source<'d>,
+        input: segments::raw::Data<'d, (), Infallible>,
         receipt: R,
     },
 }
@@ -194,7 +192,7 @@ where
 
     pub fn prepare<'turn, 'out, L: std::borrow::BorrowMut<usize>>(
         &'turn mut self,
-        prefix: o3::buffer::write::Stage<'turn, 'out, L>,
+        prefix: o3::buffer::write::raw::Stage<'turn, 'out, L>,
         scratch: &mut Vec<u8>,
     ) -> (
         Result<Option<machine::Emission<'turn, 'out, 'd, D, L>>, machine::Violation>,
@@ -203,7 +201,6 @@ where
         let feed = self.feed();
         (self.raw.prepare(prefix, scratch), feed)
     }
-
 
     fn feed(&mut self) -> Feed<B::Receipt> {
         match (self.phase, self.raw.progress()) {

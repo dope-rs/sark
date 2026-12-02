@@ -269,6 +269,9 @@ impl Text<Bytes<'_>> {
         self.owner
             .try_share()
             .map(Text::admitted)
-            .map_err(|rejected| rejected.map(Text::admitted))
+            .map_err(|rejected| {
+                let (owner, error) = rejected.into_parts();
+                Rejected::new(Text::admitted(owner), error)
+            })
     }
 }

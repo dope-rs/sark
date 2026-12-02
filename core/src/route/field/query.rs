@@ -23,19 +23,24 @@ pub trait Fields<R: Schema> {
     type Input<L, V>;
     const READ: bool = true;
 
-    fn parse_input<const MAX: usize>(
+    fn parse_input<S: o3::buffer::raw::Source>(
         headers: &mut R::RawHeaders,
         input: &Self::Input<
-            sark_http::h1::head::line::Owned<MAX>,
+            sark_http::h1::head::line::Request<S>,
             sark_http::h1::head::line::Parts,
         >,
     ) -> Result<(), R::Error>;
 
-    fn parse_line<P: core::borrow::Borrow<sark_http::h1::head::line::Parts>>(
+    fn parse_line<
+        S: o3::buffer::raw::Source,
+        P: core::borrow::Borrow<sark_http::h1::head::line::Parts>,
+    >(
         headers: &mut R::RawHeaders,
-        line: &sark_http::h1::head::line::Request<'_, P>,
+        line: &sark_http::h1::head::line::Request<S, P>,
     ) -> Result<(), R::Error> {
-        if Self::READ && let Some(entries) = line.query() {
+        if Self::READ
+            && let Some(entries) = line.query()
+        {
             Self::parse(headers, entries)?;
         }
         Ok(())
@@ -80,7 +85,7 @@ impl<R: Schema<Query = Self>> Fields<R> for Discard {
     type Input<L, V> = V;
     const READ: bool = false;
 
-    fn parse_input<const MAX: usize>(
+    fn parse_input<S: o3::buffer::raw::Source>(
         _: &mut R::RawHeaders,
         _: &sark_http::h1::head::line::Parts,
     ) -> Result<(), R::Error> {

@@ -1,5 +1,3 @@
-use core::ops;
-
 use o3::buffer::{pool, write};
 use write::SpareExt as _;
 
@@ -20,51 +18,39 @@ use crate::field::{
 };
 
 #[must_use = "finish, continue, or roll back the tagged field"]
-pub(super) struct Tagged {
+pub struct Tagged {
     start: usize,
     known: head::Name,
     tag: storage::Tag,
     indexing: crate::field::Indexing,
     scan: block::Value,
-    stored: bool,
 }
 
 impl Tagged {
-    pub(super) fn begin(
-        append: pool::Append<'_, ([u8; storage::Tag::PREFIX_LEN], [&[u8]; 0]), pool::Span>,
+    pub(in crate::field::metadata) fn begin(
+        lease: &mut pool::Span,
         known: head::Name,
         tag: storage::Tag,
         indexing: crate::field::Indexing,
-    ) -> Self {
-        let start = append.as_slice().len();
-        append.commit();
-        Self {
+    ) -> Result<Self, lower::Error> {
+        let start = lease.len();
+        pool::Append::try_prefixed(lease, tag.prefix_u32(0, indexing), [])
+            .map_err(|cause| lower::Error::Capacity { cause })?
+            .commit();
+        Ok(Self {
             start,
             known,
             tag,
             indexing,
             scan: block::Value::new(),
-            stored: false,
-        }
-    }
-
-    pub(super) fn stored(&self) -> bool {
-        self.stored
-    }
-
-    pub(super) fn state(&self) -> lower::State {
-        if self.stored {
-            lower::State::Stored
-        } else {
-            lower::State::Tagged
-        }
+        })
     }
 
     fn value_at(&self) -> usize {
         self.start + storage::Tag::PREFIX_LEN
     }
 
-    pub(super) fn try_string(
+    pub(in crate::field::metadata) fn try_string(
         &mut self,
         lease: &mut pool::Span,
         cursor: &mut strings::Cursor,
@@ -81,7 +67,6 @@ impl Tagged {
                     let len = current - self.value_at() + edit.len();
                     edit.prefix()
                         .copy_from_slice(&self.tag.prefix_u32(len as u32, self.indexing));
-                    self.stored = true;
                 }
                 edit.commit();
                 // SAFETY: this edit only appends to the exclusively held span.
@@ -110,41 +95,22 @@ impl Tagged {
         }
     }
 
-    fn try_range(&self, lease: &mut pool::Span) -> Result<ops::Range<usize>, lower::Error> {
-        let range = self.value_at()..lease.len();
-        if !self.stored && range.start != range.end {
-            lease.truncate(self.start);
-            return Err(lower::Error::State(lower::State::Tagged));
-        }
-        Ok(range)
-    }
-
-    fn try_field<'a>(
-        &self,
-        bytes: &'a [u8],
-        range: &ops::Range<usize>,
-    ) -> Result<record::View<'a>, lower::Error> {
-        let value = bytes.get(range.clone()).ok_or(lower::Error::Layout([
-            range.start,
-            range.end,
-            bytes.len(),
-        ]))?;
-        Ok(record::View::new(
-            record::Span::from_slice(&[]),
-            record::Span::from_slice(value),
-        )
-        .with_index(self.indexing))
-    }
-
-    pub(super) fn try_finish<P: rules::Plan, A: rules::Push>(
+    pub(in crate::field::metadata) fn finish<P: rules::Plan, A: rules::Push, C: block::Initial>(
         self,
         lease: &mut pool::Span,
         scratch: &storage::Scratch,
-        state: &mut state::Decoder<P>,
-    ) -> Result<(), lower::Error> {
-        let range = self.try_range(lease)?;
+        state: &mut state::Decoder<P, C>,
+    ) {
+        let range = self.value_at()..lease.len();
         let bytes = lease.as_slice();
-        let field = self.try_field(bytes, &range)?;
+        // SAFETY: begin committed this prefix in this lease; native phase only appends,
+        // and rollback consumes the payload before the lease can be reused.
+        let value = unsafe { bytes.get_unchecked(range.clone()) };
+        let field = record::View::new(
+            record::Span::from_slice(&[]),
+            record::Span::from_slice(value),
+        )
+        .with_index(self.indexing);
         rules::Validate::value(state, self.scan.finish());
         match state.retain::<A>(self.known, field, bytes, scratch.authority()) {
             rules::Retention::Discard => self.rollback(lease),
@@ -152,27 +118,31 @@ impl Tagged {
                 state.store(self.known, rules::Store::Tagged(self.tag), range, bytes)
             }
         }
-        Ok(())
     }
 
-    pub(super) fn try_omit<A: rules::Push>(
+    pub(in crate::field::metadata) fn omit<A: rules::Push, C: block::Initial>(
         self,
         lease: &mut pool::Span,
         scratch: &storage::Scratch,
-        state: &mut fixed::Discard,
-    ) -> Result<(), lower::Error> {
-        let range = self.try_range(lease)?;
+        state: &mut fixed::Discard<C>,
+    ) {
+        let range = self.value_at()..lease.len();
         let bytes = lease.as_slice();
-        let field = self.try_field(bytes, &range)?;
+        // SAFETY: this native payload still owns the same append-only field lease.
+        let value = unsafe { bytes.get_unchecked(range.clone()) };
+        let field = record::View::new(
+            record::Span::from_slice(&[]),
+            record::Span::from_slice(value),
+        )
+        .with_index(self.indexing);
         rules::Validate::value(state, self.scan.finish());
         match state.retain::<A>(self.known, field, bytes, scratch.authority()) {
             rules::Retention::Discard => self.rollback(lease),
             rules::Retention::Retain => state.store(range),
         }
-        Ok(())
     }
 
-    pub(super) fn rollback(self, lease: &mut pool::Span) {
+    pub(in crate::field::metadata) fn rollback(self, lease: &mut pool::Span) {
         lease.truncate(self.start);
     }
 }

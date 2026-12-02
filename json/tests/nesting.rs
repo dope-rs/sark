@@ -142,7 +142,7 @@ fn rejects_delimiters() {
     let bad =
         (storage::Shared::try_copy(br#"[{"value":[}}]"#)).expect("allocate bounded JSON fixture");
     let mut bad_storage = MaybeUninit::uninit();
-    let bad = slot::Vacant::new(&mut bad_storage).insert(Nested::<Number>::one(bad).expect("sequence input"));
+    let bad = slot::raw::Vacant::new(&mut bad_storage).insert(Nested::<Number>::one(bad).expect("sequence input"));
     let Outcome::Pending(bad) = Materialize::step(bad, NonZero::<usize>::MAX) else {
         panic!("malformed sequence must release its input");
     };

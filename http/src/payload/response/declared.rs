@@ -1,6 +1,9 @@
 use std::marker::PhantomData;
 
-use super::{dispatch, headers, status::Code};
+use super::{
+    dispatch, headers,
+    status::{self, Code},
+};
 use crate::{h1, payload};
 
 /// An input-independent response whose fields and body are admitted constants.
@@ -17,18 +20,27 @@ impl<D: Spec> Reply<D> {
     pub const VALUE: Self = Self(PhantomData);
 }
 
-impl<'req, 'd, D, S: Spec> dispatch::Response<'req, 'd, D> for Reply<S> {
+impl<S: Spec> status::Source for Reply<S> {
+    type Value = ();
+
+    #[inline]
+    fn code((): ()) -> Code {
+        S::STATUS
+    }
+}
+
+impl<'req, 'd, Ranges: Copy + 'd, D, S: Spec> dispatch::Response<'req, 'd, D, Ranges> for Reply<S> {
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
     type Bound = o3::buffer::resident::bound::Unbounded;
     const BODY: payload::Kind = payload::Kind::Inline;
     const DECLARED: Option<Head<Self>> = Some(S::HEAD);
 
-    fn consume<W: dispatch::Transaction<'req, 'd, Stream = dispatch::Never>>(
+    fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
         self,
         writer: W,
     ) -> W::Done {
-        writer.fixed(S::STATUS, S::FIELDS, payload::fixed::Body::new(S::BODY))
+        writer.fixed::<Self, _, _>((), S::FIELDS, payload::fixed::Body::new(S::BODY))
     }
 }
 

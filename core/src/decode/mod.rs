@@ -1,10 +1,7 @@
 //! Request decoding plans and response encoding contracts.
 use core::convert::Infallible;
 
-use o3::buffer::{
-    pool,
-    resident::bound,
-};
+use o3::buffer::{pool, resident::bound};
 use sark_http::{
     field::{
         metadata::{
@@ -21,9 +18,7 @@ use sark_http::{
     payload::response::status::Code,
 };
 
-use crate::route;
 use sark_http::request as header;
-
 
 pub mod incoming;
 
@@ -62,12 +57,9 @@ pub trait Decode<'d> {
     type Head;
     type Plan: rules::Policy;
     type Cause;
-    type Error<'req>;
 
     /// Response backing bound; executable adapters require it to outlive their driver.
     type Egress: bound::Bound;
-
-    fn reject<'req>(error: Self::Error<'req>) -> route::Reject;
 
     /// Routes an admitted request while retaining every decoded field.
     fn try_full(
@@ -79,7 +71,6 @@ pub trait Decode<'d> {
         &self,
         head: RetainedHead<<Self::Plan as section::Policy>::Block, Selected<Self::Plan>>,
     ) -> Result<Self::Head, HeadError<Self::Cause>>;
-
 }
 
 /// Routes a native raw head while preserving its compile-time storage prefix.
@@ -89,4 +80,3 @@ pub trait Full<'d>: Decode<'d> {
         head: RetainedHead<packed::Decoded<pool::Span, PREFIX>, Selected<rules::RetainRaw<PREFIX>>>,
     ) -> Result<Self::Head, HeadError<Self::Cause>>;
 }
-

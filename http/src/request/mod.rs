@@ -2,20 +2,17 @@ use core::{num::NonZero, ops};
 
 use crate::field::metadata::{block, map::record, section::storage};
 
-pub mod body;
 pub mod query;
 pub mod raw;
 pub mod span;
 
 mod bytes;
 mod id;
-mod segments;
 mod seq;
 mod source;
 
 pub use bytes::Bytes;
 pub use id::Id;
-pub use segments::Segments;
 pub use seq::Seq;
 pub use source::Source;
 use span::Span;

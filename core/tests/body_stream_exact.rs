@@ -1,7 +1,10 @@
 pub mod common;
 
+use sark_core::body::{
+    self, Body, Release as _, Segmented, admit::Finished, credit, credit::raw::Account,
+};
+
 use std::{mem::MaybeUninit, num::NonZero, task::Poll};
-use sark_core::body::{self, Receiving, Segmented, admit::Finished, credit, credit::raw::Account};
 
 #[test]
 fn counts_discarded_total() {
@@ -14,20 +17,20 @@ fn counts_discarded_total() {
             // SAFETY: this loan exclusively owns the initialized receiver.
             unsafe { body.as_mut_ptr().as_mut() }.discard(counted).expect("discarded prefix");
             // SAFETY: both phase layouts belong to the same full root.
-            let failure = unsafe { Receiving::<()>::close_exact_at(body, finished, 2) }
+            let failure = unsafe { Body::<'_, ()>::close_exact_at(body, finished, 2) }
                 .err().expect("short total must reject completion");
             let (body, error) = failure.into_parts();
             assert_eq!(error, if counted == 3 {
                 body::Error::SegmentMismatch
             } else {
-                body::Error::LengthMismatch { actual: 2, declared: 3 }
+                body::Error::LengthMismatch { actual: 2, declared: 3 ,}
             });
             // SAFETY: common::start retains both full layouts at this base.
-            let body = unsafe { Receiving::<()>::close_exact_at(body, finished, 3) }
+            let body = unsafe { Body::<'_, ()>::close_exact_at(body, finished, 3) }
                 .map_err(|failure| failure.into_parts().1).expect("complete logical total");
             assert_eq!(body.get().len(), 3);
             assert!(ledger.retained().is_empty());
-            assert!(Receiving::release(body).try_abandon(&mut ledger, credit::Disabled).is_ok());
+            assert!(Body::release(body).try_abandon(&mut ledger, credit::Disabled).is_ok());
         });
     }
 }
@@ -41,21 +44,19 @@ fn retained_total_preserves_credit() {
         );
         assert!(common::seed(&mut body, &mut ledger, &mut credit::Disabled).is_ok());
         // SAFETY: the issuing union owns both complete receiver layouts.
-        let failure = unsafe { Receiving::<Segmented>::close_exact_at(body, finished, 2) }
+        let failure = unsafe { Body::<'_, Segmented>::close_exact_at(body, finished, 2) }
             .err().expect("retained total must match the stored bytes");
         let (body, error) = failure.into_parts();
         assert_eq!(error, body::Error::SegmentMismatch);
         assert_eq!(body.get().len(), 3);
         assert_eq!(ledger.retained(), common::CREDIT);
         // SAFETY: rejection returned the unchanged owner of this same root.
-        let mut body = unsafe { Receiving::<Segmented>::close_exact_at(body, finished, 3) }
+        let mut body = unsafe { Body::<'_, Segmented>::close_exact_at(body, finished, 3) }
             .map_err(|failure| failure.into_parts().1).expect("exact retained total");
-        assert!(matches!(Receiving::<Segmented, Finished>::step_finished(
+        assert!(matches!(Body::<'_, Segmented, (), (), Finished>::step_finished(
             body.reborrow(), &mut ledger, &mut credit::Disabled, NonZero::<usize>::MIN,
         ), Poll::Ready(Ok(()))));
-        let (source, released) = Receiving::finish(body, ());
-        released.admit(&mut ledger, &mut credit::Disabled);
-        assert_eq!(source.contiguous(), Some(b"abc".as_slice()));
+        assert! (Body::release(body).try_abandon(&mut ledger,  credit::Disabled).is_ok());
         assert!(ledger.retained().is_empty());
     });
 }

@@ -2,7 +2,7 @@ use sark_http::{
     field::{
         self, head,
         metadata::{
-            block::{self, Connect, Gate, Kind, Validation, Version},
+            block::{self, Connect, Gate, Initial as _, Kind, Validation, Version},
             map::record::Span,
         },
     },
@@ -37,11 +37,11 @@ pub const ASTERISK: &[(head::Name, &[u8])] = &[
 ];
 
 pub const ASTERISK_METHODS: [(Kind, &[u8], Validation); 5] = [
-    (Kind::Request, b"OPTIONS", Validation::Valid),
-    (Kind::Request, b"GET", Validation::Malformed),
+    (Kind::Initial, b"OPTIONS", Validation::Valid),
+    (Kind::Initial, b"GET", Validation::Malformed),
     (Kind::PushPromise, b"GET", Validation::Malformed),
     (Kind::PushPromise, b"HEAD", Validation::Malformed),
-    (Kind::Request, b"CONNECT", Validation::Malformed),
+    (Kind::Initial, b"CONNECT", Validation::Malformed),
 ];
 
 pub const METHODS: [(&[u8], Method); 4] = [
@@ -152,7 +152,7 @@ pub const STATIC: &[Entry<'static>] = &[
 
 pub trait Admit: Sized {
     fn fields(self, fields: &[(head::Name, &[u8])]) -> (Option<block::Plan>, Validation);
-    fn response(version: Version, status: Span<'_>) -> block::Outcome;
+    fn response(version: Version, status: Span<'_>) -> block::Outcome<block::Response>;
 }
 
 impl Admit for Gate {
@@ -167,13 +167,13 @@ impl Admit for Gate {
                 return (None, check);
             }
         }
-        self.finish().into_parts()
+        block::Plan::finish(self).into_parts()
     }
 
-    fn response(version: Version, status: Span<'_>) -> block::Outcome {
-        let mut gate = Self::new(Kind::Response, Connect::Disabled, version);
+    fn response(version: Version, status: Span<'_>) -> block::Outcome<block::Response> {
+        let mut gate = Gate::<block::Response>::new(Kind::Initial, Connect::Disabled, version);
         gate.accept_name(head::Name::Status);
         gate.accept_value(head::Name::Status, status);
-        gate.finish()
+        block::Response::finish(gate)
     }
 }

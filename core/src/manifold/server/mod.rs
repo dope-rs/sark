@@ -19,16 +19,8 @@ pub trait Connection<'d> {
     type Message: stream::Message<Key = Self::Key>;
     type Fields;
     type Selection;
-    /// Carrier proof that an emitted field section passed protocol admission.
-    type Control;
-    type Permit;
-    type Data: stream::Payload<'d, Permit = Self::Permit>;
+    type Data;
     type Retired;
-    type Output;
-    type Error;
-    type Writer<'a>: stream::Write<Self::Output, Block = Self::Block, Error = Self::Error>
-    where
-        Self: 'a;
     type Ready<'a>: drain::Ready<Item = Event<'d, Self>>
     where
         Self: 'a;
@@ -38,8 +30,6 @@ pub trait Connection<'d> {
     fn ready(&mut self) -> Option<Self::Ready<'_>>;
 
     fn poll_wake(&mut self) -> Option<schedule::Wake<Self::Key>>;
-
-    fn writer(&mut self, stream: Self::Key) -> Self::Writer<'_>;
 
     fn reset(&mut self, stream: Self::Key, reason: Reset);
 

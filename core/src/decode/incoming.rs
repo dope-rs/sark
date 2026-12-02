@@ -1,8 +1,10 @@
+pub mod raw;
+
 use core::convert::Infallible;
 
 use o3::mem::slot;
 
-use crate::body::credit::{self, Loan};
+use crate::body::credit::{self, raw::Loan};
 
 pub trait Incoming: Sized {
     fn release<O: credit::Origin>(

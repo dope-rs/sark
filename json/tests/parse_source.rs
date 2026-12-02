@@ -26,7 +26,7 @@ fn unescaped_borrows() {
     assert_eq!(retained.as_slice(), b"alpha");
     assert_eq!(rpos, bpos);
     assert_eq!(ralloc, 0);
-    assert_eq!(retained.as_slice().as_ptr(), owner.as_slice()[1..].as_ptr());
+    assert_eq!(retained.as_slice().as_ptr(), owner.as_ref()[1..].as_ptr());
     drop(owner);
     assert_eq!(retained.as_slice(), b"alpha");
 }
@@ -108,7 +108,7 @@ fn escaped_allocates() {
     assert_eq!(retained.as_slice(), expected);
     assert_eq!(rpos, bpos);
     assert_eq!(ralloc, 1);
-    assert!(!retained.as_slice().is_within(owner.as_slice()));
+    assert!(!retained.as_slice().is_within(owner.as_ref()));
     drop(owner);
     assert_eq!(retained.as_slice(), expected);
 }

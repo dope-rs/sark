@@ -1,6 +1,6 @@
 use core::ops;
 
-use state::{decode::Decoded, range::Authority};
+use state::{decode::Final, range::Authority};
 
 use crate::field::{
     head,
@@ -11,12 +11,12 @@ use crate::field::{
     },
 };
 
-pub struct Raw {
-    pub(super) core: state::Core,
+pub struct Raw<C: block::Initial = block::Plan> {
+    pub(super) core: state::Core<C>,
 }
 
-pub struct Discard {
-    pub(super) core: state::Core,
+pub struct Discard<C: block::Initial = block::Plan> {
+    pub(super) core: state::Core<C>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,25 +27,20 @@ pub enum Omit {
     Skip,
 }
 
-impl Raw {
-    pub fn new(kind: rules::Kind) -> Self {
+impl<C: block::Initial> Raw<C> {
+    pub fn h2(kind: block::Kind, connect: block::Connect) -> Self {
         Self {
-            core: state::Core::new(kind, block::Connect::Disabled, block::Version::Two),
+            core: state::Core::new(kind, connect, block::Version::Two),
         }
     }
 
-    pub fn finish(self) -> ((), block::Validation) {
-        let status = self.core.control.finish().validation();
-        ((), status)
-    }
-
     #[doc(hidden)]
-    pub fn accept(&mut self, proof: block::Name) -> block::Validation {
+    pub(in crate::field::metadata) fn accept(&mut self, proof: block::Name) -> block::Validation {
         self.core.control.accept_name(proof.head())
     }
 
     #[doc(hidden)]
-    pub fn retain<A: rules::Push>(
+    pub(in crate::field::metadata) fn retain<A: rules::Push>(
         &mut self,
         known: head::Name,
         field: record::View<'_>,
@@ -56,8 +51,12 @@ impl Raw {
     }
 
     #[doc(hidden)]
-    pub fn store(&mut self, known: head::Name, range: ops::Range<usize>) {
-        if known == head::Name::Authority && self.core.control.kind() == block::Kind::Request {
+    pub(in crate::field::metadata) fn store(
+        &mut self,
+        known: head::Name,
+        range: ops::Range<usize>,
+    ) {
+        if known == head::Name::Authority && self.core.control.is_request() {
             match Authority::retained(range) {
                 Some(saved) => self.core.authority = saved,
                 None => self.core.control.reject(),
@@ -66,13 +65,13 @@ impl Raw {
     }
 }
 
-impl Discard {
+impl<C: block::Initial> Discard<C> {
     #[doc(hidden)]
-    pub fn route(&self, proof: block::Name) -> Omit {
+    pub(in crate::field::metadata) fn route(&self, proof: block::Name) -> Omit {
         let known = proof.head();
-        if self.core.control.kind() == block::Kind::Request && known == head::Name::Authority {
+        if self.core.control.is_request() && known == head::Name::Authority {
             Omit::Authority
-        } else if state::Core::is_checked(known) {
+        } else if state::Core::<C>::is_checked(known) {
             Omit::Discard(known)
         } else {
             Omit::Skip
@@ -80,12 +79,12 @@ impl Discard {
     }
 
     #[doc(hidden)]
-    pub fn accept(&mut self, proof: block::Name) -> block::Validation {
+    pub(in crate::field::metadata) fn accept(&mut self, proof: block::Name) -> block::Validation {
         self.core.control.accept_name(proof.head())
     }
 
     #[doc(hidden)]
-    pub fn retain<A: rules::Push>(
+    pub(in crate::field::metadata) fn retain<A: rules::Push>(
         &mut self,
         known: head::Name,
         field: record::View<'_>,
@@ -96,7 +95,7 @@ impl Discard {
     }
 
     #[doc(hidden)]
-    pub fn store(&mut self, range: ops::Range<usize>) {
+    pub(in crate::field::metadata) fn store(&mut self, range: ops::Range<usize>) {
         match Authority::retained(range) {
             Some(saved) => self.core.authority = saved,
             None => self.core.control.reject(),
@@ -107,14 +106,13 @@ impl Discard {
         self,
         mut writer: storage::Writer<storage::Fields>,
         scratch: &mut storage::Scratch,
-    ) -> Decoded<rules::Discard> {
-        let outcome = self.core.control.finish();
-        if !matches!(outcome, block::Outcome::Request(plan) if plan.form() == block::Form::Connect)
-        {
+    ) -> Final<rules::Discard, C> {
+        let outcome = C::finish(self.core.control);
+        if !matches!(outcome, block::Outcome::Initial(control) if control.connect()) {
             writer.lease.truncate(0);
         }
         scratch.clear();
-        Decoded::new(
+        Final::new(
             writer.finish(),
             (),
             outcome.validation(),
@@ -124,16 +122,20 @@ impl Discard {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<Raw>() == 24);
-const _: () = assert!(core::mem::size_of::<Discard>() == 24);
+const _: () = {
+    assert!(core::mem::size_of::<Raw<block::Plan>>() == 24);
+    assert!(core::mem::size_of::<Raw<block::Response>>() == 24);
+    assert!(core::mem::size_of::<Discard<block::Plan>>() == 24);
+    assert!(core::mem::size_of::<Discard<block::Response>>() == 24);
+};
 
-impl rules::Validate for Raw {
+impl<C: block::Initial> rules::Validate for Raw<C> {
     fn value(&mut self, check: block::Validation) {
         self.core.value(check);
     }
 }
 
-impl rules::Validate for Discard {
+impl<C: block::Initial> rules::Validate for Discard<C> {
     fn value(&mut self, check: block::Validation) {
         self.core.value(check);
     }

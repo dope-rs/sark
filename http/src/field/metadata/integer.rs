@@ -204,18 +204,23 @@ where
 impl Sink for Cursor<'_> {
     type Error = Infallible;
 
+    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Infallible> {
+        // SAFETY: pack admits this codec's exact length; only this codec
+        // accesses the private cursor and its disjoint input bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.output.as_mut_ptr().add(self.written),
+                bytes.len(),
+            );
+        }
+        self.written += bytes.len();
+        Ok(())
+    }
+
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Infallible> {
         for bytes in slices {
-            // SAFETY: pack admits this codec's exact length; only this codec
-            // accesses the private cursor and its disjoint input bytes.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    self.output.as_mut_ptr().add(self.written),
-                    bytes.len(),
-                );
-            }
-            self.written += bytes.len();
+            self.write_slice(bytes)?;
         }
         Ok(())
     }

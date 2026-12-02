@@ -94,7 +94,7 @@ fn frames_release_budget() {
             .expect("resident budget");
         let owners = segment::FRAMES.try_scoped(&resident).expect("frame owners");
         let mut frames_storage = MaybeUninit::uninit();
-        let mut frames = slot::Vacant::new(&mut frames_storage).insert(Frames::from_scoped(owners).expect("frames"));
+        let mut frames = slot::raw::Vacant::new(&mut frames_storage).insert(Frames::from_scoped(owners).expect("frames"));
         let values = loop {
             let before = resident.resident();
             let outcome = Materialize::step(frames, NonZero::<usize>::MIN);
@@ -126,7 +126,7 @@ fn nested_release_budget() {
             .try_scoped(&resident)
             .expect("nested owners");
         let mut sequence_storage = MaybeUninit::uninit();
-        let mut sequence = slot::Vacant::new(&mut sequence_storage).insert(Nested::<Number>::new(owners).expect("nested sequence"));
+        let mut sequence = slot::raw::Vacant::new(&mut sequence_storage).insert(Nested::<Number>::new(owners).expect("nested sequence"));
         let values = loop {
             let before = resident.resident();
             let outcome = Materialize::step(sequence, NonZero::<usize>::MIN);
@@ -209,7 +209,7 @@ fn failed_scan_preserves_rejected_owner() {
             .expect("input owners");
         let held = owners[0].try_clone().expect("retained input owner");
         let mut output = MaybeUninit::uninit();
-        let mut decoder = Decoder::<segment::Number>::try_feed((), slot::Vacant::new(&mut output))
+        let mut decoder = Decoder::<segment::Number>::try_feed((), slot::raw::Vacant::new(&mut output))
             .expect("decoder");
         for owner in owners {
             assert!(decoder.get_mut().try_push(owner.into()).is_ok());
@@ -340,7 +340,7 @@ fn frames_error_release_budget() {
             .try_scoped(&resident)
             .expect("input owners");
         let mut frames_storage = MaybeUninit::uninit();
-        let mut frames = slot::Vacant::new(&mut frames_storage).insert(Frames::from_scoped(owners).expect("frames"));
+        let mut frames = slot::raw::Vacant::new(&mut frames_storage).insert(Frames::from_scoped(owners).expect("frames"));
         let error = loop {
             let before = resident.resident();
             let (outcome, activity) = Tracker::activity(|| Materialize::step(frames, NonZero::<usize>::MIN));
@@ -372,7 +372,7 @@ fn nested_error_release_budget() {
             .try_scoped(&resident)
             .expect("input owners");
         let mut nested_storage = MaybeUninit::uninit();
-        let mut nested = slot::Vacant::new(&mut nested_storage).insert(Nested::<RawSequence>::new(owners).expect("nested sequence"));
+        let mut nested = slot::raw::Vacant::new(&mut nested_storage).insert(Nested::<RawSequence>::new(owners).expect("nested sequence"));
         let error = loop {
             let before = resident.resident();
             let (outcome, activity) = Tracker::activity(|| Materialize::step(nested, NonZero::<usize>::MIN));
@@ -415,7 +415,7 @@ fn released_states_do_not_resume() {
 
         let owners = segment::FRAMES.try_scoped(&resident).expect("frame owners");
         let mut frames_storage = MaybeUninit::uninit();
-        let mut frames = slot::Vacant::new(&mut frames_storage).insert(Frames::from_scoped(owners).expect("frames"));
+        let mut frames = slot::raw::Vacant::new(&mut frames_storage).insert(Frames::from_scoped(owners).expect("frames"));
         assert!(frames.get_mut().release(&mut 0).is_pending());
         assert!(frames.get_mut().release(&mut 1).is_pending());
         assert_eq!(resident.resident(), segment::FRAMES.len() - 1);
@@ -433,7 +433,7 @@ fn released_states_do_not_resume() {
             .try_scoped(&resident)
             .expect("nested owners");
         let mut nested_storage = MaybeUninit::uninit();
-        let mut nested = slot::Vacant::new(&mut nested_storage).insert(Nested::<Number>::new(owners).expect("nested sequence"));
+        let mut nested = slot::raw::Vacant::new(&mut nested_storage).insert(Nested::<Number>::new(owners).expect("nested sequence"));
         assert!(nested.get_mut().release(&mut 0).is_pending());
         assert!(nested.get_mut().release(&mut 1).is_pending());
         assert_eq!(resident.resident(), segment::NESTED.len() - 1);

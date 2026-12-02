@@ -59,7 +59,7 @@ fn ignored_value_grammar() {
 #[test]
 fn string_rejection_does_not_allocate() {
     for input in NON_STRING_FIELDS {
-        let mut decoder = Decoder::<OwnedItem>::new(vec![resident::Shared::from(input)])
+        let mut decoder = Decoder::<OwnedItem>::new(vec![Shared::<resident::State<'_>>::from(input)])
             .expect("decoder");
         let error = Tracker::fail_after(0, || {
             loop {
@@ -122,7 +122,7 @@ fn optional_presence() {
         ));
     }
     let mut decoder =
-        Decoder::<NullableText>::new(vec![resident::Shared::from(NULL_TEXT_DUPLICATE)])
+        Decoder::<NullableText>::new(vec![Shared::<resident::State<'_>>::from(NULL_TEXT_DUPLICATE)])
             .expect("nullable decoder");
     assert!(matches!(
         Tracker::fail_after(0, || decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(()))),

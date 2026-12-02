@@ -40,18 +40,20 @@ pub struct Writer {
 }
 
 impl Writer {
-
     pub fn drive(
-        &mut self, run: &mut schedule::Runtime<key::Handle, Stage, Blocked>,
+        &mut self,
+        run: &mut schedule::Runtime<key::Handle, Stage, Blocked>,
     ) -> schedule::Report {
         let mut round = run.round::<false>();
         while let Some((entry, advance)) = round.next() {
-            let Some(permit) = self.permit() else { break; };
-            let class = advance.class();
-            advance.record(self.turn(permit, entry, class));
+            let Some(permit) = self.permit() else {
+                break;
+            };
+            self.turn(permit, entry, advance);
         }
         round.finish().1
     }
+
     fn permit(&mut self) -> Option<NonZero<usize>> {
         let permit = NonZero::new(self.remaining)?;
         self.remaining -= 1;
@@ -62,58 +64,66 @@ impl Writer {
         &mut self,
         permit: NonZero<usize>,
         mut slot: schedule::Entry<'_, key::Handle, Stage>,
-        class: schedule::WorkClass,
-    ) -> schedule::ControlTurn<Blocked> {
-        match class {
+        advance: schedule::Advance<'_, key::Handle, Blocked>,
+    ) {
+        match advance.class() {
             schedule::WorkClass::Control => {
-        self.invalid |= permit.get() != self.remaining + 1;
-        self.control += 1;
-        let value = slot.get_mut();
-        let turn = match value {
-            Stage::Head if self.control == 1 => {
-                schedule::ControlTurn::blocked(self.block.unwrap_or(Blocked::Egress))
-            }
-            Stage::Head => {
-                *value = Stage::Body;
-                schedule::ControlTurn::progress(schedule::WorkClass::Data)
-            }
-            Stage::Fused => {
-                *value = Stage::Body;
-                self.data += 1;
-                schedule::ControlTurn::fused(
-                    schedule::Turn::Blocked(Blocked::Egress),
-                    schedule::WorkClass::Data,
-                )
-            }
-            Stage::Body => {
-                self.idle += 1;
-                schedule::ControlTurn::idle()
-            }
-            Stage::Trailer => {
-                self.closed += 1;
-                schedule::ControlTurn::complete()
-            }
-        };
-        turn.apply(slot)
-    
+                self.invalid |= permit.get() != self.remaining + 1;
+                self.control += 1;
+                let value = slot.get_mut();
+                match value {
+                    Stage::Head if self.control == 1 => {
+                        advance.blocked(
+                            slot,
+                            self.block.unwrap_or(Blocked::Egress),
+                            schedule::WorkClass::Control,
+                        );
+                    }
+                    Stage::Head => {
+                        *value = Stage::Body;
+                        advance.progress(
+                            slot,
+                            schedule::WorkClass::Data,
+                            schedule::WorkClass::Control,
+                        );
+                    }
+                    Stage::Fused => {
+                        *value = Stage::Body;
+                        self.data += 1;
+                        advance.blocked(slot, Blocked::Egress, schedule::WorkClass::Data);
+                    }
+                    Stage::Body => {
+                        self.idle += 1;
+                        advance.idle(slot, schedule::WorkClass::Control);
+                    }
+                    Stage::Trailer => {
+                        self.closed += 1;
+                        advance.complete(slot, schedule::WorkClass::Control);
+                    }
+                }
             }
             schedule::WorkClass::Data => {
-        self.invalid |= permit.get() != self.remaining + 1 || !matches!(slot.get(), Stage::Body);
-        self.data += 1;
-        let turn = if self.data == 1 {
-            schedule::ControlTurn::fused(schedule::Turn::Blocked(match self.block {
-                Some(Blocked::Egress) => Blocked::Egress,
-                _ => Blocked::Stream,
-            }), schedule::WorkClass::Data)
-        } else {
-            *slot.get_mut() = Stage::Trailer;
-            schedule::ControlTurn::fused(schedule::Turn::Progress, schedule::WorkClass::Control)
-        };
-        turn.apply(slot)
-    
+                self.invalid |=
+                    permit.get() != self.remaining + 1 || !matches!(slot.get_mut(), Stage::Body);
+                self.data += 1;
+                if self.data == 1 {
+                    advance.blocked(
+                        slot,
+                        match self.block {
+                            Some(Blocked::Egress) => Blocked::Egress,
+                            _ => Blocked::Stream,
+                        },
+                        schedule::WorkClass::Data,
+                    );
+                } else {
+                    *slot.get_mut() = Stage::Trailer;
+                    advance.progress(
+                        slot,
+                        schedule::WorkClass::Control,
+                        schedule::WorkClass::Data,
+                    );
+                }
             }
         }
     }
-
-
 }
