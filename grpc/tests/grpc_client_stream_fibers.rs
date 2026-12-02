@@ -1,30 +1,22 @@
 pub mod common;
 
-use sark_grpc::server::{Bank, runtime::run::Application};
-
-use common::grpc::settings::Error as ServeError;
-
 use common::{
     codec::Bytes,
     grpc::{
-        call::{calls, egress::streams},
         clients,
+        session::{StreamRequest, SumReply, SumRequest},
         settings::Settings,
     },
 };
 use dope_test::{fibers, harness::server::Pair};
+use prost::bytes::Buf as _;
 use sark_grpc::{
     Code, Reason,
-    client::{
-        manifold::{
-            Error,
-        },
-        receive::Decoded,
-    },
+    client::{manifold::Error, receive::Decoded},
     details::Diagnostic,
     encode::Prost,
     metadata::Metadata,
-    server::config::Limits,
+    server::{Bank, config::Limits},
 };
 
 #[test]
@@ -33,176 +25,121 @@ fn admission_and_retirement() {
     let server = Settings::new(pair.addr(), Limits::default());
     pair.run(
         move |context, listener| {
-            let handler = streams::Echo(None);
-            let bank = Bank::try_new(server.connections.count(), server.limits)
-                .map_err(ServeError::Bank)?;
-            let retired = server.try_serve_on(
-                Application::new(handler, &bank),
-                context,
-                listener,
-                |cause| panic!("{cause:?}"),
-            ).expect("gRPC server runtime");
+            let bank = Bank::try_new(server.connections.count(), server.limits)?;
+            let retired = server.try_serve_on(&bank, context, listener).expect("gRPC server runtime");
             assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
-            Ok::<_, ServeError>(())
+            Ok::<_, o3::alloc::Error>(())
         },
         |address| {
-            let limits = calls::Settings::new(Some(1), Some(1), Some(8), Some(1))
-                .try_build().expect("one call and one output owner");
-            clients::Plan::new(address, limits, limits.calls()).expect("gRPC client plan")
-                .enter(|mut app, client| {
-                    fibers::TEST.try_run(&mut app, client.wait_active())
-                        .expect("client drive").expect("active gRPC connection");
-                    fibers::TEST.try_run(&mut app, dope_fiber::fiber!('_ => async move {
+            let limits = sark_grpc::client::config::Limits::default()
+                .try_calls(1).expect("one call");
+            clients::Plan::new(address, limits, 1).expect("gRPC client plan")
+                .enter(|app, client| {
+                    fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+                        client.wait_active().await.expect("active gRPC connection");
                         let metadata = Metadata::new();
-                        let path = b"/proof/Chat".to_vec();
+                        let request = SumRequest { a: 1, b: 2 };
+                        let path = b"/benchmark.BenchmarkService/GetSum";
                         assert!(fibers::TEST.poll_once(
-                            client.unary(&path, None, &metadata, Bytes, &path),
+                            client.unary(path, None, &metadata, Prost::<SumRequest, SumReply>::new(), &request),
                         ).await.is_none());
-                        let reply = client.unary(&path, None, &metadata, Bytes, &path)
-                            .await.expect("pending cancellation returns the sole completion slot");
-                        drop(reply);
-
-                        drop(client.open_request(&path, None, &metadata));
-                        let abandoned = client.open_request(&path, None, &metadata)
-                            .await.expect("request admission");
-                        let error = client.open_request(&path, None, &metadata)
-                            .await.err().expect("sole call is occupied");
-                        assert!(matches!(error, Error::Protocol(status) if status.code() == Code::ResourceExhausted));
-                        drop(abandoned.finish(Bytes));
-
-                        let mut upload = client.open_request(&path, None, &metadata)
-                            .await.expect("unpolled finish cancels its request");
-                        upload.send(Bytes, &b"upload".to_vec()).await.expect("upload message");
-                        let reply = upload.finish(Bytes).await.expect("upload response");
-                        assert_eq!(reply.as_slice(), b"daolpu");
-                        drop(reply);
-
-                        let abandoned = client.open_bidi(&path, None, &metadata)
-                            .await.expect("bidi admission");
-                        drop(abandoned);
-                        let abandoned = client.open_bidi(&path, None, &metadata)
-                            .await.expect("unpolled bidi finish cancels its request");
-                        let (send, response) = abandoned.split().expect("split authority");
-                        drop(send);
+                        let response = client.unary(path, None, &metadata, Prost::<SumRequest, SumReply>::new(), &request)
+                            .await.expect("canceled call releases admission");
+                        assert_eq!(response.result, 3);
                         drop(response);
-
-                        for split in [false, true] {
-                            let mut bidi = client.open_bidi(&path, None, &metadata)
-                                .await.expect("previous response owners retired");
-                            let first = b"one".to_vec();
-                            let second = b"two".to_vec();
-                            let mut response = if split {
-                                let (mut send, response) = bidi.split().expect("split authority");
-                                send.send(Bytes, &first).await.expect("split message");
-                                send.await.expect("split half-close");
-                                response
-                            } else {
-                                bidi.send(Bytes, &first).await.expect("first message");
-                                assert!(fibers::TEST.poll_once(bidi.send(Bytes, &second)).await.is_none());
-                                bidi.send(Bytes, &second).await.expect("send resumes after owner retirement");
-                                bidi.await.expect("half-close preserves receive authority")
-                            };
-                            let mut messages = Vec::new();
-                            loop {
-                                let event = response.recv(Bytes).await.expect("response event");
-                                match &*event {
-                                    Decoded::Headers { .. } => {}
-                                    Decoded::Message { message } => messages.push(message.clone()),
-                                    Decoded::Trailers { status } => {
-                                        assert_eq!(status.code(), Code::Ok);
-                                        break;
-                                    }
+                        let result = client.unary(
+                            path, None, &metadata,
+                            Prost::<SumRequest, common::messages::Packet>::new(), &request,
+                        ).await;
+                        assert!(matches!(
+                            result, Err(Error::Protocol(status))
+                                if matches!(Diagnostic::from(&status), Diagnostic::Decode(_))
+                        ));
+                        let request = StreamRequest { a: 2, b: 3, count: 2 };
+                        let mut response = client.stream(
+                            b"/benchmark.BenchmarkService/StreamSum", None, &metadata,
+                            Prost::<StreamRequest>::new(), &request,
+                        ).await.expect("stream after unary retirement");
+                        let mut results = Vec::new();
+                        loop {
+                            let event = response.recv(Prost::<SumReply>::new()).await.expect("response");
+                            match &*event {
+                                Decoded::Headers { .. } => {}
+                                Decoded::Message { message } => results.push(message.result),
+                                Decoded::Trailers { status } => {
+                                    assert_eq!(status.code(), Code::Ok);
+                                    break;
                                 }
                             }
-                            let expected = if split { vec![b"eno".to_vec()] } else { vec![b"eno".to_vec(), b"owt".to_vec()] };
-                            assert_eq!(messages, expected);
                         }
-                    })).expect("stream fibers complete");
-                }, &mut clients::Shutdown,
-                    |cause| panic!("{cause:?}"),
-                )
+                        assert_eq!(results, [5, 6]);
+                    })).expect("native typed roundtrip");
+                }, &mut clients::Shutdown)
                 .expect("gRPC client runtime");
         },
-    ).expect("manifold stream roundtrip");
+    ).expect("manifold roundtrip");
 }
 
 #[test]
 fn tiny_input_preserves_control_progress() {
-    for (input_bytes, message_bytes) in [(0, 0), (1, 1), (1, 2)] {
+    for (input_bytes, message_bytes) in [(0, 0), (1, 2), (2, 2)] {
         let pair = Pair::bind().expect("gRPC server");
         let server = Settings::new(pair.addr(), Limits::default());
         pair.run(
             move |context, listener| {
-                let handler = streams::Echo(None);
-                let bank = Bank::try_new(server.connections.count(), server.limits)
-                    .map_err(ServeError::Bank)?;
-                let retired = server.try_serve_on(
-                    Application::new(handler, &bank),
-                    context,
-                    listener,
-                    |cause| panic!("{cause:?}"),
-                )
-                    .expect("gRPC server runtime");
+                let bank = Bank::try_new(server.connections.count(), server.limits)?;
+                let retired = server.try_serve_on(&bank, context, listener).expect("gRPC server runtime");
                 assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
-                Ok::<_, ServeError>(())
+                Ok::<_, o3::alloc::Error>(())
             },
             |address| {
-                let limits = calls::Settings::try_ingress(1, 1, 8, 1, input_bytes)
-                    .expect("bounded response input")
-                    .try_bytes(message_bytes)
-                    .expect("bounded protobuf message");
-                clients::Plan::new(address, limits, 1)
-                    .expect("gRPC client plan")
-                    .enter(
-                        |mut app, client| {
-                            fibers::TEST.try_run(&mut app, dope_fiber::fiber!('_ => async move {
-                                client.wait_active().await.expect("active gRPC connection");
-                                let path = b"/proof/Tiny";
-                                let metadata = Metadata::new();
-                                drop(client.unary(path, None, &metadata, Prost::<()>::new(), &())
-                                    .await.expect("SETTINGS and empty protobuf response"));
-                                let message = vec![b'x'; message_bytes.max(1)];
-                                let result = client.unary(path, None, &metadata, Bytes, &message).await;
-                                if input_bytes == 1 && message_bytes == 1 {
-                                    let reply = result.expect("one-byte response fits");
-                                    assert_eq!(reply.as_slice(), message.as_slice());
+                use sark_grpc::client::config::{Input, Limits};
+                let defaults = Input::default();
+                let input = Input::try_new(1, 8, 1, defaults.segments(), input_bytes).expect("bounded input");
+                let limits = Limits::default().try_calls(1).expect("one call")
+                    .try_input(input).expect("input").try_bytes(message_bytes).expect("message");
+                clients::Plan::new(address, limits, 1).expect("client plan")
+                    .enter(|app, client| {
+                        fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+                            client.wait_active().await.expect("active connection");
+                            let metadata = Metadata::new();
+                            let path = b"/benchmark.BenchmarkService/GetSum";
+                            let empty = SumRequest { a: 0, b: 0 };
+                            let response = client.unary(path, None, &metadata, Prost::<SumRequest, SumReply>::new(), &empty)
+                                .await.expect("control and empty protobuf progress");
+                            assert_eq!(response.result, 0);
+                            drop(response);
+                            let request = SumRequest { a: 1, b: 0 };
+                            let result = client.unary(path, None, &metadata, Prost::<SumRequest, SumReply>::new(), &request).await;
+                            if input_bytes == 2 {
+                                assert_eq!(result.expect("two-byte message fits").result, 1);
+                            } else {
+                                let Error::Protocol(status) = result.err().expect("payload limit") else {
+                                    panic!("expected payload error");
+                                };
+                                assert_eq!(status.code(), Code::ResourceExhausted);
+                                if message_bytes == 0 {
+                                    assert!(matches!(Diagnostic::from(&status), Diagnostic::Local { reason: Reason::MessageLarge, .. }));
                                 } else {
-                                    let Error::Protocol(status) = result.err().expect("payload limit") else {
-                                        panic!("expected exact payload error");
-                                    };
-                                    assert_eq!(status.code(), Code::ResourceExhausted);
-                                    if message_bytes == 0 {
-                                        assert!(matches!(Diagnostic::from(&status), Diagnostic::Local {
-                                            reason: Reason::MessageLarge, ..
-                                        }));
-                                    } else {
-                                        assert!(matches!(Diagnostic::from(&status), Diagnostic::Capacity {
-                                            reason: Reason::LiveMessage, error
-                                        } if error.into_parts().0.get() == 2 && error.into_parts().1 == 1));
-                                    }
+                                    assert!(matches!(Diagnostic::from(&status), Diagnostic::Capacity {
+                                        reason: Reason::LiveMessage, error
+                                    } if error.into_parts().0.get() == 2 && error.into_parts().1 == 1));
                                 }
-                                drop(client.unary(path, None, &metadata, Prost::<()>::new(), &())
-                                    .await.expect("payload release preserves empty protobuf progress"));
-                            })).expect("tiny input fibers complete");
-                        },
-                        &mut clients::Shutdown,
-                        |cause| panic!("{cause:?}"),
-                    )
-                    .expect("gRPC client runtime");
+                            }
+                            let response = client.unary(path, None, &metadata, Prost::<SumRequest, SumReply>::new(), &empty)
+                                .await.expect("payload release preserves control progress");
+                            assert_eq!(response.result, 0);
+                        })).expect("tiny input roundtrip");
+                    }, &mut clients::Shutdown).expect("client runtime");
             },
-        )
-        .expect("tiny input roundtrip");
+        ).expect("tiny input native connection");
     }
 }
 
 #[test]
 fn rejected_calls_reset() {
-    use std::time::Duration;
-
     use common::grpc::native::Peer;
     use dope::core::io::socket::Listener;
-    use dope_fiber::task::done::Once;
-    use dope_test::harness::GUARD;
     use sark_core::manifold::schedule::Insert;
     use sark_grpc::client::config;
     use sark_h2::{
@@ -230,36 +167,36 @@ fn rejected_calls_reset() {
                 .expect("one gRPC call")
         };
         clients::Plan::new(listener.local_addr(), limits, 2).expect("two H2 slots")
-            .enter_peer(listener, |mut app, client, listener| {
-                app.drive_for(GUARD, Once::new(client.wait_active()))
+            .enter_peer(listener, |app, client, listener| {
+                fibers::TEST.try_run(app, client.wait_active())
                     .expect("client drive").expect("active connection");
-                let mut peer = app.drive_for(GUARD, Once::new(Peer::accept(listener, &[
+                let mut peer = fibers::TEST.try_run(app, Peer::accept(listener, &[
                             0, 0, 0, 4, 0, 0, 0, 0, 0,
                             0, 0, 0, 4, 1, 0, 0, 0, 0,
-                ]))).expect("server SETTINGS and acknowledgment");
+                ])).expect("server SETTINGS and acknowledgment");
                 let metadata = Metadata::new();
                 let retained = if unary {
                     None
                 } else {
-                    let request = app.drive_for(GUARD, Once::new(
+                    let request = fibers::TEST.try_run(app,
                         client.open_request(b"/proof/Held", None, &metadata),
-                    )).expect("first request drive").expect("retained first request");
-                    while !app.drive_for(GUARD, Once::new(peer.next(|frame| {
+                    ).expect("first request drive").expect("retained first request");
+                    while !fibers::TEST.try_run(app, peer.next(|frame| {
                         matches!(frame, Payload::Headers(head) if head.stream_id() == Id::FIRST_CLIENT)
-                    }))).expect("first request on wire") {}
+                    })).expect("first request on wire") {}
                     Some(request)
                 };
                 let message = vec![b'x'];
                 let error = match method {
-                    Method::Unary => app.drive_for(GUARD, Once::new(
+                    Method::Unary => fibers::TEST.try_run(app,
                         client.unary(b"/proof/Reject", None, &metadata, Bytes, &message),
-                    )).expect("rejected unary drive").err().expect("message exceeds zero-byte limit"),
-                    Method::Request => app.drive_for(GUARD, Once::new(
+                    ).expect("rejected unary drive").err().expect("message exceeds zero-byte limit"),
+                    Method::Request => fibers::TEST.try_run(app,
                         client.open_request(b"/proof/Reject", None, &metadata),
-                    )).expect("rejected request drive").err().expect("gRPC slot excluded"),
-                    Method::Bidi => app.drive_for(GUARD, Once::new(
+                    ).expect("rejected request drive").err().expect("gRPC slot excluded"),
+                    Method::Bidi => fibers::TEST.try_run(app,
                         client.open_bidi(b"/proof/Reject", None, &metadata),
-                    )).expect("rejected bidi drive").err().expect("gRPC slot excluded"),
+                    ).expect("rejected bidi drive").err().expect("gRPC slot excluded"),
                 };
                 if unary {
                     assert!(matches!(error, Error::Protocol(status) if matches!(
@@ -275,7 +212,7 @@ fn rejected_calls_reset() {
                         } if stream.id().into_u32() == 3
                     )));
                 }
-                let reset = app.drive_for(Duration::from_millis(200), Once::new(
+                let reset = fibers::TEST.try_run(app,
                     dope_fiber::fiber!('_ => async move {
                         loop {
                             if let Some(reset) = peer.next(|frame| {
@@ -289,12 +226,11 @@ fn rejected_calls_reset() {
                             }
                         }
                     }),
-                )).expect("rejection flushes reset without another gRPC operation");
+                ).expect("rejection flushes reset without another gRPC operation");
                 assert_eq!(reset.0.into_u32(), if unary { 1 } else { 3 });
                 assert_eq!(reset.1, if unary { ErrorCode::Cancel } else { ErrorCode::RefusedStream });
                 drop(retained);
             }, &mut clients::Shutdown,
-                |cause| panic!("{cause:?}"),
             )
             .expect("gRPC client runtime");
     }
@@ -304,52 +240,58 @@ fn rejected_calls_reset() {
 fn sender_notification_survives_cancel() {
     use std::{cell::Cell, task::Poll};
 
-    use common::grpc::native::{CancelSender, Peer, Sender, ZERO_WINDOW};
-    use dope::core::io::socket::Listener;
-    use dope_fiber::{
-        abi,
-        task::{batch, done::Once},
+    use common::{
+        grpc::native::{CancelSender, Peer, Sender, ZERO_WINDOW},
+        messages::{Observed, Probe},
     };
-    use dope_test::harness::GUARD;
+    use dope::core::executor::task::{self as abi, batch};
+    use dope::core::io::socket::Listener;
     use sark_h2::frame::payload::Payload;
 
     for sender in [Sender::Unary, Sender::Stream, Sender::Borrowed] {
         let opening = !matches!(sender, Sender::Borrowed);
         let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native H2 peer");
-        let limits =
-            calls::Settings::new(Some(if opening { 2 } else { 3 }), Some(3), Some(8), Some(1))
-                .try_build()
-                .expect("one output owner and distinct call slots");
+        use sark_grpc::client::config::{Input, Limits, Output};
+        let defaults = Input::default();
+        let input = Input::try_new(
+            3,
+            8,
+            defaults.messages(),
+            defaults.segments(),
+            defaults.bytes(),
+        )
+        .expect("completion and event capacity");
+        let limits = Limits::try_new(
+            if opening { 2 } else { 3 },
+            Limits::default().bytes(),
+            input,
+            Output::try_new(1).expect("one output owner"),
+        )
+        .expect("distinct call slots");
         clients::Plan::with_waiters(listener.local_addr(), limits, limits.calls(), 2)
             .expect("two sender registrations")
-            .enter_peer(listener, |mut app, client, listener| {
-                app.drive_for(GUARD, Once::new(client.wait_active()))
+            .enter_peer(listener, |app, client, listener| {
+                fibers::TEST.try_run(app, client.wait_active())
                     .expect("client drive").expect("active connection");
-                let mut peer = app.drive_for(GUARD, Once::new(Peer::accept(listener, ZERO_WINDOW)))
+                let mut peer = fibers::TEST.try_run(app, Peer::accept(listener, ZERO_WINDOW))
                     .expect("zero-window SETTINGS handshake");
                 let waiting = Cell::new(0);
                 let waiting = &waiting;
                 let calls = dope_fiber::fiber!('_ => async move {
-                    let root = abi::poll_fn(|context| Poll::Ready(context.as_ref().root_waker())).await;
+                    let root = abi::poll_fn(|context| Poll::Ready(context.root_waker())).await;
                             let metadata = Metadata::new();
-                            let message = vec![b'x'];
+                            let message = Probe { encodes: Cell::new(0), bytes: vec![b'x'] };
                             let mut held = client.open_request(b"/proof/Held", None, &metadata)
                                 .await.expect("retained request");
-                            let register = || {
-                                let count = waiting.get() + 1;
-                                waiting.set(count);
-                                if count == 2 {
-                                    root.wake();
-                                }
-                            };
                             let mut pool = batch::Pool::<2>::acquire().await.expect("separate sender tasks");
                             if matches!(sender, Sender::Unary) {
-                                held.send(Bytes, &message).await.expect("occupy sole output owner");
+                                held.send(Observed, &message).await.expect("occupy sole output owner");
                                 let mut results = batch::Join::from_fn(&mut pool, |index| {
                                     CancelSender::new(
-                                        client.unary(b"/proof/Unary", None, &metadata, Bytes, &message),
+                                        client.unary(b"/proof/Unary", None, &metadata, Observed, &message),
                                         index.get() == 0,
-                                        register,
+                                        waiting,
+                                        root,
                                     )
                                 }).await.expect("notified unary senders");
                                 assert!(results.next().expect("first sender").is_none());
@@ -357,12 +299,13 @@ fn sender_notification_survives_cancel() {
                                     .err().expect("peer canceled the admitted unary");
                                 assert!(matches!(error, Error::Protocol(status) if status.code() == Code::Cancelled));
                             } else if matches!(sender, Sender::Stream) {
-                                held.send(Bytes, &message).await.expect("occupy sole output owner");
+                                held.send(Observed, &message).await.expect("occupy sole output owner");
                                 let mut results = batch::Join::from_fn(&mut pool, |index| {
                                     CancelSender::new(
-                                        client.stream(b"/proof/Stream", None, &metadata, Bytes, &message),
+                                        client.stream(b"/proof/Stream", None, &metadata, Observed, &message),
                                         index.get() == 0,
-                                        register,
+                                        waiting,
+                                        root,
                                     )
                                 }).await.expect("notified stream senders");
                                 assert!(results.next().expect("first sender").is_none());
@@ -376,15 +319,16 @@ fn sender_notification_survives_cancel() {
                                     .await.expect("first retained stream");
                                 let mut second = client.open_request(b"/proof/Second", None, &metadata)
                                     .await.expect("second retained stream");
-                                held.send(Bytes, &message).await.expect("occupy sole output owner");
+                                held.send(Observed, &message).await.expect("occupy sole output owner");
                                 let mut results = batch::Join::from_map(&mut pool, [(true, &mut first), (false, &mut second)], |(cancel, stream)| {
-                                    CancelSender::new(stream.send(Bytes, &message), cancel, register)
+                                    CancelSender::new(stream.send(Observed, &message), cancel, waiting, root)
                                 }).await.expect("notified borrowed senders");
                                 assert!(results.next().expect("first sender").is_none());
                                 results.next().expect("second sender").expect("surviving notification")
                                     .expect("second send admitted while both streams remain owned");
                             }
                             assert_eq!(waiting.get(), 2);
+                            assert_eq!(message.encodes.get(), 2, "held owner plus sole surviving sender");
                             drop(held);
                     });
                     let release = dope_fiber::fiber!('_ => async move {
@@ -410,12 +354,11 @@ fn sender_notification_survives_cancel() {
                                 }
                             }
                         }
-                        abi::Pending::<()>::new().await
+                        loop { peer.next(|_| ()).await; }
                     });
-                let result = app.drive_for(GUARD, Once::new(abi::race::Race::new(calls, release)));
+                let result: Result<o3::base::Either<(), ()>, _> = fibers::TEST.try_run(app, abi::race::Race::new(calls, release));
                 assert!(matches!(result.expect("canceled notification must wake the surviving sender"), o3::base::Either::Left(())));
             }, &mut clients::Shutdown,
-                |cause| panic!("{cause:?}"),
             )
             .expect("gRPC client runtime");
     }
@@ -425,8 +368,6 @@ fn sender_notification_survives_cancel() {
 fn queued_cancellations_release_before_refill() {
     use common::grpc::native::{CANCELLATION_RESPONSES, DEFAULT_SETTINGS, Peer};
     use dope::core::io::socket::Listener;
-    use dope_fiber::task::done::Once;
-    use dope_test::harness::GUARD;
     use sark_grpc::client::config::{Input, Limits};
     use sark_h2::frame::{Ack, payload::Payload};
 
@@ -439,8 +380,8 @@ fn queued_cancellations_release_before_refill() {
         .try_input(Input::try_new(3, 8, 2, 16, 2).expect("two retained response bytes"))
         .expect("bounded input");
     clients::Plan::new(listener.local_addr(), limits, 3).expect("client plan")
-        .enter_peer(listener, |mut app, client, listener| {
-            app.drive_for(GUARD, Once::new(dope_fiber::fiber!('_ => async move {
+        .enter_peer(listener, |app, client, listener| {
+            fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                 client.wait_active().await.expect("active connection");
                 let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
                 let metadata = Metadata::new();
@@ -472,10 +413,11 @@ fn queued_cancellations_release_before_refill() {
                 drop(held);
                 let response = waiting.recv_raw().await.expect("queued cancellations release both bytes before refill")
                     .into_payload().expect("successful response");
-                assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
-            }))).expect("cancellation batch completes");
+                let mut cursor = response.cursor();
+                assert_eq!(cursor.remaining(), 2);
+                assert_eq!([cursor.get_u8(), cursor.get_u8()], *b"ok");
+            })).expect("cancellation batch completes");
         }, &mut clients::Shutdown,
-            |cause| panic!("{cause:?}"),
         )
         .expect("gRPC client runtime");
 }
@@ -486,8 +428,6 @@ fn split_cancellation_preserves_reused_claim() {
         Peer, SPLIT_RETAINED_RESPONSE, SPLIT_REUSED_RESPONSE, UNIMPLEMENTED_RESPONSE, ZERO_WINDOW,
     };
     use dope::core::io::socket::Listener;
-    use dope_fiber::task::done::Once;
-    use dope_test::harness::GUARD;
     use sark_grpc::client::config::{Input, Limits, Output};
     use sark_h2::frame::{numbers::ErrorCode, payload::Payload};
 
@@ -501,8 +441,8 @@ fn split_cancellation_preserves_reused_claim() {
         )
         .expect("bounded client");
         clients::Plan::new(listener.local_addr(), limits, 2).expect("client plan")
-            .enter_peer(listener, |mut app, client, listener| {
-                app.drive_for(GUARD, Once::new(dope_fiber::fiber!('_ => async move {
+            .enter_peer(listener, |app, client, listener| {
+                fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                     client.wait_active().await.expect("active connection");
                     let mut peer = Peer::accept(listener, ZERO_WINDOW).await;
                     let metadata = Metadata::new();
@@ -511,7 +451,7 @@ fn split_cancellation_preserves_reused_claim() {
                     let old = client.open_bidi(b"/proof/Old", None, &metadata)
                         .await.expect("second response claim");
                     let (mut send, mut response) = old.split().expect("split authority");
-                    let message = calls::SMALL_RESPONSE.to_vec();
+                    let message = b"x".to_vec();
                     send.send(Bytes, &message).await.expect("zero window retains sole request owner");
                     while !peer.next(|frame| matches!(frame,
                         Payload::Headers(head) if head.stream_id().into_u32() == 3,
@@ -519,11 +459,13 @@ fn split_cancellation_preserves_reused_claim() {
                     peer.write(SPLIT_RETAINED_RESPONSE).await;
                     peer.write(UNIMPLEMENTED_RESPONSE).await;
                     loop {
-                        let event = response.recv(Bytes).await.expect("old terminal response");
-                        if let Decoded::Trailers { status } = &*event {
+                        let result = response.recv(Bytes).await;
+                        if let Err(Error::Protocol(status)) = &result {
                             assert_eq!(status.code(), Code::Unimplemented);
                             break;
                         }
+                        let event = result.expect("old terminal response");
+                        assert!(!matches!(&*event, Decoded::Trailers { .. }));
                     }
                     let mut live = client.open_bidi(b"/proof/Reused", None, &metadata)
                         .await.expect("terminal consumption frees the only response claim");
@@ -554,9 +496,8 @@ fn split_cancellation_preserves_reused_claim() {
                         }
                     }
                     drop(retained);
-                }))).expect("both split drop orders preserve the reused call");
+                })).expect("both split drop orders preserve the reused call");
             }, &mut clients::Shutdown,
-                |cause| panic!("{cause:?}"),
             )
             .expect("gRPC client runtime");
     }

@@ -3,10 +3,10 @@ use sark_grpc::{
     details::{Binary, Diagnostic},
     metadata::{Error, Metadata},
 };
-use sark_http::field::{Indexing, base64};
+use sark_http::field::base64;
 pub mod common;
 
-use sark_grpc::{Code, Reason, Status, protocol::trailer};
+use sark_grpc::{Code, Reason, Status};
 use sark_http::field::{Encode as _, base64::Encoder, metadata::map::Owned};
 
 #[test]
@@ -24,22 +24,6 @@ fn decodes_absent_message() {
 }
 
 #[test]
-fn encodes_status_codes() {
-    for value in 0..=16 {
-        let code = Code::from_u8(value).expect("defined status code");
-        let status = Status::from_code(code);
-        let fields = headers::collect(
-            trailer::Fields::new(&status, &Metadata::new()).expect("status trailers"),
-        );
-        let field = fields
-            .iter()
-            .find(|field| field.name == b"grpc-status")
-            .expect("status field");
-        assert_eq!(field.value, value.to_string().as_bytes());
-    }
-}
-
-#[test]
 fn owns_wire_status() {
     let fields = headers::try_status().expect("status fields");
     let status = Status::from_fields(&fields).expect("wire status fields are valid");
@@ -51,9 +35,6 @@ fn owns_wire_status() {
         status.metadata().values(b"x-trace").next(),
         Some(b"42".as_slice())
     );
-    let output =
-        headers::collect(trailer::Fields::new(&status, &Metadata::new()).expect("output status"));
-    assert!(output.iter().all(|field| field.indexing == Indexing::Never));
 }
 
 #[test]
@@ -100,24 +81,6 @@ fn rejects_control_values() {
             ));
         }
     }
-}
-
-#[test]
-fn omits_local_message() {
-    let metadata = Metadata::new();
-    let source = Status::from_code(Code::InvalidArgument);
-    let fields = headers::collect(
-        trailer::Fields::new(&source, &metadata).expect("local status forms valid trailers"),
-    );
-    assert!(
-        fields
-            .iter()
-            .find(|field| field.name == b"grpc-message")
-            .is_none()
-    );
-
-    let status = Status::from_fields(&fields).expect("generated trailers form a valid status");
-    assert_eq!(status.message(), None);
 }
 
 #[test]

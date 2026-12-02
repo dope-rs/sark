@@ -1,28 +1,18 @@
 pub mod common;
 
-use std::{cell::Cell, pin::Pin, task::Poll, time::Duration};
+use std::{cell::Cell, task::Poll};
 
 use common::{
     codec::Bytes,
     grpc::{
-        call::calls,
         clients,
         native::{Peer, UNIMPLEMENTED_RESPONSE, ZERO_WINDOW},
     },
 };
+use dope::core::executor::task::{self as abi, batch, context};
 use dope::core::io::socket::Listener;
-use dope_fiber::{
-    abi, context,
-    task::{batch, done::Once},
-};
-use dope_test::harness::GUARD;
-use sark_grpc::{
-    client::manifold::{
-        Error,
-    },
-    details::Diagnostic,
-    metadata::Metadata,
-};
+use dope_test::fibers;
+use sark_grpc::{client::manifold::Error, details::Diagnostic, metadata::Metadata};
 use sark_h2::{
     conn,
     frame::{numbers::ErrorCode, payload::Payload},
@@ -31,44 +21,53 @@ use sark_h2::{
 #[test]
 fn finish_wakes_sender() {
     let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native H2 peer");
-    let limits = calls::Settings::new(Some(2), Some(1), Some(1), Some(1))
-        .try_build()
-        .expect("one output owner and unary completion");
+    use sark_grpc::client::config::{Input, Limits, Output};
+    let defaults = Input::default();
+    let limits = Limits::try_new(
+        2,
+        Limits::default().bytes(),
+        Input::try_new(
+            1,
+            1,
+            defaults.messages(),
+            defaults.segments(),
+            defaults.bytes(),
+        )
+        .expect("one completion"),
+        Output::try_new(1).expect("one output owner"),
+    )
+    .expect("limits");
     let (result, finished, quiet) = clients::Plan::new(listener.local_addr(), limits, 2)
         .expect("client plan")
         .enter_peer(
             listener,
-            |mut app, client, listener| {
-                app.drive_for(GUARD, Once::new(client.wait_active()))
+            |app, client, listener| {
+                fibers::TEST
+                    .try_run(app, client.wait_active())
                     .expect("client drive")
                     .expect("active connection");
-                let mut peer = app
-                    .drive_for(GUARD, Once::new(Peer::accept(listener, ZERO_WINDOW)))
+                let mut peer = fibers::TEST
+                    .try_run(app, Peer::accept(listener, ZERO_WINDOW))
                     .expect("zero-window SETTINGS handshake");
                 let metadata = Metadata::new();
-                let mut request = app
-                    .drive_for(
-                        GUARD,
-                        Once::new(client.open_request(b"/proof/Reset", None, &metadata)),
-                    )
+                let mut request = fibers::TEST
+                    .try_run(app, client.open_request(b"/proof/Reset", None, &metadata))
                     .expect("request drive")
                     .expect("request admission");
-                app.drive_for(GUARD, Once::new(request.send(Bytes, &b"queued".to_vec())))
+                fibers::TEST
+                    .try_run(app, request.send(Bytes, &b"queued".to_vec()))
                     .expect("send drive")
                     .expect("occupy sole request owner");
-                let mut second = app
-                    .drive_for(
-                        GUARD,
-                        Once::new(client.open_request(b"/proof/Blocked", None, &metadata)),
-                    )
+                let mut second = fibers::TEST
+                    .try_run(app, client.open_request(b"/proof/Blocked", None, &metadata))
                     .expect("second request drive")
                     .expect("second request admission");
                 for expected in [1, 3] {
                     let observe = &mut peer;
-                    let id = app
-                        .drive_for(
-                            GUARD,
-                            Once::new(dope_fiber::fiber!('_ => async move {
+                    let id = fibers::TEST
+                        .try_run(
+                            app,
+                            dope_fiber::fiber!('_ => async move {
                                 loop {
                                     if let Some(id) = observe.next(|frame| match frame {
                                         Payload::Headers(head) => Some(head.stream_id()),
@@ -77,17 +76,19 @@ fn finish_wakes_sender() {
                                         break id;
                                     }
                                 }
-                            })),
+                            }),
                         )
                         .expect("request headers");
                     assert_eq!(id.into_u32(), expected);
                 }
-                app.drive_for(GUARD, Once::new(peer.write(UNIMPLEMENTED_RESPONSE)))
+                fibers::TEST
+                    .try_run(app, peer.write(UNIMPLEMENTED_RESPONSE))
                     .expect("terminal response fills unary completion slot");
-                app.drive_for(GUARD, Once::new(peer.write(&[0, 0, 0, 0, 0, 0, 0, 0, 1])))
+                fibers::TEST
+                    .try_run(app, peer.write(&[0, 0, 0, 0, 0, 0, 0, 0, 1]))
                     .expect("empty DATA before response HEADERS");
                 let observe = &mut peer;
-                let reset = app.drive_for(GUARD, Once::new(dope_fiber::fiber!('_ => async move {
+                let reset = fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                 loop {
                     if let Some(reset) = observe.next(|frame| match frame {
                         Payload::RstStream(reset) => Some((reset.stream_id(), reset.error())),
@@ -96,32 +97,28 @@ fn finish_wakes_sender() {
                         break reset;
                     }
                 }
-            }))).expect("native rejection retires stream before finish");
+            })).expect("native rejection retires stream before finish");
                 assert_eq!(reset.0.into_u32(), 1);
                 assert_eq!(reset.1, ErrorCode::ProtocolError);
                 let mut left = 16;
-                let quiet = app
-                    .drive_for(
-                        GUARD,
-                        Once::new(abi::poll_fn(
-                            |mut ctx: Pin<&mut context::Context<'_, '_>>| {
-                                let ready = ctx.as_mut().driver().driver_ref().ready().has_ready();
-                                if !ready || left == 0 {
-                                    return Poll::Ready(!ready);
-                                }
-                                left -= 1;
-                                ctx.wake();
-                                Poll::Pending
-                            },
-                        )),
+                let quiet = fibers::TEST
+                    .try_run(
+                        app,
+                        abi::poll_fn(|ctx: &mut context::Context<'_, '_>| {
+                            let ready = ctx.driver().driver_ref().ready().has_ready();
+                            if !ready || left == 0 {
+                                return Poll::Ready(!ready);
+                            }
+                            left -= 1;
+                            ctx.wake();
+                            Poll::Pending
+                        }),
                     )
                     .expect("observe scheduler with blocked reset and silent peer");
                 let finished = Cell::new(false);
                 let seen = &finished;
                 let send = &mut second;
-                let result = app.drive_for(
-                Duration::from_secs(1),
-                Once::new(dope_fiber::fiber!('_ => async move {
+                let result = fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                     let mut pool = batch::Pool::<2>::acquire().await.expect("two task slots");
                     let tasks = [(None, Some(send)), (Some(request), None)];
                     batch::Join::from_map(&mut pool, tasks, |(request, send)| {
@@ -145,12 +142,10 @@ fn finish_wakes_sender() {
                             }
                         })
                     }).await.expect("independently scheduled send and finish");
-                })),
-            );
+                }));
                 (result, finished.get(), quiet)
             },
             &mut clients::Shutdown,
-            |cause| panic!("{cause:?}"),
         )
         .expect("client runtime");
     assert!(finished, "finish failed after releasing its queued owner");

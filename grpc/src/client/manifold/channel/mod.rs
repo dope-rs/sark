@@ -1,35 +1,32 @@
 use o3::base::Either;
-use std::{cell, num::NonZero, ops::ControlFlow};
+use std::{cell, convert::Infallible, num::NonZero, ops::ControlFlow};
 
+use dope::core::client;
 use dope::core::driver;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::app;
 use dope::core::driver::schedule::ready::wake;
 use dope::manifold::app::{creation, env};
-use dope::manifold::client::{conn, port, session};
 use dope::manifold::client::session::codec::staging;
 use dope::manifold::client::session::ingress;
+use dope::manifold::client::{conn, port, side};
 use dope::manifold::network::client::Pool;
 use dope::manifold::network::client::topology::plan;
-use dope::manifold::service;
-use dope::manifold::service::{bindings, health, sync};
-use dope::net;
-use dope::manifold::network::connection::egress::pair;
+use dope::manifold::network::connection::{egress::pair, pool::change};
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::domain;
-use dope::core::client;
+use dope::manifold::service;
+use dope::manifold::service::{bindings::failures, health, sync};
+use dope::net;
 use dope::runtime::random::HashState;
 use o3::{
     base::cell::region,
-    buffer::pool,
+    buffer::{pool, segments},
     depot::queue::resident::Fixed,
 };
 use sark_h2::stream;
 use wake::{fanout, queue, table};
 
-use crate::client::{
-    manifold::{Driver, conn::State, ops::cancels, settings},
-};
+use crate::client::manifold::{Driver, conn::State, ops::cancels, settings};
 
 mod handle;
 mod unary;
@@ -40,9 +37,9 @@ pub use unary::Unary;
 pub(in crate::client::manifold) struct Shared<'d, ID: Identity> {
     pub(in crate::client::manifold) change_waiters: fanout::Set<'d>,
     pub(in crate::client::manifold) sender_waiters: queue::Queue<'d, Fixed<1>>,
-    completion_waiters: table::Table<'d>,
+    pub(in crate::client::manifold) completion_waiters: table::Table<'d>,
     sender_wake: cell::Cell<SenderWake>,
-    state: region::Value<region::Identity<'d, 1>, State<'d, ID>>,
+    pub(in crate::client::manifold) state: region::Value<region::Identity<'d, 1>, State<'d, ID>>,
     pub(in crate::client::manifold) cancels: cancels::Queue<'d, ID>,
 }
 
@@ -79,11 +76,11 @@ impl<'d, ID: Identity> Shared<'d, ID> {
 
     pub(in crate::client::manifold) fn wake_space(&self, state: &State<'d, ID>) {
         if self.sender_waiters.has_waiters() {
-            self.publish_capacity(state.owner_cap());
+            self.publish(state.owner_cap());
         }
     }
 
-    pub(in crate::client::manifold) fn publish_capacity(&self, slots: usize) {
+    pub(in crate::client::manifold) fn publish(&self, slots: usize) {
         let Some(slots) = NonZero::new(slots) else {
             return;
         };
@@ -139,34 +136,45 @@ impl<'d, ID: Identity> Shared<'d, ID> {
         &'a self,
         token: &'a mut region::Token<region::Identity<'d, 1>>,
     ) -> &'a mut State<'d, ID> {
-        table::Table::with_source(
-            raw::Source { shared: self, token: &mut *token },
-            |state, scope, sink| {
-                self.drain(state, &(scope, sink));
-            },
-        );
-        token.borrow_mut(&self.state)
+        let state = token.borrow_mut(&self.state);
+        self.drain(state);
+        state
     }
 
     pub(in crate::client::manifold) fn drain(
         &self,
         state: &mut State<'d, ID>,
-        done: &impl crate::client::receive::policies::Policy,
     ) -> cancels::Empty<'_, 'd, ID> {
         let mut changed = None;
         let idle = loop {
-            let (conn, call) = match self.cancels.pop() {
+            let (conn, key, stream) = match self.cancels.pop() {
                 Ok(call) => call,
                 Err(idle) => break idle,
             };
             if let Some(session) = state.get_mut(conn) {
-                call.cancel(session, done);
+                if session.cancel(stream, &self.completion_waiters).is_none() {
+                    match key {
+                        cancels::Key::Unary(key) => {
+                            session
+                                .ingress
+                                .claims
+                                .cancel_unary(key, &mut session.ingress.fault);
+                        }
+                        cancels::Key::Stream(key) => {
+                            session
+                                .ingress
+                                .claims
+                                .cancel_feed(key, &mut session.ingress.fault);
+                        }
+                        cancels::Key::Call(_) => {}
+                    }
+                }
                 changed = Some(conn);
             }
         };
         if let Some(conn) = changed {
             if let Some(session) = state.get_mut(conn) {
-                session.state.refill(done);
+                session.refill(&self.completion_waiters);
             }
             self.wake_space(state);
             state.signal(conn);
@@ -174,16 +182,14 @@ impl<'d, ID: Identity> Shared<'d, ID> {
         idle
     }
 
-    pub(in crate::client::manifold) fn register<T>(
+    pub(in crate::client::manifold) fn register(
         &self,
         state: &mut State<'d, ID>,
         conn: conn::Id<'d, ID>,
         key: cancels::Key,
         stream: stream::Key,
-        value: T,
-        done: &impl crate::client::receive::policies::Policy,
-    ) -> cancels::Registered<T> {
-        self.drain(state, done).register(conn, key, stream, value)
+    ) {
+        self.drain(state).register(conn, key, stream)
     }
 
     pub(in crate::client::manifold) fn try_new(
@@ -212,39 +218,61 @@ impl<'d, ID: Identity> Shared<'d, ID> {
 
 pub struct Port<'d, ID: Identity = KeyTag<0>> {
     pub(in crate::client::manifold) ingress: ingress::Plan<ingress::Local>,
-    pub(in crate::client::manifold) io:
-        port::Port<'d, Either<pool::Cursor, pair::Source<o3::buffer::segments::Source<'d>>>, ID>,
+    pub(in crate::client::manifold) io: port::Port<
+        'd,
+        Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>,
+        ID,
+    >,
     pub(in crate::client::manifold) shared: Shared<'d, ID>,
 }
 
-
 impl<'d, ID: Identity + 'd> Port<'d, ID> {
-    pub fn try_bind<'life, E>(
+    pub fn try_bind<'life, E, B, H>(
         &'life self,
         plan: plan::Plan<ID, { u32::MAX as usize }, plan::Standard, plan::Local<staging::Direct>>,
-        set: service::Snapshot<service::Endpoint<
-            <E::Transport as net::Transport>::Addr, <E::Transport as net::Transport>::Addr,
-        >>,
+        set: service::Snapshot<
+            service::Endpoint<
+                <E::Transport as net::Transport>::Addr,
+                <E::Transport as net::Transport>::Addr,
+            >,
+        >,
+        wire: B,
+        failure: H,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Pool<
-        'd, 'd, ID, { u32::MAX as usize },
-        bindings::Bound<'life, 'd, Self, Driver, ID, { u32::MAX as usize }>,
-        sync::Preserve, <E::Transport as net::Transport>::Addr, E,
-    >, creation::Error>
+    ) -> Result<
+        Pool<
+            'life,
+            'd,
+            ID,
+            { u32::MAX as usize },
+            Driver<'life, 'd, ID>,
+            sync::Preserve,
+            <E::Transport as net::Transport>::Addr,
+            E,
+            16,
+            side::Disabled,
+            H,
+        >,
+        creation::Error,
+    >
     where
-        E: env::Spec<Wire = wire::Identity>,
+        E: env::Spec,
+        E::Wire: wire::Spec + 'd,
         E::Transport: net::Transport<Addr: Eq>,
+        B: change::Prepare<'life, 'd, ID, E::Wire>,
+        H: failures::Source<Driver<'life, 'd, ID>>,
     {
-        let target = bindings::Bound::bind(self, Driver::new());
-        let setup = session::Setup::new(target, self.ingress);
+        let target = Driver::new(self);
+        let ingress = self.ingress;
         let hash = HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
-        plan.bind(domain::Local::new(wire::Identity), hash)
-            .prepare::<_, _, sync::Preserve, _, E, 16>(setup, set, driver)
+        plan.bind(wire, hash)
+            .prepare::<_, _, _, sync::Preserve, _, E, 16>(ingress, failure, target, set, driver)
     }
 }
 
 impl<'life, 'd: 'life, ID: Identity + 'life> client::Provider<'d> for &'life Port<'d, ID> {
-    type Client<'app> = Handle<'app, 'life, 'd, Self, ID>
+    type Client<'app>
+        = Handle<'app, 'life, 'd, Self, ID>
     where
         Self: 'app,
         'd: 'app;
@@ -256,55 +284,5 @@ impl<'life, 'd: 'life, ID: Identity + 'life> client::Provider<'d> for &'life Por
     {
         let (source, bound) = context.into_parts();
         Handle::new(*source.get_ref(), bound)
-    }
-}
-
-pub(in crate::client::manifold) mod raw {
-    use super::{Shared, State, region, table};
-    use crate::client::receive::{self, policies::Policy};
-    use dope::core::driver::route::Identity;
-    use o3::base::num::bounded;
-    use table::raw::Index as _;
-
-    pub(in crate::client::manifold) struct Source<'a, 'target, 'd, ID: Identity> {
-        pub(in crate::client::manifold) shared: &'target Shared<'d, ID>,
-        pub(in crate::client::manifold) token: &'a mut region::Token<region::Identity<'d, 1>>,
-    }
-
-    // State and its table use the same immutable Limits. Reconnection retains
-    // that plan, and the region token keeps the exact state exclusively borrowed.
-    unsafe impl<'a, 'target: 'a, 'd: 'target, ID: Identity>
-        table::raw::Source<'a, 'target, 'd> for Source<'a, 'target, 'd, ID>
-    where
-        State<'d, ID>: 'a,
-    {
-        type State = State<'d, ID>;
-
-        fn parts(self) -> (&'a mut Self::State, &'target table::Table<'d>) {
-            (
-                self.token.borrow_mut(&self.shared.state),
-                &self.shared.completion_waiters,
-            )
-        }
-    }
-
-    pub(in crate::client::manifold) struct Index<'scope>(
-        pub(in crate::client::manifold) receive::Index,
-        pub(in crate::client::manifold) table::Scope<'scope>,
-    );
-
-    // Only indices admitted by the source's Claims are branded in its scope.
-    // Limits admits unary + stream slots <= u32::MAX; each live index is smaller.
-    unsafe impl<'scope> table::raw::Index<'scope> for Index<'scope> {
-        fn index(self) -> bounded::U32<0, { u32::MAX - 1 }> {
-            let Self(index, _scope) = self;
-            unsafe { bounded::raw::u32(index.index() as u32) }
-        }
-    }
-
-    impl<'scope> Policy for (table::Scope<'scope>, table::Sink<'scope, '_, '_>) {
-        fn complete(&self, index: receive::Index) {
-            Index(index, self.0).wake(&self.1);
-        }
     }
 }

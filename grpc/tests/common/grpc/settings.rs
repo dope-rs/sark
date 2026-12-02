@@ -1,31 +1,25 @@
 use std::net;
 
-use dope::core::driver::life::creation::Attempt;
-use dope::core::driver::life::domain::Teardown;
-use dope::core::driver::route::{FrameworkTag, Identity, KeyTag, Tag, kind};
-use dope::core::driver::route::table::conn;
-use dope::core::driver::settings;
-use dope::core::driver::settings::claim::Needs;
-use dope::core::driver::settings::errors;
-use dope::core::io::{Reclaimed, socket};
-use dope::core::io::socket::{Listener, option};
+use dope::core::driver::route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn};
+use dope::core::driver::settings::{self, claim::Needs, errors};
+use dope::core::executor;
+use dope::core::io::{
+    Reclaimed,
+    socket::{self, Listener, option},
+};
 use dope::manifold;
-use dope::manifold::app::{env, receive};
 use dope::manifold::app::env::quota;
+use dope::manifold::network::listener::{config::Flights, handler::failures};
 use dope::manifold::network::{listener, wire};
-use dope::manifold::network::listener::config::Flights;
-use dope::manifold::network::listener::handler::{Application, failures};
 use dope::manifold::timing;
 use dope::net::tcp;
-use dope::manifold::network::wire::domain;
-use dope::core::executor;
-use dope::core::executor::session::Completion;
 use dope::runtime::random::HashState;
-use dope::core::topology::lending;
 use dope_test::reclaim::{self, Reports};
 use o3::alloc;
-use sark_grpc::server::config::Limits;
+use sark_grpc::server::{Bank, config::Limits};
 use sark_h2::server::{self, runtime, runtime::app::App};
+
+use super::session::App as Service;
 
 const H2: u8 = 0;
 
@@ -37,8 +31,6 @@ pub enum Error {
     Reclaim(reclaim::Error),
 }
 
-/// Test-only H2 transport settings paired with gRPC semantic limits.
-#[derive(Clone)]
 pub struct Settings {
     pub bind: net::SocketAddr,
     pub connections: conn::Capacity,
@@ -85,99 +77,88 @@ impl Settings {
         )
     }
 
-    pub fn bind<'watch, 'd, A: server::app::Spec<'d>, R>(
-        plan: runtime::Plan<KeyTag<H2>>,
-        app: A,
-        report: R,
-        watch: &'watch listener::Watch<'d>,
-        driver: &mut dope::core::driver::Local<'d>,
-    ) -> Result<
-        listener::Listener<
-            'watch, 'd, 'd, KeyTag<H2>,
-            App<'d, KeyTag<H2>, A, wire::Identity, R>,
-            env::Bundle<tcp::Tcp, wire::Identity, timing::Throughput>,
-        >,
-        manifold::BuildError<sark_h2::conn::config::Error>,
-    >
-    where
-        App<'d, KeyTag<H2>, A, wire::Identity, R>:
-            Application<'d, 'd, KeyTag<H2>, Wire = wire::Identity, Input = receive::Scoped<true>>,
-    {
-        let (install, protocol) = plan.into_install(domain::Local::new(wire::Identity));
-        let app = App::new(app, protocol, report).map_err(manifold::BuildError::Factory)?;
-        let hash = HashState::new(driver, listener::Domain::for_listener(H2));
-        let prepared = install.prepare(hash, driver).map_err(manifold::BuildError::Create)?;
-        prepared.build(app, watch, driver).map_err(manifold::BuildError::Create)
-    }
-
-    pub fn try_serve_on<A, C: executor::Build>(
+    pub fn try_serve_on<C: executor::Build>(
         self,
-        app: A,
+        bank: &Bank,
         context: C,
         listener: Listener,
-        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<Vec<Reclaimed>, Error>
     where
         <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
-        for<'d> A: server::app::Spec<'d>,
-        for<'d> App<'d, KeyTag<H2>, A>:
-            Application<'d, 'd, KeyTag<H2>, Wire = wire::Identity, Input = receive::Scoped<true>>,
     {
-        self.try_report(app, context, listener, failures::Close, terminal)
+        self.try_report(bank, context, listener, failures::Close)
     }
 
-    pub fn try_report<A, C: executor::Build, R>(
+    pub fn try_report<C: executor::Build, R>(
         self,
-        app: A,
+        bank: &Bank,
         context: C,
         listener: Listener,
         report: R,
-        terminal: fn(&dyn std::fmt::Debug) -> !,
     ) -> Result<Vec<Reclaimed>, Error>
     where
         <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
-        for<'d> A: server::app::Spec<'d>,
-        for<'d> App<'d, KeyTag<H2>, A, wire::Identity, R>:
-            Application<'d, 'd, KeyTag<H2>, Wire = wire::Identity, Input = receive::Scoped<true>>,
+        for<'d> R: runtime::app::Fault<
+                'd,
+                wire::Identity,
+                sark_grpc::server::runtime::run::Failure,
+                KeyTag<H2>,
+                runtime::Build<sark_grpc::server::runtime::state::Error>,
+            >,
     {
-        let plan = self.h2::<KeyTag<H2>>().map_err(Error::Config)?.with_bound(listener);
+        let plan = self
+            .h2::<KeyTag<H2>>()
+            .map_err(Error::Config)?
+            .with_bound(listener);
         let layout = Needs::from_tree(&plan)
             .and_then(|needs| needs.apply_to(settings::Config::for_profile::<timing::Throughput>()))
             .map_err(Error::Layout)?;
-        let mut reports = Reports::<_>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let mut attempt = Attempt::new();
-        let mut teardown = Teardown::default();
-        let mut finish = Completion::new();
-        let generation = match context.try_build(&mut attempt, layout) {
+        let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        let generation = match context.try_build(layout) {
             Ok(generation) => generation,
-            Err(cause) => terminal(&("driver", cause.kind())),
+            Err(cause) => Err(cause.kind()).expect("gRPC driver"),
         };
-        let outcome = executor::enter(
-            generation,
-            &mut teardown,
+        let outcome = generation.run(
             (),
-            dope_test::scope::Run::new(|_, mut session| {
+            (plan, bank, report),
+            |(plan, bank, report), _, core| {
+                let (install, protocol) = plan.into_install(wire::Identity);
+                let app = App::<
+                    KeyTag<H2>,
+                    _,
+                    wire::Identity,
+                    R,
+                    o3::buffer::segments::raw::Data<'_, (), core::convert::Infallible>,
+                    (),
+                    Service,
+                >::new(bank, protocol, report)
+                .map_err(manifold::BuildError::Factory)?;
+                let hash = HashState::new(&core.driver(), listener::Domain::for_listener(H2));
+                let prepared = install
+                    .prepare(hash, &mut core.driver())
+                    .map_err(manifold::BuildError::Create)?;
                 let mut watch = listener::Watch::new();
-                let completed = {
+                let result = {
                     let (watch, wait) = watch.split();
-                    let native = Self::bind(plan, app, report, watch, session.driver())
-                        .map_err(lending::Error::Build)?;
-                    match session.admit(None) {
-                        Ok(session) => session.drive_until(native, wait),
-                        Err(failed) => failed.complete(),
-                    }
+                    let native = prepared
+                        .build(app, watch, &mut core.driver())
+                        .map_err(manifold::BuildError::Create)?;
+                    core.with_app(native, |app| app.drive_until(wait))
                 };
-                watch.finish(completed.finish(&mut finish))
-            }),
+                Ok::<_, manifold::BuildError<_>>(watch.finish(result))
+            },
             &mut reports,
         );
-        match &outcome {
-            Ok(Ok(Ok(_))) => {}
-            Ok(Ok(Err(cause))) => terminal(&("gRPC execution", cause)),
-            Ok(Err(lending::Error::Build(cause))) => terminal(&("gRPC construction", cause)),
-            Ok(Err(lending::Error::Run(cause))) => terminal(&("gRPC session", cause.cause())),
-            Err(cause) => terminal(&("gRPC native retirement", cause.cause())),
-        }
+        let result = outcome
+            .as_ref()
+            .map_err(|cause| cause.cause())
+            .expect("gRPC native retirement");
+        let result = result.as_ref().expect("gRPC installation");
+        let result = result
+            .as_ref()
+            .map_err(|cause| cause.cause())
+            .expect("gRPC session");
+        result.as_ref().expect("gRPC execution");
         drop(outcome);
         reports.into_events().map_err(Error::Reclaim)
     }
@@ -185,9 +166,9 @@ impl Settings {
 
 pub struct Diagnostic<'a> {
     pub reports: &'a std::cell::Cell<usize>,
-    pub observed: &'a std::cell::Cell<Option<
-        sark_h2::server::app::Error<sark_grpc::server::runtime::run::Failure>,
-    >>,
+    pub observed: &'a std::cell::Cell<
+        Option<sark_h2::server::app::Error<sark_grpc::server::runtime::run::Failure>>,
+    >,
 }
 
 impl<O> sark_h2::server::app::Response<O> for Diagnostic<'_> {}
@@ -205,36 +186,13 @@ impl<O> sark_h2::server::app::Diagnostic<sark_grpc::server::runtime::run::Failur
     }
 }
 
-impl<'d> sark_h2::server::runtime::app::Fault<
-    'd, wire::Identity, sark_grpc::server::runtime::run::Failure,
-    KeyTag<H2>, sark_h2::server::runtime::Build<sark_grpc::server::runtime::state::Error>,
-> for Diagnostic<'_> {}
-
-pub struct Rejected<'a>(pub &'a std::cell::Cell<usize>);
-
-impl<O> sark_h2::server::app::Response<O> for Rejected<'_> {}
-
-impl<O> sark_h2::server::app::Diagnostic<sark_grpc::server::runtime::run::Failure, O>
-    for Rejected<'_>
+impl<'d>
+    sark_h2::server::runtime::app::Fault<
+        'd,
+        wire::Identity,
+        sark_grpc::server::runtime::run::Failure,
+        KeyTag<H2>,
+        sark_h2::server::runtime::Build<sark_grpc::server::runtime::state::Error>,
+    > for Diagnostic<'_>
 {
-    fn diagnostic(
-        &mut self,
-        _: O,
-        cause: sark_h2::server::app::Error<sark_grpc::server::runtime::run::Failure>,
-    ) {
-        assert!(matches!(
-            cause,
-            sark_h2::server::app::Error::Connection(
-                sark_h2::conn::Error::HeaderEncode(sark_h2::hpack::encode::fields::Error::List {
-                    used: 0, name: 7, value: 3, limit: 1,
-                })
-            )
-        ));
-        self.0.set(self.0.get() + 1);
-    }
 }
-
-impl<'d> sark_h2::server::runtime::app::Fault<
-    'd, wire::Identity, sark_grpc::server::runtime::run::Failure,
-    KeyTag<H2>, sark_h2::server::runtime::Build<sark_grpc::server::runtime::state::Error>,
-> for Rejected<'_> {}

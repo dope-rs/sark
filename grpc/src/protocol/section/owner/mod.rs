@@ -1,5 +1,5 @@
 use o3::buffer::{pool, pool::owners};
-use sark_http::field::metadata::section::rules;
+use sark_http::field::metadata::block;
 
 use crate::{
     details::Fault,
@@ -17,13 +17,16 @@ mod check;
 pub(super) mod fold;
 
 impl Valid {
-    pub(crate) fn try_from(owner: Owner, kind: rules::Kind) -> Result<Self, seal::Error> {
+    pub(crate) fn try_from<C: block::Initial>(
+        owner: Owner,
+        kind: block::Kind,
+    ) -> Result<Self, seal::Error> {
         let mut storage = owner.into_lease();
         let mut seal = Seal::new(kind);
         fold::Fold::new(&mut storage)
-            .finish(&mut seal)
+            .finish::<C>(&mut seal)
             .map_err(seal::Error::Fold)?;
-        seal.require();
+        seal.require::<C>();
         if seal.write(&mut storage) != seal::Write::Complete {
             return Err(seal::Error::Prefix {
                 actual: storage.len(),

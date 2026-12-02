@@ -1,5 +1,9 @@
 use o3::{base::num::bounded, buffer::pool};
-use sark_http::field::{base64, metadata::packed::prefix, text::percent::decoder};
+use sark_http::field::{
+    base64,
+    metadata::{block, packed::prefix},
+    text::percent::decoder,
+};
 
 use crate::{
     details::Binary,
@@ -13,7 +17,7 @@ mod current;
 
 struct Capacity;
 
-type NameLen = bounded::U32<0, { JOINED - 1 }>;
+type NameLen = bounded::raw::U32<0, { JOINED - 1 }>;
 
 const _: () = {
     assert!(NameLen::new(JOINED - 1).is_some());
@@ -54,16 +58,16 @@ impl<'a> Fold<'a> {
         }
     }
 
-    pub(super) fn finish(mut self, seal: &mut Seal) -> Result<(), Failure> {
+    pub(super) fn finish<C: block::Initial>(mut self, seal: &mut Seal) -> Result<(), Failure> {
         let end = self.lease.len();
-        let result = self.fields(seal, end);
+        let result = self.fields::<C>(seal, end);
         self.lease.truncate(self.written);
         result
     }
 
-    fn fields(&mut self, seal: &mut Seal, end: usize) -> Result<(), Failure> {
+    fn fields<C: block::Initial>(&mut self, seal: &mut Seal, end: usize) -> Result<(), Failure> {
         while self.read < end {
-            current::field(self, seal, end)?;
+            current::field::<C>(self, seal, end)?;
         }
         Ok(())
     }

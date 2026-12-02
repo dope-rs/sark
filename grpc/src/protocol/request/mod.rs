@@ -2,7 +2,7 @@ use std::{mem, time::Duration};
 
 use sark_http::{
     field,
-    field::metadata::{Metadata, section::rules},
+    field::metadata::{Metadata, block},
 };
 
 use crate::{
@@ -67,33 +67,36 @@ impl<'a> Fields<'a> {
 }
 
 impl field::Source for Fields<'_> {
-    fn emit<'field>(&'field self, sink: &mut impl field::Sink<'field>) {
-        sink.entry(
+    fn emit<'field, Out: field::Sink<'field>>(
+        &'field self,
+        mut sink: Out,
+    ) -> Result<Out, Out::Error> {
+        sink = sink.entry(
             const {
                 field::Entry::pseudo(
                     field::Pseudo::Method,
                     field::literal!(field::Value::try_bytes(b"POST")),
                 )
             },
-        );
+        )?;
         let scheme = match self.scheme {
             Scheme::Http => field::literal!(field::Value::try_bytes(b"http")),
             Scheme::Https => field::literal!(field::Value::try_bytes(b"https")),
         };
-        sink.entry(field::Entry::pseudo(field::Pseudo::Scheme, scheme));
-        sink.entry(field::Entry::pseudo(field::Pseudo::Path, self.path));
+        sink = sink.entry(field::Entry::pseudo(field::Pseudo::Scheme, scheme))?;
+        sink = sink.entry(field::Entry::pseudo(field::Pseudo::Path, self.path))?;
         if let Some(host) = self.authority {
-            sink.entry(field::Entry::pseudo(field::Pseudo::Authority, host));
+            sink = sink.entry(field::Entry::pseudo(field::Pseudo::Authority, host))?;
         }
-        sink.field(
+        sink = sink.field(
             field::literal!(field::Lower::try_bytes(b"content-type")),
             field::literal!(field::Value::try_bytes(b"application/grpc+proto")),
-        );
-        sink.field(
+        )?;
+        sink = sink.field(
             field::literal!(field::Lower::try_bytes(b"te")),
             field::literal!(field::Value::try_bytes(b"trailers")),
-        );
-        fields::emit(self.metadata, sink);
+        )?;
+        fields::emit(self.metadata, sink)
     }
 }
 
@@ -104,18 +107,20 @@ pub struct Head {
 
 impl Head {
     pub fn from_fields<S: Metadata + ?Sized>(fields: &S) -> Result<Self, crate::Status> {
-        let fields = section::build(fields, rules::Kind::Request)?;
-        Self::from_owner(fields)
+        let fields = section::build::<block::Plan, _>(fields, block::Kind::Initial)?;
+        Ok(Self::from_owner(fields)?)
     }
 
-    pub(crate) fn from_owner(fields: section::Owner) -> Result<Self, crate::Status> {
+    pub(crate) fn from_owner(fields: section::Owner) -> Result<Self, section::seal::Error> {
         Ok(Self {
-            fields: section::Valid::try_from(fields, rules::Kind::Request)?,
+            fields: section::Valid::try_from::<block::Plan>(fields, block::Kind::Initial)?,
         })
     }
 
-    pub(crate) fn trailers(fields: section::Owner) -> Result<metadata::Decoded, crate::Status> {
-        let fields = section::Valid::try_from(fields, rules::Kind::RequestTrailers)?;
+    pub(crate) fn trailers(
+        fields: section::Owner,
+    ) -> Result<metadata::Decoded, section::seal::Error> {
+        let fields = section::Valid::try_from::<block::Plan>(fields, block::Kind::Trailers)?;
         Ok(metadata::Decoded::from(fields))
     }
 

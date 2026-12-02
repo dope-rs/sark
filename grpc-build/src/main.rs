@@ -12,8 +12,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if files.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing proto input").into());
     }
-    sark_grpc_build::config()
-        .out_dir(output)
-        .compile_protos(files, &[include])?;
+    let mut config = prost_build::Config::new();
+    config.btree_map(["."]);
+    config.skip_debug(["."]);
+    config.type_attribute(".", "#[derive(Debug)]");
+    config.out_dir(output).compile_protos(files, &[include])?;
     Ok(())
 }

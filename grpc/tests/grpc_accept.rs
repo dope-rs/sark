@@ -1,35 +1,31 @@
-use dope::core::io::socket::Backlog;
-
 pub mod common;
 
-use sark_grpc::server::{Bank, runtime::run::Application};
-
-use common::grpc::settings::Error as ServeError;
-
-use std::{
-    time::{Duration, Instant},
+use common::{
+    codec::Bytes,
+    grpc::{
+        session::{SumReply, SumRequest},
+        settings::Settings,
+        wire::Peer,
+    },
 };
-
-use dope::core::driver::route::table::conn;
-use dope_test::harness::{peer, server::Pair};
+use dope_test::harness::server::Pair;
+use prost::Message as _;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
-    message,
-    metadata::Metadata,
-    protocol::request,
-    server::config::{
-        Input, Limits, Output,
-        error::{Error, Field, Operation},
+    Code, Status,
+    message::{self, Compression},
+    server::{
+        Bank,
+        config::{
+            Input, Limits, Output,
+            error::{Error, Field, Operation},
+        },
     },
 };
 use sark_h2::{
-    ClientRole,
-    conn::{event, machine::Connection},
+    conn::{DataOutcome, config, event},
     frame::numbers::ErrorCode,
-    stream::Id,
 };
-
-use crate::common::grpc::{call::Accept, settings::Settings};
 
 #[test]
 fn invalid_limits() {
@@ -94,107 +90,74 @@ fn invalid_limits() {
 
 #[test]
 fn accept_capacity() {
-    let harness = Pair::bind().expect("capacity-test harness");
-    let bind = harness.addr();
-    let config = Settings {
-        bind,
-        connections: conn::Capacity::fixed::<4>(),
-        backlog: Backlog::fixed::<16>(),
-        limits: Limits::default()
-            .try_calls(1)
-            .expect("one concurrent gRPC call"),
-    };
-    harness
-        .run(
-            move |context, listener| {
-                let mut accepted = Vec::new();
-                let bank = Bank::try_new(config.connections.count(), config.limits)
-                    .map_err(ServeError::Bank)?;
-                let retired = config.try_serve_on(
-                    Application::new(Accept(&mut accepted), &bank),
-                    context,
-                    listener,
-                    |cause| panic!("{cause:?}"),
-                )
-                    .expect("gRPC readiness bank");
-                assert!(
-                    retired.is_empty(),
-                    "unexpected server retirement: {retired:?}"
-                );
-                assert_eq!(accepted.as_slice(), [Id::FIRST_CLIENT]);
-                Ok::<(), ServeError>(())
-            },
-            |bind| {
-                let socket = peer::Peer::at(bind)
-                    .try_connect()
-                    .expect("connect listening peer");
-                socket
-                    .read_wait(Some(Duration::from_secs(2)))
-                    .expect("capacity-test read deadline");
-                let mut client =
-                    Connection::<ClientRole>::try_new().expect("construct capacity-test H2 client");
-                let metadata = Metadata::new();
-                let headers = request::Fields::new(b"/svc/Method", None, &metadata)
-                    .expect("valid capacity-test request headers");
-                assert_eq!(
-                    client
-                        .streams()
-                        .headers()
-                        .request(&headers, Boundary::End)
-                        .expect("open first local H2 stream"),
-                    Id::new(1).expect("stream ID")
-                );
-                assert_eq!(
-                    client
-                        .streams()
-                        .headers()
-                        .request(&headers, Boundary::End)
-                        .expect("open second local H2 stream"),
-                    Id::new(3).expect("stream ID")
-                );
-                socket
-                    .write_all(client.output().first())
-                    .expect("write capacity-test requests");
-                client.transfer().drain(usize::MAX);
-
-                let mut bytes = [0u8; 4096];
-                let deadline = Instant::now() + Duration::from_secs(2);
-                let mut done = false;
-                let mut refused = false;
-                while !done || !refused {
-                    let left = deadline
-                        .checked_duration_since(Instant::now())
-                        .expect("capacity response deadline");
-                    socket.read_wait(Some(left)).expect("response deadline");
-                    let read = socket
-                        .read(&mut bytes)
-                        .expect("read capacity-test response");
-                    assert_ne!(read, 0, "server closed before capacity response");
-                    client
-                        .ingress()
-                        .ingest(&bytes[..read])
-                        .expect("ingest capacity-test H2 response");
-                    while let Some(event) = client.ingress().poll_event() {
-                        match event {
-                            event::Event::Headers {
-                                stream_id: id,
-                                boundary: Boundary::End,
-                                ..
-                            } if id == Id::new(1).expect("stream ID") => done = true,
-                            event::Event::StreamReset {
-                                stream_id: id,
-                                error,
-                                ..
-                            } if id == Id::new(3).expect("stream ID") => {
-                                assert_eq!(error, ErrorCode::RefusedStream);
-                                refused = true;
-                            }
-                            _ => {}
-                        }
+    let pair = Pair::bind().expect("capacity server");
+    let settings = Settings::new(
+        pair.addr(),
+        Limits::default().try_calls(1).expect("one call"),
+    );
+    pair.run(
+        move |context, listener| {
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
+            let retired = settings.try_serve_on(&bank, context, listener).expect("server runtime");
+            assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
+            Ok::<_, o3::alloc::Error>(())
+        },
+        |address| {
+            let mut peer = Peer::try_config(address, config::Config::default()).expect("native peer");
+            let path = b"/benchmark.BenchmarkService/GetSum";
+            let first = peer.client.streams().headers()
+                .request(Peer::try_headers(path).expect("headers"), Boundary::More).expect("first call");
+            let second = peer.client.streams().headers()
+                .request(Peer::try_headers(path).expect("headers"), Boundary::More).expect("second call");
+            peer.try_flush().expect("both requests before peer settings");
+            let mut refused = false;
+            while !refused {
+                peer.try_read().expect("capacity response");
+                while let Some(item) = peer.client.ingress().poll_event() {
+                    if let event::Event::StreamReset { stream_id, error, .. } = item {
+                        assert_eq!(stream_id.id(), second);
+                        assert_eq!(error, ErrorCode::RefusedStream);
+                        refused = true;
                     }
                 }
-                assert_eq!(client.settings().peer().max_concurrent_streams, Some(1));
-            },
-        )
-        .expect("capacity-at-accept E2E");
+                peer.try_flush().expect("control output");
+            }
+            assert_eq!(peer.client.settings().peer().max_concurrent_streams, Some(1));
+
+            let message = SumRequest { a: 1, b: 2 }.encode_to_vec();
+            let mut request = Vec::new();
+            Bytes::try_frame(Compression::Plain, &message, &mut request).expect("request frame");
+            assert!(matches!(
+                peer.client.streams().try_send(first, &request, Boundary::End).expect("complete first request"),
+                DataOutcome::Sent(written) if written.get() == request.len()
+            ));
+            peer.try_flush().expect("first request body");
+            let mut wire = Vec::new();
+            let status = 'complete: loop {
+                peer.try_read().expect("accepted call response");
+                while let Some(item) = peer.client.ingress().poll_event() {
+                    match item {
+                        event::Event::Data { stream_id, data, .. } if stream_id.id() == first => {
+                            for bytes in data.chunks() { wire.extend_from_slice(bytes); }
+                        }
+                        event::Event::Head { stream_id, head, boundary: Boundary::End }
+                        | event::Event::Trailers { stream_id, head, boundary: Boundary::End }
+                            if stream_id.id() == first =>
+                        {
+                            break 'complete Status::from_fields(&head.into_parts().0).expect("status");
+                        }
+                        event::Event::StreamReset { stream_id, error, .. } => {
+                            assert_ne!(stream_id.id(), first, "accepted call reset: {error:?}");
+                        }
+                        _ => {}
+                    }
+                }
+                peer.try_flush().expect("response credit");
+            };
+            assert_eq!(status.code(), Code::Ok);
+            let messages = Bytes::try_messages(&wire).expect("response frame");
+            assert_eq!(messages.len(), 1);
+            assert_eq!(SumReply::decode(messages[0].as_slice()).expect("typed response").result, 3);
+        },
+    ).expect("native admission capacity");
 }

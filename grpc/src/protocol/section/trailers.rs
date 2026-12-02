@@ -1,10 +1,7 @@
 use std::str;
 
 use sark_core::manifold::stream::Section;
-use sark_http::{
-    field::{Indexing, metadata::section::rules},
-    payload::response::status,
-};
+use sark_http::{field::metadata::block, payload::response::status};
 
 use crate::{
     Reason,
@@ -27,10 +24,10 @@ impl Terminal {
         initial: Option<status::Code>,
     ) -> Result<Self, crate::Status> {
         let kind = match section {
-            Section::Initial => rules::Kind::Response,
-            Section::Trailing => rules::Kind::ResponseTrailers,
+            Section::Initial => block::Kind::Initial,
+            Section::Trailing => block::Kind::Trailers,
         };
-        let owner = Valid::try_from(owner, kind)?;
+        let owner = Valid::try_from::<block::Response>(owner, kind)?;
         let Some(code) = View::<Valid>::new(&owner).code() else {
             if let Some(status) = View::<Valid>::new(&owner).http_status().or(initial) {
                 return Ok(Self::Http(status));
@@ -65,14 +62,6 @@ impl Trailers {
         // SAFETY: response admission captures this range only from the repairing
         // text decoder. Valid freezes those bytes, preserving its UTF-8 proof.
         Some(unsafe { str::from_utf8_unchecked(bytes) })
-    }
-
-    pub(crate) fn indexing(&self) -> [Indexing; 3] {
-        [
-            View::<Trailers>::new(self).indexing(),
-            View::<Trailers>::new(self).indexing_at(seal::Field::First),
-            View::<Trailers>::new(self).indexing_at(seal::Field::Second),
-        ]
     }
 
     pub(crate) fn details(&self) -> Option<&[u8]> {

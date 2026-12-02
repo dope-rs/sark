@@ -1,18 +1,10 @@
+use crate::server::{Bank, bank::node::Node};
 use std::{mem, ptr};
 
-use crate::server::{Bank, bank::node::Node, runtime::state::active::Signals};
-
-/// One connection's reservation; readiness references retain the bank's loan.
 #[must_use = "dropping the lease returns its reservation"]
 pub(in crate::server) struct Lease<'a> {
     pub(super) owner: &'a Bank,
-    pub(super) node: &'a Node,
-}
-
-impl<'a> Lease<'a> {
-    pub(in crate::server) const fn get(&self) -> &'a Signals {
-        &self.node.value
-    }
+    pub(in crate::server) node: &'a Node,
 }
 
 impl Drop for Lease<'_> {

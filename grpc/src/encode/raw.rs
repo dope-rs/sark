@@ -1,26 +1,22 @@
 use std::{mem, mem::MaybeUninit};
 
-use o3::buffer::raw::Length;
 use prost::bytes::{BufMut, buf::UninitSlice};
 
-struct Buffer<'a, L> {
-    len: &'a mut L,
+struct Buffer<'a> {
     output: &'a mut [MaybeUninit<u8>],
 }
 
 /// # Safety
-/// Count and suffix are disjoint parts of the same exclusive writer. Their total
-/// extent fits L; its existing prefix is initialized and retained by the owner.
-pub(crate) unsafe fn encode<M: prost::Message, L: Length>(
-    message: &M,
-    (len, output): (&mut L, &mut [MaybeUninit<u8>]),
-) {
-    message.encode_raw(&mut Buffer { len, output });
+/// Output is an exclusive uninitialized suffix large enough for this unchanged message.
+pub unsafe fn encode<M: prost::Message>(message: &M, output: &mut [MaybeUninit<u8>]) -> usize {
+    let capacity = output.len();
+    let mut buffer = Buffer { output };
+    message.encode_raw(&mut buffer);
+    capacity - buffer.output.len()
 }
 
-// SAFETY: the remaining slice is exclusively borrowed. Only advance_mut consumes
-// it, and that unsafe caller must initialize every consumed byte.
-unsafe impl<L: Length> BufMut for Buffer<'_, L> {
+// SAFETY: only advance_mut consumes the exclusive suffix; its caller initializes it.
+unsafe impl BufMut for Buffer<'_> {
     fn remaining_mut(&self) -> usize {
         self.output.len()
     }
@@ -29,7 +25,6 @@ unsafe impl<L: Length> BufMut for Buffer<'_, L> {
         let count = count.min(self.output.len());
         let (_, rest) = mem::take(&mut self.output).split_at_mut(count);
         self.output = rest;
-        *self.len = L::from_usize(self.len.into_usize() + count);
     }
 
     fn chunk_mut(&mut self) -> &mut UninitSlice {

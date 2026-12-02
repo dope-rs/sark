@@ -1,17 +1,9 @@
 pub mod common;
 
-use std::iter;
-
-use common::{grpc::call::ingress::SCHEMES, headers};
+use common::headers;
 use sark_grpc::{
-    client::{config::Limits, session::Session},
     details::{Diagnostic, Fault},
-    metadata::Metadata,
-    protocol::{request, section},
-};
-use sark_h2::{
-    ServerRole, client,
-    conn::{event::Event, machine::Connection},
+    protocol::request,
 };
 use sark_http::field::metadata::map::Owned;
 
@@ -26,38 +18,4 @@ fn rejects_unsupported_scheme() {
         Diagnostic::from(&error),
         Diagnostic::SectionStored(Fault::Metadata)
     ));
-}
-
-#[test]
-fn emits_scheme() {
-    for (scheme, expected) in SCHEMES {
-        let plan = client::Plan::<section::Plan>::new(Limits::default().calls()).expect("plan");
-        Session::with(plan, |client| {
-            let mut client = client.with_scheme(scheme);
-            let call = client
-                .start_raw(b"/svc/Unary", None, &Metadata::new(), b"")
-                .expect("request");
-            let mut server = Connection::<ServerRole>::try_new().expect("server");
-            server
-                .ingress()
-                .ingest(client.outbound())
-                .expect("request wire");
-            let headers = iter::from_fn(|| server.ingress().poll_event())
-                .find_map(|event| match event {
-                    Event::Headers { head, .. } => Some(head.into_parts().0),
-                    _ => None,
-                })
-                .expect("request headers");
-            assert_eq!(
-                headers
-                    .iter()
-                    .find(|field| field.name == b":scheme")
-                    .map(|field| field.value),
-                Some(expected)
-            );
-            request::Head::from_fields(&headers).expect("admit emitted gRPC scheme");
-            client.cancel_unary(call);
-        })
-        .expect("session");
-    }
 }

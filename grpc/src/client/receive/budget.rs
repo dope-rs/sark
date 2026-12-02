@@ -6,12 +6,12 @@ pub(in crate::client) struct Charge {
     bytes: usize,
 }
 
-pub(super) enum Admit {
+pub(in crate::client) enum Admit {
     Ready(Charge),
     Blocked(crate::Status),
 }
 
-pub(super) struct Budget {
+pub(in crate::client) struct Budget {
     buffered_bytes: usize,
     buffered_messages: usize,
     max_bytes: usize,
@@ -31,14 +31,17 @@ impl Budget {
     /// Every other live charge is queued in Claims and can be polled independently
     /// of ingress. Unfinished unary responses cannot release their charge until
     /// their terminal event has passed through this same ingress turn.
-    pub(super) fn can_release<'a>(&self, held: impl Iterator<Item = &'a Charge>) -> bool {
+    pub(in crate::client) fn can_release<'a>(
+        &self,
+        held: impl Iterator<Item = &'a Charge>,
+    ) -> bool {
         held.size_hint()
             .1
             .is_some_and(|upper| self.buffered_messages > upper)
             || self.buffered_messages > held.take(self.buffered_messages).count()
     }
 
-    pub(super) fn admit(&mut self, bytes: usize) -> Result<Admit, crate::Status> {
+    pub(in crate::client) fn admit(&mut self, bytes: usize) -> Result<Admit, crate::Status> {
         if let Err(error) = consume::Error::check(bytes, self.max_bytes - self.buffered_bytes) {
             consume::Error::check(bytes, self.max_bytes)
                 .map_err(|error| crate::Status::capacity(Reason::LiveMessage, error))?;

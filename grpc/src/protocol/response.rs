@@ -2,7 +2,7 @@ use std::mem;
 
 use sark_http::{
     field,
-    field::metadata::{Metadata, section::rules},
+    field::metadata::{Metadata, block},
     payload::response::status,
 };
 
@@ -26,20 +26,23 @@ impl<'a> Fields<'a> {
 }
 
 impl field::Source for Fields<'_> {
-    fn emit<'field>(&'field self, sink: &mut impl field::Sink<'field>) {
-        sink.entry(
+    fn emit<'field, Out: field::Sink<'field>>(
+        &'field self,
+        mut sink: Out,
+    ) -> Result<Out, Out::Error> {
+        sink = sink.entry(
             const {
                 field::Entry::pseudo(
                     field::Pseudo::Status,
                     field::literal!(field::Value::try_bytes(b"200")),
                 )
             },
-        );
-        sink.field(
+        )?;
+        sink = sink.field(
             field::literal!(field::Lower::try_bytes(b"content-type")),
             field::literal!(field::Value::try_bytes(b"application/grpc+proto")),
-        );
-        fields::emit(self.metadata, sink);
+        )?;
+        fields::emit(self.metadata, sink)
     }
 }
 
@@ -51,14 +54,14 @@ pub struct Head {
 
 impl Head {
     pub fn from_fields<S: Metadata + ?Sized>(fields: &S) -> Result<Self, crate::Status> {
-        let fields = section::build(fields, rules::Kind::Response)?;
+        let fields = section::build::<block::Response, _>(fields, block::Kind::Initial)?;
         Self::from_owner(fields)
     }
 
     pub(crate) fn from_owner(fields: section::Owner) -> Result<Self, crate::Status> {
         use section::{Valid, View};
 
-        let fields = Valid::try_from(fields, rules::Kind::Response)?;
+        let fields = Valid::try_from::<block::Response>(fields, block::Kind::Initial)?;
         if View::<Valid>::new(&fields).code().is_some()
             || View::<Valid>::new(&fields).is_present(seal::Field::First)
             || View::<Valid>::new(&fields).is_present(seal::Field::Second)

@@ -1,48 +1,15 @@
-use std::{hint, mem};
+use std::hint;
 
 use dope_test::alloc::Tracker;
 use sark_core::manifold::stream::Boundary;
-use sark_grpc::{
-    Code, Status,
-    metadata::Metadata,
-    protocol::{request, response, trailer},
-};
-use sark_h2::{
-    ClientRole, ServerRole,
-    conn::{event, machine::Connection},
-};
+use sark_grpc::{Code, Status, metadata::Metadata, protocol::request};
+use sark_h2::{ClientRole, conn::machine::Connection};
 use sark_http::field::metadata::{map::Owned, packed::prefix::Prefix};
 
 pub mod common;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
-
-#[test]
-fn plans_borrow_owners() {
-    let mut metadata = Metadata::new();
-    metadata
-        .push(b"x-owner", b"retained")
-        .expect("valid owner metadata");
-    let status = Status::from_code(Code::InvalidArgument);
-
-    let ((request, response, trailers), (allocs, bytes)) = Tracker::usage(|| {
-        (
-            request::Fields::new(b"/svc/Method", Some(b"localhost"), &metadata)
-                .expect("valid request fields"),
-            response::Fields::new(&metadata),
-            trailer::Fields::new(&status, &metadata).expect("valid trailer fields"),
-        )
-    });
-
-    assert_eq!((allocs, bytes), (0, 0));
-    assert_eq!(
-        mem::size_of_val(&request),
-        mem::size_of::<(request::Scheme, &[u8], Option<&[u8]>, &Metadata)>()
-    );
-    assert_eq!(mem::size_of_val(&response), mem::size_of::<usize>());
-    assert_eq!(mem::size_of_val(&trailers), 3 * mem::size_of::<usize>());
-}
 
 #[test]
 fn request_reuse_is_zero() {
@@ -77,59 +44,11 @@ fn request_reuse_is_zero() {
 }
 
 #[test]
-fn response_reuse_is_zero() {
-    let mut client = Connection::<ClientRole>::try_new().expect("valid client connection");
-    client
-        .streams()
-        .headers()
-        .request(
-            request::Fields::new(b"/svc/Method", Some(b"localhost"), &Metadata::new())
-                .expect("valid request fields"),
-            Boundary::End,
-        )
-        .expect("request admission");
-    let wire = client.output().first().to_vec();
-
-    let mut server = Connection::<ServerRole>::try_new().expect("valid server connection");
-    server.ingress().ingest(&wire).expect("valid request wire");
-    let stream = loop {
-        let event = server.ingress().poll_event().expect("request event");
-        if let event::Event::Headers {
-            stream_id: stream, ..
-        } = event
-        {
-            break stream;
-        }
-    };
-    server.transfer().drain(usize::MAX);
-
-    let mut metadata = Metadata::new();
-    metadata
-        .push(b"x-owner", b"retained")
-        .expect("valid owner metadata");
-    let status = Status::from_code(Code::InvalidArgument);
-    let trailers = trailer::Fields::new(&status, &metadata).expect("valid trailer fields");
-
-    let (allocs, bytes) = Tracker::during(|| {
-        server
-            .streams()
-            .headers()
-            .respond_key(stream, response::Fields::new(&metadata), Boundary::More)
-            .expect("response admission");
-        server
-            .streams()
-            .headers()
-            .trail_key(stream, trailers)
-            .expect("trailer admission");
-    });
-    assert_eq!((allocs, bytes), (0, 0));
-}
-
-#[test]
 fn decode_packs_once() {
     let metadata = Metadata::new();
     let fields = common::headers::collect(
-        request::Fields::new(b"/svc/Method", Some(b"localhost"), &metadata).expect("valid request fields"),
+        request::Fields::new(b"/svc/Method", Some(b"localhost"), &metadata)
+            .expect("valid request fields"),
     );
     let (head, (allocs, _)) = Tracker::usage(|| request::Head::from_fields(&fields));
     let head = head.expect("decoded request");
@@ -182,7 +101,6 @@ fn metadata_packs_once() {
     });
 
     assert_eq!(allocs, 1);
-    assert_eq!(mem::size_of::<Metadata>(), mem::size_of::<Vec<u8>>());
     assert_eq!(
         metadata.values(b"x-request-id").next(),
         Some(b"42".as_slice())

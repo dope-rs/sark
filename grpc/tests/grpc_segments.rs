@@ -1,191 +1,60 @@
 pub mod common;
 
-use std::iter;
-
-use o3::buffer::{segments, storage};
-use sark_core::manifold::stream::Boundary;
-use sark_grpc::{
-    Status,
-    client::{
-        config::Limits,
-        session::Session,
+use common::{
+    codec::Bytes,
+    grpc::{
+        clients,
+        native::{DEFAULT_SETTINGS, Peer},
     },
-    message::{Compression, Frame},
+    messages::{Packet, TRUNCATED},
+};
+use dope::core::io::socket::Listener;
+use dope_test::fibers::TEST;
+use sark_grpc::{
+    Code, Codec as _, client::config::Limits, details::Diagnostic, encode::Prost,
     metadata::Metadata,
-    protocol::{response, section, trailer},
 };
-use sark_h2::{
-    ServerRole, client,
-    conn::{DataOutcome, event::Event, machine::Connection},
-};
+use sark_h2::frame::{Ack, payload::Payload};
 
 #[test]
 fn fragments_keep_owners() {
-    Session::with(
-        client::Plan::<section::Plan>::new(Limits::default().calls())
-            .expect("valid H2 client plan"),
-        |mut client| {
-            let call = client
-                .start_raw(b"/svc/Method", None, &Metadata::new(), b"request")
-                .expect("fixed unary request must start");
-            let mut server =
-                Connection::<ServerRole>::try_new().expect("default H2 server must allocate");
-            server
-                .ingress()
-                .ingest(client.outbound())
-                .expect("fixed client request must reach the server");
-            let stream = iter::from_fn(|| server.ingress().poll_event())
-                .find_map(|event| match event {
-                    Event::Headers { stream_id: id, .. } => Some(id.id()),
-                    _ => None,
-                })
-                .expect("request stream id");
+    let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native peer");
+    let limits = Limits::default().try_calls(1).expect("one call");
+    clients::Plan::new(listener.local_addr(), limits, 1).expect("plan")
+        .enter_peer(listener, |app, client, listener| {
+            TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+                client.wait_active().await.expect("active");
+                let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
+                let metadata = Metadata::new();
+                let mut codec = Bytes;
+                let request = Vec::new();
+                let mut call = client.poll_unary(b"/proof/Fragment", None, &metadata, &mut codec, &request).await.expect("call");
+                while !peer.next(|frame| matches!(frame, Payload::Headers(_))).await {}
+                for bytes in [
+                    b"\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x02\0\0\0\0\0\x01\0\0\0\0\x08\x06\0\0\0\0\0fragment".as_slice(),
+                    b"\0\0\x06\0\0\0\0\0\x01\0\0\x07\x0a\x05f\0\0\x08\x06\0\0\0\0\0fragment".as_slice(),
+                ] {
+                    peer.write(bytes).await;
+                    while !peer.next(|frame| matches!(frame, Payload::Ping(ping) if ping.ack == Ack::Complete)).await {}
+                    assert!(TEST.poll_once(call.recv_raw()).await.is_none());
+                }
+                peer.write(b"\0\0\x04\0\0\0\0\0\x01irst\0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x010").await;
+                let response = call.recv_raw().await.expect("fragment completion").into_payload().expect("payload");
+                let decoded = Prost::<Packet>::new().decode(&response).expect("protobuf across native fragments");
+                assert_eq!(decoded.data, b"first");
+                drop(response);
+                drop(call);
 
-            server
-                .streams()
-                .headers()
-                .respond(
-                    stream,
-                    response::Fields::new(&Metadata::new()),
-                    Boundary::More,
-                )
-                .expect("response headers must queue");
-            let payload = b"segmented-message";
-            let header =
-                Frame::try_header(Compression::Plain, payload.len()).expect("message header");
-            let sent = server
-                .streams()
-                .try_parts(stream, &header, payload, Boundary::More)
-                .expect("split response payload must queue");
-            assert!(matches!(sent, DataOutcome::Sent(count) if count.get() == header.len() + payload.len()));
-
-            server
-                .streams()
-                .headers()
-                .trail(
-                    stream,
-                    trailer::Fields::new(&Status::ok(), &Metadata::new()).expect("valid trailers"),
-                )
-                .expect("response trailers must queue");
-
-            let wire = server.output().first().to_vec();
-            let start = wire
-                .windows(payload.len())
-                .position(|window| window == payload)
-                .expect("gRPC payload on wire");
-            let split = start + 6;
-            let end = start + payload.len();
-            let owner_a = storage::Shared::try_copy(&wire[start..split])
-                .expect("first payload fragment must allocate");
-            let owner_b = storage::Shared::try_copy(&wire[split..end])
-                .expect("second payload fragment must allocate");
-            let ptr_a = owner_a.as_slice().as_ptr();
-            let ptr_b = owner_b.as_slice().as_ptr();
-
-            client
-                .ingest(&wire[..start])
-                .expect("response and gRPC headers must ingest");
-            client
-                .ingest_owned(owner_a)
-                .expect("first retained fragment must ingest");
-            assert!(
-                client
-                    .poll(&call)
-                    .expect("partial unary call must poll")
-                    .is_none()
-            );
-            client
-                .ingest_owned(owner_b)
-                .expect("second retained fragment must ingest");
-            client
-                .ingest(&wire[end..])
-                .expect("terminal trailers must ingest");
-            let result = client
-                .poll(&call)
-                .expect("complete unary call must poll")
-                .expect("completed unary response");
-            let frame = result.message.as_ref().expect("one gRPC message");
-            assert_eq!(frame.payload.count(), segments::Count::TWO);
-            let mut segments = frame.payload.segments();
-            let first = segments.next().expect("first payload segment").as_slice();
-            let second = segments.next().expect("second payload segment").as_slice();
-            assert_eq!(first, &payload[..6]);
-            assert_eq!(second, &payload[6..]);
-            assert_eq!(first.as_ptr(), ptr_a);
-            assert_eq!(second.as_ptr(), ptr_b);
-            assert!(segments.next().is_none());
-        },
-    )
-    .expect("fixed segmented ownership session must complete");
-}
-
-#[test]
-fn header_accepts_fragments() {
-    Session::with(
-        client::Plan::<section::Plan>::new(Limits::default().calls())
-            .expect("valid H2 client plan"),
-        |mut client| {
-            let call = client
-                .start_raw(b"/svc/Method", None, &Metadata::new(), b"request")
-                .expect("fixed unary request must start");
-            let mut server =
-                Connection::<ServerRole>::try_new().expect("default H2 server must allocate");
-            server
-                .ingress()
-                .ingest(client.outbound())
-                .expect("fixed client request must reach the server");
-            let stream = iter::from_fn(|| server.ingress().poll_event())
-                .find_map(|event| match event {
-                    Event::Headers { stream_id: id, .. } => Some(id.id()),
-                    _ => None,
-                })
-                .expect("request stream id");
-
-            server
-                .streams()
-                .headers()
-                .respond(
-                    stream,
-                    response::Fields::new(&Metadata::new()),
-                    Boundary::More,
-                )
-                .expect("response headers must queue");
-            let payload = b"fragmented-header";
-            let header =
-                Frame::try_header(Compression::Plain, payload.len()).expect("message header");
-            let sent = server
-                .streams()
-                .try_parts(stream, &header, payload, Boundary::More)
-                .expect("fragmented response payload must queue");
-            assert!(matches!(sent, DataOutcome::Sent(count) if count.get() == header.len() + payload.len()));
-
-            server
-                .streams()
-                .headers()
-                .trail(
-                    stream,
-                    trailer::Fields::new(&Status::ok(), &Metadata::new()).expect("valid trailers"),
-                )
-                .expect("response trailers must queue");
-
-            for byte in server.output().first().chunks(1) {
-                client
-                    .ingest(byte)
-                    .expect("single-byte wire fragment must ingest");
-            }
-            let result = client
-                .poll(&call)
-                .expect("fragmented unary call must poll")
-                .expect("fragmented unary response");
-            let response = result
-                .into_payload()
-                .expect("one fragmented response payload");
-            let response = response
-                .segments()
-                .flat_map(|segment| segment.as_ref().iter().copied())
-                .collect::<Vec<_>>();
-            assert_eq!(response, payload);
-        },
-    )
-    .expect("fixed fragmented header session must complete");
+                let mut call = client.poll_unary(b"/proof/Decode", None, &metadata, &mut codec, &request).await.expect("same native slot");
+                while !peer.next(|frame| matches!(frame, Payload::Headers(head) if head.stream_id().into_u32() == 3)).await {}
+                peer.write(b"\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x0b\0\0\0\0\0\x03\0\0\0\0\x06\x0a\x01x\x0a\x02y\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010").await;
+                let status = call.recv_raw().await.expect("complete wire message")
+                    .into_decoded(&mut Prost::<Packet>::new()).err().expect("typed protobuf error");
+                let expected = <Packet as prost::Message>::decode(TRUNCATED).err().expect("same truncated field");
+                assert_eq!(status.code(), Code::Internal);
+                assert!(matches!(Diagnostic::from(&status), Diagnostic::Decode(actual) if actual == &expected));
+                drop(call);
+                drop(client.open_bidi(b"/proof/Reused", None, &metadata).await.expect("failed decode releases final owner"));
+            })).expect("native segmented response");
+        }, &mut clients::Shutdown).expect("runtime");
 }

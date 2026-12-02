@@ -1,23 +1,19 @@
-use std::{borrow::BorrowMut, mem, task};
+use std::{borrow::BorrowMut, marker::PhantomData, mem, pin::Pin, task};
 
+use dope::core::executor::task::{Fiber, PollCall};
 use dope::{
+    core::client,
     core::driver::{
         route::{Identity, KeyTag},
-        schedule::ready::wake::{fanout, queue, table},
+        schedule::ready::wake::{fanout, queue},
     },
-    core::client,
 };
-use dope_fiber::{abi, context};
 use o3::{base::cell::region, depot::queue::resident::Fixed};
+use sark_h2::stream;
 
 use crate::{
     client::{
-        call::{self, unary},
-        manifold::{
-            channel, error,
-            handle::{self, request},
-            ops::cancels,
-        },
+        manifold::{channel, error, handle, ops::cancels},
         receive,
         state::ticket::Ticket,
     },
@@ -26,8 +22,8 @@ use crate::{
 
 /// Retains the exact provider through every request transition.
 pub struct Handle<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity = KeyTag<0>> {
-    pub(super) port: &'life channel::Port<'d, ID>,
-    pub(super) bound: client::Bound<'app, 'd, P>,
+    pub(in crate::client::manifold) port: &'life channel::Port<'d, ID>,
+    pub(in crate::client::manifold) bound: client::Bound<'app, 'd, P>,
 }
 
 impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Copy
@@ -44,13 +40,9 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Clone
 }
 
 const _: () = {
+    assert!(mem::size_of::<Handle<'static, 'static, 'static, str>>() == mem::size_of::<usize>());
     assert!(
-        mem::size_of::<Handle<'static, 'static, 'static, str>>()
-            == mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<Option<Handle<'static, 'static, 'static, str>>>()
-            == mem::size_of::<usize>()
+        mem::size_of::<Option<Handle<'static, 'static, 'static, str>>>() == mem::size_of::<usize>()
     );
 };
 
@@ -62,8 +54,11 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 
         Self { port, bound }
     }
 
-    pub fn wait_active(&self) -> impl abi::Fiber<'d, Output = Result<(), error::Error>> {
-        Active { handle: Some(*self), slot: fanout::Registration::new() }
+    pub fn wait_active(&self) -> impl Fiber<'d, Output = Result<(), error::Error>> {
+        Active {
+            handle: Some(*self),
+            slot: fanout::Registration::new(),
+        }
     }
 
     pub(super) fn try_start<T, C: crate::Codec>(
@@ -74,106 +69,132 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 
         metadata: &metadata::Metadata,
         codec: &mut C,
         message: &C::Encode,
-    ) -> task::Poll<
-        Result<
-            handle::Call<'app, 'life, 'd, P, unary::Handle<'d, T>, ID>,
-            error::Error,
-        >,
-    >
+    ) -> task::Poll<Result<handle::Call<'app, 'life, 'd, P, T, false, ID>, error::Error>>
     where
         T: Ticket<'d>,
-        cancels::Key: From<T>,
-        unary::Handle<'d, T>: Into<cancels::Call<'d>>,
+        cancels::Key: From<(stream::Key, T)>,
     {
         let shared = &self.port.shared;
-        table::Table::with_source(
-            channel::raw::Source { shared, token },
-            |source, scope, sink| {
-                let done = (scope, sink);
-                shared.drain(source, &done);
-                let active = match source.open() {
-                    Some(active) => active,
-                    None => return task::Poll::Ready(Err(source.unavailable())),
-                };
-                let conn = active.connection();
-                let result = active.session.start_single::<T, _, _>(
-                    path, target, metadata, codec, message, &done,
-                );
-                let value = match active.admit(shared, result)? {
-                    task::Poll::Ready(value) => value,
-                    task::Poll::Pending => return task::Poll::Pending,
-                };
-                let call = shared.register(source, conn, value.completion.into(), value.stream, value, &done);
-                task::Poll::Ready(Ok(handle::Call::new(
-                    handle::Scope::new(self.port, conn, self.bound),
-                    call,
-                )))
-            },
-        )
+        let source = token.borrow_mut(&shared.state);
+        shared.drain(source);
+        let active = match source.open() {
+            Some(active) => active,
+            None => return task::Poll::Ready(Err(source.unavailable())),
+        };
+        let conn = active.connection();
+        let result = active.session.start_single::<T, _>(
+            path,
+            target,
+            metadata,
+            codec,
+            message,
+            &shared.completion_waiters,
+        );
+        let value = match active.admit(shared, result)? {
+            task::Poll::Ready(value) => value,
+            task::Poll::Pending => return task::Poll::Pending,
+        };
+        task::Poll::Ready(Ok(handle::Call::new(*self, source, conn, value)))
     }
 
     pub fn poll_unary<'a, D: crate::Codec + 'a>(
-        &'a self, path: &'a [u8], target: Option<&'a [u8]>, metadata: &'a metadata::Metadata,
-        codec: &'a mut D, message: &'a D::Encode,
-    ) -> impl abi::Fiber<'d, Output = Result<handle::Unary<'app, 'life, 'd, P, ID>, error::Error>> + 'a {
+        &'a self,
+        path: &'a [u8],
+        target: Option<&'a [u8]>,
+        metadata: &'a metadata::Metadata,
+        codec: &'a mut D,
+        message: &'a D::Encode,
+    ) -> impl Fiber<
+        'd,
+        Output = Result<
+            handle::Call<'app, 'life, 'd, P, receive::UnaryKey, false, ID>,
+            error::Error,
+        >,
+    > + 'a {
         Waiter::<_, _, D, _, receive::UnaryKey> {
-            handle: Some(*self), path, target, metadata, codec, message,
-            slot: queue::Registration::new(), kind: std::marker::PhantomData,
+            handle: Some(*self),
+            path,
+            target,
+            metadata,
+            codec,
+            message,
+            slot: queue::Registration::new(),
+            kind: PhantomData,
         }
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P, ID>
-{
+impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P, ID> {
     fn try_open<T>(
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,
         path: &[u8],
         target: Option<&[u8]>,
         metadata: &metadata::Metadata,
-    ) -> Result<handle::Call<'app, 'life, 'd, P, call::request::Stream<'d, T>, ID>, error::Error>
+    ) -> Result<handle::Call<'app, 'life, 'd, P, T, true, ID>, error::Error>
     where
         T: Ticket<'d>,
-        cancels::Key: From<T>,
-        call::request::Stream<'d, T>: Into<cancels::Call<'d>>,
+        cancels::Key: From<(stream::Key, T)>,
     {
         let shared = &self.port.shared;
-        table::Table::with_source(
-            channel::raw::Source { shared, token },
-            |source, scope, sink| {
-                let done = (scope, sink);
-                shared.drain(source, &done);
-                let active = match source.open() {
-                    Some(active) => active,
-                    None => return Err(source.unavailable()),
-                };
-                let conn = active.connection();
-                let result = active.session.start_reply::<T>(path, target, metadata);
-                active.ready.wake();
-                let response = result?;
-                let call = shared.register(
-                    source, conn, response.completion.into(), response.stream, call::request::Stream { response }, &done,
-                );
-                Ok(handle::Call::new(handle::Scope::new(self.port, conn, self.bound), call))
-            },
-        )
+        let source = token.borrow_mut(&shared.state);
+        shared.drain(source);
+        let active = match source.open() {
+            Some(active) => active,
+            None => return Err(source.unavailable()),
+        };
+        let conn = active.connection();
+        let result = active.session.start_reply::<T>(path, target, metadata);
+        active.ready.wake();
+        let response = result?;
+        Ok(handle::Call::new(*self, source, conn, response))
     }
 
     pub fn open_request<'a>(
-        &'a self, path: &'a [u8], target: Option<&'a [u8]>, metadata: &'a metadata::Metadata,
-    ) -> impl abi::Fiber<'d, Output = Result<request::Stream<'app, 'life, 'd, P, ID>, error::Error>> + 'a
-    where 'd: 'a {
+        &'a self,
+        path: &'a [u8],
+        target: Option<&'a [u8]>,
+        metadata: &'a metadata::Metadata,
+    ) -> impl Fiber<
+        'd,
+        Output = Result<
+            handle::Call<'app, 'life, 'd, P, receive::UnaryKey, true, ID>,
+            error::Error,
+        >,
+    > + 'a
+    where
+        'd: 'a,
+    {
         Open::<_, _, receive::UnaryKey> {
-            handle: Some(*self), path, target, metadata, kind: std::marker::PhantomData,
+            handle: Some(*self),
+            path,
+            target,
+            metadata,
+            kind: PhantomData,
         }
     }
 
     pub fn open_bidi<'a>(
-        &'a self, path: &'a [u8], target: Option<&'a [u8]>, metadata: &'a metadata::Metadata,
-    ) -> impl abi::Fiber<'d, Output = Result<handle::Bidi<'app, 'life, 'd, P, ID>, error::Error>> + 'a
-    where 'd: 'a {
+        &'a self,
+        path: &'a [u8],
+        target: Option<&'a [u8]>,
+        metadata: &'a metadata::Metadata,
+    ) -> impl Fiber<
+        'd,
+        Output = Result<
+            handle::Call<'app, 'life, 'd, P, receive::StreamKey, true, ID>,
+            error::Error,
+        >,
+    > + 'a
+    where
+        'd: 'a,
+    {
         Open::<_, _, receive::StreamKey> {
-            handle: Some(*self), path, target, metadata, kind: std::marker::PhantomData,
+            handle: Some(*self),
+            path,
+            target,
+            metadata,
+            kind: PhantomData,
         }
     }
 
@@ -184,10 +205,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 
         metadata: &'a metadata::Metadata,
         codec: D,
         message: &'a D::Encode,
-    ) -> impl abi::Fiber<
-        'd,
-        Output = Result<handle::Delivery<'app, 'd, P, D::Owned<'d>>, error::Error>,
-    > + 'a
+    ) -> impl Fiber<'d, Output = Result<handle::Delivery<'app, 'd, P, D::Owned<'d>>, error::Error>> + 'a
     where
         'd: 'a,
     {
@@ -195,13 +213,31 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 
     }
 
     pub fn stream<'a, D: crate::Codec + 'a>(
-        &'a self, path: &'a [u8], target: Option<&'a [u8]>, metadata: &'a metadata::Metadata,
-        codec: D, message: &'a D::Encode,
-    ) -> impl abi::Fiber<'d, Output = Result<handle::Response<'app, 'life, 'd, P, ID>, error::Error>> + 'a
-    where 'd: 'a {
+        &'a self,
+        path: &'a [u8],
+        target: Option<&'a [u8]>,
+        metadata: &'a metadata::Metadata,
+        codec: D,
+        message: &'a D::Encode,
+    ) -> impl Fiber<
+        'd,
+        Output = Result<
+            handle::Call<'app, 'life, 'd, P, receive::StreamKey, false, ID>,
+            error::Error,
+        >,
+    > + 'a
+    where
+        'd: 'a,
+    {
         Waiter::<_, _, D, _, receive::StreamKey> {
-            handle: Some(*self), path, target, metadata, codec, message,
-            slot: queue::Registration::new(), kind: std::marker::PhantomData,
+            handle: Some(*self),
+            path,
+            target,
+            metadata,
+            codec,
+            message,
+            slot: queue::Registration::new(),
+            kind: PhantomData,
         }
     }
 }
@@ -212,24 +248,28 @@ struct Open<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, T> {
     path: &'a [u8],
     target: Option<&'a [u8]>,
     metadata: &'a metadata::Metadata,
-    kind: std::marker::PhantomData<fn() -> T>,
+    kind: PhantomData<fn() -> T>,
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, T> abi::Fiber<'d>
+impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, T> Fiber<'d>
     for Open<'_, 'app, 'life, 'd, P, ID, T>
 where
     T: Ticket<'d>,
-    cancels::Key: From<T>,
-    call::request::Stream<'d, T>: Into<cancels::Call<'d>>,
+    cancels::Key: From<(stream::Key, T)>,
 {
-    type Output = Result<handle::Call<'app, 'life, 'd, P, call::request::Stream<'d, T>, ID>, error::Error>;
+    type Output = Result<handle::Call<'app, 'life, 'd, P, T, true, ID>, error::Error>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, mut context) = call.into_parts();
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+        let (this, context) = call.into_parts();
         let this = this.project();
-        let Some(handle) = this.handle.take() else { return task::Poll::Pending; };
+        let Some(handle) = this.handle.take() else {
+            return task::Poll::Pending;
+        };
         task::Poll::Ready(handle.try_open::<T>(
-            context.as_mut().driver().state_token(), this.path, *this.target, this.metadata,
+            context.driver().state_token(),
+            this.path,
+            *this.target,
+            this.metadata,
         ))
     }
 }
@@ -243,14 +283,14 @@ struct Waiter<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crat
     metadata: &'a metadata::Metadata,
     codec: C,
     message: &'a D::Encode,
-    kind: std::marker::PhantomData<fn() -> T>,
+    kind: PhantomData<fn() -> T>,
 }
 
 #[pin_project::pinned_drop]
 impl<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec, C, T> PinnedDrop
     for Waiter<'a, 'app, 'life, 'd, P, ID, D, C, T>
 {
-    fn drop(self: std::pin::Pin<&mut Self>) {
+    fn drop(self: Pin<&mut Self>) {
         let this = self.project();
         if let Some(handle) = this.handle {
             handle.port.shared.sender_waiters.cancel(this.slot);
@@ -258,25 +298,33 @@ impl<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec,
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec, C: BorrowMut<D>, T> abi::Fiber<'d>
-    for Waiter<'_, 'app, 'life, 'd, P, ID, D, C, T>
+impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec, C: BorrowMut<D>, T>
+    Fiber<'d> for Waiter<'_, 'app, 'life, 'd, P, ID, D, C, T>
 where
     T: Ticket<'d>,
-    cancels::Key: From<T>,
-    unary::Handle<'d, T>: Into<cancels::Call<'d>>,
+    cancels::Key: From<(stream::Key, T)>,
 {
-    type Output = Result<handle::Call<'app, 'life, 'd, P, unary::Handle<'d, T>, ID>, error::Error>;
+    type Output = Result<handle::Call<'app, 'life, 'd, P, T, false, ID>, error::Error>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, mut context) = call.into_parts();
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+        let (this, context) = call.into_parts();
         let this = this.project();
-        let Some(handle) = this.handle.as_ref() else { return task::Poll::Pending; };
-        let wake = context.as_ref().completion();
-        let driver = context.as_mut().driver();
-        let result = handle::poll_sender(handle.port, &wake, this.slot,
+        let Some(handle) = this.handle.as_ref() else {
+            return task::Poll::Pending;
+        };
+        let wake = context.completion();
+        let driver = context.driver();
+        let result = handle::poll_sender(
+            handle.port,
+            &wake,
+            this.slot,
             handle.try_start::<T, D>(
-                driver.state_token(), this.path, *this.target, this.metadata,
-                this.codec.borrow_mut(), this.message,
+                driver.state_token(),
+                this.path,
+                *this.target,
+                this.metadata,
+                this.codec.borrow_mut(),
+                this.message,
             ),
         );
         if result.is_ready() {
@@ -292,24 +340,31 @@ struct Active<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> {
     slot: fanout::Registration<'life, 'd>,
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> abi::Fiber<'d>
+impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Fiber<'d>
     for Active<'app, 'life, 'd, P, ID>
 {
     type Output = Result<(), error::Error>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, mut context) = call.into_parts();
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+        let (this, context) = call.into_parts();
         let this = this.get_mut();
-        let Some(handle) = this.handle else { return task::Poll::Pending; };
-        let wake = context.as_ref().completion();
-        let driver = context.as_mut().driver();
+        let Some(handle) = this.handle else {
+            return task::Poll::Pending;
+        };
+        let wake = context.completion();
+        let driver = context.driver();
         let state = handle.port.shared.get_mut(driver.state_token());
         let result = if state.open().is_some() {
             Ok(())
         } else if let Some(error) = state.terminal() {
             Err(error)
         } else {
-            match handle.port.shared.change_waiters.try_register(&mut this.slot, &wake) {
+            match handle
+                .port
+                .shared
+                .change_waiters
+                .try_register(&mut this.slot, &wake)
+            {
                 Ok(()) => return task::Poll::Pending,
                 Err(cause) => Err(error::Error::Change(cause)),
             }

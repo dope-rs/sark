@@ -7,7 +7,7 @@ use dope::manifold::network::connection::egress::reserve::exact;
 use dope::manifold::client::open;
 use o3::{
     buffer::{hold, write::consume::scope},
-    depot::queue::resident::fifo,
+    depot::queue::resident,
 };
 use sark_core::manifold::client::io;
 
@@ -22,7 +22,7 @@ pub enum Error {
     StaleCapability,
     Change(fanout::Error),
     Completion(table::Error),
-    Sender(fifo::Reject),
+    Sender(resident::Reject),
     Disconnected(close::Reason),
     Transport(Errno),
     Transmit(conn::Transmit),
