@@ -12,6 +12,7 @@ use common::client::{
         peer,
     },
 };
+use dope::{core::platform::thread, runtime::process};
 use dope_test::harness::{GUARD, peer::TcpAcceptor};
 use sark_client::config::Config;
 use sark_client::{Error, RequestError, Safety, protocol::redirect};
@@ -24,7 +25,7 @@ const MISSING: &[u8] =
     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
 
 #[test]
-fn follows_same_origin_redirects() {
+fn follows_origin_redirects() {
     let cases: &[(&[(&str, &[u8])], &[u8])] = &[
         (&[
             ("/start", b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
@@ -50,15 +51,14 @@ fn follows_same_origin_redirects() {
             for flavor in FLAVORS {
                 flavor
                     .get(addr, path)
-                    .try_run(
-                        |result| {
-                            let response = result.expect("redirect response");
-                            assert_eq!(response.status(), status::Code::OK, "{path}");
-                            assert!(response.chunks().flatten().eq(expected), "{path}");
-                        },
-                        |cause| panic!("{cause:?}"),
-                    )
-                    .expect("redirect request execution");
+                    .try_run(|result| {
+                        let response = result.expect("redirect response");
+                        assert_eq!(response.status(), status::Code::OK, "{path}");
+                        assert!(response.chunks().flatten().eq(expected), "{path}");
+                    })
+                    .unwrap_or_else(|cause| {
+                        panic!("{}: {:?}", "redirect request execution", cause.cause())
+                    });
             }
         });
     }
@@ -71,18 +71,17 @@ fn redirect_loop_rejected() {
         for flavor in FLAVORS {
             flavor
                 .get(addr, "/a")
-                .try_run(
-                    |outcome| {
-                        let failure = outcome.err().expect("redirect loop must be rejected");
-                        assert!(failure.safety() == Safety::PossiblyCommitted);
-                        assert!(matches!(
-                            failure.cause(),
-                            Error::Redirect(redirect::Error::Loop)
-                        ));
-                    },
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("HTTP request execution");
+                .try_run(|outcome| {
+                    let failure = outcome.err().expect("redirect loop must be rejected");
+                    assert!(failure.safety() == Safety::PossiblyCommitted);
+                    assert!(matches!(
+                        failure.cause(),
+                        Error::Redirect(redirect::Error::Loop)
+                    ));
+                })
+                .unwrap_or_else(|cause| {
+                    panic!("{}: {:?}", "HTTP request execution", cause.cause())
+                });
         }
     });
 }
@@ -92,20 +91,17 @@ fn rejects_cross_origin() {
     peer::with_get(&[("/start", CROSS_ORIGIN)], MISSING, |addr| {
         Flavor::Fixed
             .get(addr, "/start")
-            .try_run(
-                |outcome| {
-                    let failure = outcome
-                        .err()
-                        .expect("cross-origin redirect must be rejected");
-                    assert!(failure.safety() == Safety::PossiblyCommitted);
-                    assert!(matches!(
-                        failure.cause(),
-                        Error::Request(RequestError::CrossOrigin)
-                    ));
-                },
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("HTTP request execution");
+            .try_run(|outcome| {
+                let failure = outcome
+                    .err()
+                    .expect("cross-origin redirect must be rejected");
+                assert!(failure.safety() == Safety::PossiblyCommitted);
+                assert!(matches!(
+                    failure.cause(),
+                    Error::Request(RequestError::CrossOrigin)
+                ));
+            })
+            .unwrap_or_else(|cause| panic!("{}: {:?}", "HTTP request execution", cause.cause()));
     });
 }
 
@@ -115,22 +111,21 @@ fn accepts_terminal_304() {
         let mut acceptor =
             TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("terminal listener");
         let addr = acceptor.local_addr().expect("listener address");
-        let (served, ()) = dope::core::platform::thread::raw::scope(
+        let (served, ()) = thread::raw::scope(
             move || {
                 flavor
                     .get(addr, "/start")
-                    .try_run(
-                        |result| {
-                            assert_eq!(
-                                result.expect("terminal response").status(),
-                                status::Code::NOT_MODIFIED
-                            );
-                        },
-                        |cause| panic!("{cause:?}"),
-                    )
-                    .expect("terminal request execution");
+                    .try_run(|result| {
+                        assert_eq!(
+                            result.expect("terminal response").status(),
+                            status::Code::NOT_MODIFIED
+                        );
+                    })
+                    .unwrap_or_else(|cause| {
+                        panic!("{}: {:?}", "terminal request execution", cause.cause())
+                    });
             },
-            dope::runtime::process::STACK,
+            process::STACK,
             |join| {
                 let result = (|| {
                     let accepted = acceptor.accept_for(GUARD)?.expect("terminal connection");
@@ -175,7 +170,7 @@ fn preserves_method_policy() {
             let mut acceptor =
                 TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("policy listener");
             let addr = acceptor.local_addr().expect("listener address");
-            let (served, ()) = dope::core::platform::thread::raw::scope(move || {
+            let (served, ()) = thread::raw::scope(move || {
                 Request::new(
                     flavor,
                     addr,
@@ -185,14 +180,11 @@ fn preserves_method_policy() {
                     &headers,
                     b"payload",
                 )
-                .try_run(
-                    |result| assert_eq!(result.expect("redirect response").status(), status::Code::OK),
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("redirect policy execution");
-            }, dope::runtime::process::STACK, |join| {
+                .try_run(|result| assert_eq!(result.expect("redirect response").status(), status::Code::OK),
+).unwrap_or_else(|cause| panic!("{}: {:?}", "redirect policy execution", cause.cause()));
+            }, process::STACK, |join| {
                 let result = (|| {
-                let first_reply = format!("HTTP/1.1 {status} Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
+                let first = format!("HTTP/1.1 {status} Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
                 let mut count = 0;
                 loop {
                     let accepted = acceptor.accept_for(GUARD)?.expect("policy connection");
@@ -214,7 +206,7 @@ fn preserves_method_policy() {
                         assert_eq!(request.method(), method);
                         assert_eq!(request.body(), if first || retain { b"payload".as_slice() } else { &[] });
                         let (target, reply) = match count {
-                            0 => ("/start", first_reply.as_bytes()),
+                            0 => ("/start", first.as_bytes()),
                             1 if !retain => ("/final", b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /after\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".as_slice()),
                             1 => ("/final", OK),
                             _ => ("/after", OK),

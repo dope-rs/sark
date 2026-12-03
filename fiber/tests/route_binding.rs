@@ -21,7 +21,7 @@ use o3::buffer::hold::limits::Bound;
 use sark_core::{life::mode, manifold::stream::Boundary};
 use sark_fiber::{Config, EmptyState};
 use sark_h1::server::{date, deadline::policies};
-use sark_h2::server::{runtime::Plan, task::timers};
+use sark_h2::server::runtime::Plan;
 use sark_http::field::{self, Entry, Lower, Pseudo, Value};
 
 use crate::common::{
@@ -108,19 +108,14 @@ fn native_routes() {
                             let mut watch = listener::Watch::new();
                             let hash =
                                 HashState::new(&core.driver(), listener::Domain::for_listener(0));
-                            let prepared = plan
+                            let (pending, prepared) = plan
                                 .tasks(1)
-                                .prepare_in::<Identity, _, _, _, _>(
-                                    Identity,
-                                    hash,
-                                    &mut core.driver(),
-                                )
-                                .expect("H2 storage")
-                                .try_config(timers::Disabled, ())
-                                .expect("H2 protocol");
-                            let app = AgnApp::try_h2::<Identity, KeyTag<0>>(
+                                .prepare_in(Identity, hash, &mut core.driver())
+                                .expect("H2 storage");
+                            let app = AgnApp::try_h2(
                                 EmptyState::REF,
                                 Config::new(1),
+                                pending,
                                 prepared.binding(core.driver().driver_ref()),
                             )
                             .expect("H2 application");

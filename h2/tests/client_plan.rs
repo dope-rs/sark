@@ -1,4 +1,4 @@
-use dope::core::random;
+use dope::core::driver::Seed;
 use sark_h2::{
     ClientRole,
     conn::{
@@ -18,7 +18,7 @@ fn retains_custom_capacity() {
         ..Default::default()
     })
     .expect("validated client configuration");
-    let seed = random::Seed::acquire().expect("seed");
+    let seed = Seed::acquire().expect("seed");
     let conn: Connection<ClientRole> = config
         .open_seeded(hash::Seed::new(&seed))
         .expect("client connection");

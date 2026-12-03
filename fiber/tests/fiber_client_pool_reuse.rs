@@ -1,13 +1,14 @@
 use common::client::Shutdown;
 use common::client::runtime::peer;
 use dope_test::harness::peer::AcceptScript;
+use std::convert::Infallible;
 pub mod common;
 
 use std::{num::NonZero, time::Duration};
 
 use common::client::{
     config::{Config as _, FLAVORS},
-    pool::{self, SATURATION_LAST_RESPONSE as CLOSE, SATURATION_RESPONSE as OK},
+    pool::{self, SATURATION_LAST_RESPONSE, SATURATION_RESPONSE},
     runtime::cases::Flavor,
 };
 use sark_client::config::Config;
@@ -17,7 +18,7 @@ fn survives_peer_close() {
     let short: &[&str] = &["/1", "/2", "/3", "/4", "/5", "/6"];
     let long: &[&str] = &["/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i", "/j"];
     let done: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\ndone";
-    for (paths, capacity, reply) in [(short, 2, CLOSE), (long, 4, done)] {
+    for (paths, capacity, reply) in [(short, 2, SATURATION_LAST_RESPONSE), (long, 4, done)] {
         AcceptScript::with(
             |acceptor| {
                 peer::serve_each(acceptor, |stream, request| {
@@ -34,9 +35,9 @@ fn survives_peer_close() {
                         paths,
                         &[],
                         None,
-                        |cause| panic!("{cause:?}"),
+                        |result| result.expect("batch response"),
                     )
-                    .expect("client scenario");
+                    .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
                 assert_eq!(codes.len(), paths.len());
                 assert!(codes.iter().all(|&code| code == 200), "{codes:?}");
                 server
@@ -52,7 +53,7 @@ fn survives_peer_close() {
 #[test]
 fn reuses_one_slot() {
     for flavor in FLAVORS {
-        let count = peer::counted(&[OK, CLOSE], |addr| {
+        let count = peer::counted(&[SATURATION_RESPONSE, SATURATION_LAST_RESPONSE], |addr| {
             let codes = flavor
                 .try_gets(
                     addr,
@@ -66,9 +67,9 @@ fn reuses_one_slot() {
                     &["/first", "/second"],
                     &[],
                     None,
-                    |cause| panic!("{cause:?}"),
+                    |result| result.expect("batch response"),
                 )
-                .expect("client scenario");
+                .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
             assert_eq!(codes, [200, 200]);
         });
         assert_eq!(count, 1);
@@ -76,7 +77,7 @@ fn reuses_one_slot() {
 }
 
 #[test]
-fn rejects_excess_response_before_reusing_one_slot() {
+fn rejects_excess_response() {
     use common::client::runtime::pools;
 
     peer::counted(
@@ -99,20 +100,21 @@ fn rejects_excess_response_before_reusing_one_slot() {
             .enter(
                 (),
                 |mut app| {
-                    app.wait().expect("active endpoint");
-                    let client = app.handle;
-                    app.app
-                        .drive(dope_fiber::fiber!('_ => async move {
-                            let first = client.get("/first").await.expect("first response");
-                            let second = client.get("/second").await.expect("second response");
-                            [first.status().as_u16(), second.status().as_u16()]
-                        }))
-                        .expect("sequential requests")
+                    Ok::<_, Infallible>({
+                        app.wait().expect("active endpoint");
+                        let client = app.handle;
+                        app.app
+                            .drive(dope_fiber::fiber!('_ => async move {
+                                let first = client.get("/first").await.expect("first response");
+                                let second = client.get("/second").await.expect("second response");
+                                [first.status().as_u16(), second.status().as_u16()]
+                            }))
+                            .expect("sequential requests")
+                    })
                 },
                 &mut Shutdown,
-                |cause| panic!("{cause:?}"),
             )
-            .expect("client scenario");
+            .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
             assert_eq!(codes, [200, 201]);
         },
     );
@@ -142,9 +144,11 @@ fn http10_needs_persistence() {
                             paths,
                             &[],
                             None,
-                            |cause| panic!("{cause:?}"),
+                            |result| result.expect("batch response"),
                         )
-                        .expect("client scenario");
+                        .unwrap_or_else(|cause| {
+                            panic!("{}: {:?}", "client scenario", cause.cause())
+                        });
                     assert_eq!(codes, [200, 200]);
                 },
             );
@@ -156,22 +160,20 @@ fn http10_needs_persistence() {
 #[test]
 fn bounds_peer_timeout() {
     for flavor in FLAVORS {
-        let count = peer::counted(&[b"HTTP/1.1 200 OK\r\nKeep-Alive: timeout=18446744073709551615\r\nContent-Length: 2\r\n\r\nok", CLOSE], |addr| {
+        let count = peer::counted(&[b"HTTP/1.1 200 OK\r\nKeep-Alive: timeout=18446744073709551615\r\nContent-Length: 2\r\n\r\nok", SATURATION_LAST_RESPONSE], |addr| {
             let config = flavor
                 .try_config(addr)
                 .expect("HTTP host allocation")
                 .timeout(Duration::from_secs(2))
                 .idle_timeout(Duration::from_millis(100));
-            let codes = flavor.try_gets(
-                addr,
-                config,
-                NonZero::new(1).expect("client capacity"),
-                &["/first"],
-                &["/second"],
-                Some(Duration::from_millis(300)),
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("client scenario");
+            let codes = flavor.try_gets(addr,
+config,
+NonZero::new(1).expect("client capacity"),
+&["/first"],
+&["/second"],
+Some(Duration::from_millis(300)),
+|result| result.expect("batch response"),
+).unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
             assert_eq!(codes, [200, 200]);
         });
         assert_eq!(count, 2);
@@ -185,9 +187,9 @@ fn clock_governs_reuse() {
             (Duration::from_secs(10) - Duration::from_nanos(1), 1),
             (Duration::from_secs(10), 2),
         ] {
-            let count = peer::counted(&[OK, CLOSE], |addr| {
+            let count = peer::counted(&[SATURATION_RESPONSE, SATURATION_LAST_RESPONSE], |addr| {
                 let codes = flavor
-                    .try_timed_pair(
+                    .try_pair(
                         addr,
                         flavor
                             .try_config(addr)
@@ -195,9 +197,9 @@ fn clock_governs_reuse() {
                             .timeout(Duration::from_secs(1))
                             .idle_timeout(Duration::from_secs(10)),
                         gap,
-                        |cause| panic!("{cause:?}"),
+                        |result| result.expect("batch response"),
                     )
-                    .expect("client scenario");
+                    .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
                 assert_eq!(codes, [200, 200]);
             });
             assert_eq!(count, expected);
@@ -208,7 +210,7 @@ fn clock_governs_reuse() {
 #[test]
 fn zero_disables_reuse() {
     for flavor in FLAVORS {
-        let count = peer::counted(&[OK, CLOSE], |addr| {
+        let count = peer::counted(&[SATURATION_RESPONSE, SATURATION_LAST_RESPONSE], |addr| {
             let codes = flavor
                 .try_gets(
                     addr,
@@ -221,9 +223,9 @@ fn zero_disables_reuse() {
                     &["/first", "/second"],
                     &[],
                     None,
-                    |cause| panic!("{cause:?}"),
+                    |result| result.expect("batch response"),
                 )
-                .expect("client scenario");
+                .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
             assert_eq!(codes, [200, 200]);
         });
         assert_eq!(count, 2);
@@ -236,8 +238,8 @@ fn missing_hint_resets() {
         let count = peer::counted(
             &[
                 b"HTTP/1.1 200 OK\r\nKeep-Alive: timeout=2\r\nContent-Length: 2\r\n\r\nok",
-                OK,
-                CLOSE,
+                SATURATION_RESPONSE,
+                SATURATION_LAST_RESPONSE,
             ],
             |addr| {
                 let config = flavor
@@ -253,9 +255,9 @@ fn missing_hint_resets() {
                         &["/hint", "/reset"],
                         &["/after-gap"],
                         Some(Duration::from_millis(1_200)),
-                        |cause| panic!("{cause:?}"),
+                        |result| result.expect("batch response"),
                     )
-                    .expect("client scenario");
+                    .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
                 assert_eq!(codes, [200, 200, 200]);
             },
         );
@@ -265,7 +267,7 @@ fn missing_hint_resets() {
 
 #[test]
 fn recovers_silent_close() {
-    peer::with_wire(&[], OK, |addr| {
+    peer::with_wire(&[], SATURATION_RESPONSE, |addr| {
         let codes = Flavor::Fixed
             .try_gets(
                 addr,
@@ -277,9 +279,9 @@ fn recovers_silent_close() {
                 &["/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8"],
                 &[],
                 None,
-                |cause| panic!("{cause:?}"),
+                |result| result.expect("batch response"),
             )
-            .expect("client scenario");
+            .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
         assert_eq!(codes, [200; 8]);
     });
 }

@@ -1,6 +1,7 @@
+use std::convert::Infallible;
 pub mod common;
 
-use std::{io, net::TcpListener, time::Duration};
+use std::{io, net::TcpListener, str, time::Duration};
 
 use common::client::Shutdown;
 use common::client::{
@@ -16,7 +17,7 @@ use sark_client::config::Config;
 use sark_http::method::Method;
 
 #[test]
-fn redirect_cannot_replay_secrets() {
+fn rejects_secret_replay() {
     let target = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
     let location = format!(
         "http://{}/final",
@@ -42,20 +43,17 @@ fn redirect_cannot_replay_secrets() {
         |redirect| {
             origins::Plan::new(Config::new(redirect.addr().to_string()), 2, 1, 2)
                 .expect("dynamic client plan")
-                .enter(
-                    (),
-                    |mut app| {
+                .enter((),
+|mut app| Ok::<_, Infallible>({
                         let failure = app.app
                             .drive(app.handle.send_with(Method::POST, "/start", &SECRETS, SECRET_BODY))
                             .expect("drive HTTP request")
                             .err()
                             .expect("cross-origin redirect must fail");
                         assert!(matches!(failure.cause(), sark_client::Error::Request(sark_client::RequestError::CrossOrigin)));
-                    },
-                    &mut Shutdown,
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("client scope");
+                    }),
+&mut Shutdown,
+).unwrap_or_else(|cause| panic!("{}: {:?}", "client scope", cause.cause()));
             target.set_nonblocking(true).expect("observe redirect target");
             std::assert_matches!(target.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock);
             redirect.stop().expect("peer thread").expect("stop redirect origin");
@@ -65,7 +63,7 @@ fn redirect_cannot_replay_secrets() {
 }
 
 #[test]
-fn absolute_rejects_headers_and_body_before_dial() {
+fn rejects_before_dial() {
     let origin = TcpListener::bind("127.0.0.1:0").expect("bind configured origin");
     let target = TcpListener::bind("127.0.0.1:0").expect("bind absolute target");
     let path = format!(
@@ -83,23 +81,24 @@ fn absolute_rejects_headers_and_body_before_dial() {
     .enter(
         (),
         |mut app| {
-            for (headers, body) in [(&SECRETS[2..], &[][..]), (&[][..], SECRET_BODY)] {
-                let failure = app
-                    .app
-                    .drive(app.handle.send_with(Method::POST, &path, headers, body))
-                    .expect("drive HTTP request")
-                    .err()
-                    .expect("cross-origin request must fail");
-                assert!(matches!(
-                    failure.cause(),
-                    sark_client::Error::Request(sark_client::RequestError::CrossOrigin)
-                ));
-            }
+            Ok::<_, Infallible>({
+                for (headers, body) in [(&SECRETS[2..], &[][..]), (&[][..], SECRET_BODY)] {
+                    let failure = app
+                        .app
+                        .drive(app.handle.send_with(Method::POST, &path, headers, body))
+                        .expect("drive HTTP request")
+                        .err()
+                        .expect("cross-origin request must fail");
+                    assert!(matches!(
+                        failure.cause(),
+                        sark_client::Error::Request(sark_client::RequestError::CrossOrigin)
+                    ));
+                }
+            })
         },
         &mut Shutdown,
-        |cause| panic!("{cause:?}"),
     )
-    .expect("client scope");
+    .unwrap_or_else(|cause| panic!("{}: {:?}", "client scope", cause.cause()));
     for listener in [origin, target] {
         listener.set_nonblocking(true).expect("observe peer");
         std::assert_matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock);
@@ -107,7 +106,7 @@ fn absolute_rejects_headers_and_body_before_dial() {
 }
 
 #[test]
-fn redirect_alias_reuses_origin() {
+fn alias_reuses_origin() {
     let base = TcpListener::bind("127.0.0.1:0").expect("bind configured origin");
     AcceptScript::with(
         |acceptor| {
@@ -118,7 +117,7 @@ fn redirect_alias_reuses_origin() {
                         .split(|byte| *byte == b'\n')
                         .find_map(|line| line.strip_prefix(b"Host: "))
                         .expect("host field");
-                    let host = std::str::from_utf8(host).expect("host text").trim();
+                    let host = str::from_utf8(host).expect("host text").trim();
                     format!("http://%31{}/final", &host[1..]).location()
                 } else {
                     assert_eq!(request.target(), "/final");
@@ -138,17 +137,18 @@ fn redirect_alias_reuses_origin() {
             .enter(
                 (),
                 |mut app| {
-                    let response = app
-                        .app
-                        .drive(app.handle.send(Method::GET, &path, &[]))
-                        .expect("drive HTTP request")
-                        .expect("same-origin redirect response");
-                    assert!(response.chunks().flatten().eq(b"arrived"));
+                    Ok::<_, Infallible>({
+                        let response = app
+                            .app
+                            .drive(app.handle.send(Method::GET, &path, &[]))
+                            .expect("drive HTTP request")
+                            .expect("same-origin redirect response");
+                        assert!(response.chunks().flatten().eq(b"arrived"));
+                    })
                 },
                 &mut Shutdown,
-                |cause| panic!("{cause:?}"),
             )
-            .expect("client scope");
+            .unwrap_or_else(|cause| panic!("{}: {:?}", "client scope", cause.cause()));
             server.stop().expect("peer thread").expect("stop origin");
         },
     )
@@ -189,19 +189,20 @@ fn routes_each_origin() {
                         .enter(
                             (),
                             |mut app| {
-                                for (path, expected) in paths.iter().zip([b"A", b"B", b"A"]) {
-                                    let response = app
-                                        .app
-                                        .drive(app.handle.send(Method::GET, path, &[]))
-                                        .expect("drive HTTP request")
-                                        .expect("HTTP response");
-                                    assert!(response.chunks().flatten().eq(expected));
-                                }
+                                Ok::<_, Infallible>({
+                                    for (path, expected) in paths.iter().zip([b"A", b"B", b"A"]) {
+                                        let response = app
+                                            .app
+                                            .drive(app.handle.send(Method::GET, path, &[]))
+                                            .expect("drive HTTP request")
+                                            .expect("HTTP response");
+                                        assert!(response.chunks().flatten().eq(expected));
+                                    }
+                                })
                             },
                             &mut Shutdown,
-                            |cause| panic!("{cause:?}"),
                         )
-                        .expect("client scope");
+                        .unwrap_or_else(|cause| panic!("{}: {:?}", "client scope", cause.cause()));
                     first
                         .stop()
                         .expect("peer thread")

@@ -5,7 +5,7 @@ use core::{marker::PhantomData, mem};
 use dope::{
     core::driver::{route::Identity, schedule::clock},
     manifold::network::{
-        connection::egress::exec,
+        conn::egress::exec,
         listener::{
             conn::{self, deadline::Error},
             handler,
@@ -107,10 +107,10 @@ impl<'d> Root<clock::Deadline<'d>> {
     {
         match self {
             Self::Unchanged => Ok(()),
-            Self::Ensure => conn.try_ensure_deadline(now),
-            Self::Arm(deadline) => conn.try_arm_deadline(deadline),
+            Self::Ensure => conn.try_ensure(now),
+            Self::Arm(deadline) => conn.try_arm(deadline),
             Self::Cancel => {
-                conn.cancel_deadline();
+                conn.cancel();
                 Ok(())
             }
         }

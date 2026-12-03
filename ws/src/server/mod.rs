@@ -5,7 +5,7 @@ use dope::core::io::socket::option;
 use dope::manifold;
 use dope::manifold::app::env::quota;
 use dope::manifold::network::listener::config;
-use dope::manifold::network::connection::egress;
+use dope::manifold::network::conn::egress;
 use dope::net::tcp;
 use o3::buffer::{bytes::window::Snapshot, storage};
 

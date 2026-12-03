@@ -1,5 +1,7 @@
 pub mod common;
 
+use dope::core::io::Reclaimed;
+
 use std::{
     cell::Cell,
     convert::Infallible,
@@ -10,10 +12,7 @@ use std::{
 };
 
 use common::{
-    route::keep::{
-        KeepAliveDispatch,
-        events::{Log, REJECTED_REQUESTS},
-    },
+    route::keep::events::{Log, REJECTED_REQUESTS},
     server,
 };
 use sark_http::h1::head::MAX_BYTES;
@@ -33,7 +32,7 @@ fn rejects_head_once() {
         }
         field.extend_from_slice(b"\r\n");
     }
-    let additional = [
+    let extra = [
         (
             b"POST /body HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: ".as_slice(),
             b"gzip, chunked\r\n\r\n".as_slice(),
@@ -52,15 +51,22 @@ fn rejects_head_once() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            KeepAliveDispatch::try_run(
-                plan,
-                context,
-                listener,
-                Log(Cell::from_mut(&mut events), &audits),
-            )
-            .as_ref()
-            .map_err(|cause| cause.cause())
-            .expect("observed H1 server");
+            assert!(
+                server::Plan::try_run(
+                    plan,
+                    context,
+                    listener,
+                    Log(Cell::from_mut(&mut events), &audits),
+                )
+                .as_ref()
+                .map_err(|cause| cause.cause())
+                .expect("observed H1 server")
+                .1
+                .events()
+                .expect("native reclamation")
+                .iter()
+                .all(|event| matches!(event, Reclaimed::Shutdown))
+            );
             assert_eq!(audits.get(), None);
             Ok::<_, Infallible>(())
         },
@@ -68,7 +74,7 @@ fn rejects_head_once() {
             let cases = REJECTED_REQUESTS
                 .into_iter()
                 .map(|(prefix, suffix)| (prefix, suffix, b"400 ".as_slice()))
-                .chain(additional);
+                .chain(extra);
             for (prefix, suffix, status) in cases {
                 for split in [false, true] {
                     let mut socket = TcpStream::connect(address).expect("connect");
@@ -108,7 +114,7 @@ fn rejects_head_once() {
         })
         .collect();
     let mut groups = events.split_inclusive(|event| *event == "session-closed");
-    for _ in 0..(REJECTED_REQUESTS.len() + additional.len()) * 2 {
+    for _ in 0..(REJECTED_REQUESTS.len() + extra.len()) * 2 {
         assert_eq!(
             groups.next(),
             Some(

@@ -1,3 +1,4 @@
+use dope::core::dope_sys::io::reactor::event::Report;
 use std::{
     convert::Infallible,
     env, fmt,
@@ -15,8 +16,8 @@ use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::errors::Claim;
 use dope::core::executor::{self, Build as _, session::Session};
+use dope::core::io::socket;
 use dope::core::io::socket::option;
-use dope::core::io::{Reclaimed, Report, socket};
 use dope::core::platform::affinity::Cpu;
 use dope::core::topology::lending;
 use dope::manifold::network::listener::{self, config, handler::failures};
@@ -183,8 +184,13 @@ struct Output {
     error: Option<io::Error>,
 }
 
+use dope::core::dope_sys::table::token::host;
+use dope::core::driver::retained::flight::Arena;
+
 impl Report for Output {
-    fn report(&mut self, event: Reclaimed) {
+    type Event = <Arena as host::raw::Drain>::Reported;
+
+    fn report(&mut self, event: Self::Event) {
         self.write(format_args!("reclaimed completion: {event:?}"));
     }
 }

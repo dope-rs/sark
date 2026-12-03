@@ -2,6 +2,8 @@ use sark_fiber::server::Serve as _;
 use std::convert::Infallible;
 pub mod common;
 
+use dope::core::io::{Reclaimed, Report as _};
+
 use std::{
     cell::Cell,
     io::{Read, Write},
@@ -10,6 +12,7 @@ use std::{
 };
 
 use common::{
+    client,
     h1::stacks::{self, Count, Probe, Step},
     route::{
         body::length::ClOverflowDispatch,
@@ -33,6 +36,7 @@ use dope_test::{
 };
 use o3::base::{cell::region::Token, time::Positive};
 use sark_core::{
+    body,
     deadline::{self, config},
     life::{mode, session::Config},
 };
@@ -43,6 +47,7 @@ fn retires_body() {
     let listener = Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
     let address = listener.local_addr();
     let plan = Plan::new(address, Duration::from_secs(10)).build();
+    let mut reports = Plan::try_reports(&plan).expect("retirement plan");
     let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
     let events = Cell::new(Vec::new());
     let audits = Cell::new(None);
@@ -94,12 +99,9 @@ fn retires_body() {
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .expect("timeout");
                 socket.write_all(&PENDING.concat()).expect("first chunk");
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(app, &ready.handle(), 1)
-                        .expect("body admission"),
-                    fibers::Wait::Reached
-                );
+                fibers::TEST
+                    .try_wait(app, &ready.handle(), 1)
+                    .expect("body admission");
                 let recorded = events.take();
                 let released = recorded.contains(&"pre-admission-released");
                 events.set(recorded);
@@ -107,12 +109,9 @@ fn retires_body() {
                 socket
                     .write_all(MALFORMED_CHUNK)
                     .expect("invalid next chunk");
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(app, &closed.handle(), 1)
-                        .expect("session close"),
-                    fibers::Wait::Reached
-                );
+                fibers::TEST
+                    .try_wait(app, &closed.handle(), 1)
+                    .expect("session close");
                 let mut response = String::new();
                 socket
                     .read_to_string(&mut response)
@@ -122,12 +121,15 @@ fn retires_body() {
             .expect("runtime");
             assert!(watch.error().is_none(), "listener accept");
         },
-        &mut (),
+        &mut reports,
     );
     result
         .as_ref()
         .map_err(|error| error.cause())
         .expect("server teardown");
+    for event in reports.into_events().expect("native reclamation") {
+        client::Shutdown.report(event);
+    }
     assert_eq!(audits.get(), None);
     assert_eq!(balance.get(), None);
     let events = events.into_inner();
@@ -157,16 +159,20 @@ fn retires_idle_generation() {
     harness
         .run(
             |context, listener| {
+                let mut reports = Plan::try_reports(&server).expect("retirement plan");
                 ClOverflowDispatch::serve(
                     server.with_bound(listener),
                     context,
                     (),
                     sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                    &mut (),
+                    &mut reports,
                 )
                 .as_ref()
                 .map_err(|error| error.cause())
                 .expect("server execution");
+                for event in reports.into_events().expect("native reclamation") {
+                    client::Shutdown.report(event);
+                }
                 Ok::<(), Infallible>(())
             },
             |bind| {
@@ -207,7 +213,6 @@ fn completes_in_order() {
     let mut events = Vec::new();
     pair.run(
         |context, listener| {
-            {
             let log = Cell::new(Vec::new());
             let audits = Cell::new(None);
             let state = stacks::State {
@@ -215,23 +220,20 @@ fn completes_in_order() {
                 invalid: Cell::new(false), sleep: Cell::new(None),
             };
             let plan = Plan::new(address, Duration::from_secs(10)).build();
-            stacks::observed(
+            assert!(state.try_run(
                 plan,
                 context,
                 listener,
-                &state,
                 Probe(&log, &audits, diagnose_h1),
-                &mut (),
-                |cause| panic!("server: {cause:?}"),
             )
-            .map(|()| {
-                assert!(!state.invalid.get());
-                assert_eq!(state.sleep.get(), None);
-                assert_eq!(audits.get(), None);
-                log.into_inner()
-            })
-        }
-                .map(|value| events = value)
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("observed H1 server").1.events().expect("native reclamation").iter().all(|event| matches!(event, Reclaimed::Shutdown)));
+            assert!(!state.invalid.get());
+            assert_eq!(state.sleep.get(), None);
+            assert_eq!(audits.get(), None);
+            events = log.into_inner();
+            Ok::<(), Infallible>(())
         },
         |address| {
             let mut socket = TcpStream::connect(address).expect("connect");
@@ -268,6 +270,7 @@ fn deadline_after_eof() {
     let plan = Plan::new(address, Duration::from_secs(10))
         .build()
         .policy(deadline);
+    let mut reports = Plan::try_reports(&plan).expect("retirement plan");
     let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
     let events = Cell::new(Vec::new());
     let audits = Cell::new(None);
@@ -320,11 +323,11 @@ fn deadline_after_eof() {
                         let waiting = fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Pending }, 1);
                         assert!(!state.invalid.get());
                         assert_eq!(state.sleep.get(), None);
-                        assert_eq!(waiting.expect("pending task"), fibers::Wait::Reached);
+                        waiting.expect("pending task");
                         assert!(state.admitted.get());
                         socket.shutdown(Shutdown::Write).expect("finish request input");
-                        assert_eq!(fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Cancelled }, 1).expect("cancelled task"), fibers::Wait::Reached);
-                        assert_eq!(fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Closed }, 1).expect("closed session"), fibers::Wait::Reached);
+                        fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Cancelled }, 1).expect("cancelled task");
+                        fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Closed }, 1).expect("closed session");
                         let recorded = events.take();
                         let retired = recorded.contains(&Step::Retired);
                         events.set(recorded);
@@ -334,12 +337,15 @@ fn deadline_after_eof() {
                 assert!(watch.error().is_none(), "listener accept");
             })
         },
-        &mut (),
+        &mut reports,
     );
     result
         .as_ref()
         .map_err(|error| error.cause())
         .expect("server teardown");
+    for event in reports.into_events().expect("native reclamation") {
+        client::Shutdown.report(event);
+    }
     assert!(!state.invalid.get());
     assert_eq!(state.sleep.get(), None);
     assert_eq!(audits.get(), None);
@@ -373,7 +379,6 @@ fn resume_failure() {
     let bind = pair.addr();
     pair.run(
         |context, listener| {
-            {
                 let log = Cell::new(Vec::new());
                 let audits = Cell::new(None);
                 let state = stacks::State {
@@ -383,30 +388,33 @@ fn resume_failure() {
                     sleep: Cell::new(None),
                 };
                 let plan = Plan::new(bind, Duration::from_secs(10)).build();
-                stacks::observed(
+                assert!(state.try_run(
                     plan,
                     context,
                     listener,
-                    &state,
                     Log(&log, &audits),
-                    &mut (),
-                    |cause| panic!("server: {cause:?}"),
                 )
-                .map(|()| {
-                    assert!(!state.invalid.get());
-                    assert_eq!(state.sleep.get(), None);
-                    assert_eq!(audits.get(), None);
-                    log.into_inner()
-                })
-            }
-            .map(|value| events = value)
+                .as_ref()
+                .map_err(|error| error.cause())
+                .expect("observed H1 server").1.events().expect("native reclamation").iter().all(|event| matches!(event, Reclaimed::Shutdown)));
+                assert!(!state.invalid.get());
+                assert_eq!(state.sleep.get(), None);
+                assert_eq!(audits.get(), None);
+                events = log.into_inner();
+                Ok::<(), Infallible>(())
         },
         |bind| {
             let mut socket = TcpStream::connect(bind).expect("connect");
             socket
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .expect("timeout");
-            let (head, body) = stacks::invalid_request();
+            let mut body = br#"{"items":[{"#.to_vec();
+            body.resize(body.len() + 2 * body::DEFAULT_BUILD_STEP_BUDGET.get(), b' ');
+            body.extend_from_slice(br#""value":"ok","tags":false}]}"#);
+            let head = format!(
+                "POST /invalid-json HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+                body.len(),
+            );
             socket.write_all(head.as_bytes()).expect("request head");
             let mut interim = [0; 25];
             socket.read_exact(&mut interim).expect("100 Continue");

@@ -1,30 +1,41 @@
-use std::{cell::Cell, fmt, time::Duration};
+use std::{cell::Cell, convert::Infallible, fmt, ops::ControlFlow, time::Duration};
 
 use dope::core::executor::{session::Session, task::time::sleep};
 use dope::{
-    core::executor,
     core::{
-        BranchError,
-        driver::{
-            route::{Identity, KeyTag},
-            settings::errors::Claim,
-        },
+        client::provider,
+        driver::route::{FrameworkTag, Identity, KeyTag, Tag, kind},
+        executor,
         io::socket::Listener,
+        topology::lending,
     },
-    manifold::network::listener::conn,
+    manifold::{
+        self,
+        network::{
+            listener::{self, conn},
+            wire,
+        },
+        timing::interval::Interval,
+    },
+    runtime::random::HashState,
 };
-use dope_test::harness::{observe::VecCellExt as _, signals::Progress};
+use dope_test::{
+    harness::{observe::VecCellExt as _, signals::Progress},
+    reclaim::Reports,
+};
 use o3::base::cell::region::Token;
 use sark_core::{
-    body, deadline,
-    life::{self, audit},
+    deadline,
+    life::{self, audit, mode::Observed},
 };
-use sark_fiber::Config;
-use sark_fiber::dope::manifold::network::wire;
-use sark_h1::server::{run, run::prepare};
+use sark_fiber::{Config, Throughput, server::Build};
+use sark_h1::server::{date, run};
 use sark_http::payload::response::status;
 
-use crate::common::{h1::retained::NestedReq, server};
+use crate::common::{
+    h1::retained::NestedReq,
+    server::{DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS},
+};
 
 pub struct State {
     pub challenge: Vec<u8>,
@@ -46,7 +57,7 @@ pub struct Reply {
 }
 
 #[sark_fiber::handler]
-pub fn complete(request: Challenge, state: &State) -> Reply {
+pub(crate) fn complete(request: Challenge, state: &State) -> Reply {
     if request.challenge != state.challenge {
         state.invalid.set(true);
     }
@@ -58,7 +69,7 @@ pub fn complete(request: Challenge, state: &State) -> Reply {
 }
 
 #[sark_fiber::handler]
-pub async fn cancel(request: Challenge, state: &State, timer: Timer<'_>) -> Reply {
+pub(crate) async fn cancel(request: Challenge, state: &State, timer: Timer<'_>) -> Reply {
     if request.challenge.as_slice() != state.challenge {
         state.invalid.set(true);
     }
@@ -74,7 +85,7 @@ pub async fn cancel(request: Challenge, state: &State, timer: Timer<'_>) -> Repl
 }
 
 #[sark_fiber::handler]
-pub async fn invalid_json(_: NestedReq, state: &State) -> Reply {
+pub(crate) async fn invalid_json(_: NestedReq, state: &State) -> Reply {
     state.invalid.set(true);
     Reply {
         status: status::Code::INTERNAL_SERVER_ERROR,
@@ -83,102 +94,99 @@ pub async fn invalid_json(_: NestedReq, state: &State) -> Reply {
 }
 
 sark_fiber::define_route! {
-    pub Routes: State => {
+    pub(crate) Routes: State => {
         GET "/complete" => request(header) complete,
         GET "/cancel" => request(header) async(capacity = 1, body = discarded) cancel,
         POST "/invalid-json" => async(capacity = 1, body = json) invalid_json,
     }
 }
 
-pub fn observed<C, O>(
-    plan: run::Plan<
-        KeyTag<{ server::HTTP_LISTENER_ID }>,
-        KeyTag<{ server::DATE_UPDATER_ID }>,
-        sark_fiber::Throughput,
-    >,
-    context: C,
-    listener: Listener,
-    state: &State,
-    probe: O,
-    policy: &mut impl dope::core::io::Report,
-    terminal: fn(&dyn fmt::Debug) -> !,
-) -> Result<(), BranchError<prepare::Error, Claim>>
-where
-    C: executor::Build,
-    <C::Shutdown as executor::Startup>::Error: fmt::Debug,
-    for<'d> O: life::Observer<conn::Id<'d, KeyTag<{ server::HTTP_LISTENER_ID }>>, u64>,
-{
-    use dope::{
-        manifold::{network::listener as native, timing::interval::Interval},
-        runtime::random::HashState,
-    };
-    let (plan, clock, layout) = plan.with_bound(listener).prepare()?;
-    let generation = match context.try_build(layout) {
-        Ok(generation) => generation,
-        Err(cause) => terminal(&("driver creation", cause.kind())),
-    };
-    let result = generation.run(
-        (),
-        (),
-        |(), _, session| {
-            Token::scope(|brand| {
-                let (install, deadline) = plan.into_install(wire::Identity);
-                let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
-                let prepared = install
-                    .prepare(hash, &mut session.driver())
-                    .expect("listener preparation");
-                let binding = prepared.binding(session.driver().driver_ref());
-                let app = Routes::try_new(
-                    brand,
-                    state,
-                    Config::new(server::MAX_CONNECTIONS),
-                    life::mode::Observed::new(probe),
-                    binding,
-                    deadline,
-                    &clock,
-                )
-                .expect("observed app");
-                let watch = native::Watch::new();
-                let listener = prepared
-                    .build(app, &watch, &mut session.driver())
-                    .expect("listener build");
-                let date = Interval::<KeyTag<{ server::DATE_UPDATER_ID }>>::every_second(
-                    &mut session.driver(),
-                )
-                .expect("Date interval");
-                let root = run::Root::new(listener, &clock, date);
-                let outcome =
-                    Session::run_for(session, root, Duration::from_secs(2), |app| app.run(()));
-                match &outcome {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(cause)) => terminal(&("drive", cause)),
-                    Err(cause) => terminal(&("session", cause.cause())),
-                }
-                drop(outcome);
-                assert!(watch.error().is_none(), "listener accept");
-            })
-        },
-        policy,
-    );
-    result
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("driver retirement");
-    Ok(())
-}
-
-/// Nested materialization needs more than finish_body's budget to reach
-/// the wrong-typed tags sequence, independently of transport segmentation.
-/// The caller waits for 100 Continue before sending the body to install Pending.
-pub fn invalid_request() -> (String, Vec<u8>) {
-    let mut body = br#"{"items":[{"#.to_vec();
-    body.resize(body.len() + 2 * body::DEFAULT_BUILD_STEP_BUDGET.get(), b' ');
-    body.extend_from_slice(br#""value":"ok","tags":false}]}"#);
-    let head = format!(
-        "POST /invalid-json HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
-        body.len(),
-    );
-    (head, body)
+impl State {
+    pub fn try_run<C, O>(
+        &self,
+        plan: run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
+        context: C,
+        listener: Listener,
+        probe: O,
+    ) -> Result<
+        (executor::Requested<C::Shutdown>, Reports<1>),
+        provider::Error<
+            (
+                O,
+                run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
+                date::Clock,
+            ),
+            Build<Infallible>,
+            executor::Requested<C::Shutdown>,
+            listener::ExecutionError,
+            C::Shutdown,
+        >,
+    >
+    where
+        C: executor::Build,
+        for<'d> O: life::Observer<conn::Id<'d, KeyTag<HTTP_LISTENER_ID>>, u64>,
+    {
+        let (plan, clock, layout) = plan
+            .with_bound(listener)
+            .prepare()
+            .map_err(|cause| provider::Error::build(Build::Prepare(cause)))?;
+        let exec = match context.try_build(layout) {
+            Ok(exec) => exec,
+            Err(cause) => {
+                return Err(provider::Error::Create {
+                    operation: (probe, plan, clock),
+                    cause,
+                });
+            }
+        };
+        let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        let result = provider::Error::completed(exec.run(
+            (),
+            (probe, plan, clock),
+            |(probe, plan, clock), _, session| {
+                Token::scope(|brand| {
+                    let (install, deadline) = plan.into_install(wire::Identity);
+                    let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+                    let prepared = install
+                        .prepare(hash, &mut session.driver())
+                        .map_err(manifold::BuildError::Create)
+                        .map_err(Build::Listener)
+                        .map_err(lending::Error::Build)?;
+                    let binding = prepared.binding(session.driver().driver_ref());
+                    let app = Routes::try_new(
+                        brand,
+                        self,
+                        Config::new(MAX_CONNECTIONS),
+                        Observed::new(probe),
+                        binding,
+                        deadline,
+                        &clock,
+                    )
+                    .map_err(manifold::BuildError::Factory)
+                    .map_err(Build::Listener)
+                    .map_err(lending::Error::Build)?;
+                    let watch = listener::Watch::new();
+                    let listener = prepared
+                        .build(app, &watch, &mut session.driver())
+                        .map_err(manifold::BuildError::Create)
+                        .map_err(Build::Listener)
+                        .map_err(lending::Error::Build)?;
+                    let date =
+                        Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(&mut session.driver())
+                            .map_err(manifold::BuildError::Create)
+                            .map_err(Build::Listener)
+                            .map_err(lending::Error::Build)?;
+                    let root = run::Root::new(listener, &clock, date);
+                    let outcome = Session::run_for(session, root, Duration::from_secs(2), |app| {
+                        app.run(()).map(ControlFlow::Continue)
+                    });
+                    watch.finish(outcome).map_err(lending::Error::Run)
+                })
+            },
+            &mut reports,
+        ));
+        Ok((result?, reports))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

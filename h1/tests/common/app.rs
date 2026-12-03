@@ -2,19 +2,19 @@ use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, pin::Pin, ptr};
 
 use dope::{
     core::{
+        driver::Seed,
         driver::{self, route},
-        random,
     },
     manifold::{
         app::receive,
         network::{
-            connection::{
+            conn::{
                 egress::{NonEmpty, exec},
                 slot::types::CloseGate,
             },
             listener::{
                 conn,
-                conn::write::{End, Output, body, error},
+                conn::write::{self, End, body, error},
                 handler,
                 handler::failures,
             },
@@ -133,10 +133,10 @@ impl<'a> App<'a> {
         };
         let mut storage = MaybeUninit::uninit();
         let reason = slot::raw::Vacant::new(&mut storage).insert((reason, ()));
-        match native.admit(reason, driver) {
+        match native.try_send(reason, driver) {
             Ok(()) => {
                 native.close_after();
-                if !native.is_closing() {
+                if !native.control().is_closing() {
                     self.facts.record(Error::Closing);
                 }
                 self.facts.checks[1].set(self.facts.checks[1].get() + 1);
@@ -157,7 +157,7 @@ impl<'a> App<'a> {
                     self.facts.record(Error::Content);
                 }
                 state.pending = Some(reason);
-                if native.is_closing() != self.close_early {
+                if native.control().is_closing() != self.close_early {
                     self.facts.record(Error::Closing);
                 }
                 self.facts.checks[0].set(self.facts.checks[0].get() + 1);
@@ -192,9 +192,8 @@ impl<'a> App<'a> {
             return Err(Error::Content);
         }
         let mut storage = MaybeUninit::uninit();
-        let mut output = native
-            .try_output(driver, &mut storage)
-            .map_err(Error::Output)?;
+        let mut output =
+            write::raw::Output::try_new(&mut native, driver, &mut storage).map_err(Error::Output)?;
         self.facts.routed.set(self.facts.routed.get() + 1);
         if input == b"C" {
             let body = storage::NonEmpty::try_new(
@@ -202,13 +201,13 @@ impl<'a> App<'a> {
             )
             .map_err(Rejected::discard)
             .map_err(Error::Empty)?;
-            let output = Output::stage(output, body);
-            let (output, charge) = Output::measure_observed(output);
+            let output = write::raw::Output::stage(output, body);
+            let (output, _, charge) = write::raw::Output::measure(output);
             if self.facts.failure.replace(Some(charge)).is_some() {
                 return Err(Error::Charge);
             }
             self.facts.checks[4].set(self.facts.checks[4].get() + 1);
-            let cause = match Output::try_publish(output, (), End::Open) {
+            let cause = match write::raw::Output::try_publish(output, (), End::Open) {
                 Ok(()) => return Err(Error::Bound(None)),
                 Err(cause) => cause,
             };
@@ -217,7 +216,7 @@ impl<'a> App<'a> {
             }
             self.facts.checks[5].set(self.facts.checks[5].get() + 1);
             self.facts.rejected.set(self.facts.rejected.get() + 1);
-            native.reject_write(cause);
+            native.reject(conn::Failure::Write(cause));
             self.facts.checks[3].set(self.facts.checks[3].get() + 1);
             return Ok(receive::Outcome::CloseAfter);
         }
@@ -240,7 +239,7 @@ impl<'a> App<'a> {
                 response,
             };
             let result = dispatch::Transaction::<dispatch::Never>::encoded::<false, Code>(
-                Encoder {
+                Encoder::<_, _, _, _, false> {
                     native: output,
                     date: Headers {
                         value: Some(fields::DATE),
@@ -290,7 +289,7 @@ impl<'a> App<'a> {
             drop(output);
             return Ok(receive::Outcome::CloseAfter);
         }
-        Output::finish(output, End::Open);
+        write::raw::Output::finish(output, End::Open);
         state.input.clear();
         self.facts.rejected.set(self.facts.rejected.get() + 1);
         state.pending = Some(
@@ -320,7 +319,7 @@ impl<'w, 'a: 'd, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> f
     type Input = receive::Coupled;
     const NOTIFY: bool = true;
 
-    fn connection(self: Pin<&Self>, _: &random::Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(Connection::default())
     }
 

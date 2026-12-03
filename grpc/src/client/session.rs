@@ -3,7 +3,7 @@ use std::{convert::Infallible, task};
 use dope::core::driver::schedule::ready::wake::table;
 use dope::{
     core::driver::route::Identity,
-    manifold::{client::app::request, network::connection::egress::pair},
+    manifold::{client::app::request, network::conn::egress::pair},
 };
 use o3::{
     alloc,

@@ -66,17 +66,15 @@ fn opening_survives_eof() {
             };
             let app = eof::Observed {
                 inner: App::new(sink, "/".into(), 16 * 1024 * 1024, 16 * 1024 * 1024),
-                timing: None,
                 ended: Some(&ended),
                 received: None,
             };
-            let config = eof::config(
+            let plan = Plan::try_direct(
                 bind,
                 2,
                 option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
             )
-            .expect("listener configuration");
-            let plan = Plan::try_from(config).expect("listener layout");
+            .expect("listener plan");
             plan.run(
                 app,
                 bound,
@@ -109,12 +107,9 @@ fn opening_survives_eof() {
 
                     peer::try_write(app, &socket, request).expect("opening request");
                     socket.shutdown(Shutdown::Write).expect("opening EOF");
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(app, &observed.handle(), 1)
-                            .expect("real app consumed EOF before releasing output"),
-                        fibers::Wait::Reached
-                    );
+                    fibers::TEST
+                        .try_wait(app, &observed.handle(), 1)
+                        .expect("real app consumed EOF before releasing output");
 
                     assert_eq!(
                         peer::try_poll(app, &mut || held.try_next(&mut response))

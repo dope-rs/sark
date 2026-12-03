@@ -3,13 +3,11 @@ use std::{marker, net::SocketAddr, num::NonZero, pin::Pin};
 
 use dope::{
     core::{
+        dope_sys::io::reactor::event::kind,
         driver::{result::SubmitCause, route, schedule, schedule::clock},
         io::datagram::{ReceiveError, Residency},
     },
-    manifold::network::datagram::{
-        RejectCause, send,
-        send::owners::{Flight, Queued},
-    },
+    manifold::network::datagram::{RejectCause, send, send::owners::Queued},
 };
 use dope_quic::{
     conn::{id, scope, stream::BoundEvent, wire::ingress::events},
@@ -39,7 +37,7 @@ use crate::{
     frame, manifold,
     manifold::{
         owners,
-        server::{self, Session, deadline, failure, rotation, startup, task, task::ingress::head},
+        server::{self, Session, deadline, failure, rotation, startup, task},
     },
 };
 use task::receive;
@@ -120,7 +118,7 @@ where
 impl<'d, R, O, L, E, const ID: u8, B> handler::Handler<'d, ID, B, id::Driver<'d>>
     for Handler<'d, R, O, L, E>
 where
-    R: head::Application<'d, ID>,
+    R: server::raw::Application<'d, ID>,
     O: server::Mode<'d, ID>,
     L: rotation::Policy<'d>,
     E: deadline::Policy<'d>,
@@ -140,7 +138,7 @@ where
         self: Pin<&'scope mut Self>,
         mut conn: scope::Access<'scope, 'd, ID, B>,
         handle: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<Self::Connection> {
+    ) -> Result<Self::Connection, handler::Rejected> {
         let view = self.as_ref().project_ref();
         let session = match Session::try_new(view.config, view.deadline, view.seed.clone()) {
             Ok(session) => session,
@@ -153,19 +151,19 @@ where
                     },
                 );
                 manifold::close_connection_scoped(&mut conn, frame::ErrorCode::Internal);
-                return None;
+                return Err(handler::Rejected);
             }
         };
-        if let Err(cause) = head::Application::register(
+        if let Err(cause) = server::raw::Application::register(
             self.as_ref().project_ref().router,
             owner::Owner::from(handle),
         ) {
             life::Mode::diagnostic(self.project().observer, &cause);
             manifold::close_connection_scoped(&mut conn, frame::ErrorCode::Internal);
-            return None;
+            return Err(handler::Rejected);
         }
         life::Mode::observe(self.project().observer, life::Event::SessionOpened(handle));
-        Some(session)
+        Ok(session)
     }
 
     fn established<'scope>(
@@ -278,7 +276,7 @@ where
         let mut this = self.project();
         let snapshot = state.cancel_owned(this.router.as_mut(), this.observer, handle);
         if let Err(cause) =
-            head::Application::try_retire(this.router.as_ref(), owner::Owner::from(handle))
+            server::raw::Application::try_retire(this.router.as_ref(), owner::Owner::from(handle))
         {
             life::Mode::diagnostic(this.observer, &cause);
         }
@@ -349,7 +347,7 @@ where
         self: Pin<&mut Self>,
         endpoint: id::Domain<id::Driver<'d>, ID>,
         queued: Queued<'d, route::KeyTag<ID>>,
-        flight: Flight<'d, route::KeyTag<ID>>,
+        flight: route::Operation<'d, route::KeyTag<ID, kind::Send>, kind::Send>,
     ) {
         Mode::observe(
             self.project().observer,
@@ -361,28 +359,16 @@ where
         );
     }
 
-    fn settled_queued(
+    fn settled(
         self: Pin<&mut Self>,
         _: id::Domain<id::Driver<'d>, ID>,
-        owner: Queued<'d, route::KeyTag<ID>>,
+        owner: send::Owner<'d, route::KeyTag<ID>>,
         _: SocketAddr,
         outcome: &send::Outcome,
         payload: &[u8],
         _: clock::Moment<'d>,
     ) {
-        self.settled::<ID>(send::Owner::Queued(owner), outcome, payload.len());
-    }
-
-    fn settled_flight(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, ID>,
-        owner: Flight<'d, route::KeyTag<ID>>,
-        _: SocketAddr,
-        outcome: &send::Outcome,
-        payload: &[u8],
-        _: clock::Moment<'d>,
-    ) {
-        self.settled::<ID>(send::Owner::Flight(owner), outcome, payload.len());
+        self.settled::<ID>(owner, outcome, payload.len());
     }
 
     fn opened(self: Pin<&mut Self>, endpoint: id::Domain<id::Driver<'d>, ID>) {

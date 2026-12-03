@@ -2,7 +2,7 @@ use std::convert::Infallible;
 
 use dope::manifold::client::attempt;
 use dope::manifold::client::port::error::Open;
-use dope::manifold::network::connection::event;
+use dope::manifold::network::conn::event;
 use dope::manifold::client::open as opening;
 use dope_fiber::reply;
 use sark_http::uri;

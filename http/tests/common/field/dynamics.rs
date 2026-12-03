@@ -1,6 +1,6 @@
 use std::{iter, num::NonZero};
 
-use dope_core::random;
+use dope_core::driver::Seed;
 use sark_http::payload::compress::dynamic::{
     ENTRY_OVERHEAD, hash,
     insert::{self, write},
@@ -25,7 +25,7 @@ pub trait Acquire: Sized {
 
 impl Acquire for hash::Seed {
     fn try_acquire() -> Result<Self, dope_core::Errno> {
-        let seed = random::Seed::acquire()?;
+        let seed = Seed::acquire()?;
         Ok(Self::new(&seed))
     }
 }

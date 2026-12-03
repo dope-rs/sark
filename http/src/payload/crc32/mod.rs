@@ -9,29 +9,18 @@ mod table;
 
 const POLYNOMIAL: u32 = 0xedb8_8320;
 
-/// One instruction set folding bytes into a CRC32 register.
-trait Backend: Sized {
-    /// Returns the backend only when the running CPU admits every instruction it uses.
-    fn admit() -> Option<Self>;
-
-    /// Folds `bytes` into `value`, defaulting to the table when no CPU is admitted.
-    fn update(&self, value: u32, bytes: &[u8]) -> u32 {
-        table::update(value, bytes)
-    }
-}
-
 cfg_select! {
     target_arch = "aarch64" => {
         mod aarch64;
-        use aarch64::Aarch64 as Enabled;
+        use aarch64::Enabled;
     }
     target_arch = "x86_64" => {
-        mod x86;
-        use x86::X86 as Enabled;
+        mod x86_64;
+        use x86_64::Enabled;
     }
     _ => {
         mod scalar;
-        use scalar::Scalar as Enabled;
+        use scalar::Enabled;
     }
 }
 

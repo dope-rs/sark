@@ -1,6 +1,6 @@
 use std::{marker, num::NonZero};
 
-use dope::core::random;
+use dope::core::driver::Seed;
 use sark_core::life::session;
 
 use dynamic::plan;
@@ -247,7 +247,7 @@ impl<R: crate::Role> Validated<R> {
         A: rules::Push,
         E: event::Evidence,
     {
-        let seed = random::Seed::acquire().map_err(conn::Build::Entropy)?;
+        let seed = Seed::acquire().map_err(conn::Build::Entropy)?;
         self.open_seeded(hash::Seed::new(&seed))
     }
 

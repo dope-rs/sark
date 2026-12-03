@@ -1,9 +1,15 @@
 //! Private connection state shared by H2 execution adapters.
 
-use core::{convert::Infallible, fmt, marker};
+use core::{fmt, marker};
 use o3::buffer::storage::Shared;
 
+use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::clock;
+use dope::manifold::network::{
+    conn::egress::exec, listener::conn, listener::conn::deadline::Error, wire,
+};
+use dope::net::link::egress::data;
+
 use o3::buffer::resident;
 use sark_core::{
     deadline::{self, timeline::Transition},
@@ -12,17 +18,13 @@ use sark_core::{
 use sark_http::field::metadata::section::rules;
 
 use crate::{
-    conn::machine,
+    conn::{event, machine},
     server::task::timers::{self, Transitions},
     stream,
 };
 
-mod root;
-
-pub(crate) use root::try_sync;
-
-pub(crate) struct Projection<'a, 'd, M, D> {
-    mode: &'a mut M,
+pub struct Projection<'a, 'd, M, D> {
+    pub(in crate::server) mode: &'a mut M,
     timer: Option<&'a mut timers::Controller<'d>>,
     now: clock::Moment<'d>,
     change: timers::Change,
@@ -76,9 +78,16 @@ where
         result
     }
 
-    pub(crate) fn observe_head<F>(
+    pub(crate) fn observe_head<F, E: event::Evidence>(
         &mut self,
-        conn: &machine::Connection<'d, crate::ServerRole, F, Shared<resident::State<'d>>>,
+        conn: &machine::Connection<
+            'd,
+            crate::ServerRole,
+            F,
+            Shared<resident::State<'d>>,
+            rules::RejectPush,
+            E,
+        >,
     ) where
         F: rules::Policy,
     {
@@ -208,14 +217,17 @@ where
 
 const _: () = assert!(core::mem::size_of::<Option<stream::Key>>() == core::mem::size_of::<u64>());
 
-impl Transitions for Infallible {
-    const ENABLED: bool = false;
-
-    fn transition(&mut self, _: stream::Key, _: Transition) {
-        match *self {}
-    }
-
-    fn cancel(&mut self, _: stream::Key) {
-        match *self {}
-    }
+pub(crate) fn try_sync<'d, ID: Identity, W, B, K: Copy, M: exec::Mode>(
+    deadline: Option<clock::Deadline<'d>>,
+    conn: &mut conn::Ctx<'_, '_, 'd, ID, W, B, K, M>,
+) -> Result<(), Error>
+where
+    W: wire::Spec + 'd,
+    B: data::raw::Payload<'d>,
+{
+    let Some(deadline) = deadline else {
+        conn.cancel();
+        return Ok(());
+    };
+    conn.try_arm(deadline)
 }

@@ -5,18 +5,19 @@ use dope::{
     manifold::network::datagram::RejectCause,
 };
 use dope_quic::{
-    conn::output::transmit,
+    conn::{id, output::transmit, scope},
     errors::{self, detail::Diagnostic},
     rustls,
+    stream::Recv,
     wire::stream::Id,
 };
 use o3::{alloc, depot::heap};
-use sark_core::life::mode;
+use sark_core::life::{self, mode};
 
 use crate::{
     conn::{self, options},
     frame,
-    manifold::requests,
+    manifold::{self, requests},
 };
 
 mod quiet;
@@ -79,6 +80,34 @@ pub(in crate::manifold) fn response<C>(
         error: &cause,
     });
     cause.code::<true>()
+}
+
+pub(in crate::manifold::server) fn unbound<'d, O, B, const ID: u8>(
+    life: &mut O,
+    conn: &mut scope::Access<'_, 'd, ID, B>,
+    owner: Option<requests::Identity>,
+    index: Option<u32>,
+) where
+    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
+    B: Recv,
+{
+    use life::Observer;
+    if let Some(observer) = life.observer() {
+        let cause = match (owner, index) {
+            (None, _) => manifold::Diagnostic::ResolveNone,
+            (Some(owner), None) => manifold::Diagnostic::Unbound {
+                stream: owner.stream_id().get(),
+                resident: owner.local().key().raw(),
+            },
+            (Some(owner), Some(slot)) => manifold::Diagnostic::Stale {
+                stream: owner.stream_id().get(),
+                resident: owner.local().key().raw(),
+                slot,
+            },
+        };
+        observer.diagnostic(&cause);
+    }
+    manifold::close_connection_scoped(conn, frame::ErrorCode::Internal);
 }
 
 impl<O: Packet> Packet for mode::Observed<O> {

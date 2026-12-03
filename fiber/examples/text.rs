@@ -1,7 +1,12 @@
+use crate::output::Output;
 use core::fmt::NumBuffer;
-use std::{collections::TryReserveError, num::ParseIntError, str::Utf8Error};
+use std::{
+    collections::TryReserveError,
+    num::{IntErrorKind, ParseIntError},
+    str::{self, Utf8Error},
+};
 
-use cartel_pg::{api::results::Collection, reply};
+use cartel_pg::{api::results::Collection, protocol::Reason, reply};
 use sark_http::{
     field::{self, Value},
     payload::response::{Body, status::Code},
@@ -11,8 +16,6 @@ use sark_http::{
 use crate::{PG_CONNECTOR_ID, User, UserView};
 
 type Pg<'d> = reply::Error<'d, PG_CONNECTOR_ID>;
-pub(super) type Answer<K> = Result<Text<K, String>, Text<K, &'static [u8]>>;
-pub(super) type Keyed<'d> = Result<Answer<Bytes<'d>>, Text<&'static [u8], &'static [u8]>>;
 pub(super) const EMPTY: Value<&[u8]> = field::literal!(Value::try_bytes(b""));
 
 #[sark::response(raw)]
@@ -24,9 +27,7 @@ pub(super) struct Text<K, B: for<'a> Body<'a>> {
     body: B,
 }
 
-pub(super) fn key(
-    bytes: Bytes<'_>,
-) -> Result<Value<Bytes<'_>>, Text<&'static [u8], &'static [u8]>> {
+pub(super) fn key(bytes: Bytes<'_>) -> Result<Value<Bytes<'_>>, Text<&[u8], &[u8]>> {
     Value::new(bytes).map_err(|_| Text {
         status: Code::BAD_REQUEST,
         key: EMPTY,
@@ -35,7 +36,7 @@ pub(super) fn key(
 }
 
 pub(super) fn id<'d>(bytes: &[u8]) -> Result<i64, Error<'d>> {
-    std::str::from_utf8(bytes)
+    str::from_utf8(bytes)
         .map_err(Error::Text)?
         .parse()
         .map_err(Error::Integer)
@@ -79,7 +80,6 @@ pub(super) fn one<'d>(prefix: &str, row: UserView<'_>) -> Result<String, Error<'
 pub(super) fn list<'d>(rows: &Collection<'_, 'd, User>) -> Result<String, Error<'d>> {
     let mut text = String::new();
     let usage = rows.usage();
-    // Each row has 18 wire bytes before its name and at most 23 text bytes around it.
     let max = usage
         .bytes()
         .get()
@@ -105,7 +105,10 @@ fn line(text: &mut String, row: UserView<'_>) {
     ]);
 }
 
-pub(super) fn reply<K>(key: Value<K>, result: Result<String, Error<'_>>) -> Answer<K> {
+pub(super) fn reply<K>(
+    key: Value<K>,
+    result: Result<String, Error<'_>>,
+) -> Result<Text<K, String>, Text<K, &[u8]>> {
     let error = match result {
         Ok(body) => {
             return Ok(Text {
@@ -116,13 +119,13 @@ pub(super) fn reply<K>(key: Value<K>, result: Result<String, Error<'_>>) -> Answ
         }
         Err(error) => error,
     };
-    let (status, message): (_, &'static [u8]) = match &error {
+    let (status, message): (_, &[u8]) = match &error {
         Error::Text(error) if error.error_len().is_none() => {
             (Code::BAD_REQUEST, b"incomplete UTF-8\n")
         }
         Error::Text(_) => (Code::BAD_REQUEST, b"invalid UTF-8\n"),
         Error::Integer(error) => match error.kind() {
-            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
+            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => {
                 (Code::BAD_REQUEST, b"id exceeds bigint range\n")
             }
             _ => (Code::BAD_REQUEST, b"expected a signed integer id\n"),
@@ -132,21 +135,21 @@ pub(super) fn reply<K>(key: Value<K>, result: Result<String, Error<'_>>) -> Answ
             _ => (Code::BAD_GATEWAY, b"PostgreSQL request failed\n"),
         },
         Error::Decode(error) => match error {
-            cartel_pg::Error::Protocol(cartel_pg::protocol::Reason::TextUtf8 { .. }) => {
+            cartel_pg::Error::Protocol(Reason::TextUtf8 { .. }) => {
                 (Code::BAD_GATEWAY, b"invalid PostgreSQL row UTF-8\n")
             }
             _ => (Code::BAD_GATEWAY, b"invalid PostgreSQL row\n"),
         },
         Error::Rollback {
-            operation,
+            operation: op,
             rollback,
         } => {
             let details = format_args!(
                 "transaction: {:?}, rollback: {:?}",
-                operation.kind(),
+                op.kind(),
                 rollback.kind()
             );
-            match crate::error::write(details) {
+            match Output::try_write(details) {
                 Ok(()) => (
                     Code::BAD_GATEWAY,
                     b"PostgreSQL operation and rollback failed\n",
@@ -157,10 +160,7 @@ pub(super) fn reply<K>(key: Value<K>, result: Result<String, Error<'_>>) -> Answ
                 ),
             }
         }
-        Error::Reserve(error) => {
-            let _ = error;
-            (Code::INTERNAL_SERVER_ERROR, b"cannot allocate response\n")
-        }
+        Error::Reserve(_) => (Code::INTERNAL_SERVER_ERROR, b"cannot allocate response\n"),
     };
     Err(Text {
         status,

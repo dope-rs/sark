@@ -1,4 +1,4 @@
-use dope::manifold::network::connection::egress::{NonEmpty, pair};
+use dope::manifold::network::conn::egress::{NonEmpty, pair};
 use o3::{
     buffer::{pool, segments},
     mem::{self, Return},

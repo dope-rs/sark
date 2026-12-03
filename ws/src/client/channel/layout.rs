@@ -1,9 +1,11 @@
 use std::num;
 
 use dope::manifold::client::port;
+use dope::net::link::egress;
+use o3::buffer::storage;
 
 use crate::{
-    client::{self, outbound},
+    client::{self, plan},
     frame,
 };
 
@@ -24,14 +26,14 @@ impl Layout {
         let frames = message.div_ceil(frame);
         let overhead =
             frames
-                .checked_mul(outbound::MAX_FRAME_OVERHEAD)
+                .checked_mul(plan::MAX_FRAME_OVERHEAD)
                 .ok_or(client::Error::Layout(client::Layout::Overhead {
                     frames,
-                    bytes: outbound::MAX_FRAME_OVERHEAD,
+                    bytes: plan::MAX_FRAME_OVERHEAD,
                 }))?;
         let resident = message
             .checked_add(overhead)
-            .map(|bytes| bytes.max(frame::MAX_CONTROL_PAYLOAD + outbound::MAX_FRAME_OVERHEAD))
+            .map(|bytes| bytes.max(frame::MAX_CONTROL_PAYLOAD + plan::MAX_FRAME_OVERHEAD))
             .ok_or(client::Error::Layout(client::Layout::Resident {
                 base: message,
                 added: overhead,
@@ -47,15 +49,15 @@ impl Layout {
         lanes: usize,
         entry: usize,
         bytes: usize,
-    ) -> Result<dope::net::link::egress::Config, client::Error> {
+    ) -> Result<egress::Config, client::Error> {
         let bound = self.bound(lanes, entry, bytes)?;
-        Ok(dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::new(
-            dope::net::link::egress::Entries::new(bound.entries.get()),
-            dope::net::link::egress::Resident::new(bound.resident),
+        Ok(egress::Config::shared(egress::Credit::new(
+            egress::Entries::new(bound.entries.get()),
+            egress::Resident::new(bound.resident),
         )))
     }
 
-    pub(super) fn stage(&self, lanes: usize) -> Result<port::Plan<o3::buffer::storage::Shared>, client::Error> {
+    pub(super) fn stage(&self, lanes: usize) -> Result<port::Plan<storage::Shared>, client::Error> {
         let lanes = num::NonZero::<usize>::new(lanes).ok_or(client::Error::Layout(
             client::Layout::EntryZero {
                 lanes,

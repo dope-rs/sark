@@ -1,4 +1,4 @@
-use dope::manifold::network::connection::egress::reserve::exact;
+use dope::manifold::network::conn::egress::reserve::exact;
 use sark_core::manifold::client::io;
 
 pub enum Flush {

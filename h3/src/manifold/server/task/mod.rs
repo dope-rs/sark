@@ -1,6 +1,8 @@
 use crate::manifold::server;
 use dope::core::driver::schedule::ready::task::owner::{Owner, Scope::Any};
+use dope::core::executor::task::storage::fixed;
 use dope::core::executor::task::storage::fixed::schedule::queue::Error::Task;
+use dope::core::executor::task::storage::fixed::schedule::ready::owned;
 use dope::core::{
     driver::{
         route,
@@ -12,17 +14,17 @@ use dope::core::{
     executor::task::{
         context::wake,
         storage::{
+            Scope,
             fixed::schedule::{
                 self,
                 queue::{self, Wake},
-                selected,
             },
-            scope::Scope,
         },
     },
 };
 use dope_quic::{conn::id, wire::stream};
 use o3::mem::{Lease, lease};
+use o3::{base::num::Epoch, depot::arena::slab::external};
 use sark_core::life::exchange::Id;
 use sark_core::{
     life::{self, Event},
@@ -35,7 +37,14 @@ pub(super) mod receive;
 
 pub(super) fn pending<'plane, 'd, const POLLED: bool, Q, P, O, const ID: u8>(
     selected: Lease<
-        selected::State<'plane, 'd, Q, server::Handle<'d, ID>, server::Handle<'d, ID>, P>,
+        schedule::raw::Record<
+            'plane,
+            'd,
+            Q,
+            server::Handle<'d, ID>,
+            owned::Dequeued<'plane, 'd, server::Handle<'d, ID>>,
+            P,
+        >,
         lease::Open,
     >,
     requeue: bool,
@@ -44,7 +53,7 @@ pub(super) fn pending<'plane, 'd, const POLLED: bool, Q, P, O, const ID: u8>(
     parent: ready::Target<'d>,
 ) -> Flow
 where
-    P: selected::Variant<Q>,
+    P: schedule::raw::Variant<Q>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id>,
 {
     let mut entry = if requeue {
@@ -87,7 +96,7 @@ pub(super) struct Streams<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: 
     pub(super) scope: Scope<
         'brand,
         pin::Pin<
-            &'slot mut schedule::Storage<
+            &'slot mut schedule::Pool<
                 'd,
                 Flat,
                 route::KeyTag<ID>,
@@ -105,12 +114,19 @@ pub(super) struct Streams<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: 
 impl<'slot, 'brand, 'd, Flat, Case, S, const ID: u8, const N: usize> StreamSlot<S>
     for Streams<'slot, 'brand, 'd, Flat, Case, ID, N>
 where
-    Case: selected::Variant<Flat, Value = Body<Case, S>>,
+    Case: schedule::raw::Variant<Flat, Value = Body<Case, S>>,
 {
     type Owner = Result<
         Option<(
-            schedule::Id<'brand, 'd, route::KeyTag<ID>>,
-            selected::Entry<'slot, 'd, Flat, server::Handle<'d, ID>, server::Handle<'d, ID>, Case>,
+            fixed::Id<'brand, 'd, route::KeyTag<ID>, external::Key<Epoch>>,
+            schedule::raw::Record<
+                'slot,
+                'd,
+                Flat,
+                server::Handle<'d, ID>,
+                schedule::raw::Attached<'slot, 'd, server::Handle<'d, ID>>,
+                Case,
+            >,
             [&'slot mut u32; N],
         )>,
         queue::Error<server::Handle<'d, ID>>,
@@ -132,7 +148,7 @@ where
         }
         let admit = match self
             .scope
-            .into_admission(Owner::from(self.target.connection()), self.parent)
+            .into_admit(Owner::from(self.target.connection()), self.parent)
         {
             Ok(admit) => admit,
             Err(error) => {

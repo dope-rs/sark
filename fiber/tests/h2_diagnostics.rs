@@ -32,7 +32,6 @@ use sark_core::{life::mode::Observed, manifold::stream::Boundary};
 use sark_h2::{
     conn::{self, event::Rejected},
     frame::numbers,
-    server::task::timers,
     stream::Id,
 };
 use sark_http::field::metadata::{block::Validation, hpack::decode::Admission};
@@ -70,20 +69,19 @@ fn construction_owns_alloc() {
                                         &session.driver(),
                                         listener::Domain::for_listener(0),
                                     );
-                                    let prepared = plan
+                                    let (pending, prepared) = plan
                                         .tasks(1)
                                         .observe(Log(&events, |cause: &dyn fmt::Debug| {
                                             causes.push(format!("{cause:?}"));
                                         }))
                                         .prepare_in(wire::Identity, hash, &mut session.driver())
                                         .expect("H2 storage");
-                                    let prepared = prepared
-                                        .try_config(timers::Disabled, ())
-                                        .expect("H2 protocol and retention");
-                                    let factory = H2TaskApp::try_h2::<wire::Identity, KeyTag<0>>(
+
+                                    let factory = H2TaskApp::try_h2(
                                         brand,
                                         &server.state,
                                         sark_fiber::Config::new(1),
+                                        pending,
                                         prepared.binding(session.driver().driver_ref()),
                                     )
                                     .expect("H2 application");
@@ -185,22 +183,20 @@ fn stream_failure_isolated() {
                                     &session.driver(),
                                     listener::Domain::for_listener(0),
                                 );
-                                let prepared = plan
+                                let (pending, prepared) = plan
                                     .tasks(2)
                                     .report(Faults(&mut causes))
                                     .prepare_in(wire::Identity, hash, &mut session.driver())
                                     .expect("H2 storage");
-                                let prepared = prepared
-                                    .try_config(timers::Disabled, ())
-                                    .expect("H2 protocol and retention");
-                                let router =
-                                    StreamFailureDispatch::try_h2::<wire::Identity, KeyTag<0>>(
-                                        brand,
-                                        &state,
-                                        sark_fiber::Config::new(2),
-                                        prepared.binding(session.driver().driver_ref()),
-                                    )
-                                    .expect("H2 application");
+
+                                let router = StreamFailureDispatch::try_h2(
+                                    brand,
+                                    &state,
+                                    sark_fiber::Config::new(2),
+                                    pending,
+                                    prepared.binding(session.driver().driver_ref()),
+                                )
+                                .expect("H2 application");
                                 let listener = prepared
                                     .build(router, &watch, &mut session.driver())
                                     .expect("H2 listener");
@@ -356,7 +352,7 @@ fn response_cause_once() {
                         .expect("plan")
                         .with_bound(listener)
                         .with_streams(NonZero::new(2).expect("streams"));
-                    let bank = Bank::try_new(
+                    let bank = Bank::<Rpc>::try_new(
                         plan.connections().count(),
                         Limits::default().try_calls(2).expect("calls"),
                     )
@@ -387,23 +383,21 @@ fn response_cause_once() {
                                             &session.driver(),
                                             listener::Domain::for_listener(0),
                                         );
-                                        let prepared = plan
+                                        let (pending, prepared) = plan
                                             .tasks(2)
                                             .report(Faults(&mut causes))
                                             .prepare_in(wire, hash, &mut session.driver())
                                             .expect("prepare");
 
-                                        let prepared = prepared
-                                            .try_config::<Rpc, _, _>(timers::Disabled, bank)
-                                            .expect("H2 protocol and retention");
-                                        let router =
-                                            H2TaskApp::try_h2::<wire::Identity, KeyTag<0>>(
-                                                brand,
-                                                &server.state,
-                                                sark_fiber::Config::new(2),
-                                                prepared.binding(session.driver().driver_ref()),
-                                            )
-                                            .expect("H2 application");
+                                        let router = H2TaskApp::try_h2_grpc(
+                                            brand,
+                                            &server.state,
+                                            sark_fiber::Config::new(2),
+                                            pending,
+                                            prepared.binding(session.driver().driver_ref()),
+                                            bank,
+                                        )
+                                        .expect("H2 application");
                                         let listener = prepared
                                             .build(router, &watch, &mut session.driver())
                                             .expect("mixed listener");
@@ -423,7 +417,7 @@ fn response_cause_once() {
                                             &session.driver(),
                                             listener::Domain::for_listener(0),
                                         );
-                                        let prepared = plan
+                                        let (pending, prepared) = plan
                                             .tasks(2)
                                             .observe(CreditLog {
                                                 log: Log(&events, |cause: &dyn fmt::Debug| {
@@ -434,17 +428,15 @@ fn response_cause_once() {
                                             .report(Faults(&mut stray))
                                             .prepare_in(wire, hash, &mut session.driver())
                                             .expect("H2 storage");
-                                        let prepared = prepared
-                                            .try_config(timers::Disabled, ())
-                                            .expect("H2 protocol and retention");
-                                        let router =
-                                            H2TaskApp::try_h2::<wire::Identity, KeyTag<0>>(
-                                                brand,
-                                                &server.state,
-                                                sark_fiber::Config::new(2),
-                                                prepared.binding(session.driver().driver_ref()),
-                                            )
-                                            .expect("H2 application");
+
+                                        let router = H2TaskApp::try_h2(
+                                            brand,
+                                            &server.state,
+                                            sark_fiber::Config::new(2),
+                                            pending,
+                                            prepared.binding(session.driver().driver_ref()),
+                                        )
+                                        .expect("H2 application");
                                         let listener = prepared
                                             .build(router, &watch, &mut session.driver())
                                             .expect("H2 listener");

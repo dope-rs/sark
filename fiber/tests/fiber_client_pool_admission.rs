@@ -4,6 +4,7 @@ use common::client::{
     runtime::peer,
 };
 use dope_test::alloc::Tracker;
+use std::convert::Infallible;
 
 #[global_allocator]
 static ALLOC: Tracker = Tracker::new();
@@ -76,12 +77,8 @@ fn active_skips_idle_lease() {
                         gap: Duration::from_millis(300),
                     },
                 )
-                .try_run(
-                    |result| result.expect("client scenario"),
-                    &mut Shutdown,
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("client scenario");
+                .try_run(|result| result.expect("client scenario"), &mut Shutdown)
+                .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
                 assert_eq!(status, 200);
                 server
                     .finish()
@@ -141,12 +138,8 @@ fn close_head_revokes_pool() {
                     gap: Duration::ZERO,
                 },
             )
-            .try_run(
-                |result| result.expect("client scenario"),
-                &mut Shutdown,
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("client scenario");
+            .try_run(|result| result.expect("client scenario"), &mut Shutdown)
+            .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
             assert_eq!(status, 200);
             assert_eq!(
                 server
@@ -207,12 +200,8 @@ fn drop_seals_same_poll() {
                         body: b"exactly",
                     },
                 )
-                .try_run(
-                    |result| result.expect("client scenario"),
-                    &mut Shutdown,
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("client scenario");
+                .try_run(|result| result.expect("client scenario"), &mut Shutdown)
+                .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
                 assert!((status) == (200));
                 server
                     .finish()
@@ -263,19 +252,21 @@ fn burst_socket_per_request() {
                 .enter(
                     (),
                     |mut app| {
-                        let client = app.handle;
-                        app.wait().expect("connector admits its endpoint");
-                        let burst = Join::new(
-                            Join::new(client.get("/1"), client.get("/2")),
-                            Join::new(client.get("/3"), client.get("/4")),
-                        );
-                        let ((a, b), (c, d)) = app.app.drive(burst).expect("burst drive");
-                        [a, b, c, d].map(|result| result.expect("burst response").status().as_u16())
+                        Ok::<_, Infallible>({
+                            let client = app.handle;
+                            app.wait().expect("connector admits its endpoint");
+                            let burst = Join::new(
+                                Join::new(client.get("/1"), client.get("/2")),
+                                Join::new(client.get("/3"), client.get("/4")),
+                            );
+                            let ((a, b), (c, d)) = app.app.drive(burst).expect("burst drive");
+                            [a, b, c, d]
+                                .map(|result| result.expect("burst response").status().as_u16())
+                        })
                     },
                     &mut Shutdown,
-                    |cause| panic!("{cause:?}"),
                 )
-                .expect("burst execution");
+                .unwrap_or_else(|cause| panic!("{}: {:?}", "burst execution", cause.cause()));
             assert_eq!(codes, [200; BURST]);
             assert_eq!(
                 server.finish().expect("peer thread").expect("burst peer"),
@@ -301,28 +292,29 @@ fn queued_body_yields() {
                 .enter(
                     (),
                     |mut app| {
-                        app.wait().expect("connection");
-                        let client = app.handle;
-                        let queued = fibers::TEST
-                            .try_run(
-                                app.app,
-                                calls::Queued::new(client.get("/first"), client.get("/second")),
-                            )
-                            .expect("queued collection");
-                        let (turns, first, second) = queued
-                            .map_err(|first| first.map(|response| response.status()))
-                            .expect("first collection must remain pending");
-                        assert_eq!(first.expect("first response").len(), calls::BODY);
-                        assert_eq!(second.expect("second response").status().as_u16(), 204);
-                        assert!(
-                            turns >= calls::CHUNKS,
-                            "resident events bypassed the continuation budget: {turns}"
-                        );
+                        Ok::<_, Infallible>({
+                            app.wait().expect("connection");
+                            let client = app.handle;
+                            let queued = fibers::TEST
+                                .try_run(
+                                    app.app,
+                                    calls::Queued::new(client.get("/first"), client.get("/second")),
+                                )
+                                .expect("queued collection");
+                            let (turns, first, second) = queued
+                                .map_err(|first| first.map(|response| response.status()))
+                                .expect("first collection must remain pending");
+                            assert_eq!(first.expect("first response").len(), calls::BODY);
+                            assert_eq!(second.expect("second response").status().as_u16(), 204);
+                            assert!(
+                                turns >= calls::CHUNKS,
+                                "resident events bypassed the continuation budget: {turns}"
+                            );
+                        })
                     },
                     &mut (),
-                    |cause| panic!("{cause:?}"),
                 )
-                .expect("fixed shutdown");
+                .unwrap_or_else(|cause| panic!("{}: {:?}", "fixed shutdown", cause.cause()));
             server
                 .finish()
                 .expect("peer thread")
@@ -357,9 +349,9 @@ fn recovers_stale_idle() {
                     &["/1", "/2", "/3", "/4"],
                     &["/5", "/6", "/7", "/8"],
                     Some(Duration::from_millis(400)),
-                    |cause| panic!("{cause:?}"),
+                    |result| result.expect("batch response"),
                 )
-                .expect("client scenario");
+                .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
             assert_eq!(codes, vec![200, 200, 200, 200, 200, 200, 200, 200]);
             server
                 .stop()

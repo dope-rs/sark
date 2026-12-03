@@ -1,34 +1,38 @@
-use std::{marker, mem, num, ops::ControlFlow};
+use std::{marker, mem, num, ops::ControlFlow, task::Poll};
 
+use dope::core::client::{Context, Provider};
 use dope::core::dope_sys::thread::Thread as _;
 use dope::core::driver::route::{Identity, KeyTag};
-use dope::core::driver::schedule::{self, app::Work};
+use dope::core::driver::schedule::{app::Work, ready};
 use dope::core::io::transfer;
 use dope::core::{Backend, Errno, driver};
 use dope::manifold::app::receive::Failure;
 use dope::manifold::client::app::connect::Full;
 use dope::manifold::client::app::failure::Observed;
-use dope::manifold::client::app::request;
+use dope::manifold::client::app::{request, resume};
 use dope::manifold::client::close::Request as _;
 use dope::manifold::client::session::codec::staging::Buffered;
 use dope::manifold::client::session::codec::storage;
-use dope::manifold::client::session::{self, codec, response};
+use dope::manifold::client::session::response::{flow, work};
+use dope::manifold::client::session::{self, codec};
 use dope::manifold::client::{app, attempt, close, conn, open, port};
-use dope::manifold::network::connection::identity;
-use dope::manifold::network::{
-    connection::egress,
-    wire,
-};
+use dope::manifold::network::conn::identity;
+use dope::manifold::network::{conn::egress, wire};
 use o3::{
     alloc::StrExt as _,
     base::cell::region,
-    buffer::{self, resident, storage::Shared},
+    buffer::{
+        self,
+        resident::{self, staging},
+        storage::Shared,
+    },
+    mem::{quota, slot},
 };
 use port::error;
 use sark_http::{
     h1::{
-        codec::decode::response::Error as HeadError,
-        head::{ParseError, response as http_response},
+        codec::decode::response::Error,
+        head::{ParseError, response},
     },
     payload::response::{Method, status::Code},
 };
@@ -135,17 +139,17 @@ const _: () = assert!(
 
 pub struct Codec {
     pub(super) config: Config,
-    pub(super) staging: resident::staging::Plan,
+    pub(super) staging: staging::Plan,
 }
 
 impl Codec {
-    pub(super) fn try_new(config: Config) -> Result<Self, resident::staging::Error> {
+    pub(super) fn try_new(config: Config) -> Result<Self, staging::Error> {
         let limit = config.max_frame_payload;
         let Ok(payload) = num::NonZero::<u32>::try_from(limit) else {
-            return Err(resident::staging::Error::LimitTooLarge { limit });
+            return Err(staging::Error::LimitTooLarge { limit });
         };
         let limit = Plan::capacity(payload).get().max(headers::MAX_BYTES);
-        let staging = resident::staging::Plan::new(headers::MAX_BYTES, limit)?;
+        let staging = staging::Plan::new(headers::MAX_BYTES, limit)?;
         Ok(Self { config, staging })
     }
 }
@@ -172,7 +176,7 @@ impl Progress {
 }
 
 struct Open {
-    head: http_response::raw::State,
+    head: response::raw::State,
     fields: Result<Admission, upgrade::Error>,
     offset: usize,
 }
@@ -181,7 +185,7 @@ impl Open {
     fn new() -> Self {
         use sark_http::h1::head::Limit;
         Self {
-            head: http_response::raw::State::new(
+            head: response::raw::State::new(
                 Method::Other,
                 Limit::RESPONSE.with_bytes(headers::MAX_BYTES),
             ),
@@ -194,22 +198,20 @@ impl Open {
 impl codec::Codec for Codec {
     type Staging = Buffered;
 
-    fn staging(&self) -> Result<resident::staging::Plan, resident::staging::Error> {
+    fn staging(&self) -> Result<staging::Plan, staging::Error> {
         Ok(self.staging)
     }
 
     type State<'d> = State;
     type Storage<S> = Storage<S>;
 
-    fn state<'d>(&self, _: resident::Budget<'d>) -> Self::State<'d> {
-        State::default()
-    }
-
-    fn storage<'d, S>(&self, source: S, state: &State) -> Storage<S> {
-        Storage {
+    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (Storage<S>, State) {
+        let state = State::default();
+        let input = Storage {
             source,
-            progress: Progress::new(state),
-        }
+            progress: Progress::new(&state),
+        };
+        (input, state)
     }
 
     fn source<S: buffer::raw::Source>(storage: &Storage<S>) -> &S {
@@ -237,14 +239,14 @@ pub struct Logic<'s, 'd, H, M = Local, ID: Identity = KeyTag<0>> {
     mode: marker::PhantomData<M>,
 }
 
-impl<'s, 'd, H, M, ID: Identity + 's> dope::core::client::Provider<'d> for Logic<'s, 'd, H, M, ID> {
+impl<'s, 'd, H, M, ID: Identity + 's> Provider<'d> for Logic<'s, 'd, H, M, ID> {
     type Client<'app>
         = client::Handle<'app, 'app, 'd, Self, ID>
     where
         Self: 'app,
         'd: 'app;
 
-    fn provide<'app>(context: dope::core::client::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
+    fn provide<'app>(context: Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
     where
         Self: 'app,
         'd: 'app,
@@ -291,13 +293,13 @@ impl<'s, 'd, H, M, ID: Identity> Logic<'s, 'd, H, M, ID> {
         progress: &mut Progress,
         parser: &mut State,
         state: &mut Connection,
-        pending: &mut response::flow::Pending<!>,
+        pending: &mut flow::Pending<!>,
         error: Fault,
         id: conn::Id<'d, ID>,
         close: &impl close::Request,
         sink: egress::Queue<'_, 'd, Shared>,
         region: &mut region::Token<region::Identity<'d>>,
-    ) -> bool {
+    ) -> Poll<()> {
         let sent = if matches!(parser.phase, Phase::Active(_)) {
             let bytes = (error.close_code() as u16).to_be_bytes();
             Self::reply(port, id, sink, region, inbound::Reply::owed(0x8, &bytes))
@@ -307,19 +309,19 @@ impl<'s, 'd, H, M, ID: Identity> Logic<'s, 'd, H, M, ID> {
         match sent {
             Err(client::Error::Admission(_)) => {
                 *progress = Progress::Failed(error);
-                *pending = response::flow::Pending::InputBlocked;
-                false
+                *pending = flow::Pending::InputBlocked;
+                Poll::Pending
             }
             Err(cause) => {
                 *progress = Progress::Active;
                 Self::close(state, close, client::CloseReason::Send(cause));
-                true
+                Poll::Ready(())
             }
             Ok(()) => {
                 *progress = Progress::Active;
                 parser.phase = Phase::Closed;
                 Self::close(state, close, client::CloseReason::Decode(error));
-                true
+                Poll::Ready(())
             }
         }
     }
@@ -388,14 +390,14 @@ where
         &self.root.codec
     }
 
-    fn decode<A: response::work::Admission>(
+    fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
         id: conn::Id<'d, ID>,
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
-        _: schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         sink: egress::Queue<'_, 'd, Shared>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, Failure> {
@@ -422,7 +424,7 @@ where
                                 Ok(Some(field)) => field,
                                 Ok(None) => break,
                                 Err(error) => {
-                                    break 'opening Err(Fault::Open(HeadError::Head(error)));
+                                    break 'opening Err(Fault::Open(Error::Head(error)));
                                 }
                             };
                             if let Ok(fields) = &mut open.fields
@@ -438,14 +440,14 @@ where
                         };
                         let head = match head.admit() {
                             Ok(head) => head,
-                            Err(error) => break Err(Fault::Open(HeadError::Framing(error))),
+                            Err(error) => break Err(Fault::Open(Error::Framing(error))),
                         };
                         let wire = num::NonZero::<usize>::MIN
                             .saturating_add(open.offset + head.wire_len().get() as usize - 1);
                         let fields = mem::replace(&mut open.fields, Ok(Admission::default()));
                         if head.status().is_info() && head.status() != Code::SWITCHING_PROTOCOLS {
                             open.offset = wire.get();
-                            open.head = http_response::raw::State::new(
+                            open.head = response::raw::State::new(
                                 Method::Other,
                                 Limit::RESPONSE.with_bytes(headers::MAX_BYTES - open.offset),
                             );
@@ -453,7 +455,7 @@ where
                         }
                         break fields
                             .map_err(ParseError::Sink)
-                            .map_err(HeadError::Head)
+                            .map_err(Error::Head)
                             .map_err(Fault::Open)
                             .and_then(|fields| {
                                 fields
@@ -487,7 +489,7 @@ where
                             return conn.wait(required);
                         }
                         Err(error) => {
-                            Self::reject(
+                            let _ = Self::reject(
                                 port,
                                 &mut storage.progress,
                                 parser,
@@ -502,27 +504,26 @@ where
                             break 'decode false;
                         }
                     };
-                    let consumed =
-                        match buffer::raw::Input::from(&mut storage.source)
-                            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, frame.frame_len())
-                        {
-                            Ok(consumed) => consumed,
-                            Err(error) => {
-                                Self::reject(
-                                    port,
-                                    &mut storage.progress,
-                                    parser,
-                                    state,
-                                    pending,
-                                    Fault::Input(error),
-                                    id,
-                                    close,
-                                    sink,
-                                    driver.region_token(),
-                                );
-                                break 'decode false;
-                            }
-                        };
+                    let consumed = match buffer::raw::Input::from(&mut storage.source)
+                        .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, frame.frame_len())
+                    {
+                        Ok(consumed) => consumed,
+                        Err(error) => {
+                            let _ = Self::reject(
+                                port,
+                                &mut storage.progress,
+                                parser,
+                                state,
+                                pending,
+                                Fault::Input(error),
+                                id,
+                                close,
+                                sink,
+                                driver.region_token(),
+                            );
+                            break 'decode false;
+                        }
+                    };
                     let range = frame.range();
                     // SAFETY: decode admitted this complete frame within the same unchanged
                     // bytes borrow, so its private payload range remains in bounds.
@@ -530,7 +531,7 @@ where
                     let prepared = match frame.prepare(payload) {
                         Ok(prepared) => prepared,
                         Err(error) => {
-                            Self::reject(
+                            let _ = Self::reject(
                                 port,
                                 &mut storage.progress,
                                 parser,
@@ -576,7 +577,7 @@ where
                             let sent =
                                 Self::reply(port, id, sink, driver.region_token(), need.reply());
                             if matches!(&sent, Err(client::Error::Admission(_))) {
-                                *pending = response::flow::Pending::InputBlocked;
+                                *pending = flow::Pending::InputBlocked;
                                 break 'decode false;
                             }
                             let event = need.commit();
@@ -615,7 +616,7 @@ where
             let (wire, accept) = match ready {
                 Ok(ready) => ready,
                 Err(error) => {
-                    Self::reject(
+                    let _ = Self::reject(
                         port,
                         &mut storage.progress,
                         parser,
@@ -635,7 +636,7 @@ where
             {
                 Ok(consumed) => consumed,
                 Err(error) => {
-                    Self::reject(
+                    let _ = Self::reject(
                         port,
                         &mut storage.progress,
                         parser,
@@ -661,14 +662,14 @@ where
         Ok(more)
     }
 
-    fn decode_eof<A: response::work::Admission>(
+    fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
         id: conn::Id<'d, ID>,
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
-        _: schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         sink: egress::Queue<'_, 'd, Shared>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, Failure> {
@@ -689,7 +690,7 @@ where
             }
         };
         if let Some(error) = error
-            && !Self::reject(
+            && let Poll::Pending = Self::reject(
                 self.root,
                 &mut storage.progress,
                 parser,
@@ -715,7 +716,7 @@ where
     W: wire::Spec + 'd,
 {
     type ConnState = Connection;
-    type Continuation = app::resume::Retained;
+    type Continuation = resume::Retained;
     type Receipt = ();
     type Connect = Full;
     type Failure = Observed;
@@ -727,7 +728,7 @@ where
         _: conn::Id<'d, ID>,
         _: &mut Self::ConnState,
         _: &conn::Closing,
-        _: schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
         _: session::Input,
@@ -747,7 +748,7 @@ where
 
     fn cancel(
         &mut self,
-        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        payload: slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -760,7 +761,7 @@ where
         _: conn::Id<'d, ID>,
         state: &mut Self::ConnState,
         close: &impl close::Request,
-        _: schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
@@ -779,7 +780,7 @@ where
             ControlFlow::Break(done) => return done,
             ControlFlow::Continue(drain) => drain,
         };
-        while let o3::mem::quota::Admission::Item(payload) = drain.take() {
+        while let quota::Admission::Item(payload) = drain.take() {
             drop(payload);
         }
         drain.finish()

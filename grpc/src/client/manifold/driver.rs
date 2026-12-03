@@ -19,7 +19,7 @@ use dope::manifold::client::session::{
 };
 use dope::manifold::client::{app, attempt, close, conn};
 use dope::manifold::network::{
-    connection::egress::{self, pair},
+    conn::egress::{self, pair},
     wire,
 };
 use o3::{

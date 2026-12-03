@@ -1,14 +1,14 @@
 use std::process::{ExitCode, Termination};
 
-use cartel_redis::client::ReplyError;
+use cartel_redis::value::{Bytes, reply};
 use o3::buffer::write::{Sink, consume};
 use sark_http::payload::response::{Encode, exact, status::Code};
 use sark_json::writing::{Size, Write as _};
 
 mod error;
 pub mod input;
+mod output;
 pub mod store;
-mod worker;
 
 const MAX_CONNECTIONS: usize = 1024;
 const HTTP_LISTENER_ID: u8 = 0;
@@ -53,7 +53,9 @@ impl<T: AsRef<[u8]>> Encode for Line<T> {
     }
 }
 
-struct Failure<'app, 'd>(ReplyError<'app, 'd, REDIS_CONNECTOR_ID>);
+struct Failure<'app, 'd>(
+    reply::Failure<cartel_redis::Error<'d, REDIS_CONNECTOR_ID>, Bytes<'app, 'd>>,
+);
 
 impl AsRef<[u8]> for Failure<'_, '_> {
     fn as_ref(&self) -> &[u8] {
@@ -63,8 +65,12 @@ impl AsRef<[u8]> for Failure<'_, '_> {
 
 type Error<'app, 'd> = Response<Line<Failure<'app, 'd>>>;
 
-impl<'app, 'd> From<ReplyError<'app, 'd, REDIS_CONNECTOR_ID>> for Error<'app, 'd> {
-    fn from(error: ReplyError<'app, 'd, REDIS_CONNECTOR_ID>) -> Self {
+impl<'app, 'd> From<reply::Failure<cartel_redis::Error<'d, REDIS_CONNECTOR_ID>, Bytes<'app, 'd>>>
+    for Error<'app, 'd>
+{
+    fn from(
+        error: reply::Failure<cartel_redis::Error<'d, REDIS_CONNECTOR_ID>, Bytes<'app, 'd>>,
+    ) -> Self {
         Self {
             status: Code::BAD_GATEWAY,
             body: Line(Failure(error)),

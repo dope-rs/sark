@@ -1,17 +1,21 @@
-use dope::core::io::Reclaimed;
+use dope::core::dope_sys::io::reactor::event::{Reclaimed, Report};
 
 pub struct Shutdown;
 
-impl dope::core::io::Report for Shutdown {
-    fn report(&mut self, event: Reclaimed) {
+impl Report for Shutdown {
+    type Event = crate::common::Reported;
+
+    fn report(&mut self, event: crate::common::Reported) {
         std::assert_matches!(event, Reclaimed::Shutdown);
     }
 }
 
-pub struct SocketReclaimed;
+pub struct Sockets;
 
-impl dope::core::io::Report for SocketReclaimed {
-    fn report(&mut self, event: Reclaimed) {
+impl Report for Sockets {
+    type Event = crate::common::Reported;
+
+    fn report(&mut self, event: crate::common::Reported) {
         std::assert_matches!(
             event,
             Reclaimed::Shutdown

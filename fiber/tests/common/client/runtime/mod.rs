@@ -1,15 +1,19 @@
 use std::convert::Infallible;
 
 use dope::{
-    core::driver::{life::domain, schedule::clock, settings::errors},
-    core::topology::lending,
+    core::{
+        client::provider,
+        driver::{schedule::clock, settings::errors},
+    },
     manifold::app::creation,
 };
 use dope_test::fibers;
+use o3::alloc;
 use sark_client::{config, dynamic::channel};
 
 #[derive(Debug)]
 pub enum Failure {
+    Host(alloc::Exhausted),
     Plan(config::Error),
     Claim(errors::Claim),
     Clock(clock::Range),
@@ -18,26 +22,7 @@ pub enum Failure {
     Connector(creation::Error),
 }
 
-impl From<Infallible> for Failure {
-    fn from(never: Infallible) -> Self {
-        match never {}
-    }
-}
-
-fn finish<R, Q, X: std::fmt::Debug>(
-    result: Result<
-        lending::Result<Failure, R, X>,
-        domain::Error<Infallible, lending::Result<Failure, R, X>, Q>,
-    >,
-    terminal: fn(&dyn std::fmt::Debug) -> !,
-) -> R {
-    match result {
-        Ok(Ok(value)) => value,
-        Ok(Err(lending::Error::Build(error))) => terminal(&("client setup", &error)),
-        Ok(Err(lending::Error::Run(error))) => terminal(&("client session", error.cause())),
-        Err(error) => terminal(&("client native retirement", error.cause())),
-    }
-}
+type Error<R, E = Infallible> = provider::Error<(), Failure, R, E>;
 
 pub mod calls;
 pub mod origins;

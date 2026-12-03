@@ -4,11 +4,14 @@ use dope::core::{
     driver::schedule::clock::timer,
     executor::task::{
         Fiber,
-        storage::{fixed, scope},
+        storage::{
+            Scope,
+            fixed::{self, schedule},
+        },
     },
 };
 use o3::depot::arena::slab::Heap;
-use sark_core::route;
+use sark_core::{manifold, route};
 use sark_http::payload::response::dispatch;
 
 /// Selects generated route storage without changing its task identity.
@@ -30,10 +33,8 @@ impl Storage for Direct {
     type Protocol<Bound> = Bound;
     type Quota<Direct, Queued> = Direct;
 
-    type Tasks<'s, 'd, DF, SF, D> =
-        scope::Scope<'s, fixed::Slab<'d, DF, { u32::MAX as usize }, D, Heap>>;
-    type DirectOnly<'s, 'd, F, D> =
-        scope::Scope<'s, fixed::Slab<'d, F, { u32::MAX as usize }, D, Heap>>;
+    type Tasks<'s, 'd, DF, SF, D> = Scope<'s, fixed::Slab<'d, DF, { u32::MAX as usize }, D, Heap>>;
+    type DirectOnly<'s, 'd, F, D> = Scope<'s, fixed::Slab<'d, F, { u32::MAX as usize }, D, Heap>>;
 }
 
 #[doc(hidden)]
@@ -44,12 +45,12 @@ impl<T: Copy> Storage for Prepared<T> {
     type Protocol<Bound> = ();
     type Quota<Direct, Queued> = Queued;
 
-    type Tasks<'s, 'd, DF, SF, D> = scope::Scope<'s, fixed::schedule::Storage<'d, SF, D, T, T>>;
+    type Tasks<'s, 'd, DF, SF, D> = Scope<'s, schedule::Pool<'d, SF, D, T, T>>;
     type DirectOnly<'s, 'd, F, D> = ();
 }
 
 pub trait TaskRoute<'d, State, I: Copy = (), Ranges: Copy + 'd = ()>:
-    sark_core::manifold::Route<State, Request: route::Own<'d, I, Ranges>>
+    manifold::Route<State, Request: route::Own<'d, I, Ranges>>
 {
     type Output: dispatch::Response<
             'd,

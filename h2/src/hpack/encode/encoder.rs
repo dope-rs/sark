@@ -1,5 +1,5 @@
 use delta::buffer::{self, Storage};
-use dope::core::random;
+use dope::core::driver::Seed;
 use dynamic::{hash, mode, plan, table};
 use o3::buffer::write;
 use sark_http::{
@@ -33,7 +33,7 @@ pub struct Encoder {
 impl Encoder {
     pub fn try_new(max_size: usize) -> Result<Self, capacity::Error> {
         let plan = plan::Plan::<mode::Direct>::new(max_size)?;
-        let seed = random::Seed::acquire().map_err(capacity::Error::Entropy)?;
+        let seed = Seed::acquire().map_err(capacity::Error::Entropy)?;
         let table = plan
             .try_table(max_size, hash::Seed::new(&seed))
             .map_err(capacity::Error::from)?;

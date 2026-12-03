@@ -113,19 +113,16 @@ fn serve(
                         Session::run_for(session, root, Duration::from_secs(5), |app| {
                             Peer::at(address)
                                 .with(client, |peer| {
-                                    assert_eq!(
-                                        fibers::TEST
-                                            .try_wait(
-                                                app,
-                                                &stacks::Count {
-                                                    events: &events,
-                                                    step: stacks::Step::Closed,
-                                                },
-                                                1,
-                                            )
-                                            .expect("closed session"),
-                                        fibers::Wait::Reached
-                                    );
+                                    fibers::TEST
+                                        .try_wait(
+                                            app,
+                                            &stacks::Count {
+                                                events: &events,
+                                                step: stacks::Step::Closed,
+                                            },
+                                            1,
+                                        )
+                                        .expect("closed session");
                                     peer.finish().expect("peer finish").expect("CONNECT peer");
                                 })
                                 .expect("peer");

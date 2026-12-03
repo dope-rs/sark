@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 pub mod common;
 
 use common::client::Shutdown;
@@ -37,14 +38,13 @@ fn pipelined_request() {
                 Ok::<_, Error>(())
             },
             |peer| {
-                let (head, get) = pipeline::try_run(
+                let (head, get) = pipeline::Capture::try_run(
                     flavor,
                     peer.addr(),
                     |result| result.expect("pipeline response"),
                     &mut Shutdown,
-                    |cause| panic!("{cause:?}"),
                 )
-                .expect("pipeline execution");
+                .unwrap_or_else(|cause| panic!("{}: {:?}", "pipeline execution", cause.cause()));
                 assert_eq!(
                     head.data + head.trailers,
                     0,
@@ -74,7 +74,10 @@ fn orders_informational() {
         &["/continue", "/continue-buffered"],
         framing::INFO,
         |addr| {
-            let observed = events::read(addr, "/continue", |cause| panic!("{cause:?}"));
+            let observed = events::Capture::try_read(addr, "/continue", |result| {
+                result.expect("HTTP response")
+            })
+            .unwrap_or_else(|cause| panic!("{:?}", cause.cause()));
             assert_eq!(observed.status, 200);
             assert_eq!(observed.body, b"ok");
             assert_eq!(observed.trailers, 0);
@@ -86,37 +89,35 @@ fn orders_informational() {
                 Config::try_new("127.0.0.1").expect("HTTP host allocation"),
                 "/continue-buffered",
             )
-            .try_run(
-                |result| {
-                    let response = result.expect("HTTP response");
-                    assert_eq!(response.status().as_u16(), 200);
-                    assert!(response.chunks().flatten().eq(b"ok"));
-                },
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("fixed client scope");
+            .try_run(|result| {
+                let response = result.expect("HTTP response");
+                assert_eq!(response.status().as_u16(), 200);
+                assert!(response.chunks().flatten().eq(b"ok"));
+            })
+            .unwrap_or_else(|cause| panic!("{}: {:?}", "fixed client scope", cause.cause()));
             origins::Plan::new(Config::new(addr.to_string()), 2, 1, 2)
                 .expect("dynamic client plan")
                 .enter(
                     (),
                     |mut app| {
-                        let response = app
-                            .app
-                            .drive(app.handle.send_with(
-                                Method::GET,
-                                "/continue-buffered",
-                                &[],
-                                &[],
-                            ))
-                            .expect("drive HTTP request")
-                            .expect("HTTP response");
-                        assert_eq!(response.status().as_u16(), 200);
-                        assert!(response.chunks().flatten().eq(b"ok"));
+                        Ok::<_, Infallible>({
+                            let response = app
+                                .app
+                                .drive(app.handle.send_with(
+                                    Method::GET,
+                                    "/continue-buffered",
+                                    &[],
+                                    &[],
+                                ))
+                                .expect("drive HTTP request")
+                                .expect("HTTP response");
+                            assert_eq!(response.status().as_u16(), 200);
+                            assert!(response.chunks().flatten().eq(b"ok"));
+                        })
                     },
                     &mut Shutdown,
-                    |cause| panic!("{cause:?}"),
                 )
-                .expect("client scope");
+                .unwrap_or_else(|cause| panic!("{}: {:?}", "client scope", cause.cause()));
         },
     );
 }

@@ -6,7 +6,7 @@ use dope::manifold::client::attempt;
 use dope::manifold::client::close::LocalOrigin;
 use dope::manifold::client::conn::Transmit;
 use dope::manifold::client::port::error::Open;
-use dope::manifold::network::connection::event;
+use dope::manifold::network::conn::event;
 use sark_http::method::Method;
 
 use crate::{Error, Failure, Safety, connect, timeout};

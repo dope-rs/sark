@@ -11,7 +11,7 @@ use crate::conn::{self, event, machine};
 
 pub(in crate::server) struct Turn<'s, 'w, 'd: 'w, W: wire::Spec + 'w> {
     head: Result<Option<scoped::Head<'s, 'w, 'd, W>>, scope::Error>,
-    pub(super) budget: resident::Budget<'d>,
+    pub(in crate::server::runtime) budget: resident::Budget<'d>,
 }
 
 impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Turn<'s, 'w, 'd, W> {
@@ -40,7 +40,7 @@ impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Turn<'s, 'w, 'd, W> {
         }
     }
 
-    pub(super) fn borrow<F: rules::Policy, E: event::Evidence>(
+    pub(in crate::server::runtime) fn borrow<F: rules::Policy, E: event::Evidence>(
         &mut self,
         conn: &mut machine::Connection<
             'd,
@@ -59,7 +59,9 @@ impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Turn<'s, 'w, 'd, W> {
         };
         loop {
             let mut consumed = 0;
-            let result = conn.ingress().borrow_scope(head.input(), head.budget(), &mut consumed);
+            let result = conn
+                .ingress()
+                .borrow_scope(head.input(), head.budget(), &mut consumed);
             let rest = match &result {
                 Ok(()) => head.finish(),
                 Err(error) if !error.is_pressure() => return ControlFlow::Continue(result),

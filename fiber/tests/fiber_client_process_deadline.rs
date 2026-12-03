@@ -2,13 +2,13 @@ use std::{convert::Infallible, thread, time::Duration};
 
 use common::client::Shutdown;
 use common::client::{
-    gzip, retry,
+    gzip,
     runtime::{origins, peer, pools},
 };
 use dope::core::executor::task::time::budget::Elapsed;
 use dope_test::harness::peer::AcceptScript;
 use peer::Response as _;
-use sark_client::{Error, Safety, reply::decode::Policy, timeout::Phase};
+use sark_client::{Error, Failure, Safety, conn, reply::decode::Policy, timeout::Phase};
 use sark_client::{
     config::{Config, Stage},
     process::{self, Process as _},
@@ -16,6 +16,21 @@ use sark_client::{
 use sark_http::{method::Method, payload::compress::inflate};
 
 pub mod common;
+
+fn observe<E, M>(attempts: &mut [(u8, Safety, bool); 2]) -> impl FnMut(&Failure<E, M>) + '_ {
+    let mut index = 0;
+    move |failure| {
+        attempts[index] = (
+            failure.attempt(),
+            failure.safety(),
+            matches!(
+                failure.cause(),
+                Error::Transport(conn::Error::Classified(conn::Kind::RemoteEof))
+            ),
+        );
+        index += 1;
+    }
+}
 
 #[test]
 fn processing_bound() {
@@ -48,9 +63,8 @@ fn processing_bound() {
                 };
                 origins::Plan::new(config, 1, 1, 1)
                     .expect("client plan")
-                    .enter(
-                        (),
-                        |mut app| {
+                    .enter((),
+|app| Ok::<_, Infallible>({
                             let handle = app.handle;
                             let result = app
                                 .app
@@ -106,11 +120,9 @@ fn processing_bound() {
                                     assert_eq!(response.headers().get("x-origin"), Some(b"fixture".as_slice()));
                                 }
                             }
-                        },
-                        &mut Shutdown,
-                        |cause| panic!("{cause:?}"),
-                    )
-                    .expect("client shutdown");
+                        }),
+&mut Shutdown,
+).unwrap_or_else(|cause| panic!("{}: {:?}", "client shutdown", cause.cause()));
             }
             server.stop().expect("peer thread").expect("stop peer");
         },
@@ -119,7 +131,7 @@ fn processing_bound() {
 }
 
 #[test]
-fn recovered_process_attempt() {
+fn recovers_process_attempt() {
     for (fixed, elapsed) in [(true, false), (false, false), (false, true)] {
         let mut failures = 2;
         AcceptScript::with(
@@ -142,9 +154,8 @@ fn recovered_process_attempt() {
                 if fixed {
                     pools::Plan::new(server.addr(), config, 1, 1)
                         .expect("fixed client plan")
-                        .enter(
-                            (),
-                            |mut app| {
+                        .enter((),
+|mut app| Ok::<_, Infallible>({
                                 let handle = app.handle;
                                 app.wait().expect("fixed client readiness");
                                 let (response, attempt) = app
@@ -154,7 +165,7 @@ fn recovered_process_attempt() {
                                         "/retry",
                                         &[],
                                         &[],
-                                        retry::observe(&mut attempts),
+                                        observe(&mut attempts),
                                         |response, _, attempt| {
                                             Ok::<_, process::Error<Infallible>>((response, attempt))
                                         },
@@ -164,17 +175,14 @@ fn recovered_process_attempt() {
                                     .expect("processed response");
                                 assert_eq!(attempt.get(), 3);
                                 assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
-                            },
-                            &mut Shutdown,
-                            |cause| panic!("{cause:?}"),
-                        )
-                        .expect("fixed client shutdown");
+                            }),
+&mut Shutdown,
+).unwrap_or_else(|cause| panic!("{}: {:?}", "fixed client shutdown", cause.cause()));
                 } else {
                     origins::Plan::new(config, 1, 1, 1)
                         .expect("client plan")
-                        .enter(
-                            (),
-                            |mut app| {
+                        .enter((),
+|app| Ok::<_, Infallible>({
                                 let handle = app.handle;
                                 let result = app
                                     .app
@@ -183,7 +191,7 @@ fn recovered_process_attempt() {
                                         "/retry",
                                         &[],
                                         &[],
-                                        retry::observe(&mut attempts),
+                                        observe(&mut attempts),
                                         |response, _, attempt| {
                                             assert_eq!(attempt.get(), 3);
                                             if elapsed {
@@ -206,11 +214,9 @@ fn recovered_process_attempt() {
                                     assert_eq!(attempt.get(), 3);
                                     assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
                                 }
-                            },
-                            &mut Shutdown,
-                            |cause| panic!("{cause:?}"),
-                        )
-                        .expect("client shutdown");
+                            }),
+&mut Shutdown,
+).unwrap_or_else(|cause| panic!("{}: {:?}", "client shutdown", cause.cause()));
                 }
                 assert_eq!(
                     attempts,
@@ -277,42 +283,44 @@ fn pending_process_cancels() {
                     .expect("client plan")
                     .enter(
                         (),
-                        |mut app| {
-                            let handle = app.handle;
-                            let mut called = false;
-                            let mut retries = 0;
-                            let failure = app
-                                .app
-                                .drive(handle.process_observed(
-                                    Method::POST,
-                                    "/cancel",
-                                    &[],
-                                    &[],
-                                    |_| retries += 1,
-                                    |_, _, _| {
-                                        called = true;
-                                        Ok::<_, process::Error<Infallible>>(())
-                                    },
-                                ))
-                                .expect("drive pending process")
-                                .expect_err("pending timeout");
-                            assert!(!called);
-                            assert_eq!(retries, 0);
-                            assert_eq!(failure.attempt(), 1);
-                            assert_eq!(failure.safety(), Safety::PossiblyCommitted);
-                            assert!(matches!(failure.cause(), Error::Timeout(cause)
+                        |app| {
+                            Ok::<_, Infallible>({
+                                let handle = app.handle;
+                                let mut called = false;
+                                let mut retries = 0;
+                                let failure = app
+                                    .app
+                                    .drive(handle.process_observed(
+                                        Method::POST,
+                                        "/cancel",
+                                        &[],
+                                        &[],
+                                        |_| retries += 1,
+                                        |_, _, _| {
+                                            called = true;
+                                            Ok::<_, process::Error<Infallible>>(())
+                                        },
+                                    ))
+                                    .expect("drive pending process")
+                                    .err()
+                                    .expect("pending timeout");
+                                assert!(!called);
+                                assert_eq!(retries, 0);
+                                assert_eq!(failure.attempt(), 1);
+                                assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                                assert!(matches!(failure.cause(), Error::Timeout(cause)
                                 if cause.phase() == phase && cause.elapsed() == elapsed));
-                            let next = app
-                                .app
-                                .drive(handle.get("/reuse"))
-                                .expect("drive replacement")
-                                .expect("replacement response");
-                            assert_eq!(next.contiguous(), Some(b"ok".as_slice()));
+                                let next = app
+                                    .app
+                                    .drive(handle.get("/reuse"))
+                                    .expect("drive replacement")
+                                    .expect("replacement response");
+                                assert_eq!(next.contiguous(), Some(b"ok".as_slice()));
+                            })
                         },
                         &mut Shutdown,
-                        |cause| panic!("{cause:?}"),
                     )
-                    .expect("client shutdown");
+                    .unwrap_or_else(|cause| panic!("{}: {:?}", "client shutdown", cause.cause()));
                 server
                     .finish()
                     .expect("peer thread")
@@ -366,9 +374,8 @@ fn manual_completion_checks() {
                     .timeout(total);
                 origins::Plan::new(config, 1, 1, 1)
                     .expect("client plan")
-                    .enter_at(
-                        offset,
-                        |mut app| {
+                    .enter_at(offset,
+|app| Ok::<_, Infallible>({
                             let handle = app.handle;
                             let start = app.start;
                             let failure = app.app.drive_on(start, handle.get("/decode"))
@@ -397,11 +404,9 @@ fn manual_completion_checks() {
                             let response = app.app.drive_on(fresh, handle.get("/reuse"))
                                 .expect("drive reuse").expect("reused response");
                             assert_eq!(response.contiguous(), Some(b"decoded".as_slice()));
-                        },
-                        &mut Shutdown,
-                        |cause| panic!("{cause:?}"),
-                    )
-                    .expect("client shutdown");
+                        }),
+&mut Shutdown,
+).unwrap_or_else(|cause| panic!("{}: {:?}", "client shutdown", cause.cause()));
                 server.stop().expect("peer thread").expect("stop peer");
             },
         ).expect("spawn peer");

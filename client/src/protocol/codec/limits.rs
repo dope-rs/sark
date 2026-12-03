@@ -27,7 +27,7 @@ impl Limits {
         self.body_bytes
     }
 
-    pub(super) const fn head(self) -> head::Limit {
+    pub(crate) const fn head(self) -> head::Limit {
         head::Limit::RESPONSE.with_bytes(self.head_bytes)
     }
 }

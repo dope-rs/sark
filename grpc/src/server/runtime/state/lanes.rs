@@ -1,11 +1,12 @@
-use crate::server::config::Call;
+use crate::server::{config::Call, runtime::state::Connection};
 use o3::depot::index::{self, set};
+use sark_h2::conn::event;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(in crate::server) enum Kind {
-    #[default]
     Protocol,
+    #[default]
     Semantic,
     Output,
 }
@@ -29,6 +30,28 @@ pub(in crate::server) struct Schedule {
 }
 
 impl Schedule {
+    pub(in crate::server) fn next<E: event::Evidence>(
+        &mut self,
+        readyset: &set::State<Call, usize, 3>,
+        native: &Connection<'_, E>,
+    ) -> Option<Kind> {
+        let mut plane = self.plane;
+        for _ in 0..3 {
+            let next = plane.next();
+            let ready = match plane {
+                Kind::Protocol => native.has_event(),
+                Kind::Semantic => !readyset.get::<0>().is_empty(),
+                Kind::Output => !readyset.get::<1>().is_empty() || self.blocked(readyset).is_some(),
+            };
+            if ready {
+                self.plane = next;
+                return Some(plane);
+            }
+            plane = next;
+        }
+        None
+    }
+
     pub(in crate::server) fn released(&mut self, capacity: usize) {
         self.retries = capacity;
         self.retry_next = true;

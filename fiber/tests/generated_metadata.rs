@@ -14,7 +14,7 @@ const FULL_HEAD_PREFIX: &[u8] =
     b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nContent-Length: 2\r\nServer: sark\r\nDate: ";
 
 #[test]
-fn declared_pipeline_resumes_at_the_first_incomplete_request() {
+fn resumes_partial_pipeline() {
     use std::{
         io::{Read, Write},
         time::Duration,
@@ -167,6 +167,7 @@ fn skip_shapes_headers() {
         },
         payload::{compress::inflate, response::Method},
     };
+    use std::{iter, time::Duration};
 
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
@@ -200,7 +201,7 @@ Ok::<(), Infallible>(())
 
         let pipeline = b"GET /full HTTP/1.1\r\nHost: x\r\n\r\n\
             GET /full HTTP/1.1\r\nHost: x\r\nAccept-Encoding: identity;q=0, gzip\r\nConnection: close\r\n\r\n";
-        let wire = request_to_eof(bind, pipeline, std::time::Duration::from_secs(2))
+        let wire = request_to_eof(bind, pipeline, Duration::from_secs(2))
             .expect("both responses and EOF");
         let (full, gzip) = wire.split_at(117);
         let date = full
@@ -223,7 +224,7 @@ Ok::<(), Infallible>(())
         let mut spare = decoded.spare();
         spare.fill(0);
         inflate::Gzip::default()
-            .decode(std::iter::once(body), spare)
+            .decode(iter::once(body), spare)
             .expect("valid gzip body");
         assert_eq!(decoded.as_ref(), b"ok");
 

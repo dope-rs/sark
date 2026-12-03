@@ -1,16 +1,17 @@
+use std::convert::Infallible;
 use std::{
     os::fd::AsFd as _,
     time::{Duration, Instant},
 };
 
 use common::client::{
+    Shutdown,
     pool::{
         SATURATION_INFLIGHT, SATURATION_LAST_RESPONSE, SATURATION_MAX_CONNECTIONS, SATURATION_PATH,
         SATURATION_WAVES,
     },
-    Shutdown,
     runtime::{
-        peer::{self, Conn, Error},
+        peer::{self, Conn},
         pools,
     },
 };
@@ -22,7 +23,7 @@ use dope_test::{
     fibers,
     harness::{
         GUARD,
-        peer::{AcceptScript, Error as PeerError},
+        peer::{AcceptScript, Error},
     },
 };
 use sark_client::{Ready, config::Config};
@@ -33,7 +34,7 @@ pub mod common;
 fn saturates_each_lane() {
     for lanes in 1..=SATURATION_MAX_CONNECTIONS {
         AcceptScript::with(
-            move |acceptor| -> Result<(), Error> {
+            move |acceptor| -> Result<(), peer::Error> {
                 let mut streams = Vec::with_capacity(lanes);
                 for _ in 0..lanes {
                     streams.push(acceptor.accept()?);
@@ -66,7 +67,7 @@ fn saturates_each_lane() {
                 let owner = loop {
                     let left = GUARD.saturating_sub(started.elapsed());
                     if left.is_zero() {
-                        return Err(PeerError::TimedOut.into());
+                        return Err(Error::TimedOut.into());
                     }
                     let millis = (left.as_millis()
                         + u128::from(!left.subsec_nanos().is_multiple_of(1_000_000)))
@@ -74,7 +75,7 @@ fn saturates_each_lane() {
                     match Backend::wait::<_, Errno>(&mut entries, millis) {
                         Ok(events) => {
                             if events.count() == 0 {
-                                return Err(PeerError::TimedOut.into());
+                                return Err(Error::TimedOut.into());
                             }
                             assert_eq!(events.count(), 1, "one released lane admits the tail");
                             break events
@@ -84,12 +85,12 @@ fn saturates_each_lane() {
                                 .expect("ready tail lane");
                         }
                         Err(error) if error.is_intr() => {}
-                        Err(error) => return Err(PeerError::Syscall(error).into()),
+                        Err(error) => return Err(Error::Syscall(error).into()),
                     }
                 };
                 let conn = &mut conns[owner];
                 conn.try_request()?
-                    .ok_or(Error::UnexpectedEof)?
+                    .ok_or(peer::Error::UnexpectedEof)?
                     .try_line()?;
                 conn.write_all(SATURATION_LAST_RESPONSE)?;
                 for conn in &mut conns {
@@ -114,69 +115,75 @@ fn saturates_each_lane() {
                 .enter(
                     (),
                     |mut app| {
-                        let client = app.handle;
-                        app.wait().expect("saturation client readiness");
-                        let started = Instant::now();
-                        while client.connections() != lanes {
-                            assert!(
-                                started.elapsed() < GUARD,
-                                "all client lanes must become active"
-                            );
-                            app.app
-                                .drive(fibers::Yield::new())
-                                .expect("lane readiness driver");
-                        }
-
-                        let batch = lanes * SATURATION_INFLIGHT;
-                        for _ in 0..SATURATION_WAVES {
-                            let streams = app
-                                .app
-                                .drive(fibers::TEST.poll_once(
-                                    dope_fiber::fiber!('_ => async move {
-                                        let mut streams = Vec::with_capacity(batch);
-                                        for _ in 0..batch {
-                                            streams.push(
-                                                client.stream_get(SATURATION_PATH)
-                                                    .await
-                                                    .expect("saturation response stream"),
-                                            );
-                                        }
-                                        let overflow = fibers::TEST
-                                            .poll_once(client.stream_get(SATURATION_PATH))
-                                            .await;
-                                        assert!(
-                                            overflow.is_none(),
-                                            "saturated response lane must keep overflow pending"
-                                        );
-                                        // Distinguish capacity waiting from exhausted poll work.
-                                        dope::core::executor::task::Ready::new(streams).await
-                                    }),
-                                ))
-                                .expect("saturation admission driver")
-                                .expect("batch and overflow must complete before driving I/O");
-                            for mut stream in streams {
-                                assert_eq!(
-                                    app.drain(&mut stream).expect("saturation response"),
-                                    (0, Some(200), 2)
+                        Ok::<_, Infallible>({
+                            let client = app.handle;
+                            app.wait().expect("saturation client readiness");
+                            let started = Instant::now();
+                            while client.connections() != lanes {
+                                assert!(
+                                    started.elapsed() < GUARD,
+                                    "all client lanes must become active"
                                 );
+                                app.app
+                                    .drive(fibers::Yield::new())
+                                    .expect("lane readiness driver");
                             }
-                        }
 
-                        let mut tail = app
-                            .app
-                            .drive(fibers::TEST.poll_once(client.stream_get(SATURATION_PATH)))
-                            .expect("tail admission driver")
-                            .expect("released response lane must admit immediately")
-                            .expect("tail response stream");
-                        assert_eq!(
-                            app.drain(&mut tail).expect("saturation tail response"),
-                            (0, Some(200), 2)
-                        );
+                            let batch = lanes * SATURATION_INFLIGHT;
+                            for _ in 0..SATURATION_WAVES {
+                                let streams = app
+                                    .app
+                                    .drive(fibers::TEST.poll_once(
+                                        dope_fiber::fiber!('_ => async move {
+                                            let mut streams = Vec::with_capacity(batch);
+                                            for _ in 0..batch {
+                                                streams.push(
+                                                    client.stream_get(SATURATION_PATH)
+                                                        .await
+                                                        .expect("saturation response stream"),
+                                                );
+                                            }
+                                            let overflow = fibers::TEST
+                                                .poll_once(client.stream_get(SATURATION_PATH))
+                                                .await;
+                                            assert!(
+                                                overflow.is_none(),
+                                                "saturated response lane must keep overflow pending"
+                                            );
+                                            dope::core::executor::task::Ready::new(streams).await
+                                        }),
+                                    ))
+                                    .expect("saturation admission driver")
+                                    .expect("batch and overflow must complete before driving I/O");
+                                for mut stream in streams {
+                                    assert_eq!(
+                                        app.drain(&mut stream).expect("saturation response"),
+                                        (0, Some(200), 2)
+                                    );
+                                }
+                            }
+
+                            let mut tail = app
+                                .app
+                                .drive(fibers::TEST.poll_once(client.stream_get(SATURATION_PATH)))
+                                .expect("tail admission driver")
+                                .expect("released response lane must admit immediately")
+                                .expect("tail response stream");
+                            assert_eq!(
+                                app.drain(&mut tail).expect("saturation tail response"),
+                                (0, Some(200), 2)
+                            );
+                        })
                     },
                     &mut Shutdown,
-                    |cause| panic!("{cause:?}"),
                 )
-                .expect("fixed saturation client topology must install, drive, and shut down");
+                .unwrap_or_else(|cause| {
+                    panic!(
+                        "{}: {:?}",
+                        "fixed saturation client topology must install, drive, and shut down",
+                        cause.cause()
+                    )
+                });
 
                 server
                     .finish()

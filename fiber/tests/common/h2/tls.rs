@@ -54,6 +54,7 @@ use sark_h2::{
     frame::numbers::ErrorCode,
     server::{
         app::{self, Fault},
+        runtime,
         task::{
             self,
             timers::{Controller, Policy},
@@ -139,7 +140,9 @@ impl<'d> app::Response<Id<'d, KeyTag<2>>> for WireFaults<'_> {
     }
 }
 
-impl<'d> Fault<'d, Tls<roles::Server>, Infallible, KeyTag<2>, task::Build> for WireFaults<'_> {
+impl<'d> Fault<'d, Tls<roles::Server>, Infallible, KeyTag<2>, runtime::Build<task::Build>>
+    for WireFaults<'_>
+{
     fn open<'w>(&mut self, cause: open::Error<'w, Tls<roles::Server>>)
     where
         'd: 'w,
@@ -174,7 +177,7 @@ impl<'d> Fault<'d, Tls<roles::Server>, Infallible, KeyTag<2>, task::Build> for W
             .set(self.terminals.get().map(|count| count + 1));
     }
 
-    fn construction(&mut self, _: task::Build) {
+    fn construction(&mut self, _: runtime::Build<task::Build>) {
         self.terminals.set(
             self.terminals
                 .get()
@@ -243,8 +246,14 @@ impl<'d> app::Response<Id<'d, KeyTag<2>>> for MixedFaults<'_> {
     }
 }
 
-impl<'d> Fault<'d, Tls<roles::Server>, run::Failure, KeyTag<2>, task::Build<state::Error>>
-    for MixedFaults<'_>
+impl<'d>
+    Fault<
+        'd,
+        Tls<roles::Server>,
+        run::Failure,
+        KeyTag<2>,
+        runtime::Build<task::Build<state::Error>>,
+    > for MixedFaults<'_>
 {
     fn open<'w>(&mut self, cause: open::Error<'w, Tls<roles::Server>>)
     where
@@ -264,11 +273,11 @@ impl<'d> Fault<'d, Tls<roles::Server>, run::Failure, KeyTag<2>, task::Build<stat
             .set(previous.and(Err(format!("mixed wire: {:?}", cause.into_parts().0))));
     }
 
-    fn construction(&mut self, cause: task::Build<state::Error>) {
+    fn construction(&mut self, cause: runtime::Build<task::Build<state::Error>>) {
         assert!(
             matches!(
                 cause,
-                task::Build::Deadlines(
+                runtime::Build::Deadlines(
                     heap::Error::Allocation { capacity, error: alloc::Exhausted, .. }
                 ) if capacity.raw() == 2
             ),
@@ -348,6 +357,7 @@ pub(crate) fn half_close(_: Connect, state: &State) -> DuplexEcho {
 }
 
 sark_fiber::define_route! {
+    #[grpc]
     pub(crate) Shared: State => {
         GET "/shared" => request(header) async(capacity = 1, body = discarded) shared,
         CONNECT "*" => half_close,

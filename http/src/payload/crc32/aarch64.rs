@@ -1,21 +1,20 @@
 use std::arch::aarch64;
 
-use crate::payload::crc32;
 use dope_core::Backend;
 
 /// Constructed only after the CPU admits IEEE CRC instructions.
 #[derive(Clone, Debug)]
-pub(super) struct Aarch64(());
+pub(super) struct Enabled(());
 
-impl crc32::Backend for Aarch64 {
-    fn admit() -> Option<Self> {
+impl Enabled {
+    pub(super) fn admit() -> Option<Self> {
         match Backend::try_crc32() {
             Ok(true) => Some(Self(())),
             Ok(false) | Err(_) => None,
         }
     }
 
-    fn update(&self, value: u32, bytes: &[u8]) -> u32 {
+    pub(super) fn update(&self, value: u32, bytes: &[u8]) -> u32 {
         // SAFETY: this retained admission was created after detecting CRC support.
         unsafe { update(value, bytes) }
     }

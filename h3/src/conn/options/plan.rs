@@ -1,7 +1,7 @@
 //! Validated allocation and execution plans.
 use std::marker;
 
-use dope::core::random;
+use dope::core::driver::Seed;
 use dope_quic::wire::{stream::Id, varint};
 use o3::{
     buffer::{pool, segments},
@@ -330,7 +330,7 @@ impl Config {
         A: rules::Push,
         H: sark_http::field::metadata::block::Initial,
     {
-        let seed = random::Seed::acquire().map_err(options::Error::Entropy)?;
+        let seed = Seed::acquire().map_err(options::Error::Entropy)?;
         self.build_seeded(hash::Seed::new(&seed))
     }
 

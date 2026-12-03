@@ -1,7 +1,7 @@
 use core::array;
 use std::{cell::Cell, fmt, rc::Rc, task::Poll};
 
-use dope::core::executor::task::{self, PollFn};
+use dope::core::executor::task::PollFn;
 
 use dope_test::{fibers::Yield, harness::observe::VecCellExt as _};
 use o3::buffer::{

@@ -428,19 +428,19 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
         self: Pin<&'scope mut Self>,
         _: scope::Access<'scope, 'd, DIALER, B>,
         handle: id::Handle<id::Driver<'d>, DIALER>,
-    ) -> Option<Self::Connection> {
+    ) -> Result<Self::Connection, handler::Rejected> {
         let this = self.get_mut();
         let protocol = match this.proof.read() {
             Ok(proof) => proof.network.protocol.clone(),
             Err(error) => {
                 this.proof.fail(error);
-                return None;
+                return Err(handler::Rejected);
             }
         };
         let h3 = plan::Config::new(protocol)
             .and_then(|protocol| Session::from_seed(protocol, this.seed.clone()));
         match h3 {
-            Ok(h3) => Some(Link {
+            Ok(h3) => Ok(Link {
                 h3,
                 handle,
                 sent: false,
@@ -448,7 +448,7 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
             }),
             Err(error) => {
                 this.proof.fail(Failure::Session(error));
-                None
+                Err(handler::Rejected)
             }
         }
     }

@@ -20,11 +20,9 @@ pub(super) fn task(
     context: &handle::Context<'_, '_, '_>,
     parser: &head::Head,
     h2: &Path,
-    sig: &TokenStream,
-    request: &TokenStream,
-    bounds: &TokenStream,
     queued: &TokenStream,
-) -> syn::Result<TokenStream> {
+    ctor: &TokenStream,
+) -> syn::Result<(TokenStream, TokenStream)> {
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
     let http = &paths.http;
@@ -41,43 +39,27 @@ pub(super) fn task(
     ] = names.idents([
         "__ID", "__Origin", "__Fields", "__Mode", "__Report", "__DATA", "__LANE", "__PREFIX",
     ]);
-    let [
-        input,
-        ledger,
-        conn,
-        data,
-        boundary,
-        owner,
-        parent,
-        registry,
-        index,
-        limits,
-        mode,
-        report,
-    ] = names.locals([
+    let [input, ledger, conn, data, boundary, registry, index, limits] = names.locals([
         "__input",
         "__ledger",
         "__connection",
         "__data",
         "__boundary",
-        "__owner",
-        "__parent",
         "__registry",
         "__index",
         "__limits",
-        "__mode",
-        "__report",
     ]);
-    let [head, requests, key, work] = names.locals(["__head", "__book", "__key", "__work"]);
+    let [head, requests, key] = names.locals(["__head", "__book", "__key"]);
+    let turn = names.local("__turn");
     let data_b = task_events(paths, context, h2)?;
-    let build_b = task_poll(paths, context, h2)?;
+    let build_b = task_poll(paths, context)?;
     let guard_b = task_guard(paths, context, h2)?;
-    let output_b = task_response(paths, context, h2, queued)?;
+    let output_b = task_response(paths, context, h2, queued, ctor)?;
     let control = names.local("__guard_control");
-    let turn = names.local("__guard_turn");
+    let selected = names.local("__guard_turn");
     let reset = quote! {
-        #h2::server::task::raw::Requests::<'d,Self,9>::released::<#identity,_,_>(
-            self.as_mut(),#conn,#registry,#index,#owner,#key,#control,#mode,
+        #h2::server::task::raw::Worker::released(
+            self.as_mut(),#conn,#registry,#index,#turn.owner,#key,#control,#turn.mode,
         );
     };
     let guard_b = if context
@@ -88,9 +70,9 @@ pub(super) fn task(
     {
         quote! {
             let #key=#input.key();
-            let (#control,#turn)={#guard_b};
+            let (#control,#selected)={#guard_b};
             if let ::core::ops::ControlFlow::Break(#control)=#control { #reset }
-            #turn
+            #selected
         }
     } else {
         guard_b
@@ -104,35 +86,33 @@ pub(super) fn task(
         };
         let body=task_begin(paths,context,parser,h2,!prefixed)?;
         Ok(quote! {
-            fn #name<#mode_t,#report_t,#param>(
-                mut self: ::core::pin::Pin<&mut Self>,
-                #head:#http::field::metadata::section::state::RetainedHead<
-                    <#policy as #http::field::metadata::section::Policy>::Block,
-                    #http::field::metadata::section::state::Selected<#policy>,
-                >,
-                #requests:&mut #h2::server::task::raw::Requests<'d,Self,9>,
-                #conn:&mut #h2::conn::machine::Connection<
-                    'd,#h2::ServerRole,#policy,#core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
-                >,
-                #key:#h2::stream::Key,
-                #boundary:#core::manifold::stream::Boundary,
-                #owner:#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,
-                #parent:#fiber::dope::core::driver::schedule::ready::Target<'d>,
-                #registry:&mut #h2::server::task::registry::Table,
-                #index:&mut #core::o3::depot::map::direct::Table<#h2::stream::Key, Self::Task>,
-                #work:#fiber::dope::core::driver::schedule::app::Work<'_,'d>,
-                #limits:#h2::server::Config,#mode:&mut #mode_t,#report:&mut #report_t,
-            )->Result<::core::ops::ControlFlow<#h2::frame::numbers::ErrorCode>,#h2::conn::Error>
-            where
-                #mode_t: #core::life::Mode<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>, #h2::stream::Key, Observer: #h2::server::task::timers::Transitions>,
-                #report_t:#h2::server::app::Response<#core::life::exchange::Id<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,#h2::stream::Key>>,
-            { #body }
+        fn #name<#mode_t,#report_t,#param>(
+            mut self: ::core::pin::Pin<&mut Self>,
+            #head:#http::field::metadata::section::state::RetainedHead<
+                <#policy as #http::field::metadata::section::Policy>::Block,
+                #http::field::metadata::section::state::Selected<#policy>,
+            >,
+            #requests:&mut #h2::server::task::raw::Requests<Self::Incoming,9>,
+            #conn:&mut #h2::conn::machine::Connection<
+                'd,#h2::ServerRole,#policy,#core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+            >,
+            #key:#h2::stream::Key,
+            #boundary:#core::manifold::stream::Boundary,
+            #registry:&mut Self::Registry,
+            #index:&mut Self::Index,
+            #limits:&#h2::server::Config,
+            #turn:&mut #h2::server::task::raw::Turn<'_, '_, 'd,
+                #fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,#mode_t,#report_t>,
+        )->Result<::core::ops::ControlFlow<#h2::frame::numbers::ErrorCode>,#h2::conn::Error>
+        where
+            #mode_t: #core::life::Mode<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>, #h2::stream::Key, Observer: #h2::server::task::timers::Transitions>,
+            #report_t:#h2::server::app::Response<#core::life::exchange::Id<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,#h2::stream::Key>>,
+        { #body }
         })
     }).collect::<syn::Result<Vec<_>>>()?;
-    Ok(quote! {
-        impl #sig #h2::server::task::raw::Cases<'d,#identity> for #request
-        where #bounds {
-            #(#starts)*
+    Ok((
+        quote!(#(#starts)*),
+        quote! {
             fn data<#origin:#core::body::credit::Origin,#fields,#mode_t,#report_t,const #count:usize>(
                 mut self: ::core::pin::Pin<&mut Self>,
                 mut #input:#core::body::credit::raw::Loan<
@@ -146,11 +126,11 @@ pub(super) fn task(
                 >,
                 #data:[#h2::conn::event::raw::DataPayload<'d>;#count],
                 #boundary:#core::manifold::stream::Boundary,
-                #owner:#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,
-                #parent:#fiber::dope::core::driver::schedule::ready::Target<'d>,
-                #registry:&mut #h2::server::task::registry::Table,
-                #index:&mut #core::o3::depot::map::direct::Table<#h2::stream::Key, Self::Task>,
-                #limits:#h2::server::Config,#mode:&mut #mode_t,#report:&mut #report_t,
+                #registry:&mut Self::Registry,
+                #index:&mut Self::Index,
+                #limits:&#h2::server::Config,
+                #turn:&mut #h2::server::task::raw::Turn<'_, '_, 'd,
+                    #fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,#mode_t,#report_t>,
             )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
             where
                 #fields:#http::field::metadata::section::rules::Policy,
@@ -169,11 +149,11 @@ pub(super) fn task(
                 #conn:&mut #h2::conn::machine::Connection<
                     'd,#h2::ServerRole,#fields,#core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
                 >,
-                #owner:#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,
-                #parent:#fiber::dope::core::driver::schedule::ready::Target<'d>,
-                #registry:&mut #h2::server::task::registry::Table,
-                #index:&mut #core::o3::depot::map::direct::Table<#h2::stream::Key, Self::Task>,
-                #limits:#h2::server::Config,#mode:&mut #mode_t,#report:&mut #report_t,
+                #registry:&mut Self::Registry,
+                #index:&mut Self::Index,
+                #limits:&#h2::server::Config,
+                #turn:&mut #h2::server::task::raw::Turn<'_, '_, 'd,
+                    #fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,#mode_t,#report_t>,
             )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
             where
                 #fields:#http::field::metadata::section::rules::Policy,
@@ -184,113 +164,8 @@ pub(super) fn task(
                 else if #lane==8 { #guard_b }
                 else { #output_b }
             }
-        }
-    })
-}
-
-pub(in crate::app::serve::handle) fn sync(
-    paths: &Paths,
-    spec: &spec::Spec,
-    entries: &[serve::RouteSpec<'_, ()>],
-    parser: &head::Head,
-    h2: &Path,
-    state: &TokenStream,
-) -> syn::Result<TokenStream> {
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let http = &paths.http;
-    let fiber = &paths.fiber;
-    let [origin, evidence, owner_t, report_t, count] =
-        names.idents(["__Origin", "__Evidence", "__Owner", "__Report", "__DATA"]);
-    let [
-        head,
-        requests,
-        conn,
-        key,
-        boundary,
-        owner,
-        work,
-        limits,
-        report,
-        input,
-        ledger,
-        data,
-    ] = names.locals([
-        "__head",
-        "__book",
-        "__connection",
-        "__key",
-        "__boundary",
-        "__owner",
-        "__work",
-        "__limits",
-        "__report",
-        "__input",
-        "__ledger",
-        "__data",
-    ]);
-    let begin = sync_begin(paths, spec, entries, parser, h2, state)?;
-    let sync_b = sync_events(paths, spec, entries, h2)?;
-    let output = sync_respond(paths, spec, entries, h2, state)?;
-    Ok(quote! {
-        fn begin<#evidence,#owner_t:Copy,#report_t>(
-            &self,
-            #head:#http::field::metadata::section::state::RetainedHead<
-                <Self::Plan as #http::field::metadata::section::Policy>::Block,
-                #http::field::metadata::section::state::Selected<Self::Plan>,
-            >,
-            #requests:&mut #h2::server::task::raw::Requests<'d,Self,7>,
-            #conn:&mut #h2::conn::machine::Connection<
-                'd,#h2::ServerRole,Self::Plan,
-                #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
-                #http::field::metadata::section::rules::RejectPush,#evidence,
-            >,
-            #key:#h2::stream::Key,#boundary:#core::manifold::stream::Boundary,
-            #owner:#owner_t,#work:#fiber::dope::core::driver::schedule::app::Work<'_,'d>,
-            #limits:#h2::server::Config,#report:&mut #report_t,
-        )->Result<::core::ops::ControlFlow<#h2::frame::numbers::ErrorCode>,#h2::conn::Error>
-        where #evidence:#h2::conn::event::Evidence,
-            #report_t:#h2::server::app::Diagnostic<::core::convert::Infallible,#owner_t>,
-        { #begin }
-
-        fn data<#origin:#core::body::credit::Origin,#evidence,const #count:usize>(
-            &self,
-            mut #input:#core::body::credit::raw::Loan<
-                #core::o3::mem::slot::Occupied<'_,#core::manifold::schedule::Entry<
-                    '_,#h2::stream::Key,Self::Incoming,7,
-                >>,#origin,
-            >,
-            #ledger:&mut #core::body::credit::raw::Ledger<'_,#origin>,
-            #conn:&mut #h2::conn::machine::Connection<
-                'd,#h2::ServerRole,Self::Plan,
-                #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
-                #http::field::metadata::section::rules::RejectPush,#evidence,
-            >,
-            #data:[#h2::conn::event::raw::DataPayload<'d>;#count],
-            #boundary:#core::manifold::stream::Boundary,#limits:#h2::server::Config,
-        )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
-        where #evidence:#h2::conn::event::Evidence,
-        { #sync_b }
-
-        unsafe fn select<#origin:#core::body::credit::Origin,#evidence,#owner_t:Copy,#report_t>(
-            &self,
-            mut #input:#core::body::credit::raw::Loan<
-                #core::o3::mem::slot::Occupied<'_,#core::manifold::schedule::Entry<
-                    '_,#h2::stream::Key,Self::Incoming,7,
-                >>,#origin,
-            >,
-            #ledger:&mut #core::body::credit::raw::Ledger<'_,#origin>,
-            #conn:&mut #h2::conn::machine::Connection<
-                'd,#h2::ServerRole,Self::Plan,
-                #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
-                #http::field::metadata::section::rules::RejectPush,#evidence,
-            >,
-            #owner:#owner_t,#limits:#h2::server::Config,#report:&mut #report_t,
-        )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
-        where #evidence:#h2::conn::event::Evidence,
-            #report_t:#h2::server::app::Diagnostic<::core::convert::Infallible,#owner_t>,
-        { #output }
-    })
+        },
+    ))
 }
 
 fn find_case<'a>(input: &'a syn::ItemEnum, name: &Ident) -> syn::Result<&'a syn::Variant> {
@@ -643,9 +518,9 @@ fn incoming_definition(
     let preds = &generics.predicates;
     Ok(quote! {
         #def
-        #reset
-        unsafe impl #decl #h2::server::task::raw::OutputLayout<'d> for #ty
+        unsafe impl #decl #h2::server::task::raw::Incoming<'d> for #ty
         where #(#preds,)* {
+            #reset
             type HeadTag = #phase_t;
             type BodyTag = #phase_t;
             type BodyState = #state_b;
@@ -675,10 +550,6 @@ fn reset_definition(
     let http = &paths.http;
     let name = &input.ident;
     let phase = format_ident!("{}Phase", name);
-    let all = Generics::new(input.generics.clone());
-    let decl = all.declaration();
-    let call_a = all.application();
-    let preds = &all.predicates;
     let [
         input_v,
         ledger_v,
@@ -779,24 +650,21 @@ fn reset_definition(
         arms.push(quote!(#phase::#case => { #op },));
     }
     Ok(quote! {
-        impl #decl #h2::server::task::raw::Inputs<'d> for #name #call_a
-        where #(#preds,)* {
-            fn reset<#owner_t: Copy, #fields, #evidence, #origin, #mode_t, const #local: bool, const #closed: bool>(
-                mut #input_v: #core::body::credit::raw::Loan<#core::o3::mem::slot::Occupied<'_, Self>, #origin>,
-                 #ledger_v: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-                 #conn_v: &mut #h2::conn::machine::Connection<'d,#h2::ServerRole,#fields,
-                    #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,#http::field::metadata::section::rules::RejectPush,#evidence>,
-                 #owner_v: #owner_t, #key_v: #h2::stream::Key,  #mode_v: &mut #mode_t, #code_v: #h2::frame::numbers::ErrorCode,
-            ) -> Result<(), #h2::server::payload::Error>
-            where #fields: #http::field::metadata::section::rules::Policy,
-                #evidence: #h2::conn::event::Evidence, #origin: #core::body::credit::Origin,
-                #mode_t: #core::life::Mode<#owner_t,#h2::stream::Key>,
-            {
-                let #ptr_v = #input_v.as_mut_ptr();
-                match unsafe { ::core::ptr::addr_of!((*#ptr_v.as_ptr()).tag).read() } { #(#arms)* }
-                #retire
-                Ok(())
-            }
+        fn reset<#owner_t: Copy, #fields, #evidence, #origin, #mode_t, const #local: bool, const #closed: bool>(
+            mut #input_v: #core::body::credit::raw::Loan<#core::o3::mem::slot::Occupied<'_, Self>, #origin>,
+             #ledger_v: &mut #core::body::credit::raw::Ledger<'_, #origin>,
+             #conn_v: &mut #h2::conn::machine::Connection<'d,#h2::ServerRole,#fields,
+                #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,#http::field::metadata::section::rules::RejectPush,#evidence>,
+             #owner_v: #owner_t, #key_v: #h2::stream::Key,  #mode_v: &mut #mode_t, #code_v: #h2::frame::numbers::ErrorCode,
+        ) -> Result<(), #h2::server::payload::Error>
+        where #fields: #http::field::metadata::section::rules::Policy,
+            #evidence: #h2::conn::event::Evidence, #origin: #core::body::credit::Origin,
+            #mode_t: #core::life::Mode<#owner_t,#h2::stream::Key>,
+        {
+            let #ptr_v = #input_v.as_mut_ptr();
+            match unsafe { ::core::ptr::addr_of!((*#ptr_v.as_ptr()).tag).read() } { #(#arms)* }
+            #retire
+            Ok(())
         }
     })
 }
@@ -946,75 +814,10 @@ pub(in crate::app::serve::handle) fn incoming(
     Ok((quote!(#def #views), ty))
 }
 
-fn sync_input(
-    paths: &Paths,
-    spec: &spec::Spec,
-    entries: &[serve::RouteSpec<'_, ()>],
-) -> syn::Result<(syn::ItemEnum, TokenStream)> {
-    let h2 = &paths.h2;
-    let http = &paths.http;
-    let scope = spec.driver_scope(entries.iter().map(|item| item.entry));
-    let lives = &scope.lifetimes;
-    let params = &scope.parameters;
-    let args = &scope.arguments;
-    let sig = if entries.is_empty() {
-        quote!('d,)
-    } else {
-        quote!(#(#lives,)* #(#params,)*)
-    };
-    let call_a = if entries.is_empty() {
-        quote!('d,)
-    } else {
-        quote!(#(#lives,)* #(#args,)*)
-    };
-    let bounds = spec.scope_bounds(paths, &scope, entries.iter().map(|item| item.entry));
-    let name = format_ident!("{}H2SyncIncoming", spec.name);
-    let vis = &spec.vis;
-    let mut input: syn::ItemEnum = syn::parse2(quote!(#vis enum #name<#sig> where #bounds {}))?;
-    for item in entries {
-        let schema = syn::parse2(item.entry.schema(
-            paths,
-            spec.state.ty(),
-            &spec.state_generics.lifetime("env"),
-        ))?;
-        input.variants.extend(request_cases(
-            paths,
-            &item.prepared,
-            &schema,
-            spec::Kind::Sync,
-            !item.entry.guards.is_empty(),
-            None,
-            None,
-        )?);
-    }
-    input.variants.push(syn::parse2(
-        quote!(Status { code: #http::payload::response::status::Code }),
-    )?);
-    input.variants.push(syn::parse2(
-        quote!(Head { head: #h2::server::response::Head<'d> }),
-    )?);
-    input.variants.push(syn::parse2(
-        quote!(Body { pending: #h2::server::response::raw::Pending<'d>, state: () }),
-    )?);
-    let ty = quote!(#name<#call_a>);
-    Ok((input, ty))
-}
-
-pub(in crate::app::serve::handle) fn sync_incoming(
-    paths: &Paths,
-    spec: &spec::Spec,
-    entries: &[serve::RouteSpec<'_, ()>],
-) -> syn::Result<(TokenStream, TokenStream)> {
-    let (input, ty) = sync_input(paths, spec, entries)?;
-    Ok((incoming_definition(paths, spec, &input, &ty, false)?, ty))
-}
-
 fn response_storage<'spec>(
     context: &handle::Context<'_, '_, '_>,
     item: &serve::RouteSpec<'spec, serve::Mode<'spec>>,
     h2: &Path,
-    owner: &syn::Ident,
-    parent: &syn::Ident,
     key: &syn::Ident,
     registry: &syn::Ident,
     index: &syn::Ident,
@@ -1023,30 +826,31 @@ fn response_storage<'spec>(
 ) -> TokenStream {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
+    let turn = names.local("__turn");
     let this = names.local("__response_source");
-    let [f_core, f_state, f_tasks, f_quotas] = ["core", "state", "tasks", "quotas"].map(local);
+    let [f_state, f_tasks, f_quotas] = ["state", "tasks", "quotas"].map(local);
     if let serve::Mode::Stream { task } = &item.mode {
         let task = serve::Task::new(item, task);
         if item.entry.method == Method::Head {
             return quote! {
-                let #app = *self.as_ref().project_ref().#f_core.project_ref().#f_state;
+                let #app = *self.as_ref().project_ref().#f_state;
                 let #storage = ();
             };
         }
         let case = flat::case(&flat::name(spec, true), &task.phase("Body"));
         let (_, quota) = flat::quota(context.exec.queued_quota(task), quote!(#this.#f_quotas));
         quote! {
-            let mut #this = self.as_mut().project().#f_core.project();
+            let mut #this = self.as_mut().project();
             let #app = *#this.#f_state;
             let #storage = #h2::server::task::raw::Streams {
                 scope: #this.#f_tasks.as_mut().scope(), table: #registry, index: #index,
                 quota: #quota,
-                connection: #owner, key: #key, parent: #parent.into(), tag: #case::Value,
+                connection: #turn.owner, key: #key, parent: #turn.wake.into(), tag: #case::Value,
             };
         }
     } else {
         quote! {
-            let #app = *self.as_ref().project_ref().#f_core.project_ref().#f_state;
+            let #app = *self.as_ref().project_ref().#f_state;
             let #storage = ();
         }
     }
@@ -1061,9 +865,10 @@ fn task_begin(
 ) -> syn::Result<TokenStream> {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
+    let turn = names.local("__turn");
     let state = spec.state.ty();
     let phase = format_ident!("{}H2IncomingPhase", spec.name);
-    let [head, length, boundary, book, conn, key, code, report, this] = names.locals([
+    let [head, length, boundary, book, conn, key, code, this] = names.locals([
         "__head",
         "__content_length",
         "__boundary",
@@ -1071,35 +876,18 @@ fn task_begin(
         "__connection",
         "__key",
         "__head_status",
-        "__report",
         "this",
     ]);
-    let [
-        tasks,
-        index,
-        mode_v,
-        limits,
-        owner,
-        parent,
-        work,
-        requests,
-        account,
-        app_v,
-        storage,
-    ] = names.locals([
+    let [tasks, index, limits, requests, account, app_v, storage] = names.locals([
         "__registry",
         "__index",
-        "__mode",
         "__limits",
-        "__owner",
-        "__parent",
-        "__work",
         "__requests",
         "__account",
         "__app",
         "__storage",
     ]);
-    let [f_core, f_state] = ["core", "state"].map(local);
+    let f_state = local("state");
     let identity = names.ident("__ID");
     let mut leaves = Vec::new();
     for item in &context.plan.entries {
@@ -1114,9 +902,8 @@ fn task_begin(
             serve::Mode::Sync | serve::Mode::Stream { .. } => {
                 let open = format_ident!("{}Open", item.prepared);
                 let ready = format_ident!("{}Ready", item.prepared);
-                let src_slot = response_storage(
-                    context, item, h2, &owner, &parent, &key, &tasks, &index, &app_v, &storage,
-                );
+                let src_slot =
+                    response_storage(context, item, h2, &key, &tasks, &index, &app_v, &storage);
                 let (call, guard_t, guard_a) = match guard {
                     Some(guard) => (quote!(guarded), quote!(#guard,), quote!(&#method,)),
                     None => (quote!(start), TokenStream::new(), TokenStream::new()),
@@ -1124,13 +911,13 @@ fn task_begin(
                 let guard_k = (!item.entry.guards.is_empty()).then(|| quote!(#guarded,));
                 quote! {
                     #src_slot
-                    let (#requests, #account) = unsafe { #book.parts() };
-                    unsafe { <Self::Incoming as #h2::server::task::raw::Inputs<'d>>::#call::<#phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, #schema, _, #route, #guard_t #state, _, _, _, _, _, _, 9, true>(
+                    let (#requests, #account) = unsafe { #book.parts_mut() };
+                    unsafe { <Self::Incoming as #h2::server::task::raw::Incoming<'d>>::#call::<#phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, #schema, _, #route, #guard_t #state, _, _, _, _, _, _, 9, true>(
                         #requests, #account, #key, #head, #guard_a #length,
                         <#route>::MAX_BODY, #boundary,
                         [#phase::#open,#phase::#ready], #guard_k
-                        #work, #limits, #conn, #owner, #app_v, #storage,
-                        #mode_v, #report,
+                        #turn.work, #limits, #conn, #turn.owner, #app_v, #storage,
+                        #turn.mode, #turn.report,
                     ) }
                 }
             }
@@ -1158,8 +945,6 @@ fn task_begin(
                 let open = format_ident!("{}Open", item.prepared);
                 let finished = format_ident!("{}Build", item.prepared);
                 let status = format_ident!("Status");
-                let g_r_type = guard.as_ref().map(|_| quote!(_,));
-                let g_report = guard.as_ref().map(|_| quote!(#report,));
                 let (call, guard_t, guard_a, guard_k) = match guard {
                     Some(guard) => (
                         quote!(guarded),
@@ -1175,15 +960,14 @@ fn task_begin(
                     ),
                 };
                 quote! {
-                    let #this = self.as_mut().project().#f_core.project();
-                    let (#requests, #account) = unsafe { #book.parts() };
-                    unsafe { <Self as #h2::server::task::raw::Cases<'d, #identity>>::#call::<#schema, _, #guard_t #phase, _, #case, _, #state, _, _, _, #g_r_type #total, #index_v, #quota>(
+                    let #this = self.as_mut().project();
+                    let (#requests, #account) = unsafe { #book.parts_mut() };
+                    unsafe { #turn.#call::<Self::Incoming, #schema, _, #guard_t #phase, _, #case, _, #state, _, _, #total, #index_v, #quota>(
                         #requests, #account, #key, #head, #guard_a #length,
                         <#route>::MAX_BODY, #boundary, #this.#f_ids,
                         [#phase::#open, #phase::#finished, #phase::#status], #guard_k
-                        #conn, #owner, #parent, #tasks, #index, #this.#f_tasks,
-                        #quotas, #case::Value, &#this.#f_makers.#maker, #this.#f_state, #this.#f_timer,
-                        #mode_v, #g_report #limits,
+                        #conn, #tasks, #index, #this.#f_tasks,
+                        #quotas, #case::Value, &#this.#f_makers.#maker, #this.#f_state, #this.#f_timer, #limits,
                     ) }
                 }
             }
@@ -1192,19 +976,19 @@ fn task_begin(
                 let finished = format_ident!("{}Closed", item.prepared);
                 match guard {
                     Some(guard) => quote! {
-                        let #this = *self.as_ref().project_ref().#f_core.project_ref().#f_state;
-                        let (#requests, #account) = unsafe { #book.parts() };
-                        unsafe { <Self::Incoming as #h2::server::task::raw::Inputs<'d>>::guard_duplex::<#schema, #guard, #state, #phase, _, _, _, _>(
+                        let #this = *self.as_ref().project_ref().#f_state;
+                        let (#requests, #account) = unsafe { #book.parts_mut() };
+                        unsafe { <Self::Incoming as #h2::server::task::raw::Incoming<'d>>::guard_duplex::<#schema, #guard, #state, #phase, _, _, _, _>(
                             #requests, #account, #key, #head, &#method, #length, #boundary,
                             [#phase::#open, #phase::#finished], #guarded, #this, #conn,
-                            #owner, #limits, #mode_v, #report,
+                            #turn.owner, #limits, #turn.mode, #turn.report,
                         ) }
                     },
                     None => quote! {
-                        let (#requests, _) = unsafe { #book.parts() };
-                        unsafe { <Self::Incoming as #h2::server::task::raw::Inputs<'d>>::start_duplex::<_, #phase, _, _, _>(
+                        let (#requests, _) = unsafe { #book.parts_mut() };
+                        unsafe { #h2::server::response::raw::Duplex::<'d,#phase,_,#h2::conn::event::Buf<'d>>::start::<Self::Incoming,_,_,_>(
                             #requests, #key, #head, #length, #boundary,
-                            [#phase::#open, #phase::#finished], #conn, #owner, #limits, #mode_v,
+                            [#phase::#open, #phase::#finished], #conn, #turn.owner, #limits, #turn.mode,
                         ) }
                     },
                 }
@@ -1213,9 +997,9 @@ fn task_begin(
         leaves.push(execute);
     }
     let reject = quote! {
-        #book.reject_head::<#identity,_,_,_>(
-            self,#conn,#tasks,#index,#owner,#key,#boundary,
-            #code,#phase::Status,#limits,#mode_v,
+        #book.reject_head::<#identity,Self,_,_,_>(
+            self,#conn,#tasks,#index,#turn.owner,#key,#boundary,
+            #code,#phase::Status,#limits,#turn.mode,
         );
         ::core::result::Result::Ok(::core::ops::ControlFlow::Continue(()))
     };
@@ -1228,29 +1012,17 @@ fn task_begin(
     ))
 }
 
-fn task_poll(
-    paths: &Paths,
-    context: &handle::Context<'_, '_, '_>,
-    h2: &Path,
-) -> syn::Result<TokenStream> {
+fn task_poll(paths: &Paths, context: &handle::Context<'_, '_, '_>) -> syn::Result<TokenStream> {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
+    let turn = names.local("__turn");
     let core = &paths.core;
     let phase = format_ident!("{}H2IncomingPhase", spec.name);
     let build_t = format_ident!("{}H2IncomingBuild", spec.name);
     let (def, _) = task_input(paths, context)?;
-    let id_type = names.ident("__ID");
-    let [input, build, ledger, mode, this] =
-        names.locals(["__input", "__build", "__ledger", "__mode", "this"]);
-    let f_core = local("core");
+    let [input, build, ledger, this] = names.locals(["__input", "__build", "__ledger", "this"]);
     let [row, value] = names.locals(["__selected_row", "__selected_value"]);
-    let [conn, owner, parent, registry, index] = names.locals([
-        "__connection",
-        "__owner",
-        "__parent",
-        "__registry",
-        "__index",
-    ]);
+    let [conn, registry, index] = names.locals(["__connection", "__registry", "__index"]);
     let [f_tasks, f_quotas, f_makers, f_state, f_timer] =
         ["tasks", "quotas", "task_producers", "state", "timer"].map(local);
     let total = context
@@ -1290,19 +1062,17 @@ fn task_poll(
         arms.extend(quote!{
             #build_t::#open=>{
                 #open_i
-                let #this=self.as_mut().project().#f_core.project();
-                unsafe{<Self as #h2::server::task::raw::Cases<'d, #id_type>>::open::<_, #schema, #codec, #phase, _, _, _, true>(
-                    #row,#value,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#conn,#owner,#registry,#index,#this.#f_tasks,#quotas,#mode
-                )};
+                let #this=self.as_mut().project();
+                unsafe{#turn.open::<Self::Incoming, _, #schema, #codec, #phase, _, _, true>(
+                    #row,#value,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#conn,#registry,#index,#this.#f_tasks,#quotas)};
                 #core::manifold::schedule::ControlTurn::idle()
             }
             #build_t::#finished=>{
                 #done_i
-                let #this=self.as_mut().project().#f_core.project();
-                unsafe{<Self as #h2::server::task::raw::Cases<'d, #id_type>>::finished::<#schema, #codec, #phase, _, _, #case, _, _, _, _, _, #total, #quota_i, #quota_n, true>(
-                    #row,#value,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#conn,#owner,#parent,#registry,#index,
-                    #this.#f_tasks,#quotas,#case::Value,&#this.#f_makers.#maker,#this.#f_state,#this.#f_timer,#mode
-                )}
+                let #this=self.as_mut().project();
+                unsafe{#turn.finished::<Self::Incoming, #schema, #codec, #phase, _, _, #case, _, _, _, _, #total, #quota_i, #quota_n, true>(
+                    #row,#value,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#conn,#registry,#index,
+                    #this.#f_tasks,#quotas,#case::Value,&#this.#f_makers.#maker,#this.#f_state,#this.#f_timer)}
             }
         });
     }
@@ -1321,33 +1091,20 @@ fn task_events(
 ) -> syn::Result<TokenStream> {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
+    let turn = names.local("__turn");
     let core = &paths.core;
     let phase = format_ident!("{}H2IncomingPhase", spec.name);
     let duplex = context.plan.duplex.ty(paths, true);
     let (def, _) = task_input(paths, context)?;
-    let [input, pointer, ledger, mode, data, boundary] = names.locals([
-        "__input",
-        "__pointer",
-        "__ledger",
-        "__mode",
-        "__data",
-        "__boundary",
-    ]);
-    let [conn, owner, parent, registry, index, limits] = names.locals([
-        "__connection",
-        "__owner",
-        "__parent",
-        "__registry",
-        "__index",
-        "__limits",
-    ]);
+    let [input, pointer, ledger, data, boundary] =
+        names.locals(["__input", "__pointer", "__ledger", "__data", "__boundary"]);
+    let [conn, registry, index, limits] =
+        names.locals(["__connection", "__registry", "__index", "__limits"]);
     let [row, value] = names.locals(["__selected_row", "__selected_value"]);
     let [this] = names.locals(["this"]);
-    let f_core = local("core");
     let [f_tasks, f_quotas, f_makers, f_state, f_timer] =
         ["tasks", "quotas", "task_producers", "state", "timer"].map(local);
     let count = names.ident("__DATA");
-    let id = names.ident("__ID");
     let total = context
         .exec
         .queued()
@@ -1386,19 +1143,19 @@ fn task_events(
                 };
                 let call = if done {
                     quote! {
-                        <Self as #h2::server::task::raw::Cases<'d, #id>>::closed::<_, #schema, #codec, #phase, _, _, _, true, #count>(
-                            #row,#value,#data,#boundary,#ledger,#conn,#owner,#registry,#index,#this.#f_tasks,#quotas,#mode);
+                        #turn.closed::<Self::Incoming, _, #schema, #codec, #phase, _, _, true, #count>(
+                            #row,#value,#data,#boundary,#ledger,#conn,#registry,#index,#this.#f_tasks,#quotas);
                         #core::manifold::schedule::ControlTurn::idle()
                     }
                 } else {
                     quote! {
-                        <Self as #h2::server::task::raw::Cases<'d, #id>>::consume::<#schema, #codec, #phase, _, _, #case, _, _, _, _, _, #total, #quota_i, #quota, true, #count>(
-                            #row,#value.into_uninit(),#phase::#finished,#data,#boundary,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#conn,#owner,#parent,
+                        #turn.consume::<Self::Incoming, #schema, #codec, #phase, _, _, #case, _, _, _, _, #total, #quota_i, #quota, true, #count>(
+                            #row,#value.into_uninit(),#phase::#finished,#data,#boundary,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#conn,
                             #registry,#index,#this.#f_tasks,#quotas,#case::Value,&#this.#f_makers.#maker,
-                            #this.#f_state,#this.#f_timer,#mode,#limits)
+                            #this.#f_state,#this.#f_timer,#limits)
                     }
                 };
-                arms.extend(quote!(#phase::#variant=>{#selected let #this=self.as_mut().project().#f_core.project();unsafe{#call}}));
+                arms.extend(quote!(#phase::#variant=>{#selected let #this=self.as_mut().project();unsafe{#call}}));
             }
         } else {
             let finished = format_ident!(
@@ -1414,18 +1171,18 @@ fn task_events(
                 for (variant, done) in [(&open, false), (&finished, true)] {
                     let h = field_type(find_case(&def, variant)?, "head")?;
                     arms.extend(quote!(#phase::#variant=>{#take unsafe{
-                        <Self::Incoming as #h2::server::task::raw::Inputs<'d>>::pending::<#phase, #h, _, _, _, #count, #done>(
-                            #row,#phase::#finished,#data,#boundary,#conn,#owner,#mode);
+                        #h2::server::response::raw::Duplex::<'d,#phase,#h,#h2::conn::event::Buf<'d>>::receive::<Self::Incoming,_,_,_,#count,#done>(
+                            #row,#phase::#finished,#data,#boundary,#conn,#turn.owner,#turn.mode);
                     } #core::manifold::schedule::ControlTurn::idle()}));
                 }
             } else {
                 let h = field_type(find_case(&def, &open)?, "head")?;
                 let codec = quote!(<#schema as #core::route::Schema>::Body);
                 arms.extend(quote!{
-                    #phase::#open=>{unsafe{<Self::Incoming as #h2::server::task::raw::Inputs<'d>>::receive::<_, _, _, _, _, #codec, #h, #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, 9, true, #count, 1>(
-                        #conn,#owner,#limits,#input,#phase::#finished,[#phase::#finished],#data,#boundary,#ledger,#mode)};
+                    #phase::#open=>{unsafe{<Self::Incoming as #h2::server::task::raw::Incoming<'d>>::receive::<_, _, _, _, _, #codec, #h, #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, 9, true, #count, 1>(
+                        #conn,#turn.owner,#limits,#input,#phase::#finished,[#phase::#finished],#data,#boundary,#ledger,#turn.mode)};
                         #core::manifold::schedule::ControlTurn::idle()}
-                    #phase::#finished=>{<Self::Incoming as #h2::server::task::raw::Inputs<'d>>::output::<_, _, _, 9, #count, false>(#input,#data,#boundary,#owner,#mode);
+                    #phase::#finished=>{<Self::Incoming as #h2::server::task::raw::Incoming<'d>>::output::<_, _, _, 9, #count, false>(#input,#data,#boundary,#turn.owner,#turn.mode);
                         #core::manifold::schedule::ControlTurn::idle()}
                 });
             }
@@ -1447,17 +1204,17 @@ fn task_events(
                 let h = field_type(selected, "head")?;
                 let call = if item.kind == spec::Kind::Duplex {
                     quote! {#take unsafe{
-                        <Self::Incoming as #h2::server::task::raw::Inputs<'d>>::pending::<#phase, #h, _, _, _, #count, #done>(
-                            #row,#phase::#finished,#data,#boundary,#conn,#owner,#mode);
+                        #h2::server::response::raw::Duplex::<'d,#phase,#h,#h2::conn::event::Buf<'d>>::receive::<Self::Incoming,_,_,_,#count,#done>(
+                            #row,#phase::#finished,#data,#boundary,#conn,#turn.owner,#turn.mode);
                     }}
                 } else if done {
                     quote! {unsafe{
-                        <Self::Incoming as #h2::server::task::raw::Inputs<'d>>::finished::<#product, _, _, _, _, _, 9, true, #count>(#input,#data,#boundary,#ledger,#conn,#owner,#mode);
+                        <Self::Incoming as #h2::server::task::raw::Incoming<'d>>::finished::<#product, _, _, _, _, _, 9, true, #count>(#input,#data,#boundary,#ledger,#conn,#turn.owner,#turn.mode);
                     }}
                 } else {
                     quote! {unsafe{
-                        <Self::Incoming as #h2::server::task::raw::Inputs<'d>>::receive::<_, _, _, _, _, #codec, #h, #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, 9, true, #count, 0>(
-                            #conn,#owner,#limits,#input,#phase::#finished,[],#data,#boundary,#ledger,#mode);
+                        <Self::Incoming as #h2::server::task::raw::Incoming<'d>>::receive::<_, _, _, _, _, #codec, #h, #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, 9, true, #count, 0>(
+                            #conn,#turn.owner,#limits,#input,#phase::#finished,[],#data,#boundary,#ledger,#turn.mode);
                     }}
                 };
                 arms.extend(quote!(#phase::#variant=>{#call #core::manifold::schedule::ControlTurn::idle()}));
@@ -1478,7 +1235,7 @@ fn task_events(
             quote!(#phase::#variant)
         });
     arms.extend(quote! { #(#outputs)|* => {
-        <Self::Incoming as #h2::server::task::raw::Inputs<'d>>::output::<_, _, _, 9, #count, true>(#input,#data,#boundary,#owner,#mode);
+        <Self::Incoming as #h2::server::task::raw::Incoming<'d>>::output::<_, _, _, 9, #count, true>(#input,#data,#boundary,#turn.owner,#turn.mode);
         #core::manifold::schedule::ControlTurn::idle()
     }});
     if context
@@ -1492,7 +1249,7 @@ fn task_events(
             (format_ident!("Duplex"), false),
         ] {
             arms.extend(quote!{#phase::#variant=>{#take unsafe{
-                <Self::Incoming as #h2::server::task::raw::Inputs<'d>>::duplex::<#duplex, #phase, _, _, _, #count, #head>(#row,#data,#boundary,#conn,#owner,#mode);
+                #h2::server::response::raw::DuplexState::<#phase,#core::duplex::input::State<'d,#duplex,#h2::conn::event::Buf<'d>>>::receive::<Self::Incoming,_,_,_,#count,#head>(#row,#data,#boundary,#conn,#turn.owner,#turn.mode);
             } #core::manifold::schedule::ControlTurn::idle()}});
         }
     }
@@ -1512,28 +1269,14 @@ fn task_guard(
 ) -> syn::Result<TokenStream> {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
+    let turn = names.local("__turn");
     let core = &paths.core;
     let state = spec.state.ty();
     let phase = format_ident!("{}H2IncomingPhase", spec.name);
     let guard_ty = format_ident!("{}H2IncomingGuarded", spec.name);
-    let id_type = names.ident("__ID");
-    let [input, guarded, ledger, mode, report, this] = names.locals([
-        "__input",
-        "__guarded",
-        "__ledger",
-        "__mode",
-        "__report",
-        "this",
-    ]);
-    let f_core = local("core");
-    let [conn, owner, parent, registry, index, limits] = names.locals([
-        "__connection",
-        "__owner",
-        "__parent",
-        "__registry",
-        "__index",
-        "__limits",
-    ]);
+    let [input, guarded, ledger, this] = names.locals(["__input", "__guarded", "__ledger", "this"]);
+    let [conn, registry, index, limits] =
+        names.locals(["__connection", "__registry", "__index", "__limits"]);
     let [f_state, f_ids, f_tasks, f_quotas, f_makers, f_timer] =
         ["state", "ids", "tasks", "quotas", "task_producers", "timer"].map(local);
     let total = context
@@ -1582,18 +1325,18 @@ fn task_guard(
                             quote!(#this.#f_quotas)
                         };
                         quote! {
-                            let #this=self.as_mut().project().#f_core.project();
-                            unsafe{<Self as #h2::server::task::raw::Cases<'d, #id_type>>::guard_end::<#schema, #owner_c, #guard, #phase, _, _, #case, _, #state, _, _, _, _, #total, #quota_i, #quota>(
+                            let #this=self.as_mut().project();
+                            unsafe{#turn.guard_end::<Self::Incoming, #schema, #owner_c, #guard, #phase, _, _, #case, _, #state, _, _, #total, #quota_i, #quota>(
                                 #input,&#method,#this.#f_ids,#phase::#receive,#phase::Status,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,
-                                #conn,#owner,#parent,#registry,#index,#this.#f_tasks,#quotas,#case::Value,
-                                &#this.#f_makers.#maker,#this.#f_state,#this.#f_timer,#mode,#report,#limits)}
+                                #conn,#registry,#index,#this.#f_tasks,#quotas,#case::Value,
+                                &#this.#f_makers.#maker,#this.#f_state,#this.#f_timer,#limits)}
                         }
                     } else {
                         quote! {
-                            let #this=self.as_ref().project_ref().#f_core.project_ref();
-                            (unsafe{<Self as #h2::server::task::raw::Cases<'d, #id_type>>::guard_open::<#schema, #owner_c, #guard, #state, #phase, _, _, _, _, _>(
+                            let #this=self.as_ref().project_ref();
+                            (unsafe{#turn.guard_open::<Self::Incoming, #schema, #owner_c, #guard, #state, #phase, _, _>(
                                 #input,&#method,#this.#f_state,&#this.#f_ids,#phase::#receive,#phase::Status,#ledger,
-                                #conn,#owner,#limits,#mode,#report)},#core::manifold::schedule::ControlTurn::idle())
+                                #conn,#limits)},#core::manifold::schedule::ControlTurn::idle())
                         }
                     }
                 }
@@ -1601,21 +1344,21 @@ fn task_guard(
                     let next =
                         format_ident!("{}{}", item.prepared, if done { "Ready" } else { "Open" });
                     let call = if done {
-                        quote! {unsafe{<Self::Incoming as #h2::server::task::raw::Inputs<'d>>::guard_end::<#schema, #codec, #guard, #state, #phase, _, _, _, _, _>(
-                        #input,&#method,#phase::#next,#this,#ledger,#conn,#owner,#limits,#mode,#report)}}
+                        quote! {unsafe{<Self::Incoming as #h2::server::task::raw::Incoming<'d>>::guard_end::<#schema, #codec, #guard, #state, #phase, _, _, _, _, _>(
+                        #input,&#method,#phase::#next,#this,#ledger,#conn,#turn.owner,#limits,#turn.mode,#turn.report)}}
                     } else {
-                        quote! {(unsafe{<Self::Incoming as #h2::server::task::raw::Inputs<'d>>::guard_open::<#schema, #codec, #guard, #state, #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, _, _, _, _, _, _, 9, true, false>(
-                        #input,&#method,#phase::#next,#this,#ledger,#conn,#owner,#limits,#mode,#report)},
+                        quote! {(unsafe{<Self::Incoming as #h2::server::task::raw::Incoming<'d>>::guard_open::<#schema, #codec, #guard, #state, #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, _, _, _, _, _, _, 9, true, false>(
+                        #input,&#method,#phase::#next,#this,#ledger,#conn,#turn.owner,#limits,#turn.mode,#turn.report)},
                         #core::manifold::schedule::ControlTurn::idle())}
                     };
-                    quote! {let #this=*self.as_ref().project_ref().#f_core.project_ref().#f_state;#call}
+                    quote! {let #this=*self.as_ref().project_ref().#f_state;#call}
                 }
                 serve::Mode::Duplex { .. } => {
                     let next =
                         format_ident!("{}{}", item.prepared, if done { "Closed" } else { "Open" });
-                    quote! {let #this=*self.as_ref().project_ref().#f_core.project_ref().#f_state;
-                    (unsafe{<Self::Incoming as #h2::server::task::raw::Inputs<'d>>::check_duplex::<#schema, #guard, #state, #phase, _, _, _, _, _>(
-                        #input,&#method,#this,#phase::#next,#ledger,#conn,#owner,#limits,#mode,#report)},
+                    quote! {let #this=*self.as_ref().project_ref().#f_state;
+                    (unsafe{<Self::Incoming as #h2::server::task::raw::Incoming<'d>>::check_duplex::<#schema, #guard, #state, #phase, _, _, _, _, _>(
+                        #input,&#method,#this,#phase::#next,#ledger,#conn,#turn.owner,#limits,#turn.mode,#turn.report)},
                         #core::manifold::schedule::ControlTurn::idle())}
                 }
             };
@@ -1635,34 +1378,23 @@ fn task_response(
     context: &handle::Context<'_, '_, '_>,
     h2: &Path,
     queued: &TokenStream,
+    ctor: &TokenStream,
 ) -> syn::Result<TokenStream> {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
+    let turn = names.local("__turn");
     let core = &paths.core;
     let http = &paths.http;
     let state = spec.state.ty();
     let phase = format_ident!("{}H2IncomingPhase", spec.name);
     let duplex = context.plan.duplex.ty(paths, true);
     let (def, _) = task_input(paths, context)?;
-    let id_type = names.ident("__ID");
-    let [input, pointer, mode, report, this, storage] = names.locals([
-        "__input",
-        "__pointer",
-        "__mode",
-        "__report",
-        "this",
-        "__storage",
-    ]);
-    let [conn, owner, parent, registry, index, key] = names.locals([
-        "__connection",
-        "__owner",
-        "__parent",
-        "__registry",
-        "__index",
-        "__key",
-    ]);
+    let [input, pointer, this, storage] =
+        names.locals(["__input", "__pointer", "this", "__storage"]);
+    let [conn, registry, index, key] =
+        names.locals(["__connection", "__registry", "__index", "__key"]);
     let row = names.local("__selected_row");
-    let [f_core, f_state, f_tasks, f_quotas] = ["core", "state", "tasks", "quotas"].map(local);
+    let [f_state, f_tasks, f_quotas] = ["state", "tasks", "quotas"].map(local);
     let quotas = if context.exec.queued().any(|task| task.capacity().is_some()) {
         quote!(#this.#f_quotas)
     } else {
@@ -1670,7 +1402,7 @@ fn task_response(
     };
     let (out_p, out_e) = if context.exec.queued().next().is_some() {
         (
-            quote!(let #this=self.as_mut().project().#f_core.project();),
+            quote!(let #this=self.as_mut().project();),
             quote!(::core::ops::ControlFlow::Continue((#this.#f_tasks, #quotas, #registry, #index))),
         )
     } else {
@@ -1695,30 +1427,24 @@ fn task_response(
             serve::Mode::Sync | serve::Mode::Stream { .. } => {
                 let ready = format_ident!("{}Ready", item.prepared);
                 let codec = quote!(<#schema as #core::route::Schema>::Body);
-                let source = response_storage(
-                    context, item, h2, &owner, &parent, &key, &registry, &index, &this, &storage,
-                );
+                let source =
+                    response_storage(context, item, h2, &key, &registry, &index, &this, &storage);
                 arms.extend(quote!{
                     #phase::#open=>{#idle}
-                    #phase::#ready=>{#source unsafe{<Self::Incoming as #h2::server::task::raw::Inputs<'d>>::respond::<#phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, #schema, #codec, #route, #state, _, _, _, _, _, _, _, 9, true>(
-                        #input,#conn,#owner,#this,#storage,#mode,#report)}}
+                    #phase::#ready=>{#source unsafe{<Self::Incoming as #h2::server::task::raw::Incoming<'d>>::respond::<#phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, #schema, #codec, #route, #state, _, _, _, _, _, _, _, 9, true>(
+                        #input,#conn,#turn.owner,#this,#storage,#turn.mode,#turn.report)}}
                 });
             }
             serve::Mode::Fiber {
-                task,
-                fiber: producer,
+                fiber: producer, ..
             } => {
                 let build = format_ident!("{}Build", item.prepared);
                 arms.extend(quote!(#phase::#open|#phase::#build=>{#idle}));
                 if !producer.stream {
                     let fixed = format_ident!("{}Fixed", item.prepared);
-                    let task = serve::Task::new(item, task);
-                    let slot = task.slot();
-                    let count = usize::from(context.exec.queued_quota(task).is_some());
+                    let output = field_type(find_case(&def, &fixed)?, "output")?;
                     arms.extend(quote!(#phase::#fixed=>{#take unsafe{
-                        #h2::server::task::raw::Completion::<#id_type,Self,_,_,_>::write_fixed::<
-                            #queued,#phase,#slot,#count,true,
-                        >(#row,#conn,#owner,#mode,#report)
+                        #turn.write_fixed::<Self::Incoming, _, #route, #output, #phase, true>(#row,#conn)
                     }}));
                 }
             }
@@ -1729,16 +1455,16 @@ fn task_response(
                 for (variant, finished) in [(&open, false), (&closed, true)] {
                     let call = if item.entry.mode.is_upgrade() {
                         quote! {
-                            <Self::Incoming as #h2::server::task::raw::OutputLayout<'d>>::reject::<#phase, #head, _, _, _, _>(
-                                #row,#http::payload::response::status::Code::INTERNAL_SERVER_ERROR,#phase::Status,#conn,#owner,#mode,#report)
+                            #h2::server::response::raw::Duplex::<'d,#phase,#head,#h2::conn::event::Buf<'d>>::reject::<Self::Incoming,_,_,_,_>(
+                                #row,#http::payload::response::status::Code::INTERNAL_SERVER_ERROR,#phase::Status,#conn,#turn.owner,#turn.mode,#turn.report)
                         }
                     } else {
                         quote! {
-                            <Self::Incoming as #h2::server::task::raw::OutputLayout<'d>>::respond::<Self, #duplex, #phase, #schema, #route, #state, _, _, _, _, #family, #finished>(
-                                #row,#phase::Status,#phase::DuplexHead,#phase::Duplex,#this,#conn,#owner,#mode,#report)
+                            <Self::Incoming as #h2::server::task::raw::Incoming<'d>>::duplex_ready::<#ctor, #duplex, #phase, #schema, #route, #state, _, _, _, _, #family, #finished>(
+                                #row,#phase::Status,#phase::DuplexHead,#phase::Duplex,#this,#conn,#turn.owner,#turn.mode,#turn.report)
                         }
                     };
-                    arms.extend(quote!(#phase::#variant=>{#take let #this=*self.as_ref().project_ref().#f_core.project_ref().#f_state;unsafe{#call}}));
+                    arms.extend(quote!(#phase::#variant=>{#take let #this=*self.as_ref().project_ref().#f_state;unsafe{#call}}));
                 }
             }
         }
@@ -1746,25 +1472,25 @@ fn task_response(
     let code = names.local("__status");
     arms.extend(quote!{
         #phase::Status=>{#take let mut #row=#row;let #code=unsafe{(*#row.as_mut_ptr().cast::<#h2::server::response::raw::Status<#phase>>().as_ptr()).code};
-            unsafe{<Self::Incoming as #h2::server::task::raw::OutputLayout<'d>>::status::<_, _, _, _, _, 9, true>(#row,#code,#conn,#owner,#mode,#report)}}
-        #phase::Head=>{#take #out_p unsafe{#h2::server::task::raw::Output::<Self::Incoming, 9, true, true, true>::selected(#row).write::<_, _, _, _, _, _, true>(#conn, #owner, #out_e, #mode, #report)}}
-        #phase::Body=>{#take #out_p unsafe{#h2::server::task::raw::Output::<Self::Incoming, 9, true, false, true>::selected(#row).write::<_, _, _, _, _, _, true>(#conn, #owner, #out_e, #mode, #report)}}
+            unsafe{#h2::server::response::raw::Status::<#phase>::respond::<Self::Incoming,_,_,_,_,_,9,true>(#row,#code,#conn,#turn.owner,#turn.mode,#turn.report)}}
+        #phase::Head=>{#take #out_p unsafe{#h2::server::task::raw::Output::<Self::Incoming, 9, true, true, true>::selected(#row).write::<_, _, _, _, _, _, true>(#conn, #turn.owner, #out_e, #turn.mode, #turn.report)}}
+        #phase::Body=>{#take #out_p unsafe{#h2::server::task::raw::Output::<Self::Incoming, 9, true, false, true>::selected(#row).write::<_, _, _, _, _, _, true>(#conn, #turn.owner, #out_e, #turn.mode, #turn.report)}}
     });
     if def.variants.iter().any(|v| v.ident == "Task") {
         arms.extend(
-            quote!(#phase::Task=>{#take let #this=self.as_mut().project().#f_core.project();unsafe{
-                #h2::server::task::raw::Completion::<#id_type, Self, _, _, _>::write::<_>(
-                    #row,#conn,#owner,#registry,#index,#this.#f_tasks,#quotas,#mode,#report)
+            quote!(#phase::Task=>{#take let #this=self.as_mut().project();unsafe{
+                #turn.write::<Self, _, #queued>(
+                    #row,#conn,#registry,#index,#this.#f_tasks,#quotas)
             }}),
         );
     }
     if def.variants.iter().any(|v| v.ident == "End") {
-        arms.extend(quote!(#phase::End=>{#take unsafe{<Self::Incoming as #h2::server::task::raw::OutputLayout<'d>>::end::<_, _, _, _>(#row,#conn,#owner,#mode,#report)}}));
+        arms.extend(quote!(#phase::End=>{#take unsafe{<Self::Incoming as #h2::server::task::raw::Incoming<'d>>::end::<_, _, _, _>(#row,#conn,#turn.owner,#turn.mode,#turn.report)}}));
     }
     if def.variants.iter().any(|v| v.ident == "Duplex") {
         arms.extend(quote!{
-            #phase::DuplexHead=>{#take unsafe{<Self::Incoming as #h2::server::task::raw::OutputLayout<'d>>::head::<#duplex, #phase, _, _, _, _>(#row,#phase::Duplex,#conn,#owner,#mode,#report)}}
-            #phase::Duplex=>{#take unsafe{<Self::Incoming as #h2::server::task::raw::OutputLayout<'d>>::duplex::<#duplex, #phase, _, _, _, _>(#row,#conn,#owner,#mode,#report)}}
+            #phase::DuplexHead=>{#take unsafe{#h2::server::response::raw::DuplexState::<#phase,#core::duplex::input::State<'d,#duplex,#h2::conn::event::Buf<'d>>>::head::<Self::Incoming,_,_,_,_>(#row,#phase::Duplex,#conn,#turn.owner,#turn.mode,#turn.report)}}
+            #phase::Duplex=>{#take unsafe{#h2::server::response::raw::DuplexState::<#phase,#core::duplex::input::State<'d,#duplex,#h2::conn::event::Buf<'d>>>::send::<Self::Incoming,_,_,_,_>(#row,#conn,#turn.owner,#turn.mode,#turn.report)}}
         });
     }
     let dispatch = quote!(match unsafe{#pointer.cast::<#phase>().as_ptr().read()}{#arms});
@@ -1777,219 +1503,255 @@ fn task_response(
     })
 }
 
-fn sync_begin(
+pub(super) fn application(
     paths: &Paths,
-    spec: &spec::Spec,
-    entries: &[serve::RouteSpec<'_, ()>],
-    parser: &head::Head,
+    context: &handle::Context<'_, '_, '_>,
     h2: &Path,
-    state_v: &TokenStream,
-) -> syn::Result<TokenStream> {
-    let names = &spec.state_generics;
+) -> TokenStream {
     let core = &paths.core;
-    let state = spec.state.ty();
-    let phase = format_ident!("{}H2SyncIncomingPhase", spec.name);
-    let [
-        head,
-        length,
-        book,
-        conn,
-        limits,
-        key,
-        boundary,
-        owner,
-        report,
-        code,
-        work,
-        requests,
-        account,
-    ] = names.locals([
-        "__head",
-        "__content_length",
-        "__book",
-        "__connection",
-        "__limits",
-        "__key",
-        "__boundary",
-        "__owner",
-        "__report",
-        "__head_status",
-        "__work",
-        "__requests",
-        "__account",
-    ]);
-    let leaves:Vec<_>=entries.iter().map(|item| {
-        let schema=item.entry.schema(paths,state,&names.lifetime("env"));
-        let route=&item.entry.route;
-        let open=format_ident!("{}Open",item.prepared);
-        let ready=format_ident!("{}Ready",item.prepared);
-        let terminal=if let Some(guard)=handle::guard_type(&item.entry.guards) {
-            let method=item.entry.method.http_token(paths);
-            let g_open=format_ident!("{}GuardedOpen",item.prepared);
-            let g_finish=format_ident!("{}GuardedClosed",item.prepared);
-            quote! {<Self::Incoming as #h2::server::task::raw::Inputs<'d>>::guarded::<#phase, (), #schema, _, #route, #guard, #state, _, _, _, _, _, (), 7, false>(
-                #requests,#account,#key,#head,&#method,#length,<#route>::MAX_BODY,#boundary,
-                [#phase::#open,#phase::#ready],[#phase::#g_open,#phase::#g_finish],
-                #work,#limits,#conn,#owner,#state_v,(),&mut #core::life::mode::Disabled,#report,
-            )}
+    let fiber = &paths.fiber;
+    let name = &context.name;
+    let [f_core, f_stamp] = ["core", "stamp"].map(local);
+    let variants = [false, true].into_iter().filter(|mixed| !mixed || matches!(paths.grpc, Path::Found(_))).map(|mixed| {
+        let (extra, service, state, failure, build, fields, egress, bound, layout, make, release, close, quiet, deadline, drive) = if mixed {
+            let grpc = &paths.grpc;
+            let bank = quote!(&'__bank #grpc::server::Bank<__G>);
+            let spec = quote!(<#bank as #h2::server::app::Spec<'d, __ID>>);
+            (
+                quote!('__bank, __G, __Route, __Items, __Meta,),
+                bank,
+                quote!(#spec::State),
+                quote!(#spec::Failure),
+                quote!(#spec::Build),
+                quote!(#spec::Fields),
+                quote!(#spec::Egress),
+                quote! {
+                    __G: #grpc::server::call::raw::Application<'d,
+                        Call = #grpc::server::call::raw::State<'d, __Route, __Items, #grpc::Code, __Meta>>,
+                    __Items: ::core::iter::Iterator,
+                    for<'__value> &'__value <__Items as ::core::iter::Iterator>::Item:
+                        #core::o3::buffer::raw::Initializer,
+                    __Meta: ::core::default::Default + ::core::convert::From<#grpc::metadata::Decoded>,
+                },
+                quote!(#spec::layout(&self.#f_stamp.1, &())),
+                quote!(#spec::state(&self.#f_stamp.1, capacity, &()).map_err(#h2::server::task::Build::Service)?),
+                quote! {
+                    if matches!(*egress, #core::manifold::schedule::Egress::Released) {
+                        unsafe { state.0.parts_mut() }.0.wake_egress();
+                        state.2.released();
+                        *egress = #core::manifold::schedule::Egress::Unchanged;
+                    }
+                },
+                quote!(state.2.close(native);),
+                quote!(matches!(state.2.activity(), #core::manifold::schedule::Quiescence::Quiet)),
+                quote!(state.2.deadline()),
+                quote! {
+                    service_state.drive_http::<_, _, _, _, RETRY>(
+                        router, book, registry, index, native, execution, limits,
+                        &mut turn, driver, egress,
+                    )
+                },
+            )
         } else {
-            quote! {<Self::Incoming as #h2::server::task::raw::Inputs<'d>>::start::<#phase, (), #schema, _, #route, #state, _, _, _, _, _, (), 7, false>(
-                #requests,#account,#key,#head,#length,<#route>::MAX_BODY,#boundary,
-                [#phase::#open,#phase::#ready],#work,#limits,#conn,#owner,
-                #state_v,(),&mut #core::life::mode::Disabled,#report,
-            )}
+            (
+                TokenStream::new(), quote!(()), quote!(()), quote!(::core::convert::Infallible),
+                quote!(::core::convert::Infallible), quote!(__Core::Plan), quote!(__Core::Egress), TokenStream::new(),
+                quote!(#h2::server::app::Layout::new(0, 0)), quote!(()),
+                TokenStream::new(), TokenStream::new(), quote!(true), quote!(None),
+                quote! {
+                    if matches!(egress, #core::manifold::schedule::Egress::Released) {
+                        unsafe { book.parts_mut() }.0.wake_egress();
+                    }
+                    let mut progress = #core::manifold::server::drain::Progress::default();
+                    if matches!(
+                        execution.admit::<_, _, _, false>(
+                            router.as_mut(), book, registry, index, native, limits,
+                            &mut turn, driver, false, &mut progress,
+                        ),
+                        #h2::server::task::raw::Outcome::Ingress,
+                    ) {
+                        progress.merge(book.ingress(
+                            native, router.as_mut(), registry, index, limits, &mut turn,
+                        )?);
+                        execution.after::<_, _, _, false, RETRY>(
+                            router, book, registry, index, native, limits, &mut turn, driver,
+                            &mut progress,
+                        );
+                    }
+                    Ok(progress)
+                },
+            )
         };
-        quote! {{let (#requests,#account)=unsafe{#book.parts()};unsafe{#terminal}}}
-    }).collect();
-    let reject = quote! {{unsafe{#book.status_sync(#conn,#key,#code,#phase::Status,#limits)};Ok(::core::ops::ControlFlow::Continue(()))}};
-    let select = parser.parse(paths, spec, entries, true, Some((&leaves, &reject)));
-    Ok(select)
-}
+        let slot = if mixed { quote!(service_state) } else { quote!(_) };
+        quote! {
+            impl<'d, #extra __ID, __Core> #h2::server::app::Spec<'d, __ID>
+                for #name<__Core, #core::life::mode::Disabled, (__Core::Registry, #service)>
+            where
+                __ID: #fiber::dope::core::driver::route::Identity + 'd,
+                __Core: #h2::server::task::raw::Worker<'d, __ID>,
+                #bound
+            {
+                type Failure = #failure;
+                type Fields = #fields;
+                type Evidence = #h2::conn::event::Retirement;
+                type Egress = #egress;
+                type State = (
+                    #h2::server::task::raw::Requests<__Core::Incoming, 9>,
+                    __Core::Index, #state,
+                );
+                type Work = __Core::Work;
+                type Config = #h2::server::Config;
+                type Build = #h2::server::task::Build<#build>;
+                const TIMING: bool = #mixed;
+                const FAULT: bool = #mixed;
 
-fn sync_events(
-    paths: &Paths,
-    spec: &spec::Spec,
-    entries: &[serve::RouteSpec<'_, ()>],
-    h2: &Path,
-) -> syn::Result<TokenStream> {
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let tag = format_ident!("{}H2SyncIncomingPhase", spec.name);
-    let (def, _) = sync_input(paths, spec, entries)?;
-    let count = names.ident("__DATA");
-    let [input, value, ledger, conn, limits, data, boundary] = names.locals([
-        "__input",
-        "__value",
-        "__ledger",
-        "__connection",
-        "__limits",
-        "__data",
-        "__boundary",
-    ]);
-    let mut arms = TokenStream::new();
-    for item in entries {
-        let schema = item
-            .entry
-            .schema(paths, spec.state.ty(), &names.lifetime("env"));
-        let codec = quote!(<#schema as #core::route::Schema>::Body);
-        let ready = format_ident!("{}Ready", item.prepared);
-        for guarded in [false, true] {
-            if guarded && item.entry.guards.is_empty() {
-                continue;
-            }
-            let open = format_ident!(
-                "{}{}",
-                item.prepared,
-                if guarded { "GuardedOpen" } else { "Open" }
-            );
-            let finished = if guarded {
-                format_ident!("{}GuardedClosed", item.prepared)
-            } else {
-                ready.clone()
-            };
-            let head = field_type(find_case(&def, &open)?, "head")?;
-            let (ready_n, tags) = if guarded {
-                (0usize, quote!([]))
-            } else {
-                (1usize, quote!([#tag::#ready]))
-            };
-            arms.extend(quote!(#tag::#open=>unsafe{
-                <Self::Incoming as #h2::server::task::raw::Inputs<'d>>::receive::<_, _, _, _, _, #codec, #head, #tag, (), 7, false, #count, #ready_n>(
-                    #conn,(),#limits,#input,#tag::#finished,#tags,#data,#boundary,#ledger,&mut #core::life::mode::Disabled)
-            }));
-            if guarded {
-                let product = product(&def, find_case(&def, &finished)?);
-                arms.extend(quote!(#tag::#finished=>unsafe{
-                    <Self::Incoming as #h2::server::task::raw::Inputs<'d>>::finished::<#product, _, _, _, _, _, 7, false, #count>(
-                        #input,#data,#boundary,#ledger,#conn,(),&mut #core::life::mode::Disabled)
-                }));
-            }
-        }
-        let product = product(&def, find_case(&def, &ready)?);
-        arms.extend(quote!(#tag::#ready=>unsafe{<Self::Incoming as #h2::server::task::raw::Inputs<'d>>::ready::<#product, _, _, _, #count>(#input,#data,#conn)}));
-    }
-    arms.extend(quote!(#tag::Status|#tag::Head|#tag::Body=>{
-        <Self::Incoming as #h2::server::task::raw::Inputs<'d>>::output::<_, _, _, 7, #count, false>(#input,#data,#boundary,(),&mut #core::life::mode::Disabled);
-    }));
-    Ok(quote! {
-        let #value=unsafe{(*#input.as_mut_ptr().as_ptr()).as_mut_ptr()}.cast::<#tag>();
-        match unsafe{#value.as_ptr().read()}{#arms}
-        #core::manifold::schedule::ControlTurn::idle()
-    })
-}
+                fn layout(&self, _: &Self::Config) -> #h2::server::app::Layout { #layout }
 
-fn sync_respond(
-    paths: &Paths,
-    spec: &spec::Spec,
-    entries: &[serve::RouteSpec<'_, ()>],
-    h2: &Path,
-    state_v: &TokenStream,
-) -> syn::Result<TokenStream> {
-    let names = &spec.state_generics;
-    let core = &paths.core;
-    let state = spec.state.ty();
-    let phase = format_ident!("{}H2SyncIncomingPhase", spec.name);
-    let [
-        input,
-        value,
-        ledger,
-        conn,
-        limits,
-        owner,
-        report,
-        control,
-        key,
-    ] = names.locals([
-        "__input",
-        "__value",
-        "__ledger",
-        "__connection",
-        "__limits",
-        "__owner",
-        "__report",
-        "__control",
-        "__key",
-    ]);
-    let row = names.local("__selected_row");
-    let code = names.local("__status");
-    let take = selected_row(spec, &input);
-    let mut arms = TokenStream::new();
-    for item in entries {
-        let schema = item.entry.schema(paths, state, &names.lifetime("env"));
-        let codec = quote!(<#schema as #core::route::Schema>::Body);
-        let route = &item.entry.route;
-        let open = format_ident!("{}Open", item.prepared);
-        let ready = format_ident!("{}Ready", item.prepared);
-        arms.extend(quote!{
-            #phase::#open=>{#take #core::manifold::schedule::ControlTurn::idle().apply(#row)}
-            #phase::#ready=>unsafe{<Self::Incoming as #h2::server::task::raw::Inputs<'d>>::respond::<#phase, (), #schema, #codec, #route, #state, _, _, _, _, _, _, _, 7, false>(
-                #input,#conn,#owner,#state_v,(),&mut #core::life::mode::Disabled,#report)}
-        });
-        if let Some(guard) = handle::guard_type(&item.entry.guards) {
-            let method = item.entry.method.http_token(paths);
-            let guard_o = format_ident!("{}GuardedOpen", item.prepared);
-            let guard_c = format_ident!("{}GuardedClosed", item.prepared);
-            arms.extend(quote!{
-                #phase::#guard_o=>{
-                    let #key=#input.key();
-                    let #control=unsafe{<Self::Incoming as #h2::server::task::raw::Inputs<'d>>::guard_open::<#schema, #codec, #guard, #state, #phase, (), _, _, _, _, _, _, 7, false, true>(
-                        #input,&#method,#phase::#open,#state_v,#ledger,#conn,#owner,#limits,&mut #core::life::mode::Disabled,#report)};
-                    if let ::core::ops::ControlFlow::Break(#control)=#control{#conn.streams().cancel(#key,#control);}
-                    #core::manifold::schedule::ControlTurn::idle()
+                fn state(&self, capacity: #h2::server::app::Capacity, _: &Self::Config)
+                    -> Result<Self::State, Self::Build>
+                {
+                    let book = #h2::server::task::raw::Requests::try_new(capacity.streams())
+                        .map_err(#h2::server::task::Build::Book)?;
+                    let index = __Core::index(capacity.streams())
+                        .map_err(#h2::server::task::Build::Tasks)?;
+                    Ok((book, index, #make))
                 }
-                #phase::#guard_c=>unsafe{<Self::Incoming as #h2::server::task::raw::Inputs<'d>>::guard_ready::<#phase, #schema, #codec, #guard, #route, #state, _, _, _, _, _>(
-                    #input,&#method,#phase::#ready,#ledger,#conn,#limits,#state_v,#owner,#report)}
-            });
+
+                fn accept<__Mode>(
+                    self: ::core::pin::Pin<&Self>,
+                    owner: #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
+                    mode: &mut __Mode,
+                ) -> #fiber::dope::manifold::app::receive::Outcome
+                where __Mode: #core::life::Mode<
+                    #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #h2::stream::Key,
+                > {
+                    if let Err(cause) = self.project_ref().#f_core.register(
+                        #fiber::dope::core::driver::schedule::ready::task::owner::Owner::from(owner),
+                    ) {
+                        mode.diagnostic(&cause);
+                        return #fiber::dope::manifold::app::receive::Outcome::Failed(
+                            #fiber::dope::manifold::app::receive::Failure::Contract,
+                        );
+                    }
+                    mode.observe(#core::life::Event::SessionOpened(owner));
+                    #fiber::dope::manifold::app::receive::Outcome::Continue
+                }
+
+                fn expire<__Mode, __Timers>(
+                    self: ::core::pin::Pin<&mut Self>, state: &mut Self::State,
+                    native: &mut #h2::conn::machine::Connection<
+                        'd, #h2::ServerRole, Self::Fields,
+                        #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                    >,
+                    owner: #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
+                    mode: &mut #h2::server::state::Projection<'_, 'd, __Mode, __Timers>,
+                    egress: &mut #core::manifold::schedule::Egress,
+                ) -> #h2::server::task::response::Deadline
+                where
+                    __Mode: #core::life::Mode<
+                        #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #h2::stream::Key,
+                    >,
+                    __Timers: #h2::server::task::timers::Policy<'d>,
+                {
+                    #release
+                    let this = self.project();
+                    state.0.expire(this.#f_core, &mut this.#f_stamp.0, owner, &mut state.1, native, mode)
+                }
+
+                fn drive<'__work, __Mode, __Report, const RETRY: bool>(
+                    self: ::core::pin::Pin<&mut Self>, state: &mut Self::State,
+                    native: &mut #h2::conn::machine::Connection<
+                        'd, #h2::ServerRole, Self::Fields,
+                        #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                    >,
+                    execution: &mut Self::Work, limits: &Self::Config,
+                    work: #fiber::dope::core::driver::schedule::app::Work<'__work, 'd>,
+                    owner: #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
+                    wake: #fiber::dope::core::driver::schedule::ready::Target<'d>,
+                    driver: &mut #fiber::dope::core::driver::Local<'d>,
+                    mode: &mut __Mode, report: &mut __Report,
+                    egress: #core::manifold::schedule::Egress,
+                ) -> Result<#core::manifold::server::drain::Progress, #h2::server::app::Error<Self::Failure>>
+                where
+                    __Mode: #core::life::Mode<
+                        #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
+                        #h2::stream::Key, Observer: #h2::server::task::timers::Transitions,
+                    >,
+                    __Report: #h2::server::app::Diagnostic<Self::Failure,
+                        #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>>,
+                {
+                    use #h2::server::task::raw::Schedule as _;
+                    let this = self.project();
+                    let (registry, _) = this.#f_stamp;
+                    let (book, index, #slot) = state;
+                    let mut router = this.#f_core;
+                    let mut turn = #h2::server::task::raw::Turn { owner, work, wake, mode, report };
+                    let _reserve = work.share::<2>();
+                    #drive
+                }
+
+                fn has_work(
+                    self: ::core::pin::Pin<&Self>, state: &Self::State,
+                    native: &mut #h2::conn::machine::Connection<
+                        'd, #h2::ServerRole, Self::Fields,
+                        #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                    >,
+                    limits: &Self::Config,
+                ) -> bool {
+                    <__Core::Work as #h2::server::task::raw::Schedule<'d, __ID, __Core>>::is_ready(
+                        &state.0, native, limits.max_outbound_bytes,
+                    )
+                }
+
+                fn activity(state: &Self::State) -> #core::manifold::schedule::Quiescence {
+                    if state.0.parts().0.is_empty() && __Core::task_count(&state.1) == 0 && #quiet {
+                        #core::manifold::schedule::Quiescence::Quiet
+                    } else {
+                        #core::manifold::schedule::Quiescence::Busy
+                    }
+                }
+
+                fn deadline(&self, state: &Self::State)
+                    -> Option<#fiber::dope::core::driver::schedule::clock::Deadline<'d>>
+                { #deadline }
+
+                fn closing<__Mode>(
+                    self: ::core::pin::Pin<&mut Self>, state: &mut Self::State,
+                    native: &mut #h2::conn::machine::Connection<
+                        'd, #h2::ServerRole, Self::Fields,
+                        #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                    >,
+                    owner: #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
+                    mode: &mut __Mode,
+                )
+                where __Mode: #core::life::Mode<
+                    #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #h2::stream::Key,
+                > {
+                    #close
+                    mode.observe(#core::life::Event::SessionClosing(owner));
+                    let this = self.project();
+                    __Core::close_tasks(
+                        this.#f_core, &mut this.#f_stamp.0, &mut state.1, &mut state.0, owner, mode,
+                    );
+                    state.0.close(native, owner, mode);
+                }
+
+                fn retired<__Mode>(
+                    self: ::core::pin::Pin<&Self>, state: &Self::State,
+                    native: &#h2::conn::machine::Connection<
+                        'd, #h2::ServerRole, Self::Fields,
+                        #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                    >,
+                    owner: #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
+                    mode: &mut __Mode,
+                )
+                where __Mode: #core::life::Mode<
+                    #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #h2::stream::Key,
+                > {
+                    state.0.retired::<__ID, __Core, _, _>(&state.1, native, owner, mode);
+                }
+            }
         }
-    }
-    arms.extend(quote!{
-        #phase::Status=>{#take let mut #row=#row;let #code=unsafe{(*#row.as_mut_ptr().cast::<#h2::server::response::raw::Status<#phase>>().as_ptr()).code};
-            unsafe{<Self::Incoming as #h2::server::task::raw::OutputLayout<'d>>::status::<_, _, _, _, _, 7, false>(#row,#code,#conn,#owner,&mut #core::life::mode::Disabled,#report)}}
-        #phase::Head=>{#take unsafe{#h2::server::task::raw::Output::<Self::Incoming, 7, true, true, true>::selected(#row).write::<_, _, _, _, _, _, false>(#conn, #owner, ::core::ops::ControlFlow::<_,::core::convert::Infallible>::Break(#core::life::Outcome::Completed), &mut #core::life::mode::Disabled, #report)}}
-        #phase::Body=>{#take unsafe{#h2::server::task::raw::Output::<Self::Incoming, 7, true, false, true>::selected(#row).write::<_, _, _, _, _, _, false>(#conn, #owner, ::core::ops::ControlFlow::<_,::core::convert::Infallible>::Break(#core::life::Outcome::Completed), &mut #core::life::mode::Disabled, #report)}}
     });
-    Ok(quote! {
-        let #value=unsafe{(*#input.as_mut_ptr().as_ptr()).as_mut_ptr()}.cast::<#phase>();
-        match unsafe{#value.as_ptr().read()}{#arms}
-    })
+    quote!(#(#variants)*)
 }

@@ -1,6 +1,6 @@
 use std::hash;
 
-use dope_core::random;
+use dope_core::driver;
 use dope_runtime::random::{HashSeed, Namespace};
 
 use crate::field::metadata::map::record::Entry;
@@ -13,7 +13,7 @@ pub struct Seed {
 }
 
 impl Seed {
-    pub fn new(seed: &random::Seed) -> Self {
+    pub fn new(seed: &driver::Seed) -> Self {
         const DOMAIN: Namespace = Namespace::new(*b"sarkhttp");
         Self {
             name: HashSeed::from_seed(seed, DOMAIN.instance(0)),

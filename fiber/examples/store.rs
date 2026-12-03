@@ -1,14 +1,16 @@
 use std::{
+    io,
     net::SocketAddr,
     num::{ParseFloatError, ParseIntError},
     str::Utf8Error,
     time::Duration,
 };
 
+use cartel_redis::protocol::parser::frame::Plan;
 use cartel_redis::{
-    client::{ReplyError, plan, settings},
+    client::{plan, settings},
     protocol::parser::frame,
-    value::reply,
+    value::{Bytes, reply},
 };
 use dope::core::driver::route::KeyTag;
 use dope::core::driver::route::table::conn;
@@ -24,17 +26,18 @@ use sark_json::{
     o3::buffer::write::Sink,
     writing::{Size, TryEncode},
 };
-use settings::init::Plan;
 
 use crate::{
-    DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS, REDIS_CONNECTOR_ID,
-    error::{self, Error},
-    input, worker,
+    DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS, REDIS_CONNECTOR_ID, error::Error, input,
+    output::Output,
 };
 
 pub(super) fn start(
     label: &str,
-) -> Result<(), Error<settings::Error, BranchError<plan::Error, worker::Error>>> {
+) -> Result<
+    (),
+    Error<settings::Error, BranchError<plan::Error, BranchError<Option<io::Error>, io::Error>>>,
+> {
     let input::Redis { bind, upstream } = input::Redis::try_parse().map_err(Error::Input)?;
     let server = listener::Config::<KeyTag<HTTP_LISTENER_ID>, Throughput>::tcp(
         bind,
@@ -42,7 +45,7 @@ pub(super) fn start(
         Duration::from_secs(10),
     );
 
-    error::write(format_args!(
+    Output::try_write(format_args!(
         "sark {label}: listening on http://{bind}, upstream redis {upstream}"
     ))
     .map_err(Error::Output)?;
@@ -71,8 +74,10 @@ impl Server {
     fn run<'run>(
         self,
         context: process::Context<'run>,
-    ) -> Result<executor::Requested<process::Shutdown<'run>>, BranchError<plan::Error, worker::Error>>
-    {
+    ) -> Result<
+        executor::Requested<process::Shutdown<'run>>,
+        BranchError<plan::Error, BranchError<Option<io::Error>, io::Error>>,
+    > {
         let Self {
             server,
             upstream,
@@ -91,7 +96,7 @@ impl Server {
                 Plan::new(),
             )
             .map_err(BranchError::First)?;
-        let mut output = worker::Output::default();
+        let mut output = Output::default();
         let result = crate::App::serve(
             server.plan::<KeyTag<DATE_UPDATER_ID>>(),
             context,
@@ -99,7 +104,7 @@ impl Server {
             sark_fiber::Config::new(MAX_CONNECTIONS),
             &mut output,
         );
-        worker::finish_run(result, output).map_err(BranchError::Second)
+        output.finish(result).map_err(BranchError::Second)
     }
 }
 
@@ -107,11 +112,11 @@ pub enum Failure<'s, 'app, 'd, B> {
     Utf8 { value: B, error: Utf8Error },
     Number { value: B, error: ParseFloatError },
     Nonfinite { value: B, number: f64 },
-    Member(Rejected<frame::raw::Groups<'s, 'app, 'd, 2, frame::raw::Scored>, (usize, Utf8Error)>),
+    Member(Rejected<frame::Groups<'s, 'app, 'd, 2, frame::Scored>, (usize, Utf8Error)>),
     Count { value: B, error: ParseIntError },
     EmptyUser,
     Missing,
-    Reply(ReplyError<'app, 'd, REDIS_CONNECTOR_ID>),
+    Reply(reply::Failure<cartel_redis::Error<'d, REDIS_CONNECTOR_ID>, Bytes<'app, 'd>>),
 }
 
 impl<B> Failure<'_, '_, '_, B> {
@@ -147,7 +152,9 @@ impl<B> Failure<'_, '_, '_, B> {
     }
 }
 
-pub(super) fn reply_message<'a>(error: &'a ReplyError<'_, '_, REDIS_CONNECTOR_ID>) -> &'a [u8] {
+pub(super) fn reply_message<'a, 'd>(
+    error: &'a reply::Failure<cartel_redis::Error<'d, REDIS_CONNECTOR_ID>, Bytes<'_, 'd>>,
+) -> &'a [u8] {
     match error.kind() {
         reply::Kind::Control => b"redis control failure",
         reply::Kind::Server => b"redis server failure",
@@ -173,7 +180,7 @@ impl<B> TryEncode for Failure<'_, '_, '_, B> {
 pub(super) const FRAME_VALUES: u16 = 16_384;
 
 fn config() -> Result<settings::Config, settings::Error> {
-    settings::Config::new(settings::Capacities {
+    settings::Builder::new(settings::Capacities {
         connections: 4,
         admission_waiters: 2048,
         inflight: 2048,
@@ -183,4 +190,5 @@ fn config() -> Result<settings::Config, settings::Error> {
         response_frame_bytes: 16 * 1024 * 1024,
         response_frame_values: usize::from(FRAME_VALUES),
     })
+    .build()
 }

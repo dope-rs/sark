@@ -18,7 +18,7 @@ use sark_core::{
     duplex::machine,
 };
 
-use crate::{frame::ErrorCode, manifold::Phase, stream::Target};
+use crate::{frame::ErrorCode, stream::Target};
 
 pub(in crate::manifold) mod duplex;
 pub(in crate::manifold) mod exchange;
@@ -131,7 +131,11 @@ impl Error {
                 | segments::Error::Resident(_)
                 | segments::Error::Boundary(_),
             )
-            | Self::Lookup(_)
+            | Self::Lookup(
+                errors::Lookup::Index { .. }
+                | errors::Lookup::Vacant { .. }
+                | errors::Lookup::Generation { .. },
+            )
             | Self::Identity
             | Self::Dispatch => ErrorCode::Internal,
         }
@@ -160,13 +164,3 @@ const _: () = {
     assert!(mem::size_of::<Error>() <= 8 * mem::size_of::<usize>());
     assert!(mem::align_of::<Error>() == mem::align_of::<usize>());
 };
-
-pub(in crate::manifold) enum Push {
-    Consumed,
-    Building,
-    Queued,
-    Handled,
-    Rejected(Error),
-    Inactive { phase: Phase },
-    Failed(Error),
-}

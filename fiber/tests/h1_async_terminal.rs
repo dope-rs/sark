@@ -1,3 +1,4 @@
+use dope::core::dope_sys::io::reactor::complete::flags::Flow;
 use dope::core::executor::{Build as _, session::Session};
 use std::convert::Infallible;
 pub mod common;
@@ -152,8 +153,7 @@ fn observes_both_listeners() {
     use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
     use dope::core::driver::settings::claim::Needs;
     use dope::core::executor::task::{self, PollFn, race::Race};
-    use dope::core::io::Reclaimed;
-    use dope::core::io::event::batch::Flow;
+
     use dope::core::io::event::net::accept;
     use dope::core::io::socket::Listener;
     use dope::core::{Backend, Errno};
@@ -167,10 +167,7 @@ fn observes_both_listeners() {
     use o3::base::cell::region::Token;
     use sark_core::life::mode::Disabled;
     use sark_h1::server::{date, run::Root};
-    use sark_h2::server::{
-        runtime,
-        task::{service, timers},
-    };
+    use sark_h2::server::runtime;
 
     assert_eq!(std::env::consts::OS, "linux");
     for selected in 0..2 {
@@ -243,17 +240,16 @@ fn observes_both_listeners() {
                                 .expect("Date interval");
                             let first = Root::new(native, &clock, date);
                             let hash = HashState::new(&session.driver(), Domain::for_listener(2));
-                            let prepared = second
+                            let (pending, prepared) = second
                                 .tasks(1)
                                 .prepare_in(wire::Identity, hash, &mut session.driver())
                                 .expect("H2 storage");
-                            let prepared = prepared
-                                .try_config(timers::Disabled, service::Native::new())
-                                .expect("H2 protocol and retention");
-                            let h2_app = App::try_h2::<wire::Identity, KeyTag<2>>(
+
+                            let h2_app = App::try_h2(
                                 h2_brand,
                                 &state,
                                 sark_fiber::Config::new(1),
+                                pending,
                                 prepared.binding(session.driver().driver_ref()),
                             )
                             .expect("H2 application");

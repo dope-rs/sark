@@ -28,7 +28,7 @@ pub struct Io<'d> {
     pub(in crate::server) output_bytes: usize,
     pub(in crate::server) work: lanes::Schedule,
     pub(in crate::server) egress_released: bool,
-    pub(in crate::server) deadline_capacity: Count,
+    pub(in crate::server) capacity: Count,
     pub(in crate::server) call_deadlines: Option<deadline::Exact<Key, clock::Deadline<'d>>>,
 }
 
@@ -52,7 +52,7 @@ impl<'d> Io<'d> {
         let book = match &mut self.call_deadlines {
             Some(book) => book,
             slot @ None => {
-                let book = match deadline::Exact::try_new(self.deadline_capacity) {
+                let book = match deadline::Exact::try_new(self.capacity) {
                     Ok(book) => book,
                     Err(_) => return Err(Code::Internal),
                 };

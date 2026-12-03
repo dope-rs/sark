@@ -2,7 +2,7 @@ use crate::{
     app::{
         serve::{
             self, duplex,
-            handle::{decode, dispatch, head, task::h2},
+            handle::{decode, dispatch, head},
         },
         spec,
     },
@@ -103,51 +103,9 @@ pub(in crate::app) fn build(
     };
     let decode_b = spec.decode(paths);
     let decoder = decode.implement(paths, &decode_d, quote!(#name #args where #decode_b));
-    let native = paths
-        .h2()
-        .map(|h2| -> syn::Result<proc_macro2::TokenStream> {
-            let (def, incoming) = h2::sync_incoming(paths, spec, entries)?;
-            let core = &paths.core;
-            let state = match &spec.state {
-                spec::State::Empty(_) => quote!(#core::manifold::EmptyState::REF),
-                spec::State::Bound(_)
-        | spec::State::Declared { .. }
-        | spec::State::Setup { .. }
-        | spec::State::Value(_) => quote!(self.#f_state),
-            };
-            let invoke_b = spec.invocations(
-                paths,
-                spec.route_specs.iter(),
-                &quote!(::core::convert::Infallible),
-                &quote!(::core::convert::Infallible),
-                false,
-            );
-            let methods = h2::sync(paths, spec, entries, &head, h2, &state)?;
-            Ok(quote! {
-                #def
-                impl #decode_d #h2::server::task::RequestTypes<'d> for #name #args
-                where
-                    #bounds
-                    #invoke_b
-                    <Self as #core::decode::Decode<'d>>::Egress: 'd,
-                {
-                    type Incoming = #incoming;
-                }
-                impl #decode_d #h2::server::task::raw::SyncCases<'d> for #name #args
-                where
-                    #bounds
-                    #invoke_b
-                    <Self as #core::decode::Decode<'d>>::Egress: 'd,
-                {
-                    #methods
-                }
-            })
-        })
-        .transpose()?;
 
     Ok(quote! {
         #decoder
         #router
-        #native
     })
 }

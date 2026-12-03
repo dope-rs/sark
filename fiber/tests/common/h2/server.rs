@@ -1,3 +1,4 @@
+use dope::core::dope_sys::io::reactor::event::Report;
 use std::{convert::Infallible, time::Duration};
 
 use dope::core::BranchError;
@@ -7,9 +8,9 @@ use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::{self, errors};
 use dope::core::executor::task::time::sleep;
 use dope::core::executor::{self, session::Session};
+use dope::core::io::socket;
 use dope::core::io::socket::Listener;
 use dope::core::io::socket::option::Switch;
-use dope::core::io::{Reclaimed, Report, socket};
 use dope::core::topology::lending::{
     self,
     Error::{Build, Run},
@@ -155,9 +156,9 @@ pub trait RunMode: Sized {
         self,
         plan: Plan<KeyTag<ROUTE>>,
         limit: usize,
-    ) -> (Tasks<KeyTag<ROUTE>, Self::Mode>, Self::Deadlines);
+    ) -> (Tasks<Plan<KeyTag<ROUTE>>, Self::Mode>, Self::Deadlines);
 
-    fn run<'env: 'd, 'd, Q: executor::Startup, R: Report>(
+    fn run<'env: 'd, 'd, Q: executor::Startup, R: Report<Event = crate::common::Reported>>(
         self,
         plan: Plan<KeyTag<ROUTE>>,
         session: &mut Core<'env, 'd, Q, R>,
@@ -169,29 +170,24 @@ pub trait RunMode: Sized {
             let fiber = sark_fiber::Config::new(task_cap);
             let mut watch = Watch::new();
             let hash = HashState::new(&session.driver(), Domain::for_listener(ROUTE));
-            let prepared = plan
-                .prepare_in::<wire::Identity, _, _, _, _>(
-                    wire::Identity,
-                    hash,
-                    &mut session.driver(),
-                )
-                .map_err(|cause| Build(BranchError::Second(BuildError::Create(cause))))?;
-            let prepared = prepared.try_config(timers, ()).map_err(|cause| {
-                Build(BranchError::Second(BuildError::Factory(Protocol(cause))))
-            })?;
-            let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
+            let (pending, prepared) = plan
+                .prepare_in(wire::Identity, hash, &mut session.driver())
+                .map_err(|cause| Build(BuildError::Create(cause)))?;
+            let due = timers;
+            let router = H2TaskApp::try_h2(
                 brand,
                 state,
                 fiber,
+                pending,
                 prepared.binding(session.driver().driver_ref()),
             )
-            .map_err(|cause| Build(BranchError::First(cause)))?;
-            state.layout.set(Some(router.layout()));
+            .map_err(|cause| Build(BuildError::Factory(cause)))?
+            .with_timer(due);
             let outcome = {
                 let (watch, wait) = watch.split();
                 let listener = prepared
                     .build(router, watch, &mut session.driver())
-                    .map_err(|cause| Build(BranchError::Second(cause)))?;
+                    .map_err(|cause| Build(BuildError::Create(cause)))?;
                 Session::run_for(session, listener, Duration::from_secs(2), |app| {
                     app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                 })
@@ -209,7 +205,7 @@ impl RunMode for mode::Disabled {
         self,
         plan: Plan<KeyTag<ROUTE>>,
         limit: usize,
-    ) -> (Tasks<KeyTag<ROUTE>>, Self::Deadlines) {
+    ) -> (Tasks<Plan<KeyTag<ROUTE>>>, Self::Deadlines) {
         (plan.tasks(limit), timers::Disabled)
     }
 }
@@ -222,7 +218,7 @@ impl RunMode for Config {
         self,
         plan: Plan<KeyTag<ROUTE>>,
         limit: usize,
-    ) -> (Tasks<KeyTag<ROUTE>>, Self::Deadlines) {
+    ) -> (Tasks<Plan<KeyTag<ROUTE>>>, Self::Deadlines) {
         (plan.tasks(limit), self)
     }
 }
@@ -238,7 +234,7 @@ where
         self,
         plan: Plan<KeyTag<ROUTE>>,
         limit: usize,
-    ) -> (Tasks<KeyTag<ROUTE>, Self>, Self::Deadlines) {
+    ) -> (Tasks<Plan<KeyTag<ROUTE>>, Self>, Self::Deadlines) {
         (
             plan.tasks(limit).observe(self.into_inner()),
             timers::Disabled,
@@ -283,13 +279,9 @@ impl Server {
             |(), _, session| mode.run(plan, session, state, *task_cap),
             finish,
         );
-        let (invalid, timer, layout) = state.observed();
-        if invalid || timer.is_some() || layout != Some(DUPLEX_LAYOUT) {
-            return Err(Failure::Handler {
-                invalid,
-                timer,
-                layout,
-            });
+        let (invalid, timer) = state.observed();
+        if invalid || timer.is_some() {
+            return Err(Failure::Handler { invalid, timer });
         }
         let events = reports.into_events().map_err(Failure::Reclaim)?;
         if !events.is_empty() {
@@ -399,7 +391,7 @@ pub const EXTENDED: [Entry<'static>; 6] = [
 ];
 
 use dope::core::executor::task::storage::fixed::schedule::queue::PrepareError;
-use sark_h2::server::runtime::startup::{self, Failure::Protocol};
+use sark_h2::server::runtime::startup;
 
 #[derive(Debug)]
 pub enum Failure {
@@ -408,10 +400,9 @@ pub enum Failure {
     Handler {
         invalid: bool,
         timer: Option<sleep::Error>,
-        layout: Option<(usize, usize)>,
     },
     Reclaim(reclaim::Error),
-    Retired(Vec<Reclaimed>),
+    Retired(Vec<crate::common::Reported>),
 }
 
-type Install = BranchError<PrepareError, BuildError<startup::Failure<Infallible>>>;
+type Install = BuildError<startup::Failure<PrepareError>>;

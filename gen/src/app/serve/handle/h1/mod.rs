@@ -3,7 +3,10 @@ use quote::quote;
 
 use crate::{
     app::{
-        serve::{flat, handle::{self, dispatch::Dispatch, head::Names}},
+        serve::{
+            flat,
+            handle::{self, dispatch::Dispatch, head::Names},
+        },
         spec::State,
     },
     handler::names,
@@ -13,7 +16,6 @@ use crate::{
 mod app;
 pub(super) mod plan;
 mod route;
-mod output;
 
 pub(in crate::app::serve) fn build(
     paths: &Paths,
@@ -24,11 +26,9 @@ pub(in crate::app::serve) fn build(
     direct: &flat::Flat,
 ) -> TokenStream {
     let defs = &plan.state.definition;
-    let output = output::build(paths, context, direct);
     let app_code = app::build(paths, context, plan, dispatch, names, direct);
     let body = quote! {
         #defs
-        #output
         #app_code
     };
     if matches!(context.plan.spec.state, State::Value(_)) {

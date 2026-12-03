@@ -7,7 +7,7 @@ use dope::manifold::client::port;
 use dope::manifold::client::session::codec::staging;
 use dope::manifold::client::session::ingress;
 use dope::manifold::network::client::topology::plan::{Local, Plan, Spec, Standard};
-use dope::manifold::network::connection::egress::metadata::arena;
+use dope::manifold::network::conn::egress::metadata::arena;
 use dope::manifold::service::health;
 use errors::Claim;
 use hold::limits;

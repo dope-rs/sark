@@ -1,10 +1,11 @@
 pub mod topology;
+use dope::core::dope_sys::io::reactor::event;
 use std::{cell, net, task::Poll};
 
 use dope::core::driver::life::creation;
 use dope::core::executor::task::{self, PollFn, wait};
 use dope::core::executor::{drive, session};
-use dope::core::io;
+
 use dope_test::fibers;
 use o3::alloc;
 use sark_ws::{
@@ -85,13 +86,19 @@ impl Probe {
         self
     }
 
-    pub fn run<Report: io::Report>(
+    pub fn run<Report: event::Report<Event = crate::common::Reported>>(
         self,
         goal: Goal<'_>,
         policy: &mut Report,
         finish: impl for<'cause> FnOnce(
             Result<
-                Result<session::Result<Result<Observation, Failure>>, topology::Error>,
+                Result<
+                    Result<
+                        Result<Observation, Failure>,
+                        session::Error<Result<Observation, Failure>>,
+                    >,
+                    topology::Error,
+                >,
                 creation::Cause<'cause, &'cause alloc::Error>,
             >,
         ) -> Result<Observation, Failure>,

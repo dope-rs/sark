@@ -3,7 +3,7 @@ use std::mem;
 use dope::core::Errno;
 use dope::core::driver::schedule::ready::wake::{fanout, table};
 use dope::manifold::client::{close, conn};
-use dope::manifold::network::connection::egress::reserve::exact;
+use dope::manifold::network::conn::egress::reserve::exact;
 use dope::manifold::client::open;
 use o3::{
     buffer::{hold, write::consume::scope},

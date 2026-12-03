@@ -22,10 +22,7 @@ use crate::{
     manifold::{
         self, requests,
         server::{
-            Session,
-            deadline::state::State,
-            failure, rotation,
-            task::ingress::{head, item::Item},
+            self, Session, deadline::state::State, failure, rotation, task::ingress::item::Item,
         },
     },
 };
@@ -52,7 +49,7 @@ pub(in crate::manifold::server) fn accept<
 where
     L: rotation::Policy<'d>,
     E: State<'d>,
-    R: head::Application<'d, ID>,
+    R: server::raw::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     O::Retention: release::Mode,

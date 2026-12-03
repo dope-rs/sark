@@ -1,4 +1,4 @@
-use dope::manifold::network::connection::egress;
+use dope::manifold::network::conn::egress;
 use o3::buffer::{
     storage::{self, NonEmpty, Shared},
     write::{self, consume::Consume as _},

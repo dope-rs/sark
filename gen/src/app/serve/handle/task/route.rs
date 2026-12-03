@@ -46,7 +46,6 @@ pub(super) fn h3_begin(
         limit,
         this,
         code,
-        outcome,
     ] = names.locals([
         "__root",
         "__input",
@@ -58,7 +57,6 @@ pub(super) fn h3_begin(
         "__limit",
         "this",
         "__head_status",
-        "__outcome",
     ]);
     let [f_core, f_state] = ["core", "state"].map(tokens::local);
     let entries: Vec<_> = context
@@ -71,13 +69,7 @@ pub(super) fn h3_begin(
         if ::core::matches!(#boundary, #core::manifold::stream::Boundary::End) {
             #native.input_end(&#root);
         }
-        match #root.vacant(#input.into_vacant()).status(#code, &mut #native) {
-            #h3::manifold::server::task::ingress::head::Outcome::Close(#code) => {
-                #native.close(#code);
-                #h3::manifold::server::task::ingress::head::Outcome::Done
-            }
-            #outcome => #outcome,
-        }
+        #root.vacant(#input.into_vacant()).status(#code, #native);
     };
     let select = parser.parse(
         paths,
@@ -118,12 +110,12 @@ pub(super) fn h3_begin(
                     #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
                 >,
             >,
-            mut #native: #h3::manifold::server::task::ingress::head::Head<
-                '_, #scope, 'd, Self::Plan, #observer, #deadline, #buffer, #identity,
+            #native: &mut #h3::manifold::server::task::ingress::head::Head<
+                '_, #scope, 'd, Self, #observer, #deadline, #buffer, #identity,
             >,
             #limit: usize,
             #boundary: #core::manifold::stream::Boundary,
-        ) -> #h3::manifold::server::task::ingress::head::Outcome
+        )
         where
             Self: #loan,
             #origin: #core::body::credit::Origin,
@@ -194,8 +186,9 @@ fn h3_entry(
         quote! {
             if let ::core::result::Result::Err(#code) = #native.admitted(&#root, #boundary) {
                 drop(#head);
-                #root.vacant(#input.into_vacant()).reserve();
-                return #h3::manifold::server::task::ingress::head::Outcome::Close(#code);
+                let mut #root = #root.vacant(#input.into_vacant());
+                #root.reserve();
+                return #native.close(#code);
             }
         }
     } else {
@@ -207,16 +200,28 @@ fn h3_entry(
             quote!(<#schema as #core::route::Schema>::Body)
         };
         quote! {
-            let #start = match #native.start::<#buffer, Self, _>(
-                &#root, <#route>::MAX_BODY, #length, #limit, #boundary,
-            ) {
+            let #start = match #core::body::admit::Plan::new(
+                <#buffer as #core::body::flow::raw::Buffer<'d>>::INTAKE.retention(),
+                <#route>::MAX_BODY,
+                #core::body::admit::Length::from_option(#length),
+            ).try_start(#limit, #boundary) {
                 ::core::result::Result::Ok(#start) => #start,
                 ::core::result::Result::Err(#outcome) => {
+                    if #boundary == #core::manifold::stream::Boundary::End {
+                        #native.input_end(&#root);
+                    }
                     drop(#head);
-                    #root.vacant(#input.into_vacant()).reserve();
-                    return #outcome;
+                    let mut #root = #root.vacant(#input.into_vacant());
+                    #root.reserve();
+                    return #root.reject_input(#h3::frame::ErrorCode::from(&#outcome), #native);
                 }
             };
+            if let ::core::result::Result::Err(#code) = #native.admitted(&#root, #boundary) {
+                drop(#head);
+                let mut #root = #root.vacant(#input.into_vacant());
+                #root.reserve();
+                return #native.close(#code);
+            }
         }
     };
     let guarded = if let Some(guard) = handle::guard_type(&item.entry.guards) {
@@ -232,10 +237,15 @@ fn h3_entry(
                 ::core::ops::ControlFlow::Continue(#head) =>
                     <<#schema as #core::route::Schema>::Head
                         as #core::request::Read<#schema>>::project(#head),
-                ::core::ops::ControlFlow::Break(#response) => {
-                    return #root.vacant(#input.into_vacant()).guarded(
-                        #response, #native,
-                    );
+                ::core::ops::ControlFlow::Break(::core::result::Result::Ok(#response)) => {
+                    return #root.vacant(#input.into_vacant()).guarded(#response, #native);
+                }
+                ::core::ops::ControlFlow::Break(::core::result::Result::Err(#response)) => {
+                    let #code = #root.id();
+                    let mut #root = #root.vacant(#input.into_vacant());
+                    #root.reserve();
+                    let #code = #native.error(#code, #response);
+                    return #root.reject_input(#code, #native);
                 }
             };
         }
@@ -255,7 +265,7 @@ fn h3_entry(
             drop(#head);
             #root.vacant(#input.into_vacant()).status(
                 #http::payload::response::status::Code::INTERNAL_SERVER_ERROR,
-                &mut #native,
+                #native,
             )
         },
         _ if item.kind == spec::Kind::Fiber => {
@@ -283,10 +293,9 @@ fn h3_entry(
                     ::core::result::Result::Ok(#id) => #id,
                     ::core::result::Result::Err(_) => {
                         drop(#head);
-                        #root.vacant(#vacant).reserve();
-                        return #h3::manifold::server::task::ingress::head::Outcome::Reject(
-                            #h3::frame::ErrorCode::ExcessiveLoad,
-                        );
+                        let mut #root = #root.vacant(#vacant);
+                        #root.reserve();
+                        return #root.reject_input(#h3::frame::ErrorCode::ExcessiveLoad, #native);
                     }
                 };
                 let #fields = match #own::fields(
@@ -295,7 +304,7 @@ fn h3_entry(
                 ) {
                     ::core::result::Result::Ok(#fields) => #fields,
                     ::core::result::Result::Err(#error) => {
-                        return #root.vacant(#vacant).status(#own::reject(#error).status(), &mut #native);
+                        return #root.vacant(#vacant).status(#own::reject(#error).status(), #native);
                     }
                 };
                 let #built = {
@@ -315,13 +324,12 @@ fn h3_entry(
                     }
                 };
                 if let ::core::result::Result::Err(#error) = #built {
-                    return #root.vacant(#vacant).status(#error.status(), &mut #native);
+                    return #root.vacant(#vacant).status(#error.status(), #native);
                 }
                 let #input = unsafe { #vacant.assume_init() };
-                let _ = #root.wait(
+                let _ = #root.wait::<true>(
                     #input, #h3::manifold::server::task::ingress::head::InputWork::PollRequired,
                 );
-                #h3::manifold::server::task::ingress::head::Outcome::Done
             }
         }
         _ => {
@@ -357,6 +365,9 @@ pub(super) fn h3_push(
     let core = &paths.core;
     let inline = quote!(());
     let incoming = Body::name(spec);
+    let state = spec.state.ty();
+    let [f_core, f_state] = ["core", "state"].map(tokens::local);
+    let this = names.local("this");
     let [loan, scope] = names.lives(["__loan", "__scope"]);
     let [origin, observer, deadline, buffer, id] = names.idents([
         "__Origin",
@@ -365,12 +376,23 @@ pub(super) fn h3_push(
         "__Buffer",
         "__H3_ID",
     ]);
-    let [root, input, ledger, native, source, boundary, request, conn] = names.locals([
+    let [
+        root,
+        input,
+        ledger,
+        native,
+        source,
+        bytes,
+        boundary,
+        request,
+        conn,
+    ] = names.locals([
         "__root",
         "__input",
         "__ledger",
         "__native",
         "__source",
+        "__bytes",
         "__boundary",
         "__request",
         "__connection",
@@ -388,6 +410,7 @@ pub(super) fn h3_push(
             .entry
             .schema(paths, spec.state.ty(), &names.lifetime("env"));
         let task = item.kind == spec::Kind::Fiber;
+        let route = &item.entry.route;
         let stage = if task {
             Stage::Receiving(Phase::Open)
         } else {
@@ -417,16 +440,22 @@ pub(super) fn h3_push(
                         _, _, _,
                     >(
                         #input, #raw::#end_tag,
-                        #ledger, #native, #source, #boundary, #request, #conn,
+                        #ledger, #native, #source, #bytes, #boundary, #request, #conn,
                     )
                 }
             }
         } else {
+            let raw = Body::raw(spec);
+            let stream = item.kind == spec::Kind::Stream;
+            let tag = body::tag(if stream { &finished } else { &open });
             quote! {
+                const { <Self::Incoming>::__LAYOUT };
+                let #this = self.#f_core.#f_state;
                 let #body = ::core::ptr::NonNull::from(#body);
                 unsafe {
-                    #root.push_buffer::<#codec, _, _, _>(
-                        #input, #body, #ledger, #native, #source, #request, #conn,
+                    #root.push_buffer::<#stream, #route, #state, #schema, _, _, _, _>(
+                        #input, #body, #raw::#tag, #this, #ledger, #native,
+                        #source, #bytes, #boundary, #request, #conn,
                     )
                 }
             }
@@ -446,7 +475,6 @@ pub(super) fn h3_push(
                 let #error = #core::body::Error::InputFinished;
                 let #code = #h3::frame::ErrorCode::from(&#error);
                 #root.push_error(#input, #ledger, #native, #error, #code);
-                None
             }
         });
     }
@@ -462,19 +490,21 @@ pub(super) fn h3_push(
         fn push_input<
             #loan, #scope, #origin, #observer, #deadline, #buffer,
         >(
+            &self,
             #root: #h3::manifold::server::raw::Input<#loan, 'd, Self, #observer::Retention, #origin, #id>,
             mut #input: #core::body::credit::raw::Loan<
                 #core::o3::mem::slot::Occupied<#loan, Self::Incoming>, #origin,
             >,
             #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: #h3::manifold::server::task::ingress::head::Head<
-                '_, #scope, 'd, Self::Plan, #observer, #deadline, #buffer, #id,
+            #native: &mut #h3::manifold::server::task::ingress::head::Head<
+                '_, #scope, 'd, Self, #observer, #deadline, #buffer, #id,
             >,
             #source: Option<#core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>,
+            #bytes: usize,
             #boundary: #core::manifold::stream::Boundary,
             #request: #core::body::credit::Limits,
             #conn: #core::body::credit::Limits,
-        ) -> Option<#h3::manifold::server::task::ingress::head::InputWork>
+        )
         where
             Self: #loan,
             #origin: #core::body::credit::Origin,
@@ -486,7 +516,7 @@ pub(super) fn h3_push(
                 >,
             #observer::Retention: #h3::quic::stream::release::Mode,
             #deadline: #h3::manifold::server::deadline::state::State<'d>,
-            #buffer: #h3::quic::stream::Recv,
+            #buffer: #h3::quic::stream::Retain<'d>,
         { #body }
     }
 }
@@ -552,7 +582,8 @@ pub(super) fn h3_poll(
                 .product(paths, context.plan.spec, item)
                 .layout;
             let open = Stage::Receiving(Phase::Open).name(item);
-            let slot = serve::Task::new(item, task).slot();
+            let task = serve::Task::new(item, task);
+            let case = flat::case(queued, &task.phase("Future"));
             let maker = syn::Index::from(kind.slot);
             let (count, quota) = flat::quota(kind.quota, quote!(#this.#f_quotas));
             arms.extend(quote! {
@@ -569,10 +600,10 @@ pub(super) fn h3_poll(
                     let #this = self.as_mut().project().#f_core.project();
                     unsafe {
                         #root.poll_task::<
-                            #schema, _, _, _, _, _, _, _, #slot, #count,
+                            #schema, _, _, _, _, _, _, _, _, _, #count,
                         >(
                             #input, #pointer.cast::<#layout>(), #ledger, #native, #budget,
-                            #parent, #this.#f_tasks, #quota, &#this.#f_makers.#maker,
+                            #parent, #this.#f_tasks, #quota, #case::Value, &#this.#f_makers.#maker,
                             #this.#f_state, #this.#f_timer,
                         )
                     }
@@ -582,7 +613,7 @@ pub(super) fn h3_poll(
             let open = Stage::Buffered(Phase::Open).name(item);
             arms.extend(quote! {
                 #incoming::#open { .. } => ::core::ops::ControlFlow::Continue(
-                    #root.wait(#input, #h3::manifold::server::task::ingress::head::InputWork::NeedInput),
+                    #root.wait::<true>(#input, #h3::manifold::server::task::ingress::head::InputWork::NeedInput),
                 ),
             });
             if let serve::Mode::Stream { task } = &item.mode {
@@ -650,8 +681,8 @@ pub(super) fn h3_poll(
                 #core::o3::mem::slot::Occupied<#loan, Self::Incoming>, #origin,
             >,
             #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: #h3::manifold::server::task::ingress::head::Head<
-                '_, #scope, 'd, Self::Plan, #observer, #deadline, #buffer, #id,
+            #native: &mut #h3::manifold::server::task::ingress::head::Head<
+                '_, #scope, 'd, Self, #observer, #deadline, #buffer, #id,
             >,
             #budget: ::core::num::NonZero<usize>,
             #parent: #fiber::dope::core::driver::schedule::ready::Target<'d>,
@@ -688,17 +719,7 @@ pub(super) fn h3_finish(
         "__Buffer",
         "__H3_ID",
     ]);
-    let [
-        root,
-        input,
-        ledger,
-        native,
-        pointer,
-        this,
-        error,
-        head,
-        body,
-    ] = names.locals([
+    let [root, input, ledger, native, pointer, this, error] = names.locals([
         "__root",
         "__input",
         "__ledger",
@@ -706,8 +727,6 @@ pub(super) fn h3_finish(
         "__pointer",
         "this",
         "__error",
-        "__head",
-        "__body",
     ]);
     let [f_core, f_state] = ["core", "state"].map(tokens::local);
     let mut arms = TokenStream::new();
@@ -741,55 +760,37 @@ pub(super) fn h3_finish(
         } else {
             &finished
         });
-        let layout = stage.product(paths, spec, item).layout;
-        let finish = if task {
-            quote!(unsafe { <#layout>::close(&mut #input, #raw::#tag) })
-        } else {
-            quote!(unsafe { <#layout>::buffer(&mut #input) })
-        };
         let complete = if task {
+            let layout = stage.product(paths, spec, item).layout;
             quote! {
-                let #input = unsafe { #input.assume_init() };
-                let _ = #root.wait(
-                    #input, #h3::manifold::server::task::ingress::head::InputWork::PollRequired,
-                );
-            }
-        } else {
-            let ready = Stage::Buffered(Phase::Finished)
-                .product(paths, spec, item)
-                .layout;
-            if stream {
-                quote! {
-                    let #pointer = #input.as_mut_ptr().cast::<#ready>();
-                    unsafe { ::core::ptr::addr_of_mut!((*#pointer.as_ptr()).tag).write(#raw::#tag); }
-                    let #input = unsafe { #input.assume_init() };
-                    let _ = #root.wait(
-                        #input, #h3::manifold::server::task::ingress::head::InputWork::PollRequired,
-                    );
-                }
-            } else {
-                quote! {
-                    let #this = self.#f_core.#f_state;
-                    let #pointer = #input.as_mut_ptr().cast::<#ready>();
-                    let #input = unsafe { #input.project(#pointer) };
-                    let (#head, #body) = #core::decode::incoming::raw::Buffered::take(#input);
-                    unsafe { #root.respond::<false, #route, #state, #schema, _, _, _>(
-                        #body, #head, #this, #ledger, #native,
-                    ); }
-                }
-            }
-        };
-        arms.extend(quote! {
-            #incoming::#open { .. } => {
                 const { <Self::Incoming>::__LAYOUT };
                 let mut #input = #input.into_uninit();
-                match #finish {
-                    ::core::result::Result::Ok(()) => { #complete }
+                match unsafe { <#layout>::close(&mut #input, #raw::#tag) } {
+                    ::core::result::Result::Ok(()) => {
+                        let #input = unsafe { #input.assume_init() };
+                        let _ = #root.wait::<true>(
+                            #input,
+                            #h3::manifold::server::task::ingress::head::InputWork::PollRequired,
+                        );
+                    }
                     ::core::result::Result::Err(#error) => {
                         #root.end_error(unsafe { #input.assume_init() }, #ledger, #native, #error);
                     }
                 }
             }
+        } else {
+            quote! {
+                const { <Self::Incoming>::__LAYOUT };
+                let #this = self.#f_core.#f_state;
+                unsafe {
+                    #root.finish_body::<#stream, #route, #state, #schema, _, _, _, _>(
+                        #input, #raw::#tag, #this, #ledger, #native,
+                    );
+                }
+            }
+        };
+        arms.extend(quote! {
+            #incoming::#open { .. } => { #complete }
         });
         if item.kind != spec::Kind::Sync {
             arms.extend(quote! {
@@ -817,8 +818,8 @@ pub(super) fn h3_finish(
                 #core::o3::mem::slot::Occupied<#loan, Self::Incoming>, #origin,
             >,
             #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: #h3::manifold::server::task::ingress::head::Head<
-                '_, #scope, 'd, Self::Plan, #observer, #deadline, #buffer, #id,
+            #native: &mut #h3::manifold::server::task::ingress::head::Head<
+                '_, #scope, 'd, Self, #observer, #deadline, #buffer, #id,
             >,
         )
         where

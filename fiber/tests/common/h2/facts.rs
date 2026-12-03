@@ -7,6 +7,8 @@ use o3::buffer::{
     write::{self, SpareExt as _},
 };
 
+use crate::common::chunks::Trace;
+
 pub const ROUTE: u8 = 0;
 
 #[derive(Default)]
@@ -17,13 +19,12 @@ pub struct State {
     pub header: Cell<Option<[u8; 28]>>,
     pub invalid: Cell<bool>,
     pub sleep: Cell<Option<sleep::Error>>,
-    pub layout: Cell<Option<(usize, usize)>>,
-    pub stream: Rc<crate::common::chunks::Trace>,
+    pub stream: Rc<Trace>,
 }
 
 impl State {
-    pub fn observed(&self) -> (bool, Option<sleep::Error>, Option<(usize, usize)>) {
-        (self.invalid.get(), self.sleep.get(), self.layout.get())
+    pub fn observed(&self) -> (bool, Option<sleep::Error>) {
+        (self.invalid.get(), self.sleep.get())
     }
 
     pub fn with_guard(guard: GuardProbe) -> Self {
@@ -33,9 +34,10 @@ impl State {
         }
     }
 
-    pub fn guard_counts(&self) -> (usize, usize) {
-        let guard = self.guard.as_ref().expect("guard fixture");
-        (guard.checks.get(), guard.handlers.get())
+    pub fn guard_counts(&self) -> Option<(usize, usize)> {
+        self.guard
+            .as_ref()
+            .map(|guard| (guard.checks.get(), guard.handlers.get()))
     }
 
     pub fn try_body() -> Result<Self, storage::AllocError> {

@@ -6,7 +6,7 @@ use dope::{
         io::transfer,
     },
     manifold::network::{
-        connection::egress::{NonEmpty, exec, pair, reserve::demand},
+        conn::egress::{NonEmpty, exec, pair, reserve::demand},
         listener::conn,
         wire,
     },
@@ -16,8 +16,9 @@ use o3::{
     buffer::{
         bytes::window::reserve,
         hold, pool,
-        resident::bound::Bound,
+        resident::{self, bound::Bound},
         segments,
+        storage::Shared,
         write::{self, Sink, consume},
     },
     mem::{self, Return},
@@ -26,18 +27,22 @@ use sark_core::{
     life::{exchange, owners},
     manifold::client::io,
 };
-use sark_http::owner::{self, cause};
+use sark_http::{
+    field::metadata::section::rules,
+    owner::{self, cause},
+};
 
 use crate::{
     conn::{
-        machine::ops::state,
+        event,
+        machine::{self, ops::state},
         outputs,
         outputs::{limits, payloads},
     },
     flow,
     frame::{controls, numbers},
     server::{
-        runtime::output::{End, Failure, Progress, State},
+        runtime::output::{End, Failure, Progress},
         task::Transport,
     },
     stream,
@@ -412,34 +417,35 @@ const _: () = {
     );
 };
 
-pub(crate) fn finish<'d, ID: Identity, W, C, B, G, M>(
-    state: &mut C,
+pub(crate) fn finish<'d, ID: Identity, W, F, E, B, G, M>(
+    carrier: &mut machine::Connection<
+        'd,
+        crate::ServerRole,
+        F,
+        Shared<resident::State<'d>>,
+        rules::RejectPush,
+        E,
+    >,
     conn: &mut conn::Ctx<'_, '_, 'd, ID, W, B, M::Tag, exec::Guaranteed<G>>,
     driver: &mut driver::Local<'d>,
-    error: Option<numbers::ErrorCode>,
+    end: End,
     mode: &mut M,
 ) -> Result<Progress, (Failure, Progress)>
 where
     W: wire::Spec + 'd,
-    C: State<'d>,
+    F: rules::Policy,
+    E: event::Evidence,
     B: data::raw::Payload<'d>,
     segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<B>,
     G: Bound,
     M: Transport<'d, ID>,
 {
-    use dope::manifold::network::listener::conn::write::{self, body, error::Admission, output};
+    use dope::manifold::network::listener::conn::write::{self, body, error::Admission};
 
-    let end = match error {
-        Some(error) => {
-            state.protocol().control().goaway(error);
-            End::Close
-        }
-        None => state.settle(),
-    };
     let owner = conn.id();
     let mut progress = Progress::Blocked;
     'flush: loop {
-        if !state.protocol().transfer().has_write() {
+        if !carrier.transfer().has_write() {
             if matches!(end, End::Close) {
                 conn.close_after();
             }
@@ -447,7 +453,7 @@ where
         }
         let failure = 'admit: {
             let mut storage = MaybeUninit::uninit();
-            let mut native = match conn.try_output(driver, &mut storage) {
+            let mut native = match write::raw::Output::try_new(conn, driver, &mut storage) {
                 Ok(native) => native,
                 Err(Admission::Deferred(_) | Admission::Closed) => {
                     return Ok(progress);
@@ -457,7 +463,7 @@ where
                 }
             };
             let failure = 'prepare: {
-                let protocol = state.protocol();
+                let protocol = &mut *carrier;
                 let (selected, prefix) = protocol
                     .egress
                     .outbound
@@ -477,7 +483,7 @@ where
                 let cause = match slot {
                     None => {
                         let Some(total) = prefix.len().nonzero() else {
-                            write::Output::finish(native, write::End::Open);
+                            write::raw::Output::finish(native, write::End::Open);
                             return Ok(progress);
                         };
                         let drained = bytes.total() + *retained == total.widen().get();
@@ -501,7 +507,7 @@ where
                             (End::Close, false) | (End::Keep, _) => write::End::Open,
                         };
                         protocol.state.flush_resets(&mut tail);
-                        write::Output::finish(native, end);
+                        write::raw::Output::finish(native, end);
                         progress = Progress::Committed;
                         continue 'flush;
                     }
@@ -543,7 +549,7 @@ where
                             };
                             protocol.state.accept_write(credit);
                             protocol.state.flush_resets(&mut tail);
-                            write::Output::finish(native, end);
+                            write::raw::Output::finish(native, end);
                             progress = Progress::Committed;
                             continue 'flush;
                         }
@@ -618,10 +624,10 @@ where
                             } else {
                                 hold::Charge::default()
                             };
-                            let tag = M::owned(stream);
+                            let tag = stream.into();
                             // SAFETY: geometry and total describe this body and its initialized prefix.
                             let result = unsafe {
-                                output::raw::publish_admitted(
+                                write::raw::Output::try_commit(
                                     native, body, geometry, total, tag, end,
                                 )
                             };
@@ -714,12 +720,12 @@ where
                             };
                             protocol.state.flush_resets(&mut tail);
                             let result = unsafe {
-                                output::raw::publish_admitted(
+                                write::raw::Output::try_commit(
                                     native,
                                     body,
                                     geometry,
                                     total,
-                                    M::owned(stream),
+                                    stream.into(),
                                     end,
                                 )
                             };
@@ -736,7 +742,7 @@ where
                         conn.close_after();
                         return Err((Failure::Mismatch(cause), progress));
                     }
-                    cause => conn.reject_write(cause),
+                    cause => conn.reject(conn::Failure::Write(cause)),
                 }
                 return Ok(progress);
             };

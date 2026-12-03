@@ -1,4 +1,3 @@
-use sark_h3::manifold::server::task::ingress::head;
 use std::{net::SocketAddr, rc::Rc};
 
 use dope::core::control;
@@ -8,13 +7,13 @@ use dope_quic::{
     runtime::endpoint,
     stream::RecvBuffer,
 };
-use dope_test::harness::peer::{self as native, udp::Socket};
+use dope_test::harness::peer::{self, udp::Socket};
 use sark_core::life::Event;
-use sark_h3::manifold::{Phase, server};
+use sark_h3::manifold::{self, Phase, server};
 
-use super::{
+use crate::common::h3::{
     Client,
-    proof::{DIALER, Dispatch, LISTENER, Shared},
+    proof::{DIALER, Dispatch, Failure, LISTENER, Shared},
 };
 
 #[pin_project::pin_project]
@@ -23,7 +22,7 @@ use super::{
 #[coordinate]
 pub(crate) struct Native<'a, 'd, A, O>
 where
-    A: head::Application<'d, LISTENER>,
+    A: server::raw::Application<'d, LISTENER>,
     O: server::Mode<'d, LISTENER>,
 {
     #[pin]
@@ -39,17 +38,9 @@ where
         endpoint::Run<server::Tasks>,
     >,
     #[dispatcher(state)]
-    pub(crate) forward: Socket<'static>,
+    pub(crate) relay: [(Socket<'a>, SocketAddr); 2],
     #[dispatcher(state)]
-    pub(crate) reverse: Socket<'static>,
-    #[dispatcher(state)]
-    pub(crate) client_address: SocketAddr,
-    #[dispatcher(state)]
-    pub(crate) server_address: SocketAddr,
-    #[dispatcher(state)]
-    pub(crate) relay_address: SocketAddr,
-    #[dispatcher(state)]
-    pub(crate) connect: Option<(Authority, param::Set)>,
+    pub(crate) connect: Option<(SocketAddr, Authority, param::Set)>,
     #[dispatcher(state)]
     pub(crate) proof: Rc<Shared<'a>>,
     #[dispatcher(state)]
@@ -62,87 +53,101 @@ where
 
 impl<'a, 'd, A, O> Native<'a, 'd, A, O>
 where
-    A: head::Application<'d, LISTENER>,
+    A: server::raw::Application<'d, LISTENER>,
     O: server::Mode<'d, LISTENER>,
 {
     fn coordinate(mut this: native_coord::Fields<'_, 'a, 'd, A, O>) -> control::Flow {
-        let now = this.step.now();
-        if let Some((auth, params)) = this.connect.take() {
-            this.client
-                .connect(now, *this.relay_address, &auth, params, vec![0x71; 8])
-                .expect("client connection");
+        match Self::try_step(&mut this) {
+            Ok(flow) => flow,
+            Err(error) => {
+                this.proof.fail(error);
+                control::Flow::Idle
+            }
         }
-        let request = this.proof.read().expect("proof").replies.streams[0];
+    }
+
+    fn try_step(
+        this: &mut native_coord::Fields<'_, 'a, 'd, A, O>,
+    ) -> Result<control::Flow, Failure> {
+        let now = this.step.now();
+        if let Some((addr, auth, params)) = this.connect.take() {
+            this.client
+                .connect(now, addr, &auth, params, vec![0x71; 8])
+                .map_err(Failure::Connect)?;
+        }
+        let request = this.proof.read()?.replies.streams[0];
         if *this.phase == 0 && request.is_some() {
             *this.phase = 1;
         }
+        let reverse =
+            *this.phase == 0 || *this.phase == 3 || (*this.phase == 2 && *this.stop_before_fin);
+        let [first, second] = &*this.relay;
         let mut wire = [0; 2048];
-        match this.forward.recv_from(&mut wire) {
-            Err(native::Error::Syscall(error)) if error.is_block() => {}
-            received => {
-                let (len, from) = received.expect("client packet");
-                assert_eq!(from, *this.client_address);
-                assert_eq!(
-                    this.reverse
-                        .send_to(&wire[..len], *this.server_address)
-                        .expect("forward packet"),
-                    len,
-                );
-            }
-        }
-        if *this.phase == 0 || *this.phase == 3 || (*this.phase == 2 && *this.stop_before_fin) {
-            match this.reverse.recv_from(&mut wire) {
-                Err(native::Error::Syscall(error)) if error.is_block() => {}
-                received => {
-                    let (len, from) = received.expect("server packet");
-                    assert_eq!(from, *this.server_address);
-                    assert_eq!(
-                        this.forward
-                            .send_to(&wire[..len], *this.client_address)
-                            .expect("reverse packet"),
-                        len,
-                    );
-                }
-            }
+        for (input, output) in [(first, second), (second, first)]
+            .into_iter()
+            .take(1 + usize::from(reverse))
+        {
+            let (len, from) = match input.0.recv_from(&mut wire) {
+                Err(peer::Error::Syscall(error)) if error.is_block() => continue,
+                result => result.map_err(Failure::Peer)?,
+            };
+            assert_eq!(from, input.1);
+            assert_eq!(
+                output
+                    .0
+                    .send_to(&wire[..len], output.1)
+                    .map_err(Failure::Peer)?,
+                len,
+            );
         }
         let Some((_, stream)) = request else {
-            return control::Flow::More;
+            return Ok(control::Flow::More);
         };
-        let client_id = this.client.sole().expect("same client connection");
-        let server_id = this.server.sole().expect("same server connection");
+        let client = this
+            .client
+            .sole()
+            .ok_or_else(|| Failure::Scenario("same client connection missing".to_owned()))?;
+        let server = this
+            .server
+            .sole()
+            .ok_or_else(|| Failure::Scenario("same server connection missing".to_owned()))?;
         if *this.phase == 1
-            && this.proof.read().expect("proof").trace.events.iter().any(
+            && this.proof.read()?.trace.events.iter().any(
                 |event| matches!(event, Event::ExchangeRetired(exchange) if exchange.stream() == stream),
             )
         {
-            this.server.select_application(now, server_id).expect("server scope").run(
+            this.server.select(now, server).map_err(Failure::Access)?.run(
                 |state, mut quic| {
-                    assert!(matches!(state.phase(&mut quic, stream).expect("request phase"), Phase::Missing));
-                    let recv = quic.resolve_recv(stream).expect("receive identity");
+                    assert!(matches!(state.phase(&mut quic, stream).map_err(Failure::Receive)?, Phase::Missing));
+                    let recv = quic.resolve_recv(stream).map_err(Failure::Stream)?;
                     assert!(!quic.is_recv_eof(recv), "request FIN was not sent");
+                    Ok::<_, Failure>(())
                 },
-            );
-            this.client.select_application(now, client_id).expect("client scope").run(
+            )?;
+            this.client.select(now, client).map_err(Failure::Access)?.run(
                 |link, mut quic| {
-                    assert!(quic.view().stopped(stream).expect("send identity").is_none());
-                    let (id, data) = this.proof.write().expect("proof").tail(0)
-                        .expect("tail").expect("unsent tail");
-                    link.h3.send().data(id, data.bytes, data.body_boundary()).expect("late DATA");
-                    link.h3.egress().settle_scope(&mut quic).expect("late DATA queue");
+                    assert!(quic.view().stopped(stream).map_err(Failure::Stream)?.is_none());
+                    let (id, data) = this.proof.write()?.tail(0)?.ok_or_else(|| {
+                        Failure::Scenario("unsent tail missing".to_owned())
+                    })?;
+                    link.h3.send().data(id, data.bytes, data.body_boundary()).map_err(Failure::Send)?;
+                    link.h3.egress().settle_scope(&mut quic).map_err(Failure::Flush)?;
+                    Ok::<_, Failure>(())
                 },
-            );
+            )?;
             *this.phase = 2;
         } else if *this.phase == 2 {
-            let eof = this.server.select_application(now, server_id).expect("server scope").run(
+            let eof = this.server.select(now, server).map_err(Failure::Access)?.run(
                 |state, mut quic| {
                     assert!(!quic.view().is_closing(), "late DATA closed the connection");
-                    let recv = quic.resolve_recv(stream).expect("receive identity");
+                    let recv = quic.resolve_recv(stream).map_err(Failure::Stream)?;
                     if !quic.is_recv_eof(recv) {
-                        return false;
+                        return Ok(false);
                     }
-                    assert!(matches!(state.phase(&mut quic, stream).expect("request phase"), Phase::Missing));
+                    assert!(matches!(state.phase(&mut quic, stream).map_err(Failure::Receive)?, Phase::Missing));
                     if let Some(handle) = quic.resident_handle(stream) {
-                        let released = quic.try_release(handle).expect("resident identity");
+                        let released = quic.try_release(handle)
+                            .map_err(|error| Failure::Receive(manifold::Error::Stale(error)))?;
                         assert!(
                             matches!(released, resident::Release::Vacant),
                             "request EOF binding: unbound={}, slot={:?}",
@@ -150,19 +155,17 @@ where
                             released.slot(),
                         );
                     }
-                    true
+                    Ok::<_, Failure>(true)
                 },
-            );
+            )?;
             if eof {
                 *this.delivered = true;
-                this.client.select_application(now, client_id).expect("followup scope").run(
-                    |link, mut quic| {
-                        link.try_send(this.proof, &mut quic, Dispatch::AfterFailure).expect("capacity reused");
-                    },
-                );
+                this.client.select(now, client).map_err(Failure::Access)?.run(
+                    |link, mut quic| link.try_send(this.proof, &mut quic, Dispatch::AfterFailure),
+                )?;
                 *this.phase = 3;
             }
         }
-        control::Flow::More
+        Ok(control::Flow::More)
     }
 }

@@ -10,7 +10,10 @@ use dope::core::executor::task::{
 use dope::{
     core::client,
     core::driver::route::Identity,
-    manifold::client::{close, conn, port},
+    manifold::client::{
+        close, conn,
+        port::{self, Slot, error::Write},
+    },
 };
 use dope_fiber::reply::recv;
 use o3::buffer::pool;
@@ -91,7 +94,8 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Stream<'app, 'd, B, ID> {
         let lane = claim.lane();
         let (wire, kind) = req.into_parts();
         let mut slot_storage = std::mem::MaybeUninit::uninit();
-        let item = match io.try_reserve(
+        let item = match Slot::try_new(
+            io,
             claim.region(),
             conn,
             wire,
@@ -103,10 +107,8 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Stream<'app, 'd, B, ID> {
                 let (wire, cause) = rejected.into_parts();
                 drop(wire);
                 return Err(match cause {
-                    port::write::Error::Unknown | port::write::Error::Inactive => {
-                        Error::NotConnected
-                    }
-                    port::write::Error::Rejected(cause) => {
+                    Write::Unknown | Write::Inactive => Error::NotConnected,
+                    Write::Rejected(cause) => {
                         Error::Capacity(capacity::Error::RequestEgress(cause))
                     }
                 });
@@ -131,7 +133,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Stream<'app, 'd, B, ID> {
             io,
             state: bound.bind(NonZero::<u8>::MIN),
         };
-        port::write::Slot::publish(item);
+        Slot::publish(item);
         Ok(stream)
     }
 }

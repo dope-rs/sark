@@ -23,7 +23,6 @@ use flow::report::Report;
 use io::ingress::schedule;
 use o3::{buffer::hold::evidence, depot::arena::hash::errors::Create};
 use owners::Projection;
-use requests::exchange::{Reset, Termination};
 use sark_core::{
     deadline::Poll,
     life::{self, audit, exchange, session},
@@ -36,7 +35,7 @@ use crate::{
     manifold,
     manifold::{
         flow, owners, requests,
-        server::{self, deadline, failure, rotation, startup, task::ingress::head},
+        server::{self, deadline, failure, rotation, startup},
     },
 };
 
@@ -67,7 +66,7 @@ pub(in crate::manifold) fn discard_response<C: Copy>(
 
 pub struct Session<
     'd,
-    A: head::Application<'d, ID>,
+    A: server::raw::Application<'d, ID>,
     const ID: u8,
     L: rotation::Policy<'d> = session::Disabled,
     E = deadline::Disabled,
@@ -81,7 +80,7 @@ pub struct Session<
 
 impl<
     'd,
-    A: head::Application<'d, ID>,
+    A: server::raw::Application<'d, ID>,
     L: rotation::Policy<'d>,
     E: State<'d>,
     M: release::Mode,
@@ -169,8 +168,8 @@ impl<
         discard_response(&mut self.h3, life, handle, id.stream_id())
             .map_err(|error| deadline::Expire::Credit(error.into()))?;
         let held = match self.requests.entries.entry(id) {
-            Ok(entry) => entry.reserve().ok(),
-            Err(_) => None,
+            Ok(entry) if entry.entry.get().entry.phase() == Phase::Reserved => Some(entry),
+            _ => None,
         };
         self.h3
             .ingress()
@@ -182,7 +181,7 @@ impl<
             .map_err(|error| deadline::Expire::Stop(error.into()))?;
         Projection::new(life, handle).reset_bound(conn, resident, code);
         match held {
-            Some(reserved) => reserved.discard(),
+            Some(entry) => entry.entry.discard(),
             None => {
                 self.requests
                     .stop::<_, _, false>(id, &mut self.h3, app.as_mut(), life, conn, resident, flow)
@@ -305,109 +304,6 @@ impl<
     pub(super) fn account(&mut self, report: Report) {
         if report.has_release() || report.flush() == Flush::Drained {
             self.requests.entries.resume();
-        }
-    }
-
-    pub(in crate::manifold::server) fn finish_input<
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        R: stream::Recv,
-    >(
-        &mut self,
-        app: &A,
-        life: &mut O,
-        quic: &mut scope::Access<'_, 'd, ID, R>,
-        handle: id::Handle<id::Driver<'d>, ID>,
-        id: requests::Id,
-        now: clock::Moment<'d>,
-    ) {
-        let stream = id.stream_id();
-        let finished = self.requests.try_finish(
-            id,
-            app,
-            head::Head {
-                h3: &mut self.h3,
-                deadline: &mut self.deadline,
-                life,
-                conn: quic,
-                handle,
-                now,
-            },
-        );
-        match finished {
-            Ok(Termination::InputFinished | Termination::Retained) => {}
-            Ok(Termination::Cancelled) => {
-                let retired =
-                    finish::removed(&mut self.h3, &mut self.deadline, now, quic, id, false);
-                exchange::Id::new(handle, stream).retire(life, life::Outcome::Cancelled);
-                if let Err(error) = retired {
-                    manifold::close_connection_scoped(quic, error.code());
-                }
-            }
-            Ok(Termination::Removed) => {
-                if let Err(error) =
-                    finish::removed(&mut self.h3, &mut self.deadline, now, quic, id, false)
-                {
-                    manifold::close_connection_scoped(quic, error.code());
-                }
-            }
-            Err(requests::Error::Lookup(error)) => life.diagnostic(&error),
-            Err(requests::Error::Identity) => {}
-            Err(error) => {
-                let code = error.code();
-                self.reject(life, quic, handle, id, code, now)
-            }
-        }
-    }
-    pub(in crate::manifold::server) fn reject<
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
-        R: stream::Recv,
-    >(
-        &mut self,
-        life: &mut O,
-        quic: &mut scope::Access<'_, 'd, ID, R>,
-        handle: id::Handle<id::Driver<'d>, ID>,
-        id: requests::Id,
-        code: frame::ErrorCode,
-        now: clock::Moment<'d>,
-    ) {
-        let stream = id.stream_id();
-        let resident = match self.h3.bind(quic, id.local()) {
-            Ok(resident) => resident,
-            Err(error) => {
-                manifold::close_connection_scoped(quic, error.code());
-                return;
-            }
-        };
-        if let Err(error) = self.h3.ingress().reject(quic, stream) {
-            life.diagnostic(&error);
-            manifold::close_connection_scoped(quic, error.code());
-            return;
-        }
-        let app = errors::Code::from_u16(code.wire_code());
-        if let Err(error) = quic.try_stop(resident, app) {
-            let error: manifold::Error = error.into();
-            manifold::close_connection_scoped(quic, error.code());
-            return;
-        }
-        let proof = life.body(exchange::Id::new(handle, stream));
-        match self.requests.reset(id, proof) {
-            Ok(Reset::Cancelled | Reset::Missing) => {}
-            Err(error) => {
-                manifold::close_connection_scoped(quic, error.code());
-                return;
-            }
-        }
-        Projection::new(life, handle).reset_bound(quic, resident, code);
-        if let Err(error) = self.finish(
-            quic,
-            id,
-            life,
-            exchange::Id::new(handle, stream),
-            life::Outcome::Rejected,
-            now,
-        ) {
-            manifold::close_connection_scoped(quic, error.code());
         }
     }
 

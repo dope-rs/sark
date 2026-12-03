@@ -2,16 +2,16 @@ use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, pin::Pin};
 
 use dope::{
     core::{
+        driver::Seed,
         driver::{self, route},
-        random,
     },
     manifold::{
         app::receive,
         network::{
-            connection::egress::{self, exec},
+            conn::egress::{self, exec},
             listener::{
                 conn,
-                conn::write::{End, Output, body, error},
+                conn::write::{self, End, body, error},
                 handler::{Application, failures},
             },
             wire::Identity,
@@ -95,9 +95,7 @@ impl App<'_> {
         self.facts.first.set(chunk.as_ref().first().copied());
         let length = chunk.as_ref().len();
         let mut output = MaybeUninit::uninit();
-        let output = native
-            .try_output(driver, &mut output)
-            .map_err(Error::Output)?;
+        let output = write::raw::Output::try_new(native, driver, &mut output).map_err(Error::Output)?;
         state
             .try_stage(switch::Transition::new(
                 Kind::Connect,
@@ -107,8 +105,8 @@ impl App<'_> {
                 },
             ))
             .map_err(Error::Stage)?;
-        let output = Output::stage(output, fixed::Body::new(&SWITCH_BYTES));
-        Output::try_publish(output, (), End::Open).map_err(Error::Publish)?;
+        let output = write::raw::Output::stage(output, fixed::Body::new(&SWITCH_BYTES));
+        write::raw::Output::try_publish(output, (), End::Open).map_err(Error::Publish)?;
         let retained = chunk.try_retain().map_err(Error::Retain)?;
         let tail = match retained.project(1..length) {
             Ok(tail) => tail,
@@ -134,7 +132,7 @@ impl<'w, 'observe: 'd, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for 
     type Input = receive::Coupled<true>;
     const NOTIFY: bool = true;
 
-    fn connection(self: Pin<&Self>, _: &random::Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(switch::Enabled::default())
     }
 

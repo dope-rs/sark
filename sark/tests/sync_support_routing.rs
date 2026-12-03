@@ -13,7 +13,7 @@ use dope::{
     manifold::{
         self,
         network::{
-            listener::{self, config, handler::failures},
+            listener::{self, config},
             wire,
         },
         timing,
@@ -35,7 +35,7 @@ fn static_uses_zero_flights() {
     use std::{io, num::NonZero, time::Duration};
 
     use dope::{core::driver::route::table::conn, manifold::app::env::quota};
-    use sark_h2::server::runtime::{self, app::App};
+    use sark_h2::server::runtime;
 
     let harness = Pair::bind().expect("H2 router harness");
     let plan = runtime::Plan::<KeyTag<0>>::new(
@@ -108,18 +108,19 @@ fn static_uses_zero_flights() {
                     plan,
                     &mut reports,
                     |plan, _, core| {
-                        let (install, protocol) = plan.into_install(wire::Identity);
-                        let app = App::<KeyTag<0>, _, wire::Identity>::try_sync(
-                            StaticRouter::new(),
-                            protocol,
-                            failures::Close,
-                        )
-                        .map_err(manifold::BuildError::Factory)?;
                         let hash =
                             HashState::new(&core.driver(), listener::Domain::for_listener(0));
-                        let prepared = install
-                            .prepare(hash, &mut core.driver())
+                        let (pending, prepared) = plan
+                            .tasks(1)
+                            .prepare_in(wire::Identity, hash, &mut core.driver())
                             .map_err(manifold::BuildError::Create)?;
+                        let app = StaticRouter::try_h2(
+                            sark::EmptyState::REF,
+                            sark_fiber::Config::new(0),
+                            pending,
+                            prepared.binding(core.driver().driver_ref()),
+                        )
+                        .map_err(manifold::BuildError::Factory)?;
                         let mut watch = listener::Watch::new();
                         let result = {
                             let (watch, wait) = watch.split();

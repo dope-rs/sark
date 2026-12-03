@@ -1,8 +1,10 @@
 use common::client::runtime::peer;
+use dope::{core::platform::thread, runtime::process::STACK};
 use dope_test::harness::{
     GUARD,
     peer::{AcceptScript, TcpAcceptor},
 };
+use std::convert::Infallible;
 pub mod common;
 
 use std::{mem, net::Shutdown, str, time::Duration};
@@ -82,20 +84,17 @@ fn rejects_invalid_headers() {
                 headers,
                 &[],
             )
-            .try_run(
-                |outcome| {
-                    let failure = (outcome)
-                        .err()
-                        .expect("invalid headers must fail before submission");
-                    assert!((failure.safety()) == (Safety::BeforeSubmit));
-                    assert!(matches!(
-                        failure.cause(),
-                        Error::Request(actual) if *actual == expected
-                    ));
-                },
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("HTTP request execution");
+            .try_run(|outcome| {
+                let failure = (outcome)
+                    .err()
+                    .expect("invalid headers must fail before submission");
+                assert!((failure.safety()) == (Safety::BeforeSubmit));
+                assert!(matches!(
+                    failure.cause(),
+                    Error::Request(actual) if *actual == expected
+                ));
+            })
+            .unwrap_or_else(|cause| panic!("{}: {:?}", "HTTP request execution", cause.cause()));
             peer::empty(&mut acceptor).expect("validation never submits any bytes");
         }
     }
@@ -110,58 +109,59 @@ fn failed_origin_keeps_slot() {
             .enter(
                 (),
                 |mut app| {
-                    let client = app.handle;
-                    let failed = app
-                        .app
-                        .drive(client.send(Method::POST, "/", &calls::OVERSIZED))
-                        .expect("request encoding");
-                    let failed = failed.err().expect("bounded request bytes");
-                    assert_eq!(failed.attempt(), 1);
-                    assert!(failed.safety() == Safety::BeforeSubmit);
-                    assert!(matches!(
-                        failed.cause(),
-                        Error::Capacity(capacity::Error::RequestBytes(_))
-                    ));
-                    let failed = app
-                        .app
-                        .drive(client.get(calls::INVALID))
-                        .expect("resolve request");
-                    let failed = failed.err().expect("invalid host");
-                    assert_eq!(failed.attempt(), 1);
-                    assert!(matches!(
-                        failed.cause(),
-                        Error::Connect(connect::Error::Resolve(_))
-                    ));
-                    let failed = app
-                        .app
-                        .drive(client.send(Method::CONNECT, calls::INVALID, &[]))
-                        .expect("combined failure request");
-                    assert!(matches!(
-                        failed
-                            .err()
-                            .expect("request error precedes resolve")
-                            .cause(),
-                        Error::Request(RequestError::UnsupportedTransition)
-                    ));
-                    let failed = app
-                        .app
-                        .drive(client.send(Method::CONNECT, calls::REJECTED, &[]))
-                        .expect("encoding request");
-                    assert!(matches!(
-                        failed.err().expect("unsupported method").cause(),
-                        Error::Request(RequestError::UnsupportedTransition)
-                    ));
-                    let reply = app
-                        .app
-                        .drive(client.get("/"))
-                        .expect("valid request")
-                        .expect("origin capacity retained");
-                    assert_eq!(reply.status().as_u16(), 204);
+                    Ok::<_, Infallible>({
+                        let client = app.handle;
+                        let failed = app
+                            .app
+                            .drive(client.send(Method::POST, "/", &calls::OVERSIZED))
+                            .expect("request encoding");
+                        let failed = failed.err().expect("bounded request bytes");
+                        assert_eq!(failed.attempt(), 1);
+                        assert!(failed.safety() == Safety::BeforeSubmit);
+                        assert!(matches!(
+                            failed.cause(),
+                            Error::Capacity(capacity::Error::RequestBytes(_))
+                        ));
+                        let failed = app
+                            .app
+                            .drive(client.get(calls::INVALID))
+                            .expect("resolve request");
+                        let failed = failed.err().expect("invalid host");
+                        assert_eq!(failed.attempt(), 1);
+                        assert!(matches!(
+                            failed.cause(),
+                            Error::Connect(connect::Error::Resolve(_))
+                        ));
+                        let failed = app
+                            .app
+                            .drive(client.send(Method::CONNECT, calls::INVALID, &[]))
+                            .expect("combined failure request");
+                        assert!(matches!(
+                            failed
+                                .err()
+                                .expect("request error precedes resolve")
+                                .cause(),
+                            Error::Request(RequestError::UnsupportedTransition)
+                        ));
+                        let failed = app
+                            .app
+                            .drive(client.send(Method::CONNECT, calls::REJECTED, &[]))
+                            .expect("encoding request");
+                        assert!(matches!(
+                            failed.err().expect("unsupported method").cause(),
+                            Error::Request(RequestError::UnsupportedTransition)
+                        ));
+                        let reply = app
+                            .app
+                            .drive(client.get("/"))
+                            .expect("valid request")
+                            .expect("origin capacity retained");
+                        assert_eq!(reply.status().as_u16(), 204);
+                    })
                 },
                 &mut (),
-                |cause| panic!("{cause:?}"),
             )
-            .expect("dynamic shutdown");
+            .unwrap_or_else(|cause| panic!("{}: {:?}", "dynamic shutdown", cause.cause()));
     });
 }
 
@@ -179,23 +179,20 @@ fn rejects_connect() {
             &[],
             &[],
         )
-        .try_run(
-            |outcome| {
-                let failure = (outcome)
-                    .err()
-                    .expect("CONNECT must not reach HTTP message mode");
-                assert!((failure.safety()) == (Safety::BeforeSubmit));
-                assert!(
-                    matches!(
-                        failure.cause(),
-                        Error::Request(RequestError::UnsupportedTransition)
-                    ),
-                    "{failure:?}"
-                );
-            },
-            |cause| panic!("{cause:?}"),
-        )
-        .expect("HTTP request execution");
+        .try_run(|outcome| {
+            let failure = (outcome)
+                .err()
+                .expect("CONNECT must not reach HTTP message mode");
+            assert!((failure.safety()) == (Safety::BeforeSubmit));
+            assert!(
+                matches!(
+                    failure.cause(),
+                    Error::Request(RequestError::UnsupportedTransition)
+                ),
+                "{failure:?}"
+            );
+        })
+        .unwrap_or_else(|cause| panic!("{}: {:?}", "HTTP request execution", cause.cause()));
         peer::empty(&mut acceptor).expect("CONNECT never submits any bytes");
     }
 }
@@ -220,20 +217,19 @@ fn rejects_switch() {
                         .expect("HTTP host allocation"),
                     "/switch",
                 )
-                .try_run(
-                    |outcome| {
-                        let failure = (outcome).err().expect("unsolicited 101 must be rejected");
-                        assert!((failure.safety()) == (Safety::PossiblyCommitted));
-                        assert!(matches!(
-                            failure.cause(),
-                            Error::Protocol(protocol::Error::Transition(
-                                switch::Error::UnexpectedSwitch
-                            ))
-                        ));
-                    },
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("HTTP request execution");
+                .try_run(|outcome| {
+                    let failure = (outcome).err().expect("unsolicited 101 must be rejected");
+                    assert!((failure.safety()) == (Safety::PossiblyCommitted));
+                    assert!(matches!(
+                        failure.cause(),
+                        Error::Protocol(protocol::Error::Transition(
+                            switch::Error::UnexpectedSwitch
+                        ))
+                    ));
+                })
+                .unwrap_or_else(|cause| {
+                    panic!("{}: {:?}", "HTTP request execution", cause.cause())
+                });
                 peer.stop()
                     .expect("peer thread")
                     .expect("stop switching-protocol peer");
@@ -264,23 +260,19 @@ fn attempts() {
                         Config::new(server.addr().to_string()).timeout(Duration::from_secs(3)),
                         "/",
                     )
-                    .try_run(
-                        |result| {
-                            let failure = result.err().expect("postprocessing must fail");
-                            assert!(if coding {
-                                matches!(failure.cause(), Error::Decompression(_))
-                            } else {
-                                matches!(
-                                    failure.cause(),
-                                    Error::Redirect(redirect::Error::Location)
-                                )
-                            });
-                            assert_eq!(failure.attempt(), 2);
-                            assert_eq!(failure.safety(), Safety::PossiblyCommitted);
-                        },
-                        |cause| panic!("{cause:?}"),
-                    )
-                    .expect("retry postprocessing execution");
+                    .try_run(|result| {
+                        let failure = result.err().expect("postprocessing must fail");
+                        assert!(if coding {
+                            matches!(failure.cause(), Error::Decompression(_))
+                        } else {
+                            matches!(failure.cause(), Error::Redirect(redirect::Error::Location))
+                        });
+                        assert_eq!(failure.attempt(), 2);
+                        assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                    })
+                    .unwrap_or_else(|cause| {
+                        panic!("{}: {:?}", "retry postprocessing execution", cause.cause())
+                    });
                     server
                         .stop()
                         .expect("peer thread")
@@ -297,21 +289,20 @@ fn get_retries() {
     for flavor in FLAVORS {
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("retry listener");
         let addr = acceptor.local_addr().expect("listener address");
-        let (served, ()) = dope::core::platform::thread::raw::scope(
+        let (served, ()) = thread::raw::scope(
             move || {
                 let config = Config::new(addr.to_string())
                     .retry(Policy::default())
                     .timeout(Duration::from_secs(3));
                 Request::get(flavor, addr, config, "/effect")
-                    .try_run(
-                        |result| {
-                            assert_eq!(result.expect("retried response").status().as_u16(), 200)
-                        },
-                        |cause| panic!("{cause:?}"),
-                    )
-                    .expect("retried request execution");
+                    .try_run(|result| {
+                        assert_eq!(result.expect("retried response").status().as_u16(), 200)
+                    })
+                    .unwrap_or_else(|cause| {
+                        panic!("{}: {:?}", "retried request execution", cause.cause())
+                    });
             },
-            dope::runtime::process::STACK,
+            STACK,
             |join| {
                 let result = (|| {
                     for first in [true, false] {
@@ -362,11 +353,12 @@ fn uses_exact_authority() {
                 Config::try_new("[2001:DB8::1]:8080").expect("HTTP host allocation"),
                 "/authority",
             )
-            .try_run(
-                |result| assert_eq!(result.expect("authority response").status().as_u16(), 200),
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("authority request execution");
+            .try_run(|result| {
+                assert_eq!(result.expect("authority response").status().as_u16(), 200)
+            })
+            .unwrap_or_else(|cause| {
+                panic!("{}: {:?}", "authority request execution", cause.cause())
+            });
             server
                 .stop()
                 .expect("peer thread")

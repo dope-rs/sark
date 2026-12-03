@@ -6,21 +6,21 @@ pub mod common;
 use std::{cell::Cell, mem::MaybeUninit, num::NonZero, pin::pin, ptr, task::Poll};
 
 use dope::core::{
-    driver::route::{Epoch, indices::SlotIndex},
+    dope_sys::io::reactor::event::Report as _,
+    driver::route::indices::SlotIndex,
     executor::task::{
         Task,
         context::{Context, raw},
         storage::{
-            fixed::schedule::{Storage, result},
-            scope,
+            Scope,
+            fixed::schedule::{Pool, result},
         },
     },
 };
 use dope_test::alloc::Tracker;
-use o3::base::cell::region;
+use o3::base::{cell::region, num::Epoch};
 use o3::buffer::{resident, segments, storage};
 use o3::mem::{Rejected, slot};
-use owner::Scope;
 use sark_core::{
     body::{self, admit, flow},
     decode::incoming::raw::Buffered,
@@ -43,6 +43,7 @@ use crate::common::route::glue::{
     storage::Domain,
 };
 use common::{
+    client::Shutdown,
     h1::retained,
     route::{
         body::discard::PING,
@@ -67,7 +68,7 @@ fn empty_input_has_no_owner() {
         settings::Config::default(),
         (),
         (),
-        &mut (),
+        &mut Shutdown,
         |(), _, scope| {
             let driver = scope.driver();
             let timer = driver.driver_ref().timer();
@@ -92,16 +93,20 @@ fn discard_keeps_pipeline() -> Result<(), Error> {
     pair.run(
         |context, listener| {
             let failures = Cell::new(Vec::new());
+            let mut reports = Plan::try_reports(&plan).expect("native claims");
             ChunkedDispatch::<'_>::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(&failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
+                &mut reports,
             )
             .as_ref()
             .map_err(|error| error.cause())
             .expect("server execution");
+            for event in reports.into_events().expect("native reclamation") {
+                Shutdown.report(event);
+            }
             let failures = failures.into_inner();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())
@@ -141,7 +146,7 @@ fn discard_keeps_pipeline() -> Result<(), Error> {
 
 #[test]
 fn first_poll_drops_request() {
-    type Tasks<'d, F> = Storage<'d, F, Domain, (), Domain>;
+    type Tasks<'d, F> = Pool<'d, F, Domain, (), Domain>;
     type Request<'d> = Buffered<
         (),
         <JsonReq<'static> as Own<'d>>::Fields,
@@ -159,7 +164,7 @@ fn first_poll_drops_request() {
         settings::Config::default(),
         (),
         (),
-        &mut (),
+        &mut Shutdown,
         |(), _, scope| {
             let (_, driver, control) = scope.split();
             let core = driver.driver_ref();
@@ -185,7 +190,7 @@ fn first_poll_drops_request() {
             let holder = owner::Owner::<Domain>::from(Domain);
             assert!(tasks.as_ref().owners().register(holder).is_ok());
             let done = region::Token::scope_pinned(tasks.as_mut(), |token, tasks| {
-                let mut tasks = scope::Scope::new(tasks, token);
+                let mut tasks = Scope::new(tasks, token);
                 [0, 1].map(|len| {
                     [false, true].map(|polled| {
                         calls.0.set(0);
@@ -234,7 +239,7 @@ fn first_poll_drops_request() {
                         assert_eq!(DROPS.get(), 0);
                         let turn = control.begin();
                         let result::Selection::Ready(selected) =
-                            tasks.as_mut().select(Scope::Any, turn.turn().app())
+                            tasks.as_mut().select(owner::Scope::Any, turn.turn().app())
                         else {
                             panic!("fixed task ready");
                         };

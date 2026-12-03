@@ -15,10 +15,7 @@ use common::{
     peer::Peer as _,
 };
 use dope::core::executor::task::PollFn;
-use dope_test::{
-    fibers::Wait,
-    harness::{observe::Trace, signals::Gate},
-};
+use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::base::cell::local::Access;
 use sark_ws::client::{self, mode};
 
@@ -101,21 +98,15 @@ fn selected_stops_redial() {
                             )
                             .expect("capacity wake");
                         assert!(parked);
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(app, &closed, 1)
-                                .expect("second retirement"),
-                            Wait::Reached
-                        );
+                        fibers::TEST
+                            .try_wait(app, &closed, 1)
+                            .expect("second retirement");
                         app.drive(handle.send_text("retained"))
                             .expect("send driver")
                             .expect("selected send");
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(app, &closed, 2)
-                                .expect("peer completed send"),
-                            Wait::Reached
-                        );
+                        fibers::TEST
+                            .try_wait(app, &closed, 2)
+                            .expect("peer completed send");
                     },
                     &mut (),
                     |native| native.expect("native WebSocket runtime")

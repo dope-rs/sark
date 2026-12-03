@@ -1,18 +1,26 @@
-use std::{net, time};
+use std::{convert::Infallible, net, ops::ControlFlow, time};
 
 use dope::{
     core::{
+        client::provider,
         driver::{
             route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn},
             settings::{self, claim::Needs, errors},
         },
+        executor::{self, session::Session},
         io::socket::{
-            self,
+            self, Listener,
             option::{Buffer, Switch},
         },
+        topology::lending,
     },
-    manifold::network::listener::config,
+    manifold::{
+        self,
+        network::listener::{Domain, ExecutionError, Watch, config},
+        timing::interval::Interval,
+    },
     net::tcp,
+    runtime::random::HashState,
 };
 use dope_test::{
     harness::{
@@ -21,7 +29,11 @@ use dope_test::{
     },
     reclaim::Reports,
 };
-use sark_h1::server::{listener, run};
+use sark_core::life::{self, mode};
+use sark_fiber::{Config, Throughput, server::Build};
+use sark_h1::server::{date, listener, run};
+
+use crate::common::route::keep::KeepAliveDispatch;
 
 /// Maximum connection count shared by deterministic server scenarios.
 pub const MAX_CONNECTIONS: usize = 16;
@@ -40,6 +52,88 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn try_run<C, O>(
+        plan: run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
+        context: C,
+        listener: Listener,
+        observer: O,
+    ) -> Result<
+        (executor::Requested<C::Shutdown>, Reports<1>),
+        provider::Error<
+            (
+                O,
+                run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
+                date::Clock,
+            ),
+            Build<Infallible>,
+            executor::Requested<C::Shutdown>,
+            ExecutionError,
+            C::Shutdown,
+        >,
+    >
+    where
+        C: executor::Build,
+        O: for<'d> life::Observer<Id<'d, KeyTag<HTTP_LISTENER_ID>>, u64>,
+    {
+        let (plan, clock, layout) = plan
+            .with_bound(listener)
+            .prepare()
+            .map_err(|cause| provider::Error::build(Build::Prepare(cause)))?;
+        let exec = match context.try_build(layout) {
+            Ok(exec) => exec,
+            Err(cause) => {
+                return Err(provider::Error::Create {
+                    operation: (observer, plan, clock),
+                    cause,
+                });
+            }
+        };
+        let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        let result = provider::Error::completed(exec.run(
+            (),
+            (observer, plan, clock),
+            |(observer, plan, clock), _, session| {
+                let (install, deadline) = plan.into_install(wire::Identity);
+                let hash = HashState::new(&session.driver(), Domain::for_listener(0));
+                let prepared = install
+                    .prepare(hash, &mut session.driver())
+                    .map_err(manifold::BuildError::Create)
+                    .map_err(Build::Listener)
+                    .map_err(lending::Error::Build)?;
+                let binding = prepared.binding(session.driver().driver_ref());
+                let app = KeepAliveDispatch::try_new(
+                    &(),
+                    Config::new(MAX_CONNECTIONS),
+                    mode::Observed::new(observer),
+                    binding,
+                    deadline,
+                    &clock,
+                )
+                .map_err(manifold::BuildError::Factory)
+                .map_err(Build::Listener)
+                .map_err(lending::Error::Build)?;
+                let watch = Watch::new();
+                let listener = prepared
+                    .build(app, &watch, &mut session.driver())
+                    .map_err(manifold::BuildError::Create)
+                    .map_err(Build::Listener)
+                    .map_err(lending::Error::Build)?;
+                let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(&mut session.driver())
+                    .map_err(manifold::BuildError::Create)
+                    .map_err(Build::Listener)
+                    .map_err(lending::Error::Build)?;
+                let root = run::Root::new(listener, &clock, date);
+                let outcome =
+                    Session::run_for(session, root, time::Duration::from_secs(2), |app| {
+                        app.run(()).map(ControlFlow::Continue)
+                    });
+                watch.finish(outcome).map_err(lending::Error::Run)
+            },
+            &mut reports,
+        ));
+        Ok((result?, reports))
+    }
+
     pub fn isolated() -> Result<
         (
             Pair,

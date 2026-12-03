@@ -3,8 +3,8 @@ pub mod common;
 
 use std::num::NonZero;
 
-use o3::buffer::{View, bytes::window::Snapshot};
-use sark_h1::Input;
+use o3::buffer::{self, bytes::window::Snapshot};
+use sark_h1::View;
 use sark_http::{
     owner::handoff::{Selection, Slot},
     payload::response::Body as _,
@@ -16,11 +16,13 @@ fn retains_selected_head() {
         let mut bytes = [b'a'; 1024];
         bytes[192..704].fill(b'b');
         let owner = Snapshot::try_copy(&bytes, NonZero::<usize>::MIN).expect("source");
-        let window = View::new(&owner).try_get(128..896).expect("guard window");
+        let window = buffer::View::new(&owner)
+            .try_get(128..896)
+            .expect("guard window");
         let input = if buffered {
-            Input::Buffered(window)
+            View::Buffered(window)
         } else {
-            Input::Borrowed(&bytes[128..896])
+            View::Borrowed(&bytes[128..896])
         };
         let body = {
             let source = &input.as_slice()[64..576];
@@ -30,7 +32,7 @@ fn retains_selected_head() {
                 panic!("guard source");
             };
             let body = selected
-                .try_retain_prefix(selected.as_slice().len())
+                .try_prefix(selected.as_slice().len())
                 .expect("retained head selection");
             assert_eq!(body.as_slice().as_ptr() == source.as_ptr(), buffered);
             body
@@ -48,10 +50,10 @@ fn parses_original_window() {
     bytes.extend_from_slice(wire);
     bytes.extend_from_slice(b"trailing");
     let owner = Snapshot::try_copy(&bytes, NonZero::<usize>::MIN).expect("source allocation");
-    let window = View::new(&owner)
+    let window = buffer::View::new(&owner)
         .try_get(8..8 + wire.len())
         .expect("request window");
-    for input in [Input::Borrowed(wire), Input::Buffered(window)] {
+    for input in [View::Borrowed(wire), View::Buffered(window)] {
         let source = input.as_slice();
         let parsed = line::Request::parse_with(source, u8::MAX)
             .expect("valid request line")

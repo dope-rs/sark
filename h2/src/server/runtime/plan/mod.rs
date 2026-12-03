@@ -77,7 +77,7 @@ impl<ID: Identity> Plan<ID> {
     }
 
     /// Couples generated tasks to this exact listener and protocol plan.
-    pub const fn tasks(self, limit: usize) -> Tasks<ID> {
+    pub const fn tasks(self, limit: usize) -> Tasks<Self> {
         Tasks::new(self, limit)
     }
 

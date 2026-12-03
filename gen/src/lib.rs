@@ -40,7 +40,10 @@ fn emit(
 #[proc_macro]
 pub fn fiber(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = syn::parse_macro_input!(input as fibers::Body);
-    emit(|paths| Ok(input.expand(paths)), runtime::Requirement::Fiber)
+    emit(
+        |paths| Ok(input.expand(paths)),
+        runtime::Requirement::Fiber(false),
+    )
 }
 
 /// Defines statically dispatched routes at module scope; constructors infer state type and const parameters.
@@ -51,12 +54,13 @@ pub fn fiber(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 pub fn define_route(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     use self::app::App;
     let input = syn::parse_macro_input!(input as app::inputs::Input);
+    let need = input.requirement();
     emit(
         |paths| {
             paths.h1.require()?;
             App::new(paths, input).and_then(|app| app.expand(paths, runtime::H1::Available(None)))
         },
-        runtime::Requirement::Fiber,
+        need,
     )
 }
 
@@ -68,13 +72,14 @@ pub fn serve(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             paths.h1.require()?;
             app::App::serving(paths, input)
         },
-        runtime::Requirement::Fiber,
+        runtime::Requirement::Fiber(false),
     )
 }
 
 #[proc_macro]
 pub fn define_cleartext_route(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = syn::parse_macro_input!(input as app::inputs::Input);
+    let need = input.requirement();
     emit(
         |paths| {
             paths.h1.require()?;
@@ -82,7 +87,7 @@ pub fn define_cleartext_route(input: proc_macro::TokenStream) -> proc_macro::Tok
             app::App::new(paths, input)
                 .and_then(|app| app.expand(paths, runtime::H1::Available(Some(h2))))
         },
-        runtime::Requirement::Fiber,
+        need,
     )
 }
 
@@ -92,9 +97,10 @@ pub fn define_cleartext_route(input: proc_macro::TokenStream) -> proc_macro::Tok
 pub fn define_task_route(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     use self::app::App;
     let input = syn::parse_macro_input!(input as app::inputs::Input);
+    let need = input.requirement();
     emit(
         |paths| App::new(paths, input).and_then(|app| app.expand(paths, runtime::H1::Missing)),
-        runtime::Requirement::Fiber,
+        need,
     )
 }
 
@@ -123,7 +129,7 @@ pub fn handler(
     let args = syn::parse_macro_input!(attr as args::Args);
     let fun = syn::parse_macro_input!(item as syn::ItemFn);
     let need = if fun.sig.asyncness.is_some() {
-        runtime::Requirement::Fiber
+        runtime::Requirement::Fiber(false)
     } else {
         runtime::Requirement::Portable
     };
@@ -159,7 +165,7 @@ pub fn duplex(
                 "#[sark_gen::duplex] supports only fn",
             )),
         },
-        runtime::Requirement::Fiber,
+        runtime::Requirement::Fiber(false),
     )
 }
 
@@ -228,10 +234,11 @@ pub fn static_response(
     attr: proc_macro::TokenStream,
     item: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    let args = syn::parse_macro_input!(attr as response::declared::Args);
+    use response::declared;
+    let args = syn::parse_macro_input!(attr as declared::Args);
     let st = syn::parse_macro_input!(item as syn::ItemStruct);
     emit(
-        |paths| response::declared::build(paths, args, st),
+        |paths| declared::build(paths, args, st),
         runtime::Requirement::Portable,
     )
 }

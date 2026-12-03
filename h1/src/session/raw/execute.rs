@@ -1,29 +1,43 @@
 use core::{
     borrow::{Borrow, BorrowMut},
+    num::NonZero,
     ops::ControlFlow,
     ptr,
 };
 
 use dope::{
     core::driver::route::Identity,
-    manifold::network::{listener::conn, wire},
+    manifold::network::{listener::conn, wire::Spec},
 };
 use o3::mem::slot;
 use sark_core::{
     duplex::{self, machine},
-    life::{exchange, response::Capture, sequence},
-    manifold::{self, Content},
+    life::{
+        self, exchange,
+        response::{Capture, Record},
+        sequence,
+    },
+    manifold::{self, Content, task::response::StreamSlot},
     route,
 };
-use sark_http::payload::compress;
+use sark_http::{
+    owner::evidence,
+    payload::{compress, response::dispatch},
+    request,
+};
 
 use crate::{
     Cursor,
     route::PolicyOf,
     server::deadline,
-    session::{self, Empty},
+    session::{self, Empty, MINIMUM},
     switch,
-    wire::{output::Destination, response},
+    wire::{
+        self,
+        head::Connection,
+        output::{self, Headers, Written},
+        response,
+    },
 };
 
 pub trait Execute<
@@ -43,24 +57,24 @@ pub trait Execute<
     A,
 >: super::Head<'env, 'd, ID, W, L, OP> where
     ID: Identity,
-    W: wire::Spec + 'd,
+    W: Spec + 'd,
     L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
 {
     /// # Safety
-    /// Original locals have inactive parent destructors; input and Turn are their issuing owners.
-    /// Borrow only disjoint output fields until value/source consumption ends, then whole-owner loans.
+    /// Inactive parents; source is ReadHead-issued or disjoint stored head; input/Turn are issuing owners.
+    /// Borrow disjoint output fields until value/source consumption ends, then whole owners.
     unsafe fn execute<
-        'input,
-        'cursor: 'input,
-        'fresh: 'input,
-        'view,
+        'cursor,
+        'fresh,
         'turn,
         'out,
         'a,
         'w,
         'stamp,
+        const HEAD: bool,
         const FRESH: bool,
         O,
+        Source,
         Value: BorrowMut<V>,
     >(
         native: Empty<
@@ -74,7 +88,7 @@ pub trait Execute<
             L::TransportTag,
             Self::Mode,
         >,
-        source: slot::Occupied<'_, O::Complete<'view>>,
+        source: slot::Occupied<'_, Source>,
         value: Value,
         input: *mut Cursor<'cursor, 'fresh>,
         wire: Self::Wire,
@@ -97,7 +111,8 @@ pub trait Execute<
     >
     where
         'd: 'a + 'w,
-        O: super::Origin<'input, 'cursor, 'fresh, FRESH, Self::Schema, Self::Storage, Self::Line>;
+        O: request::Source,
+        Source: super::Origin<Self::Schema, Self::Storage, O>;
 }
 
 impl<
@@ -115,10 +130,12 @@ impl<
     V,
     Zip,
     A,
+    Key,
+    Member,
 > Execute<'env, 'd, POLLED, REPEAT, Q, 0, false, OP, ID, W, L, V, &'zip mut Zip, A> for D
 where
     ID: Identity,
-    W: wire::Spec + 'd,
+    W: Spec + 'd,
     L: deadline::Mode<'d, ID, TransportTag: 'd>,
     D: for<'stamp> super::Head<
             'env,
@@ -130,30 +147,33 @@ where
             Wire = *const [u8],
             Date<'stamp> = Option<&'stamp [u8; 29]>,
         >,
-    D::Activity: session::raw::Activity<A::Key>,
+    D::Activity: session::raw::Activity<Key>,
     D::Route: manifold::Route<D::State, Request = D::Schema> + PolicyOf,
     D::Schema: route::Schema<Head = D::Storage>,
     Zip: compress::Compression,
-    A: Destination<<D::Route as manifold::Route<D::State>>::Stream<'d>>,
-    L::Response: Capture<A::Capture>,
+    A: StreamSlot<
+            <D::Route as manifold::Route<D::State>>::Stream<'d>,
+            Owner = Option<(Key, Member)>,
+        >,
+    L::Response: Capture<dispatch::Sync>,
     for<'value> D::Route: manifold::Invoke<'d, D::State, &'value mut V>,
 {
     unsafe fn execute<
-        'input,
-        'cursor: 'input,
-        'fresh: 'input,
-        'view,
+        'cursor,
+        'fresh,
         'turn,
         'out,
         'a,
         'w,
         'stamp,
+        const HEAD: bool,
         const FRESH: bool,
         O,
+        Source,
         Value: BorrowMut<V>,
     >(
-        native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-        source: slot::Occupied<'_, O::Complete<'view>>,
+        mut native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+        source: slot::Occupied<'_, Source>,
         mut value: Value,
         input: *mut crate::Cursor<'cursor, 'fresh>,
         wire: D::Wire,
@@ -176,30 +196,128 @@ where
     >
     where
         'd: 'a + 'w,
-        O: super::Origin<'input, 'cursor, 'fresh, FRESH, D::Schema, D::Storage, D::Line>,
+        O: request::Source,
+        Source: super::Origin<D::Schema, D::Storage, O>,
     {
-        let result = unsafe {
-            (&mut *ptr::addr_of_mut!((*turn).writer))
-                .write::<true, FRESH, POLLED, REPEAT, OP, ID, W, L, D, _, Zip, A, _>(
-                    Borrow::<super::HeadData<D::Schema, O::Backing<'view>>>::borrow(&*source),
-                    BorrowMut::<V>::borrow_mut(&mut value),
-                    app,
-                    date,
+        let result = {
+            // SAFETY: the issuing Turn has disjoint writer and remaining fields.
+            let writer = unsafe { &mut *ptr::addr_of_mut!((*turn).writer) };
+            let left = unsafe { &mut *ptr::addr_of_mut!((*turn).remaining) };
+            let source = Borrow::<super::HeadData<D::Schema, O>>::borrow(&*source);
+            let value = BorrowMut::<V>::borrow_mut(&mut value);
+            let input = unsafe { &*wire };
+            let consumed = &mut consumed;
+            let outcome = 'reply: {
+                let request = match <D::Schema as route::Project<'d, &'_ mut V>>::try_view::<O>(
+                    source, value,
+                ) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        drop(target);
+                        break 'reply Written::Rejected(
+                            native,
+                            wire::Failure::Route(
+                                <D::Schema as route::Project<'d, &'_ mut V>>::reject(error),
+                            ),
+                        );
+                    }
+                };
+                let reply = <D::Route as manifold::Invoke<'d, D::State, &'_ mut V>>::invoke::<O>(
+                    request, app,
+                );
+                let headers = Headers {
+                    value: date,
+                    server: <D::Route as PolicyOf>::POLICY.server,
                     response,
-                    gzip,
-                    &*wire,
-                    &mut consumed,
-                    &mut *ptr::addr_of_mut!((*turn).remaining),
-                    life,
-                    exchange,
-                    target,
-                    native,
-                )
+                };
+                let mode = if POLLED {
+                    output::Mode::new::<false>(
+                        <D::Route as PolicyOf>::POLICY.mode,
+                        response.coding(),
+                        gzip,
+                    )
+                } else {
+                    output::Mode::new::<true>(
+                        <D::Route as PolicyOf>::POLICY.mode,
+                        response.coding(),
+                        gzip,
+                    )
+                };
+                if !POLLED
+                    && let Some(head) = <<D::Route as manifold::Invoke<
+                        'd,
+                        D::State,
+                        &'_ mut V,
+                    >>::Response<'_> as dispatch::Response<'_, 'd, D::Route>>::DECLARED
+                {
+                    use sark_http::payload::response;
+                    let (status, prefix, body) = head.parts();
+                    if response.coding().identity()
+                        && matches!(mode, output::Mode::Plain)
+                        && response::Content::new(response.method(), status.as_u16()) == response::Content::Allowed
+                        && headers.write(prefix, body, native.get_mut().header()).is_ok()
+                    {
+                        if let Some(record) = <L::Response as Capture<dispatch::Sync>>::record(&mut writer.capture) {
+                            *record = Record::Copied(evidence::Copy {
+                                read: body.len(),
+                                written: body.len(),
+                                cause: evidence::Cause::Inline,
+                            });
+                        }
+                        drop(reply);
+                        drop(target);
+                        if FRESH
+                            && REPEAT
+                            && <D::Route as manifold::Route<D::State>>::DECLARATION.is_some()
+                            && <L as deadline::Mode<'d, ID>>::REPEAT.is_some()
+                            && matches!(response.connection(), Connection::KeepAlive)
+                        {
+                            let mut out = native.get_mut().header();
+                            // SAFETY: this is the admitted nonempty request for the completed response.
+                            let (prefix, mut incoming) = unsafe { input.split_at_unchecked(*consumed) };
+                            // SAFETY: the successful response includes its nonempty HTTP version.
+                            let width = unsafe { NonZero::new_unchecked(out.len() - writer.checkpoint) };
+                            let mut room = out.remaining();
+                            let mut repeated = 0u32;
+                            while repeated < *left && room >= MINIMUM && room >= width.get() {
+                                let Some(next) = incoming.strip_prefix(prefix) else {
+                                    break;
+                                };
+                                repeated += 1;
+                                room -= width.get();
+                                incoming = next;
+                            }
+                            if let Some(count) = NonZero::new(repeated) {
+                                let total = width.get() * count.get() as usize;
+                                // SAFETY: the first wire is initialized and the scan admitted total.
+                                unsafe { out.repeat(width, total) };
+                                *left -= count.get();
+                                *consumed += *consumed * count.get() as usize;
+                            }
+                        }
+                        break 'reply Written::Inline(native);
+                    }
+                }
+                <<D::Route as manifold::Invoke<'d, D::State, &'_ mut V>>::Response<'_> as dispatch::Response<'_, 'd, D::Route>>::consume(
+                reply, output::Encoder::<_, _, _, _, POLLED> {
+                    native, date: headers, mode, id: None, capture: &mut writer.capture, stream: target,
+                },
+            )
+            };
+            if !HEAD
+                && !POLLED
+                && let Written::Rejected(_, cause) = &outcome
+            {
+                exchange.retire(life, life::Outcome::Rejected);
+                life.diagnostic(cause);
+                writer.output.reason = Some(cause.body());
+            }
+            outcome
         };
         drop(value);
-        let source = O::release(source.into_inner());
+        let source = <Source as super::Origin<D::Schema, D::Storage, O>>::release(source);
         unsafe {
-            super::publish_response::<true, POLLED, Q, ID, W, L, D, A::Key, A::Member, _>(
+            super::publish_response::<HEAD, POLLED, Q, ID, W, L, D, Key, Member, _>(
                 result,
                 quota,
                 state,
@@ -222,7 +340,7 @@ impl<'env, 'd, const FAMILY: usize, const OP: usize, D, ID, W, L, V>
 where
     'd: 'env,
     ID: Identity,
-    W: wire::Spec + 'd,
+    W: Spec + 'd,
     L: deadline::Mode<'d, ID, TransportTag: 'd>,
     D: for<'stamp> super::Head<'env, 'd, ID, W, L, OP, Wire = (), Date<'stamp> = ()>
         + duplex::Construct<<D::Route as duplex::Route<'env, D::State>>::Session, FAMILY>,
@@ -244,21 +362,21 @@ where
         >,
 {
     unsafe fn execute<
-        'input,
-        'cursor: 'input,
-        'fresh: 'input,
-        'view,
+        'cursor,
+        'fresh,
         'turn,
         'out,
         'a,
         'w,
         'stamp,
+        const HEAD: bool,
         const FRESH: bool,
         O,
+        Source,
         Value: BorrowMut<V>,
     >(
         native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-        source: slot::Occupied<'_, O::Complete<'view>>,
+        source: slot::Occupied<'_, Source>,
         mut value: Value,
         input: *mut crate::Cursor<'cursor, 'fresh>,
         _: D::Wire,
@@ -281,17 +399,18 @@ where
     >
     where
         'd: 'a + 'w,
-        O: super::Origin<'input, 'cursor, 'fresh, FRESH, D::Schema, D::Storage, D::Line>,
+        O: request::Source,
+        Source: super::Origin<D::Schema, D::Storage, O>,
     {
-        let result = super::open_duplex_value::<D::Route, D::State, O::Backing<'view>, _>(
-            Borrow::<super::HeadData<D::Schema, O::Backing<'view>>>::borrow(&*source),
+        let result = super::open_duplex_value::<D::Route, D::State, O, _>(
+            Borrow::<super::HeadData<D::Schema, O>>::borrow(&*source),
             BorrowMut::<V>::borrow_mut(&mut value),
             app,
         );
         drop(value);
-        let source = O::release(source.into_inner());
+        let source = <Source as super::Origin<D::Schema, D::Storage, O>>::release(source);
         unsafe {
-            super::publish_connect::<true, FAMILY, OP, ID, W, L, D, _>(
+            super::publish_connect::<HEAD, FAMILY, OP, ID, W, L, D, _>(
                 result,
                 state,
                 &mut *turn,

@@ -9,7 +9,7 @@ use dope::{
         deadline, port,
         session::Input,
     },
-    manifold::network::connection::egress,
+    manifold::network::conn::egress,
 };
 use dope_fiber::reply::{self, order::Depth, recv::attach};
 use o3::{alloc, base::cell::region, buffer::pool, depot::arena::slab};

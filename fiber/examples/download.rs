@@ -1,5 +1,5 @@
 use std::{
-    convert,
+    convert, io,
     mem::MaybeUninit,
     ops::Range,
     process::{ExitCode, Termination},
@@ -14,7 +14,8 @@ mod error;
 use error::Error;
 pub mod input;
 mod listener;
-mod worker;
+mod output;
+use output::Output;
 
 use dope::runtime::process;
 use o3::buffer::{
@@ -81,10 +82,10 @@ sark::define_route! {
     }
 }
 
-fn start() -> Result<(), Error<convert::Infallible, worker::Error>> {
+fn start() -> Result<(), Error<convert::Infallible, BranchError<Option<io::Error>, io::Error>>> {
     let input::Download { bind } = input::Download::try_parse().map_err(Error::Input)?;
 
-    error::write(format_args!(
+    Output::try_write(format_args!(
         "sark download example: GET http://{bind}/download/<n>"
     ))
     .map_err(Error::Output)?;

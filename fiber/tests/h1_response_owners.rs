@@ -1,13 +1,15 @@
-use dope_test::harness::peer::Peer as TcpPeer;
+use dope_test::harness::peer;
 
 pub mod common;
+
+use dope::core::io::Reclaimed;
 
 use std::{
     cell::Cell,
     convert::Infallible,
     io::{Read, Write},
     net::TcpStream,
-    thread,
+    str, thread,
     time::Duration,
 };
 
@@ -15,7 +17,7 @@ use common::{
     route::{
         chunked::peer::Peer,
         keep::{
-            KeepAliveDispatch, LARGE_STATIC_BODY,
+            LARGE_STATIC_BODY,
             events::{Identity, IdentityLog, Log},
         },
     },
@@ -29,15 +31,22 @@ fn rejects_one_exchange() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            KeepAliveDispatch::try_run(
-                plan,
-                context,
-                listener,
-                Log(Cell::from_mut(&mut events), &audits),
-            )
-            .as_ref()
-            .map_err(|cause| cause.cause())
-            .expect("observed H1 server");
+            assert!(
+                server::Plan::try_run(
+                    plan,
+                    context,
+                    listener,
+                    Log(Cell::from_mut(&mut events), &audits),
+                )
+                .as_ref()
+                .map_err(|cause| cause.cause())
+                .expect("observed H1 server")
+                .1
+                .events()
+                .expect("native reclamation")
+                .iter()
+                .all(|event| matches!(event, Reclaimed::Shutdown))
+            );
             assert_eq!(audits.get(), None);
             Ok::<_, Infallible>(())
         },
@@ -92,20 +101,27 @@ fn keeps_connection_open() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            KeepAliveDispatch::try_run(
-                plan,
-                context,
-                listener,
-                Log(Cell::from_mut(&mut events), &audits),
-            )
-            .as_ref()
-            .map_err(|cause| cause.cause())
-            .expect("observed H1 server");
+            assert!(
+                server::Plan::try_run(
+                    plan,
+                    context,
+                    listener,
+                    Log(Cell::from_mut(&mut events), &audits),
+                )
+                .as_ref()
+                .map_err(|cause| cause.cause())
+                .expect("observed H1 server")
+                .1
+                .events()
+                .expect("native reclamation")
+                .iter()
+                .all(|event| matches!(event, Reclaimed::Shutdown))
+            );
             assert_eq!(audits.get(), None);
             Ok::<_, Infallible>(())
         },
         |bind| {
-            let socket = TcpPeer::at(bind)
+            let socket = peer::Peer::at(bind)
                 .try_read(Duration::from_secs(2))
                 .expect("keep-alive peer");
             let mut peer = Peer::new(socket);
@@ -130,7 +146,7 @@ fn keeps_connection_open() {
             let last = String::from_utf8(last).expect("closing response text");
             assert!(last.contains("200 OK"), "last: {}", last);
 
-            for (request, connection) in [
+            for (request, control) in [
                 (
                     b"GET /ping HTTP/1.0\r\nHost: local\r\n\r\n".as_slice(),
                     None,
@@ -156,7 +172,7 @@ fn keeps_connection_open() {
             ] {
                 use server::peer::Endpoint as _;
                 let wire = bind.try_request(&[request]).expect("versioned response");
-                let wire = std::str::from_utf8(&wire).expect("versioned response bytes");
+                let wire = str::from_utf8(&wire).expect("versioned response bytes");
                 let (head, body) = wire.split_once("\r\n\r\n").expect("response head");
                 assert!(
                     head.starts_with(if request.starts_with(b"GET /ping HTTP/1.0") {
@@ -167,7 +183,7 @@ fn keeps_connection_open() {
                 );
                 assert_eq!(
                     head.lines().find(|line| line.starts_with("Connection:")),
-                    connection
+                    control
                 );
                 assert!(!head.contains("Transfer-Encoding:"));
                 assert_eq!(body, "pong");
@@ -211,15 +227,22 @@ fn orders_owner_release() {
         .run(
             |context, listener| {
                 let audits = Cell::new(None);
-                KeepAliveDispatch::try_run(
-                    server,
-                    context,
-                    listener,
-                    IdentityLog(Cell::from_mut(&mut events), &audits),
-                )
-                .as_ref()
-                .map_err(|cause| cause.cause())
-                .expect("observed H1 server");
+                assert!(
+                    server::Plan::try_run(
+                        server,
+                        context,
+                        listener,
+                        IdentityLog(Cell::from_mut(&mut events), &audits),
+                    )
+                    .as_ref()
+                    .map_err(|cause| cause.cause())
+                    .expect("observed H1 server")
+                    .1
+                    .events()
+                    .expect("native reclamation")
+                    .iter()
+                    .all(|event| matches!(event, Reclaimed::Shutdown))
+                );
                 assert_eq!(audits.get(), None);
                 Ok::<_, Infallible>(())
             },
@@ -276,9 +299,9 @@ fn static_stays_borrowed() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            KeepAliveDispatch::try_run(
+            assert!(server::Plan::try_run(
                 plan, context, listener, Log(Cell::from_mut(&mut events), &audits),
-            ).as_ref().map_err(|cause| cause.cause()).expect("observed H1 server");
+            ).as_ref().map_err(|cause| cause.cause()).expect("observed H1 server").1.events().expect("native reclamation").iter().all(|event| matches!(event, Reclaimed::Shutdown)));
             assert_eq!(audits.get(), None);
             Ok::<_, Infallible>(())
         },
@@ -333,15 +356,22 @@ fn suspended_body_owns() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            KeepAliveDispatch::try_run(
-                plan,
-                context,
-                listener,
-                Log(Cell::from_mut(&mut events), &audits),
-            )
-            .as_ref()
-            .map_err(|cause| cause.cause())
-            .expect("observed H1 server");
+            assert!(
+                server::Plan::try_run(
+                    plan,
+                    context,
+                    listener,
+                    Log(Cell::from_mut(&mut events), &audits),
+                )
+                .as_ref()
+                .map_err(|cause| cause.cause())
+                .expect("observed H1 server")
+                .1
+                .events()
+                .expect("native reclamation")
+                .iter()
+                .all(|event| matches!(event, Reclaimed::Shutdown))
+            );
             assert_eq!(audits.get(), None);
             Ok::<_, Infallible>(())
         },

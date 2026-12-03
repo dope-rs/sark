@@ -13,6 +13,7 @@ pub(crate) struct Paths {
     pub(crate) h1: Path,
     pub(crate) h2: Path,
     pub(crate) h3: Path,
+    pub(crate) grpc: Path,
 }
 
 pub(crate) enum Library {
@@ -23,6 +24,7 @@ pub(crate) enum Library {
     H1,
     H2,
     H3,
+    Grpc,
 }
 
 impl Library {
@@ -35,6 +37,7 @@ impl Library {
             Self::H1 => "sark-h1",
             Self::H2 => "sark-h2",
             Self::H3 => "sark-h3",
+            Self::Grpc => "sark-grpc",
         }
     }
 }
@@ -89,6 +92,11 @@ impl Paths {
         let h1 = runtime::optional("sark-h1")?;
         let h2 = runtime::optional("sark-h2")?;
         let h3 = runtime::optional("sark-h3")?;
+        let grpc = if matches!(need, runtime::Requirement::Fiber(true)) {
+            runtime::optional("sark-grpc")?
+        } else {
+            None
+        };
         let (core, http) = match &facade {
             Some(root) => (
                 Path::Found(quote::quote!(#root::core)),
@@ -116,10 +124,17 @@ impl Paths {
             h1: Path::dependency(Library::H1, h1),
             h2: Path::dependency(Library::H2, h2),
             h3: Path::dependency(Library::H3, h3),
+            grpc: Path::dependency(Library::Grpc, grpc),
         };
         match need {
             runtime::Requirement::Portable => paths.core.require()?,
-            runtime::Requirement::Fiber => paths.fiber.require()?,
+            runtime::Requirement::Fiber(grpc) => {
+                paths.fiber.require()?;
+                if grpc {
+                    paths.h2.require()?;
+                    paths.grpc.require()?;
+                }
+            }
             runtime::Requirement::Json => paths.json.require()?,
             runtime::Requirement::Http => paths.http.require()?,
         }
@@ -130,7 +145,16 @@ impl Paths {
         &self,
         tokens: proc_macro2::TokenStream,
     ) -> syn::Result<proc_macro2::TokenStream> {
-        for path in [&self.core, &self.http, &self.json, &self.fiber, &self.h1, &self.h2, &self.h3] {
+        for path in [
+            &self.core,
+            &self.http,
+            &self.json,
+            &self.fiber,
+            &self.h1,
+            &self.h2,
+            &self.h3,
+            &self.grpc,
+        ] {
             if let Path::Missing { used, .. } = path
                 && used.get()
             {

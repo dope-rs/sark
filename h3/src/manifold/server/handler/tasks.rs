@@ -20,7 +20,7 @@ use mux::{app::Driver, router::Set};
 use o3::mem::quota;
 use ready::task::owner;
 use sark_core::{life, life::endpoint};
-use task::ingress::{head::Application, item::Item};
+use task::ingress::item::Item;
 
 use crate::manifold::{
     server,
@@ -55,7 +55,7 @@ impl Default for Tasks {
 
 impl<'d, R, O, L, E, const ID: u8, B> Driver<'d, server::Handler<'d, R, O, L, E>, ID, B> for Tasks
 where
-    R: Application<'d, ID>,
+    R: server::raw::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + endpoint::Mode<id::Domain<id::Driver<'d>, ID>, send::Owner<'d, route::KeyTag<ID>>>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,

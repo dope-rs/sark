@@ -95,9 +95,10 @@ fn payload_has_no_prefix() {
                     assert_eq!(response.contiguous(), Some(XML));
                 },
                 &mut Shutdown,
-                |cause| panic!("{cause:?}"),
             )
-            .expect("run TLS stream client topology");
+            .unwrap_or_else(|cause| {
+                panic!("{}: {:?}", "run TLS stream client topology", cause.cause())
+            });
         },
     );
     result.as_ref().expect("TLS client/server harness");
@@ -163,9 +164,10 @@ fn lanes_reuse_connection() {
                         assert!(result.is_ok(), "sequential chunked TLS responses");
                     },
                     &mut Shutdown,
-                    |cause| panic!("{cause:?}"),
                 )
-                .expect("run chunked TLS client topology");
+                .unwrap_or_else(|cause| {
+                    panic!("{}: {:?}", "run chunked TLS client topology", cause.cause())
+                });
             },
         );
         result
@@ -206,8 +208,7 @@ fn reuses_connection() {
             1,
         )
         .expect("multi-lane TLS client topology")
-        .enter(
-|mut app| {
+        .enter(|mut app| {
                 let client = app.handle;
                 app.wait().expect("TLS client readiness");
                 let result = app.app.drive(dope_fiber::fiber!('_ => async move {
@@ -223,9 +224,7 @@ fn reuses_connection() {
                 assert!(result.is_ok(), "multi-lane TLS responses");
             },
 &mut Shutdown,
-            |cause| panic!("{cause:?}"),
-        )
-        .expect("run multi-lane TLS client topology");
+).unwrap_or_else(|cause| panic!("{}: {:?}", "run multi-lane TLS client topology", cause.cause()));
         })();
             (result, join.finish())
         }).expect("raw TLS server thread");
@@ -264,8 +263,7 @@ fn keeps_pipeline_order() {
         1,
     )
     .expect("pipelined TLS client topology")
-    .enter(
-|mut app| {
+    .enter(|mut app| {
             let client = app.handle;
             app.wait().expect("TLS client readiness");
             let result = app.app.drive(dope_fiber::fiber!('_ => async move {
@@ -302,9 +300,7 @@ fn keeps_pipeline_order() {
             assert!(result.is_ok(), "pipelined TLS responses");
         },
 &mut Shutdown,
-        |cause| panic!("{cause:?}"),
-    )
-    .expect("run pipelined TLS client topology");
+).unwrap_or_else(|cause| panic!("{}: {:?}", "run pipelined TLS client topology", cause.cause()));
     })();
         (result, join.finish())
     }).expect("raw TLS server thread");

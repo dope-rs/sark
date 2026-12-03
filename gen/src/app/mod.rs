@@ -1,4 +1,6 @@
-use crate::runtime::paths::Paths;
+use std::mem;
+
+use crate::{macros::tokens::local, runtime::paths::Paths};
 
 pub(super) mod inputs;
 pub(crate) mod route;
@@ -45,14 +47,15 @@ impl App {
         paths: &Paths,
         mut input: inputs::Serving,
     ) -> syn::Result<proc_macro2::TokenStream> {
-        let declaration = inputs::Input {
+        let decl = inputs::Input {
+            grpc: false,
             vis: syn::Visibility::Inherited,
-            name: crate::macros::tokens::local("__SarkValue"),
+            name: local("__SarkValue"),
             generics: syn::Generics::default(),
             state_ty: None,
-            entries: std::mem::take(&mut input.entries),
+            entries: mem::take(&mut input.entries),
         };
-        let mut spec = spec::Spec::new(paths, declaration, spec::StateScope::Value)?;
+        let mut spec = spec::Spec::new(paths, decl, spec::StateScope::Value)?;
         spec.name = spec.state_generics.ident("__SarkValue");
         spec.bounds(paths);
         serve::build(

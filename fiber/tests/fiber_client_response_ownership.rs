@@ -1,5 +1,6 @@
 use common::client::Shutdown;
 use common::client::runtime::peer;
+use std::convert::Infallible;
 pub mod common;
 
 use common::client::{
@@ -28,52 +29,54 @@ fn scoped_keeps_backing() {
             .enter(
                 (),
                 |mut app| {
-                    let client = app.handle;
-                    app.wait().expect("fixed client readiness");
-                    let result = app
-                        .app
-                        .drive(client.process(
-                            Method::GET,
-                            "/retained",
-                            &[],
-                            &[],
-                            |response, _, _| {
-                                if work {
-                                    Err(process::Error::Work(response))
-                                } else {
-                                    Ok(response)
-                                }
-                            },
-                        ))
-                        .expect("drive processed request")
-                        .expect("processed response");
-                    let scoped = if work {
-                        result.err().expect("retained work error")
-                    } else {
-                        result.ok().expect("retained successful value")
-                    };
-                    let backing = [
-                        scoped.chunks().nth(0).expect("first segment").as_ptr(),
-                        scoped.chunks().nth(1).expect("second segment").as_ptr(),
-                    ];
-                    check_scope(
-                        app.app
-                            .drive(client.send(Method::GET, "/reuse", &[]))
-                            .expect("drive reuse")
-                            .expect("reused response"),
-                    );
-                    for ((segment, pointer), byte) in scoped.chunks().zip(backing).zip([b'a', b'b'])
-                    {
-                        assert_eq!(segment.as_ptr(), pointer);
-                        assert_eq!(segment.len(), CHUNK);
-                        assert!(segment.iter().all(|value| *value == byte));
-                    }
-                    check_scope(scoped);
+                    Ok::<_, Infallible>({
+                        let client = app.handle;
+                        app.wait().expect("fixed client readiness");
+                        let result = app
+                            .app
+                            .drive(client.process(
+                                Method::GET,
+                                "/retained",
+                                &[],
+                                &[],
+                                |response, _, _| {
+                                    if work {
+                                        Err(process::Error::Work(response))
+                                    } else {
+                                        Ok(response)
+                                    }
+                                },
+                            ))
+                            .expect("drive processed request")
+                            .expect("processed response");
+                        let scoped = if work {
+                            result.err().expect("retained work error")
+                        } else {
+                            result.ok().expect("retained successful value")
+                        };
+                        let backing = [
+                            scoped.chunks().nth(0).expect("first segment").as_ptr(),
+                            scoped.chunks().nth(1).expect("second segment").as_ptr(),
+                        ];
+                        check_scope(
+                            app.app
+                                .drive(client.send(Method::GET, "/reuse", &[]))
+                                .expect("drive reuse")
+                                .expect("reused response"),
+                        );
+                        for ((segment, pointer), byte) in
+                            scoped.chunks().zip(backing).zip([b'a', b'b'])
+                        {
+                            assert_eq!(segment.as_ptr(), pointer);
+                            assert_eq!(segment.len(), CHUNK);
+                            assert!(segment.iter().all(|value| *value == byte));
+                        }
+                        check_scope(scoped);
+                    })
                 },
                 &mut Shutdown,
-                |cause| panic!("{cause:?}"),
             )
-            .expect("fixed shutdown");
+            .unwrap_or_else(|cause| panic!("{}: {:?}", "fixed shutdown", cause.cause()));
         }
     });
 }
@@ -94,7 +97,7 @@ fn check_scope(response: reply::Scoped<'_, '_>) {
 }
 
 #[test]
-fn scoped_small_shapes_keep_unique_fields() {
+fn retains_scoped_fields() {
     use common::client::runtime::cases::{Flavor, request::Request};
 
     for body in [b"".as_slice(), b"payload".as_slice()] {
@@ -109,24 +112,21 @@ fn scoped_small_shapes_keep_unique_fields() {
         wire.extend_from_slice(b"0\r\nX-Tail: kept\r\n\r\n");
         peer::with_wire(&[], &wire, |addr| {
             Request::get(Flavor::Fixed, addr, Config::new(addr.to_string()), "/")
-                .try_run(
-                    |result| {
-                        let response = result.expect("scoped response");
-                        assert_eq!(response.status(), status::Code::CREATED);
-                        assert_eq!(
-                            response.headers().get("x-head"),
-                            Some(b"retained".as_slice())
-                        );
-                        assert_eq!(
-                            response.trailers().expect("trailers").get("x-tail"),
-                            Some(b"kept".as_slice()),
-                        );
-                        assert_eq!(response.contiguous(), Some(body));
-                        assert_eq!(response.count().into_raw(), u32::from(!body.is_empty()));
-                    },
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("response execution");
+                .try_run(|result| {
+                    let response = result.expect("scoped response");
+                    assert_eq!(response.status(), status::Code::CREATED);
+                    assert_eq!(
+                        response.headers().get("x-head"),
+                        Some(b"retained".as_slice())
+                    );
+                    assert_eq!(
+                        response.trailers().expect("trailers").get("x-tail"),
+                        Some(b"kept".as_slice()),
+                    );
+                    assert_eq!(response.contiguous(), Some(body));
+                    assert_eq!(response.count().into_raw(), u32::from(!body.is_empty()));
+                })
+                .unwrap_or_else(|cause| panic!("{}: {:?}", "response execution", cause.cause()));
         });
     }
 }

@@ -1,9 +1,9 @@
-use std::{cell::Cell, net::SocketAddr, time::Duration};
+use std::{cell::Cell, time::Duration};
 
-use crate::common::route::{body::OwnedReply as Reply, chunked::peer::Peer};
+use crate::common::route::body::OwnedReply;
 use dope::core::driver::schedule::clock::timer::Timer;
 use dope::core::executor::task::{Fiber, time::sleep};
-use dope_test::harness::{observe::VecCellExt as _, peer};
+use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::{segments, storage};
 use sark_http::{payload::response::status, request};
 
@@ -32,12 +32,6 @@ pub enum Failure {
 }
 
 pub struct State<'a>(pub &'a Cell<Vec<Failure>>);
-
-pub fn try_connect(bind: SocketAddr) -> Result<Peer, peer::Error> {
-    let socket = peer::Peer::at(bind).try_read(Duration::from_secs(3))?;
-    socket.set_nodelay(true)?;
-    Ok(Peer::new(socket))
-}
 
 impl State<'_> {
     pub fn delay<'d>(&self, timer: Timer<'d>, duration: Duration) -> impl Fiber<'d, Output = ()> {
@@ -101,11 +95,11 @@ pub struct BytesReply<'d> {
 }
 
 #[sark_fiber::handler]
-pub async fn echo_handler<'state>(
+pub(crate) async fn echo_handler<'state>(
     request: EchoReq,
     state: &State<'state>,
     timer: Timer<'_>,
-) -> Reply {
+) -> OwnedReply {
     state.delay(timer, Duration::from_millis(40)).await;
     let mut body = Vec::new();
     body.extend_from_slice(b"id=");
@@ -114,14 +108,14 @@ pub async fn echo_handler<'state>(
     body.extend_from_slice(request.req.as_slice());
     body.extend_from_slice(b" payload=");
     body.extend_from_slice(request.payload.as_slice());
-    Reply {
+    OwnedReply {
         status: status::Code::OK,
         body,
     }
 }
 
 #[sark_fiber::handler]
-pub async fn echo_bytes<'d, 'state>(
+pub(crate) async fn echo_bytes<'d, 'state>(
     request: EchoReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -151,7 +145,7 @@ pub async fn echo_bytes<'d, 'state>(
 }
 
 #[sark_fiber::handler]
-pub async fn json_bytes<'d, 'state>(
+pub(crate) async fn json_bytes<'d, 'state>(
     request: JsonReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -167,11 +161,11 @@ pub async fn json_bytes<'d, 'state>(
 }
 
 #[sark_fiber::handler]
-pub async fn nested_handler<'d, 'state>(
+pub(crate) async fn nested_handler<'d, 'state>(
     request: NestedReq,
     state: &State<'state>,
     timer: Timer<'_>,
-) -> Result<BytesReply<'d>, Reply> {
+) -> Result<BytesReply<'d>, OwnedReply> {
     let tag = request
         .body
         .items
@@ -186,7 +180,7 @@ pub async fn nested_handler<'d, 'state>(
     }
     let mut items = request.body.items.into_iter();
     let Some(first) = items.next() else {
-        return Err(Reply {
+        return Err(OwnedReply {
             status: status::Code::INTERNAL_SERVER_ERROR,
             body: Vec::new(),
         });
@@ -204,7 +198,7 @@ pub async fn nested_handler<'d, 'state>(
 }
 
 sark_fiber::define_route! {
-    pub EchoDispatch<'state>: State<'state> => {
+    pub(crate) EchoDispatch<'state>: State<'state> => {
         POST "/echo/:id" => request(path, header, query) async(capacity = 32, body = contiguous) echo_handler,
         POST "/retained/:id" => request(path, header, query) async(capacity = 32, body = contiguous) echo_bytes,
         POST "/retained-json" => async(capacity = 32, body = json) json_bytes,
@@ -237,15 +231,6 @@ impl<'a> Echo<'a> {
     }
 }
 
-pub fn wire(body: &[u8]) -> Vec<u8> {
-    Post {
-        path: "/retained/id?q=query",
-        headers: "x-echo-marker: marker\r\n",
-        body,
-    }
-    .wire()
-}
-
 pub struct Post<'a> {
     path: &'a str,
     headers: &'a str,
@@ -253,6 +238,14 @@ pub struct Post<'a> {
 }
 
 impl<'a> Post<'a> {
+    pub const fn retained(body: &'a [u8]) -> Self {
+        Self {
+            path: "/retained/id?q=query",
+            headers: "x-echo-marker: marker\r\n",
+            body,
+        }
+    }
+
     pub const fn new(path: &'a str, body: &'a [u8]) -> Self {
         Self {
             path,

@@ -1,6 +1,6 @@
 use std::mem;
 
-use dope::core::{Errno, random};
+use dope::core::{Errno, driver::Seed};
 use o3::{
     alloc,
     alloc::VecExt as _,
@@ -81,7 +81,7 @@ impl Encoder {
     pub fn try_bounded(table: usize, sections: usize) -> Result<Self, BuildError> {
         let plan = plan::Plan::<mode::Direct>::new(table).map_err(BuildError::Table)?;
         let sections = ledger::Plan::new(sections)?;
-        let seed = random::Seed::acquire().map_err(BuildError::Entropy)?;
+        let seed = Seed::acquire().map_err(BuildError::Entropy)?;
         let capacity = Capacity::new(table);
         Ok(Self {
             state: State::new(Tracking::Active {

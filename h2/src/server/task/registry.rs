@@ -1,7 +1,8 @@
-use std::{marker::PhantomData, num::NonZero, ops::ControlFlow};
+use std::{marker::PhantomData, num::NonZero, ops::ControlFlow, pin::Pin};
 
-use dope::core::driver::route::Identity;
+use dope::{core::driver::route::Identity, manifold::network::listener::conn};
 use o3::depot::map::direct;
+use sark_core::life::{self, exchange};
 
 use crate::{
     frame::numbers,
@@ -29,9 +30,38 @@ pub struct Table {
 }
 
 impl Table {
-    pub(in crate::server) fn new(cap: NonZero<u32>) -> Self {
+    pub fn new(cap: NonZero<u32>) -> Self {
         Self {
             remaining: cap.get(),
+        }
+    }
+
+    pub fn close<'d, ID, R, M>(
+        &mut self,
+        mut router: Pin<&mut R>,
+        index: &mut direct::Table<stream::Key, R::Task>,
+        requests: &mut task::raw::Requests<R::Incoming, 9>,
+        owner: conn::Id<'d, ID>,
+        mode: &mut M,
+    ) where
+        ID: Identity + 'd,
+        R: task::raw::Worker<'d, ID>,
+        M: life::Mode<conn::Id<'d, ID>, stream::Key>,
+    {
+        if !index.is_empty() {
+            for at in 0..index.capacity() {
+                let Some(key) = index.key_at(at) else {
+                    continue;
+                };
+                let Some(task) = self.take_stream(index, key) else {
+                    continue;
+                };
+                R::cancel(router.as_mut(), task, exchange::Id::new(owner, key), mode);
+                if !requests.parts().0.contains(key) {
+                    exchange::Id::new(owner, key).retire(mode, life::Outcome::Cancelled);
+                }
+            }
+            index.clear();
         }
     }
 
@@ -65,9 +95,9 @@ impl Table {
         })
     }
 
-    pub(in crate::server) fn take_stream<'a, T>(
+    pub fn take_stream<'a, T>(
         &'a mut self,
-        index: &'a mut direct::Table<stream::Key, T>,
+        index: &mut direct::Table<stream::Key, T>,
         stream: stream::Key,
     ) -> Option<task::raw::Removed<'a, T>> {
         let task = index.select(stream).ok()?.break_value()?.remove();

@@ -13,6 +13,7 @@ use std::{
 
 use common::{
     chunks::Trace,
+    client,
     route::body::stream::*,
     server::{
         MAX_CONNECTIONS, Plan,
@@ -23,6 +24,7 @@ use dope::{
     core::{
         driver::route::KeyTag,
         executor::{Build as _, session::Session},
+        io::Report as _,
     },
     manifold::network::wire,
     manifold::{network::listener, timing::interval::Interval},
@@ -42,16 +44,20 @@ fn pending_chunks_complete() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
             StreamPendingDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
+                &mut reports,
             )
             .as_ref()
             .map_err(|error| error.cause())
             .expect("server execution");
+            for event in reports.into_events().expect("native reclamation") {
+                client::Shutdown.report(event);
+            }
             Ok::<(), Infallible>(())
         },
         |bind| {
@@ -92,16 +98,20 @@ fn streams_response() {
     harness
         .run(
             |context, listener| {
+                let mut reports = Plan::try_reports(&server).expect("retirement plan");
                 StreamDispatch::<_>::serve(
                     server.with_bound(listener),
                     context,
                     State(|result| result.expect("stream response")),
                     sark_fiber::Config::new(MAX_CONNECTIONS),
-                    &mut (),
+                    &mut reports,
                 )
                     .as_ref()
                     .map_err(|error| error.cause())
                     .expect("server execution");
+                    for event in reports.into_events().expect("native reclamation") {
+                        client::Shutdown.report(event);
+                    }
                 Ok::<(), Infallible>(())
             },
             |bind| {
@@ -172,6 +182,7 @@ fn streams_response() {
     harness.run(
         |context, listener| {
             let invoked = Cell::new(false);
+            let mut reports = Plan::try_reports(&server).expect("retirement plan");
             StreamDispatch::<_>::serve(
                     server.with_bound(listener),
                     context,
@@ -180,11 +191,14 @@ fn streams_response() {
                         result.expect("echo response")
                     }),
                     sark_fiber::Config::new(0),
-                    &mut (),
+                    &mut reports,
                 )
                     .as_ref()
                     .map_err(|error| error.cause())
                     .expect("server execution");
+                    for event in reports.into_events().expect("native reclamation") {
+                        client::Shutdown.report(event);
+                    }
             assert!(!invoked.get());
             Ok::<(), Infallible>(())
         },
@@ -226,6 +240,7 @@ fn late_failure_closes() {
                 let faults = Cell::new(None);
                 let events = Cell::new(Vec::new());
                 let samples = Cell::new(Vec::new());
+                let mut reports = Plan::try_reports(&plan).expect("retirement plan");
                 let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
                 let built = context.try_build(layout);
                 let exec = match built {
@@ -257,9 +272,12 @@ fn late_failure_closes() {
                             .as_ref().map_err(|error| error.cause())
                             .expect("session").as_ref().expect("drive");
                     }),
-                    &mut (),
+                    &mut reports,
                 );
                 result.as_ref().map_err(|error| error.cause()).expect("retirement");
+                for event in reports.into_events().expect("native reclamation") {
+                    client::Shutdown.report(event);
+                }
                 assert_eq!(trace.polls.get(), if method == "HEAD" || version == "HTTP/1.0" { 0 } else { 4 });
                 assert_eq!(trace.drops.get(), 1);
                 assert!(!trace.moved.get());

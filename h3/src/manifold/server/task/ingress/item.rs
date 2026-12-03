@@ -1,4 +1,4 @@
-use std::{convert::Infallible, ops::ControlFlow, pin};
+use std::{ops::ControlFlow, pin};
 
 use conn::{
     scope,
@@ -12,25 +12,20 @@ use dope_quic::{
     stream::{self, release},
     wire::stream::{Direction, Id},
 };
-use o3::buffer::segments;
-use requests::exchange::{Reset, Stop};
-use requests::{Identity, Push};
+use requests::Identity;
+use requests::exchange::Stop;
 use sark_core::{
-    deadline::timeline::Transition,
     life::{
-        self, Observer,
+        self,
         Outcome::{Cancelled, Rejected},
     },
     manifold::stream::Boundary,
 };
 use sark_http::field::metadata::{
     block,
-    section::{
-        self,
-        state::{RetainedHead, Selected},
-    },
+    section::{self, state::Selected},
 };
-use session::{Drive, egress::Work, finish};
+use session::{Drive, egress::Work};
 
 use crate::{
     conn::{
@@ -41,7 +36,7 @@ use crate::{
     },
     frame::ErrorCode,
     manifold::{
-        self, Diagnostic, Phase,
+        self,
         flow::Ingress,
         owners::Projection,
         requests,
@@ -49,16 +44,16 @@ use crate::{
             self,
             deadline::{Expire, state::State},
             failure,
-            rotation::{self, Admission, Expired, Failure},
+            rotation::{self, Expired, Failure},
             session,
-            task::ingress::head::{self, Head, Outcome},
+            task::ingress::head::Head,
         },
     },
 };
 
 pub(in crate::manifold::server) struct Item<'a, 'scope, 'd, R, O, L, E, B, const ID: u8>
 where
-    R: head::Application<'d, ID>,
+    R: server::raw::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
     O::Retention: release::Mode,
     L: rotation::Policy<'d>,
@@ -75,7 +70,7 @@ where
 
 impl<'a, 'scope, 'd, R, O, L, E, B, const ID: u8> Item<'a, 'scope, 'd, R, O, L, E, B, ID>
 where
-    R: head::Application<'d, ID>,
+    R: server::raw::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     O::Retention: release::Mode,
@@ -130,7 +125,7 @@ where
         error: event::Rejection,
     ) {
         let Some(id) = self.resolve(owner, slot, Boundary::More) else {
-            self.reject(owner, slot);
+            failure::unbound(self.life, self.conn, owner, slot);
             return;
         };
         let stream = id.stream_id();
@@ -155,7 +150,19 @@ where
             return;
         }
         Projection::new(self.life, self.handle).reset_bound(self.conn, resident, code);
-        self.retire(id, Rejected);
+        self.state.requests.retire(
+            id,
+            self.app.as_mut(),
+            Rejected,
+            &mut Head {
+                h3: &mut self.state.h3,
+                deadline: &mut self.state.deadline,
+                life: self.life,
+                conn: self.conn,
+                handle: self.handle,
+                now: self.now,
+            },
+        );
     }
 
     fn run(
@@ -192,10 +199,22 @@ where
                     }
                 };
                 let owner = Identity::new(handle.local());
-                match self.resolve(owner, slot, message.boundary()) {
-                    Some(id) => self.accept(id, message.boundary(), head),
-                    None => self.reject(owner, slot),
-                }
+                self.state.requests.begin(
+                    owner,
+                    slot,
+                    message.boundary(),
+                    head,
+                    self.app.as_ref().get_ref(),
+                    &mut self.state.rotation,
+                    &mut Head {
+                        h3: &mut self.state.h3,
+                        deadline: &mut self.state.deadline,
+                        life: self.life,
+                        conn: self.conn,
+                        handle: self.handle,
+                        now: self.now,
+                    },
+                );
             }
             Event::Trailers { message, head } => {
                 let handle =
@@ -217,10 +236,22 @@ where
                     }
                 };
                 let owner = Identity::new(handle.local());
-                match self.resolve(owner, slot, message.boundary()) {
-                    Some(id) if message.boundary() == Boundary::End => self.finish(id),
-                    Some(_) => {}
-                    None => self.reject(owner, slot),
+                if message.boundary() == Boundary::End {
+                    self.state.requests.finish_input(
+                        owner,
+                        slot,
+                        self.app.as_ref().get_ref(),
+                        &mut Head {
+                            h3: &mut self.state.h3,
+                            deadline: &mut self.state.deadline,
+                            life: self.life,
+                            conn: self.conn,
+                            handle: self.handle,
+                            now: self.now,
+                        },
+                    );
+                } else if self.resolve(owner, slot, message.boundary()).is_none() {
+                    failure::unbound(self.life, self.conn, owner, slot);
                 }
                 drop(head);
             }
@@ -245,13 +276,21 @@ where
                 };
                 let owner = Identity::new(handle.local());
                 Credit::new(self.state.h3.h3_mut()).delivered(handle.id());
-                match self.resolve(owner, slot, message.boundary()) {
-                    Some(id) => self.push(id, data, message.boundary()),
-                    None => {
-                        drop(data);
-                        self.reject(owner, slot);
-                    }
-                }
+                self.state.requests.push(
+                    owner,
+                    slot,
+                    self.app.as_ref().get_ref(),
+                    data,
+                    message.boundary(),
+                    &mut Head {
+                        h3: &mut self.state.h3,
+                        deadline: &mut self.state.deadline,
+                        life: self.life,
+                        conn: self.conn,
+                        handle: self.handle,
+                        now: self.now,
+                    },
+                );
             }
             Event::Finished { stream_id: stream } => {
                 let handle = match Ingress::<R::Plan, block::Plan>::identity(self.conn, stream) {
@@ -272,10 +311,19 @@ where
                 if self.terminal(handle, owner, slot, Boundary::End).is_break() {
                     return;
                 }
-                match self.resolve(owner, slot, Boundary::End) {
-                    Some(id) => self.finish(id),
-                    None => self.reject(owner, slot),
-                }
+                self.state.requests.finish_input(
+                    owner,
+                    slot,
+                    self.app.as_ref().get_ref(),
+                    &mut Head {
+                        h3: &mut self.state.h3,
+                        deadline: &mut self.state.deadline,
+                        life: self.life,
+                        conn: self.conn,
+                        handle: self.handle,
+                        now: self.now,
+                    },
+                );
             }
             Event::Reset {
                 stream_id: stream,
@@ -321,7 +369,19 @@ where
                     return;
                 }
                 if let Some(id) = self.resolve(owner, slot, Boundary::End) {
-                    self.retire(id, Cancelled);
+                    self.state.requests.retire(
+                        id,
+                        self.app.as_mut(),
+                        Cancelled,
+                        &mut Head {
+                            h3: &mut self.state.h3,
+                            deadline: &mut self.state.deadline,
+                            life: self.life,
+                            conn: self.conn,
+                            handle: self.handle,
+                            now: self.now,
+                        },
+                    );
                 }
             }
             Event::Rejected {
@@ -482,49 +542,6 @@ where
         ControlFlow::Continue(())
     }
 
-    fn retire(&mut self, id: requests::Id, outcome: life::Outcome) {
-        use sark_core::life::exchange::Id;
-
-        let stream = id.stream_id();
-        let span = Id::new(self.handle, stream);
-        match self
-            .state
-            .requests
-            .retire(id, &mut self.state.h3, self.app.as_mut(), self.life, span)
-        {
-            Ok(Reset::Cancelled) => {}
-            Ok(Reset::Missing) => {
-                if let Err(error) = finish::removed(
-                    &mut self.state.h3,
-                    &mut self.state.deadline,
-                    self.now,
-                    self.conn,
-                    id,
-                    false,
-                ) {
-                    manifold::close_connection_scoped(self.conn, error.code());
-                }
-                return;
-            }
-            Err(error) => {
-                manifold::close_connection_scoped(self.conn, error.code());
-                return;
-            }
-        }
-        let retired = finish::removed(
-            &mut self.state.h3,
-            &mut self.state.deadline,
-            self.now,
-            self.conn,
-            id,
-            false,
-        );
-        span.retire(self.life, outcome);
-        if let Err(error) = retired {
-            manifold::close_connection_scoped(self.conn, error.code());
-        }
-    }
-
     fn stopped(
         &mut self,
         handle: Handle<'scope>,
@@ -544,7 +561,12 @@ where
             return;
         };
         let id = match slot {
-            Some(slot) => self.state.requests.entries.resolve(owner, slot, false),
+            Some(slot) => self
+                .state
+                .requests
+                .entries
+                .resolve(Some(owner), Some(slot), false)
+                .map(|entry| entry.id()),
             None => None,
         };
         let id = match id {
@@ -638,221 +660,11 @@ where
         slot: Option<u32>,
         boundary: Boundary,
     ) -> Option<requests::Id> {
-        match (owner, slot) {
-            (Some(owner), Some(slot)) => {
-                self.state
-                    .requests
-                    .entries
-                    .resolve(owner, slot, boundary == Boundary::End)
-            }
-            _ => None,
-        }
-    }
-
-    fn reject(&mut self, owner: Option<Identity>, slot: Option<u32>) {
-        if let Some(observer) = self.life.observer() {
-            let cause = match (owner, slot) {
-                (None, _) => Diagnostic::ResolveNone,
-                (Some(owner), None) => Diagnostic::Unbound {
-                    stream: owner.stream_id().get(),
-                    resident: owner.local().key().raw(),
-                },
-                (Some(owner), Some(slot)) => Diagnostic::Stale {
-                    stream: owner.stream_id().get(),
-                    resident: owner.local().key().raw(),
-                    slot,
-                },
-            };
-            observer.diagnostic(&cause);
-        }
-        manifold::close_connection_scoped(self.conn, ErrorCode::Internal);
-    }
-
-    fn finish(&mut self, id: requests::Id) {
-        if let Err(error) = E::transition(
-            &mut self.state.deadline,
-            id,
-            Transition::InputFinished,
-            self.now,
-        ) {
-            manifold::close_connection_scoped(self.conn, error.code());
-            return;
-        }
-        self.state.finish_input(
-            self.app.as_ref().get_ref(),
-            self.life,
-            self.conn,
-            self.handle,
-            id,
-            self.now,
-        );
-    }
-
-    fn accept(
-        &mut self,
-        id: requests::Id,
-        boundary: Boundary,
-        head: RetainedHead<<R::Plan as section::Policy>::Block, Selected<R::Plan>, block::Plan>,
-    ) {
-        use crate::manifold::server::rotation::State;
-
-        let state = &mut *self.state;
-        let life = &mut *self.life;
-        let conn = &mut *self.conn;
-        let handle = self.handle;
-        let now = self.now;
-        let app = self.app.as_ref().get_ref();
-        let limit = state.requests.request().bytes;
-        let mut reserved = 'selected: {
-            if let Ok(entry) = state.requests.entries.entry(id) {
-                match entry.reserve() {
-                    Ok(reserved) => break 'selected reserved,
-                    Err(Phase::Stopped) => {
-                        if matches!(boundary, Boundary::End) {
-                            self.finish(id);
-                        }
-                        return;
-                    }
-                    Err(_) => {}
-                }
-            }
-            manifold::close_connection_scoped(conn, ErrorCode::Internal);
-            return;
-        };
-        if let Err(Admission::Draining { .. }) = State::admit(&mut state.rotation, id.stream_id()) {
-            state.reject(life, conn, handle, id, ErrorCode::RequestRejected, now);
-            return;
-        }
-        reserved.admit(head.control().method());
-        let native = Head {
-            h3: &mut state.h3,
-            deadline: &mut state.deadline,
-            life,
-            conn,
-            handle,
-            now,
-        };
-        let segments = state.requests.segments.get();
-        let outcome = state.requests.body_credit.scope(|mut ledger| {
-            let (root, input) = reserved.input(&ledger);
-            R::h3_begin(
-                app,
-                head,
-                root,
-                input,
-                &mut ledger,
-                segments,
-                native,
-                limit,
-                boundary,
-            )
-        });
-        match outcome {
-            Outcome::Done => {}
-            Outcome::Reject(code) => state.reject(life, conn, handle, id, code, now),
-            Outcome::Close(code) => manifold::close_connection_scoped(conn, code),
-        }
-    }
-
-    fn push(
-        &mut self,
-        id: requests::Id,
-        data: Option<segments::raw::Data<'d, (), Infallible>>,
-        boundary: Boundary,
-    ) where
-        B: stream::Retain<'d>,
-    {
-        use sark_core::life::exchange::Id;
-
-        use sark_core::life::Event;
-
-        let state = &mut *self.state;
-        let life = &mut *self.life;
-        let conn = &mut *self.conn;
-        let handle = self.handle;
-        let now = self.now;
-        let app = self.app.as_ref().get_ref();
-        let bytes = data.as_ref().map_or(0, |data| data.len().get());
-        let progress = bytes != 0;
-        let span = Id::new(handle, id.stream_id());
-        let native = Head {
-            h3: &mut state.h3,
-            deadline: &mut state.deadline,
-            life,
-            conn,
-            handle,
-            now,
-        };
-        let (released, done) = match state.requests.push(id, data, boundary, native) {
-            Push::Consumed => (
-                state.h3.ingress().consumed(conn, id.stream_id(), bytes),
-                boundary,
-            ),
-            Push::Building => (
-                state.h3.ingress().release(conn, id.stream_id(), bytes),
-                Boundary::More,
-            ),
-            Push::Queued => (Ok(()), Boundary::More),
-            Push::Handled => return,
-            Push::Inactive {
-                phase: Phase::Stopped,
-                ..
-            } => {
-                if let Err(error) = state.h3.ingress().consumed(conn, id.stream_id(), bytes) {
-                    manifold::close_connection_scoped(conn, error.code());
-                    return;
-                }
-                if matches!(boundary, Boundary::End) {
-                    state.finish_input(app, life, conn, handle, id, now);
-                }
-                return;
-            }
-            Push::Inactive {
-                phase: Phase::Reserved,
-                ..
-            } => {
-                state.reject(life, conn, handle, id, ErrorCode::Message, now);
-                return;
-            }
-            Push::Inactive { .. } => {
-                manifold::close_connection_scoped(conn, ErrorCode::Internal);
-                return;
-            }
-            Push::Rejected(error) => {
-                manifold::close_connection_scoped(conn, error.code());
-                return;
-            }
-            Push::Failed(error) => {
-                let code = error.code();
-                state.reject(life, conn, handle, id, code, now);
-                return;
-            }
-        };
-        if let Err(error) = released {
-            manifold::close_connection_scoped(conn, error.code());
-            return;
-        }
-        match boundary {
-            Boundary::More => {
-                if progress
-                    && let Err(error) =
-                        E::transition(&mut state.deadline, id, Transition::BodyProgress, now)
-                {
-                    manifold::close_connection_scoped(conn, error.code());
-                }
-                return;
-            }
-            Boundary::End => {}
-        }
-        if let Err(error) = E::transition(&mut state.deadline, id, Transition::InputFinished, now) {
-            manifold::close_connection_scoped(conn, error.code());
-            return;
-        }
-        if matches!(done, Boundary::End) {
-            state.finish_input(app, life, conn, handle, id, now);
-        } else {
-            life.observe(Event::InputFinished(span));
-        }
+        self.state
+            .requests
+            .entries
+            .resolve(owner, slot, boundary == Boundary::End)
+            .map(|entry| entry.id())
     }
 
     pub(in crate::manifold::server) fn drive(&mut self, lifetime: &L, parent: ready::Target<'d>)

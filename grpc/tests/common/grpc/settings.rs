@@ -1,5 +1,6 @@
 use std::{cell::Cell, convert::Infallible, fmt, net};
 
+use crate::common::grpc::session;
 use dope::core::driver::life::creation::Cause;
 use dope::core::driver::route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn};
 use dope::core::driver::settings::{self, claim::Needs, errors};
@@ -8,7 +9,6 @@ use dope::core::executor::{
     session::{self, Session},
 };
 use dope::core::io::{
-    Reclaimed,
     socket::{self, Listener, option},
 };
 use dope::manifold;
@@ -19,7 +19,7 @@ use dope::manifold::timing;
 use dope::net::tcp;
 use dope::runtime::random::HashState;
 use dope_test::reclaim::{self, Reports};
-use o3::{alloc, buffer::segments};
+use o3::alloc;
 use sark_grpc::server::{
     Bank,
     config::Limits,
@@ -90,23 +90,26 @@ impl Settings {
 
     pub fn try_serve<C: executor::Build, R>(
         self,
-        bank: &Bank,
+        bank: &Bank<session::App>,
         context: C,
         listener: Listener,
         report: R,
         finish: impl for<'cause> FnOnce(
             Result<
                 Result<
-                    session::Result<
+                    Result<
                         Result<(), ExecutionError>,
-                        <C::Shutdown as executor::Startup>::Error,
+                        session::Error<
+                            Result<(), ExecutionError>,
+                            <C::Shutdown as executor::Startup>::Error,
+                        >,
                     >,
                     manifold::BuildError<config::Error>,
                 >,
                 Cause<'cause, &'cause Infallible>,
             >,
         ),
-    ) -> Result<Vec<Reclaimed>, Error>
+    ) -> Result<Vec<crate::common::Reported>, Error>
     where
         for<'d> R:
             Fault<'d, wire::Identity, run::Failure, KeyTag<H2>, runtime::Build<state::Error>>,
@@ -125,19 +128,9 @@ impl Settings {
             (plan, bank, report),
             &mut reports,
             |(plan, bank, report), _, core| {
-                use crate::common::grpc::session;
-
                 let (install, protocol) = plan.into_install(wire::Identity);
-                let app = App::<
-                    KeyTag<H2>,
-                    _,
-                    wire::Identity,
-                    R,
-                    segments::raw::Data<'_, (), Infallible>,
-                    (),
-                    session::App,
-                >::new(bank, protocol, report)
-                .map_err(manifold::BuildError::Factory)?;
+                let app =
+                    App::plain(bank, protocol, report).map_err(manifold::BuildError::Factory)?;
                 let hash = HashState::new(&core.driver(), listener::Domain::for_listener(H2));
                 let prepared = install
                     .prepare(hash, &mut core.driver())

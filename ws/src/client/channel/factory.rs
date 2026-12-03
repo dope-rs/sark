@@ -7,31 +7,32 @@ use dope::core::driver::{settings, storage};
 use dope::core::executor::task::wait;
 use dope::manifold::client::port;
 use dope::manifold::network::client::topology::plan;
-use dope::manifold::network::connection::egress::metadata::arena;
+use dope::manifold::network::conn::egress::metadata::arena;
 use dope::manifold::service::health;
+use dope::net::link::egress;
 use o3::{alloc, buffer::storage::Shared};
 
 use crate::client::{
     self, Config,
     channel::{self, layout},
-    headers, protocol,
+    codec, headers,
 };
 
 pub struct Factory<ID: Identity = KeyTag<0>> {
-    pub(super) codec: protocol::Codec,
+    pub(super) codec: codec::Codec,
     pub(super) staging: port::Plan<Shared>,
-    pub(super) egress: dope::net::link::egress::Config,
+    pub(super) egress: egress::Config,
     waiter_capacity: wait::Capacity,
     route: PhantomData<fn() -> ID>,
 }
 
 impl<ID: Identity> Factory<ID> {
-    pub(super) fn new(config: Config, lanes: usize, waits: usize) -> Result<Self, client::Error> {
+    pub fn new(config: Config, lanes: usize, waits: usize) -> Result<Self, client::Error> {
         headers::Request::validate(&config)?;
         let layout = layout::Layout::new(&config)?;
         let stage = layout.stage(lanes)?;
         let egress = layout.config(lanes, 1, headers::MAX_BYTES)?;
-        let codec = protocol::Codec::try_new(config).map_err(client::Error::Staging)?;
+        let codec = codec::Codec::try_new(config).map_err(client::Error::Staging)?;
         Ok(Self {
             codec,
             staging: stage,
@@ -43,7 +44,7 @@ impl<ID: Identity> Factory<ID> {
 
     pub(super) fn spec(
         config: &Config,
-        egress: dope::net::link::egress::Config,
+        egress: egress::Config,
         base: time::Duration,
         max: time::Duration,
     ) -> Result<plan::Spec, health::Error> {

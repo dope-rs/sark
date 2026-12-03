@@ -439,7 +439,7 @@ fn guard_precedes_body() {
                     });
                     result.map(|()| server.state.guard_counts())
                 }
-                .map(|actual| assert_eq!(actual, (1, 0)))
+                .map(|actual| assert_eq!(actual, Some((1, 0))))
             },
             |address| {
                 let (mut socket, mut client) =

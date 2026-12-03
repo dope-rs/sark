@@ -1,4 +1,5 @@
 use std::{
+    io,
     net::SocketAddr,
     process::{ExitCode, Termination},
     time::Duration,
@@ -6,19 +7,22 @@ use std::{
 
 use dope::core::{driver::route::KeyTag, platform::affinity::Cpu};
 
-mod body;
 mod error;
+mod text;
 use error::Error;
 pub mod input;
-mod worker;
+mod output;
+use output::Output;
 
 use cartel_pg::{
     Config,
+    api::tx::Builder,
     port::{Port, config, ready},
 };
 use dope::core::driver::route::table::conn;
 use dope::core::{BranchError, executor};
-use dope::manifold::{service, service::health};
+use dope::manifold::{app::env, network::wire::Identity, service, service::health};
+use dope::net::tcp::Tcp;
 use dope::runtime::process;
 use sark_fiber::Throughput;
 use sark_h1::server::listener;
@@ -65,7 +69,10 @@ cartel_pg::pg_database! {
     }
 }
 
-type Setup = BranchError<BranchError<cartel_pg::ConfigError, health::Error>, worker::Error>;
+type Setup = BranchError<
+    BranchError<cartel_pg::ConfigError, health::Error>,
+    BranchError<Option<io::Error>, io::Error>,
+>;
 
 #[sark::request]
 struct Lookup {
@@ -90,7 +97,7 @@ struct Server {
 }
 
 fn serve(
-    (input, limits): (Server, config::Configuration<impl ready::Policy>),
+    (input, limits): (Server, config::Config<impl ready::Policy>),
     context: process::Context<'_>,
 ) -> Result<executor::Requested<process::Shutdown<'_>>, Setup> {
     let Server {
@@ -108,9 +115,13 @@ fn serve(
         service::Endpoint::new(addr, addr),
     );
     let assembly = port
-        .try_tcp(snapshot, PG_RECONNECT_BACKOFF, Duration::from_secs(30))
+        .assemble::<env::Bundle<Tcp, Identity, Throughput>>(
+            snapshot,
+            PG_RECONNECT_BACKOFF,
+            Duration::from_secs(30),
+        )
         .map_err(|error| BranchError::First(BranchError::Second(error)))?;
-    let mut output = worker::Output::default();
+    let mut output = Output::default();
     let result = sark::serve! {
         plan: server.plan::<KeyTag<DATE_UPDATER_ID>>(),
         context,
@@ -120,22 +131,22 @@ fn serve(
         routes: {
             GET "/users/:id" => request(path)
             async(capacity = MAX_CONNECTIONS, body = discarded)
-            async |request: Lookup<'_>, pg| -> body::Keyed<'_> {
-                let key = body::key(request.id)?;
+            async |request: Lookup<'_>, pg| -> Result<_, text::Text<&[u8], &[u8]>> {
+                let key = text::key(request.id)?;
                 let result = async {
-                    let user = User::by_id(pg, body::id(key.as_bytes())?).await?;
-                    body::one("user ", user.decode()?)
+                    let user = User::by_id(pg, text::id(key.as_bytes())?).await?;
+                    text::one("user ", user.decode()?)
                 }.await;
-                Ok(body::reply(key, result))
+                Ok(text::reply(key, result))
             },
             POST "/tx/:id/:name" => request(path)
             async(capacity = MAX_CONNECTIONS, body = discarded)
-            async |request: Rename<'_>, pg| -> body::Keyed<'_> {
-                let key = body::key(request.id)?;
+            async |request: Rename<'_>, pg| -> Result<_, text::Text<&[u8], &[u8]>> {
+                let key = text::key(request.id)?;
                 let result = async {
-                    let id = body::id(key.as_bytes())?;
-                    let name = std::str::from_utf8(request.name.as_slice()).map_err(body::Error::Text)?;
-                    let tx = pg.begin().await?;
+                    let id = text::id(key.as_bytes())?;
+                    let name = std::str::from_utf8(request.name.as_slice()).map_err(text::Error::Text)?;
+                    let tx = Builder::new(pg).begin().await?;
                     let changed = async {
                         User::rename(&tx, id, name).await?;
                         User::by_id(&tx, id).await
@@ -144,24 +155,24 @@ fn serve(
                         (Ok(row), Ok(())) => row,
                         (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error.into()),
                         (Err(operation), Err(rollback)) => {
-                            return Err(body::Error::Rollback { operation, rollback });
+                            return Err(text::Error::Rollback { operation, rollback });
                         }
                     };
-                    body::one("inside-tx user ", user.decode()?)
+                    text::one("inside-tx user ", user.decode()?)
                 }.await;
-                Ok(body::reply(key, result))
+                Ok(text::reply(key, result))
             },
             GET "/users" => async(capacity = MAX_CONNECTIONS, body = discarded)
-            async |_: (), pg| -> body::Answer<&'static [u8]> {
+            async |_: (), pg| {
                 let result = async {
                     let rows = User::above(pg, 0).await?;
-                    body::list(&rows)
+                    text::list(&rows)
                 }.await;
-                body::reply(body::EMPTY, result)
+                text::reply(text::EMPTY, result)
             },
         }
     };
-    worker::finish_run(result, output).map_err(BranchError::Second)
+    output.finish(result).map_err(BranchError::Second)
 }
 
 fn prepare(
@@ -180,7 +191,7 @@ fn prepare(
         conn::Capacity::fixed::<MAX_CONNECTIONS>(),
         Duration::from_secs(10),
     );
-    error::write(format_args!(
+    Output::try_write(format_args!(
         "sark pg: listening on http://{bind}, upstream pg {addr}, pick={policy:?}"
     ))
     .map_err(Error::Output)?;
@@ -220,12 +231,12 @@ fn start() -> Result<(), Error<config::Error, Setup>> {
     };
     match input.policy {
         input::PickPolicy::RoundRobin => {
-            let limits = config::Configuration::<ready::RoundRobin>::new(caps)?;
+            let limits = config::Config::<ready::RoundRobin>::new(caps)?;
             let (layout, server) = prepare(input)?;
             layout.run([(server, limits)], serve).map_err(Error::Run)
         }
         input::PickPolicy::LeastInflight => {
-            let limits = config::Configuration::<ready::LeastInflight>::new(caps)?;
+            let limits = config::Config::<ready::LeastLoad>::new(caps)?;
             let (layout, server) = prepare(input)?;
             layout.run([(server, limits)], serve).map_err(Error::Run)
         }

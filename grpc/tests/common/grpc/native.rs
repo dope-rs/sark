@@ -4,7 +4,7 @@ use dope::core::driver::route::KeyTag;
 use dope::core::executor::task::context::wake::RootWaker;
 use dope::core::executor::task::{self as abi, context};
 use dope::core::io::transfer::Length as _;
-use dope::manifold::network::connection::pool::send;
+use dope::manifold::network::conn::pool::send;
 use dope::manifold::network::listener::conn;
 use dope::manifold::network::wire::{Identity, terminal};
 use dope_fiber::net::server;
