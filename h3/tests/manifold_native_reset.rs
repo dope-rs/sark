@@ -107,7 +107,7 @@ fn first_terminal_survives_native_callback() {
                     },
                     TIMEOUT,
                     |app| {
-                        let result = app.run_for(TIMEOUT);
+                        let result = app.run(TIMEOUT);
                         assert_eq!(
                             app.inspect().get_ref().phase,
                             4,

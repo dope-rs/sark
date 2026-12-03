@@ -99,13 +99,13 @@ impl Methods {
 }
 
 impl Shape {
-    pub(in crate::app::serve) fn native_parameters(
+    pub(in crate::app::serve) fn parameters(
         &self,
         identity: impl quote::ToTokens,
     ) -> proc_macro2::TokenStream {
-        let parameters = &self.native_parameters;
+        let params = &self.native_parameters;
         let tasks = &self.core.tasks;
-        quote::quote!(<#parameters #identity #tasks>)
+        quote::quote!(<#params #identity #tasks>)
     }
 
     fn build(paths: &Paths, context: &handle::Context<'_, '_, '_>) -> Self {
@@ -130,41 +130,41 @@ impl Shape {
         let (futures, makers) = context.exec.producers();
         let outputs = context.exec.outputs().map(|inline| &inline.output);
         let bounds = context.exec.outputs().map(|inline| &inline.bound);
-        let core_driver = !context.exec.tasks().is_empty()
-            || (spec.declaration.is_none() && matches!(spec.driver, spec::Driver::Present));
-        let core_lifetime = core_driver.then(|| quote!('d,));
+        let has_d = !context.exec.tasks().is_empty()
+            || (!matches!(spec.state, spec::State::Declared { .. }) && matches!(spec.driver, spec::Driver::Present));
+        let core_d = has_d.then(|| quote!('d,));
         let args = CoreArgs {
-            inputs: quote!(#g_brand, #l_env, #( #lives, )* #core_lifetime #( #values, )*),
+            inputs: quote!(#g_brand, #l_env, #( #lives, )* #core_d #( #values, )*),
             id: g_id.clone(),
             wire: g_wire.clone(),
             queued: context.exec.queued().next().is_some(),
             tasks: quote!(#( #futures, )* #( #makers, )* #( #outputs, )* #( #bounds, )*),
         };
         let tasks = &args.tasks;
-        let parameters = |driver: Option<proc_macro2::TokenStream>| {
+        let params = |driver: Option<proc_macro2::TokenStream>| {
             quote! {
                 #g_brand: #l_env, #l_env, #( #lives: #l_env, )* #driver
                 #( #decls, )* #g_id: #ns_fiber::Identity,
                 #g_wire: #ns_fiber::dope::manifold::network::wire::Spec + #l_env,
             }
         };
-        let core_parameters = parameters(core_driver.then(|| quote!('d: #l_env,)));
-        let parameters = parameters(Some(quote!('d: #l_env,)));
+        let core_p = params(has_d.then(|| quote!('d: #l_env,)));
+        let params = params(Some(quote!('d: #l_env,)));
         let queued = args.queued.then(|| quote!(#g_queued,));
         let storage = quote!(#g_store: #ns_fiber::manifold::runtime::Storage, #queued);
-        let stored = quote!(#parameters #storage);
+        let stored = quote!(#params #storage);
         let app = args.with(&g_store, &g_queued);
-        let multiplexed = args.with(
+        let mux = args.with(
             quote!(#ns_fiber::manifold::runtime::Prepared<#g_target>),
             &g_queued,
         );
         Self {
             base_bounds: quote!(#( #clauses, )* #( #routes )* #( #slabs )*),
             generic_def: quote!(<#stored #g_mode, #g_stamp, #tasks>),
-            core_generic_def: quote!(<#core_parameters #storage #tasks>),
-            protocol_generic_def: quote!(<#parameters #g_target: Copy + 'd, #queued #tasks>),
+            core_generic_def: quote!(<#core_p #storage #tasks>),
+            protocol_generic_def: quote!(<#params #g_target: Copy + 'd, #queued #tasks>),
             generic_use: quote!(<#core #app, #g_mode, #g_stamp>),
-            multiplexed_generic_use: quote!(<#core #multiplexed, #ns_core::life::mode::Disabled, ()>),
+            multiplexed_generic_use: quote!(<#core #mux, #ns_core::life::mode::Disabled, ()>),
             native_parameters: quote!(
                 #g_brand: #l_env, #l_env, #( #lives: #l_env, )* 'd: #l_env,
                 #( #decls, )*

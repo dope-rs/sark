@@ -1,7 +1,10 @@
+use o3::buffer::storage::Shared;
+use sark_http::field::metadata::section::rules;
+
 use common::{
     hpack::{Fields, GET},
     protocol::{
-        self, Session,
+        Session,
         session::{Frame, Wire},
     },
 };
@@ -25,7 +28,7 @@ use crate::common::protocol::session::Authority;
 
 #[test]
 fn rejects_early_followup() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
 
     assert!(matches!(
@@ -36,14 +39,16 @@ fn rejects_early_followup() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(2).expect("fixture domain"))
+            .streams()
+            .get(Id::new(2).expect("fixture domain"))
+            .is_some()
     );
     assert!(conn.ingress().poll_event().is_none());
 }
 
 #[test]
 fn rejects_nested_push() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
     Session::new(&mut conn)
         .try_start()
         .expect("protocol scenario precondition");
@@ -79,7 +84,9 @@ fn rejects_nested_push() {
     assert!(
         (conn
             .status()
-            .stream_state(Id::new(2).expect("fixture domain")))
+            .streams()
+            .get(Id::new(2).expect("fixture domain"))
+            .map(|(_, value)| value.state()))
             == (Some(stream::State::HalfClosedLocal))
     );
 
@@ -91,13 +98,15 @@ fn rejects_nested_push() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(4).expect("fixture domain"))
+            .streams()
+            .get(Id::new(4).expect("fixture domain"))
+            .is_some()
     );
 }
 
 #[test]
 fn rejects_after_remote() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
     conn.streams()
         .headers()
         .request([field::literal!(entry(b":method", b"GET"))], Boundary::More)
@@ -120,7 +129,9 @@ fn rejects_after_remote() {
     assert!(
         (conn
             .status()
-            .stream_state(Id::new(1).expect("fixture domain")))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .map(|(_, value)| value.state()))
             == (Some(stream::State::HalfClosedRemote))
     );
 
@@ -135,13 +146,15 @@ fn rejects_after_remote() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(2).expect("fixture domain"))
+            .streams()
+            .get(Id::new(2).expect("fixture domain"))
+            .is_some()
     );
 }
 
 #[test]
 fn accepts_push_after_close() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
     Session::new(&mut conn)
         .try_start()
         .expect("protocol scenario precondition");
@@ -162,7 +175,9 @@ fn accepts_push_after_close() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(1).expect("fixture domain"))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .is_some()
     );
 
     conn.ingress()
@@ -183,27 +198,35 @@ fn accepts_push_after_close() {
         }) if stream_id == Id::FIRST_CLIENT && promised_stream_id == Id::FIRST_SERVER)
     );
     assert_eq!(
-        conn.status().stream_state(Id::FIRST_SERVER),
+        conn.status()
+            .streams()
+            .get(Id::FIRST_SERVER)
+            .map(|(_, value)| value.state()),
         Some(stream::State::ReservedRemote)
     );
 }
 
 #[test]
-fn accepts_push_after_many_resets() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+fn push_after_resets() {
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
     for _ in 0..257 {
         let id = conn
             .streams()
             .headers()
             .request([field::literal!(entry(b":method", b"GET"))], Boundary::More)
             .expect("local request");
-        let key = conn.status().stream_key(id).expect("active fixture stream");
+        let key = conn
+            .status()
+            .streams()
+            .get(id)
+            .map(|(key, _)| key)
+            .expect("active fixture stream");
         conn.streams()
             .try_cancel(key, ErrorCode::Cancel)
             .expect("active stream cancellation");
         conn.transfer().drain(usize::MAX);
     }
-    assert_eq!(conn.status().active_len(), 0);
+    assert_eq!(conn.status().streams().active_len(), 0);
 
     let push = Frame::new(
         1,
@@ -222,16 +245,12 @@ fn accepts_push_after_many_resets() {
             ..
         }) if stream_id == Id::new(1).expect("fixture domain") && promised_stream_id == Id::new(2).expect("fixture domain"))
     );
-    assert!(
-        (conn
-            .status()
-            .stream_state(Id::new(2).expect("fixture domain")))
-            == (Some(stream::State::ReservedRemote))
-    );
-    let key = conn
+    let entry = conn
         .status()
-        .stream_key(Id::FIRST_SERVER)
-        .expect("promised stream");
+        .streams()
+        .get(Id::new(2).expect("fixture domain"));
+    assert!((entry.map(|(_, value)| value.state())) == (Some(stream::State::ReservedRemote)));
+    let key = entry.map(|(key, _)| key).expect("promised stream");
     conn.streams()
         .try_cancel(key, ErrorCode::Cancel)
         .expect("promised stream cancellation");
@@ -248,7 +267,7 @@ fn accepts_push_after_many_resets() {
 
 #[test]
 fn rejects_reused_promise() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
     Session::new(&mut conn)
         .try_start()
         .expect("protocol scenario precondition");
@@ -268,7 +287,7 @@ fn rejects_reused_promise() {
         .expect("protocol scenario precondition");
     assert!(conn.ingress().poll_event().is_none());
     assert!(
-        (Wire::new(conn.output().first())
+        (Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol fixture"))
             == (Some((
@@ -290,17 +309,21 @@ fn rejects_reused_promise() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(2).expect("fixture domain"))
+            .streams()
+            .get(Id::new(2).expect("fixture domain"))
+            .is_some()
     );
     assert!(conn.ingress().poll_event().is_none());
 }
 
 #[test]
 fn refused_push_drains_head() {
-    let mut conn = Connection::<ClientRole>::try_push::<Authority>(config::Config {
-        stream_capacity: 1,
-        ..Config::default()
-    })
+    let mut conn = Connection::<ClientRole, rules::RetainRaw, Shared, Authority>::with_config(
+        config::Config {
+            stream_capacity: 1,
+            ..Config::default()
+        },
+    )
     .expect("protocol scenario precondition");
     Session::new(&mut conn)
         .try_prime()
@@ -319,7 +342,7 @@ fn refused_push_drains_head() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        (Wire::new(conn.output().first())
+        (Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol fixture"))
             == (Some((
@@ -342,7 +365,7 @@ fn refused_push_drains_head() {
 
     assert!(conn.ingress().poll_event().is_none());
     assert!(
-        (Wire::new(conn.output().first())
+        (Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol fixture"))
             == (Some((Id::new(2).expect("fixture domain"), ErrorCode::StreamClosed)))

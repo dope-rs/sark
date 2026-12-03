@@ -23,9 +23,9 @@ impl Plan {
             return None;
         };
         let name = quote::format_ident!("__{}Json", request);
-        let declaration = quote::quote!(type #name = #ty;);
+        let decl = quote::quote!(type #name = #ty;);
         *ty = syn::parse_quote!(#name);
-        Some((name, declaration))
+        Some((name, decl))
     }
 
     pub(super) fn storage(
@@ -36,9 +36,9 @@ impl Plan {
         param: &syn::Ident,
     ) -> Option<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
         match &self.source {
-            Source::Raw { segmented, .. } => {
+            Source::Raw { segmented: split, .. } => {
                 let http = &paths.http;
-                let owned = if *segmented {
+                let owned = if *split {
                     quote::quote!(::core::option::Option<#http::o3::buffer::segments::raw::Data<'d>>)
                 } else {
                     quote::quote!(#http::request::Bytes<'d>)
@@ -87,15 +87,15 @@ impl Plan {
         let source = match self.source {
             Source::Discarded => {
                 let view = types::View::new(ty);
-                let segmented = view.is_named("Segments");
-                if !segmented && !view.is_named("Shared") {
+                let split = view.is_named("Segments");
+                if !split && !view.is_named("Shared") {
                     return Err(syn::Error::new_spanned(
                         ty,
                         "#[raw_body] field type must be owned::Segments or Shared",
                     ));
                 }
                 *ty = syn::parse_quote!(#param);
-                Source::Raw { ident, segmented }
+                Source::Raw { ident, segmented: split }
             }
             Source::Raw { ident: first, .. } => {
                 let mut error = syn::Error::new_spanned(ty, "duplicate #[raw_body]");
@@ -129,7 +129,7 @@ impl Plan {
         })
     }
 
-    pub(super) fn try_ascii_u64(self, ident: syn::Ident, ty: &syn::Type) -> syn::Result<Self> {
+    pub(super) fn try_u64(self, ident: syn::Ident, ty: &syn::Type) -> syn::Result<Self> {
         if !matches!(self.source, Source::Discarded) {
             return Err(syn::Error::new_spanned(
                 ty,
@@ -196,9 +196,9 @@ impl Plan {
         fields
     }
 
-    pub(super) fn task(&self, paths: &Paths) -> (proc_macro2::TokenStream, &Source) {
+    pub(super) fn task(&self, paths: &Paths) -> proc_macro2::TokenStream {
         let ns_core = &paths.core;
-        let body = match &self.source {
+        match &self.source {
             Source::Raw {
                 segmented: true, ..
             } => quote::quote!(#ns_core::body::Segmented),
@@ -210,14 +210,13 @@ impl Plan {
             }
             Source::Discarded => quote::quote!(()),
             Source::AsciiU64(_) => quote::quote!(#ns_core::body::AsciiU64),
-        };
-        (body, &self.source)
+        }
     }
 
     pub(super) fn project(
         &self,
         paths: &Paths,
-        path_error: &proc_macro2::TokenStream,
+        path_err: &proc_macro2::TokenStream,
         input: &syn::Ident,
         body: &syn::Ident,
         value: &syn::Ident,
@@ -238,7 +237,7 @@ impl Plan {
         let len = local("__sark_body_len");
         let bytes = local("__sark_body_bytes");
         let has_len = self.length.is_some();
-        let (parameters, input_type, bounds, error, read) = match &self.source {
+        let (params, input_ty, bounds, error, read) = match &self.source {
             Source::Json(ty) => {
                 let length = has_len.then(|| quote::quote!(let #len = #bytes.len();));
                 (
@@ -269,13 +268,13 @@ impl Plan {
             }
             Source::AsciiU64(_) => (
                 quote::quote!(#loan,),
-                quote::quote!(&#loan mut #ns_core::body::ascii_u64::Ready),
+                quote::quote!(&#loan mut ::core::result::Result<u64, #ns_http::field::text::IntError>),
                 proc_macro2::TokenStream::new(),
                 quote::quote!(::core::convert::Infallible),
-                quote::quote!(let #parsed = (*#input).into_result();),
+                quote::quote!(let #parsed = *#input;),
             ),
             Source::Discarded => {
-                let parameter = (!has_len).then(|| quote::quote!(#value,));
+                let param = (!has_len).then(|| quote::quote!(#value,));
                 let value = if has_len {
                     quote::quote!(#ns_core::body::Len)
                 } else {
@@ -283,7 +282,7 @@ impl Plan {
                 };
                 let length = has_len.then(|| quote::quote!(let #len = #input.len();));
                 (
-                    quote::quote!(#loan, #parameter),
+                    quote::quote!(#loan, #param),
                     quote::quote!(&#loan mut #value),
                     proc_macro2::TokenStream::new(),
                     quote::quote!(::core::convert::Infallible),
@@ -293,10 +292,10 @@ impl Plan {
         };
         fields.extend(self.fields(paths, parsed, quote::quote!(#len)));
         (
-            quote::quote!(#ns_core::route::Input<#path_error, #error>),
+            quote::quote!(#ns_core::route::Input<#path_err, #error>),
             read,
-            parameters,
-            input_type,
+            params,
+            input_ty,
             bounds,
         )
     }

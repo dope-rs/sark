@@ -3,15 +3,19 @@ pub mod common;
 use std::num::NonZero;
 
 use dope_test::alloc::Tracker;
-use o3::buffer::View;
-use sark_core::request::raw::Wire;
+use o3::buffer::write::consume::Consume as _;
+use sark_core::request::Wire;
 use sark_h1::{
     Input,
-    wire::{head::Storage, recv::Buffer},
+    session,
+    wire::{self, recv::Buffer},
 };
-use sark_http::h1::head::line;
+use sark_http::{
+    h1::head::line,
+    request::{Form, Layout, Target},
+};
 
-type Request = common::head::Request;
+use common::head::Request;
 const HEAD: &[u8] = b"POST /retain?key=value HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\n";
 
 #[global_allocator]
@@ -27,29 +31,50 @@ fn retention_follows_window() {
         let mut input = vec![0; capacity];
         let end = offset + HEAD.len();
         input[offset..end].copy_from_slice(HEAD);
-        let owner = buffered.then(|| {
-            Buffer::try_copy(&input, NonZero::new(capacity).expect("head capacity"))
-                .expect("head owner")
-        });
-        let head: sark_h1::View<'_> = match &owner {
-            Some(owner) => {
-                Input::Buffered(View::new(owner).try_get(offset..end).expect("head window"))
-            }
-            None => Input::Borrowed(&input[offset..end]),
+        let mut owner = if buffered {
+            let mut owner =
+                Buffer::try_copy(&input, NonZero::new(capacity).expect("head capacity"))
+                    .expect("head owner");
+            owner.try_consume(offset).expect("head window");
+            owner
+        } else {
+            Buffer::default()
         };
-        let pointer = head.as_slice().as_ptr();
-        let (retained, allocations) = Tracker::count(|| {
-            <Wire as Storage<Request, line::Parts>>::retain(
-                head,
-                NonZero::new(HEAD.len() as u32).expect("nonempty head"),
-            )
-            .expect("retained head")
-        });
-        assert_eq!(allocations, expected);
-        assert_eq!(retained.as_ref().as_ptr() == pointer, expected == 0);
+        let pointer = if buffered {
+            owner.as_ref().as_ptr()
+        } else {
+            input[offset..end].as_ptr()
+        };
+        let (retained, count) = {
+            let mut cursor = if buffered {
+                Input::Buffered(&mut owner)
+            } else {
+                Input::Borrowed((&mut owner, &input[offset..end]))
+            };
+            let origin = line::Request::parse_with(&mut cursor, u8::MAX)
+                .expect("valid request line")
+                .expect("complete request line");
+            let layout = Layout::new(
+                Target::from_span(Form::Path, origin.target_span()).expect("target"),
+                None,
+                None,
+            );
+            Tracker::count(|| unsafe {
+                session::raw::Origin::<true, Request, Wire, line::Parts>::retained(
+                    &origin,
+                    NonZero::new(HEAD.len() as u32).expect("nonempty head"),
+                    layout,
+                    (),
+                    (),
+                )
+                .expect("retained head")
+            })
+        };
+        assert_eq!(count, expected);
+        assert_eq!(retained.owner().as_ref().as_ptr() == pointer, expected == 0);
         drop(owner);
         input.fill(0);
-        assert_eq!(retained.as_ref(), HEAD);
+        assert_eq!(retained.owner().as_ref(), HEAD);
     }
 }
 
@@ -57,30 +82,42 @@ fn retention_follows_window() {
 fn retains_fragmented_head() {
     let split = HEAD.len() - 2;
     let mut input = HEAD[..split].to_vec();
-    let request = common::head::parsed(&input, u8::MAX);
+    let request = line::Request::parse_with(&input, u8::MAX)
+        .expect("valid request line")
+        .expect("complete request line");
     let (source, usage) = Tracker::activity(|| {
-        <Wire as Storage<Request, line::Parts>>::capture(
-            &request.request(),
-            NonZero::new(input.len()).expect("nonempty prefix"),
-        )
-        .expect("partial head source")
+        request
+            .try_snapshot(NonZero::new(input.len()).expect("nonempty prefix"))
+            .expect("partial head source")
     });
     assert!(usage.allocated_bytes <= split + 64);
     input.fill(0);
     let mut source = source;
-    let appended = <Wire as Storage<Request, line::Parts>>::append(&mut source, &HEAD[split..])
-        .expect("head suffix");
+    let appended =
+        <Wire as wire::raw::Storage<Request, line::Parts>>::append(&mut source, &HEAD[split..])
+            .expect("head suffix");
     assert_eq!(appended, &HEAD[split..]);
     let pointer = source.as_ref().as_ptr();
-    let (retained, allocations) = Tracker::count(|| {
-        <Wire as Storage<Request, line::Parts>>::retain(
-            <Wire as Storage<Request, line::Parts>>::loan(&source),
+    let layout = Layout::new(
+        Target::from_span(Form::Path, source.target_span()).expect("target"),
+        None,
+        None,
+    );
+    let mut input = Buffer::default();
+    let mut cursor = Input::Buffered(&mut input);
+    let origin = (source, &mut cursor);
+    let (retained, count) = Tracker::count(|| unsafe {
+        session::raw::Origin::<false, Request, Wire, line::Parts>::retained(
+            &origin,
             NonZero::new(HEAD.len() as u32).expect("nonempty head"),
+            layout,
+            (),
+            (),
         )
         .expect("completed retained head")
     });
-    assert_eq!(allocations, 0);
-    assert_eq!(retained.as_ref().as_ptr(), pointer);
-    drop(source);
-    assert_eq!(retained.as_ref(), HEAD);
+    assert_eq!(count, 0);
+    assert_eq!(retained.owner().as_ref().as_ptr(), pointer);
+    drop(origin);
+    assert_eq!(retained.owner().as_ref(), HEAD);
 }

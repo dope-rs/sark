@@ -3,9 +3,9 @@ use std::convert::Infallible;
 use o3::base::cell::region;
 use o3::buffer::segments;
 
+use crate::body::Seal;
+
 pub mod raw;
-mod seal;
-pub(in crate::body::credit) use seal::Seal;
 
 /// An unforgeable zero-sized account identity or its private persisted form.
 pub trait Origin: Seal + Copy {}
@@ -13,21 +13,19 @@ pub trait Origin: Seal + Copy {}
 impl Origin for raw::Stored {}
 impl<'id> Origin for region::Identity<'id> {}
 
-pub trait Balance: seal::Balance + Copy + Default {
-    type Prepared<'a>
+pub trait Balance: Seal + Copy + Default + Into<Amount> {
+    type Prepared<'a>: Into<Amount>
     where
         Self: 'a;
 
     fn reserve<'a>(
         &'a mut self,
-        connection: &'a mut Amount,
+        conn: &'a mut Amount,
         amount: Amount,
         request: Limits,
         total: Limits,
     ) -> Result<Self::Prepared<'a>, Error>;
-    fn commit<E: Evidence>(prepared: Self::Prepared<'_>, event: &mut E);
-    fn retire<E: Evidence>(&mut self, connection: &mut Amount, amount: Amount, event: &mut E);
-    fn amount(self) -> Amount;
+    fn retire(&mut self, conn: &mut Amount, amount: Amount) -> Amount;
     fn parts(&self) -> &segments::Count;
 }
 
@@ -43,9 +41,7 @@ impl Balance for () {
     ) -> Result<(), Error> {
         Ok(())
     }
-    fn commit<E: Evidence>((): (), _: &mut E) {}
-    fn retire<E: Evidence>(&mut self, _: &mut Amount, _: Amount, _: &mut E) {}
-    fn amount(self) -> Amount {
+    fn retire(&mut self, _: &mut Amount, _: Amount) -> Amount {
         Amount::default()
     }
     fn parts(&self) -> &segments::Count {
@@ -74,6 +70,24 @@ impl Amount {
 
     pub const fn is_empty(self) -> bool {
         self.bytes == 0 && self.chunks.is_empty()
+    }
+
+    pub fn reserved<E: Evidence + ?Sized>(self, event: &mut E) {
+        if self.is_empty() {
+            return;
+        }
+        Mutation::Reserved(self).record(event);
+    }
+
+    pub fn released<E: Evidence + ?Sized>(self, event: &mut E, kind: Disposition) {
+        if self.is_empty() {
+            return;
+        }
+        Mutation::Released {
+            credit: self,
+            disposition: kind,
+        }
+        .record(event);
     }
 
     pub(in crate::body) fn retire(&mut self, amount: Self) {
@@ -146,28 +160,38 @@ impl Default for Amount {
     }
 }
 
+impl From<()> for Amount {
+    fn from((): ()) -> Self {
+        Self::default()
+    }
+}
+
 impl Balance for Amount {
     type Prepared<'a> = Change<'a>;
 
     fn reserve<'a>(
         &'a mut self,
-        connection: &'a mut Amount,
+        conn: &'a mut Amount,
         amount: Amount,
         request: Limits,
         total: Limits,
     ) -> Result<Change<'a>, Error> {
-        connection.try_commit(self, amount, request, total)
+        let after = self.try_add(amount, Scope::Request)?;
+        let all = conn.try_add(amount, Scope::Connection)?;
+        let after = after.try_fit(request, Scope::Request)?;
+        let all = all.try_fit(total, Scope::Connection)?;
+        Ok(Change {
+            request: self,
+            connection: conn,
+            next_request: after,
+            next_connection: all,
+            changed: amount,
+        })
     }
-    fn commit<E: Evidence>(prepared: Change<'_>, event: &mut E) {
-        event.reserved(prepared.commit());
-    }
-    fn retire<E: Evidence>(&mut self, connection: &mut Amount, amount: Amount, event: &mut E) {
+    fn retire(&mut self, conn: &mut Amount, amount: Amount) -> Amount {
         Amount::retire(self, amount);
-        connection.retire(amount);
-        event.released(amount, Disposition::Discarded);
-    }
-    fn amount(self) -> Amount {
-        self
+        conn.retire(amount);
+        amount
     }
     fn parts(&self) -> &segments::Count {
         &self.chunks
@@ -193,97 +217,27 @@ pub enum Mutation {
     BuildReady,
 }
 
-impl Mode for Mutation {
-    fn committed(change: Mutation) -> Option<Self> {
-        Some(change)
-    }
-
-    fn credit(bytes: usize, chunks: segments::Count) -> Amount {
-        Amount::new(bytes, chunks)
+impl Mutation {
+    pub fn record<E: Evidence + ?Sized>(self, event: &mut E) {
+        if let Ok(change) = E::Change::try_from(self) {
+            event.record(change);
+        }
     }
 }
 
-/// Constructs the committed mutation of one event for the receiver's event type.
-///
-/// A statically disabled topology reports `None` from `committed`, so its
-/// uninhabited `Change` value is never built and no recording call can occur.
-pub trait Mode: Sized {
-    /// Wraps a mutation this receiver has already built, or `None` when this
-    /// topology records nothing.
-    fn committed(change: Mutation) -> Option<Self>;
+impl TryFrom<Mutation> for Infallible {
+    type Error = ();
 
-    fn head() -> Option<Self> {
-        Self::committed(Mutation::Head)
-    }
-
-    fn reserved(credit: Amount) -> Option<Self> {
-        (!credit.is_empty())
-            .then_some(Mutation::Reserved(credit))
-            .and_then(Self::committed)
-    }
-
-    fn released(credit: Amount, cause: Disposition) -> Option<Self> {
-        (!credit.is_empty())
-            .then_some(Mutation::Released {
-                credit,
-                disposition: cause,
-            })
-            .and_then(Self::committed)
-    }
-
-    fn build_ready() -> Option<Self> {
-        Self::committed(Mutation::BuildReady)
-    }
-
-    fn credit(bytes: usize, chunks: segments::Count) -> Amount;
-}
-
-impl Mode for Infallible {
-    fn committed(_: Mutation) -> Option<Self> {
-        None
-    }
-
-    fn credit(_: usize, _: segments::Count) -> Amount {
-        Amount::default()
+    fn try_from(_: Mutation) -> Result<Self, ()> {
+        Err(())
     }
 }
 
 /// Receives committed body mutations with statically selected evidence.
 pub trait Evidence {
-    type Change: Mode;
+    type Change: TryFrom<Mutation>;
 
     fn record(&mut self, change: Self::Change);
-
-    fn head(&mut self) {
-        if let Some(change) = Self::Change::head() {
-            self.record(change);
-        }
-    }
-
-    fn credit(bytes: usize, chunks: segments::Count) -> Amount
-    where
-        Self: Sized,
-    {
-        Self::Change::credit(bytes, chunks)
-    }
-
-    fn reserved(&mut self, credit: Amount) {
-        if let Some(change) = Self::Change::reserved(credit) {
-            self.record(change);
-        }
-    }
-
-    fn released(&mut self, credit: Amount, kind: Disposition) {
-        if let Some(change) = Self::Change::released(credit, kind) {
-            self.record(change);
-        }
-    }
-
-    fn build_ready(&mut self) {
-        if let Some(change) = Self::Change::build_ready() {
-            self.record(change);
-        }
-    }
 }
 
 impl<E: Evidence + ?Sized> Evidence for &mut E {
@@ -352,8 +306,8 @@ impl<O: Origin> Release<O> {
                 };
             }
         };
-        let freed = change.commit();
-        evidence.released(freed, Disposition::Discarded);
+        let freed = Amount::from(change);
+        freed.released(&mut evidence, Disposition::Discarded);
         Discard::Applied
     }
 
@@ -374,7 +328,7 @@ impl<O: Origin> Release<O> {
 
     /// Records abandonment when the connection ledger can no longer be settled.
     pub fn discard<E: Evidence>(self, mut evidence: E) {
-        evidence.released(self.amount, Disposition::Discarded);
+        self.amount.released(&mut evidence, Disposition::Discarded);
     }
 }
 
@@ -440,36 +394,15 @@ pub struct Change<'a> {
     changed: Amount,
 }
 
-impl Change<'_> {
-    pub(in crate::body) fn commit(self) -> Amount {
-        *self.request = self.next_request;
-        *self.connection = self.next_connection;
-        self.changed
+impl From<Change<'_>> for Amount {
+    fn from(change: Change<'_>) -> Self {
+        *change.request = change.next_request;
+        *change.connection = change.next_connection;
+        change.changed
     }
 }
 
 impl Amount {
-    pub(in crate::body) fn try_commit<'a>(
-        &'a mut self,
-        req: &'a mut Amount,
-        amount: Amount,
-        rmax: Limits,
-        cmax: Limits,
-    ) -> Result<Change<'a>, Error> {
-        let next = req.try_add(amount, Scope::Request)?;
-        let total = self.try_add(amount, Scope::Connection)?;
-        let next = next.try_fit(rmax, Scope::Request)?;
-        let total = total.try_fit(cmax, Scope::Connection)?;
-
-        Ok(Change {
-            request: req,
-            connection: self,
-            next_request: next,
-            next_connection: total,
-            changed: amount,
-        })
-    }
-
     pub(in crate::body) fn try_release<'a>(
         &'a mut self,
         req: &'a mut Amount,

@@ -2,7 +2,7 @@ use std::ops;
 
 use o3::{buffer::storage, mem::Rejected};
 use sark_http::{
-    field::metadata::{packed, section::storage::Bytes},
+    field::metadata::section::storage::Bytes,
     request,
     request::{Id, Layout, Source},
 };
@@ -37,137 +37,6 @@ pub struct Parsed<H, R: route::Schema> {
     owner: H,
     params: R::RawParams,
     headers: R::RawHeaders,
-}
-
-pub trait Projection<R: route::Schema>: sealed::Projection {
-    type Data<O: Source>;
-
-    fn borrow<O: Source>(head: &Self::Data<O>) -> Self::Data<&[u8]>;
-    fn retained(head: &Self::Data<storage::Shared>) -> usize;
-    fn retain(head: Self::Data<Bytes>) -> Self::Data<storage::Shared>;
-}
-
-pub trait Read<R: route::Schema>: Projection<R> {
-    type Input<O: Source>;
-
-    fn read<O: Source>(input: Self::Input<O>) -> Self::Data<O>;
-    fn project<O: Source>(head: Parsed<Head<O, R::Frame>, R>) -> Self::Data<O>;
-    fn view<O: Source>(head: &Parsed<Head<O, R::Frame>, R>) -> Self::Data<&[u8]>;
-}
-
-pub enum Wire {}
-pub struct Values<T, O = ()> {
-    pub value: T,
-    pub owner: O,
-}
-
-impl<T, O> std::borrow::Borrow<T> for Values<T, O> {
-    fn borrow(&self) -> &T {
-        &self.value
-    }
-}
-
-mod sealed {
-    pub trait Projection {}
-    impl Projection for super::Wire {}
-    impl Projection for sark_http::field::metadata::packed::Decoded {}
-    impl<T> Projection for super::Values<T> {}
-}
-
-impl<R: route::Schema> Read<R> for Wire {
-    type Input<O: Source> = Parsed<Head<O, R::Frame>, R>;
-
-    fn read<O: Source>(input: Self::Input<O>) -> Self::Data<O> {
-        input
-    }
-
-    fn project<O: Source>(head: Parsed<Head<O, R::Frame>, R>) -> Self::Data<O> {
-        head
-    }
-
-    fn view<O: Source>(head: &Parsed<Head<O, R::Frame>, R>) -> Self::Data<&[u8]> {
-        head.borrow()
-    }
-}
-
-impl<R: route::Schema> Projection<R> for Wire {
-    type Data<O: Source> = Parsed<Head<O, R::Frame>, R>;
-
-    fn borrow<O: Source>(head: &Self::Data<O>) -> Self::Data<&[u8]> {
-        head.borrow()
-    }
-
-    fn retained(head: &Self::Data<storage::Shared>) -> usize {
-        head.owner.as_ref().len()
-    }
-
-    fn retain(head: Self::Data<Bytes>) -> Self::Data<storage::Shared> {
-        head.retain()
-    }
-}
-
-impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeaders> + Copy> Read<R>
-    for Values<T>
-{
-    type Input<O: Source> = R::RawHeaders;
-
-    fn read<O: Source>(input: R::RawHeaders) -> T {
-        T::from(input)
-    }
-
-    fn project<O: Source>(head: Parsed<Head<O, R::Frame>, R>) -> T {
-        let projected = <Self as Read<R>>::read::<O>(head.headers);
-        drop(head);
-        projected
-    }
-
-    fn view<O: Source>(head: &Parsed<Head<O>, R>) -> T {
-        T::from(*head.headers())
-    }
-}
-
-impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeaders> + Copy>
-    Projection<R> for Values<T>
-{
-    type Data<O: Source> = T;
-
-    fn borrow<O: Source>(head: &T) -> T {
-        *head
-    }
-
-    fn retained(_: &T) -> usize {
-        0
-    }
-
-    fn retain(head: T) -> T {
-        head
-    }
-}
-
-impl<R: route::Schema> Projection<R> for packed::Decoded {
-    type Data<O: Source> = Head<packed::Decoded<O>, R::Frame>;
-
-    fn borrow<O: Source>(head: &Self::Data<O>) -> Self::Data<&[u8]> {
-        Head {
-            owner: head.owner.borrow(),
-            target: head.target,
-            authority: head.authority,
-            route: head.route,
-        }
-    }
-
-    fn retained(head: &Self::Data<storage::Shared>) -> usize {
-        head.owner.as_bytes().len()
-    }
-
-    fn retain(head: Self::Data<Bytes>) -> Self::Data<storage::Shared> {
-        Head {
-            owner: head.owner.retain(),
-            target: head.target,
-            authority: head.authority,
-            route: head.route,
-        }
-    }
 }
 
 impl<O: Source, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Head<O, F>, R> {

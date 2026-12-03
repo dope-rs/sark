@@ -1,6 +1,7 @@
 use std::arch::x86_64;
 
-use crate::payload::crc32::{Backend, POLYNOMIAL, shift, table};
+use crate::payload::crc32::{self, POLYNOMIAL, shift, table};
+use dope_core::Backend;
 
 /// Reciprocal polynomial for reflected little-endian input without bit reversal.
 const Q: u64 = ((POLYNOMIAL as u64) << 1) | 1;
@@ -26,9 +27,9 @@ const INVERSE: u32 = {
 #[derive(Clone, Debug)]
 pub(super) struct X86(());
 
-impl Backend for X86 {
+impl crc32::Backend for X86 {
     fn admit() -> Option<Self> {
-        match dope_core::try_crc32() {
+        match Backend::try_crc32() {
             Ok(true) => Some(Self(())),
             Ok(false) | Err(_) => None,
         }

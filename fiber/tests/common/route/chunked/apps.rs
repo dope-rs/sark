@@ -5,7 +5,7 @@ use o3::buffer::{segments, storage};
 use sark_fiber::request::BodyLen;
 use sark_http::{payload::response::status, request::Bytes};
 
-use crate::common::retained::{Failure, State};
+use crate::common::h1::retained::{Failure, State};
 use crate::common::route::body::OwnedReply;
 
 #[sark_fiber::request]
@@ -52,7 +52,7 @@ pub struct HeldReply<'d> {
 }
 
 #[sark_fiber::handler]
-pub fn sync_segments<'state, #[body] B>(
+pub(crate) fn sync_segments<'state, #[body] B>(
     request: SegmentedReq,
     state: &State<'state>,
 ) -> Borrowed<B> {
@@ -75,7 +75,7 @@ pub fn sync_segments<'state, #[body] B>(
 }
 
 #[sark_fiber::handler]
-pub async fn async_segments<'state>(
+pub(crate) async fn async_segments<'state>(
     request: SegmentedReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -125,7 +125,7 @@ pub async fn async_segments<'state>(
 }
 
 #[sark_fiber::handler]
-pub async fn async_whole<'state>(
+pub(crate) async fn async_whole<'state>(
     request: WholeReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -140,7 +140,7 @@ pub async fn async_whole<'state>(
 }
 
 #[sark_fiber::handler]
-pub async fn async_json<'d, 'state>(
+pub(crate) async fn async_json<'d, 'state>(
     request: JsonReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -155,7 +155,7 @@ pub async fn async_json<'d, 'state>(
 }
 
 #[sark_fiber::handler]
-pub async fn async_discard<'state>(
+pub(crate) async fn async_discard<'state>(
     request: DiscardReq,
     state: &State<'state>,
     timer: Timer<'_>,
@@ -168,7 +168,7 @@ pub async fn async_discard<'state>(
 }
 
 #[sark_fiber::handler]
-pub fn discard(request: DiscardReq) -> OwnedReply {
+pub(crate) fn discard(request: DiscardReq) -> OwnedReply {
     OwnedReply {
         status: status::Code::OK,
         body: request.len.len().to_string().into_bytes(),
@@ -177,7 +177,7 @@ pub fn discard(request: DiscardReq) -> OwnedReply {
 
 #[sark_fiber::handler]
 #[max_body(super::wire::LARGE_BODY_LEN)]
-pub fn large_discard(_request: DiscardReq) -> OwnedReply {
+pub(crate) fn large_discard(_request: DiscardReq) -> OwnedReply {
     OwnedReply {
         status: status::Code::OK,
         body: vec![b'x'; super::wire::LARGE_BODY_LEN],
@@ -185,7 +185,7 @@ pub fn large_discard(_request: DiscardReq) -> OwnedReply {
 }
 
 #[sark_fiber::handler]
-pub fn fixed_echo<#[body] B>(request: WholeReq) -> OwnedReply {
+pub(crate) fn fixed_echo<#[body] B>(request: WholeReq) -> OwnedReply {
     let len = request.payload.len();
     OwnedReply {
         status: status::Code::OK,
@@ -199,7 +199,7 @@ pub fn fixed_echo<#[body] B>(request: WholeReq) -> OwnedReply {
 
 #[sark_fiber::handler]
 #[max_body(5)]
-pub fn limited(request: DiscardReq) -> OwnedReply {
+pub(crate) fn limited(request: DiscardReq) -> OwnedReply {
     OwnedReply {
         status: status::Code::OK,
         body: request.len.len().to_string().into_bytes(),

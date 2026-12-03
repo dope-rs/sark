@@ -1,3 +1,4 @@
+use sark_http::h1::head::line;
 pub mod common;
 
 use std::num::NonZero;
@@ -10,7 +11,7 @@ use sark_http::{
 };
 
 #[test]
-fn guard_retains_buffered_input_and_copies_a_borrow() {
+fn retains_selected_head() {
     for buffered in [true, false] {
         let mut bytes = [b'a'; 1024];
         bytes[192..704].fill(b'b');
@@ -24,7 +25,8 @@ fn guard_retains_buffered_input_and_copies_a_borrow() {
         let body = {
             let source = &input.as_slice()[64..576];
             let slot = Slot::ready(None).with_head(input);
-            let Selection::Head(selected) = source.try_resolve(&slot).expect("head selection") else {
+            let Selection::Head(selected) = source.try_resolve(&slot).expect("head selection")
+            else {
                 panic!("guard source");
             };
             let body = selected
@@ -51,7 +53,9 @@ fn parses_original_window() {
         .expect("request window");
     for input in [Input::Borrowed(wire), Input::Buffered(window)] {
         let source = input.as_slice();
-        let parsed = common::head::parsed(source, u8::MAX);
+        let parsed = line::Request::parse_with(source, u8::MAX)
+            .expect("valid request line")
+            .expect("complete request line");
         let path = parsed.path().expect("origin path");
         let query = parsed.plan().query_span().expect("query span");
         assert_eq!(source, wire);

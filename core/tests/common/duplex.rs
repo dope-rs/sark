@@ -121,7 +121,9 @@ impl<'d> duplex::Session<'d> for Ending<'_> {
         pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
     ) -> duplex::Directive {
         self.0.push(Event::Finished);
-        *pending = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(b"end".as_slice()));
+        *pending = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
+            b"end".as_slice(),
+        ));
         duplex::Directive::FinishOutput
     }
 }
@@ -251,7 +253,9 @@ impl<'d> duplex::Session<'d> for Prefix<'_> {
             .write_slice(&b"p"[..self.written])
             .expect("prefix capacity");
         if self.body {
-            *pending = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(b"end".as_slice()));
+            *pending = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
+                b"end".as_slice(),
+            ));
         }
         duplex::Directive::FinishOutput
     }

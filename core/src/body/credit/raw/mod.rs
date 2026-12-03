@@ -1,5 +1,6 @@
 use core::{
-    mem::MaybeUninit,
+    mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of},
+    ops::Deref,
     ptr::{self, NonNull},
 };
 
@@ -9,12 +10,16 @@ use o3::{
     mem::slot,
 };
 
-use crate::body::credit::{Amount, Origin};
+use crate::body::{
+    self, admit,
+    credit::{self, Amount, Origin},
+    flow,
+};
 
 mod bind;
 
 pub struct Loan<T, O: Origin> {
-    pub(in crate::body) value: T,
+    pub(crate) value: T,
     pub(in crate::body) origin: O,
 }
 
@@ -90,7 +95,10 @@ impl<O: Origin> Ledger<'_, O> {
     /// # Safety
     /// This exact account carrier must own the value throughout its charged lifetime.
     pub unsafe fn bind_mut<'a, T>(&self, value: &'a mut T) -> Loan<&'a mut T, O> {
-        Loan { value, origin: self.origin }
+        Loan {
+            value,
+            origin: self.origin,
+        }
     }
 
     /// Returns an operation-bound owner to its exact persistent carrier.
@@ -99,6 +107,11 @@ impl<O: Origin> Ledger<'_, O> {
     pub unsafe fn store<T: Bind<Origin = O>>(&self, value: T) -> T::Bound<Stored> {
         // SAFETY: the caller preserves this account's exclusive persistent custody.
         unsafe { value.bind(Stored::new()) }
+    }
+
+    pub(crate) fn admit<E: credit::Evidence>(&mut self, amount: Amount, event: &mut E) {
+        self.retained.retire(amount);
+        amount.released(event, credit::Disposition::Admitted);
     }
 
     pub(in crate::body) fn amount(&mut self) -> &mut Amount {
@@ -112,13 +125,19 @@ impl<'a, T, O: Origin> Loan<&'a mut T, O> {
     }
 
     pub fn reborrow(&mut self) -> Loan<&mut T, O> {
-        Loan { value: &mut *self.value, origin: self.origin }
+        Loan {
+            value: &mut *self.value,
+            origin: self.origin,
+        }
     }
 
     /// # Safety
     /// The consumed loan must authenticate this exact unchanged selected owner.
     pub unsafe fn project<U>(self, pointer: NonNull<U>) -> Loan<&'a mut U, O> {
-        Loan { value: unsafe { &mut *pointer.as_ptr() }, origin: self.origin }
+        Loan {
+            value: unsafe { &mut *pointer.as_ptr() },
+            origin: self.origin,
+        }
     }
 
     /// # Safety
@@ -135,14 +154,28 @@ impl<'a, T, O: Origin> Loan<&'a mut T, O> {
 }
 
 impl<'a, T, O: Origin> Loan<slot::Occupied<'a, T>, O> {
-    pub fn get(&self) -> &T { &self.value }
+    pub fn release(self) -> credit::Release<O>
+    where
+        T: body::Release,
+    {
+        let Self { value, origin } = self;
+        let amount = value.amount();
+        drop(value);
+        credit::Release::new(amount, origin)
+    }
 
     pub fn reborrow(&mut self) -> Loan<&mut T, O> {
-        Loan { value: self.value.get_mut(), origin: self.origin }
+        Loan {
+            value: self.value.get_mut(),
+            origin: self.origin,
+        }
     }
 
     pub fn into_uninit(self) -> Loan<slot::raw::Vacant<'a, T>, O> {
-        Loan { value: self.value.into_uninit(), origin: self.origin }
+        Loan {
+            value: self.value.into_uninit(),
+            origin: self.origin,
+        }
     }
 
     pub fn as_mut_ptr(&mut self) -> NonNull<T> {
@@ -177,7 +210,19 @@ impl<'a, T, O: Origin> Loan<slot::raw::Vacant<'a, T>, O> {
     }
 
     pub fn reborrow(&mut self) -> Loan<&mut MaybeUninit<T>, O> {
-        Loan { value: self.value.get_mut(), origin: self.origin }
+        Loan {
+            value: self.value.get_mut(),
+            origin: self.origin,
+        }
+    }
+
+    /// # Safety
+    /// This original backing contains one valid T whose sole destruction is transferred here.
+    pub unsafe fn assume_init(self) -> Loan<slot::Occupied<'a, T>, O> {
+        Loan {
+            value: unsafe { self.value.assume_init() },
+            origin: self.origin,
+        }
     }
 
     /// # Safety
@@ -186,7 +231,8 @@ impl<'a, T, O: Origin> Loan<slot::raw::Vacant<'a, T>, O> {
     pub unsafe fn project<U>(self, pointer: NonNull<U>) -> Loan<slot::Occupied<'a, U>, O> {
         Loan {
             value: unsafe {
-                slot::raw::Vacant::new(&mut *pointer.as_ptr().cast::<MaybeUninit<U>>()).assume_init()
+                slot::raw::Vacant::new(&mut *pointer.as_ptr().cast::<MaybeUninit<U>>())
+                    .assume_init()
             },
             origin: self.origin,
         }
@@ -219,8 +265,123 @@ const _: () = {
     assert!(size_of::<Stored>() == 0);
     assert!(size_of::<Account>() == size_of::<Amount>());
     assert!(size_of::<Ledger<'static, region::Identity<'static>>>() == size_of::<&mut Amount>());
-    assert!(
-        size_of::<Loan<&'static mut (), region::Identity<'static>>>()
-            == size_of::<&mut ()>()
-    );
+    assert!(size_of::<Loan<&'static mut (), region::Identity<'static>>>() == size_of::<&mut ()>());
 };
+
+impl<T: Deref, O: Origin> Deref for Loan<T, O> {
+    type Target = T::Target;
+
+    fn deref(&self) -> &Self::Target {
+        self.value.deref()
+    }
+}
+
+impl<'a, 'd, I: Copy, R: Copy, C: flow::raw::Buffer<'d>, O: Origin>
+    Loan<slot::Occupied<'a, flow::raw::Receiver<'d, C, I, R, admit::Buffered>>, O>
+{
+    pub fn admit<E: credit::Evidence>(
+        self,
+        ledger: &mut credit::raw::Ledger<'_, O>,
+        event: &mut E,
+    ) -> slot::Occupied<
+        'a,
+        flow::raw::Receiver<'d, C, I, R, admit::Buffered, <C as flow::raw::Buffer<'d>>::Parts>,
+    > {
+        const {
+            assert!(
+                size_of::<
+                    flow::raw::Receiver<
+                        'd,
+                        C,
+                        I,
+                        R,
+                        admit::Buffered,
+                        <C as flow::raw::Buffer<'d>>::Parts,
+                    >,
+                >() <= size_of::<flow::raw::Receiver<'d, C, I, R, admit::Buffered>>()
+            );
+            assert!(
+                align_of::<
+                    flow::raw::Receiver<
+                        'd,
+                        C,
+                        I,
+                        R,
+                        admit::Buffered,
+                        <C as flow::raw::Buffer<'d>>::Parts,
+                    >,
+                >() <= align_of::<flow::raw::Receiver<'d, C, I, R, admit::Buffered>>()
+            );
+            assert!(
+                offset_of!(
+                    flow::raw::Receiver<
+                        'd,
+                        C,
+                        I,
+                        R,
+                        admit::Buffered,
+                        <C as flow::raw::Buffer<'d>>::Parts,
+                    >,
+                    source
+                ) == offset_of!(flow::raw::Receiver<'d, C, I, R, admit::Buffered>, source)
+            );
+            assert!(
+                offset_of!(
+                    flow::raw::Receiver<
+                        'd,
+                        C,
+                        I,
+                        R,
+                        admit::Buffered,
+                        <C as flow::raw::Buffer<'d>>::Parts,
+                    >,
+                    length
+                ) == offset_of!(flow::raw::Receiver<'d, C, I, R, admit::Buffered>, length)
+            );
+            assert!(
+                offset_of!(
+                    flow::raw::Receiver<
+                        'd,
+                        C,
+                        I,
+                        R,
+                        admit::Buffered,
+                        <C as flow::raw::Buffer<'d>>::Parts,
+                    >,
+                    scan
+                ) == offset_of!(flow::raw::Receiver<'d, C, I, R, admit::Buffered>, scan)
+            );
+        }
+        let Loan { value, .. } = self;
+        let mut vacant = ManuallyDrop::new(value.into_uninit());
+        let pointer = vacant.get_mut().as_mut_ptr();
+        // SAFETY: this consumed body retains its initialized fields at their original addresses.
+        let credit = unsafe { ptr::read(ptr::addr_of!((*pointer).account)) };
+        let parts = C::from_credit(&credit);
+        ledger.admit(credit.into(), event);
+        let output = pointer.cast::<flow::raw::Receiver<
+            'd,
+            C,
+            I,
+            R,
+            admit::Buffered,
+            <C as flow::raw::Buffer<'d>>::Parts,
+        >>();
+        // SAFETY: the admitted layouts share their unchanged prefix and this field is unpublished.
+        unsafe { ptr::addr_of_mut!((*output).account).write(parts) };
+        // SAFETY: the same slot owns the complete admitted destination and every field is initialized.
+        unsafe {
+            slot::raw::Vacant::new(&mut *output.cast::<MaybeUninit<
+                flow::raw::Receiver<
+                    'd,
+                    C,
+                    I,
+                    R,
+                    admit::Buffered,
+                    <C as flow::raw::Buffer<'d>>::Parts,
+                >,
+            >>())
+            .assume_init()
+        }
+    }
+}

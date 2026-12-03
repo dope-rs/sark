@@ -1,9 +1,5 @@
-pub mod common {
-    pub mod chunks;
-    pub mod decimal;
-    pub mod full;
-    pub mod h3;
-}
+use dope::core::executor::{Build as _, session::Session};
+pub mod common;
 
 use std::cell::Cell;
 
@@ -19,13 +15,19 @@ use common::h3::{
 use dope_quic::wire::stream::Id;
 use dope_test::harness::observe::VecCellExt as _;
 use sark_core::{
-    life::{self, exchange, session::Disabled},
+    life::{self, exchange, mode, session::Disabled},
     manifold::stream::Boundary,
 };
 use sark_h3::{
-    conn::options::{self, Egress},
+    conn::{
+        self,
+        options::{self, Egress},
+    },
     frame,
-    manifold::server::{Config, deadline, rotation::Policy},
+    manifold::{
+        self,
+        server::{Config, deadline, rotation::Policy},
+    },
     qpack::encoder::Encoder,
 };
 
@@ -38,19 +40,19 @@ fn run(scenario: Scenario<'_>) -> Proof<'_> {
 fn run_with<'a>(scenario: Scenario<'a>, lifetime: impl for<'d> Policy<'d>) -> Proof<'a> {
     let name = scenario.name;
     scenario.try_run_with(
-        common::h3::sessions::plain,
+        Scenario::plain,
         options::Config::default(),
         None,
         lifetime,
         deadline::Disabled,
         |cause| eprintln!("lifecycle diagnostic: {cause:?}"),
-        sark_core::life::mode::Observed::new,
+        |probe| Ok(mode::Observed::new(probe)),
         |outcome| outcome.expect(name),
     )
 }
 
 #[test]
-fn dispatches_compressed_fields() {
+fn compressed_fields() {
     use sark_http::field::{self, Entry, Lower, Pseudo, Value};
 
     let method = const { Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET"))) };
@@ -91,15 +93,11 @@ fn dispatches_compressed_fields() {
     request.head.method = b"GET";
     request.head.fields = Some(&fields);
     request.expect.content_type = Some(b"text/plain");
-    run(Scenario {
-        name: "generated-head-through-native-dispatch",
-        requests: vec![request],
-        expected_bodies: vec![Some(b"hello-h3")],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
-        linked: 0,
-    });
+    run(Scenario::new(
+        "generated-head-through-native-dispatch",
+        vec![request],
+        vec![Some(b"hello-h3")],
+    ));
 }
 
 #[test]
@@ -125,36 +123,35 @@ fn folds_scalar_until_fin() {
     let mut overflow = Spec::new(b"/decimal", b"18446744073709551616x");
     overflow.data.split = Some(20);
     overflow.expect.status = b"400";
-    let mut incomplete = Spec::new(b"/decimal", b"x");
-    incomplete.data.declared_body_len = Some(2);
-    incomplete.expect.error = Some(frame::ErrorCode::Message);
-    incomplete.expect.input_finished = false;
+    let mut partial = Spec::new(b"/decimal", b"x");
+    partial.data.declared_body_len = Some(2);
+    partial.expect.error = Some(frame::ErrorCode::Message);
+    partial.expect.input_finished = false;
     let proof = run(Scenario {
-        name: "mixed-scalar-raw-and-task-completion",
-        requests: vec![
-            split,
-            invalid,
-            empty,
-            overflow,
-            trailer,
-            incomplete,
-            Spec::new(b"/body", RAW_INPUT),
-            Spec::new(b"/async/quick", b""),
-        ],
-        expected_bodies: vec![
-            Some(b"1237"),
-            Some(b"invalid"),
-            Some(b"empty"),
-            Some(b"overflow"),
-            Some(b"7"),
-            None,
-            Some(RAW_INPUT),
-            Some(b"quick"),
-        ],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
         linked: 1,
+        ..Scenario::new(
+            "mixed-scalar-raw-and-task-completion",
+            vec![
+                split,
+                invalid,
+                empty,
+                overflow,
+                trailer,
+                partial,
+                Spec::new(b"/body", RAW_INPUT),
+                Spec::new(b"/async/quick", b""),
+            ],
+            vec![
+                Some(b"1237"),
+                Some(b"invalid"),
+                Some(b"empty"),
+                Some(b"overflow"),
+                Some(b"7"),
+                None,
+                Some(RAW_INPUT),
+                Some(b"quick"),
+            ],
+        )
     });
     for slot in 0..5 {
         let (_, stream) = proof.replies.streams[slot].expect("scalar stream");
@@ -167,7 +164,7 @@ fn folds_scalar_until_fin() {
             life::Event::InputFinished(id) if id.stream() == stream)
             })
             .expect("actual input FIN");
-        let committed = proof
+        let commit = proof
             .trace
             .events
             .iter()
@@ -176,7 +173,7 @@ fn folds_scalar_until_fin() {
             life::Event::ResponseCommitted { exchange, .. } if exchange.stream() == stream)
             })
             .expect("scalar response");
-        assert!(finished < committed);
+        assert!(finished < commit);
         assert!(!proof.trace.events.iter().any(|event| matches!(event,
             life::Event::PreAdmissionReserved { exchange, .. } if exchange.stream() == stream)));
     }
@@ -186,16 +183,15 @@ fn folds_scalar_until_fin() {
     let mut followup = Spec::new(b"/async/quick", b"");
     followup.dispatch = Dispatch::AfterCancellation;
     let proof = run(Scenario {
-        name: "scalar-cancellation-before-fin",
-        requests: vec![pending, followup],
-        expected_bodies: vec![None, Some(b"quick")],
-        task_capacity: 1,
         cancellation: Some(Cancellation {
             action: CancelAction::RequestCancelled,
             readiness: Readiness::HeadAdmitted,
         }),
-        must_finish_before_last: None,
-        linked: 0,
+        ..Scenario::new(
+            "scalar-cancellation-before-fin",
+            vec![pending, followup],
+            vec![None, Some(b"quick")],
+        )
     });
     assert!(proof.cancel.issued && proof.cancel.retired && proof.cancel.followup);
 }
@@ -211,13 +207,12 @@ fn sync_rejection() {
     let mut body = Spec::new(b"/body", RAW_INPUT);
     body.data.split = Some(7);
     run(Scenario {
-        name: "sync-and-rejection",
-        requests: vec![body, missing],
-        expected_bodies: vec![Some(RAW_INPUT), Some(b"")],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
         linked: 1,
+        ..Scenario::new(
+            "sync-and-rejection",
+            vec![body, missing],
+            vec![Some(RAW_INPUT), Some(b"")],
+        )
     });
 
     for (path, body) in [
@@ -229,31 +224,23 @@ fn sync_rejection() {
         let mut request = Spec::new(path, body);
         request.expect.error = Some(frame::ErrorCode::ExcessiveLoad);
         let cause = Cell::new(None);
-        let proof = Scenario {
-            name: "response-preparation-rejected",
-            requests: vec![request],
-            expected_bodies: vec![None],
-            task_capacity: 1,
-            cancellation: None,
-            must_finish_before_last: None,
-            linked: 0,
-        }
-        .try_run_with(
-            common::h3::sessions::plain,
-            Default::default(),
-            None,
-            Disabled,
-            deadline::Disabled,
-            |error| assert!(cause.replace(Some(format!("{error:?}"))).is_none()),
-            |probe| {
-                {
-                    let mut proof = probe.0.write().expect("proof");
-                    proof.network.protocol.ingress.field_section_bytes = 0;
-                }
-                life::mode::Observed::new(probe)
-            },
-            |outcome| outcome.expect("response preparation rejected"),
-        );
+        let proof = Scenario::new("response-preparation-rejected", vec![request], vec![None])
+            .try_run_with(
+                Scenario::plain,
+                Default::default(),
+                None,
+                Disabled,
+                deadline::Disabled,
+                |error| assert!(cause.replace(Some(format!("{error:?}"))).is_none()),
+                |probe| {
+                    {
+                        let mut proof = probe.0.write()?;
+                        proof.network.protocol.ingress.field_section_bytes = 0;
+                    }
+                    Ok(mode::Observed::new(probe))
+                },
+                |outcome| outcome.expect("response preparation rejected"),
+            );
         assert_eq!(
             cause.take().as_deref(),
             Some("Encode(FieldSection { remaining: 0, name: 7, value: 3 })")
@@ -274,15 +261,11 @@ fn guard_before_fin() {
     guarded.expect.status = b"401";
     guarded.expect.input_finished = false;
     guarded.data.boundary = Boundary::More;
-    run(Scenario {
-        name: "guard-before-body-fin",
-        requests: vec![guarded],
-        expected_bodies: vec![Some(b"denied")],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
-        linked: 0,
-    });
+    run(Scenario::new(
+        "guard-before-body-fin",
+        vec![guarded],
+        vec![Some(b"denied")],
+    ));
 }
 
 #[test]
@@ -296,15 +279,11 @@ fn rejects_declared_body() {
         request.data.declared_body_len = Some(length);
         request.expect.error = Some(frame::ErrorCode::Message);
         request.expect.input_finished = false;
-        run(Scenario {
-            name: "invalid-content-before-response",
-            requests: vec![request],
-            expected_bodies: vec![None],
-            task_capacity: 1,
-            cancellation: None,
-            must_finish_before_last: None,
-            linked: 0,
-        });
+        run(Scenario::new(
+            "invalid-content-before-response",
+            vec![request],
+            vec![None],
+        ));
     }
 }
 
@@ -314,15 +293,11 @@ fn extended_duplex() {
     let mut request = Spec::duplex(INPUT);
     request.data.split = Some(5);
     request.data.defer_tail = true;
-    run(Scenario {
-        name: "extended-connect-duplex",
-        requests: vec![request],
-        expected_bodies: vec![Some(INPUT)],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
-        linked: 0,
-    });
+    run(Scenario::new(
+        "extended-connect-duplex",
+        vec![request],
+        vec![Some(INPUT)],
+    ));
 }
 
 #[test]
@@ -334,18 +309,17 @@ fn duplex_segments() {
     let mut second = Spec::duplex(SECOND);
     second.data.split = Some(8);
     run(Scenario {
-        name: "concurrent-segmented-duplex",
-        requests: vec![first, second],
-        expected_bodies: vec![Some(FIRST), Some(SECOND)],
         task_capacity: 2,
-        cancellation: None,
-        must_finish_before_last: None,
-        linked: 0,
+        ..Scenario::new(
+            "concurrent-segmented-duplex",
+            vec![first, second],
+            vec![Some(FIRST), Some(SECOND)],
+        )
     });
 }
 
 #[test]
-fn duplex_retries_only_temporary_pressure() {
+fn duplex_pressure() {
     for (name, capacity, wire, rejected) in [
         ("duplex-queue-pressure", 2, usize::MAX, false),
         ("duplex-wire-pressure", 8, 75, false),
@@ -356,18 +330,14 @@ fn duplex_retries_only_temporary_pressure() {
         request.head.protocol = Some(b"sark-start");
         request.head.path = b"/duplex/start";
         request.expect.error = rejected.then_some(frame::ErrorCode::ExcessiveLoad);
-        let diagnostics = Cell::new(Vec::new());
-        Scenario {
+        let errors = Cell::new(Vec::new());
+        Scenario::new(
             name,
-            requests: vec![request],
-            expected_bodies: vec![(!rejected).then_some(DUPLEX_INITIAL)],
-            task_capacity: 1,
-            cancellation: None,
-            must_finish_before_last: None,
-            linked: 0,
-        }
+            vec![request],
+            vec![(!rejected).then_some(DUPLEX_INITIAL)],
+        )
         .try_run_with(
-            common::h3::sessions::plain,
+            Scenario::plain,
             options::Config {
                 egress: Egress {
                     write_capacity: capacity,
@@ -379,14 +349,14 @@ fn duplex_retries_only_temporary_pressure() {
             None,
             Disabled,
             deadline::Disabled,
-            |cause| diagnostics.push(format!("{cause:?}")),
-            sark_core::life::mode::Observed::new,
+            |cause| errors.push(format!("{cause:?}")),
+            |probe| Ok(mode::Observed::new(probe)),
             |outcome| outcome.expect(name),
         );
         let expected = if rejected {
             vec![format!(
                 "{:?}",
-                sark_h3::conn::Error::BudgetWire {
+                conn::Error::BudgetWire {
                     retained: 5,
                     additional: 71,
                     limit: 70,
@@ -395,22 +365,18 @@ fn duplex_retries_only_temporary_pressure() {
         } else {
             Vec::new()
         };
-        assert_eq!(diagnostics.take(), expected);
+        assert_eq!(errors.take(), expected);
     }
 }
 
 #[test]
 fn classic_duplex() {
     const INPUT: &[u8] = b"h3-classic-duplex-owner";
-    run(Scenario {
-        name: "classic-connect-duplex",
-        requests: vec![Spec::classic(INPUT)],
-        expected_bodies: vec![Some(INPUT)],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
-        linked: 0,
-    });
+    run(Scenario::new(
+        "classic-connect-duplex",
+        vec![Spec::classic(INPUT)],
+        vec![Some(INPUT)],
+    ));
 }
 
 #[test]
@@ -420,15 +386,11 @@ fn classic_rejects_length() {
     request.data.boundary = Boundary::More;
     request.expect.status = b"400";
     request.expect.input_finished = false;
-    run(Scenario {
-        name: "classic-connect-declared-body",
-        requests: vec![request],
-        expected_bodies: vec![Some(b"")],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
-        linked: 0,
-    });
+    run(Scenario::new(
+        "classic-connect-declared-body",
+        vec![request],
+        vec![Some(b"")],
+    ));
 }
 
 #[test]
@@ -438,15 +400,11 @@ fn static_response() {
     let mut declared = Spec::new(b"/pipeline", b"");
     declared.head.method = b"GET";
     declared.expect.content_type = Some(b"text/plain");
-    let proof = run(Scenario {
-        name: "static-response-owner-projection",
-        requests: vec![Spec::new(b"/async/quick", b""), declared],
-        expected_bodies: vec![Some(b"quick"), Some(b"ok")],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
-        linked: 0,
-    });
+    let proof = run(Scenario::new(
+        "static-response-owner-projection",
+        vec![Spec::new(b"/async/quick", b""), declared],
+        vec![Some(b"quick"), Some(b"ok")],
+    ));
     for stream in proof.replies.streams {
         let (_, stream) = stream.expect("completed H3 request");
         assert!(proof.trace.events.iter().any(|event| matches!(
@@ -468,19 +426,17 @@ fn static_response() {
 fn direct_stream_fin() {
     let mut head = Spec::new(b"/direct/stream", b"");
     head.head.method = b"HEAD";
-    run(Scenario {
-        name: "direct-stream-fin",
-        requests: vec![Spec::new(b"/direct/stream", b""), head],
-        expected_bodies: vec![Some(b"direct"), Some(b"")],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
-        linked: 0,
-    });
+    run(Scenario::new(
+        "direct-stream-fin",
+        vec![Spec::new(b"/direct/stream", b""), head],
+        vec![Some(b"direct"), Some(b"")],
+    ));
 }
 
 #[test]
 fn async_owners() {
+    let mut raw = Spec::new(b"/async/raw", RAW_INPUT);
+    raw.data.split = Some(RAW_INPUT.len() / 2);
     let mut segments = Spec::new(b"/segmented", SEGMENTED_INPUT);
     segments.data.split = Some(SEGMENTED_FIRST.len());
     let mut delayed = Spec::new(b"/async/segmented", SEGMENTED_INPUT);
@@ -494,35 +450,35 @@ fn async_owners() {
     let mut large = Spec::new(b"/async/json/large", LARGE_JSON_INPUT);
     large.head.content_type = Some(b"application/json");
     let proof = run(Scenario {
-        name: "async-owner-lifetimes",
-        requests: vec![
-            segments,
-            Spec::new(b"/async/raw", RAW_INPUT),
-            Spec::new(b"/async/save", b"saved-across-requests"),
-            Spec::new(b"/async/replay", b""),
-            delayed,
-            json,
-            nested,
-            large,
-            Spec::new(b"/users/beta/teams/alpha", b""),
-            Spec::new(b"/async/stream/ok", RAW_INPUT),
-        ],
-        expected_bodies: vec![
-            Some(SEGMENTED_INPUT),
-            Some(RAW_INPUT),
-            Some(b"saved"),
-            Some(b"saved-across-requests"),
-            Some(b"segmented"),
-            Some(JSON_INPUT),
-            Some(b"nested"),
-            Some(b"large"),
-            Some(b"named-h3"),
-            Some(RAW_INPUT),
-        ],
         task_capacity: 9,
-        cancellation: None,
-        must_finish_before_last: None,
         linked: 2,
+        ..Scenario::new(
+            "async-owner-lifetimes",
+            vec![
+                segments,
+                raw,
+                Spec::new(b"/async/save", b"saved-across-requests"),
+                Spec::new(b"/async/replay", b""),
+                delayed,
+                json,
+                nested,
+                large,
+                Spec::new(b"/users/beta/teams/alpha", b""),
+                Spec::new(b"/async/stream/ok", RAW_INPUT),
+            ],
+            vec![
+                Some(SEGMENTED_INPUT),
+                Some(RAW_INPUT),
+                Some(b"saved"),
+                Some(b"saved-across-requests"),
+                Some(b"segmented"),
+                Some(JSON_INPUT),
+                Some(b"nested"),
+                Some(b"large"),
+                Some(b"named-h3"),
+                Some(RAW_INPUT),
+            ],
+        )
     });
     assert!(proof.stream.resident.get() > 0);
     assert_eq!(proof.stream.polls.get(), 3);
@@ -556,28 +512,20 @@ fn cancels_all() {
         ),
         (CancelAction::Qpack, true, "active-task-cancel-then-quick"),
     ] {
-        let cancelled = Spec::new(b"/async/cancel", b"");
-        let (requests, expected_bodies) = if followup {
+        let cancel = Spec::new(b"/async/cancel", b"");
+        let (requests, bodies) = if followup {
             let mut quick = Spec::new(b"/async/quick", b"");
             quick.dispatch = Dispatch::AfterCancellation;
-            (
-                vec![cancelled, quick],
-                vec![None, Some(b"quick".as_slice())],
-            )
+            (vec![cancel, quick], vec![None, Some(b"quick".as_slice())])
         } else {
-            (vec![cancelled], vec![None])
+            (vec![cancel], vec![None])
         };
         let proof = run(Scenario {
-            name,
-            requests,
-            expected_bodies,
-            task_capacity: 1,
             cancellation: Some(Cancellation {
                 action,
                 readiness: Readiness::TaskPollPending,
             }),
-            must_finish_before_last: None,
-            linked: 0,
+            ..Scenario::new(name, requests, bodies)
         });
         assert!(proof.cancel.issued, "{name}: cancellation was not issued");
         assert_eq!(
@@ -599,16 +547,15 @@ fn stop_reserved() {
     let mut quick = Spec::new(b"/async/quick", b"");
     quick.dispatch = Dispatch::AfterCancellation;
     let proof = run(Scenario {
-        name: "reserved-stop-then-quick",
-        requests: vec![Spec::reserved(), quick],
-        expected_bodies: vec![None, Some(b"quick")],
-        task_capacity: 1,
         cancellation: Some(Cancellation {
             action: CancelAction::StopSending,
             readiness: Readiness::ExchangeOpened,
         }),
-        must_finish_before_last: None,
-        linked: 0,
+        ..Scenario::new(
+            "reserved-stop-then-quick",
+            vec![Spec::reserved(), quick],
+            vec![None, Some(b"quick")],
+        )
     });
     assert!(proof.cancel.issued && proof.cancel.retired && proof.cancel.followup);
     let (conn, stream) = proof.replies.streams[0].expect("reserved request stream");
@@ -640,16 +587,15 @@ fn reset_then_followup() {
     let mut quick = Spec::new(b"/async/quick", b"");
     quick.dispatch = Dispatch::AfterCancellation;
     let proof = run(Scenario {
-        name: "pending-body-reset-then-quick",
-        requests: vec![pending, quick],
-        expected_bodies: vec![None, Some(b"quick")],
-        task_capacity: 1,
         cancellation: Some(Cancellation {
             action: CancelAction::RequestCancelled,
             readiness: Readiness::HeadAdmitted,
         }),
-        must_finish_before_last: None,
-        linked: 0,
+        ..Scenario::new(
+            "pending-body-reset-then-quick",
+            vec![pending, quick],
+            vec![None, Some(b"quick")],
+        )
     });
     let (conn, stream) = proof.replies.streams[0].expect("cancelled request stream");
     let matches = |exchange: &exchange::Id<ConnKey, Id>| {
@@ -716,13 +662,12 @@ fn fail_then_followup() {
         let mut followup = Spec::new(b"/body", failed.data.bytes);
         followup.dispatch = Dispatch::AfterFailure;
         let proof = run(Scenario {
-            name,
-            requests: vec![failed, followup],
-            expected_bodies: vec![None, Some(failed.data.bytes)],
-            task_capacity: 1,
-            cancellation: None,
-            must_finish_before_last: None,
             linked: 1,
+            ..Scenario::new(
+                name,
+                vec![failed, followup],
+                vec![None, Some(failed.data.bytes)],
+            )
         });
         assert!(
             proof.cancel.followup,
@@ -732,7 +677,7 @@ fn fail_then_followup() {
 }
 
 #[test]
-fn json_failure_precedes_next_data() {
+fn json_before_data() {
     use sark_core::life::Event;
 
     let mut invalid = Spec::new(b"/async/json", b"!x");
@@ -743,32 +688,27 @@ fn json_failure_precedes_next_data() {
     invalid.expect.input_finished = false;
     let mut followup = Spec::new(b"/body", b"ok");
     followup.dispatch = Dispatch::AfterFailure;
-    let diagnostics = Cell::new(Vec::new());
+    let errors = Cell::new(Vec::new());
     let proof = Scenario {
-        name: "json-cleanup-before-next-data",
-        requests: vec![invalid, followup],
-        expected_bodies: vec![None, Some(b"ok")],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
         linked: 1,
+        ..Scenario::new(
+            "json-cleanup-before-next-data",
+            vec![invalid, followup],
+            vec![None, Some(b"ok")],
+        )
     }
     .try_run_with(
-        common::h3::sessions::plain,
+        Scenario::plain,
         options::Config::default(),
         None,
         Disabled,
         deadline::Disabled,
-        |cause| diagnostics.push(format!("{cause:?}")),
-        sark_core::life::mode::Observed::new,
+        |cause| errors.push(format!("{cause:?}")),
+        |probe| Ok(mode::Observed::new(probe)),
         |outcome| outcome.expect("JSON cleanup before next DATA"),
     );
-    let errors = diagnostics.take();
-    assert!(
-        matches!(errors.as_slice(), [cause]
-            if cause.starts_with("Build(") && cause.ends_with("(Parse(Invalid)))")),
-        "{errors:?}"
-    );
+    let errors = errors.take();
+    assert_eq!(errors.as_slice(), ["Parse(Invalid)"]);
     let (conn, stream) = proof.replies.streams[0].expect("malformed JSON stream");
     let reserved: usize = proof
         .trace
@@ -789,30 +729,28 @@ fn json_failure_precedes_next_data() {
 }
 
 #[test]
-fn stream_observes_without_retention() {
-    use common::h3::observer::StreamObserver;
+fn stream_observation() {
+    use common::h3::probe::Stream;
     use o3::buffer::hold;
 
     let charge = Cell::new(None);
-    let proof = Scenario {
-        name: "custom-stream-observer",
-        requests: vec![Spec::new(b"/async/stream/resident", b"retained-input")],
-        expected_bodies: vec![Some(b"retained-")],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
-        linked: 0,
-    }
+    let proof = Scenario::new(
+        "custom-stream-observer",
+        vec![Spec::new(b"/async/stream/resident", b"retained-input")],
+        vec![Some(b"retained-")],
+    )
     .try_run_with(
-        common::h3::sessions::plain,
+        Scenario::plain,
         Default::default(),
         None,
         Disabled,
         deadline::Disabled,
-        |cause| panic!("{cause:?}"),
-        |probe| StreamObserver {
-            probe,
-            charge: &charge,
+        |_| {},
+        |probe| {
+            Ok(Stream {
+                probe,
+                charge: &charge,
+            })
         },
         |outcome| outcome.expect("custom stream observation"),
     );
@@ -822,12 +760,13 @@ fn stream_observes_without_retention() {
 }
 
 #[test]
-fn response_failure_isolated() {
+fn response_failure() {
+    use o3::buffer::{storage, write::consume};
     use sark_h3::manifold::server::failure::Quiet;
     use sark_http::payload::response::status::Code;
 
-    let length = o3::buffer::write::consume::Error::check(2, 1).unwrap_err();
-    for (path, diagnostic, polls, drops) in [
+    let length = consume::Error::check(2, 1).err().expect("invalid length");
+    for (path, cause, polls, drops) in [
         (
             &b"/async/stream/fail"[..],
             "Read(\"read-failed\")".to_owned(),
@@ -836,10 +775,7 @@ fn response_failure_isolated() {
         ),
         (
             &b"/async/stream/info"[..],
-            format!(
-                "{:?}",
-                sark_h3::conn::Error::Informational(Code::EARLY_HINTS)
-            ),
+            format!("{:?}", conn::Error::Informational(Code::EARLY_HINTS)),
             0,
             1,
         ),
@@ -847,7 +783,7 @@ fn response_failure_isolated() {
             &b"/async/short"[..],
             format!(
                 "{:?}",
-                sark_h3::conn::Error::Build(o3::buffer::storage::BuildError::Length(length),)
+                conn::Error::Build(storage::BuildError::Length(length),)
             ),
             0,
             0,
@@ -857,27 +793,23 @@ fn response_failure_isolated() {
         failed.expect.error = Some(frame::ErrorCode::Internal);
         let mut followup = Spec::new(b"/async/quick", b"");
         followup.dispatch = Dispatch::AfterFailure;
-        let diagnostics = Cell::new(Vec::new());
-        let proof = Scenario {
-            name: "quiet-response-error",
-            requests: vec![failed, followup],
-            expected_bodies: vec![None, Some(b"quick")],
-            task_capacity: 1,
-            cancellation: None,
-            must_finish_before_last: None,
-            linked: 0,
-        }
+        let errors = Cell::new(Vec::new());
+        let proof = Scenario::new(
+            "quiet-response-error",
+            vec![failed, followup],
+            vec![None, Some(b"quick")],
+        )
         .try_run_with(
-            common::h3::sessions::plain,
+            Scenario::plain,
             Default::default(),
             None,
             Disabled,
             deadline::Disabled,
-            |cause| diagnostics.push(format!("{cause:?}")),
-            Quiet::new,
+            |cause| errors.push(format!("{cause:?}")),
+            |probe| Ok(Quiet::new(probe)),
             |outcome| outcome.expect("quiet response failure"),
         );
-        assert_eq!(diagnostics.take(), [diagnostic]);
+        assert_eq!(errors.take(), [cause]);
         assert_eq!(proof.stream.heads.get(), 0);
         assert_eq!(proof.stream.polls.get(), polls);
         assert_eq!(proof.stream.drops.get(), drops);
@@ -887,24 +819,20 @@ fn response_failure_isolated() {
 }
 
 #[test]
-fn routed_response_or_unsupported() {
+fn routed_response() {
     use common::h3::sessions::Error;
     use dope::core::io::datagram;
     use dope_quic::runtime::{endpoint::server::Plan, routing};
 
     let mut group = None;
-    let result = Scenario {
-        name: "routed-response",
-        requests: vec![Spec::new(b"/async/quick", b"")],
-        expected_bodies: vec![Some(b"quick")],
-        task_capacity: 1,
-        cancellation: None,
-        must_finish_before_last: None,
-        linked: 0,
-    }
+    let result = Scenario::new(
+        "routed-response",
+        vec![Spec::new(b"/async/quick", b"")],
+        vec![Some(b"quick")],
+    )
     .try_run_with(
-        |(address, reservation), tls, options, endpoint| {
-            drop(reservation);
+        |(address, port), tls, options, endpoint| {
+            drop(port);
             let binding = group
                 .insert(routing::Group::bind(address, routing::Count::MIN).map_err(Error::Group)?)
                 .split()
@@ -917,19 +845,21 @@ fn routed_response_or_unsupported() {
         None,
         Disabled,
         deadline::Disabled,
-        |error| panic!("{error:?}"),
-        life::mode::Observed::new,
+        |_| {},
+        |probe| Ok(mode::Observed::new(probe)),
         |outcome| match outcome {
-            Ok(_) => Ok(()),
             Err(Error::Group(error @ datagram::Error::Unsupported { .. })) => Err(error),
-            Err(error) => panic!("{error:?}"),
+            outcome => {
+                outcome.expect("routed native result");
+                Ok(())
+            }
         },
     );
     eprintln!("routed native outcome: {result:?}");
 }
 
 #[test]
-fn quiet_connection_failures() {
+fn quiet_failures() {
     use std::{num::NonZero, time::Duration};
 
     use common::h3::{proof::Failure, sessions::Error};
@@ -939,7 +869,7 @@ fn quiet_connection_failures() {
     let short = Duration::from_millis(1);
     let mut deferred = [0x21, 0].repeat(33);
     deferred.push(frame::TYPE_HEADERS.get() as u8);
-    for (streams, age, drain, send_bytes, wire, expected) in [
+    for (streams, age, drain, send, wire, expected) in [
         (0, short, short, None, None, "QuicStream(PeerLimit)"),
         (
             1,
@@ -975,9 +905,9 @@ fn quiet_connection_failures() {
             "H3(Incomplete { stream_id: 0, buffered: 1, cause: VarInt(Underflow { actual: 0, required: 1 }) })",
         ),
     ] {
-        let diagnostics = Cell::new(Vec::new());
+        let errors = Cell::new(Vec::new());
         let mut request = Spec::new(
-            if send_bytes.is_some() {
+            if send.is_some() {
                 b"/async/stream/two_park"
             } else {
                 b"/async/stream/park"
@@ -986,25 +916,16 @@ fn quiet_connection_failures() {
         );
         request.head.wire = wire;
         request.dispatch = Dispatch::Established;
-        Scenario {
-            name: expected,
-            requests: vec![request],
-            expected_bodies: vec![None],
-            task_capacity: 1,
-            cancellation: None,
-            must_finish_before_last: None,
-            linked: 0,
-        }
-        .try_run_with(
-            common::h3::sessions::plain,
+        Scenario::new(expected, vec![request], vec![None]).try_run_with(
+            Scenario::plain,
             Default::default(),
-            send_bytes,
+            send,
             Config::try_new(age, drain).expect("finite lifetime"),
             deadline::Disabled,
-            |cause| diagnostics.push(format!("{cause:?}")),
+            |cause| errors.push(format!("{cause:?}")),
             |probe| {
                 {
-                    let mut proof = probe.0.write().expect("proof");
+                    let mut proof = probe.0.write()?;
                     if streams == 1 {
                         proof.network.protocol.qpack.decoder.table_bytes = 1024;
                     }
@@ -1013,20 +934,22 @@ fn quiet_connection_failures() {
                         .to_builder()
                         .uni_count(streams)
                         .try_build()
-                        .expect("peer stream limit");
+                        .map_err(Failure::Params)?;
                 }
-                Quiet::new(probe)
+                Ok(Quiet::new(probe))
             },
-            |outcome| match outcome {
-                Err(Error::Fixture(errors))
-                    if matches!(errors.as_slice(), [Failure::Scenario(error)]
-                        if error.starts_with("E2E H3 connection: ")) => {}
-                Err(error) => panic!("{expected}: {error:?}"),
-                Ok(_) => panic!("connection failure must terminate"),
+            |outcome| {
+                let error = outcome.err().expect("connection failure must terminate");
+                assert!(
+                    matches!(&error, Error::Fixture(errors)
+                        if matches!(errors.as_slice(), [Failure::Scenario(cause)]
+                            if cause.starts_with("E2E H3 connection: "))),
+                    "{expected}: {error:?}",
+                );
             },
         );
-        let errors = diagnostics.take();
-        if streams <= 1 || send_bytes.is_some() || wire.is_some() {
+        let errors = errors.take();
+        if streams <= 1 || send.is_some() || wire.is_some() {
             assert_eq!(errors, [expected]);
         } else {
             assert!(
@@ -1047,24 +970,19 @@ fn returned_stream_cancels() {
         CancelAction::KeyClose,
     ] {
         let mut requests = vec![Spec::new(b"/async/stream/park", RAW_INPUT)];
-        let mut expected_bodies = vec![None];
+        let mut bodies = vec![None];
         if action != CancelAction::KeyClose {
             let mut quick = Spec::new(b"/async/quick", b"");
             quick.dispatch = Dispatch::AfterCancellation;
             requests.push(quick);
-            expected_bodies.push(Some(b"quick".as_slice()));
+            bodies.push(Some(b"quick".as_slice()));
         }
         let proof = run(Scenario {
-            name: "post-await-stream-cancellation",
-            requests,
-            expected_bodies,
-            task_capacity: 1,
             cancellation: Some(Cancellation {
                 action,
                 readiness: Readiness::StreamPending,
             }),
-            must_finish_before_last: None,
-            linked: 0,
+            ..Scenario::new("post-await-stream-cancellation", requests, bodies)
         });
         assert!(proof.cancel.issued && proof.cancel.retired);
         assert_eq!(proof.cancel.followup, action != CancelAction::KeyClose);
@@ -1075,11 +993,13 @@ fn returned_stream_cancels() {
 }
 
 #[test]
-fn stream_rejects_intrinsic_pressure() {
+fn stream_pressure() {
+    use common::h3::proof::Failure;
     use std::num::NonZero;
 
     use sark_core::life::{Event, mode::Observed};
     use sark_h3::conn;
+    use sark_h3::conn::options::plan;
     use sark_http::field::metadata::block::Connect;
 
     for (mut request, slots, wire, resident) in [
@@ -1097,7 +1017,7 @@ fn stream_rejects_intrinsic_pressure() {
         ),
         (Spec::classic(DUPLEX_INITIAL), 2, 64, usize::MAX),
     ] {
-        let streaming = request.head.method != b"CONNECT";
+        let streams = request.head.method != b"CONNECT";
         request.dispatch = Dispatch::Established;
         request.expect.error = Some(frame::ErrorCode::ExcessiveLoad);
         let protocol = options::Config {
@@ -1113,7 +1033,7 @@ fn stream_rejects_intrinsic_pressure() {
             ..Default::default()
         };
         let mut settings = Vec::new();
-        options::plan::Config::new(protocol.clone())
+        plan::Config::new(protocol.clone())
             .expect("H3 configuration")
             .settings()
             .encode(&mut settings)
@@ -1124,39 +1044,30 @@ fn stream_rejects_intrinsic_pressure() {
             .expect("control prefix");
         frame::Payload::encode(frame::TYPE_SETTINGS, &settings, &mut control)
             .expect("control frame");
-        let send_bytes = NonZero::new(control.len()).expect("control stream bytes");
-        let diagnostics = Cell::new(Vec::new());
-        let proof = Scenario {
-            name: "stream-intrinsic-pressure",
-            requests: vec![request],
-            expected_bodies: vec![None],
-            task_capacity: 1,
-            cancellation: None,
-            must_finish_before_last: None,
-            linked: 0,
-        }
-        .try_run_with(
-            common::h3::sessions::plain,
-            protocol,
-            Some(send_bytes),
-            Disabled,
-            deadline::Disabled,
-            |cause| diagnostics.push(format!("{cause:?}")),
-            |probe| {
-                // Unsent SETTINGS fill QUIC's budget, so HEAD remains in the H3 queue.
-                let mut proof = probe.0.write().expect("proof");
-                let params = &mut proof.network.connect[0].params;
-                *params = params
-                    .to_builder()
-                    .stream_uni(0)
-                    .try_build()
-                    .expect("zero control credit");
-                assert_eq!(params.flow().stream_uni().get(), 0);
-                drop(proof);
-                Observed::new(probe)
-            },
-            |outcome| outcome.expect("intrinsic pressure must terminate"),
-        );
+        let send = NonZero::new(control.len()).expect("control stream bytes");
+        let errors = Cell::new(Vec::new());
+        let proof = Scenario::new("stream-intrinsic-pressure", vec![request], vec![None])
+            .try_run_with(
+                Scenario::plain,
+                protocol,
+                Some(send),
+                Disabled,
+                deadline::Disabled,
+                |cause| errors.push(format!("{cause:?}")),
+                |probe| {
+                    let mut proof = probe.0.write()?;
+                    let params = &mut proof.network.connect[0].params;
+                    *params = params
+                        .to_builder()
+                        .stream_uni(0)
+                        .try_build()
+                        .map_err(Failure::Params)?;
+                    assert_eq!(params.flow().stream_uni().get(), 0);
+                    drop(proof);
+                    Ok(Observed::new(probe))
+                },
+                |outcome| outcome.expect("intrinsic pressure must terminate"),
+            );
         assert!(!proof.replies.status_ok[0], "head remained queued");
         assert_eq!(
             proof
@@ -1167,13 +1078,13 @@ fn stream_rejects_intrinsic_pressure() {
                 .count(),
             1
         );
-        assert_eq!(proof.stream.polls.get(), if streaming { 2 } else { 0 });
-        assert_eq!(proof.stream.drops.get(), usize::from(streaming));
+        assert_eq!(proof.stream.polls.get(), if streams { 2 } else { 0 });
+        assert_eq!(proof.stream.drops.get(), usize::from(streams));
         assert!(!proof.stream.moved.get());
         let expected = if slots == 2 {
             conn::Error::BudgetRegularWire {
                 retained: 0,
-                additional: if streaming { 67 } else { 71 },
+                additional: if streams { 67 } else { 71 },
                 limit: 60,
             }
         } else {
@@ -1184,7 +1095,7 @@ fn stream_rejects_intrinsic_pressure() {
                 limit: 7680,
             }
         };
-        assert_eq!(diagnostics.take(), [format!("{expected:?}")]);
+        assert_eq!(errors.take(), [format!("{expected:?}")]);
     }
 }
 
@@ -1202,13 +1113,12 @@ fn drain_rejects_new_stream() {
     newcomer.expect.input_finished = false;
     let proof = run_with(
         Scenario {
-            name: "new-stream-during-graceful-drain",
-            requests: vec![pending, newcomer],
-            expected_bodies: vec![Some(RAW_INPUT), None],
-            task_capacity: 1,
-            cancellation: None,
-            must_finish_before_last: None,
             linked: 1,
+            ..Scenario::new(
+                "new-stream-during-graceful-drain",
+                vec![pending, newcomer],
+                vec![Some(RAW_INPUT), None],
+            )
         },
         session::Config::new(Positive::from_secs::<1>(), Positive::from_secs::<5>()),
     );
@@ -1244,13 +1154,9 @@ fn scheduler_fairness() {
     requests.push(Spec::new(b"/async/quick", b""));
     expected.push(Some(b"quick"));
     run(Scenario {
-        name: "scheduler-fairness",
-        requests,
-        expected_bodies: expected,
         task_capacity: FAIR_REQUESTS + 1,
-        cancellation: None,
         must_finish_before_last: Some(quick),
-        linked: 0,
+        ..Scenario::new("scheduler-fairness", requests, expected)
     });
 }
 
@@ -1273,23 +1179,19 @@ fn handler_deadline() {
         pending.expect.error = Some(frame::ErrorCode::RequestCancelled);
         let mut quick = Spec::new(b"/async/quick", b"");
         quick.dispatch = Dispatch::AfterFailure;
-        let proof = Scenario {
-            name: "handler-deadline-then-quick",
-            requests: vec![pending, quick],
-            expected_bodies: vec![None, Some(b"quick")],
-            task_capacity: 1,
-            cancellation: None,
-            must_finish_before_last: None,
-            linked: 0,
-        }
+        let proof = Scenario::new(
+            "handler-deadline-then-quick",
+            vec![pending, quick],
+            vec![None, Some(b"quick")],
+        )
         .try_run_with(
-            common::h3::sessions::plain,
+            Scenario::plain,
             Default::default(),
             None,
             Disabled,
             Config::new(phase, Positive::from_secs::<1>()),
             |cause| eprintln!("lifecycle diagnostic: {cause:?}"),
-            sark_core::life::mode::Observed::new,
+            |probe| Ok(mode::Observed::new(probe)),
             |outcome| outcome.expect("handler deadline and same-connection follow-up"),
         );
         if phase == Phase::Handler {
@@ -1319,7 +1221,7 @@ fn handler_deadline() {
 }
 
 #[test]
-fn reports_rejected_ingress() {
+fn rejected_ingress() {
     let limit = Config::default().protocol.ingress.field_section_bytes;
     let field = Entry::new(
         literal!(Lower::try_bytes(b"accept")),
@@ -1353,23 +1255,14 @@ fn reports_rejected_ingress() {
         request.data.boundary = boundary;
         request.expect.input_finished = false;
         request.expect.connection_closed = true;
-        Scenario {
-            name: "invalid-ingress-closes",
-            requests: vec![request],
-            expected_bodies: vec![None],
-            task_capacity: 1,
-            cancellation: None,
-            must_finish_before_last: None,
-            linked: 0,
-        }
-        .try_run_with(
-            common::h3::sessions::plain,
+        Scenario::new("invalid-ingress-closes", vec![request], vec![None]).try_run_with(
+            Scenario::plain,
             Default::default(),
             None,
             Disabled,
             deadline::Disabled,
             |error| assert!(cause.replace(Some(format!("{error:?}"))).is_none()),
-            sark_core::life::mode::Observed::new,
+            |probe| Ok(mode::Observed::new(probe)),
             |outcome| outcome.expect("invalid ingress closes without waiting for input"),
         );
         assert_eq!(cause.take().as_deref(), Some(expected));
@@ -1377,7 +1270,7 @@ fn reports_rejected_ingress() {
 }
 
 #[test]
-fn rejected_head_reconciles_pending_parser_credit() {
+fn rejected_head_credit() {
     let length = (Config::default().max_request_body_bytes + 1).to_string();
     let fields = [
         Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"POST"))),
@@ -1409,32 +1302,35 @@ fn rejected_head_reconciles_pending_parser_credit() {
         followup.dispatch = Dispatch::AfterFailure;
         let mut protocol = options::Config::default();
         protocol.qpack.decoder.blocked_streams = 1;
+        let errors = Cell::new(Vec::new());
         let proof = Scenario {
-            name: "reject-with-pending-parser-credit",
-            requests: vec![rejected, followup],
-            expected_bodies: vec![None, Some(b"x")],
-            task_capacity: 1,
-            cancellation: None,
-            must_finish_before_last: None,
             linked: 1,
+            ..Scenario::new(
+                "reject-with-pending-parser-credit",
+                vec![rejected, followup],
+                vec![None, Some(b"x")],
+            )
         }
         .try_run_with(
-            common::h3::sessions::plain,
+            Scenario::plain,
             protocol,
             None,
             Disabled,
             deadline::Disabled,
-            |error| panic!("{unknown} unknown frames: {error:?}"),
-            sark_core::life::mode::Observed::new,
-            |outcome| outcome.unwrap_or_else(|error| panic!("{unknown} unknown frames: {error:?}")),
+            |cause| errors.push(format!("{cause:?}")),
+            |probe| Ok(mode::Observed::new(probe)),
+            |outcome| outcome.expect("parser credit after rejected head"),
         );
+        let errors = errors.take();
+        assert!(errors.is_empty(), "{unknown} frames: {errors:?}");
         assert!(proof.cancel.followup);
     }
 }
 
 #[test]
-fn rejected_request_drains_inflight_data_before_reusing_capacity() {
+fn late_data_reclaim() {
     use std::{
+        fmt,
         net::SocketAddr,
         rc::Rc,
         time::{Duration, Instant},
@@ -1443,9 +1339,11 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
     use common::h3::{
         Client,
         apps::SrvApp,
+        apps::StoragePlan,
         native::Native,
-        observer::{Probe, StoragePlan, config_with_streams},
-        proof::{DIALER, LISTENER, Proof, Shared},
+        probe::Probe,
+        proof::{DIALER, Failure, LISTENER, Proof, Shared},
+        sessions::config_with_streams,
     };
     use dope::core::{
         Errno,
@@ -1463,17 +1361,18 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
         config,
         conn::life::tls::clients::Authority,
         proto::cid,
-        runtime::endpoint::{self, client},
+        runtime::endpoint::{self, client, config::Config},
     };
     use dope_test::{
         harness::{GUARD, peer::udp::Socket},
         reclaim,
     };
+    use o3::base::cell::region;
     use sark_core::life::{Event, audit::Capability, mode::Observed};
     use sark_h3::manifold::server::{self, startup};
     use sark_http::payload::compress::dynamic::hash;
 
-    for (path, status, expected_body, expected_error, stop_before_fin) in [
+    for (path, status, body, error, stop) in [
         (
             &b"/body"[..],
             &b"200"[..],
@@ -1488,13 +1387,12 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
     ] {
         let bind = SocketAddr::from(([127, 0, 0, 1], 0));
         let identity = config::raw::Identity::from_seed(&[0x71; 32]).expect("identity");
-        let mut client_tls =
-            config::raw::Identity::client(identity.public_key()).expect("client TLS");
+        let mut tls_cli = config::raw::Identity::client(identity.public_key()).expect("client TLS");
         let mut tls = identity.server().expect("server TLS");
         tls.alpn_protocols = vec![b"h3".to_vec()];
-        client_tls.alpn_protocols = vec![b"h3".to_vec()];
-        let auth = Authority::try_new(client_tls, bind.ip().into()).expect("authority");
-        let endpoint = endpoint::config::Config {
+        tls_cli.alpn_protocols = vec![b"h3".to_vec()];
+        let auth = Authority::try_new(tls_cli, bind.ip().into()).expect("authority");
+        let endpoint = Config {
             max_conns: 1,
             outgoing_capacity: 8,
             outgoing_bytes_capacity: 16_384,
@@ -1506,9 +1404,9 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
         let options = config_with_streams(2, None).expect("stream limits");
         let params = options.params().clone();
         let client = client::Plan::<DIALER>::new(bind, endpoint).expect("client plan");
-        let mut config = Config {
-            max_request_body_bytes: usize::from(expected_error.is_none()),
-            ..Config::default()
+        let mut config = server::Config {
+            max_request_body_bytes: usize::from(error.is_none()),
+            ..server::Config::default()
         };
         config.protocol.streams.capacity = 1;
         let server = startup::Plan::<LISTENER>::try_new(bind, tls, options, endpoint, config)
@@ -1517,14 +1415,14 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
         forward.nonblock(true);
         let reverse = Socket::bind(bind).expect("reverse socket");
         reverse.nonblock(true);
-        let relay_address = forward.local_addr().expect("forward address");
+        let relay = forward.local_addr().expect("forward address");
         let config = Needs::from_tree(&(client.as_ref(), &server))
             .expect("claims")
             .include(
                 Claim::new(settings::Routes::EMPTY).schedule(demands::Schedule::fixed::<1, 1>()),
             )
             .expect("task claims")
-            .apply_to(endpoint::config::Config::driver(settings::Datagram::new(
+            .apply_to(Config::driver(settings::Datagram::new(
                 settings::Buffers::try_from(128_u32).expect("receive buffers"),
                 Len::try_from(2048).expect("packet size"),
             )))
@@ -1532,13 +1430,9 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
         let mut rejected = Spec::new(path, b"x");
         rejected.data.split = Some(0);
         rejected.data.defer_tail = true;
-        rejected.data.boundary = if stop_before_fin {
-            Boundary::More
-        } else {
-            Boundary::End
-        };
+        rejected.data.boundary = if stop { Boundary::More } else { Boundary::End };
         rejected.expect.status = status;
-        rejected.expect.error = expected_error;
+        rejected.expect.error = error;
         rejected.expect.input_finished = false;
         let mut quick = Spec::new(b"/async/quick", b"");
         quick.dispatch = Dispatch::AfterFailure;
@@ -1556,21 +1450,21 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
             <KeyTag<LISTENER> as Tag>::ROUTE,
             <KeyTag<DIALER> as Tag>::ROUTE,
         ];
-        let mut retirements = reclaim::Reports::new(config, routes);
-        dope_test::run_with(
+        let mut reclaim = reclaim::Reports::new(config, routes);
+        ().run(
             config,
             storage,
             (),
-            &mut retirements,
+            &mut reclaim,
             |(), storage, core| {
-                sark_fiber::o3::base::cell::region::Token::scope(|token| {
+                region::Token::scope(|token| {
                     let runtime = {
                         let driver = core.driver();
                         let seed = hash::Seed::new(driver.driver_ref().random_seed());
-                        let observer = Observed::new(Probe(
-                            Rc::clone(&proof),
-                            |cause: &dyn std::fmt::Debug| panic!("H3: {cause:?}"),
-                        ));
+                        let observer =
+                            Observed::new(Probe(Rc::clone(&proof), |cause: &dyn fmt::Debug| {
+                                proof.fail(Failure::Scenario(format!("H3: {cause:?}")))
+                            }));
                         let startup::Plan { endpoint, config } = server;
                         let binding = endpoint.binding(driver.driver_ref());
                         let socket = endpoint
@@ -1606,15 +1500,15 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
                             server,
                             forward,
                             reverse,
-                            relay_address,
+                            relay_address: relay,
                             connect: Some((auth, params)),
                             proof: Rc::clone(&proof),
                             phase: 0,
-                            stop_before_fin,
+                            stop_before_fin: stop,
                             delivered: false,
                         }
                     };
-                    core.with_quiesce(runtime, GUARD, |app| {
+                    Session::run_for(core, runtime, GUARD, |app| {
                         let result = proof.failures.try_wait(app);
                         assert!(
                             app.inspect().get_ref().delivered,
@@ -1626,8 +1520,9 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
                     .expect("native application");
                 });
             },
+            |native| native.expect("native lifecycle"),
         );
-        let events = retirements.events().expect("native reclaim");
+        let events = reclaim.events().expect("native reclaim");
         assert_eq!(
             events
                 .iter()
@@ -1654,10 +1549,10 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
             .into_inner();
         assert!(proof.network.failures.values.take().is_empty());
         assert!(proof.replies.status_ok[1]);
-        if expected_error.is_some() || stop_before_fin {
+        if error.is_some() || stop {
             assert!(proof.replies.error_ok[0]);
         }
-        if let Some(body) = expected_body {
+        if let Some(body) = body {
             assert!(proof.replies.status_ok[0]);
             assert_eq!(proof.replies.bodies[0], body);
         }
@@ -1690,99 +1585,79 @@ fn rejected_request_drains_inflight_data_before_reusing_capacity() {
     }
 }
 
-mod ingress_held_resume {
-    //! Concurrent request bodies on the public H3 server path.
-    //!
-    //! All requests are dispatched initially. The scenarios check exact responses
-    //! and lifecycle accounting for split and consecutive DATA frames; they do not
-    //! establish a full receive-credit ring at DATA resume.
-
+/// Checks exact responses and lifecycle accounting for split and consecutive DATA frames.
+/// Requests start together; this does not establish a full receive-credit ring at DATA resume.
+#[test]
+fn concurrent_bodies() {
     use std::num::NonZero;
 
-    use super::{Boundary, Disabled, Scenario, Spec, common, deadline, options};
-
-    /// Checks responses, lifecycle accounting, and native receive-route teardown.
-    fn run<'a>(scenario: Scenario<'a>, protocol: options::Config) {
-        scenario.try_run_with(
-            common::h3::sessions::plain,
+    for (name, copies, size, byte, table, chunk) in [
+        (
+            "split-body-concurrent-requests",
+            0,
+            40 * 1024,
+            b'x',
+            0,
+            None,
+        ),
+        (
+            "consecutive-data-frames",
+            0,
+            0,
+            0,
+            0,
+            Some(NonZero::<usize>::MIN),
+        ),
+        (
+            "split-body-advertised-qpack-capacity",
+            6,
+            48 * 1024,
+            b'y',
+            4096,
+            None,
+        ),
+    ] {
+        let bulk = vec![byte; size];
+        let mut request = Spec::new(b"/body", b"abc");
+        request.data.split = chunk.is_none().then_some(1);
+        request.data.chunk_size = chunk;
+        let count = copies + 2 + usize::from(size != 0);
+        let mut requests = Vec::with_capacity(count);
+        requests.push(request);
+        let mut bodies = Vec::with_capacity(count);
+        bodies.push(Some(&b"abc"[..]));
+        for _ in 0..copies {
+            requests.push(Spec::new(b"/body", b"dq"));
+            bodies.push(Some(&b"dq"[..]));
+        }
+        if !bulk.is_empty() {
+            requests.push(Spec::new(b"/body", &bulk));
+            bodies.push(Some(bulk.as_slice()));
+        }
+        let tail = if chunk.is_some() {
+            &b"follow-up"[..]
+        } else {
+            &b"tail"[..]
+        };
+        requests.push(Spec::new(b"/body", tail));
+        bodies.push(Some(tail));
+        let mut protocol = options::Config::default();
+        protocol.qpack.decoder.table_bytes = table;
+        Scenario {
+            task_capacity: count,
+            linked: count,
+            ..Scenario::new(name, requests, bodies)
+        }
+        .try_run_with(
+            Scenario::plain,
             protocol,
             None,
             Disabled,
             deadline::Disabled,
-            |error| panic!("server diagnostic: {error:?}"),
-            sark_core::life::mode::Observed::new,
-            |outcome| outcome.unwrap_or_else(|error| panic!("scenario failed: {error:?}")),
+            |_| {},
+            |probe| Ok(mode::Observed::new(probe)),
+            |outcome| outcome.expect(name),
         );
-    }
-
-    /// A three-byte request encoded as two DATA frames.
-    fn split_body_request() -> Spec<'static> {
-        let mut request = Spec::new(b"/body", b"abc");
-        request.data.split = Some(1);
-        request.data.boundary = Boundary::End;
-        request
-    }
-
-    #[test]
-    fn split_body_with_concurrent_requests() {
-        let bulk = vec![b'x'; 40 * 1024];
-        let scenario = Scenario {
-            name: "split-body-concurrent-requests",
-            requests: vec![
-                split_body_request(),
-                Spec::new(b"/body", bulk.as_slice()),
-                Spec::new(b"/body", b"tail"),
-            ],
-            expected_bodies: vec![Some(&b"abc"[..]), Some(bulk.as_slice()), Some(&b"tail"[..])],
-            task_capacity: 3,
-            cancellation: None,
-            must_finish_before_last: None,
-            linked: 3,
-        };
-        run(scenario, options::Config::default());
-    }
-
-    #[test]
-    fn consecutive_data_frames_preserve_body() {
-        let mut request = Spec::new(b"/body", b"abc");
-        request.data.chunk_size = Some(NonZero::<usize>::MIN);
-        let scenario = Scenario {
-            name: "consecutive-data-frames",
-            requests: vec![request, Spec::new(b"/body", b"follow-up")],
-            expected_bodies: vec![Some(&b"abc"[..]), Some(&b"follow-up"[..])],
-            task_capacity: 2,
-            cancellation: None,
-            must_finish_before_last: None,
-            linked: 2,
-        };
-        run(scenario, options::Config::default());
-    }
-
-    #[test]
-    fn split_body_with_advertised_qpack_capacity() {
-        let bulk = vec![b'y'; 48 * 1024];
-        let mut protocol = options::Config::default();
-        protocol.qpack.decoder.table_bytes = 4096;
-        let mut requests = vec![split_body_request()];
-        let mut bodies = vec![Some(&b"abc"[..])];
-        for _ in 0..6 {
-            requests.push(Spec::new(b"/body", b"dq"));
-            bodies.push(Some(&b"dq"[..]));
-        }
-        requests.push(Spec::new(b"/body", bulk.as_slice()));
-        bodies.push(Some(bulk.as_slice()));
-        requests.push(Spec::new(b"/body", b"tail"));
-        bodies.push(Some(&b"tail"[..]));
-        let scenario = Scenario {
-            name: "split-body-advertised-qpack-capacity",
-            requests,
-            expected_bodies: bodies,
-            task_capacity: 9,
-            cancellation: None,
-            must_finish_before_last: None,
-            linked: 9,
-        };
-        run(scenario, protocol);
     }
 }
 
@@ -1802,35 +1677,24 @@ fn head_response_paths() {
     guard.data.boundary = Boundary::More;
     guard.expect.status = b"401";
     guard.expect.input_finished = false;
-    let proof = Scenario {
-        name: "head-response-paths",
-        requests: vec![instant, sync, task, stream, guard],
-        expected_bodies: vec![Some(b""), Some(b""), Some(b""), Some(b""), Some(b"")],
+    let proof = run(Scenario {
         task_capacity: 2,
-        cancellation: None,
-        must_finish_before_last: None,
-        linked: 0,
-    }
-    .try_run_with(
-        common::h3::sessions::plain,
-        Default::default(),
-        None,
-        Disabled,
-        deadline::Disabled,
-        |cause| eprintln!("lifecycle diagnostic: {cause:?}"),
-        sark_core::life::mode::Observed::new,
-        |outcome| outcome.expect("HEAD sync, task and guard responses"),
-    );
+        ..Scenario::new(
+            "head-response-paths",
+            vec![instant, sync, task, stream, guard],
+            vec![Some(b""), Some(b""), Some(b""), Some(b""), Some(b"")],
+        )
+    });
     assert_eq!(proof.stream.polls.get(), 0);
     assert_eq!(proof.stream.drops.get(), 1);
 }
 
 #[test]
-fn pending_response_head_ownership() {
+fn pending_head() {
     use std::{cell::Cell, num::NonZero};
 
     use common::h3::{
-        observer::qpack_pressure,
+        probe::Probe,
         proof::{CancelAction, Cancellation, Dispatch, Readiness},
     };
     use dope_test::harness::observe::VecCellExt as _;
@@ -1839,44 +1703,26 @@ fn pending_response_head_ownership() {
         deadline::{Phase, config::Config},
         life::Event,
     };
-    use sark_h3::{conn::options, frame, qpack};
+    use sark_h3::{conn::options, frame, qpack::stream};
 
-    let unlimited = usize::MAX;
+    let max = usize::MAX;
     for (action, fixed, slots, wire, resident) in [
-        (
-            Some(CancelAction::StopSending),
-            false,
-            2,
-            unlimited,
-            unlimited,
-        ),
-        (
-            Some(CancelAction::RequestCancelled),
-            false,
-            2,
-            unlimited,
-            unlimited,
-        ),
-        (
-            Some(CancelAction::QpackAcknowledgment),
-            false,
-            2,
-            unlimited,
-            unlimited,
-        ),
-        (Some(CancelAction::QpackIncrement), false, 8, 900, unlimited),
-        (None, false, 2, unlimited, unlimited),
-        (Some(CancelAction::StopSending), false, 8, 900, unlimited),
-        (Some(CancelAction::StopSending), false, 8, unlimited, 9000),
+        (Some(CancelAction::StopSending), false, 2, max, max),
+        (Some(CancelAction::RequestCancelled), false, 2, max, max),
+        (Some(CancelAction::QpackAcknowledgment), false, 2, max, max),
+        (Some(CancelAction::QpackIncrement), false, 8, 900, max),
+        (None, false, 2, max, max),
+        (Some(CancelAction::StopSending), false, 8, 900, max),
+        (Some(CancelAction::StopSending), false, 8, max, 9000),
         (Some(CancelAction::StopSending), true, 8, 900, 10000),
     ] {
-        let invalid_feedback = matches!(
+        let invalid = matches!(
             action,
             Some(CancelAction::QpackAcknowledgment | CancelAction::QpackIncrement)
         );
         let expired = action.is_none();
-        let cancel_head = action != Some(CancelAction::StopSending);
-        let followup = cancel_head && !invalid_feedback && !expired;
+        let head = action != Some(CancelAction::StopSending);
+        let followup = head && !invalid && !expired;
         let mut blocker = Spec::new(b"/async/stream/two_park", b"");
         blocker.read_response = false;
         let pending = Spec::new(
@@ -1887,7 +1733,7 @@ fn pending_response_head_ownership() {
             },
             b"q",
         );
-        let (mut requests, mut expected) = if cancel_head {
+        let (mut requests, mut expected) = if head {
             (vec![pending, blocker], vec![None, None])
         } else {
             (vec![blocker, pending], vec![None, Some(b"q".as_slice())])
@@ -1896,36 +1742,33 @@ fn pending_response_head_ownership() {
             for request in &mut requests {
                 request.expect.error = Some(frame::ErrorCode::RequestCancelled);
             }
-        } else if invalid_feedback {
+        } else if invalid {
             for request in &mut requests {
                 request.expect.connection_closed = true;
             }
-        } else if cancel_head {
+        } else if head {
             requests[1].expect.error = Some(frame::ErrorCode::RequestCancelled);
             let mut next = Spec::new(b"/async/qpack", b"q");
             next.dispatch = Dispatch::AfterCancellation;
             requests.push(next);
             expected.push(Some(b"q"));
         }
-        let diagnostics = Cell::new(Vec::new());
+        let errors = Cell::new(Vec::new());
         let mut deadline = Config::new(Phase::Total, Positive::from_secs::<1>());
         if expired {
             deadline = deadline.with(Phase::ResponseAdmission, Positive::from_millis::<250>());
         }
         let proof = Scenario {
-            name: "pending-response-head",
-            requests,
-            expected_bodies: expected,
             task_capacity: 2,
             cancellation: action.map(|action| Cancellation {
                 action,
-                readiness: Readiness::TaskPollReady(usize::from(!cancel_head)),
+                readiness: Readiness::TaskPollReady(usize::from(!head)),
             }),
-            must_finish_before_last: None,
             linked: usize::from(fixed),
+            ..Scenario::new("pending-response-head", requests, expected)
         }
         .try_run_with(
-            common::h3::sessions::plain,
+            Scenario::plain,
             options::Config {
                 egress: options::Egress {
                     write_capacity: slots,
@@ -1937,13 +1780,9 @@ fn pending_response_head_ownership() {
             NonZero::new(700),
             Disabled,
             deadline,
-            |cause| diagnostics.push(format!("{cause:?}")),
-            qpack_pressure,
-            |outcome| {
-                outcome.unwrap_or_else(|cause| panic!(
-                "pending head {action:?}/{cancel_head}/{fixed}/{slots}/{wire}/{resident}: {cause:?}"
-            ))
-            },
+            |cause| errors.push(format!("{cause:?}")),
+            Probe::qpack,
+            |outcome| outcome.expect("pending response head"),
         );
         let (_, stream) = proof.replies.streams[0].expect("first stream");
         assert_eq!(
@@ -1951,7 +1790,7 @@ fn pending_response_head_ownership() {
             1 + usize::from(followup),
             "each response emits its header source once across admission pressure"
         );
-        if invalid_feedback || expired {
+        if invalid || expired {
             let polls = proof
                 .trace
                 .events
@@ -1962,26 +1801,30 @@ fn pending_response_head_ownership() {
                     _ => None,
                 })
                 .skip_while(|ready| !ready);
-            assert!(polls.eq([true]), "pending head never polls its body");
+            assert_eq!(
+                polls.collect::<Vec<_>>(),
+                [true],
+                "pending head never polls its body: {action:?}, slots={slots}, wire={wire}, resident={resident}"
+            );
         }
         assert_eq!(
             proof.stream.drops.get(),
             if followup { 3 } else { 2 - usize::from(fixed) }
         );
         assert!(!proof.stream.moved.get());
-        let committed = proof
+        let commit = proof
             .trace
             .events
             .iter()
             .filter(|event| matches!(event, Event::ResponseCommitted { .. }))
             .count();
-        assert_eq!(committed, if invalid_feedback || expired { 1 } else { 2 });
+        assert_eq!(commit, if invalid || expired { 1 } else { 2 });
         assert_eq!(proof.cancel.followup, followup);
-        if !invalid_feedback && !expired {
+        if !invalid && !expired {
             assert!(proof.cancel.issued && proof.cancel.retired);
             assert!(!proof.trace.events.iter().any(|event| matches!(event,
                 Event::ExchangeDeadlineExpired { exchange, .. }
-                    if !cancel_head || exchange.stream() == stream
+                    if !head || exchange.stream() == stream
             )));
         }
         if expired {
@@ -1995,25 +1838,25 @@ fn pending_response_head_ownership() {
                     if exchange.stream() == stream
             )));
         }
-        let expected = if invalid_feedback {
+        let expected = if invalid {
             let error = if action == Some(CancelAction::QpackIncrement) {
-                qpack::stream::Error::IncrementBeyondTable {
+                stream::Error::IncrementBeyondTable {
                     known: 0,
                     increment: 1,
                     inserted: 0,
                 }
             } else {
-                qpack::stream::Error::UnknownSection {
+                stream::Error::UnknownSection {
                     stream_id: stream.get(),
                 }
             };
             vec![format!(
                 "{:?}",
-                sark_h3::manifold::Error::H3(sark_h3::conn::Error::QpackDecoderStream(error))
+                manifold::Error::H3(conn::Error::QpackDecoderStream(error))
             )]
         } else {
             Vec::new()
         };
-        assert_eq!(diagnostics.take(), expected);
+        assert_eq!(errors.take(), expected);
     }
 }

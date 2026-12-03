@@ -1,6 +1,6 @@
 pub mod common;
 
-use common::protocol::{self, Session, session::Frame};
+use common::protocol::{Session, session::Frame};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{ClientRole, ServerRole, conn::event::Event, frame::Block};
 
@@ -43,26 +43,20 @@ fn request_plain() {
         (b":path", b"/"),
         (b":authority", b"www.example.com"),
     ];
-    let [method, scheme, path, authority] = base;
+    let [method, scheme, path, host] = base;
     let expected: [&[(&[u8], &[u8])]; 3] = [
         &base,
-        &[
-            method,
-            scheme,
-            path,
-            authority,
-            (b"cache-control", b"no-cache"),
-        ],
+        &[method, scheme, path, host, (b"cache-control", b"no-cache")],
         &[
             method,
             (b":scheme", b"https"),
             (b":path", b"/index.html"),
-            authority,
+            host,
             (b"custom-key", b"custom-value"),
         ],
     ];
     for examples in cases {
-        let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+        let mut conn = Session::<ServerRole>::try_connect().expect("connection");
         for (index, ((example, wire), expected)) in examples.into_iter().zip(expected).enumerate() {
             let frame = Frame::new(1 + index as u32 * 2, wire)
                 .try_headers(Boundary::End, Block::End)
@@ -152,7 +146,7 @@ fn response_plain() {
         ],
     ];
     for examples in cases {
-        let mut conn = protocol::try_connection::<ClientRole>().expect("connection");
+        let mut conn = Session::<ClientRole>::try_connect().expect("connection");
         for ((example, wire), expected) in examples.into_iter().zip(expected) {
             let id = Session::new(&mut conn).try_open().expect("request stream");
             let frame = Frame::new(id.into_u32(), wire)

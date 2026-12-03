@@ -45,7 +45,7 @@ impl Plan {
                 }
                 admit::Track::new(
                     admit::Bound {
-                        kind: admit::Kind::Exact,
+                        kind: true,
                         value: length,
                     },
                     mode,
@@ -56,7 +56,7 @@ impl Plan {
                 retention: mode,
             } => admit::Track::new(
                 admit::Bound {
-                    kind: admit::Kind::Limit,
+                    kind: false,
                     value: limit.min(max),
                 },
                 mode,

@@ -1,14 +1,17 @@
 pub mod common;
 
+use std::convert::Infallible;
+
 use common::{
     codec::Bytes,
     grpc::{
         call::egress::{capacity::try_window, reply::Reply},
-        session::{StreamRequest, SumReply, SumRequest},
+        session::{StreamReq, SumReply, SumRequest},
         settings::Settings,
         wire::Peer,
     },
 };
+use dope::manifold::network::listener::handler::failures;
 use dope_test::harness::server::Pair;
 use prost::Message as _;
 use sark_core::manifold::stream::Boundary;
@@ -34,13 +37,15 @@ fn impossible_capacity() {
     );
     pair.run(
         move |context, listener| {
-            let bank = Bank::try_new(settings.connections.count(), settings.limits)
-                .expect("server bank");
+            let bank =
+                Bank::try_new(settings.connections.count(), settings.limits).expect("server bank");
             let retired = settings
-                .try_serve_on(&bank, context, listener)
+                .try_serve(&bank, context, listener, failures::Close, |native| {
+                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
+                })
                 .expect("server");
             assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
-            Ok::<_, std::convert::Infallible>(())
+            Ok::<_, Infallible>(())
         },
         |address| {
             let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
@@ -58,7 +63,7 @@ fn impossible_capacity() {
             );
             assert!(reply.messages.is_empty());
 
-            let stream = StreamRequest {
+            let stream = StreamReq {
                 a: 0,
                 b: 0,
                 count: 2,
@@ -93,9 +98,11 @@ fn released_waiters() {
             move |context, listener| {
                 let bank = Bank::try_new(settings.connections.count(), settings.limits)
                     .expect("server bank");
-                let retired = settings.try_serve_on(&bank, context, listener).expect("server");
+                let retired = settings.try_serve(&bank, context, listener, failures::Close, |native| {
+                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
+                }).expect("server");
                 assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
-                Ok::<_, std::convert::Infallible>(())
+                Ok::<_, Infallible>(())
             },
             move |address| {
                 let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
@@ -103,8 +110,8 @@ fn released_waiters() {
                 try_window(&mut peer.socket, 0).expect("retain all response bytes");
                 let mut ids = Vec::new();
                 for message in [
-                    StreamRequest { a: 0, b: 0, count: 6 },
-                    StreamRequest { a: 100, b: 0, count: 2 },
+                    StreamReq { a: 0, b: 0, count: 6 },
+                    StreamReq { a: 100, b: 0, count: 2 },
                 ] {
                     let id = peer.client.streams().headers().request_key(
                         Peer::try_headers(b"/benchmark.BenchmarkService/StreamSum").expect("headers"),
@@ -125,8 +132,8 @@ fn released_waiters() {
                     peer.try_read().expect("response headers");
                     while let Some(event) = peer.client.ingress().poll_event() {
                         match event {
-                            Event::Head { stream_id, .. } => {
-                                let index = ids.iter().position(|id| id.id() == stream_id.id())
+                            Event::Head { stream_id: stream, .. } => {
+                                let index = ids.iter().position(|id| id.id() == stream.id())
                                     .expect("response stream");
                                 heads[index] = true;
                             }
@@ -149,15 +156,15 @@ fn released_waiters() {
                     peer.try_read().expect("resumed output");
                     while let Some(event) = peer.client.ingress().poll_event() {
                         match event {
-                            Event::Data { stream_id, data, .. } => {
-                                let index = ids.iter().position(|id| id.id() == stream_id.id())
+                            Event::Data { stream_id: stream, data, .. } => {
+                                let index = ids.iter().position(|id| id.id() == stream.id())
                                     .expect("response stream");
                                 for part in data.chunks() {
                                     bodies[index].extend_from_slice(part);
                                 }
                             }
-                            Event::Trailers { stream_id, head, boundary: Boundary::End } => {
-                                let index = ids.iter().position(|id| id.id() == stream_id.id())
+                            Event::Trailers { stream_id: stream, head, boundary: Boundary::End } => {
+                                let index = ids.iter().position(|id| id.id() == stream.id())
                                     .expect("terminal stream");
                                 assert_eq!(Status::from_fields(head.fields()).expect("status").code(), Code::Ok);
                                 assert!(!done[index], "one terminal status");

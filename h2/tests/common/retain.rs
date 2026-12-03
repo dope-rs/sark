@@ -1,10 +1,12 @@
-use o3::buffer::storage::Shared;
+use o3::buffer::{hold, pool::Pool, storage::Shared};
+use sark_core::life::{self, audit};
 use sark_h2::{
     ServerRole,
     conn::{self, config, machine::Connection},
-    stream::Id,
+    stream::{Id, Key},
 };
-use std::ops::ControlFlow;
+use sark_http::owner;
+use std::{fmt, ops::ControlFlow};
 
 #[derive(Debug)]
 pub enum Error {
@@ -88,3 +90,35 @@ pub const GOAWAY: [u8; 4096] = {
     record[24] = 255;
     record
 };
+
+pub struct Release<'a> {
+    pub pool: &'a Pool,
+    pub stream: Id,
+    pub charge: hold::Charge,
+    pub count: usize,
+}
+
+impl life::Observer<(), Key> for Release<'_> {
+    fn observe(&mut self, event: life::Event<(), Key>) {
+        if let life::Event::ResponseOwnership(effect) = event {
+            assert!(
+                effect.change()
+                    == owner::Change::StagingReleased(
+                        owner::cause::Staging::Closed,
+                    )
+            );
+            assert_eq!(self.pool.available(), 1, "owner released before notification");
+            assert_eq!(effect.key().stream().id(), self.stream);
+            assert_eq!(effect.charge(), self.charge);
+            self.count += 1;
+        }
+    }
+
+    fn diagnostic<E: fmt::Debug>(&mut self, _: &E) {
+        self.count += 1;
+    }
+
+    fn audit(&mut self, _: (), _: audit::Snapshot) {
+        self.count += 1;
+    }
+}

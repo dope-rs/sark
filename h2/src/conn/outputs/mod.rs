@@ -1,11 +1,11 @@
 use dynamic::{hash, mode, plan};
 use o3::{
-    buffer::{bytes::window::reserve, pool, write::consume},
+    buffer::{bytes::window::reserve, pool, storage::inline, write::consume},
     depot::{capacity::Count, queue::group::capacity},
 };
 use sark_http::payload::compress::dynamic;
 
-use crate::conn::{self, build, config};
+use crate::conn::{self, build};
 
 pub(crate) mod headers;
 pub(crate) mod limits;
@@ -198,7 +198,7 @@ impl<'d> Outbound<'d> {
 
     fn initialize<R: crate::Role>(
         &mut self,
-        settings: config::Wire,
+        settings: inline::Bytes<42>,
         target: flow::Target,
     ) -> Result<(), consume::Error> {
         use layout::Header;

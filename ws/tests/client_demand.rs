@@ -1,3 +1,6 @@
+use dope::core::platform::thread;
+use dope::runtime::process;
+use dope_test::fibers;
 pub mod common;
 
 use std::{
@@ -11,7 +14,7 @@ use common::{
     client::topology,
     peer::Peer as _,
 };
-use dope::core::executor::task::poll_fn;
+use dope::core::executor::task::PollFn;
 use dope_test::{
     fibers::Wait,
     harness::{observe::Trace, signals::Gate},
@@ -48,7 +51,7 @@ fn selected_stops_redial() {
         );
     };
 
-    dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+    thread::raw::scope(peer, process::STACK, |join| {
         let result = (|| {
             let events = Trace::new();
             let closed = Gate::new();
@@ -66,16 +69,16 @@ fn selected_stops_redial() {
                     |app| {
                         let handle = app.root_client();
                         let mut send = handle.try_driver().expect("exclusive sender");
-                        dope_test::fibers::TEST
-                            .try_run(app, poll_fn(|cx| send.poll_active(cx.completion())))
+                        fibers::TEST
+                            .try_run(app, PollFn::new(|cx| send.poll_active(cx.completion())))
                             .expect("opening driver")
                             .expect("selected connection");
                         let mut sent = 0;
                         let mut parked = false;
-                        dope_test::fibers::TEST
+                        fibers::TEST
                             .try_run(
                                 app,
-                                poll_fn(|cx| {
+                                PollFn::new(|cx| {
                                     while sent < 3 {
                                         let wake = cx.completion();
                                         let data = if sent == 2 { "selected" } else { "filler" };
@@ -99,7 +102,7 @@ fn selected_stops_redial() {
                             .expect("capacity wake");
                         assert!(parked);
                         assert_eq!(
-                            dope_test::fibers::TEST
+                            fibers::TEST
                                 .try_wait(app, &closed, 1)
                                 .expect("second retirement"),
                             Wait::Reached
@@ -108,13 +111,16 @@ fn selected_stops_redial() {
                             .expect("send driver")
                             .expect("selected send");
                         assert_eq!(
-                            dope_test::fibers::TEST
+                            fibers::TEST
                                 .try_wait(app, &closed, 2)
                                 .expect("peer completed send"),
                             Wait::Reached
                         );
                     },
                     &mut (),
+                    |native| native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
                 )
                 .expect("client setup");
         })();

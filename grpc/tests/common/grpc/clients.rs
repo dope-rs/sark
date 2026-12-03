@@ -1,32 +1,35 @@
 use std::{net, num::NonZero, pin, time};
 
-use dope::core::driver;
-use dope::core::driver::life::domain::Generation;
+use dope::core::driver::life::creation::Cause;
 use dope::core::driver::route::KeyTag;
+use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::driver::settings::{Resource as _, errors};
-use dope::core::executor::session;
+use dope::core::driver::settings::{Config, Receive, Resource as _, errors};
+use dope::core::executor::{
+    Build as _,
+    session::{self, Session},
+};
 use dope::core::io::{self, socket};
 use dope::core::topology::lending;
 use dope::manifold::app::{creation, env, receive};
 use dope::manifold::client::session::codec::staging;
 use dope::manifold::network::client::Pool;
 use dope::manifold::network::client::topology::plan;
+use dope::manifold::network::listener::topology::Layout;
+use dope::manifold::network::wire::open;
 use dope::manifold::network::{listener, wire};
+use dope::manifold::service::bindings::failures;
 use dope::manifold::service::sync;
 use dope::manifold::{service, timing};
 use dope::net::tcp;
 use dope::runtime::random::HashState;
 use dope_fiber::net::{read, server};
 use dope_test::harness::GUARD;
-use sark_grpc::{
-    client::{
-        config::Limits,
-        manifold::{Driver, channel, settings},
-    },
-    protocol::section,
+use sark_grpc::client::{
+    config::Limits,
+    manifold::{Driver, channel, settings},
 };
-use sark_h2::{client, conn::config};
+use sark_h2::conn::config;
 
 const MAX_CONNECTIONS: usize = u32::MAX as usize;
 type Network = env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>;
@@ -42,25 +45,16 @@ type Owner<'life, 'd> = Pool<
     net::SocketAddr,
     Network,
 >;
-type Peer<'watch, 'port, 'w, 'd> = server::Listener<
-    'watch,
-    'port,
-    'w,
-    'd,
-    KeyTag<1>,
-    tcp::Tcp,
-    wire::Identity,
-    for<'a> fn(wire::open::Error<'a, wire::Identity>),
->;
+type Peer<'watch, 'port, 'w, 'd, F> =
+    server::Listener<'watch, 'port, 'w, 'd, KeyTag<1>, tcp::Tcp, wire::Identity, F>;
 
-pub struct Shutdown;
+pub struct Shutdown(pub Option<io::Reclaimed>);
 
 impl io::Report for Shutdown {
     fn report(&mut self, event: io::Reclaimed) {
-        assert!(
-            matches!(event, io::Reclaimed::Shutdown),
-            "unexpected client retirement: {event:?}"
-        );
+        if !matches!(event, io::Reclaimed::Shutdown) && self.0.is_none() {
+            self.0 = Some(event);
+        }
     }
 }
 
@@ -84,11 +78,13 @@ impl<'d, A: lending::Root<'d>, B> lending::Root<'d> for Root<A, B> {
 }
 
 #[derive(Debug)]
-pub enum Failure {
+pub enum Failure<T = ()> {
     Carrier(config::Error),
     Settings(settings::Error),
     Claim(errors::Claim),
     Receive(read::Capacity),
+    Build(creation::Error),
+    Session(session::Error<T>),
 }
 
 pub struct Plan {
@@ -108,7 +104,11 @@ impl Plan {
         capacity: usize,
         waiters: usize,
     ) -> Result<Self, Failure> {
-        let carrier = client::Plan::<section::Plan>::new(capacity).map_err(Failure::Carrier)?;
+        let carrier = config::Validated::new(config::Config {
+            stream_capacity: capacity,
+            ..Default::default()
+        })
+        .map_err(Failure::Carrier)?;
         let storage =
             settings::Settings::try_new(carrier, limits, waiters).map_err(Failure::Settings)?;
         let peers = service::Snapshot::from_one(
@@ -135,7 +135,10 @@ impl Plan {
             channel::Handle<'client, 'life, 'd, Provider<'life, 'd>>,
         ) -> R,
         policy: &mut Report,
-    ) -> Result<R, Failure> {
+        finish: impl for<'e> FnOnce(
+            Result<Result<session::Result<R>, creation::Error>, Cause<'e, &'e settings::Error>>,
+        ) -> Result<session::Result<R>, creation::Error>,
+    ) -> Result<R, Failure<R>> {
         let Self {
             storage,
             setup,
@@ -144,62 +147,54 @@ impl Plan {
         let layout = Needs::from_tree(&setup)
             .and_then(|needs| needs.resolve::<timing::Balanced>())
             .map_err(Failure::Claim)?;
-        let generation = Generation::new(match driver::life::creation::try_driver(layout) {
-            Ok(driver) => driver,
-            Err(cause) => Err(cause.kind()).expect("gRPC driver"),
-        });
-        let outcome = generation.try_run(
+        let result = ().run(
+            layout,
             storage,
             (setup, peers, run),
+            policy,
             |(setup, peers, run), storage, core| {
                 let port = storage.pinned().get_ref();
                 let root = port.try_bind::<Network, _, _>(
                     setup,
                     peers,
                     wire::Identity,
-                    service::bindings::failures::Root,
+                    failures::Root,
                     &mut core.driver(),
                 )?;
-                Ok::<_, creation::Error>(core.with_quiesce(root, GUARD, |app| {
-                    let handle = app.provide(std::pin::Pin::new(&port));
+                Ok::<_, creation::Error>(Session::run_for(core, root, GUARD, |app| {
+                    let handle = app.provide(pin::Pin::new(&port));
                     run(app, handle)
                 }))
             },
-            policy,
+            finish,
         );
-        let result = outcome
-            .as_ref()
-            .map_err(|cause| cause.cause().map_storage(|rejected| &rejected.cause))
-            .expect("gRPC storage and native retirement");
-        let result = result.as_ref().expect("gRPC construction");
-        result
-            .as_ref()
-            .map_err(|cause| cause.cause())
-            .expect("gRPC session");
-        Ok(outcome
-            .ok()
-            .and_then(Result::ok)
-            .and_then(Result::ok)
-            .expect("checked native completion"))
+        result.map_err(Failure::Build)?.map_err(Failure::Session)
     }
 
-    pub fn enter_peer<R, Report: io::Report>(
+    pub fn enter_peer<R, Report: io::Report, F>(
         self,
         bound: socket::Listener,
+        failed: F,
         run: impl for<'app, 'client, 'env, 'life, 'd, 'watch, 'port, 'w, 'handle> FnOnce(
             &mut session::App<
                 'app,
                 'env,
                 'd,
-                Root<Owner<'life, 'd>, Peer<'watch, 'port, 'w, 'd>>,
+                Root<Owner<'life, 'd>, Peer<'watch, 'port, 'w, 'd, F>>,
                 Report,
             >,
             channel::Handle<'client, 'life, 'd, Provider<'life, 'd>>,
             server::Handle<'handle, 'w, 'd, wire::Identity, KeyTag<1>>,
         ) -> R,
         policy: &mut Report,
-    ) -> Result<R, Failure> {
-        let capacity = driver::route::table::conn::Capacity::fixed::<1>();
+        finish: impl for<'e> FnOnce(
+            Result<Result<session::Result<R>, creation::Error>, Cause<'e, &'e settings::Error>>,
+        ) -> Result<session::Result<R>, creation::Error>,
+    ) -> Result<R, Failure<R>>
+    where
+        F: for<'a> FnMut(open::Error<'a, wire::Identity>),
+    {
+        let capacity = Capacity::fixed::<1>();
         let peer = server::Plan::<wire::Identity, KeyTag<1>>::new(capacity, wire::Identity)
             .with_receive(read::Config {
                 slots: NonZero::<u32>::MIN.saturating_add(3),
@@ -213,24 +208,22 @@ impl Plan {
             peers,
         } = self;
         let needs = Needs::from_tree(&setup).map_err(Failure::Claim)?;
-        let layout = listener::topology::Layout::<KeyTag<1>, receive::Owned>::new(capacity)
+        let layout = Layout::<KeyTag<1>, receive::Owned>::new(capacity)
             .include_in(needs)
             .and_then(|needs| {
                 needs.apply_to(
-                    driver::settings::Config::for_profile::<timing::Balanced>()
-                        .with_receive(driver::settings::Receive::fixed::<4, { 16 << 10 }>()),
+                    Config::for_profile::<timing::Balanced>()
+                        .with_receive(Receive::fixed::<4, { 16 << 10 }>()),
                 )
             })
             .map_err(Failure::Claim)?;
-        let generation = Generation::new(match driver::life::creation::try_driver(layout) {
-            Ok(driver) => driver,
-            Err(cause) => Err(cause.kind()).expect("gRPC driver"),
-        });
-        let outcome = generation.try_run(
+        let result = ().run(
+            layout,
             storage,
-            (setup, peers, peer, bound, run),
-            |(setup, peers, peer, bound, run), storage, core| {
-                let peer_port = peer
+            (setup, peers, peer, bound, failed, run),
+            policy,
+            |(setup, peers, peer, bound, failed, run), storage, core| {
+                let local = peer
                     .try_build(core.driver().storage())
                     .map_err(creation::Error::Allocation)?;
                 let port = storage.pinned().get_ref();
@@ -238,13 +231,13 @@ impl Plan {
                     setup,
                     peers,
                     wire::Identity,
-                    service::bindings::failures::Root,
+                    failures::Root,
                     &mut core.driver(),
                 )?;
                 let hash = HashState::new(&core.driver(), listener::Domain::for_listener(1));
                 let watch = listener::Watch::new();
                 let native = server::Listener::<KeyTag<1>, tcp::Tcp, wire::Identity, _>::adopt(
-                    &peer_port,
+                    &local,
                     server::Config {
                         direct_flights: Default::default(),
                         bind: bound.local_addr(),
@@ -255,39 +248,27 @@ impl Plan {
                         bound,
                         wire: wire::Identity,
                     },
-                    (|cause| cause.eliminate()) as fn(wire::open::Error<'_, wire::Identity>),
+                    failed,
                     hash,
                     &watch,
                     &mut core.driver(),
                 )?;
                 let peer = native.handle();
-                Ok::<_, creation::Error>(core.with_quiesce(
+                Ok::<_, creation::Error>(Session::run_for(
+                    core,
                     Root {
                         grpc: root,
                         peer: native,
                     },
                     GUARD,
                     |app| {
-                        let client = app.provide(std::pin::Pin::new(&port));
+                        let client = app.provide(pin::Pin::new(&port));
                         run(app, client, peer)
                     },
                 ))
             },
-            policy,
+            finish,
         );
-        let result = outcome
-            .as_ref()
-            .map_err(|cause| cause.cause().map_storage(|rejected| &rejected.cause))
-            .expect("gRPC storage and native retirement");
-        let result = result.as_ref().expect("gRPC construction");
-        result
-            .as_ref()
-            .map_err(|cause| cause.cause())
-            .expect("gRPC session");
-        Ok(outcome
-            .ok()
-            .and_then(Result::ok)
-            .and_then(Result::ok)
-            .expect("checked native completion"))
+        result.map_err(Failure::Build)?.map_err(Failure::Session)
     }
 }

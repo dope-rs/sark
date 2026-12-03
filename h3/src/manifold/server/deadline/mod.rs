@@ -8,17 +8,26 @@ use o3::depot::{
 };
 use sark_core::deadline::{self, config, timeline};
 
-use crate::{
-    frame,
-    manifold::{
-        self,
-        requests::{
-            self,
-            book::timers::{Due, Error},
-            entries,
-        },
-    },
-};
+use crate::{frame, manifold, manifold::requests};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Schedule(deadline::Error<key::Handle<runtime::Domain<requests::Tag>>>),
+}
+
+impl Error {
+    pub(in crate::manifold) const fn code(self) -> frame::ErrorCode {
+        match self {
+            Self::Schedule(_) => frame::ErrorCode::Internal,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Due {
+    pub(in crate::manifold) key: key::Handle<runtime::Domain<requests::Tag>>,
+    pub(in crate::manifold) phase: deadline::Phase,
+}
 
 pub(super) enum Expire {
     Target(manifold::Error),
@@ -28,17 +37,11 @@ pub(super) enum Expire {
     Schedule(Error),
 }
 
-pub(in crate::manifold) const fn code(error: Error) -> frame::ErrorCode {
-    match error {
-        Error::Schedule(_) => frame::ErrorCode::Internal,
-    }
-}
-
 /// Connection-local request deadline state for the finite policy.
 pub struct Controller<'d> {
     config: config::Config,
     book: deadline::Agenda<
-        key::Handle<runtime::Domain<entries::Tag>>,
+        key::Handle<runtime::Domain<requests::Tag>>,
         clock::Deadline<'d>,
         Infallible,
     >,
@@ -122,9 +125,10 @@ impl<'d> state::State<'d> for Controller<'d> {
             deadline::Poll::Expired(expired) => expired,
         };
         match expired.scheduled.action {
-            deadline::Action::Expire(phase) => {
-                deadline::Poll::Expired(Due::new(expired.key, phase))
-            }
+            deadline::Action::Expire(phase) => deadline::Poll::Expired(Due {
+                key: expired.key,
+                phase,
+            }),
             deadline::Action::Wake(never) => match never {},
         }
     }

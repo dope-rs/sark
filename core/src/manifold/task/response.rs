@@ -1,6 +1,5 @@
 use crate::life;
 use o3::mem::slot;
-use sark_http::payload::response::dispatch::Never;
 
 /// The actual destination of a fixed or streaming response.
 pub trait StreamSlot<S> {
@@ -9,14 +8,11 @@ pub trait StreamSlot<S> {
     fn insert(self, source: Option<S>) -> Self::Owner;
 }
 
-impl StreamSlot<Never> for () {
+impl<S> StreamSlot<S> for () {
     type Owner = ();
 
-    fn insert(self, source: Option<Never>) {
-        match source {
-            None => {}
-            Some(never) => match never {},
-        }
+    fn insert(self, source: Option<S>) {
+        drop(source);
     }
 }
 

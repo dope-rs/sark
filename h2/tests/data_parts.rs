@@ -23,7 +23,7 @@ fn emits_one_frame() {
         flags: Flags(Flags::END_HEADERS),
         stream_id: stream,
     };
-    assert_eq!(conn.output().first(), empty.wire_bytes());
+    assert_eq!(conn.output().0, empty.wire_bytes());
     conn.transfer().drain(usize::MAX);
 
     let written = conn
@@ -31,7 +31,7 @@ fn emits_one_frame() {
         .try_parts(stream, b"header", b"payload", Boundary::End);
     assert!(matches!(written, Ok(ControlFlow::Continue(13))));
 
-    let out = conn.output().first();
+    let out = conn.output().0;
     let header = Header::parse(out).expect("encoded frame header");
     assert!((header.kind) == (Type::Data));
     assert_eq!(header.length.into_u32(), 13);
@@ -40,7 +40,7 @@ fn emits_one_frame() {
 
     let tail = out[5..].to_vec();
     conn.transfer().drain(5);
-    assert_eq!(conn.output().first(), tail);
+    assert_eq!(conn.output().0, tail);
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn keeps_admitted_prefix() {
         for _ in 0..4 {
             conn.control().ping([0; 8]).expect("reserve output");
         }
-        let credit = conn.status().send_window().value();
+        let credit = conn.status().flow().send_window().value();
         let outcome = conn
             .streams()
             .try_parts(stream, first, second, Boundary::End)
@@ -90,11 +90,15 @@ fn keeps_admitted_prefix() {
         assert_eq!(header.flags.contains(Flags::END_STREAM), end);
         assert_eq!(&wire[HEADER_LEN..written], expected);
         assert_eq!(
-            conn.status().send_window().value(),
+            conn.status().flow().send_window().value(),
             credit - expected.len() as i32
         );
         assert_eq!(
-            conn.status().send_for(stream).map(|window| window.value()),
+            conn.status()
+                .streams()
+                .get(stream)
+                .map(|(_, value)| value.send_window())
+                .map(|window| window.value()),
             Some(credit - expected.len() as i32)
         );
     }

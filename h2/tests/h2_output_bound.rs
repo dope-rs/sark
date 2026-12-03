@@ -1,5 +1,5 @@
 use o3::buffer::resident::bound;
-use sark_h2::server::service::Route;
+use sark_h2::server::service;
 
 use std::{cell::Cell, convert::Infallible, io::Read, time::Duration};
 
@@ -13,9 +13,9 @@ use sark_h2::{
 pub mod common;
 
 use common::{
-    body::{self, Configure, Peer, headers},
+    body::{self, Configure, Peer},
     bounded::{BODY_LEN, Oversized},
-    session::{Connect, try_serve},
+    session::{Connect, Serve},
 };
 
 #[test]
@@ -25,14 +25,16 @@ fn rejects_oversized_owner() {
     pair.run(
         move |context, listener| {
             let calls = Cell::new(0);
-            let reports = try_serve(
-                Route::<_, bound::AtMost<0>>::new(Oversized::<0>(&calls)),
-                body::LIMITS.try_plan(bind).expect("H2 server plan"),
-                context,
-                listener,
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("H2 server resources");
+            let reports = body::LIMITS
+                .try_plan(bind)
+                .expect("H2 server plan")
+                .try_serve(
+                    service::Route::<_, bound::AtMost<0>>::new(Oversized::<0>(&calls)),
+                    context,
+                    listener,
+                    |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+                )
+                .expect("H2 server resources");
             assert!(
                 reports.events().expect("H2 retirement").is_empty(),
                 "{reports:?}"
@@ -46,12 +48,7 @@ fn rejects_oversized_owner() {
                 .expect("H2 peer connection");
             let mut client = Connection::<ClientRole>::try_new().expect("H2 client");
             client
-                .streams()
-                .headers()
-                .request(
-                    headers(b"/bound", b"0").expect("request fields"),
-                    Boundary::End,
-                )
+                .try_request(b"/bound", b"0", Boundary::End)
                 .expect("request oversized response");
             client.try_flush(&mut socket).expect("H2 peer flush");
             let mut response = Vec::new();
@@ -77,14 +74,18 @@ fn accepts_bounded_owner() {
     pair.run(
         move |context, listener| {
             let calls = Cell::new(0);
-            let reports = try_serve(
-                Route::<_, bound::AtMost<BODY_LEN>>::new(Oversized::<BODY_LEN>(&calls)),
-                body::LIMITS.try_plan(bind).expect("H2 server plan"),
-                context,
-                listener,
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("H2 server resources");
+            let reports = body::LIMITS
+                .try_plan(bind)
+                .expect("H2 server plan")
+                .try_serve(
+                    service::Route::<_, bound::AtMost<BODY_LEN>>::new(Oversized::<BODY_LEN>(
+                        &calls,
+                    )),
+                    context,
+                    listener,
+                    |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+                )
+                .expect("H2 server resources");
             assert!(
                 reports.events().expect("H2 retirement").is_empty(),
                 "{reports:?}"
@@ -98,12 +99,7 @@ fn accepts_bounded_owner() {
                 .expect("H2 peer connection");
             let mut client = Connection::<ClientRole>::try_new().expect("H2 client");
             let stream = client
-                .streams()
-                .headers()
-                .request(
-                    headers(b"/bound", b"0").expect("request fields"),
-                    Boundary::End,
-                )
+                .try_request(b"/bound", b"0", Boundary::End)
                 .expect("request bounded response");
             client.try_flush(&mut socket).expect("H2 peer flush");
             assert_eq!(
@@ -144,11 +140,11 @@ fn flushes_wrapped_output() {
         }
         client.control().ping([byte; 8]).expect("queued output");
     }
-    let (first, second) = client.output().slices();
+    let (first, second) = client.output();
     assert!(!first.is_empty() && !second.is_empty());
     let expected = [first, second].concat();
     client.try_flush(&mut socket).expect("flush both slices");
-    assert!(client.output().is_empty());
+    assert!(client.queued() == 0);
     let mut received = vec![0; expected.len()];
     receiver.read_exact(&mut received).expect("complete output");
     assert_eq!(received, expected);

@@ -25,10 +25,10 @@ fn validates_dropped_value() {
         (Mode::Shortest, 0, true),
         (Mode::Plain, 4096, false),
     ] {
-        let mut conn = Connection::<ServerRole, Stable>::from_plan(
-            Validated::new(Config::default()).expect("configuration"),
-        )
-        .expect("connection");
+        let mut conn: Connection<ServerRole, Stable> = Validated::new(Config::default())
+            .expect("configuration")
+            .open()
+            .expect("connection");
         Session::new(&mut conn).try_prime().expect("preface");
         let mut encoder = Encoder::try_new(capacity).expect("encoder");
         encoder.set_mode(mode);
@@ -46,7 +46,7 @@ fn validates_dropped_value() {
                     .ingest(&wire)
                     .expect("discard malformed request");
             }
-            assert!(!conn.status().has_stream(id));
+            assert!(!conn.status().streams().get(id).is_some());
             assert!(conn.ingress().poll_event().is_none());
         }
     }
@@ -70,7 +70,7 @@ fn validates_indexed_value() {
                 .ingest(&wire)
                 .expect("reject malformed retained value");
         }
-        assert!(!conn.status().has_stream(id));
+        assert!(!conn.status().streams().get(id).is_some());
         assert!(conn.ingress().poll_event().is_none());
     }
 }

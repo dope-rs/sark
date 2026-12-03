@@ -1,3 +1,4 @@
+use common::server::Plan;
 use std::{
     cell::{Cell, RefCell},
     convert::Infallible,
@@ -26,7 +27,7 @@ fn rejection_cause_once() {
         move |ctx, bound| -> Result<(), Infallible> {
             let failures = RefCell::new(Vec::new());
             let messages = Cell::new(0);
-            let (config, app, layout) = common::server::try_new(
+            let (plan, app) = Plan::try_new(
                 config,
                 Reader {
                     messages: &messages,
@@ -34,16 +35,15 @@ fn rejection_cause_once() {
                 },
             )
             .expect("listener layout");
-            common::server::run(
-                config,
+            plan.run(
                 app,
                 bound,
-                layout,
                 ctx,
                 |app, wait| {
                     app.drive_until(wait).expect("server drive");
                 },
                 &mut (),
+                |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
             assert_eq!(messages.get(), 0);
             assert!(matches!(
@@ -94,7 +94,7 @@ fn rejection_cause_once() {
 }
 
 #[test]
-fn opening_policy_preserves_borrowed_fields_and_rejects_before_frames() {
+fn opening_policy() {
     Pair::bind()
         .expect("listener")
         .run(
@@ -102,7 +102,7 @@ fn opening_policy_preserves_borrowed_fields_and_rejects_before_frames() {
                 let openings = Cell::new(0);
                 let messages = Cell::new(0);
                 let failures = RefCell::new(Vec::new());
-                let (config, app, layout) = common::server::try_new(
+                let (plan, app) = Plan::try_new(
                     Echo::config(bound.local_addr()),
                     Authorized {
                         openings: &openings,
@@ -111,16 +111,15 @@ fn opening_policy_preserves_borrowed_fields_and_rejects_before_frames() {
                     },
                 )
                 .expect("listener");
-                common::server::run(
-                    config,
+                plan.run(
                     app,
                     bound,
-                    layout,
                     context,
                     |app, wait| {
                         app.drive_until(wait).expect("server drive");
                     },
                     &mut (),
+                    |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
                 );
                 assert_eq!(openings.get(), 3);
                 assert_eq!(messages.get(), 1);

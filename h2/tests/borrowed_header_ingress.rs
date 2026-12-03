@@ -1,7 +1,8 @@
+use sark_core::manifold::stream::Boundary;
 pub mod common;
 
 use common::{
-    capacity::{Upload, try_start},
+    capacity::{POST, Upload},
     headers::Frames,
 };
 use dope_test::alloc::Tracker;
@@ -15,8 +16,12 @@ fn borrows_without_alloc() {
     let (mut client, mut server, _) = Upload::new(Config::default())
         .try_connect()
         .expect("connected pair");
-    let id = try_start(&mut client).expect("request");
-    let wire = client.output().first();
+    let id = client
+        .streams()
+        .headers()
+        .request(POST, Boundary::More)
+        .expect("request");
+    let wire = client.output().0;
     let mut rest = wire;
     let input: &mut &[u8] = &mut rest;
     let (allocs, _) = Tracker::during(|| {
@@ -38,14 +43,19 @@ fn preserves_pressure_input() {
     .try_connect()
     .expect("connected pair");
     for _ in 0..3 {
-        try_start(&mut client).expect("request");
+        client
+            .streams()
+            .headers()
+            .request(POST, Boundary::More)
+            .expect("request");
     }
-    let wire = client.output().first();
+    let wire = client.output().0;
     let mut rest = wire;
     let error = server
         .ingress()
         .borrow(&mut rest)
-        .expect_err("event pressure");
+        .err()
+        .expect("event pressure");
     assert!(matches!(error, Error::EventFull { used: 2, limit: 2 }));
     assert!(!rest.is_empty());
     assert!(rest.len() < wire.len());

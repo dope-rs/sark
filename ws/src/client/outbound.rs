@@ -1,7 +1,7 @@
 use std::{cell, num, task};
 
 use dope::core::driver::route::Identity;
-use dope::core::executor::task::{Context, Fiber, poll_fn};
+use dope::core::executor::task::{Fiber, PollFn, context::Context};
 use dope::manifold::client::{conn, port};
 use dope::manifold::network::connection::egress;
 use dope::manifold::network::connection::egress::metadata::batch;
@@ -163,7 +163,7 @@ impl<'d, ID: Identity> channel::Port<'d, ID> {
     where
         'd: 'b,
     {
-        poll_fn(move |cx: &mut Context<'_, 'd>| {
+        PollFn::new(move |cx: &mut Context<'_, 'd>| {
             task::Poll::Ready(
                 self.try_plan(opcode, data)
                     .and_then(|plan| self.try_commit(cx.region_token(), plan)),
@@ -178,7 +178,7 @@ impl<'d, ID: Identity> channel::Port<'d, ID> {
     where
         'd: 'b,
     {
-        poll_fn(move |cx: &mut Context<'_, 'd>| {
+        PollFn::new(move |cx: &mut Context<'_, 'd>| {
             task::Poll::Ready(
                 Plan::close(close).and_then(|plan| self.try_commit(cx.region_token(), plan)),
             )

@@ -1,7 +1,10 @@
 use std::{num::NonZero, task};
 
 use crate::{Failure, Safety, protocol::response, reply};
-use dope::core::executor::task::{Context, Continue, Fiber, PollCall};
+use dope::core::executor::task::{
+    Fiber,
+    context::{Context, Continue, PollCall},
+};
 use o3::buffer::{resident, segments, storage};
 use o3::mem;
 

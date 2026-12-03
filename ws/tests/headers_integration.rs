@@ -1,3 +1,7 @@
+use dope::core::platform::thread;
+use dope::runtime::process;
+use dope_test::reclaim;
+use common::client::Goal;
 use std::{io::Read, net::TcpListener, str};
 
 use common::{app, client::Probe, upgrade::OWNED_HEADERS};
@@ -77,11 +81,11 @@ fn config_rejects_injection() {
 
 #[test]
 fn owned_headers_are_unique() {
-    let mut retired = dope_test::reclaim::Events(Vec::new());
+    let mut retired = reclaim::Events(Vec::new());
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind handshake probe");
         let addr = sock.local_addr().expect("handshake probe address");
-        let ((), req) = dope::core::platform::thread::raw::scope(
+        let ((), req) = thread::raw::scope(
             move || {
                 let (mut stream, _) = sock.accept().expect("accept handshake probe");
                 let req = app::Upgrade::new(&stream).try_head().expect("request head");
@@ -91,7 +95,7 @@ fn owned_headers_are_unique() {
                 while stream.read(&mut [0; 64]).expect("client close") != 0 {}
                 req
             },
-            dope::runtime::process::STACK,
+            process::STACK,
             |join| {
                 let result = (|| {
                     let config = {
@@ -110,11 +114,13 @@ fn owned_headers_are_unique() {
                     let probe = Probe::new(addr, config)
                         .with_headers(vec![("X-Dynamic".into(), "handler".into())]);
                     let probe = probe.expect("headers");
-                    drop(
-                        probe
-                            .omit(vec!["x-removed".into()])
-                            .run(common::client::Goal::Open, &mut retired),
-                    );
+                    drop(probe.omit(vec!["x-removed".into()]).run(
+                        Goal::Open,
+                        &mut retired,
+                        |native| native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
+                    ));
                 })();
                 (result, join.finish())
             },

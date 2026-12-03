@@ -16,8 +16,8 @@ use cartel_pg::{
     Config,
     port::{Port, config, ready},
 };
-use dope::core::BranchError;
 use dope::core::driver::route::table::conn;
+use dope::core::{BranchError, executor};
 use dope::manifold::{service, service::health};
 use dope::runtime::process;
 use sark_fiber::Throughput;
@@ -40,9 +40,10 @@ const PG_NOTIFICATIONS: usize = 1024;
 const PG_NOTIFICATION_BUFFER_CAPACITY: usize = 4 * 1024 * 1024;
 const PG_RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 
-#[cartel_pg::database]
-mod database {
-    pub(super) struct User {
+cartel_pg::pg_database! {
+    #[catalog]
+    struct Schema;
+    struct User {
         pub id: i64,
         pub name: String,
     }
@@ -63,8 +64,6 @@ mod database {
         }
     }
 }
-
-use database::{Schema, User, UserView};
 
 type Setup = BranchError<BranchError<cartel_pg::ConfigError, health::Error>, worker::Error>;
 
@@ -93,7 +92,7 @@ struct Server {
 fn serve(
     (input, limits): (Server, config::Configuration<impl ready::Policy>),
     context: process::Context<'_>,
-) -> Result<dope::core::executor::Requested<process::Shutdown<'_>>, Setup> {
+) -> Result<executor::Requested<process::Shutdown<'_>>, Setup> {
     let Server {
         user,
         secret,
@@ -111,12 +110,13 @@ fn serve(
     let assembly = port
         .try_tcp(snapshot, PG_RECONNECT_BACKOFF, Duration::from_secs(30))
         .map_err(|error| BranchError::First(BranchError::Second(error)))?;
-    let (result, output) = sark::serve! {
+    let mut output = worker::Output::default();
+    let result = sark::serve! {
         plan: server.plan::<KeyTag<DATE_UPDATER_ID>>(),
         context,
         provider: assembly,
         config: sark_fiber::Config::new(MAX_CONNECTIONS),
-        report: worker::Output::default(),
+        report: &mut output,
         routes: {
             GET "/users/:id" => request(path)
             async(capacity = MAX_CONNECTIONS, body = discarded)
@@ -166,7 +166,7 @@ fn serve(
 
 fn prepare(
     input: input::Postgres,
-) -> Result<(process::Process, Server), Error<config::Error, Setup>> {
+) -> Result<(process::Runtime, Server), Error<config::Error, Setup>> {
     let input::Postgres {
         bind,
         addr,
@@ -185,7 +185,7 @@ fn prepare(
     ))
     .map_err(Error::Output)?;
     let cpus = Cpu::current().map_err(Error::Affinity)?;
-    let layout = process::Process::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
+    let layout = process::Runtime::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
     Ok((
         layout,
         Server {

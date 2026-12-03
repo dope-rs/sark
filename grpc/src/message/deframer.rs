@@ -2,8 +2,7 @@ use o3::buffer::storage::Shared;
 use std::mem;
 
 use o3::buffer::{
-    resident,
-    segments,
+    resident, segments,
     storage::{NonEmpty, inline},
 };
 use sark_h2::conn::event;
@@ -89,7 +88,7 @@ impl<'d> Deframer<'d> {
 
     pub(crate) fn next(
         &mut self,
-        input: &mut event::DataPayload<'d>,
+        input: &mut event::raw::DataPayload<'d>,
         pool: &segments::raw::Header<NonEmpty<Shared<resident::State<'d>>>>,
     ) -> Result<Option<Frame<'d, Wire>>, Error> {
         loop {
@@ -117,15 +116,13 @@ impl<'d> Deframer<'d> {
                     };
                 }
                 State::Body { len, frame } => {
-                    let remaining = *len as usize - frame.len();
-                    let amount = if remaining == 0 {
+                    let left = *len as usize - frame.len();
+                    let amount = if left == 0 {
                         0
                     } else {
-                        frame
-                            .append(input, pool, remaining)
-                            .map_err(Error::Transfer)?
+                        frame.append(input, pool, left).map_err(Error::Transfer)?
                     };
-                    if amount != remaining {
+                    if amount != left {
                         return Ok(None);
                     }
                     let state = frame.state;

@@ -1,7 +1,7 @@
 use common::{
     hpack::Fields,
     protocol::{
-        self, Session,
+        Session,
         rules::Settings,
         session::{Frame, Wire},
     },
@@ -17,7 +17,7 @@ use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn accepts_status() {
-    let mut conn = protocol::try_connection::<ClientRole>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole>::try_connect().expect("protocol fixture");
     let id = Session::new(&mut conn)
         .try_open()
         .expect("protocol fixture");
@@ -33,7 +33,7 @@ fn accepts_status() {
     let ev = conn.ingress().poll_event().expect("Headers event");
     assert!(matches!(ev, Event::Head { .. }));
     assert!(
-        Wire::new(conn.output().first())
+        Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol wire fixture")
             .is_none()
@@ -63,12 +63,12 @@ fn rejects_header_limit() {
             stream_id, error: ErrorCode::ProtocolError, ..
         }) if stream_id == id
     ));
-    let rst = Wire::new(conn.output().first())
+    let rst = Wire::new(conn.output().0)
         .try_reset()
         .expect("protocol wire fixture")
         .expect("RST_STREAM emitted");
     assert!((rst) == (id, ErrorCode::ProtocolError));
-    assert!(!conn.status().has_stream(id));
+    assert!(!conn.status().streams().get(id).is_some());
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn rejects_missing_status() {
         ]
         .as_slice(),
     ] {
-        let mut conn = protocol::try_connection::<ClientRole>().expect("protocol fixture");
+        let mut conn = Session::<ClientRole>::try_connect().expect("protocol fixture");
         let id = Session::new(&mut conn)
             .try_open()
             .expect("protocol fixture");
@@ -98,7 +98,7 @@ fn rejects_missing_status() {
                 stream_id, error: ErrorCode::ProtocolError, ..
             }) if stream_id == id
         ));
-        let rst = Wire::new(conn.output().first())
+        let rst = Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol wire fixture")
             .expect("RST_STREAM emitted");

@@ -46,34 +46,6 @@ impl<D> Default for Enabled<D> {
     }
 }
 
-impl<D> Enabled<D> {
-    pub fn raw(&self) -> Result<&D, Mode<Infallible>> {
-        match &self.0 {
-            Some((Phase::Raw, _, duplex)) => Ok(duplex),
-            Some((Phase::Switching, kind, _)) => Err(Mode::Switching(*kind)),
-            None => Err(Mode::Http),
-        }
-    }
-
-    pub fn raw_mut(&mut self) -> Result<&mut D, Mode<Infallible>> {
-        match &mut self.0 {
-            Some((Phase::Raw, _, duplex)) => Ok(duplex),
-            Some((Phase::Switching, kind, _)) => Err(Mode::Switching(*kind)),
-            None => Err(Mode::Http),
-        }
-    }
-
-    /// Accesses staged raw state only for exact ingress attachment.
-    #[doc(hidden)]
-    pub fn staged_mut(&mut self) -> Result<&mut D, Mode<Kind, Infallible>> {
-        match &mut self.0 {
-            Some((Phase::Switching, _, duplex)) => Ok(duplex),
-            Some((Phase::Raw, kind, _)) => Err(Mode::Raw(*kind)),
-            None => Err(Mode::Http),
-        }
-    }
-}
-
 impl<D> Transition<D> {
     pub const fn new(kind: Kind, duplex: D) -> Self {
         Self { kind, duplex }

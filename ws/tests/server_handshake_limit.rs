@@ -1,3 +1,4 @@
+use common::server::Plan;
 use std::{
     cell::Cell,
     convert::Infallible,
@@ -38,7 +39,7 @@ use common::{
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn opening_deadline_is_absolute_and_ends_after_admission() {
+fn absolute_open_deadline() {
     Pair::bind()
         .expect("listener")
         .run(
@@ -57,14 +58,14 @@ fn opening_deadline_is_absolute_and_ends_after_admission() {
                 };
                 let app = eof::Observed {
                     inner: App::new(sink, "/".into(), 16 * 1024 * 1024, 16 * 1024 * 1024),
-                    timing: Some(handler::Timing::timeout(Duration::from_millis(250))),
+                    timing: Some(handler::Timing::Timeout(Duration::from_millis(250))),
                     ended: None,
                     received: None,
                 };
                 let opening = handler::Application::<KeyTag<0>>::timing(&app.inner);
                 assert!(
-                    opening > handler::Timing::timeout(Duration::ZERO)
-                        && opening < handler::Timing::timeout(Throughput::IDLE_WINDOW.get()),
+                    opening > handler::Timing::Timeout(Duration::ZERO)
+                        && opening < handler::Timing::Timeout(Throughput::IDLE_WINDOW.get()),
                     "opening timeout must precede established idle timeout"
                 );
                 let config = eof::config(
@@ -73,17 +74,16 @@ fn opening_deadline_is_absolute_and_ends_after_admission() {
                     option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
                 )
                 .expect("listener configuration");
-                let layout = common::server::layout(&config).expect("listener layout");
-                common::server::run(
-                    config,
+                let plan = Plan::try_from(config).expect("listener layout");
+                plan.run(
                     app,
                     bound,
-                    layout,
                     context,
                     |app, wait| {
                         app.drive_until(wait).expect("server drive");
                     },
                     &mut (),
+                    |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
                 );
                 assert_eq!(failures.get(), 3);
                 assert_eq!(calls.get(), 1);
@@ -155,14 +155,14 @@ fn opening_deadline_is_absolute_and_ends_after_admission() {
 }
 
 #[test]
-fn opening_bound_precedes_retention() {
+fn bounds_open_retention() {
     const LIMIT: usize = 16 * 1024;
     for (length, split) in [(LIMIT, 1), (LIMIT, 2), (LIMIT, 3), (LIMIT + 1, 1)] {
         Deadline::with(Duration::from_secs(30), |_| {
             let accepted = length == LIMIT;
             let start = b"start".try_masked(0x2, true).expect("held request");
-            let prefix_end = OPENING.len() + start.len() + length - split;
-            let prefix_seen = LocalGate::new();
+            let end = OPENING.len() + start.len() + length - split;
+            let seen = LocalGate::new();
             let settled = LocalGate::new();
             let bound = Listener::bind(([127, 0, 0, 1], 0).into()).expect("listener");
             let bind = bound.local_addr();
@@ -190,13 +190,13 @@ fn opening_bound_precedes_retention() {
                     );
                 },
             };
-            let observed = |length, allocations| {
+            let observed = |length, allocs| {
                 received.set(received.get() + length);
-                if received.get() == prefix_end {
-                    prefix_seen.handle().hit();
+                if received.get() == end {
+                    seen.handle().hit();
                 }
                 if rejected.get() {
-                    assert_eq!(allocations, (0, 0), "reject before retaining input");
+                    assert_eq!(allocs, (0, 0), "reject before retaining input");
                 }
             };
             let app = eof::Observed {
@@ -211,12 +211,10 @@ fn opening_bound_precedes_retention() {
                 option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
             )
             .expect("listener configuration");
-            let layout = common::server::layout(&config).expect("listener layout");
-            common::server::run(
-                config,
+            let plan = Plan::try_from(config).expect("listener layout");
+            plan.run(
                 app,
                 bound,
-                layout,
                 (),
                 |app, _wait| {
                     let mut held = TcpStream::try_socket(bind).expect("held peer");
@@ -250,7 +248,7 @@ fn opening_bound_precedes_retention() {
                         .expect("incomplete opening prefix");
                     assert_eq!(
                         fibers::TEST
-                            .try_wait(app, &prefix_seen.handle(), 1)
+                            .try_wait(app, &seen.handle(), 1)
                             .expect("prefix consumed before delimiter suffix"),
                         fibers::Wait::Reached
                     );
@@ -302,6 +300,7 @@ fn opening_bound_precedes_retention() {
                     }
                 },
                 &mut (),
+                |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
             assert_eq!(calls.get(), 1 + usize::from(accepted));
             assert_eq!(rejected.get(), !accepted);

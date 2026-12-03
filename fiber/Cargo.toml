@@ -8,6 +8,22 @@ authors.workspace = true
 repository.workspace = true
 readme.workspace = true
 license.workspace = true
+autoexamples = false
+
+[[example]]
+name = "download"
+
+[[example]]
+name = "leaderboard"
+
+[[example]]
+name = "pg"
+
+[[example]]
+name = "redis"
+
+[[example]]
+name = "smoke"
 
 [dependencies]
 sark-core.workspace = true

@@ -22,9 +22,9 @@ fn accepts_only_zero() {
         let result = conn.ingress().ingest(&settings);
         if value == 0 {
             result.expect("server may disable push");
-            assert!(conn.settings().peer().enable_push == Push::Disabled);
+            assert!(conn.status().peer().enable_push == Push::Disabled);
             assert_eq!(
-                conn.output().first(),
+                conn.output().0,
                 Controls::new(Ack::Complete)
                     .try_settings(&[])
                     .expect("settings ACK fixture")
@@ -41,7 +41,7 @@ fn accepts_only_zero() {
                     value: actual,
                 }) if actual == value
             ));
-            assert!(conn.output().first().is_empty());
+            assert!(conn.output().0.is_empty());
             assert!(conn.ingress().poll_event().is_none());
         }
     }

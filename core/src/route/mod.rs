@@ -1,9 +1,10 @@
-use o3::buffer::storage;
-use sark_http::request::Id;
+use crate::body::{admit, flow};
+use o3::{buffer::storage, mem::slot};
+use sark_http::request::{self, Id, Source};
+use std::convert::Infallible;
 
-use crate::{body, request, request::frame::proof};
+use crate::request::{Projection, Values, frame::proof};
 
-mod empty;
 mod error;
 mod input;
 mod never;
@@ -17,16 +18,16 @@ pub mod field;
 pub mod guard;
 pub mod raw;
 
-use field::query;
+use field::query::{self, Discard};
 
 /// Wire-level request schema shared by every transport and execution mode.
-pub trait Schema: sark_http::request::Fields + Sized {
+pub trait Schema: request::Fields + Sized {
     type Query: query::Fields<Self>;
     type RawParams: RawParams;
-    type Body: for<'d> body::Buffer<'d>;
-    type Head: request::raw::Projection<Self>;
+    type Body: for<'d> flow::raw::Buffer<'d>;
+    type Head: Projection<Self>;
     type Frame: proof::Proof;
-    type View<'req, 'd, O: sark_http::request::Source + 'req, B>
+    type View<'req, 'd, O: Source + 'req, B>
     where
         'd: 'req;
 
@@ -44,8 +45,8 @@ pub trait Project<'d, B, Ranges: Copy + 'd = ()>: Schema {
     type Error<'body>;
     fn reject<'body>(error: <Self as Project<'d, B, Ranges>>::Error<'body>) -> Reject;
 
-    fn try_view<'req, 'body: 'req, O: sark_http::request::Source + 'req>(
-        request: &'req <Self::Head as request::raw::Projection<Self>>::Data<O>,
+    fn try_view<'req, 'body: 'req, O: Source + 'req>(
+        request: &'req <Self::Head as Projection<Self>>::Data<O>,
         body: B,
     ) -> Result<Self::View<'req, 'd, O, B>, <Self as Project<'d, B, Ranges>>::Error<'body>>
     where
@@ -55,9 +56,8 @@ pub trait Project<'d, B, Ranges: Copy + 'd = ()>: Schema {
 
 pub trait Own<'d, I: Copy = (), R: Copy = ()>: Schema {
     type Fields;
-    type Codec: body::Codec<'d>;
+    type Codec: flow::raw::Codec<'d>;
     type Ready;
-    type Input: From<Self::Ready>;
     type Error;
 
     fn empty_task() -> Option<Self::Ready> {
@@ -66,29 +66,16 @@ pub trait Own<'d, I: Copy = (), R: Copy = ()>: Schema {
     fn reject(error: <Self as Own<'d, I, R>>::Error) -> Reject;
 
     fn fields(
-        head: <Self::Head as request::raw::Projection<Self>>::Data<storage::Shared>,
+        head: <Self::Head as Projection<Self>>::Data<storage::Shared>,
         id: Id<'d>,
     ) -> Result<Self::Fields, <Self as Own<'d, I, R>>::Error>;
 
-    fn finish(
+    fn finish<A: Copy>(
         fields: Self::Fields,
-        body: <Self::Codec as body::Codec<'d>>::Output<I, R>,
-        len: usize,
+        body: slot::Occupied<'_, flow::raw::Receiver<'d, Self::Codec, I, R, admit::Finished, A>>,
+        part: <Self::Codec as flow::raw::Codec<'d>>::Part,
         id: Id<'d>,
     ) -> Self::Ready;
-
-    fn buffered(
-        head: <Self::Head as request::raw::Projection<Self>>::Data<storage::Shared>,
-        id: Id<'d>,
-        body: body::Body<
-            'd,
-            <Self::Codec as body::Codec<'d>>::Buffer,
-            I,
-            R,
-            body::admit::Buffered,
-            <<Self::Codec as body::Codec<'d>>::Buffer as body::Buffer<'d>>::Parts,
-        >,
-    ) -> Self::Input;
 }
 
 pub trait RawParams: Copy {
@@ -106,4 +93,63 @@ pub trait Params: RawParams {
 impl RawParams for () {
     type Captures = ();
     const PATH_NAMES: &'static [&'static [u8]] = &[];
+}
+
+impl Schema for () {
+    type Head = Values<()>;
+    type Query = Discard;
+    type RawParams = ();
+    type Body = ();
+    type Frame = proof::Maybe;
+    type View<'req, 'd, O: Source + 'req, B>
+        = ()
+    where
+        'd: 'req;
+}
+
+impl<'d, 'value, V, Ranges: Copy + 'd> Project<'d, &'value mut V, Ranges> for () {
+    type Error<'body> = Infallible;
+
+    fn reject<'body>(error: <Self as Project<'d, &'value mut V, Ranges>>::Error<'body>) -> Reject {
+        match error {}
+    }
+
+    fn try_view<'req, 'body: 'req, O: Source + 'req>(
+        _: &'req (),
+        _: &'value mut V,
+    ) -> Result<
+        Self::View<'req, 'd, O, &'value mut V>,
+        <Self as Project<'d, &'value mut V, Ranges>>::Error<'body>,
+    >
+    where
+        'd: 'body,
+        &'value mut V: 'body,
+    {
+        Ok(())
+    }
+}
+
+impl<'d, I: Copy, R: Copy> Own<'d, I, R> for () {
+    type Fields = ();
+    type Codec = ();
+    type Ready = ();
+    type Error = Infallible;
+
+    fn empty_task() -> Option<Self::Ready> {
+        Some(())
+    }
+    fn reject(error: Infallible) -> Reject {
+        match error {}
+    }
+    fn fields(_: (), _: Id<'d>) -> Result<(), Infallible> {
+        Ok(())
+    }
+    fn finish<A: Copy>(
+        _: (),
+        body: slot::Occupied<'_, flow::raw::Receiver<'d, Self::Codec, I, R, admit::Finished, A>>,
+        _: (),
+        _: Id<'d>,
+    ) {
+        drop(body);
+    }
 }

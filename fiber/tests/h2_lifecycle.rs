@@ -1,11 +1,11 @@
 pub mod common;
 
-use std::{cell::Cell, fmt, io::Write as _};
+use std::{cell::Cell, fmt, io::Write as _, time::Duration};
 
 use common::h2::{
     events::{Credit, CreditLog, Log},
     facts::{GuardProbe, State},
-    peer::{Peer, try_send},
+    peer::Peer,
     server::{CONFIG, Request, Server},
 };
 
@@ -30,18 +30,20 @@ fn records_exchange_life() {
 
     harness
         .check(
-            move |context, listener| {
+            |context, listener| {
                 let log = Cell::new(Vec::new());
                 Server::new(config, 8, State::default())
                     .try_run(
                         context,
                         listener,
                         Observed::new(Log(&log, diagnose)),
+                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
                     )
-                    .map(|()| log.into_inner())
+                    .map(|()| facts = log.into_inner())
             },
             |address| {
-                let (mut socket, mut client) = Peer::connect(address);
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
                 let mut peer = Peer::new(&mut socket, &mut client);
                 let stream = Request::new(b"/quick")
                     .try_start(peer.client, Boundary::End)
@@ -50,9 +52,7 @@ fn records_exchange_life() {
                 let (_, body) = peer.try_response(stream).expect("H2 peer response");
                 assert_eq!(body, b"quick");
             },
-            |result| {
-                facts = result.expect("H2 setup");
-            },
+            |result| result.expect("H2 server"),
         )
         .expect("observed H2 runtime");
 
@@ -148,7 +148,7 @@ fn close_pending_in_order() {
     Pair::bind()
         .expect("H2 harness")
         .check(
-            move |context, listener| {
+            |context, listener| {
                 let log = Cell::new(Vec::new());
                 let observed = Cell::new(Credit::default());
                 Server::new(CONFIG, 8, State::default())
@@ -159,17 +159,20 @@ fn close_pending_in_order() {
                             log: Log(&log, diagnose),
                             state: &observed,
                         }),
+                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
                     )
-                    .map(|()| (log.into_inner(), observed.into_inner()))
+                    .map(|()| (facts, credit) = (log.into_inner(), observed.into_inner()))
             },
             |address| {
-                let (mut socket, mut client) = Peer::connect(address);
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
                 let mut peer = Peer::new(&mut socket, &mut client);
                 for _ in 0..3 {
                     let stream = Request::new(b"/segmented")
                         .try_start(peer.client, Boundary::More)
                         .expect("pending body");
-                    try_send(peer.client, stream, b"first-", Boundary::More).expect("H2 peer send");
+                    peer.try_send(stream, b"first-", Boundary::More)
+                        .expect("H2 peer send");
                 }
                 let fence = peer
                     .client
@@ -186,7 +189,7 @@ fn close_pending_in_order() {
                 let (_, reply) = peer.try_response(fence).expect("H2 peer response");
                 assert_eq!(reply, b"quick");
             },
-            |result| (facts, credit) = result.expect("H2 setup"),
+            |result| result.expect("H2 server"),
         )
         .expect("observed H2 runtime");
 
@@ -258,14 +261,16 @@ fn reset_pending_owner() {
                             log: Log(&log, diagnose),
                             state: &observed,
                         }),
+                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
                     )
                     .map(|()| {
                         assert!(server.state.body.take().is_none(), "guard consumed owner");
-                        (log.into_inner(), observed.into_inner())
+                        (facts, credit) = (log.into_inner(), observed.into_inner())
                     })
             },
             |address| {
-                let (mut socket, mut client) = Peer::connect(address);
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
                 let stream = client
                     .streams()
                     .headers()
@@ -276,7 +281,7 @@ fn reset_pending_owner() {
                         Boundary::End,
                     )
                     .expect("guard stream");
-                let mut wire = client.output().first().to_vec();
+                let mut wire = client.output().0.to_vec();
                 client.transfer().drain(wire.len());
                 Payload::RstStream(
                     RstStream::new(stream, ErrorCode::Cancel).expect("nonzero stream"),
@@ -293,7 +298,7 @@ fn reset_pending_owner() {
                         Boundary::End,
                     )
                     .expect("fence stream");
-                let output = client.output().first();
+                let output = client.output().0;
                 wire.extend_from_slice(output);
                 let len = output.len();
                 client.transfer().drain(len);
@@ -303,7 +308,7 @@ fn reset_pending_owner() {
                     .expect("fence response");
                 assert_eq!(reply, b"quick");
             },
-            |result| (facts, credit) = result.expect("H2 setup"),
+            |result| result.expect("H2 server"),
         )
         .expect("observed H2 runtime");
 
@@ -320,15 +325,15 @@ fn reset_pending_owner() {
     ];
     let actual = facts
         .iter()
-        .filter_map(|&(kind, id)| {
-            (id == stream && expected.contains(&kind)).then_some(kind)
-        })
+        .filter_map(|&(kind, id)| (id == stream && expected.contains(&kind)).then_some(kind))
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
-    assert!(credit.audit.expect("final H2 audit").is_zero(
-        audit::Capability::RESPONSE_STAGING_OWNER_BYTES
-            .union(audit::Capability::TRANSPORT_RESPONSE_OWNER_BYTES)
-    ));
+    assert!(
+        credit.audit.expect("final H2 audit").is_zero(
+            audit::Capability::RESPONSE_STAGING_OWNER_BYTES
+                .union(audit::Capability::TRANSPORT_RESPONSE_OWNER_BYTES)
+        )
+    );
 }
 
 #[test]
@@ -341,12 +346,18 @@ fn rejects_oversized_body() {
     harness
         .check(
             move |context, listener| {
-                let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
-                let result = server.try_run(context, listener, mode::Disabled);
-                result.map(|()| server.state.guard_counts())
+                {
+                    let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
+                    let result = server.try_run(context, listener, mode::Disabled, |native| {
+                        assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}")
+                    });
+                    result.map(|()| server.state.guard_counts())
+                }
+                .map(|actual| assert_eq!(actual, (0, 0)))
             },
             |address| {
-                let (mut socket, mut client) = Peer::connect(address);
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
                 let mut peer = Peer::new(&mut socket, &mut client);
                 let stream = peer
                     .client
@@ -366,9 +377,7 @@ fn rejects_oversized_body() {
                     ErrorCode::EnhanceYourCalm,
                 );
             },
-            |result| {
-                assert_eq!(result.expect("H2 setup"), (0, 0));
-            },
+            |result| result.expect("H2 server"),
         )
         .expect("oversized guarded H2 runtime");
 }
@@ -381,12 +390,18 @@ fn rejects_finished_body() {
     harness
         .check(
             move |context, listener| {
-                let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
-                let result = server.try_run(context, listener, mode::Disabled);
-                result.map(|()| server.state.guard_counts())
+                {
+                    let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
+                    let result = server.try_run(context, listener, mode::Disabled, |native| {
+                        assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}")
+                    });
+                    result.map(|()| server.state.guard_counts())
+                }
+                .map(|actual| assert_eq!(actual, (0, 0)))
             },
             |address| {
-                let (mut socket, mut client) = Peer::connect(address);
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
                 let mut peer = Peer::new(&mut socket, &mut client);
                 let stream = peer
                     .client
@@ -406,9 +421,7 @@ fn rejects_finished_body() {
                     ErrorCode::ProtocolError,
                 );
             },
-            |result| {
-                assert_eq!(result.expect("H2 setup"), (0, 0));
-            },
+            |result| result.expect("H2 server"),
         )
         .expect("finished guarded H2 runtime");
 }

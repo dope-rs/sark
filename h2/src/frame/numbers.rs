@@ -1,7 +1,10 @@
 //! Bounded wire numbers and frame discriminants.
 
+use std::num::NonZero;
+
 use o3::base::num::bounded;
-use sark_core::manifold::client::event::Reset;
+use sark_core::{manifold::client::event::Reset, route::Reject};
+use sark_http::field::metadata::block::ContentError;
 
 use crate::{frame, stream};
 
@@ -80,25 +83,25 @@ impl Limit {
     }
 }
 
-impl Length<core::num::NonZero<usize>> {
-    pub(crate) const fn get(self) -> core::num::NonZero<usize> {
+impl Length<NonZero<usize>> {
+    pub(crate) const fn get(self) -> NonZero<usize> {
         self.0
     }
 }
 
-impl From<Length<core::num::NonZero<usize>>> for Length {
-    fn from(value: Length<core::num::NonZero<usize>>) -> Self {
+impl From<Length<NonZero<usize>>> for Length {
+    fn from(value: Length<NonZero<usize>>) -> Self {
         Self(value.0.get() as u32)
     }
 }
 
 impl Limit {
-    pub(crate) fn take_positive(
+    pub(crate) fn take_nonzero(
         self,
-        left: core::num::NonZero<usize>,
-    ) -> Length<core::num::NonZero<usize>> {
+        left: NonZero<usize>,
+    ) -> Length<NonZero<usize>> {
         Length(
-            core::num::NonZero::<usize>::MIN
+            NonZero::<usize>::MIN
                 .saturating_add(self.into_usize() - 1)
                 .min(left),
         )
@@ -355,9 +358,19 @@ pub enum ParseError {
     ZeroIncrement,
 }
 
-impl From<sark_http::field::metadata::block::ContentError> for ErrorCode {
-    fn from(error: sark_http::field::metadata::block::ContentError) -> Self {
-        use sark_http::field::metadata::block::ContentError;
+impl From<Reject> for ErrorCode {
+    fn from(error: Reject) -> Self {
+        match error {
+            Reject::BadRequest => Self::ProtocolError,
+            Reject::Internal => Self::InternalError,
+            Reject::Unavailable => Self::RefusedStream,
+            Reject::PayloadTooLarge => Self::EnhanceYourCalm,
+        }
+    }
+}
+
+impl From<ContentError> for ErrorCode {
+    fn from(error: ContentError) -> Self {
         match error {
             ContentError::ForbiddenLength { .. }
             | ContentError::NonemptyLength { .. }

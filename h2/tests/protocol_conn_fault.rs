@@ -21,12 +21,12 @@ fn expands_conn_window() {
         .try_server(&mut conn)
         .expect("connection preface");
 
-    let initial = conn.status().send_window().value();
+    let initial = conn.status().flow().send_window().value();
     let wu = Control::new(0).try_window(1000).expect("protocol fixture");
     conn.ingress()
         .ingest(&wu)
         .expect("valid protocol fixture must be accepted");
-    assert_eq!(conn.status().send_window().value(), initial + 1000);
+    assert_eq!(conn.status().flow().send_window().value(), initial + 1000);
 }
 
 #[test]

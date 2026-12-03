@@ -149,12 +149,15 @@ fn config_checks_bounds() {
 fn config_proof_reuses() {
     let config = (config::Validated::<ServerRole>::new(Config::default()))
         .expect("the default server configuration must be valid");
-    let first = (Connection::<ServerRole>::from_plan(config))
-        .expect("the first proof copy must construct a connection");
-    let second = (Connection::<ServerRole>::from_plan(config))
-        .expect("the second proof copy must construct a connection");
+    let first: Connection<ServerRole> =
+        (config.open()).expect("the first proof copy must construct a connection");
+    let second: Connection<ServerRole> =
+        (config.open()).expect("the second proof copy must construct a connection");
     assert_eq!(
-        (first.status().active_len(), second.status().active_len()),
+        (
+            first.status().streams().active_len(),
+            second.status().streams().active_len()
+        ),
         (0, 0)
     );
 }

@@ -1,3 +1,7 @@
+use dope::core::platform::thread;
+use dope::runtime::process;
+use dope_test::reclaim;
+use common::client::Goal;
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -11,11 +15,11 @@ pub mod common;
 
 #[test]
 fn interim_upgrade() {
-    let mut retired = dope_test::reclaim::Events(Vec::new());
+    let mut retired = reclaim::Events(Vec::new());
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind coalesced response probe");
         let addr = sock.local_addr().expect("coalesced response address");
-        dope::core::platform::thread::raw::scope(move || {
+        thread::raw::scope(move || {
             let (mut stream, _) = sock.accept().expect("accept coalesced response probe");
             let req = app::Upgrade::new(&stream).try_head().expect("request head");
             let accept = app::Head::new(&req).try_accept().expect("opening accept");
@@ -32,13 +36,16 @@ fn interim_upgrade() {
                 .write_all(&head)
                 .expect("write response and first frame atomically");
             while stream.read(&mut [0; 64]).expect("client close") != 0 {}
-        }, dope::runtime::process::STACK, |join| {
+        }, process::STACK, |join| {
             let result = (|| {
             let config = client::Config::new("127.0.0.1", "/ws");
             let config = config.expect("endpoint");
             let seen = Probe::new(addr, config).run(
-                common::client::Goal::Message,
+                Goal::Message,
                 &mut retired,
+                |native| native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
             ).expect("client execution");
             assert!(seen.is_open());
             assert_eq!(seen.reply(), Some("pong"));
@@ -58,24 +65,27 @@ fn interim_upgrade() {
 
 #[test]
 fn bad_accept_blocks_frame() {
-    let mut retired = dope_test::reclaim::Events(Vec::new());
+    let mut retired = reclaim::Events(Vec::new());
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind wrong accept probe");
         let addr = sock.local_addr().expect("wrong accept address");
-        dope::core::platform::thread::raw::scope(move || {
+        thread::raw::scope(move || {
             let (mut stream, _) = sock.accept().expect("accept wrong response probe");
             app::Upgrade::new(&stream).try_head().expect("request head");
             stream
             .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: A3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x04pong")
             .expect("write wrong response and frame atomically");
             while stream.read(&mut [0; 64]).expect("client close") != 0 {}
-        }, dope::runtime::process::STACK, |join| {
+        }, process::STACK, |join| {
             let result = (|| {
             let config = client::Config::new("127.0.0.1", "/ws");
             let config = config.expect("endpoint");
             let seen = Probe::new(addr, config).run(
-                common::client::Goal::Close,
+                Goal::Close,
                 &mut retired,
+                |native| native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
             ).expect("client execution");
             assert!(!seen.is_open());
             assert_eq!(seen.reply(), None);
@@ -96,11 +106,11 @@ fn bad_accept_blocks_frame() {
 
 #[test]
 fn bad_field_blocks_open() {
-    let mut retired = dope_test::reclaim::Events(Vec::new());
+    let mut retired = reclaim::Events(Vec::new());
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind malformed response probe");
         let addr = sock.local_addr().expect("malformed response address");
-        dope::core::platform::thread::raw::scope(move || {
+        thread::raw::scope(move || {
             let (mut stream, _) = sock.accept().expect("accept malformed response probe");
             let req = app::Upgrade::new(&stream).try_head().expect("request head");
             let accept = app::Head::new(&req).try_accept().expect("opening accept");
@@ -112,13 +122,16 @@ fn bad_field_blocks_open() {
                 .write_all(b"\r\n\r\n")
                 .expect("finish malformed response");
             while stream.read(&mut [0; 64]).expect("client close") != 0 {}
-        }, dope::runtime::process::STACK, |join| {
+        }, process::STACK, |join| {
             let result = (|| {
             let config = client::Config::new("127.0.0.1", "/ws");
             let config = config.expect("endpoint");
             let seen = Probe::new(addr, config).run(
-                common::client::Goal::Close,
+                Goal::Close,
                 &mut retired,
+                |native| native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
             ).expect("client execution");
             assert!(matches!(
                 seen.close(),
@@ -147,7 +160,7 @@ fn interim_cumulative_limit() {
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind interim peer");
     let addr = listener.local_addr().expect("interim address");
-    dope::core::platform::thread::raw::scope(
+    thread::raw::scope(
         move || {
             let (mut stream, _) = listener.accept().expect("accept interim client");
             app::Upgrade::new(&stream).try_head().expect("request head");
@@ -157,14 +170,18 @@ fn interim_cumulative_limit() {
                 .expect("interim heads");
             assert_eq!(stream.read(&mut [0; 1]).expect("rejected opening"), 0);
         },
-        dope::runtime::process::STACK,
+        process::STACK,
         |join| {
             let result = (|| {
                 let seen = Probe::new(
                     addr,
                     client::Config::new("localhost", "/").expect("endpoint"),
                 )
-                .run(common::client::Goal::Close, &mut ())
+                .run(Goal::Close, &mut (), |native| {
+                    native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause()))
+                })
                 .expect("client execution");
                 assert!(matches!(
                     seen.close(),

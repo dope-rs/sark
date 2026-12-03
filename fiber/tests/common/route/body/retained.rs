@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use sark_http::payload::response::status;
 
-use crate::common::{retained::State, route::body::OwnedReply as Reply};
+use crate::common::{h1::retained::State, route::body};
 
 #[sark_fiber::request(ordered)]
 pub struct EchoReq {
@@ -18,7 +18,11 @@ pub struct EchoReq {
 }
 
 #[sark_fiber::handler]
-pub async fn echo_handler<'state>(request: EchoReq, state: &State<'state>, timer: Timer<'_>) -> Reply {
+pub(crate) async fn echo_handler<'state>(
+    request: EchoReq,
+    state: &State<'state>,
+    timer: Timer<'_>,
+) -> body::OwnedReply {
     let user_ptr = request.user_id.as_slice().as_ptr();
     let team_ptr = request.team_id.as_slice().as_ptr();
     let mark_ptr = request.marker.as_slice().as_ptr();
@@ -37,7 +41,7 @@ pub async fn echo_handler<'state>(request: EchoReq, state: &State<'state>, timer
     body.extend_from_slice(request.marker.as_slice());
     body.extend_from_slice(b" authority=");
     body.extend_from_slice(request.authority.as_slice());
-    Reply {
+    body::OwnedReply {
         status: status::Code::OK,
         body,
     }

@@ -1,9 +1,16 @@
+use dope::manifold::network::wire::Identity;
+use o3::alloc;
 use o3::buffer::segments;
 use sark_core::manifold::{Invoke, Route};
-use sark_http::payload::response::dispatch;
+use sark_core::route::Schema;
+use sark_http::{payload::response::dispatch, request::Source};
 use std::convert::Infallible;
+use std::fmt;
 
-use std::{cell::Cell, net::SocketAddr};
+use std::{
+    cell::Cell,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 
 use dope::{
     core::{
@@ -13,11 +20,19 @@ use dope::{
         },
         io::{socket, socket::option::Switch},
     },
-    manifold::{app::env::quota, network::listener::config::Prepared},
-    net::tcp,
+    manifold::{
+        app::env::quota,
+        network::listener::config::{Flights, Prepared},
+    },
+    net::{link::egress, tcp},
 };
 use o3::buffer::resident::bound;
-use sark_h2::server::{self, runtime::Plan, service::Request};
+use sark_h2::server::{
+    self,
+    app::{self, Fault},
+    runtime::{self, Plan},
+    service::Request,
+};
 use sark_http::payload::{
     fixed,
     response::{Static, headers::Entry, status::Code},
@@ -27,38 +42,39 @@ use crate::common::headers::TEXT;
 
 pub const ROUTE: u8 = 7;
 
-pub fn listener() -> Prepared<tcp::Tcp> {
-    Prepared {
-        bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-        connections: conn::Capacity::fixed::<1>(),
-        per_ip: Some(quota::PerIp::fixed::<1>()),
-        direct_flights: Default::default(),
-        backlog: socket::Backlog::fixed::<1>(),
-        stream: tcp::StreamConfig {
-            no_delay: Some(Switch::On),
-            ..Default::default()
-        },
-        transport: tcp::Config::for_tcp(Some(socket::Reuse::Port), None),
-        egress: Default::default(),
-    }
-}
+pub const LISTENER: Prepared<tcp::Tcp> = Prepared {
+    bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    connections: conn::Capacity::fixed::<1>(),
+    per_ip: Some(quota::PerIp::fixed::<1>()),
+    direct_flights: Flights::Minimum,
+    backlog: socket::Backlog::fixed::<1>(),
+    stream: tcp::StreamConfig {
+        recv_buffer_size: None,
+        send_buffer_size: None,
+        no_delay: Some(Switch::On),
+        keep_alive: None,
+        keep_alive_idle: None,
+        keep_alive_interval: None,
+        keep_alive_retries: None,
+    },
+    transport: tcp::Config::for_tcp(Some(socket::Reuse::Port), None),
+    egress: egress::Config::DEFAULT,
+};
 
-pub const fn config() -> server::Config {
-    server::Config {
-        max_request_body_bytes: 0,
-        max_request_body_chunks: 0,
-        max_connection_body_bytes: 0,
-        max_connection_body_chunks: 0,
-        max_outbound_bytes: 1,
-    }
-}
+pub const CONFIG: server::Config = server::Config {
+    max_request_body_bytes: 0,
+    max_request_body_chunks: 0,
+    max_connection_body_bytes: 0,
+    max_connection_body_chunks: 0,
+    max_outbound_bytes: 1,
+};
 
 pub struct Lexical<'a>(pub &'a Cell<usize>);
 
 impl Lexical<'_> {
     pub fn try_plan() -> Result<Plan<KeyTag<ROUTE>>, server::ConfigError> {
         Plan::new(
-            listener(),
+            LISTENER,
             settings::Receive::fixed::<2, 4096>(),
             server::Config {
                 max_request_body_bytes: 1024,
@@ -72,14 +88,19 @@ impl Lexical<'_> {
 }
 
 impl Route<Self> for Lexical<'_> {
-    type Request = Request<'static>;
+    type Request = Request;
     type Kind = dispatch::Sync;
     type Stream<'d> = dispatch::Never;
     type Bound<'d> = bound::AtMost<0>;
 }
 
-impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
-    for Lexical<'_>
+impl<'d, 'value>
+    Invoke<
+        'd,
+        Self,
+        &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+        Infallible,
+    > for Lexical<'_>
 {
     type Response<'req>
         = Static<'d, [Entry<'req>; 1]>
@@ -87,8 +108,13 @@ impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Inf
         'd: 'req,
         Self: 'req;
 
-    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
-        _: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+    fn invoke<'req, 'state, O: Source + 'req>(
+        _: <Request as Schema>::View<
+            'req,
+            'd,
+            O,
+            &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+        >,
         state: &'state Self,
     ) -> Self::Response<'req>
     where
@@ -100,25 +126,21 @@ impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Inf
     }
 }
 
-pub struct Construction<'a>(pub &'a Cell<bool>);
+pub struct Construction<'a>(pub &'a Cell<Option<runtime::Build<alloc::Error>>>);
 
-impl<O> server::app::Response<O> for Construction<'_> {}
-impl<E, O> server::app::Diagnostic<E, O> for Construction<'_> {}
+impl<O> app::Response<O> for Construction<'_> {
+    type Target = Infallible;
 
-impl<'d>
-    server::runtime::app::Fault<
-        'd,
-        dope::manifold::network::wire::Identity,
-        std::convert::Infallible,
-        KeyTag<0>,
-        server::runtime::Build<o3::alloc::Error>,
-    > for Construction<'_>
+    fn response<E: fmt::Debug + ?Sized>(target: &mut Infallible, _: O, _: &E) {
+        match *target {}
+    }
+}
+impl<E, O> app::Diagnostic<E, O> for Construction<'_> {}
+
+impl<'d> Fault<'d, Identity, Infallible, KeyTag<0>, runtime::Build<alloc::Error>>
+    for Construction<'_>
 {
-    fn construction(&mut self, cause: server::runtime::Build<o3::alloc::Error>) {
-        assert_eq!(
-            cause,
-            server::runtime::Build::App(o3::alloc::Error::Overflow)
-        );
-        self.0.set(true);
+    fn construction(&mut self, cause: runtime::Build<alloc::Error>) {
+        self.0.set(Some(cause));
     }
 }

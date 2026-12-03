@@ -5,6 +5,7 @@ pub mod common;
 
 use std::time::Duration;
 
+use common::client::response::Pending;
 use common::client::{
     SocketReclaimed, config::FLAVORS, retry::AGGRESSIVE, runtime::cases::request::Request,
 };
@@ -129,6 +130,7 @@ fn staging_ceiling_closes() {
         AcceptScript::with(
             move |acceptor| {
                 use common::client::runtime::peer::Error;
+                use dope_test::harness::peer::Error::Syscall;
                 let conn_io = acceptor.accept().map_err(Error::Io)?;
                 let mut conn = Conn::new(&conn_io);
                 conn.try_request()?.expect("client request");
@@ -137,7 +139,7 @@ fn staging_ceiling_closes() {
                 prefix.resize(HEAD_LIMIT, b'x');
                 conn.write_all(&prefix).map_err(Error::Io)?;
                 match peer::closed(&mut conn) {
-                    Err(Error::Io(dope_test::harness::peer::Error::Syscall(error)))
+                    Err(Error::Io(Syscall(error)))
                         if error.is_aborted() || error.is_reset() =>
                     {
                         Ok(())
@@ -161,7 +163,7 @@ fn staging_ceiling_closes() {
                                 let client = app.handle;
                                 let checked = &mut checked;
                                 let result = app.app.drive(dope_fiber::fiber!('_ => async move {
-                                    common::staging_failure(
+                                    Pending::staging(
                                         sark_client::Request::send_with(&client, Method::GET, "/", &[], &[])
                                             .await.map_err(Failure::widen),
                                         checked,
@@ -181,7 +183,7 @@ fn staging_ceiling_closes() {
                                 let client = app.handle;
                                 let checked = &mut checked;
                                 let result = app.app.drive(dope_fiber::fiber!('_ => async move {
-                                    common::staging_failure(
+                                    Pending::staging(
                                         sark_client::Request::send_with(&client, Method::GET, "/", &[], &[]).await,
                                         checked,
                                     ).await;

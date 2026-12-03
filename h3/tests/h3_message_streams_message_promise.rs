@@ -135,7 +135,7 @@ fn final_promise_owns_fin() {
 }
 
 #[test]
-fn reset_preserves_admitted_promise() {
+fn reset_keeps_promise() {
     let response = [literal!(entry(b":status", b"200"))]
         .try_headers()
         .expect("response headers");
@@ -399,7 +399,7 @@ fn settings_are_unique() {
         Some(Event::Settings(_))
     ));
     assert!(
-        matches!(next_event(&mut conn), Err(error) if error.error_code() == ErrorCode::FrameUnexpected && error == Error::DuplicateSettings(Frame {
+        matches!(next_event(&mut conn), Err(error) if error.code::<false>() == ErrorCode::FrameUnexpected && error == Error::DuplicateSettings(Frame {
             stream_id: 2,
             kind: TYPE_SETTINGS.get(),
             role: Role::Server,

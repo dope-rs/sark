@@ -1,7 +1,7 @@
 use common::{
     hpack::{Fields, GET},
     protocol::{
-        self, Session,
+        Session,
         session::{Frame, Wire},
     },
 };
@@ -21,7 +21,7 @@ use crate::common::protocol::session::Authority;
 
 #[test]
 fn push_requires_policy() {
-    let mut conn = protocol::try_connection::<ClientRole>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole>::try_connect().expect("protocol fixture");
     Session::new(&mut conn)
         .try_start()
         .expect("protocol scenario precondition");
@@ -39,7 +39,7 @@ fn push_requires_policy() {
 
     assert!(conn.ingress().poll_event().is_none());
     assert!(
-        (Wire::new(conn.output().first())
+        (Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol fixture"))
             == (Some((
@@ -50,7 +50,9 @@ fn push_requires_policy() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(2).expect("fixture domain"))
+            .streams()
+            .get(Id::new(2).expect("fixture domain"))
+            .is_some()
     );
 }
 
@@ -85,7 +87,7 @@ fn rejects_invalid_promises() {
             ]),
         ),
     ] {
-        let mut conn = protocol::try_push::<Authority>().expect(case);
+        let mut conn = Session::<ClientRole, Authority>::try_connect().expect(case);
         Session::new(&mut conn).try_start().expect(case);
         let block = fields.try_encode().expect(case);
         conn.ingress()
@@ -98,17 +100,17 @@ fn rejects_invalid_promises() {
 
         assert!(conn.ingress().poll_event().is_none(), "{case}");
         assert_eq!(
-            Wire::new(conn.output().first()).try_reset().expect(case),
+            Wire::new(conn.output().0).try_reset().expect(case),
             Some((promised, ErrorCode::ProtocolError)),
             "{case}"
         );
-        assert!(!conn.status().has_stream(promised), "{case}");
+        assert!(!conn.status().streams().get(promised).is_some(), "{case}");
     }
 }
 
 #[test]
 fn rejects_push_on_idle() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
 
     assert!(matches!(
         conn.ingress()
@@ -118,7 +120,9 @@ fn rejects_push_on_idle() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(2).expect("fixture domain"))
+            .streams()
+            .get(Id::new(2).expect("fixture domain"))
+            .is_some()
     );
     assert!(conn.ingress().poll_event().is_none());
 }

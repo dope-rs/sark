@@ -3,9 +3,11 @@ use std::{
     mem::MaybeUninit,
     ops::Range,
     process::{ExitCode, Termination},
+    str,
     task::Poll,
 };
 
+use dope::core::executor::task::{self, context::PollCall};
 use dope::core::{BranchError, platform::affinity::Cpu};
 
 mod error;
@@ -17,13 +19,12 @@ mod worker;
 use dope::runtime::process;
 use o3::buffer::{
     storage,
-    write::{self, Sink as _},
+    write::{Sink as _, consume},
 };
 use sark::http::payload::response::{
     dispatch::{Stream, chunk},
     headers::Entry,
 };
-use sark_fiber::{abi, context};
 use sark_http::{
     field::{self, Value},
     h1::codec::numbers::Wire as _,
@@ -39,7 +40,7 @@ use listener::CONNECTIONS;
 
 struct Chunks(Range<usize>);
 
-type LineError<'d> = BranchError<storage::BuildError<write::consume::Error>, chunk::Empty<'d>>;
+type LineError<'d> = BranchError<storage::BuildError<consume::Error>, chunk::Empty<'d>>;
 
 fn line<'d>(index: usize) -> Result<chunk::Chunk<'d>, LineError<'d>> {
     let mut digits = [MaybeUninit::uninit(); 20];
@@ -54,17 +55,17 @@ fn line<'d>(index: usize) -> Result<chunk::Chunk<'d>, LineError<'d>> {
     chunk::Chunk::try_new(owner.freeze().into()).map_err(BranchError::Second)
 }
 
-impl<'d> abi::Stream<'d> for Chunks {
+impl<'d> task::Stream<'d> for Chunks {
     type Item = Result<chunk::Chunk<'d>, LineError<'d>>;
 
-    fn poll_next(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
+    fn poll_next(call: PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
         Poll::Ready(call.into_fiber().get_mut().0.next().map(line))
     }
 }
 
 #[sark::handler]
-fn download(request: Request) -> Stream<Chunks, [Entry<'static>; 1]> {
-    let count = std::str::from_utf8(request.n.as_ref())
+fn download(request: Request) -> Stream<Chunks, [Entry<'d>; 1]> {
+    let count = str::from_utf8(request.n.as_ref())
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or(10);
@@ -80,8 +81,8 @@ sark::define_route! {
     }
 }
 
-fn start() -> Result<(), Error<convert::Infallible, listener::Error>> {
-    let bind = input::download_bind().map_err(Error::Input)?;
+fn start() -> Result<(), Error<convert::Infallible, worker::Error>> {
+    let input::Download { bind } = input::Download::try_parse().map_err(Error::Input)?;
 
     error::write(format_args!(
         "sark download example: GET http://{bind}/download/<n>"
@@ -89,7 +90,7 @@ fn start() -> Result<(), Error<convert::Infallible, listener::Error>> {
     .map_err(Error::Output)?;
 
     let cpus = Cpu::current().map_err(Error::Affinity)?;
-    let layout = process::Process::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
+    let layout = process::Runtime::pinned(cpus.into_iter().take(1)).map_err(Error::Create)?;
     layout
         .run([listener::plan(bind)], |plan, context| {
             listener::serve::<DownloadApp, _>(plan, context, CONNECTIONS)

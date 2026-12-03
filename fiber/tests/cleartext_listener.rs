@@ -2,38 +2,43 @@ pub mod common;
 
 use std::{
     convert::Infallible,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::Shutdown,
     time::Duration,
 };
 
 use common::{
-    h2::{cleartext, peer::Peer},
+    h2::{plain::OwnedRpc, peer::Peer, tls::UNARY},
     route::body::tunnels::{WEBSOCKET_FRAMES, WEBSOCKET_OPENING, WEBSOCKET_REPLY},
     server::peer::{Endpoint as _, Receive as _, Response as _},
 };
 use dope_test::harness::server::Pair;
+use sark_h2::conn;
 
 #[test]
-fn selects_existing_protocol_owners() {
+fn selects_protocol_owners() {
     Pair::bind().expect("listener").run(
         |context, listener| {
-            let (snapshot, failed) = common::h2::cleartext::run(
-                context, listener, |cause| panic!("server: {cause:?}"),
-            )?;
-            assert_eq!(failed, 1);
+            let result = OwnedRpc::run(context, listener);
+            let (snapshot, failed, reports) = result.as_ref()
+                .map_err(|cause| cause.cause()).expect("shared server");
+            assert_eq!(failed.as_ref().expect("construction"), &1);
+            assert!(reports.events().expect("reclamation").is_empty());
             assert_eq!(snapshot.capability, 1);
             assert_eq!(snapshot.after_finish, 1);
             assert_eq!(snapshot.dropped, 1);
             assert!(snapshot.websocket_failures.is_empty(), "{snapshot:?}");
-            Ok::<_, cleartext::Unexpected>(())
+            Ok::<_, Infallible>(())
         },
         |address| {
             let (mut wire, mut client) = Peer::try_connect(address, Duration::from_secs(3))
                 .expect("H2 peer");
             for round in 0..2 {
-                cleartext::check_owned_reply(&mut client, &mut wire)
-                    .as_ref().map_err(std::mem::discriminant).expect("H2 reply");
+                let (fields, body) = Peer::new(&mut wire, &mut client)
+                    .try_rpc(UNARY, &[0; 5]).expect("H2 reply");
+                assert!(fields.iter().any(|field| field.name == b":status" && field.value == b"200"));
+                assert!(fields.iter().any(|field| field.name == b"grpc-status" && field.value == b"0"));
+                assert_eq!(body, [0, 0, 0, 0, 2, 8, 1]);
                 if round == 0 {
                     for (path, suffix) in [
                         ("/stream", b"5\r\nalpha\r\n5\r\n-beta\r\n6\r\n-gamma\r\n0\r\n\r\n".as_slice()),
@@ -50,7 +55,7 @@ fn selects_existing_protocol_owners() {
                         .expect("WebSocket while H2 bank is full"), WEBSOCKET_REPLY);
                     let mut rejected = Peer::try_open(address, Duration::from_secs(3))
                         .expect("second H2");
-                    rejected.write_all(sark_h2::conn::CLIENT_PREFACE).expect("second preface");
+                    rejected.write_all(conn::CLIENT_PREFACE).expect("second preface");
                     assert_eq!(rejected.read(&mut [0]).expect("late build closes"), 0);
                     let mut pending = Peer::try_open(address, Duration::from_secs(3))
                         .expect("unselected connection");
@@ -71,12 +76,13 @@ fn selects_existing_protocol_owners() {
 }
 
 #[test]
-fn selects_http_and_h2_without_duplex() {
+fn selects_plain_protocols() {
     Pair::bind().expect("plain listener").run(
         |context, listener| {
-            common::h2::cleartext::run_plain(
-                context, listener, |cause| panic!("server: {cause:?}"),
-            );
+            let result = OwnedRpc::run_plain(context, listener);
+            let reports = result.as_ref()
+                .map_err(|cause| cause.cause()).expect("plain server");
+            assert!(reports.events().expect("reclamation").is_empty());
             Ok::<_, Infallible>(())
         },
         |address| {
@@ -98,7 +104,7 @@ fn selects_http_and_h2_without_duplex() {
                 socket.write_all(prefix).expect("partial preface");
                 assert!(matches!(
                     socket.read(&mut [0]),
-                    Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
                 ));
                 let mut suffix = *tail;
                 suffix[newline] = ending;
@@ -106,21 +112,24 @@ fn selects_http_and_h2_without_duplex() {
                     socket.write_all(&suffix[..split]).expect("partial request line");
                     assert!(matches!(
                         socket.read(&mut [0]),
-                        Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+                        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
                     ));
                 }
                 socket.set_read_timeout(Some(Duration::from_secs(3))).expect("response timeout");
-                let remaining = if prefix == b"P" { &suffix[split..] } else { &suffix };
-                socket.write_all(remaining).expect("request line and fields");
+                let rest = if prefix == b"P" { &suffix[split..] } else { &suffix };
+                socket.write_all(rest).expect("request line and fields");
                 let mut response = Vec::new();
                 socket.read_to_end(&mut response).expect("closed prefix response");
                 assert!(response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()), "{response:?}");
                 assert_eq!(response.windows(5).filter(|part| *part == b"HTTP/").count(), 1);
             }
-            let (mut wire, mut client) = Peer::connect(address);
+            let (mut wire, mut client) = Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
             Peer::new(&mut wire, &mut client).try_settings().expect("H2 owner");
-            cleartext::check_owned_reply(&mut client, &mut wire)
-                .as_ref().map_err(std::mem::discriminant).expect("H2 reply");
+            let (fields, body) = Peer::new(&mut wire, &mut client)
+                .try_rpc(UNARY, &[0; 5]).expect("H2 reply");
+            assert!(fields.iter().any(|field| field.name == b":status" && field.value == b"200"));
+            assert!(fields.iter().any(|field| field.name == b"grpc-status" && field.value == b"0"));
+            assert_eq!(body, [0, 0, 0, 0, 2, 8, 1]);
             wire.shutdown(Shutdown::Write).expect("H2 EOF");
             wire.read_to_end(&mut Vec::new()).expect("H2 retirement");
         },

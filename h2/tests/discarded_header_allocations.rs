@@ -76,9 +76,7 @@ fn refusal_avoids_scratch() {
                     result.expect("discard oversized indexed literal");
                     assert_eq!(count, 0);
                     assert_eq!(
-                        Wire::new(server.output().first())
-                            .try_reset()
-                            .expect("reset"),
+                        Wire::new(server.output().0).try_reset().expect("reset"),
                         Some((Id::FIRST_CLIENT, ErrorCode::RefusedStream)),
                     );
                 }

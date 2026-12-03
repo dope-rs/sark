@@ -18,7 +18,7 @@ fn rejects_window_overflow() {
     let (_, mut server, stream) = Upload::new(Config::default())
         .try_connect()
         .expect("open request stream");
-    let initial = server.settings().peer().initial_window_size;
+    let initial = server.status().peer().initial_window_size;
     server
         .ingress()
         .ingest(
@@ -36,7 +36,7 @@ fn rejects_window_overflow() {
     let error = wire
         .chunks(2)
         .try_for_each(|chunk| server.ingress().ingest(chunk))
-        .expect_err("the intermediate window exceeds the protocol maximum");
+        .err().expect("the intermediate window exceeds the protocol maximum");
     assert_eq!(
         error,
         Error::Adjust(flow::Adjust {
@@ -45,9 +45,9 @@ fn rejects_window_overflow() {
             delta: i32::MAX - initial as i32,
         })
     );
-    assert_eq!(ErrorCode::from(&error), ErrorCode::FlowControl);
-    assert_eq!(server.settings().peer().initial_window_size, initial);
-    assert!(server.output().is_empty());
+    assert_eq!(error.code(), ErrorCode::FlowControl);
+    assert_eq!(server.status().peer().initial_window_size, initial);
+    assert!(server.queued() == 0);
     assert!(server.ingress().poll_event().is_none());
 }
 
@@ -56,10 +56,12 @@ fn validates_before_adjust() {
     let (_, mut server, stream) = Upload::new(Config::default())
         .try_connect()
         .expect("open request stream");
-    let initial = server.settings().peer().initial_window_size;
+    let initial = server.status().peer().initial_window_size;
     let before = server
         .status()
-        .send_for(stream)
+        .streams()
+        .get(stream)
+        .map(|(_, value)| value.send_window())
         .expect("stream window")
         .value();
     let wire = Controls::new(Ack::Required)
@@ -79,11 +81,13 @@ fn validates_before_adjust() {
     assert_eq!(
         server
             .status()
-            .send_for(stream)
+            .streams()
+            .get(stream)
+            .map(|(_, value)| value.send_window())
             .expect("stream window")
             .value(),
         before
     );
-    assert_eq!(server.settings().peer().initial_window_size, initial);
-    assert!(server.output().is_empty());
+    assert_eq!(server.status().peer().initial_window_size, initial);
+    assert!(server.queued() == 0);
 }

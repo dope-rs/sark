@@ -1,6 +1,7 @@
+use crate::common::protocol::Session;
 use common::{
     hpack::Fields,
-    protocol::{self, rules::Settings, session::Frame},
+    protocol::{rules::Settings, session::Frame},
 };
 use sark_h2::{ServerRole, conn::machine::Connection};
 pub mod common;
@@ -20,7 +21,7 @@ fn uses_local_policy() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     conn.ingress()
         .ingest(
             &Frame::new(1, &standard)
@@ -48,7 +49,7 @@ fn uses_local_policy() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    let mut disabled = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut disabled = Session::<ServerRole>::try_connect().expect("protocol fixture");
     disabled
         .ingress()
         .ingest(
@@ -83,7 +84,7 @@ fn uses_local_policy() {
 }
 
 #[test]
-fn sends_extended_connect_only_after_peer_opt_in() {
+fn connect_requires_opt_in() {
     use common::{
         headers::entry,
         protocol::{conn::Controls, preface::Preface},
@@ -127,7 +128,7 @@ fn sends_extended_connect_only_after_peer_opt_in() {
                 result,
                 Err(Error::HeaderEncode(encode::fields::Error::ConnectDisabled))
             ));
-            assert!(conn.output().first().is_empty());
+            assert!(conn.output().0.is_empty());
             let id = conn
                 .streams()
                 .headers()

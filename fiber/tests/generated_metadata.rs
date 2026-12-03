@@ -1,3 +1,6 @@
+use common::server::MAX_CONNECTIONS;
+use sark_fiber::server::Serve as _;
+use std::convert::Infallible;
 pub mod common;
 
 use std::net::{Shutdown, TcpStream};
@@ -12,104 +15,145 @@ const FULL_HEAD_PREFIX: &[u8] =
 
 #[test]
 fn declared_pipeline_resumes_at_the_first_incomplete_request() {
-    use std::{io::{Read, Write}, time::Duration};
+    use std::{
+        io::{Read, Write},
+        time::Duration,
+    };
 
     const REQUEST: &[u8] = b"GET /full HTTP/1.1\r\nHost: x\r\nConnection: other\r\n\r\n";
     const LEAN: &[u8] = b"GET /lean HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n";
     const LEAN_RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\ncontent-type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
     const CLOSE: &[u8] = b"GET /full HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
-    Plan::serve::<SkipDispatch>(|addr| {
-        let mut peer = TcpStream::connect(addr).expect("connect");
-        peer.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
-        let split = CLOSE.len() - 1;
-        let mut input = REQUEST.repeat(33);
-        input.extend_from_slice(&LEAN.repeat(2));
-        input.extend_from_slice(&CLOSE[..split]);
-        peer.write_all(&input).expect("write pipeline and partial request");
-        let mut replies = [0; 33 * 117];
-        peer.read_exact(&mut replies).expect("all complete replies across the turn limit");
-        for reply in replies.chunks_exact(117) {
-            assert!(reply.starts_with(FULL_HEAD_PREFIX) && reply.ends_with(b"\r\n\r\nok"));
-        }
-        let mut lean = [0; 2 * LEAN_RESPONSE.len()];
-        peer.read_exact(&mut lean).expect("different route and undated batch");
-        assert_eq!(lean, LEAN_RESPONSE.repeat(2).as_slice());
-        let mut tail = CLOSE[split..].to_vec();
-        tail.extend_from_slice(REQUEST);
-        peer.write_all(&tail).expect("finish close request");
-        let mut last = String::new();
-        peer.read_to_string(&mut last).expect("read to EOF");
-        assert_eq!(last.matches("HTTP/1.1 ").count(), 1);
-        assert!(last.contains("Connection: close\r\n") && last.ends_with("\r\n\r\nok"));
-    });
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
+    pair.run(
+        |context, listener| {
+            SkipDispatch::serve(
+                plan.with_bound(listener),
+                context,
+                (),
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut (),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            Ok::<(), Infallible>(())
+        },
+        |addr| {
+            let mut peer = TcpStream::connect(addr).expect("connect");
+            peer.set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("timeout");
+            let split = CLOSE.len() - 1;
+            let mut input = REQUEST.repeat(33);
+            input.extend_from_slice(&LEAN.repeat(2));
+            input.extend_from_slice(&CLOSE[..split]);
+            peer.write_all(&input)
+                .expect("write pipeline and partial request");
+            let mut replies = [0; 33 * 117];
+            peer.read_exact(&mut replies)
+                .expect("all complete replies across the turn limit");
+            for reply in replies.chunks_exact(117) {
+                assert!(reply.starts_with(FULL_HEAD_PREFIX) && reply.ends_with(b"\r\n\r\nok"));
+            }
+            let mut lean = [0; 2 * LEAN_RESPONSE.len()];
+            peer.read_exact(&mut lean)
+                .expect("different route and undated batch");
+            assert_eq!(lean, LEAN_RESPONSE.repeat(2).as_slice());
+            let mut tail = CLOSE[split..].to_vec();
+            tail.extend_from_slice(REQUEST);
+            peer.write_all(&tail).expect("finish close request");
+            let mut last = String::new();
+            peer.read_to_string(&mut last).expect("read to EOF");
+            assert_eq!(last.matches("HTTP/1.1 ").count(), 1);
+            assert!(last.contains("Connection: close\r\n") && last.ends_with("\r\n\r\nok"));
+        },
+    )
+    .expect("H1 test server");
 }
 
 #[test]
 fn selects_requested_fields() {
-    Plan::serve::<SelectiveDispatch>(|addr| {
-        TcpStream::connect(addr)
-            .expect("connect early-close peer")
-            .shutdown(Shutdown::Both)
-            .expect("close early peer");
-        assert_eq!(
-            addr.try_exchange(b"/minimal?ignored=yes")
-                .expect("minimal response")
-                .get(9..12),
-            Some(b"200".as_slice()),
-        );
-        assert!(
-            addr.try_exchange(b"/items/new?tag=rust")
-                .expect("literal response")
-                .ends_with(b"minimal"),
-            "the strict literal route must win over its parameter fallback",
-        );
-        for (path, body) in [
-            (b"/items/4".as_slice(), b"routed".as_slice()),
-            (b"/items/4?tag=rust", b"routed"),
-            (b"/items/42suffix", b"minimal"),
-            (b"/items/42suffix?tag=rust", b"minimal"),
-            (b"/items/42suffix.", b"routed"),
-            (b"/items/42suffix.gz", b"full"),
-            (b"/items/42suffix.gx?tag=rust", b"routed"),
-        ] {
-            assert!(
-                addr.try_exchange(path)
-                    .expect("prefix response")
-                    .ends_with(body),
-                "wrong route for {path:?}",
-            );
-        }
-        for (path, status) in [
-            (b"/items/4/".as_slice(), b"404"),
-            (b"/items/4/2suffix", b"404"),
-            (b"/items/42?tag=rust", b"418"),
-            (b"/public/items/42?tag=rust", b"418"),
-            (b"/number/1", b"200"),
-            (b"/number/x", b"400"),
-        ] {
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
+    pair.run(
+        |context, listener| {
+            SelectiveDispatch::serve(
+                plan.with_bound(listener),
+                context,
+                (),
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut (),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            Ok::<(), Infallible>(())
+        },
+        |addr| {
+            TcpStream::connect(addr)
+                .expect("connect early-close peer")
+                .shutdown(Shutdown::Both)
+                .expect("close early peer");
             assert_eq!(
-                addr.try_exchange(path).expect("route response").get(9..12),
-                Some(status.as_slice()),
+                addr.try_exchange(b"/minimal?ignored=yes")
+                    .expect("minimal response")
+                    .get(9..12),
+                Some(b"200".as_slice()),
             );
-        }
+            assert!(
+                addr.try_exchange(b"/items/new?tag=rust")
+                    .expect("literal response")
+                    .ends_with(b"minimal"),
+                "the strict literal route must win over its parameter fallback",
+            );
+            for (path, body) in [
+                (b"/items/4".as_slice(), b"routed".as_slice()),
+                (b"/items/4?tag=rust", b"routed"),
+                (b"/items/42suffix", b"minimal"),
+                (b"/items/42suffix?tag=rust", b"minimal"),
+                (b"/items/42suffix.", b"routed"),
+                (b"/items/42suffix.gz", b"full"),
+                (b"/items/42suffix.gx?tag=rust", b"routed"),
+            ] {
+                assert!(
+                    addr.try_exchange(path)
+                        .expect("prefix response")
+                        .ends_with(body),
+                    "wrong route for {path:?}",
+                );
+            }
+            for (path, status) in [
+                (b"/items/4/".as_slice(), b"404"),
+                (b"/items/4/2suffix", b"404"),
+                (b"/items/42?tag=rust", b"418"),
+                (b"/public/items/42?tag=rust", b"418"),
+                (b"/number/1", b"200"),
+                (b"/number/x", b"400"),
+            ] {
+                assert_eq!(
+                    addr.try_exchange(path).expect("route response").get(9..12),
+                    Some(status.as_slice()),
+                );
+            }
 
-        let unused = b"/minimal?ignored=\x01";
-        assert_eq!(
-            addr.try_exchange(unused)
-                .expect("invalid selective response")
-                .get(9..12),
-            Some(b"400".as_slice()),
-            "selective extraction must not bypass protocol-level target validation",
-        );
+            let unused = b"/minimal?ignored=\x01";
+            assert_eq!(
+                addr.try_exchange(unused)
+                    .expect("invalid selective response")
+                    .get(9..12),
+                Some(b"400".as_slice()),
+                "selective extraction must not bypass protocol-level target validation",
+            );
 
-        let full_bad = b"/full?ignored=\x01";
-        assert_eq!(
-            addr.try_exchange(full_bad)
-                .expect("invalid full response")
-                .get(9..12),
-            Some(b"400".as_slice()),
-        );
-    });
+            let full_bad = b"/full?ignored=\x01";
+            assert_eq!(
+                addr.try_exchange(full_bad)
+                    .expect("invalid full response")
+                    .get(9..12),
+                Some(b"400".as_slice()),
+            );
+        },
+    )
+    .expect("H1 test server");
 }
 
 #[test]
@@ -124,7 +168,19 @@ fn skip_shapes_headers() {
         payload::{compress::inflate, response::Method},
     };
 
-    Plan::serve::<SkipDispatch>(|bind| {
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
+    pair.run(
+        |context, listener| {
+SkipDispatch::serve(
+    plan.with_bound(listener), context, (),
+    sark_fiber::Config::new(MAX_CONNECTIONS), &mut (),
+)
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("server execution");
+Ok::<(), Infallible>(())
+},
+        |bind| {
         let lean = String::from_utf8(bind.try_get("/lean").expect("lean response")).expect("utf8");
         assert!(lean.starts_with("HTTP/1.1 200 "), "lean status: {lean:?}");
         assert!(
@@ -204,5 +260,6 @@ fn skip_shapes_headers() {
             no_date.ends_with("\r\n\r\nok"),
             "no-date body must arrive: {no_date:?}"
         );
-    });
+    }
+    ).expect("H1 test server");
 }

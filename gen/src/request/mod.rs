@@ -52,22 +52,22 @@ pub(super) fn build(
             .to_lowercase()
     );
     let mut imports = vec![name.clone()];
-    let json_decl = json.as_ref().map(|(name, declaration)| {
+    let json_def = json.as_ref().map(|(name, decl)| {
         imports.push(name.clone());
-        declaration
+        decl
     });
     let mut symbols = types::Generics::new(st.generics.clone());
     symbols.reserve().visit_item_struct(&st);
     let marker = symbols.ident("__sark_mode");
-    let [bytes_param, body_param] = symbols.idents(["__SarkBytes", "__SarkBody"]);
-    let source_param = symbols.ident("__SarkSource");
-    let value_param = symbols.ident("__SarkValue");
-    let ranges_param = symbols.ident("__SarkRanges");
-    let inline_param = symbols.ident("__SarkInline");
-    let value_loan = symbols.lifetime("__value");
+    let [bytes_id, body_id] = symbols.idents(["__SarkBytes", "__SarkBody"]);
+    let src_id = symbols.ident("__SarkSource");
+    let value_id = symbols.ident("__SarkValue");
+    let range_id = symbols.ident("__SarkRanges");
+    let inline = symbols.ident("__SarkInline");
+    let loan = symbols.lifetime("__value");
     let v_req = symbols.local("req");
     let v_body = symbols.local("__sark_request_body");
-    let mut view_fields = Vec::new();
+    let mut views = Vec::new();
     let Fields::Named(named) = &mut st.fields else {
         use proc_macro2::Span;
 
@@ -77,7 +77,7 @@ pub(super) fn build(
         ));
     };
 
-    let fields = fields::Fields::collect(&body_param, named, body)?;
+    let fields = fields::Fields::collect(&body_id, named, body)?;
 
     let has_peer = fields.peer.is_some();
     let frame = match has_peer {
@@ -106,34 +106,26 @@ pub(super) fn build(
         None
     };
     let peer_ty = fields.peer.as_ref().map(|(ident, ty)| {
-        view_fields.push(quote!(#ident: #v_auth));
+        views.push(quote!(#ident: #v_auth));
         types::retained(ty, paths)
     });
     let binding::Binding {
         declaration: headdecl,
         code: headcode,
-        view: read_headers,
+        view: head_v,
         kinds,
-        projection,
+        projection: project,
         wire,
         capture,
     } = binding::build(
-        paths,
-        &vis,
-        &name,
-        &headers,
-        &raw_head,
-        &fields,
-        ordered,
-        &symbols,
-        &mut view_fields,
+        paths, &vis, &name, &headers, &raw_head, &fields, ordered, &symbols, &mut views,
     )?;
-    let borrow_head = wire.then(|| {
+    let head_ref = wire.then(|| {
         quote! {
             let #v_req = &#v_req.borrow();
         }
     });
-    let (raw_fields, own_head) = if kinds.is_empty() {
+    let (head_raw, own_head) = if kinds.is_empty() {
         (quote!(()), quote!(()))
     } else {
         imports.extend([raw_head.clone(), headers.clone()]);
@@ -214,7 +206,7 @@ pub(super) fn build(
         )
     };
 
-    let (hkind, slot_decl, slot_def, himpl) = if head.is_empty() {
+    let (hkind, slot_dec, slot_def, himpl) = if head.is_empty() {
         let v_slot = local("slot");
         (
             quote!(#ns_http::request::Discard),
@@ -308,25 +300,18 @@ pub(super) fn build(
         )
     };
     let expand = params::Expansion::try_new(
-        paths,
-        &captures,
-        &vis,
-        &name,
-        &params,
-        &raw_path,
-        &symbols,
-        &mut view_fields,
+        paths, &captures, &vis, &name, &params, &raw_path, &symbols, &mut views,
     )?;
     if !captures.is_empty() {
         imports.extend([params.clone(), raw_path.clone()]);
     }
-    let paramdecl = &expand.declaration;
+    let paramdef = &expand.declaration;
     let paramsrc = &expand.code;
     let path_err = &expand.error;
     let p_reject = &expand.reject;
     let ref_p = &expand.view;
     fields::Fields::commit(&mut st.attrs, named);
-    let storage = body.storage(paths, named, &vis, &body_param);
+    let storage = body.storage(paths, named, &vis, &body_id);
     let empty = named.named.is_empty().then(|| {
         quote! {
             fn empty_task() -> ::core::option::Option<Self::Ready> {
@@ -350,44 +335,34 @@ pub(super) fn build(
         st.generics.params.insert(0, syn::parse_quote!('d));
     }
     st.generics.params.push(syn::parse_quote!(
-        #bytes_param = #ns_http::request::Bytes<'d>
+        #bytes_id = #ns_http::request::Bytes<'d>
     ));
-    let bytes_ref = quote!(&'req [::core::primitive::u8]);
-    let (view_args, storage_args) = match storage {
+    let bytes_v = quote!(&'req [::core::primitive::u8]);
+    let (view_t, store_t) = match storage {
         Some((owned, borrowed)) => {
             st.generics
                 .params
-                .push(syn::parse_quote!(#body_param = #owned));
-            (
-                quote!(#bytes_ref, #borrowed),
-                quote!(#bytes_param, #body_param),
-            )
+                .push(syn::parse_quote!(#body_id = #owned));
+            (quote!(#bytes_v, #borrowed), quote!(#bytes_id, #body_id))
         }
-        None => (bytes_ref, quote!(#bytes_param)),
+        None => (bytes_v, quote!(#bytes_id)),
     };
     for field in &mut named.named {
         if let Some(bytes) = types::shared_bytes(&mut field.ty) {
-            *bytes = syn::parse_quote!(#bytes_param);
+            *bytes = syn::parse_quote!(#bytes_id);
         }
     }
     named.named.push(syn::parse_quote! {
         #[doc(hidden)]
         pub #marker: ::core::marker::PhantomData<
-            fn(&'d (), #storage_args) -> (&'d (), #storage_args)
+            fn(&'d (), #store_t) -> (&'d (), #store_t)
         >
     });
     own_init.push(quote!(#marker: ::core::marker::PhantomData));
-    let (in_err, read_body, project_params, project_input, project_bounds) = body.project(
-        paths,
-        path_err,
-        &v_body,
-        &body_param,
-        &value_param,
-        &ranges_param,
-        &value_loan,
-        &mut view_fields,
+    let (in_err, body_v, params_t, input_t, bounds) = body.project(
+        paths, path_err, &v_body, &body_id, &value_id, &range_id, &loan, &mut views,
     );
-    let (body_ty, source) = body.task(paths);
+    let body_ty = body.task(paths);
 
     let (raw_ty, own_path) = if captures.is_empty() {
         (quote!(()), quote!(()))
@@ -417,43 +392,21 @@ pub(super) fn build(
         },
         authority: peer_ty.as_ref(),
         params: &expand,
+        body: &body,
         head: &owned,
         fields: &own_init,
     };
-    let (own, reject) = match task.build(paths, source, &inline_param, &ranges_param) {
+    let (own, reject) = match task.build(paths, &inline, &range_id) {
         Some(task::Output { own, reject, ready }) => (
             quote! {
-                impl<'d, #inline_param: Copy + 'd, #ranges_param: Copy + 'd>
-                    #ns_core::route::Own<'d, #inline_param, #ranges_param> for #name<'static>
+                impl<'d, #inline: Copy + 'd, #range_id: Copy + 'd>
+                    #ns_core::route::Own<'d, #inline, #range_id> for #name<'static>
                 {
                     type Ready = #ready;
-                    type Input = #ns_core::manifold::task::request::Input<'d, Self, #inline_param, #ranges_param>;
-
-                    fn buffered(
-                        head: <Self::Head as #ns_core::request::raw::Projection<Self>>::Data<
-                            #ns_http::o3::buffer::storage::Shared
-                        >,
-                        id: #ns_http::request::Id<'d>,
-                        body: #ns_core::body::Body<
-                            'd, <Self::Codec as #ns_core::body::Codec<'d>>::Buffer, #inline_param, #ranges_param, #ns_core::body::admit::Buffered,
-                            <<Self::Codec as #ns_core::body::Codec<'d>>::Buffer as #ns_core::body::Buffer<'d>>::Parts,
-                        >,
-                    ) -> Self::Input {
-                        #ns_core::manifold::task::request::Input::Buffered { head, id, body }
-                    }
-
                     #empty
                     #own
                 }
 
-                impl<'d, #inline_param: Copy + 'd, #ranges_param: Copy + 'd>
-                    ::core::convert::From<#ready>
-                    for #ns_core::manifold::task::request::Input<'d, #name<'static>, #inline_param, #ranges_param>
-                {
-                    fn from(request: #ready) -> Self {
-                        Self::Ready { request }
-                    }
-                }
             },
             reject,
         ),
@@ -461,11 +414,11 @@ pub(super) fn build(
     };
     Ok(quote! {
         #( #admitted )*
-        #json_decl
+        #json_def
         #st
         #headdecl
-        #paramdecl
-        #slot_decl
+        #paramdef
+        #slot_dec
         #id_def
 
         mod #module {
@@ -478,7 +431,7 @@ pub(super) fn build(
 
         impl #ns_http::request::Fields for #name<'static> {
             type Header = #hkind;
-            type RawHeaders = #raw_fields;
+            type RawHeaders = #head_raw;
             type Error = #error;
 
             const FULL: ::core::primitive::bool = #full;
@@ -487,24 +440,24 @@ pub(super) fn build(
         }
 
         impl #ns_core::route::Schema for #name<'static> {
-            type Head = #ns_core::request::raw::#projection;
+            type Head = #ns_core::request::#project;
             type Query = #qkind;
             type RawParams = #raw_ty;
             type Body = #body_ty;
             type Frame = #frame;
-            type View<'req, 'd, #source_param: #ns_http::request::Source + 'req, #body_param> =
-                #name<'d, #view_args> where 'd: 'req;
+            type View<'req, 'd, #src_id: #ns_http::request::Source + 'req, #body_id> =
+                #name<'d, #view_t> where 'd: 'req;
 
             const AUTHORITY: ::core::primitive::bool = #has_peer;
         }
         #proof
-        impl<'d, #project_params #ranges_param: Copy + 'd>
-            #ns_core::route::Project<'d, #project_input, #ranges_param> for #name<'static>
-        where #project_bounds
+        impl<'d, #params_t #range_id: Copy + 'd>
+            #ns_core::route::Project<'d, #input_t, #range_id> for #name<'static>
+        where #bounds
         {
             type Error<'req> = #in_err;
             fn reject<'req>(
-                #v_err: <Self as #ns_core::route::Project<'d, #project_input, #ranges_param>>::Error<'req>,
+                #v_err: <Self as #ns_core::route::Project<'d, #input_t, #range_id>>::Error<'req>,
             ) -> #ns_core::route::Reject {
                 match #v_err {
                     #ns_core::route::Input::Params(#v_err) => #p_reject,
@@ -512,22 +465,22 @@ pub(super) fn build(
                     #ns_core::route::Input::Retain(#v_err) => match #v_err {},
                 }
             }
-            fn try_view<'req, 'body: 'req, #source_param: #ns_http::request::Source + 'req>(
-                #v_req: &'req <Self::Head as #ns_core::request::raw::Projection<Self>>::Data<#source_param>,
-                #v_body: #project_input,
+            fn try_view<'req, 'body: 'req, #src_id: #ns_http::request::Source + 'req>(
+                #v_req: &'req <Self::Head as #ns_core::request::Projection<Self>>::Data<#src_id>,
+                #v_body: #input_t,
             ) -> ::core::result::Result<
-                Self::View<'req, 'd, #source_param, #project_input>,
-                <Self as #ns_core::route::Project<'d, #project_input, #ranges_param>>::Error<'body>,
+                Self::View<'req, 'd, #src_id, #input_t>,
+                <Self as #ns_core::route::Project<'d, #input_t, #range_id>>::Error<'body>,
             >
-            where 'd: 'body, #project_input: 'body,
+            where 'd: 'body, #input_t: 'body,
             {
-                #borrow_head
+                #head_ref
                 #ref_p
-                #read_headers
+                #head_v
                 #ref_peer
-                #read_body
+                #body_v
                 ::core::result::Result::Ok(#name {
-                    #(#view_fields,)*
+                    #(#views,)*
                     #marker: ::core::marker::PhantomData,
                 })
             }

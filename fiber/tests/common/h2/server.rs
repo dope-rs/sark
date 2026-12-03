@@ -1,31 +1,45 @@
 use std::{convert::Infallible, time::Duration};
 
 use dope::core::BranchError;
+use dope::core::driver::life::{Core, creation};
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
-use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::executor;
+use dope::core::driver::settings::{self, errors};
 use dope::core::executor::task::time::sleep;
+use dope::core::executor::{self, session::Session};
 use dope::core::io::socket::Listener;
 use dope::core::io::socket::option::Switch;
-use dope::core::io::{Reclaimed, socket};
-use dope::core::topology::lending;
+use dope::core::io::{Reclaimed, Report, socket};
+use dope::core::topology::lending::{
+    self,
+    Error::{Build, Run},
+};
+use dope::manifold::BuildError;
 use dope::manifold::app::env::quota::PerIp;
 use dope::manifold::network::listener::config::Prepared;
-use dope::manifold::network::listener::{conn, handler};
+use dope::manifold::network::listener::{Domain, ExecutionError, Watch, conn::Id, handler};
 use dope::manifold::network::wire;
 use dope::manifold::timing;
 use dope::net::tcp;
+use dope::runtime::process::failure::bus;
+use dope::runtime::random::HashState;
 use dope_test::{
-    harness::{scenario::run, server::Pair},
+    harness::{
+        scenario::run,
+        server::{Error, Pair},
+    },
     reclaim,
 };
 use o3::base::cell::region::Token;
 use sark_core::{deadline::config::Config, life, life::mode, manifold::stream::Boundary};
 use sark_h2::{
     ClientRole,
-    conn::{config, machine::Connection},
-    server::{self, runtime::Plan, task::timers},
+    conn::{self, config, machine::Connection},
+    server::{
+        self,
+        runtime::{Plan, Tasks},
+        task::{Transport, timers},
+    },
     stream,
 };
 use sark_http::field::{self, Lower, Value};
@@ -40,25 +54,6 @@ pub const CONFIG: server::Config = server::Config {
     max_outbound_bytes: 64 << 10,
 };
 
-pub fn check(
-    config: server::Config,
-    task_cap: usize,
-    client: impl FnOnce(&mut Peer<'_, '_>),
-) -> Result<(), run::Error<Infallible>> {
-    Pair::bind().expect("H2 harness").run(
-        move |context, listener| {
-            Server::new(config, task_cap, State::default())
-                .try_run(context, listener, mode::Disabled)
-                .expect("H2 setup");
-            Ok(())
-        },
-        |address| {
-            let (mut socket, mut connection) = Peer::connect(address);
-            client(&mut Peer::new(&mut socket, &mut connection));
-        },
-    )
-}
-
 pub struct Server {
     config: server::Config,
     protocol: Option<config::Config>,
@@ -68,6 +63,40 @@ pub struct Server {
 }
 
 impl Server {
+    pub fn check(
+        config: server::Config,
+        task_cap: usize,
+        client: impl FnOnce(&mut Peer<'_, '_>),
+        finish: impl for<'cause> FnOnce(
+            Result<
+                lending::Result<Install, Result<(), ExecutionError>, bus::Fault>,
+                creation::Cause<'cause, &'cause Infallible>,
+            >,
+        ) + Send,
+        checked: impl FnOnce(Result<(), Failure>) + Send,
+    ) -> Result<Result<(), peer::Error>, BranchError<Error, run::Error<Infallible>>> {
+        Pair::bind()
+            .map_err(BranchError::First)?
+            .check(
+                move |context, listener| {
+                    Self::new(config, task_cap, State::default()).try_run(
+                        context,
+                        listener,
+                        mode::Disabled,
+                        finish,
+                    )
+                },
+                |address| {
+                    let (mut socket, mut conn) =
+                        Peer::try_connect(address, Duration::from_secs(3))?;
+                    client(&mut Peer::new(&mut socket, &mut conn));
+                    Ok(())
+                },
+                checked,
+            )
+            .map_err(BranchError::Second)
+    }
+
     pub const fn new(config: server::Config, task_cap: usize, state: State) -> Self {
         Self {
             config,
@@ -118,252 +147,153 @@ impl Server {
     }
 }
 
-pub trait RunMode {
-    fn run<'env: 'd, 'd, Q: executor::Startup, Report: dope::core::io::Report>(
-        self,
-        plan: Plan<KeyTag<ROUTE>>,
-        session: &mut dope::core::driver::life::Core<'env, 'd, Q, Report>,
-        state: &State,
-        task_cap: usize,
-    ) -> lending::Result<
-        Install,
-        Result<(), dope::manifold::network::listener::ExecutionError>,
-        Q::Error,
-    >;
-}
+pub trait RunMode: Sized {
+    type Mode: for<'d> Transport<'d, KeyTag<ROUTE>>;
+    type Deadlines: for<'d> timers::Policy<'d>;
 
-impl RunMode for mode::Disabled {
-    fn run<'env: 'd, 'd, Q: executor::Startup, Report: dope::core::io::Report>(
+    fn into_parts(
         self,
         plan: Plan<KeyTag<ROUTE>>,
-        session: &mut dope::core::driver::life::Core<'env, 'd, Q, Report>,
+        limit: usize,
+    ) -> (Tasks<KeyTag<ROUTE>, Self::Mode>, Self::Deadlines);
+
+    fn run<'env: 'd, 'd, Q: executor::Startup, R: Report>(
+        self,
+        plan: Plan<KeyTag<ROUTE>>,
+        session: &mut Core<'env, 'd, Q, R>,
         state: &State,
         task_cap: usize,
-    ) -> lending::Result<
-        Install,
-        Result<(), dope::manifold::network::listener::ExecutionError>,
-        Q::Error,
-    > {
-        let mode::Disabled = self;
+    ) -> lending::Result<Install, Result<(), ExecutionError>, Q::Error> {
+        let (plan, timers) = self.into_parts(plan, task_cap);
         Token::scope(|brand| {
             let fiber = sark_fiber::Config::new(task_cap);
-            let wire = wire::Identity;
-            {
-                let mut watch = dope::manifold::network::listener::Watch::new();
-                let hash = dope::runtime::random::HashState::new(
-                    &session.driver(),
-                    dope::manifold::network::listener::Domain::for_listener(ROUTE),
-                );
-                let prepared = plan
-                    .tasks(task_cap)
-                    .prepare_in::<wire::Identity, _, _, _, _>(wire, hash, &mut session.driver())
-                    .map_err(|cause| {
-                        lending::Error::Build(BranchError::Second(manifold::BuildError::Create(
-                            cause,
-                        )))
-                    })?;
-                let prepared = prepared
-                    .try_configure(timers::Disabled, ())
-                    .map_err(|cause| {
-                        lending::Error::Build(BranchError::Second(manifold::BuildError::Factory(
-                            Failure::Protocol(cause),
-                        )))
-                    })?;
-                let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
-                    brand,
-                    state,
-                    fiber,
-                    prepared.binding(session.driver().driver_ref()),
+            let mut watch = Watch::new();
+            let hash = HashState::new(&session.driver(), Domain::for_listener(ROUTE));
+            let prepared = plan
+                .prepare_in::<wire::Identity, _, _, _, _>(
+                    wire::Identity,
+                    hash,
+                    &mut session.driver(),
                 )
-                .map_err(|cause| lending::Error::Build(BranchError::First(cause)))?;
-                state.layout.set(Some(router.layout()));
-                let completed = {
-                    let (watch, wait) = watch.split();
-                    let listener = prepared
-                        .build(router, watch, &mut session.driver())
-                        .map_err(|cause| lending::Error::Build(BranchError::Second(cause)))?;
-                    session.with_quiesce(listener, Duration::from_secs(2), |app| {
-                        app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
-                    })
-                };
-                watch.finish(completed).map_err(lending::Error::Run)
-            }
+                .map_err(|cause| Build(BranchError::Second(BuildError::Create(cause))))?;
+            let prepared = prepared.try_config(timers, ()).map_err(|cause| {
+                Build(BranchError::Second(BuildError::Factory(Protocol(cause))))
+            })?;
+            let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
+                brand,
+                state,
+                fiber,
+                prepared.binding(session.driver().driver_ref()),
+            )
+            .map_err(|cause| Build(BranchError::First(cause)))?;
+            state.layout.set(Some(router.layout()));
+            let outcome = {
+                let (watch, wait) = watch.split();
+                let listener = prepared
+                    .build(router, watch, &mut session.driver())
+                    .map_err(|cause| Build(BranchError::Second(cause)))?;
+                Session::run_for(session, listener, Duration::from_secs(2), |app| {
+                    app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
+                })
+            };
+            watch.finish(outcome).map_err(Run)
         })
     }
 }
 
-impl RunMode for Config {
-    fn run<'env: 'd, 'd, Q: executor::Startup, Report: dope::core::io::Report>(
+impl RunMode for mode::Disabled {
+    type Mode = Self;
+    type Deadlines = timers::Disabled;
+
+    fn into_parts(
         self,
         plan: Plan<KeyTag<ROUTE>>,
-        session: &mut dope::core::driver::life::Core<'env, 'd, Q, Report>,
-        state: &State,
-        task_cap: usize,
-    ) -> lending::Result<
-        Install,
-        Result<(), dope::manifold::network::listener::ExecutionError>,
-        Q::Error,
-    > {
-        Token::scope(|brand| {
-            let fiber = sark_fiber::Config::new(task_cap);
-            let wire = wire::Identity;
-            {
-                let mut watch = dope::manifold::network::listener::Watch::new();
-                let hash = dope::runtime::random::HashState::new(
-                    &session.driver(),
-                    dope::manifold::network::listener::Domain::for_listener(ROUTE),
-                );
-                let prepared = plan
-                    .tasks(task_cap)
-                    .prepare_in::<wire::Identity, _, _, _, _>(wire, hash, &mut session.driver())
-                    .map_err(|cause| {
-                        lending::Error::Build(BranchError::Second(manifold::BuildError::Create(
-                            cause,
-                        )))
-                    })?;
-                let prepared = prepared.try_configure(self, ()).map_err(|cause| {
-                    lending::Error::Build(BranchError::Second(manifold::BuildError::Factory(
-                        Failure::Protocol(cause),
-                    )))
-                })?;
-                let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
-                    brand,
-                    state,
-                    fiber,
-                    prepared.binding(session.driver().driver_ref()),
-                )
-                .map_err(|cause| lending::Error::Build(BranchError::First(cause)))?;
-                state.layout.set(Some(router.layout()));
-                let completed = {
-                    let (watch, wait) = watch.split();
-                    let listener = prepared
-                        .build(router, watch, &mut session.driver())
-                        .map_err(|cause| lending::Error::Build(BranchError::Second(cause)))?;
-                    session.with_quiesce(listener, Duration::from_secs(2), |app| {
-                        app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
-                    })
-                };
-                watch.finish(completed).map_err(lending::Error::Run)
-            }
-        })
+        limit: usize,
+    ) -> (Tasks<KeyTag<ROUTE>>, Self::Deadlines) {
+        (plan.tasks(limit), timers::Disabled)
+    }
+}
+
+impl RunMode for Config {
+    type Mode = mode::Disabled;
+    type Deadlines = Self;
+
+    fn into_parts(
+        self,
+        plan: Plan<KeyTag<ROUTE>>,
+        limit: usize,
+    ) -> (Tasks<KeyTag<ROUTE>>, Self::Deadlines) {
+        (plan.tasks(limit), self)
     }
 }
 
 impl<O> RunMode for mode::Observed<O>
 where
-    O: for<'d> life::Observer<conn::Id<'d, KeyTag<ROUTE>>, stream::Key>,
+    O: for<'d> life::Observer<Id<'d, KeyTag<ROUTE>>, stream::Key>,
 {
-    fn run<'env: 'd, 'd, Q: executor::Startup, Report: dope::core::io::Report>(
+    type Mode = Self;
+    type Deadlines = timers::Disabled;
+
+    fn into_parts(
         self,
         plan: Plan<KeyTag<ROUTE>>,
-        session: &mut dope::core::driver::life::Core<'env, 'd, Q, Report>,
-        state: &State,
-        task_cap: usize,
-    ) -> lending::Result<
-        Install,
-        Result<(), dope::manifold::network::listener::ExecutionError>,
-        Q::Error,
-    > {
-        Token::scope(|brand| {
-            let fiber = sark_fiber::Config::new(task_cap);
-            let wire = wire::Identity;
-            {
-                let mut watch = dope::manifold::network::listener::Watch::new();
-                let hash = dope::runtime::random::HashState::new(
-                    &session.driver(),
-                    dope::manifold::network::listener::Domain::for_listener(ROUTE),
-                );
-                let prepared = plan
-                    .tasks(task_cap)
-                    .observe(self.into_inner())
-                    .prepare_in::<wire::Identity, _, _, _, _>(wire, hash, &mut session.driver())
-                    .map_err(|cause| {
-                        lending::Error::Build(BranchError::Second(manifold::BuildError::Create(
-                            cause,
-                        )))
-                    })?;
-                let prepared = prepared
-                    .try_configure(timers::Disabled, ())
-                    .map_err(|cause| {
-                        lending::Error::Build(BranchError::Second(manifold::BuildError::Factory(
-                            Failure::Protocol(cause),
-                        )))
-                    })?;
-                let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
-                    brand,
-                    state,
-                    fiber,
-                    prepared.binding(session.driver().driver_ref()),
-                )
-                .map_err(|cause| lending::Error::Build(BranchError::First(cause)))?;
-                state.layout.set(Some(router.layout()));
-                let completed = {
-                    let (watch, wait) = watch.split();
-                    let listener = prepared
-                        .build(router, watch, &mut session.driver())
-                        .map_err(|cause| lending::Error::Build(BranchError::Second(cause)))?;
-                    session.with_quiesce(listener, Duration::from_secs(2), |app| {
-                        app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
-                    })
-                };
-                watch.finish(completed).map_err(lending::Error::Run)
-            }
-        })
+        limit: usize,
+    ) -> (Tasks<KeyTag<ROUTE>, Self>, Self::Deadlines) {
+        (
+            plan.tasks(limit).observe(self.into_inner()),
+            timers::Disabled,
+        )
     }
 }
 
 impl Server {
-    pub fn try_run(
+    pub fn try_run<C: executor::Build>(
         &self,
-        context: impl executor::Build<Shutdown: executor::Startup<Error: std::fmt::Debug>>,
+        context: C,
         listener: Listener,
         mode: impl RunMode,
-    ) -> Result<(), Error> {
+        finish: impl for<'cause> FnOnce(
+            Result<
+                lending::Result<
+                    Install,
+                    Result<(), ExecutionError>,
+                    <C::Shutdown as executor::Startup>::Error,
+                >,
+                creation::Cause<'cause, &'cause Infallible>,
+            >,
+        ),
+    ) -> Result<(), Failure> {
         let plan = self
             .try_plan(listener.local_addr())
-            .map_err(Error::Config)?
+            .map_err(Failure::Config)?
             .with_bound(listener);
         let layout = Needs::from_tree(&plan)
             .and_then(|needs| needs.exact::<timing::Throughput>())
-            .map_err(Error::Layout)?;
+            .map_err(Failure::Layout)?;
         let Self {
             state, task_cap, ..
         } = self;
         let mut reports =
             reclaim::Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let generation = executor::Build::try_build(context, layout);
-        generation
-            .as_ref()
-            .map_err(|cause| cause.kind())
-            .expect("driver creation");
-        let generation = generation.ok().expect("checked driver creation");
-        {
-            let result = generation.run(
-                (),
-                (),
-                |(), _, session| mode.run(plan, session, state, *task_cap),
-                &mut reports,
-            );
-            result
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("H2 entry")
-                .as_ref()
-                .expect("H2 execution")
-                .as_ref()
-                .expect("H2 drive");
-        };
+        context.run(
+            layout,
+            (),
+            (),
+            &mut reports,
+            |(), _, session| mode.run(plan, session, state, *task_cap),
+            finish,
+        );
         let (invalid, timer, layout) = state.observed();
         if invalid || timer.is_some() || layout != Some(DUPLEX_LAYOUT) {
-            return Err(Error::Handler {
+            return Err(Failure::Handler {
                 invalid,
                 timer,
                 layout,
             });
         }
-        let events = reports.into_events().map_err(Error::Reclaim)?;
+        let events = reports.into_events().map_err(Failure::Reclaim)?;
         if !events.is_empty() {
-            return Err(Error::Retired(events));
+            return Err(Failure::Retired(events));
         }
         Ok(())
     }
@@ -382,7 +312,7 @@ impl<'a> Request<'a> {
         self,
         client: &mut Connection<'_, ClientRole>,
         boundary: Boundary,
-    ) -> Result<stream::Id, BranchError<field::Error, sark_h2::conn::Error>> {
+    ) -> Result<stream::Id, BranchError<field::Error, conn::Error>> {
         let fields = self.try_headers().map_err(BranchError::First)?;
         client
             .streams()
@@ -469,11 +399,10 @@ pub const EXTENDED: [Entry<'static>; 6] = [
 ];
 
 use dope::core::executor::task::storage::fixed::schedule::queue::PrepareError;
-use dope::{core::driver::settings::errors, manifold};
-use sark_h2::server::runtime::startup::Failure;
+use sark_h2::server::runtime::startup::{self, Failure::Protocol};
 
 #[derive(Debug)]
-pub enum Error {
+pub enum Failure {
     Config(server::ConfigError),
     Layout(errors::Claim),
     Handler {
@@ -485,4 +414,4 @@ pub enum Error {
     Retired(Vec<Reclaimed>),
 }
 
-type Install = BranchError<PrepareError, manifold::BuildError<Failure<Infallible>>>;
+type Install = BranchError<PrepareError, BuildError<startup::Failure<Infallible>>>;

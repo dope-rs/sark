@@ -36,10 +36,6 @@ impl Key {
     pub(crate) const fn slot(self) -> u32 {
         self.slot.get()
     }
-
-    pub(crate) const fn index(self) -> usize {
-        self.slot.into_usize()
-    }
 }
 
 impl From<Key> for links::Index {

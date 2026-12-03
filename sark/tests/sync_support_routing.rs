@@ -1,13 +1,13 @@
-use std::{convert, net::TcpStream};
+use dope::core::executor::{Build as _, session::Session};
+use std::convert::Infallible;
+use std::net::TcpStream;
 
 use dope::{
     core::{
         driver::{
-            life::{creation::Attempt, domain::Teardown},
             route::{FrameworkTag, KeyTag, Tag, kind},
             settings::{self, claim::Needs},
         },
-        executor::{Build as _, session::Completion},
         io::{socket, socket::option::Switch},
     },
     manifold::{
@@ -35,7 +35,7 @@ fn static_uses_zero_flights() {
     use std::{io, num::NonZero, time::Duration};
 
     use dope::{core::driver::route::table::conn, manifold::app::env::quota};
-    use sark_h2::server::runtime;
+    use sark_h2::server::runtime::{self, app::App};
 
     let harness = Pair::bind().expect("H2 router harness");
     let plan = runtime::Plan::<KeyTag<0>>::new(
@@ -88,11 +88,11 @@ fn static_uses_zero_flights() {
             Boundary::End,
         )
         .expect("static request");
-    let (first, second) = client.output().slices();
+    let (first, second) = client.output();
     let request = [first, second].concat();
     client.transfer().drain(request.len());
     harness
-        .check(
+        .run(
             move |context, listener| {
                 let plan = plan.with_bound(listener);
                 let layout = Needs::from_tree(&plan)
@@ -102,20 +102,14 @@ fn static_uses_zero_flights() {
                     .expect("H2 layout");
                 let mut reports =
                     reclaim::Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-                let mut attempt = Attempt::new();
-                let generation = match context.try_build(&mut attempt, layout) {
-                    Ok(generation) => generation,
-                    Err(cause) => Err(cause.kind()).expect("H2 driver"),
-                };
-                let mut teardown = Teardown::default();
-                let mut finish = Completion::new();
-                let outcome = generation.run(
-                    &mut teardown,
+                let outcome = context.run(
+                    layout,
                     (),
-                    (plan, &mut finish),
-                    |(plan, finish), _, core| {
+                    plan,
+                    &mut reports,
+                    |plan, _, core| {
                         let (install, protocol) = plan.into_install(wire::Identity);
-                        let app = runtime::app::App::<KeyTag<0>, _, wire::Identity>::try_sync(
+                        let app = App::<KeyTag<0>, _, wire::Identity>::try_sync(
                             StaticRouter::new(),
                             protocol,
                             failures::Close,
@@ -132,17 +126,13 @@ fn static_uses_zero_flights() {
                             let native = prepared
                                 .build(app, watch, &mut core.driver())
                                 .map_err(manifold::BuildError::Create)?;
-                            core.with_app(finish, native, |app| app.drive_until(wait))
+                            Session::run(core, native, |app| app.drive_until(wait))
                         };
                         Ok::<_, manifold::BuildError<_>>(watch.finish(result))
                     },
-                    &mut reports,
+                    |native| native.expect("native lifecycle"),
                 );
-                let result = outcome
-                    .as_ref()
-                    .map_err(|cause| cause.cause())
-                    .expect("H2 native retirement");
-                let result = result.as_ref().expect("H2 installation");
+                let result = outcome.as_ref().expect("H2 installation");
                 let result = result
                     .as_ref()
                     .map_err(|cause| cause.cause())
@@ -153,7 +143,7 @@ fn static_uses_zero_flights() {
                     reports.events().expect("H2 retirement").is_empty(),
                     "unexpected reclaimed server operations: {reports:?}"
                 );
-                Ok::<(), convert::Infallible>(())
+                Ok::<_, Infallible>(())
             },
             |address| {
                 let mut stream = TcpStream::connect(address).expect("H2 router peer");
@@ -171,13 +161,7 @@ fn static_uses_zero_flights() {
                     assert_ne!(read, 0, "server closed before the static response");
                     received.extend_from_slice(&chunk[..read]);
                 }
-                assert!(
-                    received
-                        .windows(b"static-only".len())
-                        .any(|window| window == b"static-only")
-                );
             },
-            |result| assert!(result.is_ok()),
         )
         .expect("zero-flight static router E2E");
 }

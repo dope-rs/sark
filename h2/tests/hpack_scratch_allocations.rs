@@ -1,7 +1,8 @@
+use crate::common::protocol::Session;
 pub mod common;
 
 use common::hpack::{GET, INDEXED_AUTHORITY, MISSING_INDEXED_NAME, bound::Literal};
-use common::protocol::{self, session::Frame};
+use common::protocol::session::Frame;
 use dope_test::alloc::Tracker;
 use o3::{alloc, buffer::storage::Shared};
 use sark_core::manifold::stream::Boundary;
@@ -62,7 +63,7 @@ fn huffman_allocation_error() {
     let wire = Literal::new(field.name, field.value)
         .try_encode(false)
         .expect("literal");
-    let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+    let mut conn = Session::<ServerRole>::try_connect().expect("connection");
     let first = Frame::new(1, &[])
         .try_headers(Boundary::End, Block::More)
         .expect("HEADERS");
@@ -85,7 +86,7 @@ fn huffman_allocation_error() {
 fn fragment_alloc_error() {
     let field = GET[3];
     let wire = Literal::new(field.name, field.value).encode_plain(false);
-    let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+    let mut conn = Session::<ServerRole>::try_connect().expect("connection");
     let first = Frame::new(1, &[])
         .try_headers(Boundary::End, Block::More)
         .expect("HEADERS");
@@ -114,7 +115,7 @@ fn index_alloc_error() {
                     .try_encode(0x20, &mut update)
                     .is_ok()
             );
-            let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+            let mut conn = Session::<ServerRole>::try_connect().expect("connection");
             let first = Frame::new(1, &update)
                 .try_headers(Boundary::End, Block::More)
                 .expect("HEADERS");
@@ -145,7 +146,7 @@ fn index_alloc_error() {
 #[test]
 fn rejects_missing_name() {
     for chunk in [MISSING_INDEXED_NAME.len(), 1] {
-        let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+        let mut conn = Session::<ServerRole>::try_connect().expect("connection");
         let first = Frame::new(1, &[])
             .try_headers(Boundary::End, Block::More)
             .expect("HEADERS");

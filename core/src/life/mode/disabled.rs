@@ -1,6 +1,6 @@
 //! Disabled lifecycle observation.
 
-use std::convert::Infallible;
+use std::{convert::Infallible, marker::PhantomData};
 
 use o3::buffer::hold::evidence;
 
@@ -27,21 +27,6 @@ impl<C: Copy, S: Copy> life::Mode<C, S> for Disabled {
         C: 'a,
         S: 'a;
 
-    fn response_committed(
-        &mut self,
-        _: exchange::Id<C, S>,
-        _: usize,
-        _: evidence::Off,
-        _: evidence::Off,
-    ) {}
-
-    fn retained(
-        &mut self,
-        _: exchange::Id<C, S>,
-        _: evidence::Off,
-        _: sark_http::owner::Change,
-    ) {}
-
     fn observer(&mut self) -> Option<&mut Self::Observer> {
         None
     }
@@ -66,8 +51,7 @@ impl<E, O> endpoint::Mode<E, O> for Disabled {
 }
 
 impl<C: Copy> sequence::Mode<C> for Disabled {
-    const UNOBSERVED: Option<sequence::Unobserved<Self>> =
-        Some(sequence::Unobserved(core::marker::PhantomData));
+    const UNOBSERVED: Option<sequence::Unobserved<Self>> = Some(sequence::Unobserved(PhantomData));
 
     type Response = ();
     type Session = ();

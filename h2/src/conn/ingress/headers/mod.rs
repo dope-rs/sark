@@ -1,7 +1,7 @@
 use std::{iter, ops};
 
 use active::{Active, Source};
-use o3::buffer::{pool, write::consume::Consume as _};
+use o3::buffer::{pool, resident, storage::Shared, write::consume::Consume as _};
 use sark_core::{
     life::session,
     manifold::stream::{Boundary, Section},
@@ -11,11 +11,7 @@ use sark_http::{
     field::metadata::{
         block,
         hpack::decode,
-        section::{
-            rules,
-            state::{Selected, decode::Final},
-            storage,
-        },
+        section::{rules, state::Selected, storage},
     },
     payload::compress::dynamic::{mode, plan},
 };
@@ -56,7 +52,7 @@ pub(crate) enum Kind {
     },
     PushPromise {
         promised: stream::Nonzero,
-        associated: registry::Association,
+        associated: registry::raw::Association,
     },
 }
 
@@ -136,7 +132,7 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
 
     pub(crate) fn begin<
         'd,
-        C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+        C: session::Storage + Into<Shared<resident::State<'d>>>,
         A: rules::Push,
     >(
         &mut self,
@@ -188,10 +184,7 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
         Ok(())
     }
 
-    pub(crate) fn discard<
-        'd,
-        C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
-    >(
+    pub(crate) fn discard<'d, C: session::Storage + Into<Shared<resident::State<'d>>>>(
         &mut self,
         input: &mut header::Input<'_, '_, 'd, C>,
         part: Fragment,
@@ -218,7 +211,7 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
     pub(crate) fn prepare<
         'a,
         'd,
-        C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+        C: session::Storage + Into<Shared<resident::State<'d>>>,
         A: rules::Push,
         E: event::Evidence,
     >(
@@ -229,14 +222,39 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
     ) -> Result<header::Prepared<'a, 'd, P, C, E, K>, conn::Error> {
         let total = part.total;
         let event = events.vacant()?;
-        let (head, admit) = self.decode_all::<C, A>(input, part)?;
+        Self::admit(0, part.len, self.header_cap)?;
+        let bytes = input.get(part.range())?;
+        let lease = self
+            .header_pool
+            .try_acquire()?
+            .ok_or(conn::Error::HeaderDecodeFull {
+                used: self.header_slots,
+                limit: self.header_slots,
+            })?;
+        let (decoder, scratch) = self.decoder.take_idle()?;
+        let header = match decode::Header::try_new(lease, part.kind, self.connect, scratch) {
+            Ok(header) => header,
+            Err((scratch, cause)) => {
+                self.decoder = Mode::Idle(decoder, scratch);
+                return Err(conn::Error::Header(cause));
+            }
+        };
+        let (first, rest) = bytes.split();
+        let (decoder, scratch, head, admit) = match rest {
+            None => header.decode::<A>(decoder, first)?,
+            Some(rest) => header
+                .into_block(decoder)
+                .feed_all::<A>(iter::once(first).chain(rest))?
+                .finish()?,
+        };
+        self.decoder = Mode::Idle(decoder, scratch);
         let frame = input.prepare(total)?;
         Ok(header::Prepared::new(frame, event, head, admit))
     }
 
     pub(crate) fn feed_range<
         'd,
-        C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+        C: session::Storage + Into<Shared<resident::State<'d>>>,
         A: rules::Push,
     >(
         &mut self,
@@ -245,11 +263,15 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
     ) -> Result<(), conn::Error> {
         let len = range.len();
         let offset = range.start;
-        let bytes = input.bytes.prefix(usize::MAX).get(range).ok_or(conn::Error::InputRange {
-            offset,
-            need: len,
-            have: input.bytes.len(),
-        })?;
+        let bytes = input
+            .bytes
+            .prefix(usize::MAX)
+            .get(range)
+            .ok_or(conn::Error::InputRange {
+                offset,
+                need: len,
+                have: input.bytes.len(),
+            })?;
         self.feed_parts::<A>(len, bytes.fragments())
     }
 
@@ -280,7 +302,7 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
     pub(crate) fn resume<
         'a,
         'd,
-        C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+        C: session::Storage + Into<Shared<resident::State<'d>>>,
         A: rules::Push,
         E: event::Evidence,
     >(
@@ -314,7 +336,7 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
 
     pub(crate) fn finish_drop<
         'd,
-        C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+        C: session::Storage + Into<Shared<resident::State<'d>>>,
         A: rules::Push,
     >(
         &mut self,
@@ -355,44 +377,6 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
 
     pub(crate) fn try_head_mut(&mut self) -> Result<&mut Pending, conn::Error> {
         Ok(&mut self.decoder.try_mut()?.pending)
-    }
-
-    fn decode_all<
-        'd,
-        C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
-        A: rules::Push,
-    >(
-        &mut self,
-        input: &header::Input<'_, '_, 'd, C>,
-        part: Fragment,
-    ) -> Result<(Final<P, K>, decode::Admission), conn::Error> {
-        Self::admit(0, part.len, self.header_cap)?;
-        let bytes = input.get(part.range())?;
-        let lease = self
-            .header_pool
-            .try_acquire()?
-            .ok_or(conn::Error::HeaderDecodeFull {
-                used: self.header_slots,
-                limit: self.header_slots,
-            })?;
-        let (decoder, scratch) = self.decoder.take_idle()?;
-        let header = match decode::Header::try_new(lease, part.kind, self.connect, scratch) {
-            Ok(header) => header,
-            Err((scratch, cause)) => {
-                self.decoder = Mode::Idle(decoder, scratch);
-                return Err(conn::Error::Header(cause));
-            }
-        };
-        let (first, rest) = bytes.split();
-        let (decoder, scratch, head, admit) = match rest {
-            None => header.decode::<A>(decoder, first)?,
-            Some(rest) => header
-                .into_block(decoder)
-                .feed_all::<A>(iter::once(first).chain(rest))?
-                .finish()?,
-        };
-        self.decoder = Mode::Idle(decoder, scratch);
-        Ok((head, admit))
     }
 }
 

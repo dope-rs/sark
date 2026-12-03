@@ -7,7 +7,7 @@ use common::client::runtime::{
     calls::{Cancel, Reconnect, WAIT_PATHS, WAIT_RESPONSE},
     origins, peer, pools,
 };
-use dope::core::executor::task::{Join, batch, poll_fn, race::Race, wake::Waker};
+use dope::core::executor::task::{Join, PollFn, batch, context::wake::Waker, race::Race};
 use dope_test::harness::peer::{AcceptScript, TcpAcceptor};
 use o3::base::Either;
 use sark_client::protocol::response;
@@ -322,7 +322,7 @@ fn dynamic_dispatch_survives_cancel() {
                             let released = &released;
                             let gate = &gate;
                             let release = dope_fiber::fiber!('_ => async move {
-                                let ready = poll_fn(move |cx| {
+                                let ready = PollFn::new(move |cx| {
                                     if waiting.get() == 2 {
                                         Poll::Ready(())
                                     } else {

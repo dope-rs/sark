@@ -1,15 +1,31 @@
 use std::{marker, num::NonZero};
 
+use dope::core::random;
+use sark_core::life::session;
+
 use dynamic::plan;
 use o3::{
-    buffer::{pool, segments, segments::queue, storage::inline},
+    buffer::{
+        pool, resident, segments,
+        segments::queue,
+        storage::{self, inline},
+    },
     depot::{capacity::Count, map},
 };
-use sark_http::{field::metadata::block, payload::compress::dynamic};
+use sark_http::{
+    field::metadata::{block, section::rules},
+    payload::compress::dynamic::{self, hash},
+};
 
 use crate::{
-    Endpoint, conn,
-    conn::{ingress::payloads, outputs::limits},
+    Endpoint,
+    conn::{
+        self, event,
+        ingress::{self, input},
+        machine::{self, ops::state},
+        outputs::{self, limits},
+        registry,
+    },
     flow,
     frame::numbers,
 };
@@ -60,8 +76,6 @@ pub struct Settings {
     pub enable_connect_protocol: block::Connect,
 }
 
-pub(crate) type Wire = inline::Bytes<42>;
-
 impl Settings {
     pub const DEFAULT: Self = Self {
         header_table_size: crate::hpack::INITIAL_TABLE_SIZE,
@@ -109,8 +123,8 @@ impl Settings {
         Ok(())
     }
 
-    fn wire<R: crate::Role>(&self) -> Wire {
-        let mut bytes = Wire::from([0; 42]);
+    fn wire<R: crate::Role>(&self) -> inline::Bytes<42> {
+        let mut bytes = inline::Bytes::from([0; 42]);
         let params = [
             Some(Self::param(
                 numbers::SettingId::HeaderTableSize,
@@ -216,7 +230,7 @@ pub struct Validated<R: crate::Role> {
 
 #[derive(Clone, Copy)]
 pub(super) struct BufferPlans {
-    pub(super) retention: payloads::Plan,
+    pub(super) retention: input::Plan,
     pub(super) header_plan: pool::Layout,
     pub(super) inbound_header_list_cap: usize,
     pub(super) outbound_headers: limits::Block,
@@ -226,6 +240,81 @@ pub(super) struct BufferPlans {
 }
 
 impl<R: crate::Role> Validated<R> {
+    pub fn open<'d, F, C, A, E>(self) -> Result<machine::Connection<'d, R, F, C, A, E>, conn::Build>
+    where
+        F: rules::Policy,
+        C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
+        A: rules::Push,
+        E: event::Evidence,
+    {
+        let seed = random::Seed::acquire().map_err(conn::Build::Entropy)?;
+        self.open_seeded(hash::Seed::new(&seed))
+    }
+
+    pub fn open_seeded<'d, F, C, A, E>(
+        self,
+        seed: hash::Seed,
+    ) -> Result<machine::Connection<'d, R, F, C, A, E>, conn::Build>
+    where
+        F: rules::Policy,
+        C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
+        A: rules::Push,
+        E: event::Evidence,
+    {
+        self.build(seed, ingress::PrefacePhase::for_role::<R>())
+    }
+
+    pub(super) fn build<'d, F, C, A, E>(
+        &self,
+        seed: hash::Seed,
+        preface: ingress::PrefacePhase,
+    ) -> Result<machine::Connection<'d, R, F, C, A, E>, conn::Build>
+    where
+        F: rules::Policy,
+        C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
+        A: rules::Push,
+        E: event::Evidence,
+    {
+        use conn::Build;
+
+        let Self {
+            local,
+            recv_window_target: _,
+            streams,
+            egress,
+            hpack,
+            buffers,
+            marker: _,
+        } = *self;
+        let streams = registry::raw::Streams::try_new(streams).map_err(Build::Streams)?;
+        Ok(machine::Connection {
+            ingress: ingress::Ingress::try_new(ingress::Config {
+                capacity: buffers.ingress,
+                event_capacity: buffers.event_capacity,
+                retention: buffers.retention,
+                headers: ingress::Fields {
+                    plan: buffers.header_plan,
+                    decoder: hpack.decoder(),
+                    cap: buffers.inbound_header_list_cap,
+                    connect: local.enable_connect_protocol,
+                },
+                preface,
+            })
+            .map_err(Build::Ingress)?,
+            egress: outputs::Egress::try_new::<R>(
+                egress,
+                buffers.ingress.segments(),
+                hpack.encoder(),
+                buffers.outbound_headers,
+                buffers.header_wire,
+                seed,
+            )
+            .map_err(Build::Egress)?,
+            state: state::State::new(self, streams),
+            push: marker::PhantomData,
+        })
+    }
+
     pub fn new(config: Config) -> Result<Self, Error> {
         let Config {
             local_settings: local,
@@ -304,7 +393,7 @@ impl<R: crate::Role> Validated<R> {
             egress,
             hpack,
             buffers: BufferPlans {
-                retention: payloads::Plan {
+                retention: input::Plan {
                     permits,
                     segments: segments::Plan {
                         segments: retained.get(),
@@ -321,12 +410,10 @@ impl<R: crate::Role> Validated<R> {
             marker: marker::PhantomData,
         })
     }
-}
 
-impl<R: crate::Role> Validated<R> {
     /// Exact byte capacity admitted for the connection's input queue.
     #[doc(hidden)]
-    pub const fn inbound_capacity(&self) -> usize {
+    pub const fn input_cap(&self) -> usize {
         self.buffers.ingress.bytes().get()
     }
 

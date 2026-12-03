@@ -1,8 +1,11 @@
-use syn::{ext::IdentExt, visit::Visit};
+use std::iter;
+
+use syn::{ext::IdentExt, punctuated::Punctuated, visit::Visit};
 
 use crate::{
     app::{inputs, route},
-    runtime::paths::Paths,
+    handler::configs::{self, Attrs},
+    runtime::{H1, paths::Paths},
     types,
 };
 
@@ -24,7 +27,15 @@ pub(super) enum Mode {
     Stream {
         capacity: Option<syn::Expr>,
     },
-    Duplex,
+    Duplex {
+        upgrade: bool,
+    },
+}
+
+impl Mode {
+    pub(super) const fn is_upgrade(&self) -> bool {
+        matches!(self, Self::Duplex { upgrade: true })
+    }
 }
 
 pub(super) struct Entry {
@@ -32,7 +43,6 @@ pub(super) struct Entry {
     pub(super) inline: Option<Inline>,
     pub(super) path: syn::LitStr,
     pub(super) method: route::Method,
-    pub(super) upgrade: bool,
     pub(super) protocol: Option<syn::LitStr>,
     pub(super) guards: Vec<syn::TypePath>,
     pub(super) request: inputs::Request,
@@ -45,28 +55,11 @@ pub(super) struct Inline {
     pub(super) marker: syn::Ident,
     pub(super) output: syn::Ident,
     pub(super) bound: syn::Ident,
-    pub(super) attrs: crate::handler::configs::Attrs,
+    pub(super) attrs: Attrs,
 }
 
 impl Inline {
-    pub(super) fn unit(&self) -> bool {
-        matches!(&self.request, syn::Type::Tuple(tuple) if tuple.elems.is_empty())
-    }
-
-    pub(super) fn reject(&self, paths: &Paths) -> proc_macro2::TokenStream {
-        let core = &paths.core;
-        if self.unit() {
-            quote::quote!(::core::convert::Infallible)
-        } else {
-            quote::quote!(#core::route::Reject)
-        }
-    }
-
-    pub(super) fn definition(
-        &self,
-        paths: &Paths,
-        h1: crate::runtime::H1,
-    ) -> proc_macro2::TokenStream {
+    pub(super) fn definition(&self, paths: &Paths, h1: H1) -> proc_macro2::TokenStream {
         use quote::quote;
         let core = &paths.core;
         let http = &paths.http;
@@ -74,7 +67,7 @@ impl Inline {
         let bound = &self.bound;
         let request = &self.request;
         let target = quote!(#marker<#bound>);
-        let metadata = crate::handler::configs::build(
+        let metadata = configs::build(
             paths,
             &target,
             &quote!(<#bound>),
@@ -105,79 +98,40 @@ impl Inline {
         ranges: &proc_macro2::TokenStream,
         driver: &syn::Lifetime,
         context: Option<&proc_macro2::TokenStream>,
-        ready: bool,
     ) -> proc_macro2::TokenStream {
         use quote::quote;
         let core = &paths.core;
         let fiber = &paths.fiber;
         let symbols = &spec.state_generics;
-        let (state, env) = if spec.inferred_state() {
+        let (state, env) = if spec.is_inferred() {
             (quote!(_), syn::parse_quote!('_))
         } else {
             let state = spec.state.ty();
             (quote!(#state), symbols.lifetime("env"))
         };
-        let [raw, admitted, state_arg, timer_arg, result] =
-            symbols.locals(["__input", "__request", "__state", "__timer", "__value"]);
+        let [admitted, state_v, timer_v] = symbols.locals(["__request", "__state", "__timer"]);
         let request = &self.request;
-        let input =
-            quote!(#core::manifold::task::request::Input<#driver, #request, #inline, #ranges>);
-        let (input, normalize) = if ready {
-            (
-                quote!(<#request as #core::route::Own<#driver, #inline, #ranges>>::Ready),
-                quote!(let #admitted = #raw;),
-            )
-        } else if self.unit() {
-            (quote!(()), quote!(let #admitted = #raw;))
-        } else {
-            let normalize = crate::handler::normalize(
-                paths,
-                symbols,
-                request,
-                inline,
-                ranges,
-                driver,
-                &input,
-                &quote!(_),
-                &raw,
-                &admitted,
-            );
-            (input, normalize)
-        };
+        let input = quote!(<#request as #core::route::Own<#driver, #inline, #ranges>>::Ready);
         let bindings = self
             .closure
             .inputs
             .iter()
-            .zip([&admitted, &state_arg, &timer_arg])
+            .zip([&admitted, &state_v, &timer_v])
             .map(|(pattern, value)| quote!(let #pattern = #value;));
-        let annotation = match &self.closure.output {
-            syn::ReturnType::Default => None,
-            syn::ReturnType::Type(_, ty) => Some(quote!(: #ty)),
-        };
         let body = &self.closure.body;
         let mut closure = self.closure.clone();
-        closure.inputs = syn::punctuated::Punctuated::from_iter([syn::Pat::Type(syn::PatType {
+        closure.inputs = Punctuated::from_iter([syn::Pat::Type(syn::PatType {
             attrs: Vec::new(),
-            pat: Box::new(syn::parse_quote!((#raw, #state_arg, #timer_arg))),
+            pat: Box::new(syn::parse_quote!((#admitted, #state_v, #timer_v))),
             colon_token: Default::default(),
             ty: Box::new(syn::parse_quote!((
                 #input, &#env #state,
                 #fiber::dope::core::driver::schedule::clock::timer::Timer<#driver>,
             ))),
         })]);
-        closure.output = syn::ReturnType::Default;
-        let output = if ready {
-            quote!(#result)
-        } else {
-            quote!(::core::result::Result::Ok(#result))
-        };
         closure.body = Box::new(syn::parse_quote!({
-            #normalize
-            let #result #annotation = async {
-                #(#bindings)*
-                #body
-            }.await;
-            #output
+            #(#bindings)*
+            #body
         }));
         let business = match context {
             Some(context) => quote!((#context, #closure)),
@@ -192,7 +146,7 @@ impl Entry {
         &self,
         paths: &Paths,
         state: &syn::Type,
-        environment: &syn::Lifetime,
+        env: &syn::Lifetime,
     ) -> proc_macro2::TokenStream {
         if let Some(inline) = &self.inline {
             let request = &inline.request;
@@ -204,8 +158,8 @@ impl Entry {
             Mode::Sync | Mode::Stream { .. } | Mode::Fiber { .. } => {
                 quote::quote!(<#route as #core::manifold::Route<#state>>::Request)
             }
-            Mode::Duplex => {
-                quote::quote!(<#route as #core::duplex::Route<#environment, #state>>::Request)
+            Mode::Duplex { .. } => {
+                quote::quote!(<#route as #core::duplex::Route<#env, #state>>::Request)
             }
         }
     }
@@ -214,6 +168,19 @@ impl Entry {
 pub(super) enum State {
     Bound(syn::Type),
     Empty(syn::Type),
+    Declared {
+        ty: syn::Type,
+        state: syn::Type,
+        generics: types::Generics,
+        constructors: types::Generics,
+        application: syn::Ident,
+    },
+    Setup {
+        ty: syn::Type,
+        source: syn::Type,
+        generics: types::Generics,
+    },
+    Value(syn::Type),
 }
 
 #[derive(Clone, Copy)]
@@ -225,25 +192,19 @@ pub(super) enum Driver {
 impl State {
     pub(super) const fn ty(&self) -> &syn::Type {
         match self {
-            Self::Bound(ty) | Self::Empty(ty) => ty,
+            Self::Bound(ty)
+            | Self::Empty(ty)
+            | Self::Declared { ty, .. }
+            | Self::Setup { ty, .. }
+            | Self::Value(ty) => ty,
         }
     }
-}
-
-pub(super) struct Declaration {
-    pub(super) state: syn::Type,
-    pub(super) generics: types::Generics,
-    pub(super) constructors: types::Generics,
-    pub(super) application: syn::Ident,
 }
 
 pub(super) struct Spec {
     pub(super) vis: syn::Visibility,
     pub(super) name: proc_macro2::Ident,
     pub(super) state: State,
-    pub(super) scope: StateScope,
-    pub(super) setup: Option<(syn::Type, types::Generics)>,
-    pub(super) declaration: Option<Declaration>,
     pub(super) driver: Driver,
     pub(super) state_generics: types::Generics,
     pub(super) route_specs: Vec<Entry>,
@@ -259,65 +220,72 @@ pub(super) enum StateScope {
 }
 
 impl Spec {
-    pub(super) fn constructor_generics(&self) -> &types::Generics {
-        self.declaration
-            .as_ref()
-            .map_or(&self.state_generics, |value| &value.constructors)
+    pub(super) fn constructors(&self) -> &types::Generics {
+        match &self.state {
+            State::Declared {
+                constructors: ctors,
+                ..
+            } => ctors,
+            _ => &self.state_generics,
+        }
     }
 
-    pub(super) fn application_name(&self) -> &syn::Ident {
-        self.declaration
-            .as_ref()
-            .map_or(&self.name, |value| &value.application)
+    pub(super) fn name(&self) -> &syn::Ident {
+        match &self.state {
+            State::Declared {
+                application: app, ..
+            } => app,
+            _ => &self.name,
+        }
     }
 
-    pub(super) fn application_type(&self) -> proc_macro2::TokenStream {
+    pub(super) fn ty(&self) -> proc_macro2::TokenStream {
         use quote::quote;
-        let name = self.application_name();
-        if self.declaration.is_none() {
+        let name = self.name();
+        if !matches!(self.state, State::Declared { .. }) {
             return quote!(#name);
         }
-        let parameters = self.constructor_generics();
-        let lives = &parameters.lifetimes;
-        let arguments = &parameters.arguments;
+        let params = self.constructors();
+        let lives = &params.lifetimes;
+        let args = &params.arguments;
         let driver = matches!(self.driver, Driver::Present).then(|| quote!('d,));
-        quote!(#name<#driver #(#lives,)* #(#arguments,)*>)
+        quote!(#name<#driver #(#lives,)* #(#args,)*>)
     }
 
-    pub(super) fn inferred_state(&self) -> bool {
-        matches!(self.scope, StateScope::Value) || self.setup.is_some()
+    pub(super) fn is_inferred(&self) -> bool {
+        matches!(self.state, State::Value(_) | State::Setup { .. })
     }
 
-    pub(in crate::app) fn request_scope<'a>(
+    pub(in crate::app) fn scope<'a>(
         &self,
         entries: impl Iterator<Item = &'a Entry>,
     ) -> types::Generics {
         let entries = entries.collect::<Vec<_>>();
-        let independent = entries.iter().all(|entry| entry.inline.is_some())
+        let free = entries.iter().all(|entry| entry.inline.is_some())
             && !self.state_generics.referenced_by(
                 entries
                     .iter()
                     .filter_map(|entry| entry.inline.as_ref().map(|inline| &inline.request)),
             );
-        let mut scope = if independent {
+        let mut scope = if free {
             types::Generics::new(syn::Generics::default())
         } else {
             self.state_generics.clone()
         };
-        let driver = !independent && matches!(self.driver, Driver::Present);
-        let mut environment = false;
+        let driver = !free && matches!(self.driver, Driver::Present);
+        let mut env = false;
         for entry in entries {
             if let Some(inline) = &entry.inline {
                 scope.include(types::Lifetimes::new(&inline.request).named());
             } else {
                 scope.include(types::Lifetimes::new(&syn::Type::Path(entry.route.clone())).named());
             }
-            environment |= matches!(entry.mode, Mode::Duplex);
+            env |= matches!(entry.mode, Mode::Duplex { .. });
         }
         if driver {
             scope.include([syn::Lifetime::new("'d", proc_macro2::Span::call_site())]);
         }
-        if environment {
+        if env {
             scope.include([self.state_generics.lifetime("env")]);
         }
         scope
@@ -327,20 +295,20 @@ impl Spec {
         &self,
         entries: impl Iterator<Item = &'a Entry>,
     ) -> types::Generics {
-        let mut scope = self.request_scope(entries);
+        let mut scope = self.scope(entries);
         scope.include([syn::Lifetime::new("'d", proc_macro2::Span::call_site())]);
         scope
     }
 
-    pub(in crate::app) fn request_bounds<'a>(
+    pub(in crate::app) fn requests<'a>(
         &self,
         paths: &Paths,
         entries: impl Iterator<Item = &'a Entry>,
     ) -> proc_macro2::TokenStream {
-        self.scoped_request_bounds(paths, &self.state_generics, entries)
+        self.scope_bounds(paths, &self.state_generics, entries)
     }
 
-    pub(in crate::app) fn scoped_request_bounds<'a>(
+    pub(in crate::app) fn scope_bounds<'a>(
         &self,
         paths: &Paths,
         scope: &types::Generics,
@@ -349,7 +317,7 @@ impl Spec {
         use quote::quote;
         let core = &paths.core;
         let state = self.state.ty();
-        let environment = self.state_generics.lifetime("env");
+        let env = self.state_generics.lifetime("env");
         let clauses = &scope.predicates;
         let routes = entries.map(|entry| {
             if let Some(inline) = &entry.inline {
@@ -361,13 +329,13 @@ impl Spec {
                 Mode::Sync | Mode::Stream { .. } | Mode::Fiber { .. } => {
                     quote!(#route: #core::manifold::Route<#state>,)
                 }
-                Mode::Duplex => quote!(#route: #core::duplex::Route<#environment, #state>,),
+                Mode::Duplex { .. } => quote!(#route: #core::duplex::Route<#env, #state>,),
             }
         });
         quote!(#( #clauses, )* #( #routes )*)
     }
 
-    pub(in crate::app) fn invoke_bounds<'a>(
+    pub(in crate::app) fn invocations<'a>(
         &self,
         paths: &Paths,
         entries: impl Iterator<Item = &'a Entry>,
@@ -378,42 +346,38 @@ impl Spec {
         use quote::quote;
         let core = &paths.core;
         let state = self.state.ty();
-        let environment = self.state_generics.lifetime("env");
+        let env = self.state_generics.lifetime("env");
         let [value, frame, window] =
             self.state_generics
                 .lives(["__input_value", "__input_frame", "__input_ranges"]);
         let bounds = entries.filter(|entry| !matches!(entry.mode, Mode::Fiber { .. })).map(|entry| {
             let route = &entry.route;
-            let duplex = matches!(entry.mode, Mode::Duplex);
-            let request = entry.schema(paths, state, &environment);
+            let duplex = matches!(entry.mode, Mode::Duplex { .. });
+            let request = entry.schema(paths, state, &env);
             let codec = quote!(<#request as #core::route::Schema>::Body);
-            let bound = |lifetimes: proc_macro2::TokenStream, input: proc_macro2::TokenStream| {
+            let bound = |lives: proc_macro2::TokenStream, input: proc_macro2::TokenStream| {
                 let project = quote!(
-                    for<#lifetimes> #request: #core::route::Project<'d, #input, #ranges>,
+                    for<#lives> #request: #core::route::Project<'d, #input, #ranges>,
                 );
                 if duplex {
                     project
                 } else {
-                    quote!(#project for<#lifetimes> #route: #core::manifold::Invoke<'d, #state, #input, #ranges>,)
+                    quote!(#project for<#lives> #route: #core::manifold::Invoke<'d, #state, #input, #ranges>,)
                 }
             };
-            let ready = if duplex && !fresh {
-                bound(quote!(#value), quote!(
-                    &#value mut <#codec as #core::body::Buffer<'d>>::Ready<'static>
-                ))
-            } else if fresh {
+            let ready = if fresh || duplex {
                 bound(quote!(#value, #frame), quote!(
-                    &#value mut <#codec as #core::body::Buffer<'d>>::Ready<#frame>
+                    &#value mut <#codec as #core::body::flow::raw::Buffer<'d>>::Ready<#frame>
                 ))
             } else { proc_macro2::TokenStream::new() };
-            let output = (!(duplex && (!fresh || entry.upgrade))).then(|| bound(
+            let output = (!(duplex && (!fresh || entry.mode.is_upgrade()))).then(|| bound(
                 quote!(#value), quote!(
-                    &#value mut <#codec as #core::body::Buffer<'d>>::Output<#inline, #ranges>
+                    &#value mut <#codec as #core::body::flow::raw::Buffer<'d>>::Output<#inline, #ranges>
                 ),
             ));
-            let ranged = (fresh && !entry.upgrade).then(|| bound(
+            let ranged = (fresh && !entry.mode.is_upgrade()).then(|| bound(
                 quote!(#value, #frame, #window), quote!(
-                    &#value mut <#codec as #core::body::Buffer<'d>>::Ranged<#frame, #window, u32>
+                    &#value mut <#codec as #core::body::flow::raw::Buffer<'d>>::Ranged<#frame, #window, u32>
                 ),
             ));
             quote! {
@@ -425,8 +389,8 @@ impl Spec {
         quote!(#(#bounds)*)
     }
 
-    pub(in crate::app) fn decode_bounds(&self, paths: &Paths) -> proc_macro2::TokenStream {
-        let requests = self.request_bounds(paths, self.route_specs.iter());
+    pub(in crate::app) fn decode(&self, paths: &Paths) -> proc_macro2::TokenStream {
+        let requests = self.requests(paths, self.route_specs.iter());
         let heads = self.route_specs.iter().enumerate().map(|(index, entry)| {
             build_head_bound(
                 paths,
@@ -540,23 +504,23 @@ impl Spec {
                 .iter()
                 .any(|(service, _)| matches!(service.route.target, inputs::Target::Inline(_))))
         .then(|| (state.ty().clone(), family.clone()));
-        let declaration = if matches!(scope, StateScope::Driver) && setup.is_none() {
-            let original_state = state.ty().clone();
+        if matches!(scope, StateScope::Driver) && setup.is_none() {
+            let old_ty = state.ty().clone();
             let mut original = family.clone();
             let inferred = family.ident("__State");
-            let application = family.ident(&format!("__{}Application", name.unraw()));
+            let app = family.ident(&format!("__{}Application", name.unraw()));
             let types = routes
                 .iter()
                 .flat_map(|(service, guards)| {
                     let inputs::Target::Named(path) = &service.route.target else {
                         return Vec::new();
                     };
-                    ::core::iter::once(syn::Type::Path(path.clone()))
+                    iter::once(syn::Type::Path(path.clone()))
                         .chain(guards.iter().cloned().map(syn::Type::Path))
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>();
-            let capacities = routes
+            let limits = routes
                 .iter()
                 .filter_map(|(service, _)| match &service.route.kind {
                     inputs::Kind::Async { capacity, .. } | inputs::Kind::Stream { capacity } => {
@@ -565,30 +529,36 @@ impl Spec {
                     inputs::Kind::Sync => None,
                 })
                 .collect::<Vec<_>>();
-            let mut constructors = family.used_by(types.iter(), capacities.iter().copied(), true);
-            family = family.used_by(types.iter(), ::core::iter::empty(), false);
-            for parameters in [&mut family, &mut constructors] {
-                parameters.parameters.push(syn::parse_quote!(#inferred));
-                parameters.arguments.push(syn::parse_quote!(#inferred));
+            let mut ctors = family.used_by(types.iter(), limits.iter().copied(), true);
+            family = family.used_by(types.iter(), iter::empty(), false);
+            for params in [&mut family, &mut ctors] {
+                params.parameters.push(syn::parse_quote!(#inferred));
+                params.arguments.push(syn::parse_quote!(#inferred));
             }
             if matches!(driver, Driver::Present) {
                 original.include([syn::parse_quote!('d)]);
             }
-            state = State::Bound(syn::parse_quote!(#inferred));
-            Some(Declaration {
-                state: original_state,
+            state = State::Declared {
+                ty: syn::parse_quote!(#inferred),
+                state: old_ty,
                 generics: original,
-                constructors,
-                application,
-            })
-        } else {
-            None
-        };
+                constructors: ctors,
+                application: app,
+            };
+        }
         if matches!(scope, StateScope::Value) || setup.is_some() {
             let inferred = family.ident("__State");
             family.parameters.push(syn::parse_quote!(#inferred));
             family.arguments.push(syn::parse_quote!(#inferred));
-            state = State::Bound(syn::parse_quote!(#inferred));
+            let ty = syn::parse_quote!(#inferred);
+            state = match setup {
+                Some((source, generics)) => State::Setup {
+                    ty,
+                    source,
+                    generics,
+                },
+                None => State::Value(ty),
+            };
             driver = Driver::Present;
         }
         let specs = routes
@@ -616,9 +586,6 @@ impl Spec {
             vis,
             name,
             state,
-            scope,
-            setup,
-            declaration,
             driver,
             state_generics: family,
             route_specs: specs,
@@ -666,16 +633,16 @@ fn build_route_bound(
     captures: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     use quote::quote;
-    let [environment, stream] = generics.lives(["env", "stream"]);
+    let [env, stream] = generics.lives(["env", "stream"]);
     let core = &paths.core;
     let http = &paths.http;
     let h1 = &paths.h1;
     let route = &entry.route;
     let head = build_head_bound(paths, generics, entry, state_ty, captures);
-    let upgrade = entry.upgrade.then(|| {
+    let upgrade = entry.mode.is_upgrade().then(|| {
         quote! {
-            <#route as #core::duplex::Route<#environment, #state_ty>>::Session:
-                #h1::wire::head::websocket::Upgrade,
+            <#route as #core::duplex::Route<#env, #state_ty>>::Session:
+                #h1::sark_ws::server::Upgrade,
         }
     });
     let invoke = if entry.inline.is_some() {
@@ -690,9 +657,9 @@ fn build_route_bound(
                 >,
             },
             Mode::Fiber { .. } | Mode::Stream { .. } => task_bound(paths, entry, state_ty),
-            Mode::Duplex => quote! {
-                #route: #core::duplex::Route<#environment, #state_ty>,
-                <#route as #core::duplex::Route<#environment, #state_ty>>::Session:
+            Mode::Duplex { .. } => quote! {
+                #route: #core::duplex::Route<#env, #state_ty>,
+                <#route as #core::duplex::Route<#env, #state_ty>>::Session:
                     #core::duplex::Session<'d>,
             },
         }
@@ -739,7 +706,7 @@ fn build_head_bound(
         }
     });
     quote! {
-        <#schema as #core::route::Schema>::Head: #core::request::raw::Read<#schema>,
+        <#schema as #core::route::Schema>::Head: #core::request::Read<#schema>,
         #request
         #path
         #header
@@ -825,7 +792,7 @@ fn build_route_entry(
                 ));
             };
             let request = types::Lifetimes::new(&request.ty).anonymous("static");
-            let attrs = crate::handler::configs::Attrs::take(&mut closure.attrs)?;
+            let attrs = Attrs::take(&mut closure.attrs)?;
             let marker = symbols.ident(&format!("__Route{index:04}"));
             let output = symbols.ident(&format!("__Output{index:04}"));
             let bound = symbols.ident(&format!("__Bound{index:04}"));
@@ -859,7 +826,9 @@ fn build_route_entry(
     }
     let mode = if method == Method::Connect || upgrade {
         match (scope, entry.route.kind) {
-            (StateScope::Driver | StateScope::Value, inputs::Kind::Sync) => Mode::Duplex,
+            (StateScope::Driver | StateScope::Value, inputs::Kind::Sync) => {
+                Mode::Duplex { upgrade }
+            }
             (StateScope::Router, inputs::Kind::Sync) => {
                 return Err(syn::Error::new_spanned(
                     &route,
@@ -930,7 +899,6 @@ fn build_route_entry(
         inline,
         path,
         method,
-        upgrade,
         protocol: entry.protocol,
         guards,
         request: entry.request,

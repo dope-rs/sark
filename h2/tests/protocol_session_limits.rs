@@ -1,7 +1,7 @@
 use common::{
     hpack::{Fields, GET},
     protocol::{
-        self, Session,
+        Session,
         conn::{Control, Controls},
         session::{Authority, Frame, Wire},
     },
@@ -63,7 +63,7 @@ fn reuses_resource_capacity() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        (Wire::new(conn.output().first())
+        (Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol fixture"))
             == (Some((
@@ -80,7 +80,7 @@ fn reuses_resource_capacity() {
             Boundary::End,
         )
         .expect("protocol scenario precondition");
-    assert_eq!(conn.status().active_len(), 0);
+    assert_eq!(conn.status().streams().active_len(), 0);
     conn.transfer().drain(usize::MAX);
     conn.ingress()
         .ingest(
@@ -91,7 +91,9 @@ fn reuses_resource_capacity() {
         .expect("protocol scenario precondition");
     assert!(
         conn.status()
-            .has_stream(Id::new(5).expect("fixture domain"))
+            .streams()
+            .get(Id::new(5).expect("fixture domain"))
+            .is_some()
     );
 }
 
@@ -178,9 +180,9 @@ fn zero_limit_keeps_slots() {
             .expect("protocol fixture"),
         )
         .expect("protocol scenario precondition");
-    assert_eq!(conn.status().active_len(), 0);
+    assert_eq!(conn.status().streams().active_len(), 0);
     assert!(
-        (Wire::new(conn.output().first())
+        (Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol fixture"))
             == (Some((
@@ -192,7 +194,7 @@ fn zero_limit_keeps_slots() {
 
 #[test]
 fn goaway_tracks_peer_id() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     conn.ingress()
@@ -232,7 +234,7 @@ fn goaway_tracks_peer_id() {
     conn.transfer().drain(usize::MAX);
     conn.control().goaway(ErrorCode::NoError);
 
-    let out = conn.output().first();
+    let out = conn.output().0;
     let h = Header::parse(out).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::GoAway));
     let payload = &out[9..];
@@ -242,7 +244,7 @@ fn goaway_tracks_peer_id() {
 
 #[test]
 fn window_update_expands() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
 
     let id = conn
         .streams()
@@ -254,7 +256,9 @@ fn window_update_expands() {
         .expect("protocol scenario precondition");
     let before = conn
         .status()
-        .send_for(id)
+        .streams()
+        .get(id)
+        .map(|(_, value)| value.send_window())
         .expect("protocol scenario precondition")
         .value();
     conn.ingress()
@@ -266,7 +270,9 @@ fn window_update_expands() {
         .expect("protocol scenario precondition");
     let after = conn
         .status()
-        .send_for(id)
+        .streams()
+        .get(id)
+        .map(|(_, value)| value.send_window())
         .expect("protocol scenario precondition")
         .value();
     assert_eq!(after, before + 1000);
@@ -274,7 +280,7 @@ fn window_update_expands() {
 
 #[test]
 fn server_rejects_push() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     conn.ingress()
@@ -304,7 +310,7 @@ fn server_rejects_push() {
 
 #[test]
 fn reset_emits_and_evicts() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     conn.ingress()
@@ -322,7 +328,9 @@ fn reset_emits_and_evicts() {
 
     let key = conn
         .status()
-        .stream_key(Id::new(1).expect("fixture domain"))
+        .streams()
+        .get(Id::new(1).expect("fixture domain"))
+        .map(|(key, _)| key)
         .expect("active fixture stream");
     conn.streams()
         .try_cancel(key, ErrorCode::Cancel)
@@ -330,16 +338,18 @@ fn reset_emits_and_evicts() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(1).expect("fixture domain"))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .is_some()
     );
-    let out = conn.output().first();
+    let out = conn.output().0;
     let h = Header::parse(out).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::RstStream));
 }
 
 #[test]
 fn rejects_peer_parity() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     assert!(matches!(

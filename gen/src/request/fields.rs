@@ -171,7 +171,7 @@ pub(super) struct Fields {
 
 impl Fields {
     pub(super) fn collect(
-        body_param: &syn::Ident,
+        body_id: &syn::Ident,
         named: &mut syn::FieldsNamed,
         body: bodies::Plan,
     ) -> syn::Result<Self> {
@@ -194,14 +194,14 @@ impl Fields {
             named.named.iter_mut().try_fold(body, |body, field| {
                 if is_only(&field.attrs, "raw_body") {
                     body.try_raw(
-                        body_param,
+                        body_id,
                         field.ident.clone().ok_or_else(|| {
                             syn::Error::new_spanned(&*field, "named field required")
                         })?,
                         &mut field.ty,
                     )
                 } else if is_only(&field.attrs, "ascii_u64_body") {
-                    body.try_ascii_u64(
+                    body.try_u64(
                         field.ident.clone().ok_or_else(|| {
                             syn::Error::new_spanned(&*field, "named field required")
                         })?,
@@ -255,7 +255,7 @@ impl Fields {
                 ));
             }
             let raw = contains(&field.attrs, "raw_body");
-            let ascii_u64 = contains(&field.attrs, "ascii_u64_body");
+            let numeric = contains(&field.attrs, "ascii_u64_body");
             let len = contains(&field.attrs, "body_len");
             let auth = contains(&field.attrs, "authority");
             let kinds = [
@@ -263,7 +263,7 @@ impl Fields {
                 query.is_some(),
                 path.is_some(),
                 raw,
-                ascii_u64,
+                numeric,
                 len,
                 auth,
             ]
@@ -325,7 +325,7 @@ impl Fields {
                     ty: field.ty.clone(),
                 });
                 init.push(quote::quote!(#ident: #v_params.#ident));
-            } else if raw || ascii_u64 || len {
+            } else if raw || numeric || len {
             } else if auth {
                 if let Some((_, first)) = &peer {
                     let mut error = syn::Error::new_spanned(

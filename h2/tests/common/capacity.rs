@@ -1,4 +1,4 @@
-use std::{num::NonZero, ops::ControlFlow};
+use std::num::NonZero;
 
 use o3::alloc;
 use sark_core::manifold::stream::Boundary;
@@ -20,7 +20,7 @@ use sark_h2::{
 };
 use sark_http::field::{self, metadata::map::record::Entry};
 
-use crate::common::{headers::entry, hpack, retain::Error};
+use crate::common::{headers::entry, hpack};
 
 pub const POST: [field::Entry<'static>; 4] = [
     field::literal!(entry(b":method", b"POST")),
@@ -28,12 +28,6 @@ pub const POST: [field::Entry<'static>; 4] = [
     field::literal!(entry(b":path", b"/")),
     field::literal!(entry(b":authority", b"localhost")),
 ];
-
-pub fn try_start(client: &mut Connection<ClientRole>) -> Result<Id, conn::Error> {
-    client.streams().headers().request(POST, Boundary::More)
-}
-
-type Pair = (Connection<'static, ClientRole>, Connection<'static, ServerRole>, Id);
 
 pub struct Upload {
     config: Config,
@@ -51,12 +45,18 @@ impl Upload {
         })
     }
 
-    pub fn try_connect(self) -> Result<Pair, Build> {
+    pub fn try_connect<'d>(
+        self,
+    ) -> Result<(Connection<'d, ClientRole>, Connection<'d, ServerRole>, Id), Build> {
         let mut client = Connection::<ClientRole>::try_new().map_err(Build::Config)?;
-        let id = try_start(&mut client).map_err(Build::Connection)?;
+        let id = client
+            .streams()
+            .headers()
+            .request(POST, Boundary::More)
+            .map_err(Build::Connection)?;
         let mut server =
             Connection::<ServerRole>::with_config(self.config).map_err(Build::Config)?;
-        let outbound = client.output().first();
+        let outbound = client.output().0;
         let settings = Header::parse(&outbound[CLIENT_PREFACE.len()..]).map_err(Build::Parse)?;
         let head_end = CLIENT_PREFACE.len() + frame::HEADER_LEN + settings.length.into_usize();
         server
@@ -202,21 +202,3 @@ pub enum Build {
 
 pub const RESPONSE_OK: [field::Entry<'static>; 1] = [field::literal!(entry(b":status", b"200"))];
 pub const RETAINED_BODY: [u8; 4096] = [b'x'; 4096];
-
-pub fn try_wire() -> Result<(Vec<u8>, usize), Error> {
-    let mut client = Connection::<ClientRole>::try_new().map_err(Error::Config)?;
-    let stream = try_start(&mut client).map_err(Error::Connection)?;
-    let sent = client
-        .streams()
-        .try_send(stream, b"retained-payload", Boundary::End)
-        .map_err(Error::Connection)?;
-    if !matches!(sent, ControlFlow::Continue(written) if written == b"retained-payload".len()) {
-        return Err(Error::Data(sent));
-    }
-    let wire = client.output().first().to_vec();
-    let offset = wire
-        .windows(b"retained-payload".len())
-        .position(|bytes| bytes == b"retained-payload")
-        .ok_or(Error::Payload)?;
-    Ok((wire, offset))
-}

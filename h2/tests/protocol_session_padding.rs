@@ -46,7 +46,7 @@ fn padding_debits_wire() {
     .expect("test operation must succeed");
     assert!(conn.ingress().poll_event().is_some());
     conn.transfer().drain(usize::MAX);
-    let conn_old = conn.status().recv_window().value();
+    let conn_old = conn.status().flow().recv_window().value();
     (conn.ingress().ingest(
         &Frame::new(1, b"x")
             .try_padded(Boundary::End, 2)
@@ -61,10 +61,12 @@ fn padding_debits_wire() {
             ..
         })
             if data.chunks().flatten().eq(b"x".iter())));
-    assert_eq!(conn.status().recv_window().value(), conn_old - 4);
+    assert_eq!(conn.status().flow().recv_window().value(), conn_old - 4);
     assert_eq!(
         conn.status()
-            .recv_for(Id::new(1).expect("fixture domain"))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .map(|(_, value)| value.recv_window())
             .map(|flow| flow.value()),
         Some(0)
     );
@@ -94,7 +96,7 @@ fn padding_resets_stream() {
     .expect("test operation must succeed");
     assert!(conn.ingress().poll_event().is_some());
     conn.transfer().drain(usize::MAX);
-    let conn_old = conn.status().recv_window().value();
+    let conn_old = conn.status().flow().recv_window().value();
     (conn.ingress().ingest(
         &Frame::new(1, b"x")
             .try_padded(Boundary::More, 2)
@@ -104,16 +106,18 @@ fn padding_resets_stream() {
     .expect("test operation must succeed");
 
     assert!(
-        (Wire::new(conn.output().first())
+        (Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol fixture"))
             == (Some((Id::new(1).expect("fixture domain"), ErrorCode::FlowControl)))
     );
-    assert_eq!(conn.status().recv_window().value(), conn_old - 4);
+    assert_eq!(conn.status().flow().recv_window().value(), conn_old - 4);
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(1).expect("fixture domain"))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .is_some()
     );
     assert!(matches!(
         conn.ingress().poll_event(),

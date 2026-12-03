@@ -8,14 +8,13 @@ pub use target::Target;
 use crate::{conn::{config, outputs::limits}, frame};
 
 pub mod app;
-pub(crate) mod payload;
+pub mod payload;
 #[doc(hidden)]
 pub mod response;
 #[doc(hidden)]
 pub mod runtime;
 pub mod service;
 pub(crate) mod state;
-pub mod sync;
 mod target;
 pub mod task;
 
@@ -59,10 +58,10 @@ impl Config {
 const EVENT_CAPACITY: usize = 64;
 
 /// Server limits and protocol settings awaiting joint connection admission.
-pub struct Plan {
-    config: Config,
-    receive: settings::Receive,
-    protocol: config::Config,
+pub struct Plan<I = settings::Receive, L = Config, P = config::Config> {
+    config: L,
+    receive: I,
+    protocol: P,
 }
 
 impl Plan {

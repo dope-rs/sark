@@ -5,7 +5,7 @@ use dope::core::driver::{
     route::Identity,
     schedule::{app, ready::wake},
 };
-use dope::core::executor::task::Context;
+use dope::core::executor::task::context::Context;
 use o3::depot::queue::resident::{self, Fixed};
 use wake::queue;
 

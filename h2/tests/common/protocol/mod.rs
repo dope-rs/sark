@@ -22,14 +22,20 @@ use sark_http::{
 
 use crate::common::{INITIAL_SETTINGS, headers::entry};
 
-pub struct Session<'a, 'd, R: Role, P: Policy, C: Storage, A: Push>
-where
+pub struct Session<
+    'a,
+    'd,
+    R: Role,
+    A: Push = RejectPush,
+    P: Policy = RetainRaw,
+    C: Storage = Shared,
+> where
     C: Into<Shared<resident::State<'d>>>,
 {
     conn: &'a mut Connection<'d, R, P, C, A>,
 }
 
-impl<'a, 'd, R: Role, P: Policy, C: Storage, A: Push> Session<'a, 'd, R, P, C, A>
+impl<'a, 'd, R: Role, P: Policy, C: Storage, A: Push> Session<'a, 'd, R, A, P, C>
 where
     C: Into<Shared<resident::State<'d>>>,
 {
@@ -50,18 +56,20 @@ where
     }
 }
 
-pub fn try_connection<R: Role>() -> Result<Connection<'static, R>, ReplyError> {
-    rules::Settings::default().try_connect()
-}
-
-pub fn try_push<A: Push>()
--> Result<Connection<'static, ClientRole, RetainRaw, Shared, A>, ReplyError> {
-    rules::Settings::default().try_connect()
+impl<'d, R: Role, A: Push> Session<'_, 'd, R, A> {
+    pub fn try_connect() -> Result<Connection<'d, R, RetainRaw, Shared, A>, ReplyError> {
+        let mut conn =
+            Connection::<R, RetainRaw, Shared, A>::try_new().map_err(ReplyError::Config)?;
+        Session::new(&mut conn)
+            .try_prime()
+            .map_err(ReplyError::Protocol)?;
+        Ok(conn)
+    }
 }
 
 pub mod conn;
 
-pub mod content_length;
+pub mod length;
 
 pub mod rules;
 
@@ -75,7 +83,7 @@ pub enum OpenError {
     Protocol(Error),
 }
 
-impl Session<'_, '_, ClientRole, RetainRaw, Shared, RejectPush> {
+impl Session<'_, '_, ClientRole> {
     pub fn try_open(self) -> Result<Id, OpenError> {
         use sark_core::manifold::stream::Boundary;
 
@@ -95,7 +103,7 @@ impl Session<'_, '_, ClientRole, RetainRaw, Shared, RejectPush> {
 
 pub mod preface;
 
-impl<'d> Session<'_, 'd, ServerRole, RetainRaw, Shared<resident::State<'d>>, RejectPush> {
+impl<'d> Session<'_, 'd, ServerRole, RejectPush, RetainRaw, Shared<resident::State<'d>>> {
     pub fn try_request(
         budget: resident::Budget<'d>,
     ) -> Result<
@@ -134,7 +142,7 @@ impl<'d> Session<'_, 'd, ServerRole, RetainRaw, Shared<resident::State<'d>>, Rej
             .headers()
             .request(fields, boundary)
             .map_err(ReplyError::Protocol)?;
-        Self::try_input(budget, iter::once(client.output().first()))
+        Self::try_input(budget, iter::once(client.output().0))
     }
 
     pub fn try_input<'wire>(
@@ -148,7 +156,7 @@ impl<'d> Session<'_, 'd, ServerRole, RetainRaw, Shared<resident::State<'d>>, Rej
         ReplyError,
     > {
         let plan = Validated::new(Config::default()).map_err(ReplyError::Config)?;
-        let mut server = Connection::from_plan(plan).map_err(ReplyError::Build)?;
+        let mut server = plan.open().map_err(ReplyError::Build)?;
         server
             .ingress()
             .try_bind(budget)
@@ -170,7 +178,7 @@ impl<'d> Session<'_, 'd, ServerRole, RetainRaw, Shared<resident::State<'d>>, Rej
     }
 }
 
-impl<'d, P: Policy> Session<'_, 'd, ServerRole, P, Shared<resident::State<'d>>, RejectPush> {
+impl<'d, P: Policy> Session<'_, 'd, ServerRole, RejectPush, P, Shared<resident::State<'d>>> {
     pub fn try_finish(self) -> Result<(), ReplyError> {
         let conn = self.conn;
         let id = match conn.ingress().poll_event() {
@@ -190,7 +198,7 @@ impl<'d, P: Policy> Session<'_, 'd, ServerRole, P, Shared<resident::State<'d>>, 
     }
 }
 
-impl<P: Policy, A: Push> Session<'_, '_, ClientRole, P, Shared, A> {
+impl<P: Policy, A: Push> Session<'_, '_, ClientRole, A, P> {
     pub fn try_start(self) -> Result<(), Error> {
         self.conn
             .streams()

@@ -75,6 +75,9 @@ impl Content {
 
 /// Consumes one body into the admitted output without repeating its size check.
 pub trait Encode: Sized {
+    /// Upper bound for the admitted encoding limit, or usize::MAX when unknown.
+    const MAX_LEN: usize = usize::MAX;
+
     fn encode<W>(self, out: &mut W) -> Result<(), consume::Error>
     where
         W: Sink<Error = consume::Error>;

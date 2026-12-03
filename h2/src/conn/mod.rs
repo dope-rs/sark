@@ -17,7 +17,7 @@ pub(crate) mod ingress;
 pub mod machine;
 pub(crate) use sark_http::preface;
 pub mod outputs;
-pub(crate) mod registry;
+pub mod registry;
 
 pub use error::Error;
 use outputs::payloads;

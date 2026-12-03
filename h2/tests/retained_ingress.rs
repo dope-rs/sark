@@ -1,4 +1,4 @@
-use std::{iter, num::NonZero, pin::Pin};
+use std::{iter, num::NonZero, ops::ControlFlow, pin::Pin};
 
 use o3::{
     base::cell::region,
@@ -20,8 +20,8 @@ use sark_http::field::metadata::section::rules;
 pub mod common;
 
 use common::{
-    capacity::{Upload, try_start, try_wire},
-    retain::{Frames, GOAWAY, Ingress, fragments},
+    capacity::{POST, Upload},
+    retain::{self, Frames, GOAWAY, Ingress, fragments},
 };
 
 #[test]
@@ -71,24 +71,27 @@ fn reuses_retained_owners() {
             .try_budget(65 * 512, token.proof())
             .expect("body budget");
         let mut client = Connection::<ClientRole>::try_new().expect("client");
-        let stream = try_start(&mut client).expect("request");
+        let stream = client
+            .streams()
+            .headers()
+            .request(POST, Boundary::More)
+            .expect("request");
         let plan = Validated::new(Config {
             payload_capacity: capacity::Payload::new(66, 1).expect("retained bodies"),
             ..Config::default()
         })
         .expect("server config");
-        let mut server =
-            Connection::<ServerRole, rules::RetainRaw, Shared<resident::State<'_>>>::from_plan(plan)
-                .expect("server");
+        let mut server: Connection<ServerRole, rules::RetainRaw, Shared<resident::State<'_>>> =
+            plan.open().expect("server");
         server.ingress().try_bind(budget).expect("bind authority");
         server
             .ingress()
-            .ingest(client.output().first())
+            .ingest(client.output().0)
             .expect("request head");
         while server.ingress().poll_event().is_some() {}
         client
             .ingress()
-            .ingest(server.output().first())
+            .ingest(server.output().0)
             .expect("peer settings");
         while client.ingress().poll_event().is_some() {}
         client.transfer().drain(usize::MAX);
@@ -103,7 +106,9 @@ fn reuses_retained_owners() {
             lease.try_append(&record).expect("record fits").commit();
             server
                 .ingress()
-                .ingest_owned(Shared::<resident::State<'_>>::from(lease.freeze().into_shared()))
+                .ingest_owned(Shared::<resident::State<'_>>::from(
+                    lease.freeze().into_shared(),
+                ))
                 .expect("record ingress");
             while let Some(event) = server.ingress().poll_event() {
                 if let Event::Data { data, boundary, .. } = event {
@@ -118,7 +123,7 @@ fn reuses_retained_owners() {
         assert_eq!(pool.available(), 65);
         client
             .ingress()
-            .ingest(server.output().first())
+            .ingest(server.output().0)
             .expect("PING reply");
         assert!(iter::from_fn(|| client.ingress().poll_event()).any(|event| {
             matches!(event, Event::Ping { ack: Ack::Complete, opaque: actual } if actual == opaque)
@@ -130,7 +135,9 @@ fn reuses_retained_owners() {
         lease.try_append(&end).expect("frame fits").commit();
         server
             .ingress()
-            .ingest_owned(Shared::<resident::State<'_>>::from(lease.freeze().into_shared()))
+            .ingest_owned(Shared::<resident::State<'_>>::from(
+                lease.freeze().into_shared(),
+            ))
             .expect("END_STREAM ingress");
         assert!(
             matches!(server.ingress().poll_event(), Some(Event::Data { data, boundary: Boundary::End, .. }) if data.is_empty())
@@ -234,11 +241,7 @@ fn retains_live_events() {
         }
         .expect("retained event must be DATA");
         assert!((data.count()) == (count));
-        assert!(
-            data.chunks()
-                .flatten()
-                .eq(b"abcde".iter())
-        );
+        assert!(data.chunks().flatten().eq(b"abcde".iter()));
     }
 }
 
@@ -282,11 +285,7 @@ fn resumes_frame() {
         }
         .expect("first event must be DATA");
         assert!((data.count()) == (segments::Count::new(5)));
-        assert!(
-            data.chunks()
-                .flatten()
-                .eq(b"abcde".iter())
-        );
+        assert!(data.chunks().flatten().eq(b"abcde".iter()));
     }
 
     server.ingress().resume().expect("resume ingress");
@@ -300,11 +299,7 @@ fn resumes_frame() {
     }
     .expect("resumed event must be DATA");
     assert!((data.count()) == (segments::Count::new(5)));
-    assert!(
-        data.chunks()
-            .flatten()
-            .eq(b"abcde".iter())
-    );
+    assert!(data.chunks().flatten().eq(b"abcde".iter()));
 }
 
 #[test]
@@ -333,10 +328,29 @@ fn retains_fragments() {
         }
         .expect("retained fragment event must be DATA");
         assert!((data.count()) == (segments::Count::new(5)));
-        assert!(
-            data.chunks()
-                .flatten()
-                .eq(b"abcde".iter())
-        );
+        assert!(data.chunks().flatten().eq(b"abcde".iter()));
     }
+}
+
+fn try_wire() -> Result<(Vec<u8>, usize), retain::Error> {
+    use common::retain::Error;
+    let mut client = Connection::<ClientRole>::try_new().map_err(Error::Config)?;
+    let stream = client
+        .streams()
+        .headers()
+        .request(POST, Boundary::More)
+        .map_err(Error::Connection)?;
+    let sent = client
+        .streams()
+        .try_send(stream, b"retained-payload", Boundary::End)
+        .map_err(Error::Connection)?;
+    if !matches!(sent, ControlFlow::Continue(written) if written == b"retained-payload".len()) {
+        return Err(Error::Data(sent));
+    }
+    let wire = client.output().0.to_vec();
+    let offset = wire
+        .windows(b"retained-payload".len())
+        .position(|bytes| bytes == b"retained-payload")
+        .ok_or(Error::Payload)?;
+    Ok((wire, offset))
 }

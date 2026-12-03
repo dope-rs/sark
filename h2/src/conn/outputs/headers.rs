@@ -79,12 +79,8 @@ impl Encoder {
         self.prepared.is_none()
     }
 
-    pub(crate) fn capacity(&self) -> usize {
-        self.encoder.capacity()
-    }
-
-    pub(crate) fn table_limit(&self) -> usize {
-        self.encoder.max_size()
+    pub(in crate::conn) fn hpack(&self) -> &encode::Encoder {
+        &self.encoder
     }
 
     pub(crate) fn select(&mut self, key: stream::Key) -> Option<NonNull<Encoded>> {
@@ -137,15 +133,15 @@ impl Encoder {
         self.prepared.as_ref().map(Encoded::stream)
     }
 
-    pub(crate) fn discard(&mut self, key: stream::Key) -> bool {
+    pub(crate) fn discard(&mut self, key: stream::Key) -> ControlFlow<()> {
         let owner = ptr::from_mut(self);
         // SAFETY: this exclusive owner has no outstanding selected loan.
         let Some(selected) = (unsafe { &mut *owner }).select(key) else {
-            return false;
+            return ControlFlow::Break(());
         };
         // SAFETY: select issued this owner's sole live field loan.
         unsafe { Self::discard_selected(owner, selected) };
-        true
+        ControlFlow::Continue(())
     }
 
     pub(crate) fn prepare<S: field::Source>(

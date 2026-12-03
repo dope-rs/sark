@@ -1,16 +1,21 @@
 use std::{iter, num};
 
 use dope::core::executor::task::time::sleep;
+use o3::{alloc, buffer::storage::range};
 use sark_h3::{conn, conn::options, manifold};
-use sark_http::field;
+use sark_http::field::{self, metadata::block};
 mod charge;
 pub mod ledger;
 pub mod request;
 use std::{cell, cell::Cell, net, rc, rc::Rc, time::Instant};
 
-use crate::common::h3::proof::request::Spec;
+use crate::common::{chunks, h3::proof::request::Spec};
 use dope::{
-    core::{driver::result::SubmitError, executor, io::datagram::ReceiveError},
+    core::{
+        driver::result::SubmitError,
+        executor::{self, session},
+        io::{Report, datagram::ReceiveError},
+    },
     manifold::network::datagram::RejectCause,
 };
 use dope_quic::{
@@ -24,8 +29,6 @@ use dope_test::{
     harness::{observe::VecCellExt as _, signals::Progress},
 };
 use ledger::Trace;
-
-pub(super) type Result<T> = std::result::Result<T, Failure>;
 
 pub(crate) const LISTENER: u8 = 17;
 
@@ -119,7 +122,7 @@ pub struct Proof<'a> {
     pub trace: Trace,
     pub cancel: Cancel,
     pub network: Network,
-    pub stream: Rc<crate::common::chunks::Trace>,
+    pub stream: Rc<chunks::Trace>,
 }
 
 /// Keeps the coupled proof borrowed while failure reporting stays independent.
@@ -136,11 +139,11 @@ impl<'a> Shared<'a> {
         }
     }
 
-    pub(crate) fn read(&self) -> Result<cell::Ref<'_, Proof<'a>>> {
+    pub(crate) fn read(&self) -> Result<cell::Ref<'_, Proof<'a>>, Failure> {
         self.proof.try_borrow().map_err(Failure::Borrow)
     }
 
-    pub(crate) fn write(&self) -> Result<cell::RefMut<'_, Proof<'a>>> {
+    pub(crate) fn write(&self) -> Result<cell::RefMut<'_, Proof<'a>>, Failure> {
         self.proof.try_borrow_mut().map_err(Failure::BorrowMut)
     }
 
@@ -178,15 +181,15 @@ impl Failures {
 
     pub(crate) fn try_wait<'d>(
         &self,
-        app: &mut executor::session::App<
+        app: &mut session::App<
             '_,
             '_,
             'd,
             impl executor::raw::App<'d>,
-            impl dope::core::io::Report,
+            impl Report,
             impl executor::Startup,
         >,
-    ) -> std::result::Result<(), fibers::Run> {
+    ) -> Result<(), fibers::Run> {
         match fibers::TEST.try_wait(app, self, 1)? {
             fibers::Wait::Reached => Ok(()),
             fibers::Wait::Deadline => Err(fibers::Run::Deadline),
@@ -248,7 +251,7 @@ impl<'a> Proof<'a> {
         let count = requests.len();
         Self {
             requests,
-            stream: Rc::new(crate::common::chunks::Trace::default()),
+            stream: Rc::new(chunks::Trace::default()),
             replies: Replies {
                 streams: vec![None; count],
                 bodies: iter::repeat_with(Vec::new).take(count).collect(),
@@ -274,7 +277,7 @@ impl<'a> Proof<'a> {
                 goaway: None,
                 protocol: options::Config {
                     protocol: options::Protocol {
-                        extended_connect: field::metadata::block::Connect::Enabled,
+                        extended_connect: block::Connect::Enabled,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -295,7 +298,7 @@ impl<'a> Proof<'a> {
             .position(|item| *item == Some((conn, stream)))
     }
 
-    pub(crate) fn tail(&mut self, slot: usize) -> Result<Option<(Id, request::Data<'a>)>> {
+    pub(crate) fn tail(&mut self, slot: usize) -> Result<Option<(Id, request::Data<'a>)>, Failure> {
         let request = self.requests[slot];
         if !request.data.defer_tail || self.replies.tails_sent[slot] {
             return Ok(None);
@@ -396,11 +399,12 @@ pub enum Metric {
 
 #[derive(Debug)]
 pub enum Failure {
-    Allocation(o3::alloc::Error),
+    Params(param::Error),
+    Allocation(alloc::Error),
     Borrow(cell::BorrowError),
     BorrowMut(cell::BorrowMutError),
     Field(field::Error),
-    Range(o3::buffer::storage::range::Error),
+    Range(range::Error),
     Scenario(String),
     Receive(manifold::Error),
     Socket(ReceiveError),

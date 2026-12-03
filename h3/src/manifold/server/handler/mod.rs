@@ -1,18 +1,25 @@
 //! QUIC mux handler that drives generated HTTP/3 tasks.
-use std::{marker, net::SocketAddr, pin::Pin};
+use std::{marker, net::SocketAddr, num::NonZero, pin::Pin};
 
 use dope::{
     core::{
         driver::{result::SubmitCause, route, schedule, schedule::clock},
         io::datagram::{ReceiveError, Residency},
     },
-    manifold::network::datagram::{RejectCause, send},
+    manifold::network::datagram::{
+        RejectCause, send,
+        send::owners::{Flight, Queued},
+    },
 };
 use dope_quic::{
-    conn::{id, scope, stream::BoundEvent},
-    errors,
-    runtime::{mux, mux::handler},
-    stream::{self, Retain},
+    conn::{id, scope, stream::BoundEvent, wire::ingress::events},
+    errors::{self, detail},
+    runtime::{
+        mux,
+        mux::handler::{self, writable},
+    },
+    rustls,
+    stream::{Retain, release, send::admit},
     wire::stream::Id,
 };
 use o3::buffer::hold::evidence;
@@ -32,7 +39,7 @@ use crate::{
     frame, manifold,
     manifold::{
         owners,
-        server::{self, deadline, failure, rotation, task},
+        server::{self, Session, deadline, failure, rotation, startup, task, task::ingress::head},
     },
 };
 use task::receive;
@@ -45,7 +52,7 @@ pub struct Handler<'d, R: Spec<'d>, O, L = session::Disabled, E = deadline::Disa
     #[pin]
     pub(super) router: R,
     observer: O,
-    config: server::Setup,
+    config: startup::Setup,
     seed: hash::Seed,
     lifetime: L,
     deadline: E,
@@ -57,7 +64,7 @@ where
 {
     pub fn new(
         router: R,
-        mut config: server::Setup,
+        mut config: startup::Setup,
         observer: M,
         lifetime: L,
         deadline: E,
@@ -77,36 +84,6 @@ where
             driver: marker::PhantomData,
         }
     }
-    fn accept<'scope, const ID: u8, const FLUSH: bool, B>(
-        self: Pin<&'scope mut Self>,
-        state: &'scope mut server::Session<'d, R, ID, L, E::State, M::Retention>,
-        mut conn: scope::Access<'scope, 'd, ID, B>,
-        handle: id::Handle<id::Driver<'d>, ID>,
-        event: BoundEvent<'scope>,
-        now: clock::Moment<'d>,
-    ) -> mux::Disposition
-    where
-        L: rotation::Policy<'d>,
-        E: deadline::Policy<'d>,
-        R: server::Application<'d, ID>,
-        M: server::Mode<'d, ID>,
-        B: Retain<'d>,
-    {
-        let this = self.project();
-        let result = receive::accept::<FLUSH, R, M, L, E::State, ID, B>(
-            state,
-            this.router,
-            this.observer,
-            &mut conn,
-            handle,
-            manifold::Notification::resident(event),
-            now,
-        );
-        conn.sync_deadline(state.deadline());
-        conn.set_ready(state.has_work());
-        result
-    }
-
     fn settled<const ID: u8>(
         self: Pin<&mut Self>,
         owner: send::Owner<'d, route::KeyTag<ID>>,
@@ -143,14 +120,14 @@ where
 impl<'d, R, O, L, E, const ID: u8, B> handler::Handler<'d, ID, B, id::Driver<'d>>
     for Handler<'d, R, O, L, E>
 where
-    R: server::Application<'d, ID>,
+    R: head::Application<'d, ID>,
     O: server::Mode<'d, ID>,
     L: rotation::Policy<'d>,
     E: deadline::Policy<'d>,
     B: Retain<'d>,
 {
-    type Connection = server::Session<'d, R, ID, L, E::State, O::Retention>;
-    type Writable = handler::writable::Off;
+    type Connection = Session<'d, R, ID, L, E::State, O::Retention>;
+    type Writable = writable::Off;
 
     const ESTABLISHED: bool = true;
     const STREAMS: bool = true;
@@ -165,8 +142,7 @@ where
         handle: id::Handle<id::Driver<'d>, ID>,
     ) -> Option<Self::Connection> {
         let view = self.as_ref().project_ref();
-        let session = match server::Session::try_new(view.config, view.deadline, view.seed.clone())
-        {
+        let session = match Session::try_new(view.config, view.deadline, view.seed.clone()) {
             Ok(session) => session,
             Err(error) => {
                 failure::Sink::failure(
@@ -180,7 +156,7 @@ where
                 return None;
             }
         };
-        if let Err(cause) = server::Application::register(
+        if let Err(cause) = head::Application::register(
             self.as_ref().project_ref().router,
             owner::Owner::from(handle),
         ) {
@@ -239,7 +215,7 @@ where
             manifold::close_connection_scoped(&mut conn, frame::ErrorCode::Internal);
             return;
         }
-        conn.sync_deadline(state.deadline());
+        conn.set_deadline(state.deadline());
         life::Mode::observe(this.observer, life::Event::SessionEstablished(handle));
         conn.set_ready(state.has_work());
     }
@@ -247,23 +223,41 @@ where
     fn stream<'scope>(
         self: Pin<&'scope mut Self>,
         state: &'scope mut Self::Connection,
-        conn: scope::Access<'scope, 'd, ID, B>,
+        mut conn: scope::Access<'scope, 'd, ID, B>,
         handle: id::Handle<id::Driver<'d>, ID>,
         event: BoundEvent<'scope>,
         now: clock::Moment<'d>,
     ) -> mux::Disposition {
-        self.accept::<ID, true, B>(state, conn, handle, event, now)
+        let this = self.project();
+        receive::accept::<true, R, O, L, E::State, ID, B>(
+            state,
+            this.router,
+            this.observer,
+            &mut conn,
+            handle,
+            manifold::Notification::resident(event),
+            now,
+        )
     }
 
     fn early_stream<'scope>(
         self: Pin<&'scope mut Self>,
         state: &'scope mut Self::Connection,
-        conn: scope::Access<'scope, 'd, ID, B>,
+        mut conn: scope::Access<'scope, 'd, ID, B>,
         handle: id::Handle<id::Driver<'d>, ID>,
         event: BoundEvent<'scope>,
         now: clock::Moment<'d>,
     ) -> mux::Disposition {
-        self.accept::<ID, false, B>(state, conn, handle, event, now)
+        let this = self.project();
+        receive::accept::<false, R, O, L, E::State, ID, B>(
+            state,
+            this.router,
+            this.observer,
+            &mut conn,
+            handle,
+            manifold::Notification::resident(event),
+            now,
+        )
     }
 
     fn closing<'scope>(
@@ -284,7 +278,7 @@ where
         let mut this = self.project();
         let snapshot = state.cancel_owned(this.router.as_mut(), this.observer, handle);
         if let Err(cause) =
-            server::Application::try_retire(this.router.as_ref(), owner::Owner::from(handle))
+            head::Application::try_retire(this.router.as_ref(), owner::Owner::from(handle))
         {
             life::Mode::diagnostic(this.observer, &cause);
         }
@@ -328,14 +322,16 @@ where
     fn accepted(
         self: Pin<&mut Self>,
         endpoint: id::Domain<id::Driver<'d>, ID>,
-        owner: send::owners::Queued<'d, route::KeyTag<ID>>,
+        owner: Queued<'d, route::KeyTag<ID>>,
         _: SocketAddr,
         bytes: usize,
         shape: handler::Shape,
     ) {
-        let (datagrams, segmented) = match shape {
-            handler::Shape::Plain => (std::num::NonZero::<usize>::MIN, false),
-            handler::Shape::Segmented { datagrams, .. } => (datagrams, true),
+        let (count, split) = match shape {
+            handler::Shape::Plain => (NonZero::<usize>::MIN, false),
+            handler::Shape::Segmented {
+                datagrams: count, ..
+            } => (count, true),
         };
         Mode::observe(
             self.project().observer,
@@ -343,8 +339,8 @@ where
                 endpoint,
                 owner: send::Owner::Queued(owner),
                 bytes,
-                datagrams,
-                segmented,
+                datagrams: count,
+                segmented: split,
             },
         );
     }
@@ -352,8 +348,8 @@ where
     fn transferred(
         self: Pin<&mut Self>,
         endpoint: id::Domain<id::Driver<'d>, ID>,
-        queued: send::owners::Queued<'d, route::KeyTag<ID>>,
-        flight: send::owners::Flight<'d, route::KeyTag<ID>>,
+        queued: Queued<'d, route::KeyTag<ID>>,
+        flight: Flight<'d, route::KeyTag<ID>>,
     ) {
         Mode::observe(
             self.project().observer,
@@ -368,7 +364,7 @@ where
     fn settled_queued(
         self: Pin<&mut Self>,
         _: id::Domain<id::Driver<'d>, ID>,
-        owner: send::owners::Queued<'d, route::KeyTag<ID>>,
+        owner: Queued<'d, route::KeyTag<ID>>,
         _: SocketAddr,
         outcome: &send::Outcome,
         payload: &[u8],
@@ -380,7 +376,7 @@ where
     fn settled_flight(
         self: Pin<&mut Self>,
         _: id::Domain<id::Driver<'d>, ID>,
-        owner: send::owners::Flight<'d, route::KeyTag<ID>>,
+        owner: Flight<'d, route::KeyTag<ID>>,
         _: SocketAddr,
         outcome: &send::Outcome,
         payload: &[u8],
@@ -408,7 +404,7 @@ where
     }
 }
 
-impl<'d, R, O, L, E, const ID: u8> stream::release::Sink<id::Handle<id::Driver<'d>, ID>>
+impl<'d, R, O, L, E, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>>
     for Pin<&mut Handler<'d, R, O, L, E>>
 where
     R: Spec<'d>,
@@ -420,10 +416,10 @@ where
         &mut self,
         handle: id::Handle<id::Driver<'d>, ID>,
         charge: <Self::Mode as evidence::Mode>::Projection,
-        source: stream::send::admit::Source,
-        cause: stream::release::Cause,
+        source: admit::Source,
+        cause: release::Cause,
     ) {
-        stream::release::Sink::release(
+        release::Sink::release(
             &mut owners::Projection::new(self.as_mut().project().observer, handle),
             (),
             charge,
@@ -434,7 +430,7 @@ where
 }
 
 impl<'peer, 'd, R, O, L, E, const ID: u8>
-    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
+    events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
     for Pin<&mut Handler<'d, R, O, L, E>>
 where
     R: Spec<'d>,
@@ -446,7 +442,7 @@ where
         &mut self,
         _: id::Handle<id::Driver<'d>, ID>,
         _: &'peer SocketAddr,
-        error: &dope_quic::rustls::Error,
+        error: &rustls::Error,
     ) {
         self.as_mut()
             .project()
@@ -454,12 +450,7 @@ where
             .failure(failure::Event::Certificate(error));
     }
 
-    fn diagnostic(
-        &mut self,
-        from: &'peer SocketAddr,
-        len: usize,
-        error: &errors::detail::Diagnostic,
-    ) {
+    fn diagnostic(&mut self, from: &'peer SocketAddr, len: usize, error: &detail::Diagnostic) {
         failure::Packet::diagnostic(self.as_mut().project().observer, *from, len, error);
     }
 }

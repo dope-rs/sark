@@ -11,6 +11,8 @@ use dope::{
     manifold::client::conn,
 };
 
+use sark_http::payload::compress::dynamic::hash;
+
 use crate::client::{
     manifold::{channel::Shared, error},
     session,
@@ -32,7 +34,7 @@ impl<'d, ID: Identity> Active<'d, ID> {
     ) -> Result<Self, session::Create> {
         let carrier = protocol
             .carrier
-            .open_seeded(seed)
+            .open_seeded(hash::Seed::new(seed))
             .map_err(session::Create::Connection)?;
         let conn = lifetime.connection();
         Ok(Self {
@@ -51,7 +53,7 @@ impl<'d, ID: Identity> Active<'d, ID> {
     }
 
     pub(super) fn has_output(&self) -> bool {
-        self.session.connection.output().len() != 0
+        self.session.connection.queued() != 0
     }
 
     pub(super) fn owner_cap(&self) -> usize {

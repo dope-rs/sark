@@ -13,8 +13,11 @@ use o3::{
     mem::rc,
 };
 use sark_core::{
-    body, deadline,
-    manifold::client::{event, io},
+    body::credit, deadline,
+    manifold::{
+        client::{event, io},
+        schedule,
+    },
 };
 use sark_http::{
     field::metadata::{hpack::decode, lower},
@@ -36,14 +39,10 @@ use crate::{
 pub enum Error {
     Egress(group::Error<1>),
     RetainedCharge(hold::Overflow),
-    Incoming(sark_core::manifold::schedule::Insert<stream::Key, ()>),
+    Incoming(schedule::Insert<stream::Key, ()>),
     IncomingBody {
-        slot: sark_core::manifold::schedule::Insert<stream::Key, ()>,
-        error: body::Error,
-    },
-    IncomingSegments {
-        slot: sark_core::manifold::schedule::Insert<stream::Key, ()>,
-        error: segments::Error,
+        slot: schedule::Insert<stream::Key, ()>,
+        error: credit::Error,
     },
     Exhausted(alloc::Exhausted),
     Consume(consume::Error),
@@ -191,13 +190,13 @@ impl Class {
     }
 
     const fn hold(error: &hold::Error) -> Self {
-        use o3::buffer::storage::alloc as copy;
+        use o3::buffer::storage::alloc;
 
         match error {
             hold::Error::Range(_) => Self::Protocol(numbers::ErrorCode::InternalError),
             hold::Error::Resident(error) => Self::resident(error),
-            hold::Error::Copy(copy::Error::Budget(_)) => Self::Capacity,
-            hold::Error::Copy(copy::Error::Allocation(_)) => {
+            hold::Error::Copy(alloc::Error::Budget(_)) => Self::Capacity,
+            hold::Error::Copy(alloc::Error::Allocation(_)) => {
                 Self::Unavailable(numbers::ErrorCode::InternalError)
             }
             hold::Error::Account(error) => Self::account(error),
@@ -261,7 +260,17 @@ impl Class {
 }
 
 impl Error {
-    pub(crate) const fn code(&self) -> numbers::ErrorCode {
+    pub(crate) fn incoming(
+        slot: schedule::Insert<stream::Key, ()>,
+        released: Result<(), credit::Error>,
+    ) -> Self {
+        match released {
+            Ok(()) => Self::Incoming(slot),
+            Err(error) => Self::IncomingBody { slot, error },
+        }
+    }
+
+    pub const fn code(&self) -> numbers::ErrorCode {
         self.class().code()
     }
 
@@ -360,7 +369,6 @@ impl Error {
             | Self::Continuation(_) => Class::Protocol(numbers::ErrorCode::ProtocolError),
             Self::Incoming(_)
             | Self::IncomingBody { .. }
-            | Self::IncomingSegments { .. }
             | Self::Deadline(_)
             | Self::CriticalDeadline
             | Self::Build(storage::BuildError::Length(_))
@@ -476,12 +484,6 @@ impl From<outputs::Full> for Error {
                 limit,
             },
         }
-    }
-}
-
-impl From<&Error> for numbers::ErrorCode {
-    fn from(error: &Error) -> Self {
-        error.code()
     }
 }
 

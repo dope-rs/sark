@@ -6,8 +6,8 @@ use std::{
 };
 
 use dope::core::{
-    Backend, Errno,
-    dope_sys::io::{file::Dir, socket::Socket as _},
+    Backend, BranchError, Errno,
+    dope_sys::io::{file::Entries, socket::option::Source as _},
     driver,
     io::socket::Addr,
 };
@@ -40,38 +40,43 @@ unsafe extern "C" {
     fn dup(fd: RawFd) -> RawFd;
 }
 
-/// Retains a native fault descriptor before the affine listener enters io_uring.
-pub fn duplicate(address: SocketAddr) -> io::Result<OwnedFd> {
-    let mut directory =
-        Dir::<Backend>::open::<Errno>(c"/proc/self/fd").expect("process descriptors");
-    let (_, mut entries) = directory.entries();
-    while let Some(entry) = entries.try_next().expect("descriptor entry") {
-        let Some(number) = entry
-            .name
-            .to_str()
-            .ok()
-            .and_then(|name| name.parse::<RawFd>().ok())
-        else {
-            continue;
-        };
-        // SAFETY: dup accepts a descriptor number and either returns a fresh owner
-        // or rejects it. No borrow of a concurrently closing candidate is forged.
-        let duplicate = unsafe { dup(number) };
-        if duplicate < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(Errno::BAD_DESCRIPTOR.code().get()) {
+pub trait Listener {
+    fn try_dup(&mut self, address: SocketAddr) -> Result<OwnedFd, BranchError<Errno, io::Error>>;
+}
+
+impl Listener for Entries<'_, Backend> {
+    fn try_dup(&mut self, address: SocketAddr) -> Result<OwnedFd, BranchError<Errno, io::Error>> {
+        while let Some(entry) = self.try_next().map_err(BranchError::First)? {
+            let Some(number) = entry
+                .name
+                .to_str()
+                .ok()
+                .and_then(|name| name.parse::<RawFd>().ok())
+            else {
                 continue;
+            };
+            // SAFETY: dup accepts a descriptor number and either returns a fresh owner
+            // or rejects it. No borrow of a concurrently closing candidate is forged.
+            let copied = unsafe { dup(number) };
+            if copied < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(Errno::BAD_DESCRIPTOR.code().get()) {
+                    continue;
+                }
+                return Err(BranchError::Second(error));
             }
-            return Err(error);
+            // SAFETY: this is the unique owner returned by the successful dup above.
+            let copied = unsafe { OwnedFd::from_raw_fd(copied) };
+            let local = Addr::local(copied.as_fd())
+                .ok()
+                .and_then(|local| local.into_std().ok());
+            if local == Some(address) && Backend::is_listening(copied.as_fd()).unwrap_or(false) {
+                return Ok(copied);
+            }
         }
-        // SAFETY: this is the unique owner returned by the successful dup above.
-        let duplicate = unsafe { OwnedFd::from_raw_fd(duplicate) };
-        let local = Addr::local(duplicate.as_fd())
-            .ok()
-            .and_then(|local| local.into_std().ok());
-        if local == Some(address) && Backend::is_listening(duplicate.as_fd()).unwrap_or(false) {
-            return Ok(duplicate);
-        }
+        Err(BranchError::Second(io::Error::new(
+            io::ErrorKind::NotFound,
+            "bound listener",
+        )))
     }
-    Err(io::Error::new(io::ErrorKind::NotFound, "bound listener"))
 }

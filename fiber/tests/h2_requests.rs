@@ -1,13 +1,13 @@
 pub mod common;
 
-use std::{cell::Cell, fmt, num::NonZero};
+use std::{cell::Cell, fmt, num::NonZero, time::Duration};
 
 use common::h2::{
     apps::{NESTED_JSON, RETAINED_NAME},
     events::Log,
     facts::{GuardProbe, State},
-    peer::{Peer, try_send},
-    server::{CONFIG, Request, Server, check},
+    peer::Peer,
+    server::{CONFIG, Request, Server},
 };
 
 use dope_test::harness::server::Pair;
@@ -19,100 +19,102 @@ use sark_http::field::{self, Entry, Lower, Pseudo, Value};
 
 #[test]
 fn folds_scalar_until_fin() {
-    check(CONFIG, 8, |peer| {
-        let numeric = Request::new(b"/decimal?a=1&b=2")
-            .try_start(peer.client, Boundary::More)
-            .expect("numeric request");
-        try_send(peer.client, numeric, b"12", Boundary::More).expect("numeric prefix");
-        peer.try_flush().expect("prefix ingress");
+    Server::check(
+        CONFIG,
+        8,
+        |peer| {
+            let numeric = Request::new(b"/decimal?a=1&b=2")
+                .try_start(peer.client, Boundary::More)
+                .expect("numeric request");
+            peer.try_send(numeric, b"12", Boundary::More)
+                .expect("numeric prefix");
+            peer.try_flush().expect("prefix ingress");
 
-        let raw = Request::new(b"/segmented")
-            .try_start(peer.client, Boundary::More)
-            .expect("raw request");
-        try_send(peer.client, raw, b"first-", Boundary::More).expect("raw prefix");
-        peer.try_flush().expect("raw prefix ingress");
-        try_send(peer.client, raw, b"second", Boundary::End).expect("raw FIN");
-        peer.try_flush().expect("raw suffix ingress");
-        let (_, body) = peer
-            .try_response(raw)
-            .expect("raw response before numeric FIN");
-        assert_eq!(body, b"first-second");
+            let raw = Request::new(b"/segmented")
+                .try_start(peer.client, Boundary::More)
+                .expect("raw request");
+            peer.try_send(raw, b"first-", Boundary::More)
+                .expect("raw prefix");
+            peer.try_flush().expect("raw prefix ingress");
+            peer.try_send(raw, b"second", Boundary::End)
+                .expect("raw FIN");
+            peer.try_flush().expect("raw suffix ingress");
+            let (_, body) = peer
+                .try_response(raw)
+                .expect("raw response before numeric FIN");
+            assert_eq!(body, b"first-second");
 
-        try_send(peer.client, numeric, b"34", Boundary::More).expect("numeric suffix");
-        peer.client
-            .streams()
-            .headers()
-            .trail(
-                numeric,
-                [const {
-                    Entry::new(
-                        field::literal!(Lower::try_bytes(b"x-end")),
-                        field::literal!(Value::try_bytes(b"yes")),
+            peer.try_send(numeric, b"34", Boundary::More)
+                .expect("numeric suffix");
+            peer.client
+                .streams()
+                .headers()
+                .trail(
+                    numeric,
+                    [const {
+                        Entry::new(
+                            field::literal!(Lower::try_bytes(b"x-end")),
+                            field::literal!(Value::try_bytes(b"yes")),
+                        )
+                    }],
+                )
+                .expect("numeric trailer FIN");
+            peer.try_flush().expect("numeric completion ingress");
+            let (_, body) = peer.try_response(numeric).expect("numeric response");
+            assert_eq!(body, b"1237");
+
+            for (path, input, expected) in [
+                (&b"/decimal"[..], &b""[..], &b"empty"[..]),
+                (b"/decimal?a=18446744073709551615&b=1", b"x", b"invalid"),
+                (b"/decimal", b"18446744073709551616x", b"overflow"),
+            ] {
+                let stream = Request::new(path)
+                    .try_start(
+                        peer.client,
+                        if input.is_empty() {
+                            Boundary::End
+                        } else {
+                            Boundary::More
+                        },
                     )
-                }],
-            )
-            .expect("numeric trailer FIN");
-        peer.try_flush().expect("numeric completion ingress");
-        let (_, body) = peer.try_response(numeric).expect("numeric response");
-        assert_eq!(body, b"1237");
-
-        for (path, input, expected) in [
-            (&b"/decimal"[..], &b""[..], &b"empty"[..]),
-            (b"/decimal?a=18446744073709551615&b=1", b"x", b"invalid"),
-            (b"/decimal", b"18446744073709551616x", b"overflow"),
-        ] {
-            let stream = Request::new(path)
-                .try_start(
-                    peer.client,
-                    if input.is_empty() {
-                        Boundary::End
-                    } else {
-                        Boundary::More
-                    },
-                )
-                .expect("numeric error request");
-            if !input.is_empty() {
-                try_send(
-                    peer.client,
-                    stream,
-                    &input[..input.len() - 1],
-                    Boundary::More,
-                )
-                .expect("error prefix");
-                peer.try_flush().expect("error prefix ingress");
-                try_send(
-                    peer.client,
-                    stream,
-                    &input[input.len() - 1..],
-                    Boundary::End,
-                )
-                .expect("error FIN");
+                    .expect("numeric error request");
+                if !input.is_empty() {
+                    peer.try_send(stream, &input[..input.len() - 1], Boundary::More)
+                        .expect("error prefix");
+                    peer.try_flush().expect("error prefix ingress");
+                    peer.try_send(stream, &input[input.len() - 1..], Boundary::End)
+                        .expect("error FIN");
+                }
+                peer.try_flush().expect("numeric error ingress");
+                let (_, bodies) = peer
+                    .try_statuses(&[stream], b"400")
+                    .expect("typed numeric failure");
+                assert_eq!(bodies[0], expected);
             }
-            peer.try_flush().expect("numeric error ingress");
-            let (_, bodies) = peer
-                .try_statuses(&[stream], b"400")
-                .expect("typed numeric failure");
-            assert_eq!(bodies[0], expected);
-        }
 
-        let fields = Request::new(b"/decimal")
-            .try_length(b"2")
-            .expect("declared length");
-        let stream = peer
-            .client
-            .streams()
-            .headers()
-            .request(fields, Boundary::More)
-            .expect("incomplete numeric request");
-        try_send(peer.client, stream, b"x", Boundary::End).expect("incomplete HTTP FIN");
-        peer.try_flush().expect("incomplete HTTP ingress");
-        assert_eq!(
-            peer.try_reset(stream)
-                .expect("HTTP failure precedes numeric error"),
-            sark_h2::frame::numbers::ErrorCode::ProtocolError
-        );
-    })
-    .expect("H2 mixed scalar/raw/task runtime");
+            let fields = Request::new(b"/decimal")
+                .try_length(b"2")
+                .expect("declared length");
+            let stream = peer
+                .client
+                .streams()
+                .headers()
+                .request(fields, Boundary::More)
+                .expect("incomplete numeric request");
+            peer.try_send(stream, b"x", Boundary::End)
+                .expect("incomplete HTTP FIN");
+            peer.try_flush().expect("incomplete HTTP ingress");
+            assert_eq!(
+                peer.try_reset(stream)
+                    .expect("HTTP failure precedes numeric error"),
+                sark_h2::frame::numbers::ErrorCode::ProtocolError
+            );
+        },
+        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+        |result| result.expect("H2 server"),
+    )
+    .expect("H2 mixed scalar/raw/task runtime")
+    .expect("H2 peer connection");
 }
 
 #[test]
@@ -124,7 +126,7 @@ fn rejects_atomically() {
 
     harness
         .check(
-            move |context, listener| {
+            |context, listener| {
                 let log = Cell::new(Vec::new());
                 Server::new(config, 2, State::default())
                     .try_run(
@@ -133,11 +135,13 @@ fn rejects_atomically() {
                         Observed::new(Log(&log, |cause: &dyn fmt::Debug| {
                             eprintln!("lifecycle diagnostic: {cause:?}");
                         })),
+                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
                     )
-                    .map(|()| log.into_inner())
+                    .map(|()| facts = log.into_inner())
             },
             |address| {
-                let (mut socket, mut client) = Peer::connect(address);
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
                 let mut peer = Peer::new(&mut socket, &mut client);
                 let first = Request::new(b"/missing-first")
                     .try_start(peer.client, Boundary::End)
@@ -151,9 +155,7 @@ fn rejects_atomically() {
                     .expect("H2 peer statuses");
                 assert!(bodies.iter().all(Vec::is_empty));
             },
-            |result| {
-                facts = result.expect("H2 setup");
-            },
+            |result| result.expect("H2 server"),
         )
         .expect("H2 rejected-head backpressure runtime");
 
@@ -184,194 +186,240 @@ fn rejects_atomically() {
 
 #[test]
 fn retains_segmented_json() {
-    check(CONFIG, 8, |peer| {
-        let stream = Request::new(b"/nested")
-            .try_start(peer.client, Boundary::More)
-            .expect("start H2 request");
-        let body = NESTED_JSON;
-        for (index, segment) in body.chunks(11).enumerate() {
-            try_send(
-                peer.client,
-                stream,
-                segment,
-                if (index + 1) * 11 >= body.len() {
-                    Boundary::End
-                } else {
-                    Boundary::More
-                },
-            )
-            .expect("H2 peer send");
-            peer.try_flush().expect("H2 peer flush");
-        }
-        let (headers, response) = peer.try_response(stream).expect("H2 peer response");
-        assert_eq!(
-            headers
-                .iter()
-                .find(|field| field.name == b":status")
-                .map(|field| field.value.as_slice()),
-            Some(&b"200"[..]),
-        );
-        assert_eq!(response, b"retained");
-    })
-    .expect("H2 task runtime");
+    Server::check(
+        CONFIG,
+        8,
+        |peer| {
+            let stream = Request::new(b"/nested")
+                .try_start(peer.client, Boundary::More)
+                .expect("start H2 request");
+            let body = NESTED_JSON;
+            for (index, segment) in body.chunks(11).enumerate() {
+                peer.try_send(
+                    stream,
+                    segment,
+                    if (index + 1) * 11 >= body.len() {
+                        Boundary::End
+                    } else {
+                        Boundary::More
+                    },
+                )
+                .expect("H2 peer send");
+                peer.try_flush().expect("H2 peer flush");
+            }
+            let (headers, response) = peer.try_response(stream).expect("H2 peer response");
+            assert_eq!(
+                headers
+                    .iter()
+                    .find(|field| field.name == b":status")
+                    .map(|field| field.value.as_slice()),
+                Some(&b"200"[..]),
+            );
+            assert_eq!(response, b"retained");
+        },
+        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+        |result| result.expect("H2 server"),
+    )
+    .expect("H2 task runtime")
+    .expect("H2 peer connection");
 }
 
 #[test]
 fn direct_stream_fin() {
-    check(CONFIG, 1, |peer| {
-        let stream = Request::new(b"/direct/stream")
-            .try_start(peer.client, Boundary::End)
-            .expect("start direct stream");
-        peer.try_flush().expect("direct stream ingress");
-        let (_, bodies) = peer
-            .try_statuses(&[stream], b"200")
-            .expect("direct stream FIN");
-        assert_eq!(bodies[0], b"alpha-beta-gamma");
-    })
-    .expect("H2 direct stream and native retirement");
+    Server::check(
+        CONFIG,
+        1,
+        |peer| {
+            let stream = Request::new(b"/direct/stream")
+                .try_start(peer.client, Boundary::End)
+                .expect("start direct stream");
+            peer.try_flush().expect("direct stream ingress");
+            let (_, bodies) = peer
+                .try_statuses(&[stream], b"200")
+                .expect("direct stream FIN");
+            assert_eq!(bodies[0], b"alpha-beta-gamma");
+        },
+        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+        |result| result.expect("H2 server"),
+    )
+    .expect("H2 direct stream and native retirement")
+    .expect("H2 peer connection");
 }
 
 #[test]
 fn dispatches_route_tree() {
-    check(CONFIG, 8, |peer| {
-        let last = Request::new(b"/tree7")
-            .try_start(peer.client, Boundary::More)
-            .expect("start last tree route");
-        try_send(peer.client, last, b"discard", Boundary::More).expect("partial body");
-        let middle = Request::new(b"/tree1")
-            .try_start(peer.client, Boundary::End)
-            .expect("start middle tree route");
-        peer.try_flush().expect("H2 peer flush");
-        let (_, bodies) = peer.try_statuses(&[middle], b"200").expect("middle route");
-        assert_eq!(bodies[0], b"quick");
+    Server::check(
+        CONFIG,
+        8,
+        |peer| {
+            let last = Request::new(b"/tree7")
+                .try_start(peer.client, Boundary::More)
+                .expect("start last tree route");
+            peer.try_send(last, b"discard", Boundary::More)
+                .expect("partial body");
+            let middle = Request::new(b"/tree1")
+                .try_start(peer.client, Boundary::End)
+                .expect("start middle tree route");
+            peer.try_flush().expect("H2 peer flush");
+            let (_, bodies) = peer.try_statuses(&[middle], b"200").expect("middle route");
+            assert_eq!(bodies[0], b"quick");
 
-        try_send(peer.client, last, b"ed", Boundary::End).expect("finish discarded body");
-        peer.try_flush().expect("H2 peer flush");
-        let (_, bodies) = peer.try_statuses(&[last], b"200").expect("last route");
-        assert_eq!(bodies[0], b"quick");
+            peer.try_send(last, b"ed", Boundary::End)
+                .expect("finish discarded body");
+            peer.try_flush().expect("H2 peer flush");
+            let (_, bodies) = peer.try_statuses(&[last], b"200").expect("last route");
+            assert_eq!(bodies[0], b"quick");
 
-        let mut fields = Request::new(b"/pipeline")
-            .try_headers()
-            .expect("GET headers");
-        fields[0] = Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET")));
-        let declared = peer
-            .client
-            .streams()
-            .headers()
-            .request(fields, Boundary::End)
-            .expect("start declared route");
-        peer.try_flush().expect("H2 peer flush");
-        let (fields, body) = peer.try_response(declared).expect("declared route");
-        let expected: [(&[u8], &[u8]); 2] =
-            [(b":status", b"200"), (b"content-type", b"text/plain")];
-        for (name, value) in expected {
-            assert!(
-                fields
-                    .iter()
-                    .any(|field| field.name == name && field.value == value)
-            );
-        }
-        assert_eq!(body, b"ok");
-    })
-    .expect("H2 route tree");
+            let mut fields = Request::new(b"/pipeline")
+                .try_headers()
+                .expect("GET headers");
+            fields[0] = Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET")));
+            let declared = peer
+                .client
+                .streams()
+                .headers()
+                .request(fields, Boundary::End)
+                .expect("start declared route");
+            peer.try_flush().expect("H2 peer flush");
+            let (fields, body) = peer.try_response(declared).expect("declared route");
+            let expected: [(&[u8], &[u8]); 2] =
+                [(b":status", b"200"), (b"content-type", b"text/plain")];
+            for (name, value) in expected {
+                assert!(
+                    fields
+                        .iter()
+                        .any(|field| field.name == name && field.value == value)
+                );
+            }
+            assert_eq!(body, b"ok");
+        },
+        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+        |result| result.expect("H2 server"),
+    )
+    .expect("H2 route tree")
+    .expect("H2 peer connection");
 }
 
 #[test]
 fn retains_indexed_header() {
-    check(CONFIG, 8, |peer| {
-        let retained = peer
-            .client
-            .streams()
-            .headers()
-            .request(
-                Request::new(b"/users/beta/teams/alpha/retained-header?q=request-query")
-                    .try_named(RETAINED_NAME)
-                    .expect("valid named request fields"),
-                Boundary::End,
-            )
-            .expect("start retained-header request");
-        peer.socket.set_nodelay(true).expect("H2 TCP_NODELAY");
-        peer.try_fragment(NonZero::new(32).expect("fragment size"))
-            .expect("H2 peer fragment");
-        for index in 0..40 {
-            let owner = format!("turnover-{index:03}-{}", "x".repeat(96));
-            peer.client
+    Server::check(
+        CONFIG,
+        8,
+        |peer| {
+            let retained = peer
+                .client
                 .streams()
                 .headers()
                 .request(
-                    Request::new(b"/quick")
-                        .try_named(owner.as_bytes())
-                        .expect("valid request fields"),
+                    Request::new(b"/users/beta/teams/alpha/retained-header?q=request-query")
+                        .try_named(RETAINED_NAME)
+                        .expect("valid named request fields"),
                     Boundary::End,
                 )
-                .expect("start table-turnover request");
-        }
-        peer.try_flush().expect("H2 peer flush");
+                .expect("start retained-header request");
+            peer.socket.set_nodelay(true).expect("H2 TCP_NODELAY");
+            peer.try_fragment(NonZero::new(32).expect("fragment size"))
+                .expect("H2 peer fragment");
+            for index in 0..40 {
+                let owner = format!("turnover-{index:03}-{}", "x".repeat(96));
+                peer.client
+                    .streams()
+                    .headers()
+                    .request(
+                        Request::new(b"/quick")
+                            .try_named(owner.as_bytes())
+                            .expect("valid request fields"),
+                        Boundary::End,
+                    )
+                    .expect("start table-turnover request");
+            }
+            peer.try_flush().expect("H2 peer flush");
 
-        let (headers, response) = peer.try_response(retained).expect("H2 peer response");
-        assert_eq!(
-            headers
-                .iter()
-                .find(|field| field.name == b":status")
-                .map(|field| field.value.as_slice()),
-            Some(&b"200"[..]),
-        );
-        assert_eq!(response, RETAINED_NAME);
-    })
-    .expect("H2 retained indexed header runtime");
+            let (headers, response) = peer.try_response(retained).expect("H2 peer response");
+            assert_eq!(
+                headers
+                    .iter()
+                    .find(|field| field.name == b":status")
+                    .map(|field| field.value.as_slice()),
+                Some(&b"200"[..]),
+            );
+            assert_eq!(response, RETAINED_NAME);
+        },
+        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+        |result| result.expect("H2 server"),
+    )
+    .expect("H2 retained indexed header runtime")
+    .expect("H2 peer connection");
 }
 
 #[test]
 fn projects_segmented_owner() {
-    check(CONFIG, 8, |peer| {
-        let stream = Request::new(b"/segmented")
-            .try_start(peer.client, Boundary::More)
-            .expect("start H2 request");
-        try_send(peer.client, stream, b"first-", Boundary::More).expect("H2 peer send");
-        peer.try_flush().expect("H2 peer flush");
-        try_send(peer.client, stream, b"second", Boundary::End).expect("H2 peer send");
-        peer.try_flush().expect("H2 peer flush");
+    Server::check(
+        CONFIG,
+        8,
+        |peer| {
+            let stream = Request::new(b"/segmented")
+                .try_start(peer.client, Boundary::More)
+                .expect("start H2 request");
+            peer.try_send(stream, b"first-", Boundary::More)
+                .expect("H2 peer send");
+            peer.try_flush().expect("H2 peer flush");
+            peer.try_send(stream, b"second", Boundary::End)
+                .expect("H2 peer send");
+            peer.try_flush().expect("H2 peer flush");
 
-        let (headers, response) = peer.try_response(stream).expect("H2 peer response");
-        assert_eq!(
-            headers
-                .iter()
-                .find(|field| field.name == b":status")
-                .map(|field| field.value.as_slice()),
-            Some(&b"200"[..]),
-        );
-        assert_eq!(response, b"first-second");
-    })
-    .expect("H2 segmented sync runtime");
+            let (headers, response) = peer.try_response(stream).expect("H2 peer response");
+            assert_eq!(
+                headers
+                    .iter()
+                    .find(|field| field.name == b":status")
+                    .map(|field| field.value.as_slice()),
+                Some(&b"200"[..]),
+            );
+            assert_eq!(response, b"first-second");
+        },
+        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+        |result| result.expect("H2 server"),
+    )
+    .expect("H2 segmented sync runtime")
+    .expect("H2 peer connection");
 }
 
 #[test]
 fn trailers_dispatch_once() {
-    check(CONFIG, 8, |peer| {
-        let stream = Request::new(b"/nested")
-            .try_start(peer.client, Boundary::More)
-            .expect("start trailer-terminated request");
-        let body = NESTED_JSON;
-        try_send(peer.client, stream, body, Boundary::More).expect("H2 peer send");
-        peer.client
-            .streams()
-            .headers()
-            .trail(
-                stream,
-                [const {
-                    Entry::new(
-                        field::literal!(Lower::try_bytes(b"x-checksum")),
-                        field::literal!(Value::try_bytes(b"ok")),
-                    )
-                }],
-            )
-            .expect("send request trailers");
-        peer.try_flush().expect("H2 peer flush");
+    Server::check(
+        CONFIG,
+        8,
+        |peer| {
+            let stream = Request::new(b"/nested")
+                .try_start(peer.client, Boundary::More)
+                .expect("start trailer-terminated request");
+            let body = NESTED_JSON;
+            peer.try_send(stream, body, Boundary::More)
+                .expect("H2 peer send");
+            peer.client
+                .streams()
+                .headers()
+                .trail(
+                    stream,
+                    [const {
+                        Entry::new(
+                            field::literal!(Lower::try_bytes(b"x-checksum")),
+                            field::literal!(Value::try_bytes(b"ok")),
+                        )
+                    }],
+                )
+                .expect("send request trailers");
+            peer.try_flush().expect("H2 peer flush");
 
-        let (_, response) = peer.try_response(stream).expect("H2 peer response");
-        assert_eq!(response, b"retained");
-    })
-    .expect("H2 trailer task runtime");
+            let (_, response) = peer.try_response(stream).expect("H2 peer response");
+            assert_eq!(response, b"retained");
+        },
+        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+        |result| result.expect("H2 server"),
+    )
+    .expect("H2 trailer task runtime")
+    .expect("H2 peer connection");
 }
 
 #[test]
@@ -384,17 +432,23 @@ fn guard_precedes_body() {
     harness
         .check(
             move |context, listener| {
-                let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
-                let result = server.try_run(context, listener, mode::Disabled);
-                result.map(|()| server.state.guard_counts())
+                {
+                    let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
+                    let result = server.try_run(context, listener, mode::Disabled, |native| {
+                        assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}")
+                    });
+                    result.map(|()| server.state.guard_counts())
+                }
+                .map(|actual| assert_eq!(actual, (1, 0)))
             },
             |address| {
-                let (mut socket, mut client) = Peer::connect(address);
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
                 let mut peer = Peer::new(&mut socket, &mut client);
                 let stream = Request::new(b"/guarded/body")
                     .try_start(peer.client, Boundary::More)
                     .expect("start guarded H2 request");
-                try_send(peer.client, stream, b"not admitted", Boundary::More)
+                peer.try_send(stream, b"not admitted", Boundary::More)
                     .expect("H2 peer send");
                 peer.try_flush().expect("H2 peer flush");
 
@@ -406,9 +460,7 @@ fn guard_precedes_body() {
                 );
                 assert_eq!(body, b"guarded");
             },
-            |result| {
-                assert_eq!(result.expect("H2 setup"), (1, 0));
-            },
+            |result| result.expect("H2 server"),
         )
         .expect("guarded H2 runtime");
 }

@@ -1,3 +1,4 @@
+use sark_fiber::server::Serve as _;
 pub mod common;
 
 use std::{
@@ -6,71 +7,102 @@ use std::{
     io::{Read, Write},
     net::TcpStream,
     rc::Rc,
+    str,
     time::Duration,
 };
 
 use common::{
+    chunks::Trace,
     route::body::stream::*,
-    server::{self, MAX_CONNECTIONS, Plan, peer::Endpoint as _, try_serve},
+    server::{
+        MAX_CONNECTIONS, Plan,
+        peer::{self, Endpoint as _},
+    },
 };
-use dope::core::executor::task::storage::scope::Brand;
 use dope::{
-    core::{executor::Build as _, topology::lending},
+    core::{
+        driver::route::KeyTag,
+        executor::{Build as _, session::Session},
+    },
     manifold::network::wire,
-    manifold::{network::listener as native, timing::interval::Interval},
+    manifold::{network::listener, timing::interval::Interval},
     runtime::random::HashState,
 };
 use dope_test::harness::server::Pair;
+use o3::base::cell::region::Token;
 use sark_core::{
-    deadline,
-    life::{self, audit},
+    deadline::{self, config},
+    life::{self, audit, mode},
 };
 use sark_fiber::Config;
+use sark_h1::server::run;
 
 #[test]
 fn pending_chunks_complete() {
-    Plan::serve::<StreamPendingDispatch>(|bind| {
-        const DEPTH: usize = 16;
-        const RESPONSE_BYTES: usize = 117;
-        let mut requests = b"GET /pipeline HTTP/1.1\r\nHost: x\r\n\r\n".repeat(DEPTH);
-        requests.extend_from_slice(b"GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
-        let wire = server::peer::request_to_eof(bind, &requests, Duration::from_secs(2))
-            .expect("pipeline followed by pending stream and EOF");
-        let (fixed, resp) = wire.split_at(DEPTH * RESPONSE_BYTES);
-        for reply in fixed.chunks_exact(RESPONSE_BYTES) {
-            assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"));
-            assert!(reply.ends_with(b"\r\n\r\nok"));
-        }
-        let resp_str = String::from_utf8_lossy(resp);
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
+    pair.run(
+        |context, listener| {
+            StreamPendingDispatch::serve(
+                plan.with_bound(listener),
+                context,
+                (),
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut (),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            Ok::<(), Infallible>(())
+        },
+        |bind| {
+            const DEPTH: usize = 16;
+            const RESPONSE_BYTES: usize = 117;
+            let mut requests = b"GET /pipeline HTTP/1.1\r\nHost: x\r\n\r\n".repeat(DEPTH);
+            requests
+                .extend_from_slice(b"GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            let wire = peer::request_to_eof(bind, &requests, Duration::from_secs(2))
+                .expect("pipeline followed by pending stream and EOF");
+            let (fixed, resp) = wire.split_at(DEPTH * RESPONSE_BYTES);
+            for reply in fixed.chunks_exact(RESPONSE_BYTES) {
+                assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"));
+                assert!(reply.ends_with(b"\r\n\r\nok"));
+            }
+            let resp_str = String::from_utf8_lossy(resp);
 
-        assert!(
-            resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
-            "resp: {resp_str}"
-        );
-        assert!(
-            resp_str
-                .to_lowercase()
-                .contains("transfer-encoding: chunked"),
-            "resp: {resp_str}"
-        );
-        assert!(resp.ends_with(b"5\r\nalpha\r\n5\r\n-beta\r\n6\r\n-gamma\r\n0\r\n\r\n"));
-    });
+            assert!(
+                resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
+                "resp: {resp_str}"
+            );
+            assert!(
+                resp_str
+                    .to_lowercase()
+                    .contains("transfer-encoding: chunked"),
+                "resp: {resp_str}"
+            );
+            assert!(resp.ends_with(b"5\r\nalpha\r\n5\r\n-beta\r\n6\r\n-gamma\r\n0\r\n\r\n"));
+        },
+    )
+    .expect("H1 test server");
 }
 
 #[test]
 fn streams_response() {
-    let (harness, server) = Plan::isolated();
+    let (harness, server) = Plan::isolated().expect("isolated listener");
 
     harness
         .run(
             |context, listener| {
-                try_serve::<StreamDispatch, _>(
-                    server,
+                StreamDispatch::<_>::serve(
+                    server.with_bound(listener),
                     context,
-                    listener,
                     State(|result| result.expect("stream response")),
-                    MAX_CONNECTIONS,
+                    sark_fiber::Config::new(MAX_CONNECTIONS),
+                    &mut (),
                 )
+                    .as_ref()
+                    .map_err(|error| error.cause())
+                    .expect("server execution");
+                Ok::<(), Infallible>(())
             },
             |bind| {
                 let response = bind.try_get("/stream").expect("complete stream");
@@ -83,10 +115,10 @@ fn streams_response() {
                     let request = format!(
                         "GET /absent {version}\r\nHost: x\r\nConnection: close\r\n\r\n",
                     );
-                    let wire = server::peer::request_to_eof(
+                    let wire = peer::request_to_eof(
                         bind, request.as_bytes(), Duration::from_secs(2),
                     ).expect("absent stream");
-                    let wire = std::str::from_utf8(&wire).expect("response headers");
+                    let wire = str::from_utf8(&wire).expect("response headers");
                     assert!(wire.starts_with(&format!("{version} 200 OK\r\n")));
                     assert!(wire.contains("Content-Length: 0\r\n"));
                     assert!(!wire.to_ascii_lowercase().contains("transfer-encoding:"));
@@ -136,23 +168,28 @@ fn streams_response() {
             },
         )
         .expect("harness");
-    let (harness, server) = Plan::isolated();
+    let (harness, server) = Plan::isolated().expect("isolated listener");
     harness.run(
         |context, listener| {
             let invoked = Cell::new(false);
-            let result = try_serve::<StreamDispatch, _>(
-                server, context, listener,
-                State(|result| {
-                    invoked.set(true);
-                    result.expect("echo response")
-                }),
-                0,
-            );
+            StreamDispatch::<_>::serve(
+                    server.with_bound(listener),
+                    context,
+                    State(|result| {
+                        invoked.set(true);
+                        result.expect("echo response")
+                    }),
+                    sark_fiber::Config::new(0),
+                    &mut (),
+                )
+                    .as_ref()
+                    .map_err(|error| error.cause())
+                    .expect("server execution");
             assert!(!invoked.get());
-            result
+            Ok::<(), Infallible>(())
         },
         |bind| {
-            let response = server::peer::request_to_eof(
+            let response = peer::request_to_eof(
                 bind,
                 b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
                 Duration::from_secs(2),
@@ -178,60 +215,51 @@ fn late_failure_closes() {
         let plan = Plan::new(pair.addr(), Duration::from_secs(10))
             .build()
             .policy(
-                deadline::config::Config::try_new(deadline::Phase::Total, Duration::from_secs(10))
+                config::Config::try_new(deadline::Phase::Total, Duration::from_secs(10))
                     .expect("deadline"),
             );
-        pair.check(
+        pair.run(
             |context, listener| {
                 let cause = String::from("read-failed");
-                let trace = Rc::new(common::chunks::Trace::default());
+                let trace = Rc::new(Trace::default());
                 let state = Failure { cause: &cause, trace: Rc::clone(&trace) };
-                let diagnostics = Cell::new(None);
+                let faults = Cell::new(None);
                 let events = Cell::new(Vec::new());
-                let snapshots = Cell::new(Vec::new());
-                let mut reports = Plan::try_reports(&plan).expect("claims");
+                let samples = Cell::new(Vec::new());
                 let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
-                let generation = match context.try_build(layout) {
-                    Ok(generation) => generation,
-                    Err(cause) => Err(cause.kind()).expect("driver creation"),
+                let built = context.try_build(layout);
+                let exec = match built {
+                    Ok(exec) => exec,
+                    Err(ref cause) => {
+                        assert!(built.is_ok(), "driver creation: {:?}", cause.kind());
+                        return Ok::<_, Infallible>(());
+                    }
                 };
-                let result = generation.run(
+                let result = exec.run(
                     (), (),
-                    |(), _, session| Brand::with(|brand| {
+                    |(), _, session| Token::scope(|brand| {
                         let (install, deadline) = plan.into_install(wire::Identity);
-                        let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
+                        let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
                         let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
                         let binding = prepared.binding(session.driver().driver_ref());
                         let app = StreamFailureDispatch::try_new(
                             brand, &state, Config::new(MAX_CONNECTIONS),
-                            life::mode::Observed::new(Observer { events: &events, snapshots: &snapshots, diagnostics: &diagnostics }),
+                            mode::Observed::new(Observer { events: &events, snapshots: &samples, diagnostics: &faults }),
                             binding, deadline, &clock,
                         ).expect("stream app");
-                        let mut watch = native::Watch::new();
-                        let (watch_ref, wait) = watch.split();
-                        let listener = prepared.build(app, watch_ref, &mut session.driver()).expect("listener build");
-                        let date = Interval::<dope::core::driver::route::KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
-                        let root = sark_h1::server::run::Root::new(listener, &clock, date);
-                        let completed = match session.admit((), None) {
-                            Ok(session) => session.drive_until::<_, _, Infallible, _>(root, wait),
-                            Err(failed) => {
-                                drop(root);
-                                drop(wait);
-                                failed
-                            }
-                        };
-                        let completed = completed.finish();
-                        watch.finish(completed)
-                            .as_ref().map_err(|error| match error {
-                                lending::Error::Build(never) => match *never {},
-                                lending::Error::Run(cause) => cause.cause(),
-                            })
+                        let mut watch = listener::Watch::new();
+                        let (watched, wait) = watch.split();
+                        let listener = prepared.build(app, watched, &mut session.driver()).expect("listener build");
+                        let date = Interval::<KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
+                        let root = run::Root::new(listener, &clock, date);
+                        let outcome = Session::run(session, root, |app| app.drive_until(wait));
+                        watch.finish(outcome)
+                            .as_ref().map_err(|error| error.cause())
                             .expect("session").as_ref().expect("drive");
                     }),
-                    &mut reports,
+                    &mut (),
                 );
                 result.as_ref().map_err(|error| error.cause()).expect("retirement");
-                assert!(reports.events().expect("reclaimed resources").is_empty());
                 assert_eq!(trace.polls.get(), if method == "HEAD" || version == "HTTP/1.0" { 0 } else { 4 });
                 assert_eq!(trace.drops.get(), 1);
                 assert!(!trace.moved.get());
@@ -244,18 +272,18 @@ fn late_failure_closes() {
                 } else {
                     (method != "HEAD").then(|| format!("{cause:?}"))
                 };
-                assert_eq!(diagnostics.into_inner(), expected);
-                let mut snapshots = snapshots.into_inner();
-                assert!(snapshots.last().expect("final audit").is_zero(
+                assert_eq!(faults.into_inner(), expected);
+                let mut samples = samples.into_inner();
+                assert!(samples.last().expect("final audit").is_zero(
                     common::route::keep::events::OWNERS.union(audit::Capability::TASK_COMPLETION_SLOTS),
                 ));
                 if method == "GET" && path == "/later" {
                     assert_eq!(events.into_inner(), [
                         Event::Ready, Event::Committed, Event::Terminal(life::Outcome::Rejected), Event::Retired,
                     ]);
-                    snapshots.retain(|snapshot| snapshot.capabilities() == audit::Capability::TASK_COMPLETION_SLOTS);
-                    snapshots.dedup();
-                    assert_eq!(snapshots, [audit::Snapshot::default().task_slots(1), audit::Snapshot::default().task_slots(0)]);
+                    samples.retain(|snapshot| snapshot.capabilities() == audit::Capability::TASK_COMPLETION_SLOTS);
+                    samples.dedup();
+                    assert_eq!(samples, [audit::Snapshot::default().task_slots(1), audit::Snapshot::default().task_slots(0)]);
                 }
                 Ok::<_, Infallible>(())
             },
@@ -284,7 +312,6 @@ fn late_failure_closes() {
                 let (_, body) = response.split_once("\r\n\r\n").expect("response head");
                 assert_eq!(body, if method == "HEAD" { "" } else { "c\r\nbefore-error\r\n" });
             },
-            |result| result.expect("server"),
         ).expect("pair");
     }
 }

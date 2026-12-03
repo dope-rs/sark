@@ -1,6 +1,7 @@
+use crate::common::protocol::Session;
 pub mod common;
 
-use common::protocol::{self, session::Frame};
+use common::protocol::session::Frame;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ServerRole,
@@ -11,7 +12,7 @@ use sark_http::field::metadata::{hpack::decode, integer::PrefixedInt};
 
 #[test]
 fn evicts_oldest() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+    let mut conn = Session::<ServerRole>::try_connect().expect("connection");
     let mut bytes = Vec::new();
     assert!(
         PrefixedInt::<5>::new(80)
@@ -74,7 +75,7 @@ fn evicts_oldest() {
 
 #[test]
 fn zero_update_clears() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+    let mut conn = Session::<ServerRole>::try_connect().expect("connection");
     let first = Frame::new(
         1,
         &[

@@ -1,11 +1,15 @@
-use crate::server::app;
+use crate::{
+    conn::outputs::transfer,
+    server::app::{self, Fault},
+};
 
 use dope::core::driver;
 use dope::core::driver::route::Identity;
 use dope::manifold::network::listener::handler;
 use dope::manifold::network::wire;
 use dope::net::link::egress::data;
-use o3::buffer::segments;
+use o3::{buffer::segments, mem};
+use core::convert::Infallible;
 use sark_core::{
     life::mode,
     manifold::{schedule, server::timing},
@@ -16,7 +20,8 @@ use crate::{
     server::{
         runtime::{
             self, Context,
-            app::{App, Fault, State},
+            app::{App, State},
+            input,
             output::Progress,
         },
         state,
@@ -29,7 +34,7 @@ where
     W: wire::Spec + 'd,
     F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
     B: data::raw::Payload<'d>,
-    segments::raw::Data<'d, (), core::convert::Infallible>: o3::mem::raw::Convert<B>,
+    segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<B>,
 {
     const TIMING: handler::Timing;
 
@@ -54,9 +59,9 @@ where
     W: wire::Spec + 'd,
     F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
     B: data::raw::Payload<'d>,
-    segments::raw::Data<'d, (), core::convert::Infallible>: o3::mem::raw::Convert<B>,
+    segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<B>,
 {
-    const TIMING: handler::Timing = handler::Timing::disabled();
+    const TIMING: handler::Timing = handler::Timing::Disabled;
 
     fn flush(
         run: &mut App<'d, ID, A, W, F, B, (), G>,
@@ -67,7 +72,7 @@ where
         let owner = conn.id();
         let wake = conn.wake_target();
         loop {
-            let progress = match crate::conn::outputs::transfer::raw::finish(
+            let progress = match transfer::finish(
                 state,
                 conn,
                 driver,
@@ -76,10 +81,10 @@ where
             ) {
                 Ok(progress) => progress,
                 Err((cause, progress)) => {
-                    <F as Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>>::output(
+                    app::report(
                         &mut run.fault,
                         owner,
-                        cause,
+                        &cause,
                     );
                     progress
                 }
@@ -87,12 +92,12 @@ where
             if matches!(progress, Progress::Blocked) {
                 return;
             }
-            if state.carrier.status().is_closing() {
+            if state.carrier.status().lifecycle().is_closing() {
                 continue;
             }
             let progress = match run.resume(state, conn, driver, schedule::Egress::Released, None) {
                 Ok(progress) => progress,
-                Err(error) if runtime::input::pending(state, conn, &error) => continue,
+                Err(error) if input::pending(state, conn, &error) => continue,
                 Err(error) => return run.fail(state, conn, driver, error),
             };
             if progress.is_exhausted() {
@@ -117,9 +122,9 @@ where
     W: wire::Spec + 'd,
     F: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
     B: data::raw::Payload<'d>,
-    segments::raw::Data<'d, (), core::convert::Infallible>: o3::mem::raw::Convert<B>,
+    segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<B>,
 {
-    const TIMING: handler::Timing = handler::Timing::managed();
+    const TIMING: handler::Timing = handler::Timing::Managed;
 
     fn flush(
         run: &mut App<'d, ID, A, W, F, B, (), G>,
@@ -128,23 +133,23 @@ where
         driver: &mut driver::Local<'d>,
     ) {
         <timing::Off as Deadline<'d, ID, A, W, F, B, G>>::flush(run, state, conn, driver);
-        if state.carrier.status().is_closing() {
+        if state.carrier.status().lifecycle().is_closing() {
             return;
         }
         let due = app::Timed::deadline(&run.app, &state.app);
         if let Err(cause) = state::try_sync(due, conn) {
             conn.reject_deadline(cause);
-            if let Err((cause, _)) = crate::conn::outputs::transfer::raw::finish(
+            if let Err((cause, _)) = transfer::finish(
                 state,
                 conn,
                 driver,
                 Some(numbers::ErrorCode::InternalError),
                 &mut mode::Disabled,
             ) {
-                <F as Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>>::output(
+                app::report(
                     &mut run.fault,
                     conn.id(),
-                    cause,
+                    &cause,
                 );
             }
         }
@@ -157,7 +162,7 @@ where
         driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         run.activate::<timing::Off>(state, conn, driver, schedule::Egress::Unchanged, None);
-        if state.carrier.status().is_closing() {
+        if state.carrier.status().lifecycle().is_closing() {
             return handler::Timeout::Discard;
         }
         let update = app::Timed::deadline(&run.app, &state.app)

@@ -1,11 +1,12 @@
+use crate::common::protocol::Session;
 use common::{
     hpack::{Fields, GET},
     protocol::{
-        self,
         conn::Control,
         session::{Authority, Frame},
     },
 };
+use sark_h2::ClientRole;
 use sark_h2::conn::event::Event;
 use sark_http::field;
 
@@ -16,19 +17,22 @@ pub mod common;
 use o3::buffer::storage;
 use std::ops::ControlFlow;
 
-use sark_core::manifold::stream::Boundary;
+use sark_core::manifold::{client::io, stream::Boundary};
 use sark_h2::{
     ServerRole,
     conn::{Error, machine::streams::Writer},
     frame,
-    frame::{layout::Header, numbers::ErrorCode},
+    frame::{
+        layout::Header,
+        numbers::{ErrorCode, Type},
+    },
     stream,
     stream::Id,
 };
 
 #[test]
 fn reset_removes_stream() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     conn.ingress()
@@ -44,7 +48,9 @@ fn reset_removes_stream() {
     );
     assert!(
         conn.status()
-            .has_stream(Id::new(1).expect("fixture domain"))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .is_some()
     );
 
     conn.ingress()
@@ -72,13 +78,15 @@ fn reset_removes_stream() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(1).expect("fixture domain"))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .is_some()
     );
 }
 
 #[test]
 fn first_local_stream() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
 
     let id = conn
         .streams()
@@ -86,21 +94,23 @@ fn first_local_stream() {
         .request(headers::GET, Boundary::End)
         .expect("protocol scenario precondition");
     assert!((id) == (Id::new(1).expect("fixture domain")));
-    let out = conn.output().first();
+    let out = conn.output().0;
     let h = Header::parse(out).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::Headers));
     assert!((h.stream_id) == (Id::new(1).expect("fixture domain")));
     assert!(
         (conn
             .status()
-            .stream_state(Id::new(1).expect("fixture domain")))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .map(|(_, value)| value.state()))
             == (Some(stream::State::HalfClosedLocal))
     );
 }
 
 #[test]
 fn next_local_stream() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
 
     let id1 = conn
         .streams()
@@ -118,7 +128,7 @@ fn next_local_stream() {
 
 #[test]
 fn response_emits_headers() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     conn.ingress()
@@ -142,20 +152,22 @@ fn response_emits_headers() {
             Boundary::End,
         )
         .expect("protocol scenario precondition");
-    let out = conn.output().first();
+    let out = conn.output().0;
     let h = Header::parse(out).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::Headers));
     assert!((h.stream_id) == (Id::new(1).expect("fixture domain")));
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(1).expect("fixture domain"))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .is_some()
     );
 }
 
 #[test]
 fn trailers_emit_final() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     conn.ingress()
         .ingest(
@@ -194,14 +206,20 @@ fn trailers_emit_final() {
     ));
     assert!(payload.is_empty());
     for expected in [16_380, 4] {
+        let mut prefix = [0; 32];
         let write = conn
             .transfer()
-            .take_write(&mut [0; 32])
+            .take_write(&mut prefix)
             .expect("retained DATA");
-        let sark_h2::conn::event::Write::Split { body, .. } = write else {
+        let io::Output::Split {
+            prefix_len: used,
+            body,
+        } = write
+        else {
             panic!("expected retained DATA");
         };
-        assert_eq!(body.len(), expected);
+        assert!(matches!(Header::parse(&prefix[..used]), Ok(head) if head.kind == Type::Data));
+        assert_eq!(body.len().get(), expected);
     }
 
     conn.streams()
@@ -212,19 +230,21 @@ fn trailers_emit_final() {
         )
         .expect("protocol scenario precondition");
 
-    let h = Header::parse(conn.output().first()).expect("protocol scenario precondition");
+    let h = Header::parse(conn.output().0).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::Headers));
     assert!((h.stream_id) == (Id::new(1).expect("fixture domain")));
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(1).expect("fixture domain"))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .is_some()
     );
 }
 
 #[test]
 fn trailers_close_request() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
 
     let id = conn
         .streams()
@@ -246,15 +266,22 @@ fn trailers_close_request() {
         .trail(id, [field::literal!(entry(b"x-client-trailer", b"v"))])
         .expect("protocol scenario precondition");
 
-    let h = Header::parse(conn.output().first()).expect("protocol scenario precondition");
+    let h = Header::parse(conn.output().0).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::Headers));
     assert!((h.stream_id) == (id));
-    assert!((conn.status().stream_state(id)) == (Some(stream::State::HalfClosedLocal)));
+    assert!(
+        (conn
+            .status()
+            .streams()
+            .get(id)
+            .map(|(_, value)| value.state()))
+            == (Some(stream::State::HalfClosedLocal))
+    );
 }
 
 #[test]
 fn rejects_bad_trailers() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
     let id = conn
         .streams()
         .headers()
@@ -284,13 +311,20 @@ fn rejects_bad_trailers() {
                 },
             ))
     );
-    assert!(conn.output().first().is_empty());
-    assert!((conn.status().stream_state(id)) == (Some(stream::State::HalfClosedLocal)));
+    assert!(conn.output().0.is_empty());
+    assert!(
+        (conn
+            .status()
+            .streams()
+            .get(id)
+            .map(|(_, value)| value.state()))
+            == (Some(stream::State::HalfClosedLocal))
+    );
 }
 
 #[test]
 fn rejects_bad_response() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     conn.ingress()
         .ingest(
             &Frame::new(
@@ -331,11 +365,13 @@ fn rejects_bad_response() {
             },
         ))
     );
-    assert!(conn.output().first().is_empty());
+    assert!(conn.output().0.is_empty());
     assert!(
         (conn
             .status()
-            .stream_state(Id::new(1).expect("fixture domain")))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .map(|(_, value)| value.state()))
             == (Some(stream::State::HalfClosedLocal))
     );
 }

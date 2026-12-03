@@ -1,7 +1,8 @@
 mod control;
 mod events;
 pub mod ingress;
-pub(super) mod outbound;
+mod prepared;
+pub use prepared::Prepared;
 pub mod replies;
 mod send;
 mod step;
@@ -19,7 +20,10 @@ pub use events::Events;
 pub use ingress::Receive;
 use o3::buffer::{hold, storage};
 use sark_core::manifold::stream::Boundary;
-use sark_http::{field, field::metadata::section::rules};
+use sark_http::{
+    field,
+    field::metadata::{block, section::rules},
+};
 pub use send::Send;
 pub use step::Step;
 
@@ -31,15 +35,13 @@ pub struct Stream<
     'd,
     P: rules::Policy = rules::RetainRaw,
     A: rules::Push = rules::RejectPush,
-    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+    H: block::Initial = block::Response,
 > {
     conn: &'a mut conn::Connection<'d, P, A, H>,
     target: stream::Target,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
-    Stream<'a, 'd, P, A, H>
-{
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Stream<'a, 'd, P, A, H> {
     pub const fn stream_id(&self) -> Id {
         self.target.stream_id()
     }

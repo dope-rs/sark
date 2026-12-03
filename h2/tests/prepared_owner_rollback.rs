@@ -36,7 +36,7 @@ fn prepared_owner_rollback() {
         .expect("retained protobuf request");
     assert!(matches!(sent, ControlFlow::Continue(n) if n == expected.len() + 5));
 
-    let before = client.output().len();
+    let before = client.queued();
     for width in [1, 64 * 1024] {
         let cursors = pool::Pool::try_new(1, width).expect("one bounded prefix slot");
         let prefix = cursors.cursor().expect("the fresh pool owns its cursor");
@@ -46,7 +46,7 @@ fn prepared_owner_rollback() {
             .expect("queued request must retain its prefix owner");
         drop(prepared);
         assert_eq!(cursors.available(), 1);
-        assert_eq!(client.output().len(), before);
+        assert_eq!(client.queued(), before);
         let prefix = cursors.cursor().expect("the cancelled prefix was returned");
         let prepared = client.transfer().prepare(prefix);
         let prepared = prepared
@@ -56,20 +56,20 @@ fn prepared_owner_rollback() {
         let offered = offered.expect("the prefix binds its rollback owner");
         drop(offered);
         assert_eq!(cursors.available(), 1);
-        assert_eq!(client.output().len(), before);
+        assert_eq!(client.queued(), before);
     }
 
     let mut first = [0];
     assert!(
         matches!(
-            client.transfer().take_plain(&mut first),
-            Ok(sark_h2::conn::event::Write::Buffered(1))
+            client.transfer().take_write(&mut first),
+            Ok(io::Output::Buffered(1))
         ),
         "one byte of header progress"
     );
-    assert_eq!(client.output().len(), before - 1);
+    assert_eq!(client.queued(), before - 1);
     client.transfer().drain(usize::MAX);
-    let retained = client.output().len();
+    let retained = client.queued();
     let cursors = pool::Pool::try_new(1, 1).expect("one short prefix slot");
     let prefix = cursors.cursor().expect("the prefix is available");
     let rejected = client
@@ -96,24 +96,16 @@ fn prepared_owner_rollback() {
         drop(prefix);
     }
     assert_eq!(cursors.available(), 1);
-    assert_eq!(client.output().len(), retained);
+    assert_eq!(client.queued(), retained);
 
     let mut prefix = [0; 64 * 1024];
-    let write = client.transfer().take_plain(&mut prefix);
+    let write = client.transfer().take_write(&mut prefix);
     assert!(
-        matches!(
-            write,
-            Ok(sark_h2::conn::event::Write::Owned { .. }
-                | sark_h2::conn::event::Write::Split { .. })
-        ),
+        matches!(write, Ok(io::Output::Split { .. })),
         "the retained request remains queued"
     );
-    if let Ok(
-        sark_h2::conn::event::Write::Owned { body, .. }
-        | sark_h2::conn::event::Write::Split { body, .. },
-    ) = write
-    {
+    if let Ok(io::Output::Split { body, .. }) = write {
         assert_eq!(body.contiguous(), Some(expected.as_slice()));
     }
-    assert_eq!(client.output().len(), 0);
+    assert_eq!(client.queued(), 0);
 }

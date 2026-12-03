@@ -1,18 +1,24 @@
-use std::{convert, mem, pin};
+use std::{convert, mem, pin, ptr};
 
+use conn::write::{self, body, error};
 use dope::core::{driver, driver::route::Identity, random::Seed};
 use dope::manifold::{
     app::receive,
     network::{
-        connection::{egress, slot::types::CloseGate},
+        connection::{
+            egress::{self, exec},
+            slot::types::CloseGate,
+        },
         listener::{conn, handler},
         wire,
     },
     timing,
 };
 use handler::failures;
-use o3::buffer::{bytes, storage, write::Sink as _};
-use conn::write::{self, body, error};
+use o3::{
+    buffer::{bytes, storage, write::Sink as _},
+    mem::slot,
+};
 
 pub(super) mod frames;
 use frames::Frames;
@@ -24,7 +30,7 @@ pub use sink::Sink;
 use crate::server::{self, ConnState, Phase, WS_MAX_ACC, output::Output};
 
 type Ctx<'a, 'w, 'd, ID> =
-    conn::Ctx<'a, 'w, 'd, ID, wire::Identity, storage::Shared, (), egress::exec::Fallible>;
+    conn::Ctx<'a, 'w, 'd, ID, wire::Identity, storage::Shared, (), exec::Fallible>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Commit {
@@ -49,7 +55,7 @@ impl<'w, 'd: 'w, ID: Identity, H: Sink> handler::Application<'w, 'd, ID> for App
     type WireFailure = failures::Close;
     type Egress = storage::Shared;
     type EgressTag = ();
-    type EgressMode = egress::exec::Fallible;
+    type EgressMode = exec::Fallible;
     type Input = receive::Coupled;
     const NOTIFY: bool = true;
 
@@ -62,8 +68,7 @@ impl<'w, 'd: 'w, ID: Identity, H: Sink> handler::Application<'w, 'd, ID> for App
     }
 
     fn timing(&self) -> handler::Timing {
-        // Upgrade admission uses the connection-establishment budget, not established idle time.
-        handler::Timing::timeout(<timing::Throughput as timing::Policy>::CONNECT_DEADLINE.get())
+        handler::Timing::Timeout(<timing::Throughput as timing::Policy>::CONNECT_DEADLINE.get())
     }
 
     fn accept(
@@ -113,7 +118,10 @@ impl<'w, 'd: 'w, ID: Identity, H: Sink> handler::Application<'w, 'd, ID> for App
                 Phase::OpeningRejected | Phase::MessageTooBig | Phase::Rejected(_)
             )
             || (state.eof
-                && matches!(state.phase, Phase::Handshake | Phase::Opening | Phase::Active)
+                && matches!(
+                    state.phase,
+                    Phase::Handshake | Phase::Opening | Phase::Active
+                )
                 && !state.acc.is_empty())
         {
             CloseGate::Deferred
@@ -166,12 +174,12 @@ impl<'w, 'd: 'w, ID: Identity, H: Sink> handler::Application<'w, 'd, ID> for App
 }
 
 impl<H: Sink> App<H> {
-    pub fn new(user: H, path: String, limit: usize, max_message_size: usize) -> Self {
+    pub fn new(user: H, path: String, limit: usize, message: usize) -> Self {
         Self {
             user,
             path,
             limit: limit.min(server::WS_MAX_FRAME),
-            max_message_size,
+            max_message_size: message,
             temp: Vec::new(),
         }
     }
@@ -216,7 +224,13 @@ impl<H: Sink> App<H> {
                     }
                     Ok(Some((tail, accept, opening))) => {
                         state.phase = Phase::Opening;
-                        match self.try_direct(state, &mut conn, tail, Some((opening, &accept)), driver) {
+                        match self.try_direct(
+                            state,
+                            &mut conn,
+                            tail,
+                            Some((opening, &accept)),
+                            driver,
+                        ) {
                             Commit::Committed => {
                                 conn.cancel_deadline();
                                 return Outcome::Continue;
@@ -236,11 +250,13 @@ impl<H: Sink> App<H> {
         {
             match conn.pending_output() {
                 egress::Pending::Present => {}
-                egress::Pending::Absent => match self.try_direct(state, &mut conn, chunk, None, driver) {
-                    Commit::Committed => return Outcome::Continue,
-                    Commit::Closed => return Outcome::CloseAfter,
-                    Commit::Deferred => {}
-                },
+                egress::Pending::Absent => {
+                    match self.try_direct(state, &mut conn, chunk, None, driver) {
+                        Commit::Committed => return Outcome::Continue,
+                        Commit::Closed => return Outcome::CloseAfter,
+                        Commit::Deferred => {}
+                    }
+                }
             }
         }
 
@@ -252,8 +268,7 @@ impl<H: Sink> App<H> {
             return Outcome::CloseAfter;
         }
 
-        if !Frames::new(&self.user, self.limit).append(state, chunk)
-            && state.phase == Phase::Closed
+        if !Frames::new(&self.user, self.limit).append(state, chunk) && state.phase == Phase::Closed
         {
             Self::close(state, &mut conn);
             return Outcome::CloseAfter;
@@ -272,14 +287,15 @@ impl<H: Sink> App<H> {
         driver: &mut driver::Local<'d>,
     ) -> Commit {
         let cause = 'admit: {
-            let mut native_slot = mem::MaybeUninit::uninit();
-            let mut native = match conn.try_prefix(driver, &mut native_slot) {
+            let mut slot = mem::MaybeUninit::uninit();
+            let mut native = match conn.try_prefix(driver, &mut slot) {
                 Ok(native) => native,
                 Err(cause) => break 'admit cause,
             };
             let mut out = Output::new(native.get_mut().header());
             if let Some((opening, accept)) = accept {
-                state.phase = match opening::upgrade(&self.user, opening, &mut out.response, accept) {
+                state.phase = match opening::upgrade(&self.user, opening, &mut out.response, accept)
+                {
                     Ok(phase) => phase,
                     Err(error) => {
                         self.user.failed(server::Error::Capacity(error));
@@ -288,7 +304,12 @@ impl<H: Sink> App<H> {
                 };
             }
             if state.phase == Phase::Active {
-                state.phase = Frames::new(&self.user, self.limit).chunk(&mut self.temp, state, chunk, &mut out);
+                state.phase = Frames::new(&self.user, self.limit).chunk(
+                    &mut self.temp,
+                    state,
+                    chunk,
+                    &mut out,
+                );
             }
             if !out.finish(state, &self.user) {
                 native.get_mut().truncate(0);
@@ -314,8 +335,8 @@ impl<H: Sink> App<H> {
         driver: &mut driver::Local<'d>,
     ) -> Commit {
         let cause = 'admit: {
-            let mut native_slot = mem::MaybeUninit::uninit();
-            let mut native = match conn.try_prefix(driver, &mut native_slot) {
+            let mut slot = mem::MaybeUninit::uninit();
+            let mut native = match conn.try_prefix(driver, &mut slot) {
                 Ok(native) => native,
                 Err(cause) => break 'admit cause,
             };
@@ -347,8 +368,8 @@ impl<H: Sink> App<H> {
         }
         let opening = matches!(state.phase, Phase::Handshake | Phase::Opening);
         let cause = 'admit: {
-            let mut native_slot = mem::MaybeUninit::uninit();
-            let mut native = match conn.try_prefix(driver, &mut native_slot) {
+            let mut slot = mem::MaybeUninit::uninit();
+            let mut native = match conn.try_prefix(driver, &mut slot) {
                 Ok(native) => native,
                 Err(cause) => break 'admit cause,
             };
@@ -403,75 +424,66 @@ impl<H: Sink> App<H> {
         state.phase = Phase::Closed;
         conn.close_after();
     }
-}
 
-mod raw {
-    use std::ptr;
-    use o3::mem::slot;
-    use super::*;
-
-    impl<H: Sink> App<H> {
-        pub(super) fn send_pending<'d, ID: Identity>(
-            state: &mut ConnState,
-            conn: &mut Ctx<'_, '_, 'd, ID>,
-            driver: &mut driver::Local<'d>,
-        ) -> Commit {
-            let pending = ptr::from_mut(&mut state.pending);
-            // SAFETY: this pointer retains the sole pending field loan through admission.
-            if let Some(value) = unsafe { &mut *pending } {
-                // SAFETY: the matched Some initializes this exact field. No state access
-                // occurs until admit returns the same loan or consumes it.
-                let value = unsafe {
-                    slot::raw::Vacant::new(&mut *ptr::from_mut(value).cast::<mem::MaybeUninit<_>>())
-                        .assume_init()
-                };
-                match conn.admit::<storage::Shared, 0>(value, driver) {
-                    Ok(()) => {
-                        // SAFETY: admission consumed the field; retire only its old Option.
-                        unsafe { pending.write(None) };
-                    }
-                    Err(rejected) => {
-                        let (value, cause) = rejected.into_parts();
-                        let cause = match cause {
-                            body::Error::Deferred(_) => {
-                                // The unchanged field's destruction stays with the Option.
-                                mem::forget(value);
-                                return Commit::Deferred;
-                            }
-                            body::Error::Closed => {
-                                drop(value);
-                                // SAFETY: the exact field was dropped; retire its old tag.
-                                unsafe { pending.write(None) };
-                                Self::close(state, conn);
-                                return Commit::Closed;
-                            }
-                            body::Error::Rejected(cause) => body::Failure::Capacity(cause),
-                            body::Error::Unavailable(cause) => body::Failure::Reserve(cause),
-                        };
-                        drop(value);
-                        // SAFETY: the exact field was dropped; retire its old tag.
-                        unsafe { pending.write(None) };
-                        state.phase = Phase::Closed;
-                        conn.reject_write(cause);
-                        return Commit::Closed;
-                    }
+    fn send_pending<'d, ID: Identity>(
+        state: &mut ConnState,
+        conn: &mut Ctx<'_, '_, 'd, ID>,
+        driver: &mut driver::Local<'d>,
+    ) -> Commit {
+        let pending = ptr::from_mut(&mut state.pending);
+        // SAFETY: this pointer retains the sole pending field loan through admission.
+        if let Some(value) = unsafe { &mut *pending } {
+            // SAFETY: the matched Some initializes this exact field. No state access
+            // occurs until admit returns the same loan or consumes it.
+            let value = unsafe {
+                slot::raw::Vacant::new(&mut *ptr::from_mut(value).cast::<mem::MaybeUninit<_>>())
+                    .assume_init()
+            };
+            match conn.admit::<storage::Shared, 0>(value, driver) {
+                Ok(()) => {
+                    // SAFETY: admission consumed the field; retire only its old Option.
+                    unsafe { pending.write(None) };
+                }
+                Err(rejected) => {
+                    let (value, cause) = rejected.into_parts();
+                    let cause = match cause {
+                        body::Error::Deferred(_) => {
+                            mem::forget(value);
+                            return Commit::Deferred;
+                        }
+                        body::Error::Closed => {
+                            drop(value);
+                            // SAFETY: the exact field was dropped; retire its old tag.
+                            unsafe { pending.write(None) };
+                            Self::close(state, conn);
+                            return Commit::Closed;
+                        }
+                        body::Error::Rejected(cause) => body::Failure::Capacity(cause),
+                        body::Error::Unavailable(cause) => body::Failure::Reserve(cause),
+                    };
+                    drop(value);
+                    // SAFETY: the exact field was dropped; retire its old tag.
+                    unsafe { pending.write(None) };
+                    state.phase = Phase::Closed;
+                    conn.reject_write(cause);
+                    return Commit::Closed;
                 }
             }
-            if state.eof
-                && state.acc.is_empty()
-                && !matches!(
-                    state.phase,
-                    Phase::OpeningRejected | Phase::MessageTooBig | Phase::Rejected(_)
-                )
-            {
-                state.phase = Phase::Closed;
-            }
-            if state.phase == Phase::Closed {
-                conn.close_after();
-                Commit::Closed
-            } else {
-                Commit::Committed
-            }
+        }
+        if state.eof
+            && state.acc.is_empty()
+            && !matches!(
+                state.phase,
+                Phase::OpeningRejected | Phase::MessageTooBig | Phase::Rejected(_)
+            )
+        {
+            state.phase = Phase::Closed;
+        }
+        if state.phase == Phase::Closed {
+            conn.close_after();
+            Commit::Closed
+        } else {
+            Commit::Committed
         }
     }
 }

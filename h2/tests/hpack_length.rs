@@ -1,6 +1,7 @@
+use crate::common::protocol::Session;
 pub mod common;
 
-use common::protocol::{self, session::Frame};
+use common::protocol::session::Frame;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{ServerRole, conn::Error, frame::Block};
 use sark_http::field::metadata::hpack::decode;
@@ -26,7 +27,7 @@ fn rejects_huge_lengths() {
                 .is_ok()
         );
         bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
-        let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+        let mut conn = Session::<ServerRole>::try_connect().expect("connection");
         let frame = Frame::new(1, &bytes)
             .try_headers(Boundary::End, Block::End)
             .expect("HEADERS");
@@ -48,7 +49,7 @@ fn rejects_large_length() {
             .is_ok()
     );
     bytes.extend_from_slice(&[0u8; 16]);
-    let mut conn = protocol::try_connection::<ServerRole>().expect("connection");
+    let mut conn = Session::<ServerRole>::try_connect().expect("connection");
     let frame = Frame::new(1, &bytes)
         .try_headers(Boundary::End, Block::End)
         .expect("HEADERS");

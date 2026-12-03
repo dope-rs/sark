@@ -1,3 +1,7 @@
+use dope::core::executor::{
+    Build as _,
+    session::{Completed, Session},
+};
 pub mod common;
 
 use std::{mem, net::SocketAddr, time};
@@ -12,16 +16,18 @@ use dope::core::driver::{route, settings};
 use dope::core::executor;
 use dope::manifold::app::creation;
 use dope::manifold::timing::Balanced;
+use dope::net::link::egress;
 use dope_test::alloc::Tracker;
 use driver::settings::claim::Needs;
 use o3::buffer::pool::LayoutError;
 use sark_client::{
-    self as client, Host as _, channel,
+    Host as _, channel,
     channel::Topology,
     config,
     config::{Config, Error},
     dynamic,
     dynamic::channel::{CreateError, Plan},
+    request,
 };
 
 #[global_allocator]
@@ -33,11 +39,16 @@ fn retains_provider_state() {
         cell::Cell,
         io::{Read, Write},
         net::TcpStream,
+        pin,
     };
 
     use cartel_redis::client::{plan, settings, settings::init};
+    use common::server::accept::Listeners;
     use common::{
-        h2::{peer::Peer, server::Request},
+        h2::{
+            peer::Peer,
+            server::{CONFIG, Request},
+        },
         route::glue::{
             task,
             task::generics::{self, App, State},
@@ -46,33 +57,42 @@ fn retains_provider_state() {
     };
     use dope::core::BranchError;
     use dope::core::client::provider::{Bind as _, Setup as _};
+    use dope::core::driver::{
+        route::table::conn::Capacity,
+        settings::{Receive, errors::Claim},
+        storage,
+    };
     use dope::core::io::socket;
     use dope::core::io::socket::Listener;
     use dope::core::topology::lending;
     use dope::manifold::app::env::Bundle;
-    use dope::manifold::network::listener::config;
+    use dope::manifold::network::listener::{Domain, Watch, config};
     use dope::manifold::network::wire::Identity;
     use dope::manifold::{BuildError, service};
     use dope::net::tcp::Tcp;
+    use dope::runtime::random::HashState;
     use dope_test::harness::server::Pair;
     use o3::base::cell::region::Token;
-    use sark_core::manifold::stream::Boundary;
+    use sark_core::{life::mode, manifold::stream::Boundary};
     use sark_fiber::{Config, Throughput};
     use sark_h1::server::{date::Clock, run::prepare};
-    use sark_h2::server::{runtime::Plan as H2Plan, task::timers::Disabled};
+    use sark_h2::server::{
+        runtime::{Plan, startup},
+        task::timers::Disabled,
+    };
     use sark_http::field::{self, Entry, Pseudo, Value};
 
     let harness = Pair::bind().expect("bind dependent listener");
     let h2 = Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("dependent H2 listener");
-    let h2_address = h2.local_addr();
+    let h2_addr = h2.local_addr();
     let plan = server::Plan::new(harness.addr(), time::Duration::from_secs(5)).build();
     harness
-        .check(
+        .run(
             |context, listener| {
-                let h2 = H2Plan::<KeyTag<3>>::new(
+                let h2 = Plan::<KeyTag<3>>::new(
                     config::Prepared {
-                        bind: h2_address,
-                        connections: driver::route::table::conn::Capacity::fixed::<1>(),
+                        bind: h2_addr,
+                        connections: Capacity::fixed::<1>(),
                         per_ip: None,
                         direct_flights: Default::default(),
                         backlog: socket::Backlog::fixed::<1>(),
@@ -80,9 +100,11 @@ fn retains_provider_state() {
                         transport: Default::default(),
                         egress: Default::default(),
                     },
-                    driver::settings::Receive::fixed::<64, { 32 << 10 }>(),
-                    common::h2::server::CONFIG,
-                ).expect("dependent H2 plan").with_bound(h2);
+                    Receive::fixed::<64, { 32 << 10 }>(),
+                    CONFIG,
+                )
+                .expect("dependent H2 plan")
+                .with_bound(h2);
                 let first = String::from("provider response");
                 let encoded = Cell::new(0);
                 let bytes = first.as_bytes();
@@ -104,12 +126,15 @@ fn retains_provider_state() {
                 let layout = Needs::from_tree(&(&provider, &plan, &h2))
                     .and_then(|needs| needs.apply_to(plan.config()))
                     .map_err(BranchError::Second)?;
-                let generation = executor::Build::try_build(context, layout);
-                generation.as_ref().map_err(|cause| cause.kind()).expect("driver creation");
-                let generation = generation.ok().expect("checked driver creation");
+                let native = executor::Build::try_build(context, layout);
+                native
+                    .as_ref()
+                    .map_err(|cause| cause.kind())
+                    .expect("driver creation");
+                let native = native.ok().expect("checked driver creation");
                 {
-                    let outcome = generation.run(
-                        driver::storage::Value::new(clock),
+                    let outcome = native.run(
+                        storage::Value::new(clock),
                         (provider, plan, h2, config, bytes, observed),
                         |(provider, plan, h2, config, bytes, observed), storage, session| {
                             let clock = storage.pinned().get_ref();
@@ -120,90 +145,152 @@ fn retains_provider_state() {
                             let owner = port
                                 .bind(pending, &mut session.driver())
                                 .map_err(BuildError::Create)?;
-                            let mut watch = dope::manifold::network::listener::Watch::new();
-                            let h2_watch = dope::manifold::network::listener::Watch::new();
-                            let (watch_ref, wait) = watch.split();
-                            let (result, ()) = session.with_provider(owner, |session, head| {
+                            let mut watch = Watch::new();
+                            let h2_watch = Watch::new();
+                            let (observer, wait) = watch.split();
+                            let (result, ()) = Session::lend(session, owner, |session, head| {
                                 let client = head.root_client();
-                                Token::scope(|brand| Token::scope(|h2_brand| {
-                                    let (prepared, deadline) = match plan.prepare_in(
-                                        Identity, clock, &mut session.driver(),
-                                    ) {
-                                        Ok(prepared) => prepared,
-                                        Err(cause) => return (
-                                            session.reject(head, BranchError::First(BuildError::Create(cause))), (),
-                                        ),
-                                    };
-                                    let hash = dope::runtime::random::HashState::new(
-                                        &session.driver(),
-                                        dope::manifold::network::listener::Domain::for_listener(3),
-                                    );
-                                    let h2 = match h2.tasks(2).prepare_in(
-                                        Identity, hash, &mut session.driver(),
-                                    ) {
-                                        Ok(prepared) => prepared,
-                                        Err(cause) => return (session.reject(head, BranchError::Second(
-                                            BranchError::Second(BuildError::Create(cause)),
-                                        )), ()),
-                                    };
-                                    let mut session = match session.admit(head, None) {
-                                        Ok(session) => session,
-                                        Err(failed) => return (failed, ()),
-                                    };
-                                    let state = std::pin::pin!(State::<_, 2> {
-                                        source: (
-                                            client,
-                                            task::State { first: bytes, second: b"", encoded: observed },
-                                        ),
-                                    });
-                                    let state = state.as_ref().get_ref();
-                                    let app = match App::try_new(
-                                        brand, state, config, sark_core::life::mode::Disabled,
-                                        prepared.binding(session.driver().driver_ref()),
-                                        deadline, clock,
-                                    ) {
-                                        Ok(app) => app,
-                                        Err(cause) => return (
-                                            session.reject(BranchError::First(BuildError::Factory(cause))), (),
-                                        ),
-                                    };
-                                    let app = match prepared.build(app, watch_ref, &mut session.driver()) {
-                                        Ok(app) => app,
-                                        Err(cause) => return (
-                                            session.reject(BranchError::First(BuildError::Create(cause))), (),
-                                        ),
-                                    };
-                                    let h2 = match h2.try_configure(
-                                        Disabled, (),
-                                    ) {
-                                        Ok(prepared) => prepared,
-                                        Err(cause) => return (session.reject(BranchError::Second(
-                                            BranchError::Second(BuildError::Factory(
-                                                sark_h2::server::runtime::startup::Failure::Protocol(cause),
-                                            )),
-                                        )), ()),
-                                    };
-                                    let router = match App::try_h2::<Identity, KeyTag<3>>(
-                                        h2_brand, state, config, h2.binding(session.driver().driver_ref()),
-                                    ) {
-                                        Ok(router) => router,
-                                        Err(cause) => return (
-                                            session.reject(BranchError::Second(BranchError::First(cause))), (),
-                                        ),
-                                    };
-                                    let h2 = match h2.build(router, &h2_watch, &mut session.driver()) {
-                                        Ok(listener) => listener,
-                                        Err(cause) => return (
-                                            session.reject(BranchError::Second(BranchError::Second(cause))), (),
-                                        ),
-                                    };
-                                    (
-                                        session.drive_until(
-                                            server::accept::Listeners::new(app, h2), wait,
-                                        ),
-                                        (),
-                                    )
-                                }))
+                                Token::scope(|brand| {
+                                    Token::scope(|h2_brand| {
+                                        let (prepared, deadline) = match plan.prepare_in(
+                                            Identity,
+                                            clock,
+                                            &mut session.driver(),
+                                        ) {
+                                            Ok(prepared) => prepared,
+                                            Err(cause) => {
+                                                return (
+                                                    Completed::reject(
+                                                        session,
+                                                        head,
+                                                        BranchError::First(BuildError::Create(
+                                                            cause,
+                                                        )),
+                                                    ),
+                                                    (),
+                                                );
+                                            }
+                                        };
+                                        let hash = HashState::new(
+                                            &session.driver(),
+                                            Domain::for_listener(3),
+                                        );
+                                        let h2 = match h2.tasks(2).prepare_in(
+                                            Identity,
+                                            hash,
+                                            &mut session.driver(),
+                                        ) {
+                                            Ok(prepared) => prepared,
+                                            Err(cause) => {
+                                                return (
+                                                    Completed::reject(
+                                                        session,
+                                                        head,
+                                                        BranchError::Second(BranchError::Second(
+                                                            BuildError::Create(cause),
+                                                        )),
+                                                    ),
+                                                    (),
+                                                );
+                                            }
+                                        };
+                                        let mut session = match Session::admit(session, head, None)
+                                        {
+                                            Ok(session) => session,
+                                            Err(failed) => return (failed, ()),
+                                        };
+                                        let state = pin::pin!(State::<_, 2> {
+                                            source: (
+                                                client,
+                                                task::State {
+                                                    first: bytes,
+                                                    second: b"",
+                                                    encoded: observed
+                                                },
+                                            ),
+                                        });
+                                        let state = state.as_ref().get_ref();
+                                        let app = match App::try_new(
+                                            brand,
+                                            state,
+                                            config,
+                                            mode::Disabled,
+                                            prepared.binding(session.driver().driver_ref()),
+                                            deadline,
+                                            clock,
+                                        ) {
+                                            Ok(app) => app,
+                                            Err(cause) => {
+                                                return (
+                                                    session.reject(BranchError::First(
+                                                        BuildError::Factory(cause),
+                                                    )),
+                                                    (),
+                                                );
+                                            }
+                                        };
+                                        let app = match prepared.build(
+                                            app,
+                                            observer,
+                                            &mut session.driver(),
+                                        ) {
+                                            Ok(app) => app,
+                                            Err(cause) => {
+                                                return (
+                                                    session.reject(BranchError::First(
+                                                        BuildError::Create(cause),
+                                                    )),
+                                                    (),
+                                                );
+                                            }
+                                        };
+                                        let h2 = match h2.try_config(Disabled, ()) {
+                                            Ok(prepared) => prepared,
+                                            Err(cause) => {
+                                                return (
+                                                    session.reject(BranchError::Second(
+                                                        BranchError::Second(BuildError::Factory(
+                                                            startup::Failure::Protocol(cause),
+                                                        )),
+                                                    )),
+                                                    (),
+                                                );
+                                            }
+                                        };
+                                        let router = match App::try_h2::<Identity, KeyTag<3>>(
+                                            h2_brand,
+                                            state,
+                                            config,
+                                            h2.binding(session.driver().driver_ref()),
+                                        ) {
+                                            Ok(router) => router,
+                                            Err(cause) => {
+                                                return (
+                                                    session.reject(BranchError::Second(
+                                                        BranchError::First(cause),
+                                                    )),
+                                                    (),
+                                                );
+                                            }
+                                        };
+                                        let h2 = match h2.build(
+                                            router,
+                                            &h2_watch,
+                                            &mut session.driver(),
+                                        ) {
+                                            Ok(listener) => listener,
+                                            Err(cause) => {
+                                                return (
+                                                    session.reject(BranchError::Second(
+                                                        BranchError::Second(cause),
+                                                    )),
+                                                    (),
+                                                );
+                                            }
+                                        };
+                                        (session.drive_until(Listeners::new(app, h2), wait), ())
+                                    })
+                                })
                             });
                             let result = match result {
                                 Ok(output) => Ok(output),
@@ -212,22 +299,29 @@ fn retains_provider_state() {
                                     return Ok(Err(lending::Error::Build(cause)));
                                 }
                             };
-                            Ok::<_, BuildError<cartel_redis::client::plan::Error>>(
+                            Ok::<_, BuildError<plan::Error>>(
                                 watch.finish(result).map_err(lending::Error::Run),
                             )
                         },
                         &mut (),
                     );
-                    outcome.as_ref().map_err(|cause| cause.cause()).expect("native retirement")
-                        .as_ref().expect("provider preparation")
-                        .as_ref().map_err(|cause| match cause {
+                    outcome
+                        .as_ref()
+                        .map_err(|cause| cause.cause())
+                        .expect("native retirement")
+                        .as_ref()
+                        .expect("provider preparation")
+                        .as_ref()
+                        .map_err(|cause| match cause {
                             lending::Error::Build(cause) => BranchError::First(cause),
                             lending::Error::Run(cause) => BranchError::Second(cause.cause()),
-                        }).expect("server session")
-                        .as_ref().expect("listener completion");
+                        })
+                        .expect("server session")
+                        .as_ref()
+                        .expect("listener completion");
                 }
                 assert_eq!(encoded.get(), 2);
-                Ok::<_, BranchError<prepare::Error, driver::settings::errors::Claim>>(())
+                Ok::<_, BranchError<prepare::Error, Claim>>(())
             },
             |address| {
                 let mut socket = TcpStream::connect(address).expect("connect dependent client");
@@ -242,16 +336,25 @@ fn retains_provider_state() {
                     .read_to_end(&mut response)
                     .expect("read dependent response");
                 assert!(response.ends_with(b"provider response"));
-                let (mut socket, mut client) = Peer::try_connect(h2_address, time::Duration::from_secs(3))
-                    .expect("dependent H2 client");
+                let (mut socket, mut client) =
+                    Peer::try_connect(h2_addr, time::Duration::from_secs(3))
+                        .expect("dependent H2 client");
                 let mut headers = Request::new(b"/").try_headers().expect("H2 request fields");
-                headers[0] = Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET")));
-                let stream = client.streams().headers().request(headers, Boundary::End).expect("H2 request");
-                Peer::new(&mut socket, &mut client).try_flush().expect("H2 request flush");
-                let (_, body) = Peer::new(&mut socket, &mut client).try_response(stream).expect("H2 response");
+                headers[0] =
+                    Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET")));
+                let stream = client
+                    .streams()
+                    .headers()
+                    .request(headers, Boundary::End)
+                    .expect("H2 request");
+                Peer::new(&mut socket, &mut client)
+                    .try_flush()
+                    .expect("H2 request flush");
+                let (_, body) = Peer::new(&mut socket, &mut client)
+                    .try_response(stream)
+                    .expect("H2 response");
                 assert_eq!(body, b"provider response");
             },
-            |result| assert!(result.is_ok(), "dependent preparation: {:?}", result.err()),
         )
         .expect("dependent server harness");
 }
@@ -259,7 +362,7 @@ fn retains_provider_state() {
 #[test]
 fn handles_are_one_pointer() {
     assert_eq!(
-        mem::size_of::<client::request::Handle<'static, 'static, 'static, ()>>(),
+        mem::size_of::<request::Handle<'static, 'static, 'static, ()>>(),
         mem::size_of::<&'static ()>()
     );
     assert_eq!(
@@ -280,23 +383,17 @@ fn http_storage_layout() {
     let resident = config::DEFAULT_REQUEST_SLOTS
         .checked_mul(config::DEFAULT_REQUEST_CAPACITY)
         .expect("default resident capacity fits");
-    let expected = dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::new(
-        dope::net::link::egress::Entries::new(config::DEFAULT_REQUEST_SLOTS),
-        dope::net::link::egress::Resident::new(resident),
+    let expected = egress::Config::shared(egress::Credit::new(
+        egress::Entries::new(config::DEFAULT_REQUEST_SLOTS),
+        egress::Resident::new(resident),
     ));
     assert!(
         matches!(
-            dope::core::driver::life::creation::try_run(
-                layout,
-                (),
-                (),
-                |(), _, session| {
-                    let port = plan.try_build(&mut session.driver())?;
-                    assert!((port.egress()) == (expected));
-                    Ok::<(), creation::Error>(())
-                },
-                &mut Shutdown,
-            ),
+            ().try_run(layout, (), (), &mut Shutdown, |(), _, session| {
+                let port = plan.try_build(&mut session.driver())?;
+                assert!((port.egress()) == (expected));
+                Ok::<(), creation::Error>(())
+            },),
             Ok(Ok(()))
         ),
         "HTTP port allocation"
@@ -311,16 +408,16 @@ fn http_requires_resident() {
     );
     let plan = plan.expect("test operation must succeed");
     assert!(matches!(
-        dope::core::driver::life::creation::try_run(
+        ().try_run(
             settings::Config::for_profile::<Balanced>(),
             (),
             (),
+            &mut Shutdown,
             |(), _, session| {
                 let port = plan.try_build(&mut session.driver())?;
                 drop(port);
                 Ok::<(), creation::Error>(())
             },
-            &mut Shutdown,
         ),
         Ok(Err(creation::Error::Resident(Exhausted::Domains {
             capacity: 0
@@ -335,16 +432,16 @@ fn http_requires_resident() {
     );
     let plan = plan.expect("test operation must succeed");
     assert!(matches!(
-        dope::core::driver::life::creation::try_run(
+        ().try_run(
             settings::Config::for_profile::<Balanced>(),
             (),
             (),
+            &mut Shutdown,
             |(), _, session| {
                 let port = plan.try_build(&mut session.driver())?;
                 drop(port);
                 Ok::<(), CreateError>(())
             },
-            &mut Shutdown,
         ),
         Ok(Err(CreateError::Manifold(creation::Error::Resident(
             Exhausted::Domains { capacity: 0 }

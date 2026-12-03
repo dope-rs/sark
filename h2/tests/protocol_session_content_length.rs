@@ -3,13 +3,13 @@ pub mod common;
 use common::{
     hpack::{Fields, GET},
     protocol::{
-        self, Session,
-        content_length::{
-            BODY, CONNECT_STATUSES, EMPTY_LENGTHS, EMPTY_RESPONSES, FORBIDDEN_LENGTHS, LENGTHS,
+        Session,
+        length::{
+            BODY, CONNECT, CONNECT_STATUSES, EMPTY_LENGTHS, EMPTY_RESPONSES, FORBIDDEN_LENGTHS,
+            LENGTHS,
         },
         session::{Frame, Wire},
     },
-    response::CONNECT,
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
@@ -21,7 +21,7 @@ use sark_h2::{
 use sark_http::field::metadata::map::record::Entry;
 
 #[test]
-fn requests_count_unpadded_data_once() {
+fn counts_unpadded_data() {
     for (length, expected) in LENGTHS {
         for trailers in [false, true] {
             let mut conn = Connection::<ServerRole>::with_config(Config {
@@ -105,9 +105,7 @@ fn requests_count_unpadded_data_once() {
                     }
                 ));
                 assert!(matches!(
-                    Wire::new(conn.output().first())
-                        .try_reset()
-                        .expect("reset frame"),
+                    Wire::new(conn.output().0).try_reset().expect("reset frame"),
                     Some((_, ErrorCode::ProtocolError))
                 ));
             } else if trailers {
@@ -131,9 +129,9 @@ fn requests_count_unpadded_data_once() {
 }
 
 #[test]
-fn initial_end_requires_empty_content() {
+fn initial_end_is_empty() {
     for (length, empty) in EMPTY_LENGTHS {
-        let mut server = protocol::try_connection::<ServerRole>().expect("client preface");
+        let mut server = Session::<ServerRole>::try_connect().expect("client preface");
         let request = Fields::new(&[
             GET[0],
             GET[1],
@@ -151,7 +149,7 @@ fn initial_end_requires_empty_content() {
                     .expect("request headers"),
             )
             .expect("request ingress");
-        let mut conn = protocol::try_connection::<ClientRole>().expect("peer preface");
+        let mut conn = Session::<ClientRole>::try_connect().expect("peer preface");
         let stream = Session::new(&mut conn).try_open().expect("request");
         let block = Fields::new(&[
             Entry::new(b":status", b"200"),
@@ -186,7 +184,7 @@ fn initial_end_requires_empty_content() {
         } else {
             assert!(request.is_none());
             assert_eq!(
-                Wire::new(server.output().first())
+                Wire::new(server.output().0)
                     .try_reset()
                     .expect("request reset"),
                 Some((Id::FIRST_CLIENT, ErrorCode::ProtocolError)),
@@ -205,10 +203,10 @@ fn initial_end_requires_empty_content() {
 }
 
 #[test]
-fn empty_response_semantics_override_length_metadata() {
+fn empty_ignores_length() {
     for (request, response) in EMPTY_RESPONSES {
         for body in [None, Some(&[][..]), Some(BODY)] {
-            let mut conn = protocol::try_connection::<ClientRole>().expect("peer preface");
+            let mut conn = Session::<ClientRole>::try_connect().expect("peer preface");
             let stream = conn
                 .streams()
                 .headers()
@@ -264,9 +262,9 @@ fn empty_response_semantics_override_length_metadata() {
 }
 
 #[test]
-fn forbidden_response_lengths_reset_before_delivery() {
+fn rejects_forbidden_length() {
     for (request, status, length) in FORBIDDEN_LENGTHS {
-        let mut conn = protocol::try_connection::<ClientRole>().expect("peer preface");
+        let mut conn = Session::<ClientRole>::try_connect().expect("peer preface");
         let stream = conn
             .streams()
             .headers()
@@ -297,10 +295,10 @@ fn forbidden_response_lengths_reset_before_delivery() {
 }
 
 #[test]
-fn connect_success_retains_tunnel_data() {
+fn connect_retains_tunnel() {
     for status in CONNECT_STATUSES {
         for trailers in [false, true] {
-            let mut conn = protocol::try_connection::<ClientRole>().expect("peer preface");
+            let mut conn = Session::<ClientRole>::try_connect().expect("peer preface");
             let stream = conn
                 .streams()
                 .headers()
@@ -362,7 +360,7 @@ fn connect_success_retains_tunnel_data() {
 }
 
 #[test]
-fn connect_request_data_is_tunnel_before_response() {
+fn connect_before_response() {
     use common::headers::entry;
     use sark_http::field::literal;
 
@@ -388,7 +386,7 @@ fn connect_request_data_is_tunnel_before_response() {
         .expect("CONNECT request");
     server
         .ingress()
-        .ingest(client.output().first())
+        .ingest(client.output().0)
         .expect("CONNECT ingress");
     assert!(matches!(
         server.ingress().poll_event(),
@@ -411,9 +409,9 @@ fn connect_request_data_is_tunnel_before_response() {
 }
 
 #[test]
-fn connect_failure_response_keeps_exact_content_length() {
+fn failed_connect_length() {
     for length in [b"3".as_slice(), b"4".as_slice()] {
-        let mut conn = protocol::try_connection::<ClientRole>().expect("peer preface");
+        let mut conn = Session::<ClientRole>::try_connect().expect("peer preface");
         let stream = conn
             .streams()
             .headers()

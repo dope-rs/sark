@@ -1,6 +1,6 @@
 use std::{convert::Infallible, mem, num::NonZero, ops};
 
-use o3::buffer::{self, Residency as _, bytes::scope, storage, write::consume::Consume};
+use o3::buffer::{self, bytes::scope, storage, write::consume::Consume};
 use storage::range;
 
 use crate::{
@@ -66,21 +66,6 @@ impl<'a> View<'a> {
         self.try_get(0..len)
             .map_err(InputError::Range)?
             .try_retain()
-    }
-
-    pub(crate) fn try_head(self, len: NonZero<u32>) -> Result<storage::Shared, InputError> {
-        use sark_core::body::ingress;
-        match self
-            .try_get(0..len.get() as usize)
-            .map_err(InputError::Range)?
-        {
-            Self::Buffered(view)
-                if view.resident().saturating_sub(view.len()) > ingress::PAGE_BYTES =>
-            {
-                storage::Shared::try_copy(view.as_slice()).map_err(InputError::Storage)
-            }
-            input => input.try_retain(),
-        }
     }
 }
 

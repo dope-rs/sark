@@ -8,13 +8,7 @@ use common::{
         session::{Frame, OK_RESPONSE, Wire},
     },
 };
-use sark_core::manifold::{
-    client::{
-        Connection as _,
-        event::{Reset, Response},
-    },
-    stream::Boundary,
-};
+use sark_core::manifold::{client::event::Reset, stream::Boundary};
 use sark_h2::{
     ClientRole,
     conn::{
@@ -34,7 +28,7 @@ fn preserves_reset_reasons() {
         let mut conn = Connection::<ClientRole>::try_new().expect("client");
         Session::new(&mut conn).try_prime().expect("primed client");
         let id = Session::new(&mut conn).try_open().expect("request");
-        let key = conn.status().stream_key(id).expect("request stream");
+        let (key, _) = conn.status().streams().get(id).expect("request stream");
         conn.ingress()
             .ingest(
                 &Control::new(id.into_u32())
@@ -43,17 +37,15 @@ fn preserves_reset_reasons() {
             )
             .expect("ingest reset");
         assert!(
-            matches!(conn.poll(), Some(Response::Reset { stream, reason: actual })
-            if stream == key && actual == reason)
+            matches!(conn.ingress().poll_event(), Some(Event::StreamReset { stream_id: stream, error: actual, .. })
+            if stream == key && actual.reason() == reason)
         );
 
         let id = Session::new(&mut conn).try_open().expect("next request");
-        let key = conn.status().stream_key(id).expect("next stream");
-        conn.reset(key, reason).expect("local reset");
+        let (key, _) = conn.status().streams().get(id).expect("next stream");
+        conn.streams().try_cancel(key, error).expect("local reset");
         assert_eq!(
-            Wire::new(conn.output().first())
-                .try_reset()
-                .expect("reset frame"),
+            Wire::new(conn.output().0).try_reset().expect("reset frame"),
             Some((id, error))
         );
     }
@@ -70,7 +62,7 @@ fn cancels_closed_events() {
         .expect("client");
         Session::new(&mut conn).try_prime().expect("primed client");
         let id = Session::new(&mut conn).try_open().expect("first request");
-        let old = conn.status().stream_key(id).expect("first stream");
+        let (old, _) = conn.status().streams().get(id).expect("first stream");
         conn.ingress()
             .ingest(
                 &Frame::new(id.into_u32(), OK_RESPONSE)
@@ -104,12 +96,12 @@ fn cancels_closed_events() {
         conn.ingress()
             .ingest(&terminal)
             .expect("close native stream");
-        assert!(!conn.status().has_key(old));
+        assert!(!conn.status().streams().record_at(old).is_some());
 
         let id = Session::new(&mut conn)
             .try_open()
             .expect("reused stream slot");
-        let current = conn.status().stream_key(id).expect("second stream");
+        let (current, _) = conn.status().streams().get(id).expect("second stream");
         conn.ingress()
             .ingest(
                 &Frame::new(id.into_u32(), OK_RESPONSE)
@@ -117,9 +109,9 @@ fn cancels_closed_events() {
                     .expect("second response"),
             )
             .expect("queue unaffected response");
-        assert_eq!(conn.reset(old, Reset::Cancelled), Err(old));
-        conn.cancel(old, Reset::Cancelled);
-        assert!(conn.status().has_key(current));
+        assert_eq!(conn.streams().try_cancel(old, ErrorCode::Cancel), Err(old));
+        conn.cancel(old, ErrorCode::Cancel);
+        assert!(conn.status().streams().record_at(current).is_some());
         conn.ingress()
             .ingest(
                 &Frame::new(id.into_u32(), &RETAINED_BODY)

@@ -1,4 +1,6 @@
-use crate::{body, body::admit};
+use crate::body::{self, admit, flow};
+use core::{marker::PhantomData, num::NonZero};
+use o3::{buffer::segments, mem::Rejected};
 
 /// Linear length proof coupled to its admission phase.
 ///
@@ -12,6 +14,12 @@ pub struct Track<P, B: admit::Extent = usize> {
     pub(super) len: usize,
 }
 
+impl<P, B: admit::Extent> AsRef<usize> for Track<P, B> {
+    fn as_ref(&self) -> &usize {
+        &self.len
+    }
+}
+
 impl<P, B: admit::Extent> Track<P, B> {
     pub fn bound(&self) -> usize {
         self.bound.value()
@@ -19,10 +27,6 @@ impl<P, B: admit::Extent> Track<P, B> {
 
     pub const fn len(&self) -> usize {
         self.len
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     pub const fn retention(&self) -> admit::Retention {
@@ -42,7 +46,7 @@ impl<P, B: admit::Extent> Track<P, B> {
     }
 
     pub(in crate::body) fn try_check(&self) -> Result<(), body::Error> {
-        if B::exact(self.kind) && self.len != self.bound() {
+        if B::is_exact(self.kind) && self.len != self.bound() {
             return Err(body::Error::LengthMismatch {
                 actual: self.len,
                 declared: self.bound(),
@@ -57,7 +61,7 @@ impl<P, B: admit::Extent> Track<P, B> {
             added,
         })?;
         if next > self.bound() {
-            return Err(if B::exact(self.kind) {
+            return Err(if B::is_exact(self.kind) {
                 body::Error::LengthMismatch {
                     actual: next,
                     declared: self.bound(),
@@ -74,11 +78,11 @@ impl<P, B: admit::Extent> Track<P, B> {
 }
 
 impl<B: admit::Extent> Track<admit::Open, B> {
-    pub fn new(bound: admit::Bound<B>, retention: admit::Retention) -> Self {
+    pub fn new(bound: admit::Bound<B>, mode: admit::Retention) -> Self {
         Self {
             bound: bound.value,
             kind: bound.kind,
-            retention,
+            retention: mode,
             _phase: admit::Open,
             len: 0,
         }
@@ -101,6 +105,11 @@ impl<B: admit::Extent> Track<admit::Open, B> {
             _phase: admit::Finished,
             len: self.len,
         })
+    }
+
+    pub fn advance(&mut self, added: usize) -> Result<(), body::Error> {
+        self.try_advance(added)?.commit();
+        Ok(())
     }
 
     pub(in crate::body) fn try_advance(
@@ -126,23 +135,20 @@ impl<B: admit::Extent> Track<admit::Open, B> {
     }
 }
 
-impl Track<admit::Open, core::num::NonZero<usize>> {
-    pub const fn declared(&self) -> core::num::NonZero<usize> {
+impl Track<admit::Open, NonZero<usize>> {
+    pub const fn declared(&self) -> NonZero<usize> {
         self.bound
     }
 }
 
-impl admit::Bound<core::num::NonZero<usize>> {
-    pub fn complete(
-        &self,
-        retention: admit::Retention,
-    ) -> Track<admit::Finished, core::num::NonZero<usize>> {
-        Track {
-            bound: self.value,
-            kind: self.kind,
-            retention,
+impl Track<admit::Finished, NonZero<usize>> {
+    pub fn fixed(bound: &admit::Bound<NonZero<usize>>, mode: admit::Retention) -> Self {
+        Self {
+            bound: bound.value,
+            kind: bound.kind,
+            retention: mode,
             _phase: admit::Finished,
-            len: self.value.get(),
+            len: bound.value.get(),
         }
     }
 }
@@ -154,3 +160,45 @@ const _: () = {
     assert!(size_of::<Option<Track<admit::Open>>>() == size_of::<Track<admit::Open>>());
     assert!(size_of::<Option<Track<admit::Finished>>>() == size_of::<Track<admit::Finished>>());
 };
+
+impl<B: admit::Extent> Track<admit::Finished, B> {
+    pub fn try_body<'d, C: flow::raw::Buffer<'d>, I: Copy, R: Copy>(
+        self,
+        source: segments::raw::Data<'d, I, R>,
+    ) -> Result<
+        flow::raw::Receiver<'d, C, I, R, admit::Buffered, C::Parts>,
+        Rejected<(Self, segments::raw::Data<'d, I, R>), body::Error>,
+    > {
+        let len = self.len();
+        if let Err(error) = self.try_storage(source.len().get()) {
+            return Err(Rejected::new((self, source), error));
+        }
+        let mut account = C::Parts::default();
+        Ok(flow::raw::Receiver {
+            source: C::from_source(source, &mut account),
+            length: body::Len(len),
+            scan: C::Scan::default(),
+            account,
+            marker: PhantomData,
+        })
+    }
+
+    pub fn try_empty<'d, C: flow::raw::Buffer<'d>, I: Copy, R: Copy>(
+        self,
+        scan: C::Scan,
+    ) -> Result<
+        flow::raw::Receiver<'d, C, I, R, admit::Buffered, C::Parts>,
+        Rejected<Self, body::Error>,
+    > {
+        if let Err(error) = self.try_storage(0) {
+            return Err(Rejected::new(self, error));
+        }
+        Ok(flow::raw::Receiver {
+            source: Default::default(),
+            length: body::Len(self.len()),
+            scan,
+            account: C::Parts::default(),
+            marker: PhantomData,
+        })
+    }
+}

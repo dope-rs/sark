@@ -12,4 +12,3 @@ impl credit::Evidence for Trace {
         self.changes.push(change);
     }
 }
-

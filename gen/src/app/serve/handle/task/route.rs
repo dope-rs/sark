@@ -3,25 +3,31 @@ use quote::quote;
 
 use crate::{
     app::{
-        serve::{self, handle},
+        route,
+        serve::{
+            self, flat,
+            handle::{
+                self, head,
+                task::body::{self, Body, Phase, Stage},
+            },
+        },
         spec,
     },
+    macros::tokens,
     runtime::paths::{Path, Paths},
 };
-
-use super::body::{Phase, Stage};
 
 pub(super) fn h3_begin(
     paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
-    parser: &handle::head::Head,
+    parser: &head::Head,
     h3: &Path,
 ) -> TokenStream {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
     let core = &paths.core;
     let http = &paths.http;
-    let [loan, scope] = names.lives(["__loan", "__native_scope"]);
+    let [loan, scope] = names.lives(["__loan", "__scope"]);
     let [origin, observer, deadline, buffer, identity] = names.idents([
         "__Origin",
         "__Observer",
@@ -52,9 +58,9 @@ pub(super) fn h3_begin(
         "__limit",
         "this",
         "__head_status",
-        "__head_outcome",
+        "__outcome",
     ]);
-    let [f_core, f_state] = ["core", "state"].map(crate::macros::tokens::local);
+    let [f_core, f_state] = ["core", "state"].map(tokens::local);
     let entries: Vec<_> = context
         .plan
         .entries
@@ -63,12 +69,12 @@ pub(super) fn h3_begin(
         .collect();
     let reject = quote! {
         if ::core::matches!(#boundary, #core::manifold::stream::Boundary::End) {
-            #native.input_finished(&#root);
+            #native.input_end(&#root);
         }
-        match #root.status(#input.into_vacant(), #code, &mut #native) {
-            #h3::manifold::server::Outcome::Close(#code) => {
+        match #root.vacant(#input.into_vacant()).status(#code, &mut #native) {
+            #h3::manifold::server::task::ingress::head::Outcome::Close(#code) => {
                 #native.close(#code);
-                #h3::manifold::server::Outcome::Done
+                #h3::manifold::server::task::ingress::head::Outcome::Done
             }
             #outcome => #outcome,
         }
@@ -86,7 +92,10 @@ pub(super) fn h3_begin(
         .iter()
         .any(|item| {
             !item.entry.guards.is_empty()
-                || matches!(item.mode, serve::Mode::Sync | serve::Mode::Duplex { .. })
+                || matches!(
+                    item.mode,
+                    serve::Mode::Sync | serve::Mode::Stream { .. } | serve::Mode::Duplex { .. }
+                )
         })
         .then(|| quote!(let #this = self.#f_core.#f_state;));
     quote! {
@@ -97,7 +106,7 @@ pub(super) fn h3_begin(
                 #http::field::metadata::section::state::Selected<Self::Plan>,
                 #http::field::metadata::block::Plan,
             >,
-            #root: #h3::manifold::server::Input<
+            #root: #h3::manifold::server::raw::Input<
                 #loan, 'd, Self, #observer::Retention, #origin, #identity,
             >,
             #input: #core::body::credit::raw::Loan<
@@ -109,12 +118,12 @@ pub(super) fn h3_begin(
                     #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
                 >,
             >,
-            mut #native: #h3::manifold::server::Head<
+            mut #native: #h3::manifold::server::task::ingress::head::Head<
                 '_, #scope, 'd, Self::Plan, #observer, #deadline, #buffer, #identity,
             >,
             #limit: usize,
             #boundary: #core::manifold::stream::Boundary,
-        ) -> #h3::manifold::server::Outcome
+        ) -> #h3::manifold::server::task::ingress::head::Outcome
         where
             Self: #loan,
             #origin: #core::body::credit::Origin,
@@ -185,15 +194,15 @@ fn h3_entry(
         quote! {
             if let ::core::result::Result::Err(#code) = #native.admitted(&#root, #boundary) {
                 drop(#head);
-                #root.reserve(#input.into_vacant());
-                return #h3::manifold::server::Outcome::Close(#code);
+                #root.vacant(#input.into_vacant()).reserve();
+                return #h3::manifold::server::task::ingress::head::Outcome::Close(#code);
             }
         }
     } else {
         let buffer = if item.kind == spec::Kind::Fiber {
             quote!(<<#schema as #core::route::Own<
                 'd, (), ::core::convert::Infallible,
-            >>::Codec as #core::body::Codec<'d>>::Buffer)
+            >>::Codec as #core::body::flow::raw::Codec<'d>>::Buffer)
         } else {
             quote!(<#schema as #core::route::Schema>::Body)
         };
@@ -204,7 +213,7 @@ fn h3_entry(
                 ::core::result::Result::Ok(#start) => #start,
                 ::core::result::Result::Err(#outcome) => {
                     drop(#head);
-                    #root.reserve(#input.into_vacant());
+                    #root.vacant(#input.into_vacant()).reserve();
                     return #outcome;
                 }
             };
@@ -212,20 +221,20 @@ fn h3_entry(
     };
     let guarded = if let Some(guard) = handle::guard_type(&item.entry.guards) {
         quote! {
-            let mut #initial = #h3::manifold::encoder::Initial::new(
-                #core::manifold::task::response::State::Complete(
-                    #core::life::Outcome::Rejected,
-                ),
-            );
-            let #head = match #native.encoder(&#root, &mut #initial)
-                .admit::<#schema, #guard, #state>(#head, &#method, #this)
+            let mut #initial = ::core::mem::MaybeUninit::uninit();
+            let #head = match #native.encoder(
+                #root.id(),
+                #root.method(),
+                #http::o3::mem::slot::raw::Vacant::new(&mut #initial),
+                #core::manifold::task::response::State::Complete(#core::life::Outcome::Rejected),
+            ).admit::<#schema, #guard, #state>(#head, &#method, #this)
             {
                 ::core::ops::ControlFlow::Continue(#head) =>
                     <<#schema as #core::route::Schema>::Head
-                        as #core::request::raw::Read<#schema>>::project(#head),
+                        as #core::request::Read<#schema>>::project(#head),
                 ::core::ops::ControlFlow::Break(#response) => {
-                    return #root.guarded_response(
-                        #input.into_vacant(), #initial, #response, #native,
+                    return #root.vacant(#input.into_vacant()).guarded(
+                        #response, #native,
                     );
                 }
             };
@@ -233,62 +242,109 @@ fn h3_entry(
     } else {
         TokenStream::new()
     };
-    let initialize = match &item.mode {
-        serve::Mode::Duplex { family } if !item.entry.upgrade => {
+    let init = match &item.mode {
+        serve::Mode::Duplex { family } if !item.entry.mode.is_upgrade() => {
             let family = family.index();
             quote! {
-                #root.initialize_duplex::<#route, #state, #schema, _, _, _, #family>(
+                #root.open_duplex::<#route, #state, #schema, _, _, _, #family>(
                     #input, #head, #length, #boundary, #this, #native, #segments,
                 )
             }
         }
         serve::Mode::Duplex { .. } => quote! {
             drop(#head);
-            #root.status(
-                #input.into_vacant(),
+            #root.vacant(#input.into_vacant()).status(
                 #http::payload::response::status::Code::INTERNAL_SERVER_ERROR,
                 &mut #native,
             )
         },
-        serve::Mode::Stream { .. } => {
-            let raw = super::body::Protocol::H3.raw(spec);
-            let open = super::body::tag(&Stage::Buffered(Phase::Open).name(item));
-            let ready = super::body::tag(&Stage::Ready.name(item));
-            quote! {
-                unsafe {
-                    #root.initialize_stream::<#schema, _>(
-                        #input, #start, #head, #raw::#open, #raw::#ready,
-                    )
-                }
-            }
-        }
         _ if item.kind == spec::Kind::Fiber => {
-            let raw = super::body::Protocol::H3.raw(spec);
-            let open = super::body::tag(&Stage::Receiving(Phase::Open).name(item));
-            let finished = super::body::tag(&Stage::Receiving(Phase::Finished).name(item));
-            let [f_core, f_ids] = ["core", "ids"].map(crate::macros::tokens::local);
+            let raw = Body::raw(spec);
+            let open = body::tag(&Stage::Receiving(Phase::Open).name(item));
+            let finished = body::tag(&Stage::Receiving(Phase::Finished).name(item));
+            let [f_core, f_ids] = ["core", "ids"].map(tokens::local);
+            let [vacant, id, fields, owner, error, built, result] = names.locals([
+                "__vacant",
+                "__id",
+                "__fields",
+                "__owner",
+                "__error",
+                "__initialized",
+                "__result",
+            ]);
+            let layout = Stage::Receiving(Phase::Open)
+                .product(paths, spec, item)
+                .layout;
+            let own = quote!(<#schema as #core::route::Own<'d, (), ::core::convert::Infallible>>);
             quote! {
-                unsafe {
-                    #root.initialize_task::<#schema, _, _, _, _>(
-                        #input, #start, #head, &self.#f_core.#f_ids,
-                        #raw::#open, #raw::#finished, #native,
-                    )
+                const { <Self::Incoming>::__LAYOUT };
+                let mut #vacant = #input.into_vacant();
+                let #id = match self.#f_core.#f_ids.try_next() {
+                    ::core::result::Result::Ok(#id) => #id,
+                    ::core::result::Result::Err(_) => {
+                        drop(#head);
+                        #root.vacant(#vacant).reserve();
+                        return #h3::manifold::server::task::ingress::head::Outcome::Reject(
+                            #h3::frame::ErrorCode::ExcessiveLoad,
+                        );
+                    }
+                };
+                let #fields = match #own::fields(
+                    <<#schema as #core::route::Schema>::Head
+                        as #core::request::Projection<#schema>>::retain(#head), #id,
+                ) {
+                    ::core::result::Result::Ok(#fields) => #fields,
+                    ::core::result::Result::Err(#error) => {
+                        return #root.vacant(#vacant).status(#own::reject(#error).status(), &mut #native);
+                    }
+                };
+                let #built = {
+                    let #result = unsafe { <#layout>::initialize(
+                        &mut #vacant, #fields, #id, #start, [#raw::#open, #raw::#finished],
+                    ) };
+                    match #result {
+                        ::core::result::Result::Ok(::core::ops::ControlFlow::Continue(#owner)) => {
+                            drop(#owner.into_uninit());
+                            ::core::result::Result::Ok(())
+                        }
+                        ::core::result::Result::Ok(::core::ops::ControlFlow::Break(#owner)) => {
+                            drop(#owner.into_uninit());
+                            ::core::result::Result::Ok(())
+                        }
+                        ::core::result::Result::Err(#error) => ::core::result::Result::Err(#error),
+                    }
+                };
+                if let ::core::result::Result::Err(#error) = #built {
+                    return #root.vacant(#vacant).status(#error.status(), &mut #native);
                 }
+                let #input = unsafe { #vacant.assume_init() };
+                let _ = #root.wait(
+                    #input, #h3::manifold::server::task::ingress::head::InputWork::PollRequired,
+                );
+                #h3::manifold::server::task::ingress::head::Outcome::Done
             }
         }
         _ => {
-            let raw = super::body::Protocol::H3.raw(spec);
-            let open = super::body::tag(&Stage::Buffered(Phase::Open).name(item));
+            let raw = Body::raw(spec);
+            let open = body::tag(&Stage::Buffered(Phase::Open).name(item));
+            let stream = item.kind == spec::Kind::Stream;
+            let ready = if item.kind == spec::Kind::Stream {
+                body::tag(&Stage::Ready.name(item))
+            } else {
+                open.clone()
+            };
             quote! {
+                const { <Self::Incoming>::__LAYOUT };
                 unsafe {
-                    #root.initialize_buffered::<#route, #state, #schema, _, _, _, _>(
-                        #input, #start, #head, #raw::#open, #this, #ledger, #native,
+                    #root.open_buffer::<#stream, #route, #state, #schema, _, _, _, _>(
+                        #input, #start, #head, [#raw::#open, #raw::#ready],
+                        #this, #ledger, #native,
                     )
                 }
             }
         }
     };
-    quote! { #admitted #guarded #initialize }
+    quote! { #admitted #guarded #init }
 }
 
 pub(super) fn h3_push(
@@ -299,10 +355,9 @@ pub(super) fn h3_push(
     let spec = context.plan.spec;
     let names = &spec.state_generics;
     let core = &paths.core;
-    let protocol = super::body::Protocol::H3;
-    let inline = protocol.inline();
-    let incoming = protocol.name(spec);
-    let [loan, scope] = names.lives(["__loan", "__native_scope"]);
+    let inline = quote!(());
+    let incoming = Body::name(spec);
+    let [loan, scope] = names.lives(["__loan", "__scope"]);
     let [origin, observer, deadline, buffer, id] = names.idents([
         "__Origin",
         "__Observer",
@@ -310,33 +365,19 @@ pub(super) fn h3_push(
         "__Buffer",
         "__H3_ID",
     ]);
-    let [
-        root,
-        input,
-        ledger,
-        native,
-        source,
-        boundary,
-        request,
-        connection,
-    ] = names.locals([
+    let [root, input, ledger, native, source, boundary, request, conn] = names.locals([
         "__root",
         "__input",
         "__ledger",
         "__native",
         "__source",
         "__boundary",
-        "__request_limit",
-        "__connection_limit",
+        "__request",
+        "__connection",
     ]);
-    let [body, pointer, open_body, finished_body, tag_pointer] = names.locals([
-        "__body",
-        "__pointer",
-        "__open_receiving",
-        "__finished_receiving",
-        "__tag",
-    ]);
+    let [body, pointer, error, code] = names.locals(["__body", "__pointer", "__error", "__code"]);
     let mut arms = TokenStream::new();
+    let mut ended = Vec::new();
     for item in context.plan.entries.iter().filter(|item| {
         matches!(
             item.kind,
@@ -365,15 +406,18 @@ pub(super) fn h3_push(
             quote!(<#schema as #core::route::Schema>::Body)
         };
         let invoke = if task {
-            let placement = task_placement(paths, context, item);
-            let raw = protocol.raw(spec);
-            let finished_tag = super::body::tag(&finished);
+            let raw = Body::raw(spec);
+            let end_tag = body::tag(&finished);
             quote! {
-                #placement
+                const { <Self::Incoming>::__LAYOUT };
                 unsafe {
-                    #root.push_task::<#codec, _, _, _, _>(
-                        #input, #open_body, #finished_body, #tag_pointer, #raw::#finished_tag,
-                        #ledger, #native, #source, #boundary, #request, #connection,
+                    #root.push_task::<
+                        #codec, _,
+                        <#schema as #core::route::Own<'d, #inline, ::core::convert::Infallible>>::Fields,
+                        _, _, _,
+                    >(
+                        #input, #raw::#end_tag,
+                        #ledger, #native, #source, #boundary, #request, #conn,
                     )
                 }
             }
@@ -381,22 +425,29 @@ pub(super) fn h3_push(
             quote! {
                 let #body = ::core::ptr::NonNull::from(#body);
                 unsafe {
-                    #root.push_buffered::<#codec, _, _, _>(
-                        #input, #body, #ledger, #native, #source, #request, #connection,
+                    #root.push_buffer::<#codec, _, _, _>(
+                        #input, #body, #ledger, #native, #source, #request, #conn,
                     )
                 }
             }
         };
-        let finished_arm = (task || item.kind == spec::Kind::Stream).then(|| {
-            quote! {
-                #incoming::#finished { .. } =>
-                    #root.push_finished(#input, #ledger, #native, #source),
-            }
-        });
-        let body_field = (!task).then(|| quote!(body: #body,));
+        if task || item.kind == spec::Kind::Stream {
+            ended.push(quote!(#incoming::#finished { .. }));
+        }
+        let field = (!task).then(|| quote!(body: #body,));
         arms.extend(quote! {
-            #incoming::#open { #body_field .. } => { #invoke }
-            #finished_arm
+            #incoming::#open { #field .. } => { #invoke }
+        });
+    }
+    if !ended.is_empty() {
+        arms.extend(quote! {
+            #(#ended)|* => {
+                drop(#source);
+                let #error = #core::body::Error::InputFinished;
+                let #code = #h3::frame::ErrorCode::from(&#error);
+                #root.push_error(#input, #ledger, #native, #error, #code);
+                None
+            }
         });
     }
     let body = if arms.is_empty() {
@@ -408,22 +459,22 @@ pub(super) fn h3_push(
         }
     };
     quote! {
-        fn push_incoming<
+        fn push_input<
             #loan, #scope, #origin, #observer, #deadline, #buffer,
         >(
-            #root: #h3::manifold::server::Input<#loan, 'd, Self, #observer::Retention, #origin, #id>,
+            #root: #h3::manifold::server::raw::Input<#loan, 'd, Self, #observer::Retention, #origin, #id>,
             mut #input: #core::body::credit::raw::Loan<
                 #core::o3::mem::slot::Occupied<#loan, Self::Incoming>, #origin,
             >,
             #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: #h3::manifold::server::Head<
+            #native: #h3::manifold::server::task::ingress::head::Head<
                 '_, #scope, 'd, Self::Plan, #observer, #deadline, #buffer, #id,
             >,
             #source: Option<#core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>,
             #boundary: #core::manifold::stream::Boundary,
             #request: #core::body::credit::Limits,
-            #connection: #core::body::credit::Limits,
-        ) -> Option<#h3::manifold::server::InputWork>
+            #conn: #core::body::credit::Limits,
+        ) -> Option<#h3::manifold::server::task::ingress::head::InputWork>
         where
             Self: #loan,
             #origin: #core::body::credit::Origin,
@@ -440,66 +491,6 @@ pub(super) fn h3_push(
     }
 }
 
-pub(super) fn task_placement(
-    paths: &Paths,
-    context: &handle::Context<'_, '_, '_>,
-    item: &serve::RouteSpec<'_, serve::Mode<'_>>,
-) -> TokenStream {
-    let names = &context.plan.spec.state_generics;
-    let old = Stage::Receiving(Phase::Open)
-        .product(paths, context.plan.spec, item)
-        .layout;
-    let new = Stage::Receiving(Phase::Finished)
-        .product(paths, context.plan.spec, item)
-        .layout;
-    let [pointer, old_layout, new_layout, open, finished, tag] = names.locals([
-        "__pointer",
-        "__open_layout",
-        "__finished_layout",
-        "__open_receiving",
-        "__finished_receiving",
-        "__tag",
-    ]);
-    quote! {
-        const { <Self::Incoming>::__LAYOUT };
-        let #old_layout = #pointer.cast::<#old>().as_ptr();
-        let #new_layout = #pointer.cast::<#new>().as_ptr();
-        let #open = unsafe { ::core::ptr::NonNull::from(&mut (*#old_layout).body) };
-        let #finished = unsafe { ::core::ptr::addr_of_mut!((*#new_layout).body).cast() };
-        let #tag = unsafe { ::core::ptr::addr_of_mut!((*#old_layout).tag) };
-    }
-}
-
-fn h3_finish_buffered(
-    paths: &Paths,
-    context: &handle::Context<'_, '_, '_>,
-    item: &serve::RouteSpec<'_, serve::Mode<'_>>,
-) -> TokenStream {
-    let spec = context.plan.spec;
-    let names = &spec.state_generics;
-    let app = spec.state.ty();
-    let route = &item.entry.route;
-    let schema = item.entry.schema(paths, app, &names.lifetime("env"));
-    let layout_type = Stage::Buffered(Phase::Open)
-        .product(paths, spec, item)
-        .layout;
-    let [root, input, layout, this, ledger, native] = names.locals([
-        "__root", "__input", "__layout", "this", "__ledger", "__native",
-    ]);
-    quote! {
-        const { <Self::Incoming>::__LAYOUT };
-        let #layout = #input.as_mut_ptr().cast::<#layout_type>().as_ptr();
-        unsafe {
-            #root.finish_buffered::<#route, #app, #schema, _, _, _>(
-                #input,
-                ::core::ptr::addr_of_mut!((*#layout).head),
-                ::core::ptr::NonNull::from(&mut (*#layout).body),
-                #this, #ledger, #native,
-            )
-        }
-    }
-}
-
 pub(super) fn h3_poll(
     paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
@@ -509,10 +500,9 @@ pub(super) fn h3_poll(
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
     let fiber = &paths.fiber;
-    let protocol = super::body::Protocol::H3;
-    let inline = protocol.inline();
-    let incoming = protocol.name(context.plan.spec);
-    let [loan, scope] = names.lives(["__loan", "__native_scope"]);
+    let inline = quote!(());
+    let incoming = Body::name(context.plan.spec);
+    let [loan, scope] = names.lives(["__loan", "__scope"]);
     let [origin, observer, deadline, buffer, id] = names.idents([
         "__Origin",
         "__Observer",
@@ -529,8 +519,6 @@ pub(super) fn h3_poll(
         parent,
         pointer,
         body,
-        fields,
-        request_id,
         this,
     ] = names.locals([
         "__root",
@@ -541,8 +529,6 @@ pub(super) fn h3_poll(
         "__parent",
         "__pointer",
         "__body",
-        "__fields",
-        "__sark_id",
         "this",
     ]);
     let [f_core, f_state, f_tasks, f_quotas, f_makers, f_timer] = [
@@ -553,24 +539,22 @@ pub(super) fn h3_poll(
         "task_producers",
         "timer",
     ]
-    .map(crate::macros::tokens::local);
+    .map(tokens::local);
     let mut arms = TokenStream::new();
     for item in &context.plan.entries {
-        if let serve::Mode::Fiber {
-            task: task_spec,
-            fiber: fiber_spec,
-        } = &item.mode
-        {
+        if let serve::Mode::Fiber { task, fiber: kind } = &item.mode {
             let schema =
                 item.entry
                     .schema(paths, context.plan.spec.state.ty(), &names.lifetime("env"));
             let codec = quote!(<#schema as #core::route::Own<'d, #inline, ::core::convert::Infallible>>::Codec);
             let finished = Stage::Receiving(Phase::Finished).name(item);
+            let layout = Stage::Receiving(Phase::Finished)
+                .product(paths, context.plan.spec, item)
+                .layout;
             let open = Stage::Receiving(Phase::Open).name(item);
-            let slot = serve::Task::new(item, task_spec).slot();
-            let maker = syn::Index::from(fiber_spec.slot);
-            let (quota_count, quota) =
-                crate::app::serve::flat::quota(fiber_spec.quota, quote!(#this.#f_quotas));
+            let slot = serve::Task::new(item, task).slot();
+            let maker = syn::Index::from(kind.slot);
+            let (count, quota) = flat::quota(kind.quota, quote!(#this.#f_quotas));
             arms.extend(quote! {
                 #incoming::#open { body: #body, .. } => {
                     let #body = ::core::ptr::NonNull::from(#body);
@@ -580,16 +564,14 @@ pub(super) fn h3_poll(
                         )
                     }
                 }
-                #incoming::#finished { body: #body, fields: #fields, id: #request_id } => {
-                    let #body = ::core::ptr::NonNull::from(#body);
-                    let #fields = ::core::ptr::from_mut(#fields);
-                    let #request_id = ::core::ptr::from_ref(#request_id);
+                #incoming::#finished { .. } => {
+                    const { <Self::Incoming>::__LAYOUT };
                     let #this = self.as_mut().project().#f_core.project();
                     unsafe {
-                        #root.poll_finished::<
-                            #schema, _, _, _, _, _, _, #slot, #quota_count,
+                        #root.poll_task::<
+                            #schema, _, _, _, _, _, _, _, #slot, #count,
                         >(
-                            #input, #body, #fields, #request_id, #ledger, #native, #budget,
+                            #input, #pointer.cast::<#layout>(), #ledger, #native, #budget,
                             #parent, #this.#f_tasks, #quota, &#this.#f_makers.#maker,
                             #this.#f_state, #this.#f_timer,
                         )
@@ -600,7 +582,7 @@ pub(super) fn h3_poll(
             let open = Stage::Buffered(Phase::Open).name(item);
             arms.extend(quote! {
                 #incoming::#open { .. } => ::core::ops::ControlFlow::Continue(
-                    #root.wait(#input, #h3::manifold::server::InputWork::NeedInput),
+                    #root.wait(#input, #h3::manifold::server::task::ingress::head::InputWork::NeedInput),
                 ),
             });
             if let serve::Mode::Stream { task } = &item.mode {
@@ -611,34 +593,27 @@ pub(super) fn h3_poll(
                 let ready = Stage::Ready.name(item);
                 let layout = Stage::Ready.product(paths, spec, item).layout;
                 let task = serve::Task::new(item, task);
-                let storage = names.local("__stream_storage");
-                let app = names.local("__stream_app");
-                let invoke = if item.entry.method == crate::app::route::Method::Head {
-                    let destination = crate::app::serve::flat::destination(spec);
-                    let slot = task.slot();
+                let head = names.local("__head");
+                let app = names.local("__app");
+                let invoke = if item.entry.method == route::Method::Head {
                     quote! {
                         let #app = self.as_ref().get_ref().#f_core.#f_state;
-                        let #storage = #destination::<(), #slot> { storage: () };
-                        unsafe { #root.reply_stream::<#route, #state, #schema, _, _, _, _, _>(
-                            #input, #app, #storage, #ledger, #native,
-                        ) }
+                        let (#head, #body) = #core::decode::incoming::raw::Buffered::take(#input);
+                        unsafe { #root.respond::<false, #route, #state, #schema, _, _, _>(
+                            #body, #head, #app, #ledger, #native,
+                        ); }
+                        ::core::ops::ControlFlow::Break(())
                     }
                 } else {
-                    let case = crate::app::serve::flat::case(queued, &task.phase("Body"));
-                    let (count, quota) = crate::app::serve::flat::quota(
-                        context.exec.queued_quota(task),
-                        quote!(#this.#f_quotas),
-                    );
+                    let case = flat::case(queued, &task.phase("Body"));
+                    let (count, quota) =
+                        flat::quota(context.exec.queued_quota(task), quote!(#this.#f_quotas));
                     quote! {
                         let #this = self.as_mut().project().#f_core.project();
                         let #app = *#this.#f_state;
-                        let #storage = #h3::manifold::server::task::Streams {
-                            scope: #this.#f_tasks.scope(), quota: #quota,
-                            target: #root.target(#native.connection()),
-                            parent: #parent.into(), tag: #case::Value,
-                        };
-                        unsafe { #root.respond_streaming::<#route, #state, #schema, _, _, _, _, _, #count>(
-                            #input, #app, #storage, #ledger, #native,
+                        unsafe { #root.stream::<#route, #state, #schema, _, _, _, _, _, #count>(
+                            #input, #app, #this.#f_tasks.scope(), #quota,
+                            #parent.into(), #case::Value, #ledger, #native,
                         ) }
                     }
                 };
@@ -662,25 +637,25 @@ pub(super) fn h3_poll(
     };
     let mutable = (!context.exec.fibers().is_empty()
         || context.plan.entries.iter().any(|item| {
-            item.kind == spec::Kind::Stream && item.entry.method != crate::app::route::Method::Head
+            item.kind == spec::Kind::Stream && item.entry.method != route::Method::Head
         }))
     .then(|| quote!(mut));
     quote! {
-        fn poll_incoming<
+        fn poll_input<
             #loan, #scope, #origin, #observer, #deadline, #buffer,
         >(
             #mutable self: ::core::pin::Pin<&mut Self>,
-            #root: #h3::manifold::server::Input<#loan, 'd, Self, #observer::Retention, #origin, #id>,
+            #root: #h3::manifold::server::raw::Input<#loan, 'd, Self, #observer::Retention, #origin, #id>,
             mut #input: #core::body::credit::raw::Loan<
                 #core::o3::mem::slot::Occupied<#loan, Self::Incoming>, #origin,
             >,
             #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: #h3::manifold::server::Head<
+            #native: #h3::manifold::server::task::ingress::head::Head<
                 '_, #scope, 'd, Self::Plan, #observer, #deadline, #buffer, #id,
             >,
             #budget: ::core::num::NonZero<usize>,
             #parent: #fiber::dope::core::driver::schedule::ready::Target<'d>,
-        ) -> ::core::ops::ControlFlow<(), Option<#h3::manifold::server::RequestId>>
+        ) -> ::core::ops::ControlFlow<(), Option<#h3::manifold::requests::Id>>
         where
             Self: #loan,
             #origin: #core::body::credit::Origin,
@@ -704,10 +679,8 @@ pub(super) fn h3_finish(
 ) -> TokenStream {
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
-    let protocol = super::body::Protocol::H3;
-    let inline = protocol.inline();
-    let incoming = protocol.name(context.plan.spec);
-    let [loan, scope] = names.lives(["__loan", "__native_scope"]);
+    let incoming = Body::name(context.plan.spec);
+    let [loan, scope] = names.lives(["__loan", "__scope"]);
     let [origin, observer, deadline, buffer, id] = names.idents([
         "__Origin",
         "__Observer",
@@ -715,15 +688,28 @@ pub(super) fn h3_finish(
         "__Buffer",
         "__H3_ID",
     ]);
-    let [root, input, ledger, native, pointer, this] = names.locals([
+    let [
+        root,
+        input,
+        ledger,
+        native,
+        pointer,
+        this,
+        error,
+        head,
+        body,
+    ] = names.locals([
         "__root",
         "__input",
         "__ledger",
         "__native",
         "__pointer",
         "this",
+        "__error",
+        "__head",
+        "__body",
     ]);
-    let [f_core, f_state] = ["core", "state"].map(crate::macros::tokens::local);
+    let [f_core, f_state] = ["core", "state"].map(tokens::local);
     let mut arms = TokenStream::new();
     for item in context.plan.entries.iter().filter(|item| {
         matches!(
@@ -731,63 +717,84 @@ pub(super) fn h3_finish(
             spec::Kind::Sync | spec::Kind::Stream | spec::Kind::Fiber
         )
     }) {
-        if item.kind == spec::Kind::Sync {
-            let open = Stage::Buffered(Phase::Open).name(item);
-            let done = h3_finish_buffered(paths, context, item);
-            arms.extend(quote! {
-                #incoming::#open { .. } => {
-                    let #this = self.#f_core.#f_state;
-                    #done
-                }
-            });
-        } else if item.kind == spec::Kind::Stream {
-            let spec = context.plan.spec;
-            let schema = item
-                .entry
-                .schema(paths, spec.state.ty(), &names.lifetime("env"));
-            let open = Stage::Buffered(Phase::Open).name(item);
-            let ready = Stage::Ready.name(item);
-            let raw = protocol.raw(spec);
-            let ready_tag = super::body::tag(&ready);
-            let layout = Stage::Buffered(Phase::Open)
+        let spec = context.plan.spec;
+        let state = spec.state.ty();
+        let route = &item.entry.route;
+        let schema = item.entry.schema(paths, state, &names.lifetime("env"));
+        let task = item.kind == spec::Kind::Fiber;
+        let stage = if task {
+            Stage::Receiving(Phase::Open)
+        } else {
+            Stage::Buffered(Phase::Open)
+        };
+        let open = stage.name(item);
+        let end = if task {
+            Stage::Receiving(Phase::Finished)
+        } else {
+            Stage::Ready
+        };
+        let finished = end.name(item);
+        let raw = Body::raw(spec);
+        let stream = item.kind == spec::Kind::Stream;
+        let tag = body::tag(if item.kind == spec::Kind::Sync {
+            &open
+        } else {
+            &finished
+        });
+        let layout = stage.product(paths, spec, item).layout;
+        let finish = if task {
+            quote!(unsafe { <#layout>::close(&mut #input, #raw::#tag) })
+        } else {
+            quote!(unsafe { <#layout>::buffer(&mut #input) })
+        };
+        let complete = if task {
+            quote! {
+                let #input = unsafe { #input.assume_init() };
+                let _ = #root.wait(
+                    #input, #h3::manifold::server::task::ingress::head::InputWork::PollRequired,
+                );
+            }
+        } else {
+            let ready = Stage::Buffered(Phase::Finished)
                 .product(paths, spec, item)
                 .layout;
-            arms.extend(quote! {
-                #incoming::#open { .. } => {
-                    const { <Self::Incoming>::__LAYOUT };
-                        let #input = unsafe { #input.project(#pointer.cast::<#layout>()) };
-                    unsafe { #root.end_stream::<#schema, _, _, _, _>(
-                        #input, #raw::#ready_tag, #ledger, #native,
-                    ) }
+            if stream {
+                quote! {
+                    let #pointer = #input.as_mut_ptr().cast::<#ready>();
+                    unsafe { ::core::ptr::addr_of_mut!((*#pointer.as_ptr()).tag).write(#raw::#tag); }
+                    let #input = unsafe { #input.assume_init() };
+                    let _ = #root.wait(
+                        #input, #h3::manifold::server::task::ingress::head::InputWork::PollRequired,
+                    );
                 }
-                #incoming::#ready { .. } => {
-                    #root.finish_failed(#input, #ledger, #native, #core::body::Error::InputFinished);
+            } else {
+                quote! {
+                    let #this = self.#f_core.#f_state;
+                    let #pointer = #input.as_mut_ptr().cast::<#ready>();
+                    let #input = unsafe { #input.project(#pointer) };
+                    let (#head, #body) = #core::decode::incoming::raw::Buffered::take(#input);
+                    unsafe { #root.respond::<false, #route, #state, #schema, _, _, _>(
+                        #body, #head, #this, #ledger, #native,
+                    ); }
                 }
-            });
-        } else {
-            let open = Stage::Receiving(Phase::Open).name(item);
-            let finished = Stage::Receiving(Phase::Finished).name(item);
-            let schema =
-                item.entry
-                    .schema(paths, context.plan.spec.state.ty(), &names.lifetime("env"));
-            let codec = quote!(<#schema as #core::route::Own<'d, #inline, ::core::convert::Infallible>>::Codec);
-            let placement = task_placement(paths, context, item);
-            let raw = protocol.raw(context.plan.spec);
-            let finished_tag = super::body::tag(&finished);
-            let [open_body, finished_body, tag_pointer] =
-                names.locals(["__open_receiving", "__finished_receiving", "__tag"]);
-            arms.extend(quote! {
-                #incoming::#open { .. } => {
-                    #placement
-                    unsafe {
-                        #root.finish_task::<#codec, _, _, _, _>(
-                            #input, #open_body, #finished_body, #tag_pointer, #raw::#finished_tag,
-                            #ledger, #native,
-                        );
+            }
+        };
+        arms.extend(quote! {
+            #incoming::#open { .. } => {
+                const { <Self::Incoming>::__LAYOUT };
+                let mut #input = #input.into_uninit();
+                match #finish {
+                    ::core::result::Result::Ok(()) => { #complete }
+                    ::core::result::Result::Err(#error) => {
+                        #root.end_error(unsafe { #input.assume_init() }, #ledger, #native, #error);
                     }
                 }
+            }
+        });
+        if item.kind != spec::Kind::Sync {
+            arms.extend(quote! {
                 #incoming::#finished { .. } => {
-                    #root.finish_failed(#input, #ledger, #native, #core::body::Error::InputFinished);
+                    #root.end_error(#input, #ledger, #native, #core::body::Error::InputFinished);
                 }
             });
         }
@@ -801,16 +808,16 @@ pub(super) fn h3_finish(
         }
     };
     quote! {
-        fn finish_incoming<
+        fn finish_input<
             #loan, #scope, #origin, #observer, #deadline, #buffer,
         >(
             &self,
-            #root: #h3::manifold::server::Input<#loan, 'd, Self, #observer::Retention, #origin, #id>,
+            #root: #h3::manifold::server::raw::Input<#loan, 'd, Self, #observer::Retention, #origin, #id>,
             mut #input: #core::body::credit::raw::Loan<
                 #core::o3::mem::slot::Occupied<#loan, Self::Incoming>, #origin,
             >,
             #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: #h3::manifold::server::Head<
+            #native: #h3::manifold::server::task::ingress::head::Head<
                 '_, #scope, 'd, Self::Plan, #observer, #deadline, #buffer, #id,
             >,
         )

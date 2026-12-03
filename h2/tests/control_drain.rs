@@ -14,22 +14,22 @@ fn drains_gracefully() {
         conn.control().drain(Quiescence::Busy),
         Drain::Pending
     ));
-    let out = conn.output().first();
+    let out = conn.output().0;
     let header = Header::parse(out).expect("graceful GOAWAY");
     assert!(header.kind == Type::GoAway);
-    assert!(conn.status().is_goaway());
-    assert!(conn.status().is_draining());
+    assert!(conn.status().lifecycle().is_goaway());
+    assert!(conn.status().lifecycle().is_draining());
     assert!(matches!(
         conn.control().finish(Quiescence::Busy),
         Drain::Pending
     ));
-    assert!(!conn.status().is_closing());
+    assert!(!conn.status().lifecycle().is_closing());
     assert!(matches!(
         conn.control().finish(Quiescence::Quiet),
         Drain::Complete
     ));
-    assert!(!conn.status().is_draining());
-    assert!(conn.status().is_closing());
+    assert!(!conn.status().lifecycle().is_draining());
+    assert!(conn.status().lifecycle().is_closing());
     assert!(matches!(
         conn.control().finish(Quiescence::Quiet),
         Drain::Pending
@@ -43,19 +43,19 @@ fn changes_mode() {
     let mut conn = Connection::<ServerRole>::try_new().expect("server carrier");
     conn.transfer().drain(usize::MAX);
     conn.control().goaway(ErrorCode::NoError);
-    let bytes = conn.output().len();
-    assert!(conn.status().is_closing());
+    let bytes = conn.queued();
+    assert!(conn.status().lifecycle().is_closing());
     assert!(matches!(
         conn.control().drain(Quiescence::Busy),
         Drain::Pending
     ));
-    assert!(conn.status().is_draining());
-    assert!(!conn.status().is_closing());
-    assert_eq!(conn.output().len(), bytes);
+    assert!(conn.status().lifecycle().is_draining());
+    assert!(!conn.status().lifecycle().is_closing());
+    assert_eq!(conn.queued(), bytes);
     conn.control().goaway(ErrorCode::InternalError);
-    assert!(conn.status().is_closing());
-    assert!(!conn.status().is_draining());
-    assert_eq!(conn.output().len(), bytes);
+    assert!(conn.status().lifecycle().is_closing());
+    assert!(!conn.status().lifecycle().is_draining());
+    assert_eq!(conn.queued(), bytes);
     assert!(matches!(
         conn.control().finish(Quiescence::Quiet),
         Drain::Pending

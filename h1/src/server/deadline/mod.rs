@@ -1,12 +1,15 @@
 //! Exchange deadlines over HTTP/1's listener-owned application root.
 
-use core::mem;
+use core::{marker::PhantomData, mem};
 
 use dope::{
     core::driver::{route::Identity, schedule::clock},
     manifold::network::{
         connection::egress::exec,
-        listener::{conn, handler},
+        listener::{
+            conn::{self, deadline::Error},
+            handler,
+        },
         wire,
     },
     net::link::egress::data,
@@ -14,7 +17,7 @@ use dope::{
 use o3::alloc;
 use sark_core::{
     deadline,
-    life::{exchange, sequence},
+    life::{self, exchange, sequence},
 };
 
 mod domain;
@@ -57,8 +60,8 @@ pub enum Body {
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub struct Progress {
-    head: Head,
-    body: Body,
+    pub head: Head,
+    pub body: Body,
 }
 
 impl Progress {
@@ -73,14 +76,6 @@ impl Progress {
         if matches!(next.body, Body::Progress) {
             self.body = Body::Progress;
         }
-    }
-
-    pub const fn head(self) -> Head {
-        self.head
-    }
-
-    pub const fn body(self) -> Body {
-        self.body
     }
 }
 
@@ -103,7 +98,7 @@ impl<'d> Root<clock::Deadline<'d>> {
         self,
         conn: &mut conn::Ctx<'_, '_, 'd, ID, W, B, K, M>,
         now: clock::Moment<'d>,
-    ) -> Result<(), conn::deadline::Error>
+    ) -> Result<(), Error>
     where
         W: wire::Spec,
         B: data::raw::Payload<'d>,
@@ -139,11 +134,10 @@ pub struct Due<C, P> {
     pub root: Root<P>,
 }
 
-
 impl<'d, C: Copy> Due<C, clock::Deadline<'d>> {
     pub fn resolve(
         self,
-        lifecycle: &mut impl sequence::Mode<C>,
+        life: &mut impl sequence::Mode<C>,
         now: clock::Moment<'d>,
     ) -> handler::Timeout<'d> {
         let Some(expiry) = self.expiry else {
@@ -153,14 +147,14 @@ impl<'d, C: Copy> Due<C, clock::Deadline<'d>> {
             };
         };
         if let Expiry::Exchange { exchange, phase } = expiry {
-            lifecycle.observe(sark_core::life::Event::ExchangeDeadlineExpired { exchange, phase });
+            life.observe(life::Event::ExchangeDeadlineExpired { exchange, phase });
         }
         handler::Timeout::Discard
     }
 }
 
 /// Permission to retire identical requests without per-exchange effects.
-pub struct Repeat<M: ?Sized>(core::marker::PhantomData<fn(&M) -> &M>);
+pub struct Repeat<M: ?Sized>(PhantomData<fn(&M) -> &M>);
 
 /// Runtime deadline control carried by every bound H1 lifecycle mode.
 pub trait Mode<'d, ID: Identity>: sequence::Mode<conn::Id<'d, ID>> {

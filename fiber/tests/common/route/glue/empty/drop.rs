@@ -7,4 +7,3 @@ impl<B> Drop for Tracked<'_, B> {
         DROPS.set(DROPS.get() + 1);
     }
 }
-

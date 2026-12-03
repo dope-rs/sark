@@ -1,5 +1,7 @@
+use dope_core::executor::Build as _;
+use dope_test::reclaim::Events;
+use std::{convert::Infallible, mem::MaybeUninit, num::NonZero};
 use std::{ops::ControlFlow, task::Poll};
-use std::{ num::NonZero};
 
 use dope_core::driver::{Binding, schedule::ready::task::owner::Capacity, settings};
 use dope_test::alloc::Tracker;
@@ -7,7 +9,10 @@ use sark_http::request::Seq;
 pub mod common;
 use std::str;
 
-use o3::buffer::{resident, storage::Shared};
+use o3::{
+    buffer::{resident, segments, storage::Shared},
+    mem::slot,
+};
 use sark_json::{
     parsing::{Decode, Request},
     segment,
@@ -153,7 +158,10 @@ fn segmented_nested_decodes() {
     let mut turns = 0;
     let decoded = loop {
         turns += 1;
-        let progress = decoder.poll(NonZero::<usize>::MIN.saturating_add(10), ControlFlow::Break(()));
+        let progress = decoder.poll(
+            NonZero::<usize>::MIN.saturating_add(10),
+            ControlFlow::Break(()),
+        );
 
         match progress {
             Poll::Ready(Ok(ControlFlow::Break(((), decoded)))) => break Ok(decoded),
@@ -176,59 +184,87 @@ fn request_fields_share_id() {
         .expect("nested catalog fixture")
         .try_encode()
         .expect("encoded catalog");
-    dope_test::run(settings::Config::default(), |(), _, core| {
-        let binding = Binding::new(
-            core.driver_ref().timer(),
-            Capacity::new(NonZero::<u32>::MIN),
-        );
-        let ids = Seq::new(binding.sequence());
-        let id = ids.try_next().expect("request id");
-        let owner = Shared::try_copy(&encoded).expect("input owner");
-        let mut output = std::mem::MaybeUninit::uninit();
-        let mut decoder = segment::Decoder::<CatalogScoped<'_>, _>::try_feed(
-            id, o3::mem::slot::raw::Vacant::new(&mut output),
-        ).expect("request decoder");
-        assert!(decoder.get_mut().try_push(Shared::<resident::State<'_>>::from(owner).into()).is_ok(), "input owner");
-        let mut decoder = segment::Decoder::<CatalogScoped<'_>, _>::close(decoder);
-        let request = loop {
-            let (progress, activity) =
-                Tracker::activity(|| decoder.get_mut().poll(NonZero::<usize>::MIN, ControlFlow::Break(())));
-            match progress {
-                Poll::Ready(Ok(ControlFlow::Break(((), request)))) => {
-                    assert_eq!(activity.allocations, 0);
-                    break Some(request);
+    let mut released = Events::default();
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut released,
+        |(), _, core| {
+            let binding = Binding::new(
+                core.driver_ref().timer(),
+                Capacity::new(NonZero::<u32>::MIN),
+            );
+            let ids = Seq::new(binding.sequence());
+            let id = ids.try_next().expect("request id");
+            let owner = Shared::try_copy(&encoded).expect("input owner");
+            let mut output = MaybeUninit::uninit();
+            let mut decoder = segment::Decoder::<CatalogScoped<'_>, _>::try_feed(
+                id,
+                slot::raw::Vacant::new(&mut output),
+            )
+            .expect("request decoder");
+            assert!(
+                decoder
+                    .get_mut()
+                    .try_push(segments::raw::Data::<(), Infallible>::new(Shared::<
+                        resident::State<'_>,
+                    >::from(
+                        owner
+                    ),))
+                    .is_ok(),
+                "input owner"
+            );
+            let mut decoder = segment::Decoder::<CatalogScoped<'_>, _>::close(decoder);
+            let request = loop {
+                let (progress, activity) = Tracker::activity(|| {
+                    decoder
+                        .get_mut()
+                        .poll(NonZero::<usize>::MIN, ControlFlow::Break(()))
+                });
+                match progress {
+                    Poll::Ready(Ok(ControlFlow::Break(((), request)))) => {
+                        assert_eq!(activity.allocations, 0);
+                        break Some(request);
+                    }
+                    Poll::Pending => {}
+                    _ => break None,
                 }
-                Poll::Pending => {}
-                _ => break None,
             }
-        }
-        .expect("scoped decode");
-        let mut items = request.items.into_iter();
-        let first = items.next().expect("first item");
-        assert!(first.name.into_inner().id() == id);
-        assert!(first.category.into_inner().id() == id);
-        assert!(
-            first
-                .tags
-                .into_iter()
-                .next()
-                .expect("first tag")
-                .into_inner()
-                .id()
-                == id
-        );
-        let second = items.next().expect("second item");
-        assert!(
-            second
-                .tags
-                .into_iter()
-                .nth(1)
-                .expect("second tag")
-                .into_inner()
-                .id()
-                == id
-        );
-    });
+            .expect("scoped decode");
+            let mut items = request.items.into_iter();
+            let first = items.next().expect("first item");
+            assert!(first.name.into_inner().id() == id);
+            assert!(first.category.into_inner().id() == id);
+            assert!(
+                first
+                    .tags
+                    .into_iter()
+                    .next()
+                    .expect("first tag")
+                    .into_inner()
+                    .id()
+                    == id
+            );
+            let second = items.next().expect("second item");
+            assert!(
+                second
+                    .tags
+                    .into_iter()
+                    .nth(1)
+                    .expect("second tag")
+                    .into_inner()
+                    .id()
+                    == id
+            );
+        },
+        |native| native.expect("native lifecycle"),
+    );
+    assert!(
+        released.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        released.0
+    );
 }
 
 #[test]
@@ -272,10 +308,10 @@ fn nested_budget_borrows() {
 
     assert!(<Catalog as segment::Decode>::release(&mut decoded, &mut 0).is_pending());
     assert_eq!(decoded.items[31].tags.len(), 2);
-    for remaining in [1, 0] {
+    for left in [1, 0] {
         assert!(<Catalog as segment::Decode>::release(&mut decoded, &mut 1).is_pending());
         assert_eq!(decoded.items.len(), 32);
-        assert_eq!(decoded.items[31].tags.len(), remaining);
+        assert_eq!(decoded.items[31].tags.len(), left);
     }
     assert!(<Catalog as segment::Decode>::release(&mut decoded, &mut 1).is_pending());
     assert_eq!(decoded.items.len(), 31);

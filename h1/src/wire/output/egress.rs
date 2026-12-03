@@ -188,7 +188,7 @@ where
                         );
                     }
                     if out.reborrow().write_slice(raw).is_ok() {
-                        if let Err(error) = super::identity(self.date.response, encoded) {
+                        if let Err(error) = self.date.identity(encoded) {
                             return Written::Rejected(self.native, error.into());
                         }
                         if let Some(record) = self.capture.record() {
@@ -209,7 +209,7 @@ where
                         return Written::Rejected(self.native, Error::Owner(error).into());
                     }
                 };
-                if let Err(error) = super::identity(self.date.response, encoded) {
+                if let Err(error) = self.date.identity(encoded) {
                     return Written::Rejected(self.native, error.into());
                 }
                 Body::store::<false, S, Self>(body, (self.native, self.capture), self.id)
@@ -349,7 +349,7 @@ where
             Ok(value) => value,
             Err(error) => return Written::Rejected(self.native, Error::Wire(error).into()),
         };
-        if let Err(error) = crate::wire::output::identity(self.date.response, encoded) {
+        if let Err(error) = self.date.identity(encoded) {
             return Written::Rejected(self.native, error.into());
         }
         Written::Fixed(self.native, body)
@@ -554,7 +554,7 @@ where
                     return Written::Rejected(self.native, Error::Build(error).into());
                 }
                 stage.commit();
-                if let Err(error) = super::identity(self.date.response, encoded) {
+                if let Err(error) = self.date.identity(encoded) {
                     return Written::Rejected(self.native, error.into());
                 }
                 if let Some(record) = self.capture.record() {
@@ -578,7 +578,7 @@ where
                     return Written::Rejected(self.native, Error::Build(error).into());
                 }
             };
-            if let Err(error) = super::identity(self.date.response, encoded) {
+            if let Err(error) = self.date.identity(encoded) {
                 return Written::Rejected(self.native, error.into());
             }
             return if body.as_ref().is_empty() {
@@ -675,7 +675,7 @@ where
                     .into(),
                 );
             }
-            if let Err(error) = super::identity(self.date.response, encoded) {
+            if let Err(error) = self.date.identity(encoded) {
                 return Written::Rejected(self.native, error.into());
             }
             if let Some(record) = self.capture.record() {
@@ -711,7 +711,7 @@ where
                         return Written::Rejected(self.native, Error::Wire(error).into());
                     }
                 };
-                if let Err(error) = super::identity(self.date.response, encoded) {
+                if let Err(error) = self.date.identity(encoded) {
                     return Written::Rejected(self.native, error.into());
                 }
             }
@@ -809,7 +809,7 @@ where
                         Error::Compression(sark_http::payload::compress::Error::Unavailable).into(),
                     );
                 }
-                if let Err(error) = crate::wire::output::identity(self.date.response, encoded) {
+                if let Err(error) = self.date.identity(encoded) {
                     return Written::Rejected(self.native, error.into());
                 }
                 return {

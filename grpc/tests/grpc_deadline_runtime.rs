@@ -1,15 +1,19 @@
 pub mod common;
 
+use std::ops::ControlFlow;
+
 use common::{
     codec::Bytes,
     grpc::{
         call::egress::{capacity::try_window, reply::Reply},
         session::{SumReply, SumRequest},
-        settings::{Error as ServeError, Settings},
+        settings::Settings,
         wire::{Peer, deadline},
     },
 };
+use dope::manifold::network::listener::handler::failures;
 use dope_test::harness::server::Pair;
+use o3::alloc;
 use prost::Message as _;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
@@ -17,14 +21,11 @@ use sark_grpc::{
     message::Compression,
     server::{Bank, config::Limits},
 };
-use sark_h2::{
-    conn::{DataOutcome, config},
-    frame::numbers::ErrorCode,
-};
+use sark_h2::{conn::config, frame::numbers::ErrorCode};
 
 #[test]
 fn expiry() {
-    for (timeout, partial_output) in [(b"0n".as_slice(), false), (b"50m", false), (b"200m", true)] {
+    for (timeout, partial) in [(b"0n".as_slice(), false), (b"50m", false), (b"200m", true)] {
         let pair = Pair::bind().expect("deadline listener");
         let settings = Settings::new(
             pair.addr(),
@@ -32,17 +33,18 @@ fn expiry() {
         );
         pair.run(
             move |context, listener| {
-                let bank = Bank::try_new(settings.connections.count(), settings.limits)
-                    .map_err(ServeError::Bank)?;
+                let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
                 let retired = settings
-                    .try_serve_on(&bank, context, listener)
+                    .try_serve(&bank, context, listener, failures::Close, |native| {
+                        assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
+                    })
                     .expect("server resources");
                 assert!(retired.is_empty(), "deadline cleanup: {retired:?}");
-                Ok::<_, ServeError>(())
+                Ok::<_, alloc::Error>(())
             },
             move |address| {
                 let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
-                if partial_output {
+                if partial {
                     peer.try_flush().expect("client settings");
                     try_window(&mut peer.socket, 1).expect("one byte window");
                 }
@@ -55,7 +57,7 @@ fn expiry() {
                     .headers()
                     .request(&fields, Boundary::More)
                     .expect("request");
-                if partial_output {
+                if partial {
                     let mut body = Vec::new();
                     Bytes::try_frame(
                         Compression::Plain,
@@ -68,18 +70,18 @@ fn expiry() {
                         .streams()
                         .try_send(stream, &body, Boundary::End)
                         .expect("complete input");
-                    assert!(matches!(sent, DataOutcome::Sent(n) if n.get() == body.len()));
+                    assert_eq!(sent, ControlFlow::Continue(body.len()));
                 } else {
                     let sent = peer
                         .client
                         .streams()
                         .try_send(stream, &[0; 3], Boundary::More)
                         .expect("partial prefix");
-                    assert!(matches!(sent, DataOutcome::Sent(n) if n.get() == 3));
+                    assert_eq!(sent, ControlFlow::Continue(3));
                 }
                 let replies =
                     deadline::try_replies(&mut peer, &[stream]).expect("deadline terminal");
-                if partial_output {
+                if partial {
                     assert_eq!(replies[0].body.len(), 1);
                     assert_eq!(replies[0].code, None);
                     assert_eq!(replies[0].reset, Some(ErrorCode::InternalError));

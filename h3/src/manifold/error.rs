@@ -1,7 +1,7 @@
 //! Errors at the HTTP/3-to-QUIC execution boundary.
 
 use dope_quic::conn::stream::{
-    self,
+    self, abandon,
     recv::{credit, hold},
     resident,
 };
@@ -12,7 +12,7 @@ use crate::{conn, frame, manifold::Credit};
 #[derive(Debug)]
 pub enum Error {
     QuicStream(stream::Error),
-    Abandon(stream::abandon::Error),
+    Abandon(abandon::Error),
     Resident(resident::Error),
     Binding(resident::Fault),
     Stale(resident::Stale),
@@ -35,7 +35,7 @@ pub enum Error {
 impl Error {
     pub(in crate::manifold) const fn code(&self) -> frame::ErrorCode {
         match self {
-            Self::H3(error) | Self::Budget { error, .. } => error.error_code(),
+            Self::H3(error) | Self::Budget { error, .. } => error.code::<false>(),
             Self::QuicStream(_)
             | Self::Abandon(_)
             | Self::Resident(_)
@@ -57,8 +57,8 @@ impl From<stream::Error> for Error {
     }
 }
 
-impl From<stream::abandon::Error> for Error {
-    fn from(error: stream::abandon::Error) -> Self {
+impl From<abandon::Error> for Error {
+    fn from(error: abandon::Error) -> Self {
         Self::Abandon(error)
     }
 }

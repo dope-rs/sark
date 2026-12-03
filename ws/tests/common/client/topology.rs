@@ -2,23 +2,28 @@ use std::{net, time};
 
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, demands, errors};
-use dope::core::driver::{life::creation, route::KeyTag};
-use dope::core::executor::session;
-use dope::manifold::app::env;
-use dope::manifold::client::app;
+use dope::core::driver::{life::creation::Cause, route::KeyTag};
+use dope::core::executor::{
+    Build as _,
+    session::{self, Session},
+};
+use dope::core::io;
+use dope::manifold::app::{creation, env};
 use dope::manifold::client::session::{
-    self as protocol,
+    Parser,
     codec::{self, staging},
     ingress,
 };
+use dope::manifold::client::{app, side};
 use dope::manifold::network::client::Engine;
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::wire;
 use dope::manifold::service::{bindings::failures, discover, health, sync};
 use dope::manifold::{service, timing};
 use dope::net::tcp;
+use dope::runtime::random::HashState;
 use dope_test::harness::GUARD;
-use o3::buffer::storage::Shared;
+use o3::{alloc, buffer::storage::Shared};
 use sark_ws::{client, client::channel};
 
 const MAX_CONNECTIONS: usize = u32::MAX as usize;
@@ -33,6 +38,8 @@ const BACKOFF: (time::Duration, time::Duration) = (
 pub enum Error {
     Config(client::Error),
     Claim(errors::Claim),
+    Plan(channel::PlanError),
+    Build(creation::Error),
 }
 
 /// Fully specified WebSocket client test topology.
@@ -75,7 +82,7 @@ impl Plan {
         self
     }
 
-    pub fn enter<H, M, R, Report: dope::core::io::Report>(
+    pub fn enter<H, M, R, Report: io::Report>(
         self,
         handler: H,
         run: impl for<'app, 'env, 'life, 'd> FnOnce(
@@ -93,16 +100,19 @@ impl Plan {
                     env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>,
                     16,
                     discover::Watched<channel::Demand<'life, 'd, net::SocketAddr>>,
-                    dope::manifold::client::side::Disabled,
+                    side::Disabled,
                     failures::Root,
                 >,
                 Report,
             >,
         ) -> R,
         policy: &mut Report,
+        finish: impl for<'cause> FnOnce(
+            Result<Result<session::Result<R>, Error>, Cause<'cause, &'cause alloc::Error>>,
+        ) -> R,
     ) -> Result<R, Error>
     where
-        for<'life, 'd> client::Logic<'life, 'd, H, M>: protocol::Parser<
+        for<'life, 'd> client::Logic<'life, 'd, H, M>: Parser<
                 'd,
                 'd,
                 wire::Identity,
@@ -124,49 +134,40 @@ impl Plan {
             receive,
         } = self;
         let port = channel::Port::factory(config, capacity, waiters).map_err(Error::Config)?;
-        let connector =
+        let connect =
             plan::Layout::<KeyTag<0>, MAX_CONNECTIONS>::new(capacity).map_err(Error::Claim)?;
-        let layout = claim::Needs::from_tree(&(&port, &connector))
+        let layout = claim::Needs::from_tree(&(&port, &connect))
             .and_then(|needs| {
                 needs.include(claim::Claim::new(settings::Routes::EMPTY).receive(receive))
             })
             .and_then(|needs| needs.resolve::<timing::Balanced>())
             .map_err(Error::Claim)?;
-        let result = creation::try_run(
+        Ok(().run(
             layout,
             port,
             (handler, run, address, backoff),
+            policy,
             |(handler, run, address, backoff), storage, core| {
                 let port = storage.pinned().get_ref();
                 let hash =
-                    dope::runtime::random::HashState::new(&core.driver(), health::Domain::DEFAULT);
+                    HashState::new(&core.driver(), health::Domain::DEFAULT);
                 let set = service::Snapshot::from_one(
                     service::Revision::new(1),
                     service::Endpoint::new(address, address),
                 );
                 let plan = port
                     .plan(backoff.0, backoff.1)
-                    .expect("WebSocket connection plan");
+                    .map_err(Error::Plan)?;
                 let logic = client::Logic::<_, M>::new(port, handler);
                 let wire = wire::Identity;
                 let pool = plan.bind(wire, hash)
                     .watch::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>, 16>(
                         ingress::Plan::none(), failures::Root, logic,
                         set, port.demand(), &mut core.driver(),
-                    ).expect("WebSocket connector");
-                let result = core.with_quiesce(pool, GUARD, run);
-                result
-                    .as_ref()
-                    .map_err(session::Error::cause)
-                    .expect("WebSocket session");
-                result.ok().expect("checked WebSocket session")
+                    ).map_err(Error::Build)?;
+                Ok(Session::run_for(core, pool, GUARD, run))
             },
-            policy,
-        );
-        result
-            .as_ref()
-            .map_err(creation::Error::cause)
-            .expect("WebSocket native retirement");
-        Ok(result.ok().expect("checked WebSocket native retirement"))
+            finish,
+        ))
     }
 }

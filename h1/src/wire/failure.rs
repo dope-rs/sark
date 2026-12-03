@@ -1,5 +1,4 @@
 use core::{convert::Infallible, mem};
-use sark_core::body::ingress;
 
 use o3::{
     alloc,
@@ -9,13 +8,17 @@ use o3::{
     },
 };
 use ranges::retain;
-use sark_core::{body, request, route};
+use sark_core::{
+    body::{self, credit, ingress},
+    request, route,
+};
 use sark_http::{
     h1::{chunk, codec::canned},
     payload::fixed::Body,
 };
+use sark_ws::{server, upgrade};
 
-use crate::wire::{InputError, body::chunked, output};
+use crate::wire::{InputError, body::Decode, output};
 
 #[derive(Debug)]
 pub enum Failure {
@@ -25,9 +28,9 @@ pub enum Failure {
     Assembly(assembly::Error),
     Bind(request::BindError),
     Route(route::Reject),
-    Upgrade(sark_ws::upgrade::Error),
+    Upgrade(upgrade::Error),
     Fixed(ingress::Error),
-    Chunk(chunked::Decode),
+    Chunk(Decode),
     View(retain::Error),
     Ingress(ingress::Error),
     Input(InputError),
@@ -41,8 +44,8 @@ impl From<Infallible> for Failure {
     }
 }
 
-impl From<sark_ws::upgrade::Error> for Failure {
-    fn from(error: sark_ws::upgrade::Error) -> Self {
+impl From<upgrade::Error> for Failure {
+    fn from(error: upgrade::Error) -> Self {
         Self::Upgrade(error)
     }
 }
@@ -53,22 +56,22 @@ impl From<ingress::Error> for Failure {
     }
 }
 
-impl From<chunked::Decode> for Failure {
-    fn from(error: chunked::Decode) -> Self {
+impl From<Decode> for Failure {
+    fn from(error: Decode) -> Self {
         Self::Chunk(error)
     }
 }
 
 impl Failure {
-    pub fn task_credit<'d>(error: body::credit::Error) -> Body<'d> {
+    pub fn task_credit<'d>(error: credit::Error) -> Body<'d> {
         match error {
-            body::credit::Error::ByteLimit { .. } | body::credit::Error::ChunkLimit { .. } => {
+            credit::Error::ByteLimit { .. } | credit::Error::ChunkLimit { .. } => {
                 canned::PAYLOAD_TOO_LARGE
             }
-            body::credit::Error::ByteOverflow { .. }
-            | body::credit::Error::ChunkOverflow { .. }
-            | body::credit::Error::ByteUnderflow { .. }
-            | body::credit::Error::ChunkUnderflow { .. } => canned::INTERNAL_SERVER_ERROR,
+            credit::Error::ByteOverflow { .. }
+            | credit::Error::ChunkOverflow { .. }
+            | credit::Error::ByteUnderflow { .. }
+            | credit::Error::ChunkUnderflow { .. } => canned::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -91,7 +94,7 @@ impl Failure {
             Self::Route(route::Reject::PayloadTooLarge) => canned::PAYLOAD_TOO_LARGE,
             Self::Route(route::Reject::Internal) => canned::INTERNAL_SERVER_ERROR,
             Self::Route(route::Reject::Unavailable) => canned::SERVICE_UNAVAILABLE,
-            Self::Upgrade(_) => Body::new(sark_ws::server::Response::REJECTION),
+            Self::Upgrade(_) => Body::new(server::Response::REJECTION),
             Self::PayloadTooLarge => canned::PAYLOAD_TOO_LARGE,
             Self::Admission(error) => match error {
                 body::Error::TooLarge { .. } | body::Error::Overflow { .. } => {
@@ -140,9 +143,9 @@ impl Failure {
         }
     }
 
-    fn chunk<'d>(error: &chunked::Decode) -> Body<'d> {
+    fn chunk<'d>(error: &Decode) -> Body<'d> {
         match error {
-            chunked::Decode::Wire(
+            Decode::Wire(
                 chunk::Error::Limit {
                     axis: chunk::Axis::Body,
                     ..
@@ -152,16 +155,16 @@ impl Failure {
                     ..
                 },
             )
-            | chunked::Decode::Range { .. } => canned::PAYLOAD_TOO_LARGE,
-            chunked::Decode::Framing => canned::BAD_REQUEST,
-            chunked::Decode::Wire(
+            | Decode::Range { .. } => canned::PAYLOAD_TOO_LARGE,
+            Decode::Framing => canned::BAD_REQUEST,
+            Decode::Wire(
                 chunk::Error::Syntax { .. }
                 | chunk::Error::Forbidden { .. }
                 | chunk::Error::Limit { .. }
                 | chunk::Error::Overflow { .. },
             ) => canned::BAD_REQUEST,
-            chunked::Decode::Ingress(error) => Self::ingress(error),
-            chunked::Decode::Reserve(_) => canned::SERVICE_UNAVAILABLE,
+            Decode::Ingress(error) => Self::ingress(error),
+            Decode::Reserve(_) => canned::SERVICE_UNAVAILABLE,
         }
     }
 

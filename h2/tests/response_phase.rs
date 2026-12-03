@@ -139,7 +139,7 @@ fn informational_cannot_end() {
                     } if head.fields().get(b"x-phase") == Some(b"retained".as_slice())
                 ));
             }
-            assert!(!conn.status().has_stream(stream));
+            assert!(!conn.status().streams().get(stream).is_some());
         }
     }
 }
@@ -168,7 +168,7 @@ fn data_needs_final() {
         conn.ingress()
             .ingest(&Controls::new(Ack::Complete).try_ping([7; 8]).expect("ping"))
             .expect("occupy the event slot");
-        let before = conn.status().recv_window().value();
+        let before = conn.status().flow().recv_window().value();
         let data = Frame::new(stream.into_u32(), b"bad")
             .try_padded(Boundary::End, 2)
             .expect("premature padded DATA");
@@ -176,8 +176,8 @@ fn data_needs_final() {
             conn.ingress().ingest(&data),
             Err(Error::EventFull { used: 1, limit: 1 })
         ));
-        assert_eq!(conn.status().recv_window().value(), before);
-        assert!(conn.status().has_stream(stream));
+        assert_eq!(conn.status().flow().recv_window().value(), before);
+        assert!(conn.status().streams().get(stream).is_some());
         assert!(matches!(
             conn.ingress().poll_event(),
             Some(Event::Ping { .. })
@@ -192,8 +192,8 @@ fn data_needs_final() {
                 ..
             }) if stream_id == stream
         ));
-        assert_eq!(conn.status().recv_window().value(), before - 6);
-        assert!(!conn.status().has_stream(stream));
+        assert_eq!(conn.status().flow().recv_window().value(), before - 6);
+        assert!(!conn.status().streams().get(stream).is_some());
         assert!(conn.ingress().poll_event().is_none());
     }
 }

@@ -1,7 +1,7 @@
+use crate::common::protocol::Session;
 use common::{
     hpack::{Fields, GET},
     protocol::{
-        self,
         conn::Control,
         session::{Frame, Wire},
     },
@@ -27,7 +27,7 @@ use sark_http::field::{self, metadata::map::record::Entry};
 
 #[test]
 fn idle_data_is_conn_error() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     assert!(matches!(
         conn.ingress()
             .ingest(&Frame::new(7, b"x").try_data(Boundary::More).expect("protocol fixture")),
@@ -37,7 +37,7 @@ fn idle_data_is_conn_error() {
 
 #[test]
 fn idle_reset_is_conn_error() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     assert!(matches!(
         conn.ingress()
             .ingest(&Control::new(7).try_reset(ErrorCode::Cancel).expect("protocol fixture")),
@@ -47,7 +47,7 @@ fn idle_reset_is_conn_error() {
 
 #[test]
 fn idle_window_errors() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     assert!(matches!(
         conn.ingress().ingest(&Control::new(7).try_window(100).expect("protocol fixture")),
         Err(Error::Protocol(Protocol::Idle(id))) if id == Id::new(7).expect("fixture domain")
@@ -55,7 +55,7 @@ fn idle_window_errors() {
 }
 
 #[test]
-fn frames_after_local_reset_emit_stream_closed() {
+fn reset_rejects_frames() {
     let block = Fields::new(&GET).try_encode().expect("GET fixture");
     let request = Frame::new(1, &block)
         .try_headers(Boundary::More, frame::Block::End)
@@ -64,23 +64,28 @@ fn frames_after_local_reset_emit_stream_closed() {
         ("reset_data_emits_closed", true),
         ("reset_headers_close", false),
     ] {
-        let mut conn = protocol::try_connection::<ServerRole>().expect(case);
+        let mut conn = Session::<ServerRole>::try_connect().expect(case);
         conn.ingress().ingest(&request).expect(case);
         assert!(
             conn.ingress().poll_event().is_some(),
             "{case}: request event"
         );
-        let key = conn.status().stream_key(Id::FIRST_CLIENT).expect(case);
+        let key = conn
+            .status()
+            .streams()
+            .get(Id::FIRST_CLIENT)
+            .map(|(key, _)| key)
+            .expect(case);
         conn.streams()
             .try_cancel(key, ErrorCode::Cancel)
             .expect(case);
         assert!(
-            !conn.status().has_stream(Id::FIRST_CLIENT),
+            !conn.status().streams().get(Id::FIRST_CLIENT).is_some(),
             "{case}: cancelled stream"
         );
         conn.transfer().drain(usize::MAX);
 
-        let window = data.then(|| conn.status().recv_window().value());
+        let window = data.then(|| conn.status().flow().recv_window().value());
         let late = if data {
             Frame::new(1, b"x").try_data(Boundary::More)
         } else {
@@ -88,18 +93,22 @@ fn frames_after_local_reset_emit_stream_closed() {
         };
         conn.ingress().ingest(&late.expect(case)).expect(case);
         assert_eq!(
-            Wire::new(conn.output().first()).try_reset().expect(case),
+            Wire::new(conn.output().0).try_reset().expect(case),
             Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed)),
             "{case}"
         );
         if let Some(window) = window {
-            assert_eq!(conn.status().recv_window().value(), window - 1, "{case}");
+            assert_eq!(
+                conn.status().flow().recv_window().value(),
+                window - 1,
+                "{case}"
+            );
         }
     }
 }
 
 #[test]
-fn frames_after_both_ends_close_emit_reset() {
+fn closed_rejects_frames() {
     let block = Fields::new(&GET).try_encode().expect("GET fixture");
     let request = Frame::new(1, &block)
         .try_headers(Boundary::End, frame::Block::End)
@@ -108,7 +117,7 @@ fn frames_after_both_ends_close_emit_reset() {
         ("closed_data_emits_reset", true),
         ("closed_headers_emit_reset", false),
     ] {
-        let mut conn = protocol::try_connection::<ServerRole>().expect(case);
+        let mut conn = Session::<ServerRole>::try_connect().expect(case);
         conn.ingress().ingest(&request).expect(case);
         assert!(
             conn.ingress().poll_event().is_some(),
@@ -123,25 +132,29 @@ fn frames_after_both_ends_close_emit_reset() {
             )
             .expect(case);
         assert!(
-            !conn.status().has_stream(Id::FIRST_CLIENT),
+            !conn.status().streams().get(Id::FIRST_CLIENT).is_some(),
             "{case}: finished stream"
         );
         conn.transfer().drain(usize::MAX);
 
         if data {
-            let window = conn.status().recv_window().value();
+            let window = conn.status().flow().recv_window().value();
             let late = Frame::new(1, b"x").try_data(Boundary::More).expect(case);
             conn.ingress()
                 .ingest(&late)
                 .expect("closed DATA keeps connection flow control");
-            assert_eq!(conn.status().recv_window().value(), window - 1, "{case}");
+            assert_eq!(
+                conn.status().flow().recv_window().value(),
+                window - 1,
+                "{case}"
+            );
         } else {
             conn.ingress()
                 .ingest(&request)
                 .expect("closed HEADERS keep HPACK state");
         }
         assert_eq!(
-            Wire::new(conn.output().first()).try_reset().expect(case),
+            Wire::new(conn.output().0).try_reset().expect(case),
             Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed)),
             "{case}"
         );
@@ -151,7 +164,7 @@ fn frames_after_both_ends_close_emit_reset() {
 
 #[test]
 fn closed_reset_is_ignored() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     conn.ingress()
         .ingest(
@@ -178,7 +191,9 @@ fn closed_reset_is_ignored() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(1).expect("fixture domain"))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .is_some()
     );
     conn.transfer().drain(usize::MAX);
 
@@ -190,11 +205,11 @@ fn closed_reset_is_ignored() {
         )
         .expect("protocol scenario precondition");
     assert!(conn.ingress().poll_event().is_none());
-    assert!(conn.output().first().is_empty());
+    assert!(conn.output().0.is_empty());
 }
 
 #[test]
-fn frames_after_remote_end_reset_the_stream() {
+fn remote_end_rejects() {
     let block = Fields::new(&GET).try_encode().expect("GET fixture");
     let request = Frame::new(1, &block)
         .try_headers(Boundary::End, frame::Block::End)
@@ -203,19 +218,23 @@ fn frames_after_remote_end_reset_the_stream() {
         ("remote_data_resets", true),
         ("remote_headers_reset", false),
     ] {
-        let mut conn = protocol::try_connection::<ServerRole>().expect(case);
+        let mut conn = Session::<ServerRole>::try_connect().expect(case);
         conn.ingress().ingest(&request).expect(case);
         assert!(
             conn.ingress().poll_event().is_some(),
             "{case}: request event"
         );
         assert!(
-            conn.status().stream_state(Id::FIRST_CLIENT) == Some(stream::State::HalfClosedRemote),
+            conn.status()
+                .streams()
+                .get(Id::FIRST_CLIENT)
+                .map(|(_, value)| value.state())
+                == Some(stream::State::HalfClosedRemote),
             "{case}"
         );
         conn.transfer().drain(usize::MAX);
 
-        let window = data.then(|| conn.status().recv_window().value());
+        let window = data.then(|| conn.status().flow().recv_window().value());
         let late = if data {
             Frame::new(1, b"x").try_data(Boundary::More)
         } else {
@@ -226,20 +245,27 @@ fn frames_after_remote_end_reset_the_stream() {
         };
         conn.ingress().ingest(&late.expect(case)).expect(case);
         assert_eq!(
-            Wire::new(conn.output().first()).try_reset().expect(case),
+            Wire::new(conn.output().0).try_reset().expect(case),
             Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed)),
             "{case}"
         );
         if let Some(window) = window {
-            assert_eq!(conn.status().recv_window().value(), window - 1, "{case}");
+            assert_eq!(
+                conn.status().flow().recv_window().value(),
+                window - 1,
+                "{case}"
+            );
         }
-        assert!(!conn.status().has_stream(Id::FIRST_CLIENT), "{case}");
+        assert!(
+            !conn.status().streams().get(Id::FIRST_CLIENT).is_some(),
+            "{case}"
+        );
     }
 }
 
 #[test]
 fn rejects_bad_reset_size() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     let mut bytes = Vec::new();
     bytes.extend_from_slice(
         &Header {
@@ -263,9 +289,9 @@ fn rejects_bad_reset_size() {
 
 #[test]
 fn caps_continuations() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     let cap = conn
-        .settings()
+        .status()
         .local()
         .max_header_list_size
         .expect("protocol scenario precondition") as usize;

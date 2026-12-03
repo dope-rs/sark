@@ -13,7 +13,7 @@ use common::client::{
     },
 };
 use common::server;
-use dope::{core::io::socket::Listener, runtime::shutdown::ReadySource};
+use dope::{core::platform::thread, runtime::process};
 use dope_test::harness::server::Pair;
 use dope_tls::tls::endpoint;
 use sark_client::protocol::response::Event;
@@ -21,131 +21,154 @@ use sark_client::{Ready, config};
 use sark_fiber::{Config, server::Serve as _};
 use sark_http::{method::Method, payload::response::status};
 
-fn check_response_server(context: ReadySource<'_>, listener: Listener) -> Result<(), Infallible> {
-    let plan = server::Plan::new(listener.local_addr(), Duration::from_secs(5)).build();
-    let wire = endpoint::Config::from(Keys::new(&SEED).server().expect("TLS server config"));
-    let reports = server::Plan::try_reports(&plan).expect("runtime resource claims");
-    let errors = Cell::new(Vec::new());
-    let (result, reports) = TlsDispatch::serve_with_observed(
-        plan.with_bound(listener),
-        wire,
-        context,
-        server::State(&errors),
-        Config::new(server::MAX_CONNECTIONS),
-        reports,
-    );
-    if let Err(sark_fiber::server::Error::Run(dope::core::topology::lending::Error::Build(
-        sark_fiber::server::Build::Prepare(error),
-    ))) = &result
-    {
-        Err::<(), _>(error).expect("TLS response server preparation");
-    }
-    server::completed(&result);
-    drop(result);
-    let errors = errors.into_inner();
-    assert!(errors.is_empty(), "TLS server errors: {errors:?}");
-    server::reclaimed(&reports);
-    Ok(())
-}
-
 #[test]
 fn payload_has_no_prefix() {
     let harness = Pair::bind().expect("bind TLS harness");
-    let result = harness.run(check_response_server, |addr| {
-        Plan::new(
-            addr,
-            config::Config::try_new("test.local").expect("HTTP host allocation"),
-            endpoint::Config::from(Keys::new(&SEED).client_plan().expect("TLS client plan")),
-            1,
-            1,
-            1,
-        )
-        .expect("TLS stream client topology")
-        .enter(
-            |mut app| {
-                let client = app.handle;
-                app.wait().expect("TLS client readiness");
-                let stream = app
-                    .app
-                    .drive(client.stream_get("/xml"))
-                    .expect("TLS stream driver");
-                assert!(stream.is_ok(), "TLS response stream");
-                let mut stream = stream.ok().expect("checked TLS response stream");
-                let mut hints = 0;
-                let mut streamed = Vec::new();
-                let mut tails = 0;
-                while let Some(event) = app.app.drive(&mut stream).expect("TLS event driver") {
-                    assert!(event.is_ok(), "TLS response event");
-                    match event.ok().expect("checked TLS response event") {
-                        Event::Head(head) => assert_eq!(head.status(), status::Code::OK),
-                        Event::Data(data) => {
-                            assert!(!data.as_slice().starts_with(b"HTTP/1.1"));
-                            streamed.extend_from_slice(data.as_slice());
+    let result = harness.run(
+        |context, listener| {
+            let plan = server::Plan::new(listener.local_addr(), Duration::from_secs(5)).build();
+            let wire = endpoint::Config::from(
+                Keys::new(&SEED)
+                    .try_server([], None)
+                    .expect("TLS server config"),
+            );
+            let errors = Cell::new(Vec::new());
+            TlsDispatch::serve_with(
+                plan.with_bound(listener),
+                wire,
+                context,
+                server::State(&errors),
+                Config::new(server::MAX_CONNECTIONS),
+                &mut (),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            let errors = errors.into_inner();
+            assert!(errors.is_empty(), "TLS server errors: {errors:?}");
+            Ok::<(), Infallible>(())
+        },
+        |addr| {
+            Plan::new(
+                addr,
+                config::Config::try_new("test.local").expect("HTTP host allocation"),
+                endpoint::Config::from(Keys::new(&SEED).try_plan().expect("TLS client plan")),
+                1,
+                1,
+                1,
+            )
+            .expect("TLS stream client topology")
+            .enter(
+                |mut app| {
+                    let client = app.handle;
+                    app.wait().expect("TLS client readiness");
+                    let stream = app
+                        .app
+                        .drive(client.stream_get("/xml"))
+                        .expect("TLS stream driver");
+                    assert!(stream.is_ok(), "TLS response stream");
+                    let mut stream = stream.ok().expect("checked TLS response stream");
+                    let mut hints = 0;
+                    let mut streamed = Vec::new();
+                    let mut tails = 0;
+                    while let Some(event) = app.app.drive(&mut stream).expect("TLS event driver") {
+                        assert!(event.is_ok(), "TLS response event");
+                        match event.ok().expect("checked TLS response event") {
+                            Event::Head(head) => assert_eq!(head.status(), status::Code::OK),
+                            Event::Data(data) => {
+                                assert!(!data.as_slice().starts_with(b"HTTP/1.1"));
+                                streamed.extend_from_slice(data.as_slice());
+                            }
+                            Event::Informational(_) => hints += 1,
+                            Event::Trailers(_) => tails += 1,
                         }
-                        Event::Informational(_) => hints += 1,
-                        Event::Trailers(_) => tails += 1,
                     }
-                }
-                assert_eq!(hints, 0, "unexpected informational TLS response");
-                assert_eq!(tails, 0, "unexpected TLS response trailers");
-                assert_eq!(streamed, XML);
-                let response = app
-                    .app
-                    .drive(client.get("/xml"))
-                    .expect("TLS buffered driver");
-                assert!(response.is_ok(), "TLS buffered response");
-                let response = response.ok().expect("checked TLS buffered response");
-                assert_eq!(response.contiguous(), Some(XML));
-            },
-            &mut Shutdown,
-            |cause| panic!("{cause:?}"),
-        )
-        .expect("run TLS stream client topology");
-    });
-    (result).as_ref().expect("TLS client/server harness");
+                    assert_eq!(hints, 0, "unexpected informational TLS response");
+                    assert_eq!(tails, 0, "unexpected TLS response trailers");
+                    assert_eq!(streamed, XML);
+                    let response = app
+                        .app
+                        .drive(client.get("/xml"))
+                        .expect("TLS buffered driver");
+                    assert!(response.is_ok(), "TLS buffered response");
+                    let response = response.ok().expect("checked TLS buffered response");
+                    assert_eq!(response.contiguous(), Some(XML));
+                },
+                &mut Shutdown,
+                |cause| panic!("{cause:?}"),
+            )
+            .expect("run TLS stream client topology");
+        },
+    );
+    result.as_ref().expect("TLS client/server harness");
 }
 
 #[test]
 fn lanes_reuse_connection() {
     for lanes in 3..=5 {
         let harness = Pair::bind().expect("bind TLS harness");
-        let result = harness.run(check_response_server, move |addr| {
-            Plan::new(
-                addr,
-                config::Config::try_new("test.local")
-                    .expect("HTTP host allocation")
-                    .timeout(Duration::from_secs(2))
-                    .inflight(1),
-                endpoint::Config::from(Keys::new(&SEED).client_plan().expect("TLS client plan")),
-                lanes,
-                8,
-                1,
-            )
-            .expect("chunked TLS client topology")
-            .enter(
-                |mut app| {
-                    let client = app.handle;
-                    app.wait().expect("TLS client readiness");
-                    let result = app
-                        .app
-                        .drive(dope_fiber::fiber!('_ => async move {
-                            for _ in 0..4 {
-                                let response = client.get("/chunk").await?;
-                                assert_eq!(response.status(), status::Code::OK);
-                                assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
-                                assert_eq!(client.connections(), 1);
-                            }
-                            Ok::<_, sark_client::Failure<_>>(())
-                        }))
-                        .expect("sequential chunked TLS driver");
-                    assert!(result.is_ok(), "sequential chunked TLS responses");
-                },
-                &mut Shutdown,
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("run chunked TLS client topology");
-        });
-        (result)
+        let result = harness.run(
+            |context, listener| {
+                let plan = server::Plan::new(listener.local_addr(), Duration::from_secs(5)).build();
+                let wire = endpoint::Config::from(
+                    Keys::new(&SEED)
+                        .try_server([], None)
+                        .expect("TLS server config"),
+                );
+                let errors = Cell::new(Vec::new());
+                TlsDispatch::serve_with(
+                    plan.with_bound(listener),
+                    wire,
+                    context,
+                    server::State(&errors),
+                    Config::new(server::MAX_CONNECTIONS),
+                    &mut (),
+                )
+                .as_ref()
+                .map_err(|error| error.cause())
+                .expect("server execution");
+                let errors = errors.into_inner();
+                assert!(errors.is_empty(), "TLS server errors: {errors:?}");
+                Ok::<(), Infallible>(())
+            },
+            move |addr| {
+                Plan::new(
+                    addr,
+                    config::Config::try_new("test.local")
+                        .expect("HTTP host allocation")
+                        .timeout(Duration::from_secs(2))
+                        .inflight(1),
+                    endpoint::Config::from(Keys::new(&SEED).try_plan().expect("TLS client plan")),
+                    lanes,
+                    8,
+                    1,
+                )
+                .expect("chunked TLS client topology")
+                .enter(
+                    |mut app| {
+                        let client = app.handle;
+                        app.wait().expect("TLS client readiness");
+                        let result = app
+                            .app
+                            .drive(dope_fiber::fiber!('_ => async move {
+                                for _ in 0..4 {
+                                    let response = client.get("/chunk").await?;
+                                    assert_eq!(response.status(), status::Code::OK);
+                                    assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
+                                    assert_eq!(client.connections(), 1);
+                                }
+                                Ok::<_, sark_client::Failure<_>>(())
+                            }))
+                            .expect("sequential chunked TLS driver");
+                        assert!(result.is_ok(), "sequential chunked TLS responses");
+                    },
+                    &mut Shutdown,
+                    |cause| panic!("{cause:?}"),
+                )
+                .expect("run chunked TLS client topology");
+            },
+        );
+        result
             .as_ref()
             .expect("TLS persistent chunked client/server harness");
     }
@@ -154,12 +177,12 @@ fn lanes_reuse_connection() {
 #[test]
 fn reuses_connection() {
     for lanes in 3..=5 {
-        let listener = (TcpListener::bind("127.0.0.1:0")).expect("bind raw TLS server");
-        let addr = (listener.local_addr()).expect("raw TLS server address");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw TLS server");
+        let addr = listener.local_addr().expect("raw TLS server address");
         let server = move || {
             Server { listener }.try_run(
                 tls::Keys::new(&tls::SEED)
-                    .server()
+                    .try_server([], None)
                     .expect("TLS server config"),
                 [()],
                 |mut peer, ()| {
@@ -172,12 +195,12 @@ fn reuses_connection() {
                 },
             )
         };
-        let ((), served) = dope::core::platform::thread::raw::scope(server, dope::runtime::process::STACK, |join| {
+        let ((), served) = thread::raw::scope(server, process::STACK, |join| {
             let result = (|| {
         Plan::new(
             addr,
             config::Config::try_new("test.local").expect("HTTP host allocation").timeout(Duration::from_secs(5)).inflight(1),
-            endpoint::Config::from(Keys::new(&SEED).client_plan().expect("TLS client plan")),
+            endpoint::Config::from(Keys::new(&SEED).try_plan().expect("TLS client plan")),
             lanes,
             8,
             1,
@@ -212,12 +235,12 @@ fn reuses_connection() {
 
 #[test]
 fn keeps_pipeline_order() {
-    let listener = (TcpListener::bind("127.0.0.1:0")).expect("bind raw TLS server");
-    let addr = (listener.local_addr()).expect("raw TLS server address");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw TLS server");
+    let addr = listener.local_addr().expect("raw TLS server address");
     let server = move || {
         Server { listener }.try_run(
             tls::Keys::new(&tls::SEED)
-                .server()
+                .try_server([], None)
                 .expect("TLS server config"),
             [()],
             |mut peer, ()| {
@@ -229,13 +252,13 @@ fn keeps_pipeline_order() {
             },
         )
     };
-    let ((), served) = dope::core::platform::thread::raw::scope(server, dope::runtime::process::STACK, |join| {
+    let ((), served) = thread::raw::scope(server, process::STACK, |join| {
         let result = (|| {
     Plan::new(
         addr,
         config::Config::try_new("test.local").expect("HTTP host allocation").timeout(Duration::from_secs(5))
             .request_pool(2, 4096).queue_bytes(4096).inflight(2),
-        endpoint::Config::from(Keys::new(&SEED).client_plan().expect("TLS client plan")),
+        endpoint::Config::from(Keys::new(&SEED).try_plan().expect("TLS client plan")),
         1,
         4,
         1,

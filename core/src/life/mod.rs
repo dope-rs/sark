@@ -106,7 +106,7 @@ pub trait Mode<C: Copy, S: Copy> {
     /// Whether stream-chunk acquisition needs exact retained-owner charges.
     const STREAM_CHARGE: bool = true;
 
-    type Retention: evidence::Mode;
+    type Retention: evidence::Mode<Projection: Into<hold::Charge>>;
     type Observer: Observer<C, S>;
 
     type Body<'a>: credit::Evidence
@@ -114,21 +114,6 @@ pub trait Mode<C: Copy, S: Copy> {
         Self: 'a,
         C: 'a,
         S: 'a;
-
-    fn response_committed(
-        &mut self,
-        exchange: exchange::Id<C, S>,
-        body_bytes: usize,
-        charge: <Self::Retention as evidence::Mode>::Projection,
-        linked: <Self::Retention as evidence::Mode>::Projection,
-    );
-
-    fn retained(
-        &mut self,
-        exchange: exchange::Id<C, S>,
-        proof: <Self::Retention as evidence::Mode>::Projection,
-        change: owner::Change,
-    );
 
     fn observer(&mut self) -> Option<&mut Self::Observer>;
 

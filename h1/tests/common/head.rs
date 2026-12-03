@@ -3,43 +3,22 @@ use std::{cell::Cell, convert::Infallible};
 use dope_test::harness::observe::VecCellExt as _;
 use sark_core::{
     body,
-    request::{self, frame::proof},
+    request::{Projection, Wire, frame::proof},
     route::{self, field::query},
 };
-use sark_h1::wire::head::Source;
-use sark_http::h1::{field::Cursor, head};
+use sark_h1::wire::{head::Header, recv::Buffer};
+use sark_http::field::head::Flags;
+use sark_http::h1::{
+    field::Cursor,
+    head::{self, request::Fields},
+};
+use sark_http::request::{self, Prefix, Slot, Source, Tag};
 use sark_http::{
     field::metadata::{map::record, section::storage},
     h1::head::line,
     request::span::Span,
 };
-
-pub fn parsed(bytes: &[u8], methods: u8) -> line::Request<&[u8]> {
-    line::Request::parse_with(bytes, methods)
-        .expect("valid request line")
-        .expect("complete request line")
-}
-
-pub fn captured<A>(
-    source: Source,
-    cursor: Cursor,
-    admission: A,
-    canonical: head::request::Fields,
-    flags: sark_http::field::head::Flags,
-) -> sark_h1::wire::head::Header<Source, (), (), A, (), sark_http::field::head::Flags> {
-    let method = sark_h1::wire::head::method(&source.request());
-    sark_h1::wire::head::Header {
-        source,
-        cursor,
-        admission,
-        canonical,
-        flags,
-        method,
-        raw: (),
-        token: (),
-        params: (),
-    }
-}
+use sark_ws::upgrade;
 
 thread_local! {
     pub static SETS: Cell<Vec<Vec<u8>>> = const { Cell::new(Vec::new()) };
@@ -53,7 +32,7 @@ pub struct Admission {
     pub other: Option<Span>,
 }
 
-impl sark_http::h1::head::Admission for Admission {
+impl head::Admission for Admission {
     type Error = Infallible;
     const MAX_BYTES: usize = 16 * 1024;
 
@@ -68,20 +47,20 @@ impl sark_http::h1::head::Admission for Admission {
 
 pub const PREFIX_HOST: &[u8] = b"HoSt: local\r\n\r\n";
 pub const PREFIX_LENGTH: &[u8] = b"Content-Length: invalid\r\n\r\n";
-pub const OWNED_HEAD: &[u8] =
+pub const OWNED: &[u8] =
     b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\nX-Count: once\r\n\r\n";
 pub const CSV_FIELD: &[u8] =
     b"GET / HTTP/1.1\r\nHost: local\r\nAccept-Encoding: \t,gzip, \t\r\n\r\n";
-pub const INVALID_UPGRADES: [(&[u8], sark_ws::upgrade::Error); 3] = [
+pub const INVALID_UPGRADES: [(&[u8], upgrade::Error); 3] = [
     (
         b"GET / HTTP/1.1\r\nHost: local\r\nSec-WebSocket-Key: invalid\r\n",
-        sark_ws::upgrade::Error::Key(sark_ws::upgrade::KeyError::Length { actual: 7 }),
+        upgrade::Error::Key(upgrade::KeyError::Length { actual: 7 }),
     ),
     (
         b"GET / HTTP/1.1\r\nHost: local\r\nSec-WebSocket-Key: invalid\r\nBroken header\r\n\r\n",
-        sark_ws::upgrade::Error::Key(sark_ws::upgrade::KeyError::Length { actual: 7 }),
+        upgrade::Error::Key(upgrade::KeyError::Length { actual: 7 }),
     ),
-    (CSV_FIELD, sark_ws::upgrade::Error::Connection),
+    (CSV_FIELD, upgrade::Error::Connection),
 ];
 pub const TRANSFER_CODINGS: &[(&[u8], bool)] = &[
     (b"chunked", true),
@@ -93,6 +72,25 @@ pub const TRANSFER_CODINGS: &[(&[u8], bool)] = &[
 ];
 
 impl Request {
+    pub fn capture<A>(
+        source: line::Request<Buffer>,
+        cursor: Cursor,
+        permit: A,
+        canon: Fields,
+        flags: Flags,
+    ) -> Header<line::Request<Buffer>, (), (), A, (), Flags> {
+        Header {
+            source,
+            cursor,
+            admission: permit,
+            canonical: canon,
+            flags,
+            raw: (),
+            token: (),
+            params: (),
+        }
+    }
+
     pub fn field_block(len: usize) -> Vec<u8> {
         let mut wire = b"Host: local\r\n".to_vec();
         while len - wire.len() > 2 {
@@ -131,7 +129,7 @@ impl Request {
         input
     }
 
-    pub fn upgrade_limit(extra: bool) -> Vec<u8> {
+    pub fn upgrade(extra: bool) -> Vec<u8> {
         let mut input = Self::PREFIX.to_vec();
         for _ in 1..128 {
             input.extend_from_slice(b"X-Other: valid\r\n");
@@ -145,61 +143,62 @@ impl Request {
 }
 
 #[derive(Clone, Copy)]
-pub struct Header;
+pub struct Field;
 
-impl sark_http::request::Slot for Header {
+const FIELD: storage::Slot = storage::Slot::exact::<0>();
+
+impl Slot for Field {
     fn into_tag(self) -> storage::Slot {
-        storage::Slot::exact::<0>()
+        FIELD
     }
-    fn from_tag(tag: storage::Slot) -> Result<Self, sark_http::request::Tag> {
-        if tag.get() == 0 {
+    fn from_tag(tag: storage::Slot) -> Result<Self, Tag> {
+        if tag == FIELD {
             Ok(Self)
         } else {
-            Err(sark_http::request::Tag::new(tag.get() as u16))
+            Err(Tag::new(tag.get() as u16))
         }
     }
 }
 
-impl<const START: usize> sark_http::request::Fields for Request<START> {
-    type Header = Header;
+impl<const START: usize> request::Fields for Request<START> {
+    type Header = Field;
     type RawHeaders = ();
     type Error = Infallible;
 
-    fn prefix(input: &[u8]) -> sark_http::request::Prefix<Header> {
-        use sark_http::request::Prefix;
+    fn prefix(input: &[u8]) -> Prefix<Field> {
         if input
             .get(..16)
             .is_some_and(|name| name.eq_ignore_ascii_case(b"accept-encoding:"))
         {
-            return Prefix::User(Header, 15);
+            return Prefix::User(Field, 15);
         }
         match input.get(..8) {
             Some(name)
                 if name.eq_ignore_ascii_case(b"x-count:")
                     || name.eq_ignore_ascii_case(b"upgrade:") =>
             {
-                Prefix::User(Header, 7)
+                Prefix::User(Field, 7)
             }
             Some(_) => Prefix::Miss(START),
             None => Prefix::Short,
         }
     }
 
-    fn slice(name: &[u8]) -> Option<Header> {
+    fn slice(name: &[u8]) -> Option<Field> {
         (name.eq_ignore_ascii_case(b"x-count")
             || name.eq_ignore_ascii_case(b"upgrade")
             || name.eq_ignore_ascii_case(b"accept-encoding"))
-        .then_some(Header)
+        .then_some(Field)
     }
 
-    fn span(name: record::Span<'_>) -> Option<Header> {
+    fn span(name: record::Span<'_>) -> Option<Field> {
         (name.is_equal(b"x-count")
             || name.is_equal(b"upgrade")
             || name.is_equal(b"accept-encoding"))
-        .then_some(Header)
+        .then_some(Field)
     }
 
-    fn set(_: &mut (), _: Header, value: &[u8], _: Span) -> Result<(), Infallible> {
+    fn set(_: &mut (), _: Field, value: &[u8], _: Span) -> Result<(), Infallible> {
         SETS.with(|values| values.push(value.to_vec()));
         Ok(())
     }
@@ -210,8 +209,8 @@ impl<const START: usize> route::Schema for Request<START> {
     type RawParams = ();
     type Body = ();
     type Frame = proof::Maybe;
-    type Head = request::raw::Wire;
-    type View<'req, 'd, O: sark_http::request::Source + 'req, B>
+    type Head = Wire;
+    type View<'req, 'd, O: Source + 'req, B>
         = usize
     where
         'd: 'req;
@@ -226,8 +225,8 @@ impl<'d, 'value, Ranges: Copy + 'd, const START: usize>
         match error {}
     }
 
-    fn try_view<'req, 'body: 'req, O: sark_http::request::Source + 'req>(
-        _: &'req request::raw::Parsed<request::Head<O>, Self>,
+    fn try_view<'req, 'body: 'req, O: Source + 'req>(
+        _: &'req <Self::Head as Projection<Self>>::Data<O>,
         body: &'value mut body::Len,
     ) -> Result<usize, Infallible>
     where

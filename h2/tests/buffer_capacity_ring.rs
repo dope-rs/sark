@@ -22,14 +22,14 @@ fn outbound_wrap_has_slices() {
         .ping([6; 8])
         .expect("cross the physical terminal reserve");
 
-    let (first, second) = conn.output().slices();
+    let (first, second) = conn.output();
     assert!(!first.is_empty());
     assert!(!second.is_empty());
     let expected = [first, second].concat();
     let mut actual = [0; 64];
     let written = conn.transfer().drain_into(&mut actual);
     assert_eq!(&actual[..written], expected);
-    assert!(conn.output().first().is_empty());
+    assert!(conn.output().0.is_empty());
 }
 
 #[test]
@@ -40,7 +40,7 @@ fn inbound_wrap_parses() {
         ..Config::default()
     })
     .expect("construct the wrapping ingress ring");
-    for chunk in client.output().first().chunks(32) {
+    for chunk in client.output().0.chunks(32) {
         server
             .ingress()
             .ingest(chunk)

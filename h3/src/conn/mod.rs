@@ -1,17 +1,30 @@
-use std::{marker, mem};
+use std::{
+    marker,
+    mem::{align_of, size_of},
+};
 
 use dope_quic::{
     conn::stream::resident::Origin,
     wire::stream::{Direction, Id},
 };
 use o3::{
-    buffer::{hold, segments, storage::inline},
+    buffer::{
+        hold, resident, segments,
+        storage::{self, inline},
+    },
     depot::{array::Index, map, queue::ring},
+    mem,
 };
-use sark_http::field::metadata::section::{rules, state::Selected};
+use sark_http::field::metadata::{
+    block,
+    section::{rules, state::Selected},
+};
 
 use self::{
-    io::{ingress::stream::table, replies, write},
+    io::{
+        ingress::{stream::table, wait},
+        replies, write,
+    },
     options::plan,
 };
 use crate::{
@@ -29,7 +42,29 @@ pub mod options;
 pub mod output;
 pub mod push;
 pub use discard::Discard;
-pub use error::{Error, Kind};
+pub use error::Error;
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Request,
+    Response,
+    RequestTrailers,
+    ResponseTrailers,
+    PushPromise,
+}
+
+impl Kind {
+    pub(in crate::conn) fn for_phase<C: block::Initial>(phase: block::Kind) -> Self {
+        match (phase, C::REQUEST) {
+            (block::Kind::Initial, true) => Self::Request,
+            (block::Kind::Initial, false) => Self::Response,
+            (block::Kind::Trailers, true) => Self::RequestTrailers,
+            (block::Kind::Trailers, false) => Self::ResponseTrailers,
+            (block::Kind::PushPromise, _) => Self::PushPromise,
+        }
+    }
+}
 
 pub const INLINE_PREFIX_CAPACITY: usize = inline::CAPACITY;
 
@@ -51,7 +86,7 @@ impl Settings {
 
 pub(super) struct QpackState {
     pub(super) qpack_encoder: encoder::State,
-    pub(super) pending_encoder: Option<ring::Fifo<(crate::frame::Prefix, u64)>>,
+    pub(super) pending_encoder: Option<ring::Fifo<(frame::Prefix, u64)>>,
     pub(super) qpack_decoder: decoder::Decoder,
     pub(super) feedback: State,
     blocked: blocked::Blocked,
@@ -65,7 +100,7 @@ impl QpackState {
             .map_or_else(|| self.qpack_encoder.insert_count(), |(_, base)| *base)
     }
 
-    pub(crate) fn has_pending_encoder(&self) -> bool {
+    pub(crate) fn is_pending(&self) -> bool {
         self.pending_encoder
             .as_ref()
             .is_some_and(|pending| !pending.is_empty())
@@ -121,8 +156,8 @@ impl SessionState {
 }
 
 const _: () = {
-    assert!(mem::size_of::<SessionState>() == 22 * mem::size_of::<u64>());
-    assert!(mem::align_of::<SessionState>() == mem::align_of::<u64>());
+    assert!(size_of::<SessionState>() == 22 * size_of::<u64>());
+    assert!(align_of::<SessionState>() == align_of::<u64>());
 };
 
 #[derive(Clone, Copy, Default)]
@@ -180,7 +215,7 @@ impl Binding {
     }
 }
 
-const _: () = assert!(mem::size_of::<Binding>() == 2 * mem::size_of::<u64>());
+const _: () = assert!(size_of::<Binding>() == 2 * size_of::<u64>());
 
 pub(super) struct ByteBudget {
     retained: usize,
@@ -218,13 +253,11 @@ impl ByteBudget {
     }
 }
 
-fn try_add_credit(accumulated: usize, additional: usize) -> Result<usize, Error> {
-    accumulated
-        .checked_add(additional)
-        .ok_or(Error::CreditOverflow {
-            accumulated,
-            additional,
-        })
+fn try_add_credit(total: usize, more: usize) -> Result<usize, Error> {
+    total.checked_add(more).ok_or(Error::CreditOverflow {
+        accumulated: total,
+        additional: more,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -234,15 +267,13 @@ pub enum CreditMode {
 }
 
 pub(super) struct IngressState<'d, E> {
-    pub(in crate::conn) waiters: io::ingress::wait::Table,
+    pub(in crate::conn) waiters: wait::Table,
     pub(in crate::conn) receive_credits: ring::Fifo<(write::Credit, usize)>,
     pub(in crate::conn) events: ring::Fifo<E>,
     pub(in crate::conn) cancellations: usize,
     pub(super) budget: ByteBudget,
-    pub(super) segments: o3::mem::raw::Owner<
-        segments::raw::Header<
-            o3::buffer::storage::NonEmpty<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
-        >,
+    pub(super) segments: mem::raw::Owner<
+        segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
     >,
     pub(super) data_credit: CreditMode,
 }
@@ -251,7 +282,7 @@ pub struct Connection<
     'd,
     P: rules::Policy = rules::RetainRaw,
     A: rules::Push = rules::RejectPush,
-    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+    H: block::Initial = block::Response,
 > {
     pub(super) settings: Settings,
     pub(super) qpack: QpackState,
@@ -263,9 +294,7 @@ pub struct Connection<
     pub(super) validation: marker::PhantomData<fn() -> (P, A)>,
 }
 
-impl<'d, H: sark_http::field::metadata::block::Initial>
-    Connection<'d, rules::RetainRaw, rules::RejectPush, H>
-{
+impl<'d, H: block::Initial> Connection<'d, rules::RetainRaw, rules::RejectPush, H> {
     pub fn new() -> Result<Self, options::Error> {
         Self::with_config(options::Config::default())
     }
@@ -280,9 +309,20 @@ impl<'d, H: sark_http::field::metadata::block::Initial>
     }
 }
 
-impl<'d, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
-    Connection<'d, P, A, H>
-{
+impl<'d, P: rules::Policy, A: rules::Push, H: block::Initial> Connection<'d, P, A, H> {
+    pub(crate) fn publish(&mut self) -> Result<(), Error> {
+        let Some(front) = self
+            .qpack
+            .pending_encoder
+            .as_mut()
+            .and_then(ring::Fifo::front_entry)
+        else {
+            return Ok(());
+        };
+        let target = self.session.qpack_encoder.ok_or(Error::EncoderMissing)?;
+        self.queues.enqueue(target, front)
+    }
+
     pub fn control(&mut self) -> io::Control<'_, 'd, P, A, H> {
         io::Control::new(self)
     }
@@ -339,14 +379,10 @@ impl<'d, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block:
     }
 }
 
-const _: () = assert!(mem::size_of::<ByteBudget>() == 2 * mem::size_of::<usize>());
-const _: () = assert!(mem::size_of::<Option<Origin>>() == mem::size_of::<u64>());
+const _: () = assert!(size_of::<ByteBudget>() == 2 * size_of::<usize>());
+const _: () = assert!(size_of::<Option<Origin>>() == size_of::<u64>());
 
-fn start_uni_stream<
-    P: rules::Policy,
-    A: rules::Push,
-    H: sark_http::field::metadata::block::Initial,
->(
+fn start_uni_stream<P: rules::Policy, A: rules::Push, H: block::Initial>(
     state: &mut Connection<'_, P, A, H>,
     target: stream::Target,
     stream: frame::Stream<'_>,
@@ -357,7 +393,6 @@ fn start_uni_stream<
             stream_id: id.get(),
         });
     }
-    let prefix =
-        crate::frame::Prefix::try_encode(&stream, crate::frame::Wire::encoded_len(&stream))?;
+    let prefix = frame::Prefix::try_encode(&stream, frame::Wire::encoded_len(&stream))?;
     state.queues.enqueue(target, prefix)
 }

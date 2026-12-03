@@ -47,18 +47,18 @@ fn server_bidi_admission() {
     peer.finished.insert(5);
     let finish = Pump::new(&mut peer, &mut conn).event(Id::new(5).expect("server stream"));
     for (raw, result) in [(1, append), (5, finish)] {
-        let error = result.expect_err("server-initiated bidirectional stream");
+        let error = result.err().expect("server-initiated bidirectional stream");
         assert_eq!(error, Error::RequestStream { stream_id: raw });
-        assert_eq!(error.error_code(), ErrorCode::StreamCreation);
+        assert_eq!(error.code::<false>(), ErrorCode::StreamCreation);
     }
     let reset =
         Receive::new(&mut conn).reset(Id::new(9).expect("server stream"), None, Code::from_u16(0));
     let stop =
         Receive::new(&mut conn).stop(Id::new(13).expect("server stream"), None, Code::from_u16(0));
     for (raw, result) in [(9, reset), (13, stop)] {
-        let (error, charge) = result.expect_err("server-initiated bidirectional stream");
+        let (error, charge) = result.err().expect("server-initiated bidirectional stream");
         assert_eq!(error, Error::RequestStream { stream_id: raw });
-        assert_eq!(error.error_code(), ErrorCode::StreamCreation);
+        assert_eq!(error.code::<false>(), ErrorCode::StreamCreation);
         assert!(charge.is_empty());
     }
     assert!(next_event(&mut conn).expect("no events").is_none());
@@ -136,14 +136,15 @@ fn push_id_retirement() {
                 &prefix,
                 Boundary::More,
             )
-            .expect_err("push id reuse");
+            .err()
+            .expect("push id reuse");
         assert_eq!(
             error,
             Error::Push(push::Error::Duplicate {
                 push_id: VarInt::MAX
             })
         );
-        assert_eq!(error.error_code(), ErrorCode::Id);
+        assert_eq!(error.code::<false>(), ErrorCode::Id);
     }
 }
 
@@ -202,7 +203,8 @@ fn push_history_capacity() {
                 .expect("push prefix"),
             Boundary::More,
         )
-        .expect_err("connection push history capacity");
+        .err()
+        .expect("connection push history capacity");
     assert_eq!(
         error,
         Error::Push(push::Error::Capacity {
@@ -210,7 +212,7 @@ fn push_history_capacity() {
             capacity: 1
         })
     );
-    assert_eq!(error.error_code(), ErrorCode::ExcessiveLoad);
+    assert_eq!(error.code::<false>(), ErrorCode::ExcessiveLoad);
 }
 
 #[test]
@@ -293,9 +295,9 @@ fn promise_fields_match() {
             Boundary::More,
         );
         if raw == 8 {
-            let error = result.expect_err("different promise fields");
+            let error = result.err().expect("different promise fields");
             assert_eq!(error, Error::Push(push::Error::Mismatch { push_id: 0 }));
-            assert_eq!(error.error_code(), ErrorCode::GeneralProtocol);
+            assert_eq!(error.code::<false>(), ErrorCode::GeneralProtocol);
         } else {
             result.expect("same decompressed fields");
             assert!(matches!(

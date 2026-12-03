@@ -1,13 +1,21 @@
 pub mod common;
 
 use std::{
+    cell::Cell,
+    convert::Infallible,
     io::{Read, Write},
     net::TcpStream,
     thread,
     time::Duration,
 };
 
-use common::route::keep::{self, events::REJECTED_REQUESTS};
+use common::{
+    route::keep::{
+        KeepAliveDispatch,
+        events::{Log, REJECTED_REQUESTS},
+    },
+    server,
+};
 use sark_http::h1::head::MAX_BYTES;
 
 #[test]
@@ -39,32 +47,52 @@ fn rejects_head_once() {
         (COLD, fields[0].as_slice(), b"404 ".as_slice()),
         (COLD, fields[1].as_slice(), b"413 ".as_slice()),
     ];
-    let events = keep::record(|cause| panic!("server: {cause:?}"), |address| {
-        let cases = REJECTED_REQUESTS.into_iter()
-            .map(|(prefix, suffix)| (prefix, suffix, b"400 ".as_slice()))
-            .chain(additional);
-        for (prefix, suffix, status) in cases {
-            for split in [false, true] {
-                let mut socket = TcpStream::connect(address).expect("connect");
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("response deadline");
-                if split {
-                    socket.write_all(prefix).expect("pending head");
-                    thread::sleep(Duration::from_millis(20));
-                    socket.write_all(suffix).expect("rejected continuation");
-                } else {
+    let (pair, plan) = server::Plan::isolated().expect("isolated listener");
+    let mut events = Vec::new();
+    pair.run(
+        |context, listener| {
+            let audits = Cell::new(None);
+            KeepAliveDispatch::try_run(
+                plan,
+                context,
+                listener,
+                Log(Cell::from_mut(&mut events), &audits),
+            )
+            .as_ref()
+            .map_err(|cause| cause.cause())
+            .expect("observed H1 server");
+            assert_eq!(audits.get(), None);
+            Ok::<_, Infallible>(())
+        },
+        |address| {
+            let cases = REJECTED_REQUESTS
+                .into_iter()
+                .map(|(prefix, suffix)| (prefix, suffix, b"400 ".as_slice()))
+                .chain(additional);
+            for (prefix, suffix, status) in cases {
+                for split in [false, true] {
+                    let mut socket = TcpStream::connect(address).expect("connect");
                     socket
-                        .write_all(&[prefix, suffix].concat())
-                        .expect("rejected request");
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("response deadline");
+                    if split {
+                        socket.write_all(prefix).expect("pending head");
+                        thread::sleep(Duration::from_millis(20));
+                        socket.write_all(suffix).expect("rejected continuation");
+                    } else {
+                        socket
+                            .write_all(&[prefix, suffix].concat())
+                            .expect("rejected request");
+                    }
+                    let mut response = Vec::new();
+                    socket.read_to_end(&mut response).expect("closed response");
+                    assert!(response.starts_with(b"HTTP/1.1 "));
+                    assert_eq!(response.get(9..13), Some(status));
                 }
-                let mut response = Vec::new();
-                socket.read_to_end(&mut response).expect("closed response");
-                assert!(response.starts_with(b"HTTP/1.1 "));
-                assert_eq!(response.get(9..13), Some(status));
             }
-        }
-    });
+        },
+    )
+    .expect("observed H1 pair");
 
     let events: Vec<_> = events
         .into_iter()
@@ -83,13 +111,16 @@ fn rejects_head_once() {
     for _ in 0..(REJECTED_REQUESTS.len() + additional.len()) * 2 {
         assert_eq!(
             groups.next(),
-            Some([
-                "exchange-opened",
-                "request-owner-scope-closed",
-                "terminal",
-                "exchange-retired",
-                "session-closed",
-            ].as_slice()),
+            Some(
+                [
+                    "exchange-opened",
+                    "request-owner-scope-closed",
+                    "terminal",
+                    "exchange-retired",
+                    "session-closed",
+                ]
+                .as_slice()
+            ),
         );
     }
     assert!(groups.next().is_none(), "unexpected request lifecycle");

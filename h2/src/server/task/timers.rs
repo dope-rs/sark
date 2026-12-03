@@ -1,6 +1,6 @@
 //! Static deadline policies and connection-local timer state.
-use o3::buffer::storage::Shared;
 use core::{convert::Infallible, mem};
+use o3::buffer::storage::Shared;
 
 use dope::core::driver::schedule::clock;
 use o3::{
@@ -17,6 +17,13 @@ use crate::{
     },
     stream,
 };
+
+pub trait Transitions {
+    const ENABLED: bool;
+
+    fn transition(&mut self, key: stream::Key, step: timeline::Transition);
+    fn cancel(&mut self, key: stream::Key);
+}
 
 /// Zero-state policy preserving the existing server path exactly.
 #[derive(Clone, Copy, Default)]
@@ -115,7 +122,7 @@ impl<'d> Controller<'d> {
         }
         if let Some(previous) = self.header.take()
             && let Some(key) = previous.observed.exchange
-            && !conn.status().owns_exchange(key)
+            && !conn.status().streams().has_owner(key)
         {
             deadline::Book::cancel(&mut self.book, key);
         }

@@ -4,87 +4,23 @@ use std::mem;
 
 use dope::core::driver::schedule::ready::task::owner;
 use dope_quic::{conn::id, wire::stream::Id};
-use o3::{
-    buffer::segments,
-    depot::{capacity, map},
-};
-use sark_core::{body, body::credit, duplex::machine, route};
-pub use startup::setup::Setup;
+use o3::depot::{capacity, map};
+use sark_core::body;
 
-use crate::{conn::options, frame, manifold::requests};
+use crate::{conn::options, manifold::requests};
 
 pub mod deadline;
 pub mod failure;
 mod handler;
 pub mod raw;
 pub mod rotation;
-pub(in crate::manifold) mod session;
+mod session;
 pub mod startup;
 /// Server task typestates and runtime contracts.
 pub mod task;
 
-pub use crate::manifold::requests::entries::live::Input;
 pub use handler::{Handler, mode::Mode, tasks::Tasks};
-pub use requests::Id as RequestId;
 pub use session::Session;
-pub use task::ingress::head::{Application, Head, InputWork, Outcome};
-
-fn credit_error_code(error: credit::Error) -> frame::ErrorCode {
-    match error {
-        credit::Error::ByteOverflow { .. }
-        | credit::Error::ChunkOverflow { .. }
-        | credit::Error::ByteLimit { .. }
-        | credit::Error::ChunkLimit { .. } => frame::ErrorCode::ExcessiveLoad,
-        credit::Error::ByteUnderflow { .. } | credit::Error::ChunkUnderflow { .. } => {
-            frame::ErrorCode::Internal
-        }
-    }
-}
-
-pub fn body_error_code(error: &body::Error) -> frame::ErrorCode {
-    match error {
-        body::Error::TooLarge { .. } | body::Error::Overflow { .. } => {
-            frame::ErrorCode::ExcessiveLoad
-        }
-        body::Error::LengthMismatch { .. } | body::Error::InputFinished => {
-            frame::ErrorCode::Message
-        }
-        body::Error::SegmentMismatch => frame::ErrorCode::Internal,
-        body::Error::Credit(error) => credit_error_code(*error),
-    }
-}
-
-pub fn reject_error_code(error: route::Reject) -> frame::ErrorCode {
-    match error {
-        route::Reject::BadRequest => frame::ErrorCode::Message,
-        route::Reject::Internal => frame::ErrorCode::Internal,
-        route::Reject::Unavailable => frame::ErrorCode::RequestRejected,
-        route::Reject::PayloadTooLarge => frame::ErrorCode::ExcessiveLoad,
-    }
-}
-
-pub(in crate::manifold) fn request_error_code(error: requests::Error) -> frame::ErrorCode {
-    match error {
-        requests::Error::Segments(
-            segments::Error::SegmentCapacity(_)
-            | segments::Error::ChainCapacity(_)
-            | segments::Error::Retain(_),
-        ) => frame::ErrorCode::ExcessiveLoad,
-        requests::Error::Body(error) => body_error_code(&error),
-        requests::Error::Duplex(machine::FinishError::Finished | machine::FinishError::Closed) => {
-            frame::ErrorCode::Message
-        }
-        requests::Error::Segments(
-            segments::Error::Count(_)
-            | segments::Error::Logical(_)
-            | segments::Error::Resident(_)
-            | segments::Error::Boundary(_),
-        )
-        | requests::Error::Lookup(_)
-        | requests::Error::Identity
-        | requests::Error::Dispatch => frame::ErrorCode::Internal,
-    }
-}
 
 const DEFAULT_MAX_CONNECTION_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// One request may retain at most a quarter of the default connection budget.

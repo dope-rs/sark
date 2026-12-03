@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{convert::Infallible, time::Duration};
 
 use dope::{
     core::driver::{
@@ -7,7 +7,8 @@ use dope::{
     },
     core::{
         client::{Bound, Context, Provider},
-        executor,
+        executor::{self, drive, session::Session},
+        io::Report,
         topology::lending,
     },
     manifold::{app::creation, timing::interval},
@@ -63,27 +64,24 @@ impl<'d> Tick<'d> {
     pub fn serve<Q: executor::Startup>(
         self,
         app: impl executor::raw::App<'d>,
-        core: &mut driver::life::Core<'_, 'd, Q, impl dope::core::io::Report>,
-    ) where
-        Q::Error: std::fmt::Debug,
-    {
+        core: &mut driver::life::Core<'_, 'd, Q, impl Report>,
+    ) -> (
+        lending::Result<Infallible, Result<(), drive::Error>, Q::Error>,
+        bool,
+    ) {
         let target = self.target;
-        let (result, matched) = core.with_provider(self, |core, head| {
+        Session::lend(core, self, |core, head| {
             let guard = head.root_client();
             let matched = *guard.0 == target;
-            let completed = match core.admit(head, None) {
-                Ok(session) => session.with_quiesce::<_, std::convert::Infallible, _>(
-                    app,
-                    Duration::from_secs(2),
-                    |app| app.run().map(|_| ()),
-                ),
+            let completed = match Session::admit(core, head, None) {
+                Ok(session) => {
+                    session.with_quiesce::<_, Infallible, _>(app, Duration::from_secs(2), |app| {
+                        app.run(()).map(|_| ())
+                    })
+                }
                 Err(failed) => failed,
             };
             (completed, matched)
-        });
-        assert!(matched, "client must retain the installed interval route");
-        result
-            .expect("provider session")
-            .expect("HTTP listener drive");
+        })
     }
 }

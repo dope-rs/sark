@@ -17,7 +17,7 @@ use sark_http::{
 
 use crate::{
     conn::{
-        CreditMode, event,
+        CreditMode, Kind, event,
         io::{ingress::wait, replies},
         output, push,
     },
@@ -27,28 +27,6 @@ use crate::{
 };
 
 mod failure;
-
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Request,
-    Response,
-    RequestTrailers,
-    ResponseTrailers,
-    PushPromise,
-}
-
-impl Kind {
-    pub(in crate::conn) fn for_phase<C: block::Initial>(phase: block::Kind) -> Self {
-        match (phase, C::REQUEST) {
-            (block::Kind::Initial, true) => Self::Request,
-            (block::Kind::Initial, false) => Self::Response,
-            (block::Kind::Trailers, true) => Self::RequestTrailers,
-            (block::Kind::Trailers, false) => Self::ResponseTrailers,
-            (block::Kind::PushPromise, _) => Self::PushPromise,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -302,6 +280,23 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn prefix_write(expected: usize, error: consume::Error) -> Self {
+        let (more, room) = error.into_parts();
+        Self::PrefixWrite {
+            expected,
+            written: expected - room,
+            additional: more.get(),
+        }
+    }
+
+    pub(crate) fn prefix_len(error: consume::Error) -> Self {
+        let (expected, actual) = error.into_parts();
+        Self::PrefixLength {
+            expected: expected.get(),
+            actual,
+        }
+    }
+
     const fn segment(error: &segments::Error) -> ErrorCode {
         match error {
             segments::Error::SegmentCapacity(_)
@@ -337,45 +332,41 @@ impl Error {
             | Self::StreamCapacity { .. } => true,
             Self::QueueRegular {
                 queued: retained,
-                additional,
+                additional: more,
                 limit,
             }
             | Self::BudgetWire {
                 retained,
-                additional,
+                additional: more,
                 limit,
             }
             | Self::BudgetResident {
                 retained,
-                additional,
+                additional: more,
                 limit,
             }
             | Self::BudgetRegularWire {
                 retained,
-                additional,
+                additional: more,
                 limit,
             }
             | Self::BudgetRegularResident {
                 retained,
-                additional,
+                additional: more,
                 limit,
             } => {
-                *additional <= *limit
-                    && matches!(retained.checked_add(*additional), Some(total) if total > *limit)
+                *more <= *limit
+                    && matches!(retained.checked_add(*more), Some(total) if total > *limit)
             }
             _ => false,
         }
-    }
-
-    pub const fn error_code(&self) -> ErrorCode {
-        self.code::<false>()
     }
 
     const fn input_code<const RESPONSE: bool>(code: ErrorCode) -> ErrorCode {
         if RESPONSE { ErrorCode::Internal } else { code }
     }
 
-    pub(crate) const fn code<const RESPONSE: bool>(&self) -> ErrorCode {
+    pub const fn code<const RESPONSE: bool>(&self) -> ErrorCode {
         match self {
             Self::Push(
                 push::Error::Unpermitted { .. }

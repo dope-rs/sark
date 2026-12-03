@@ -1,3 +1,6 @@
+use dope::core::platform::thread;
+use dope::runtime::process;
+use dope_test::fibers;
 pub mod common;
 
 use std::{
@@ -12,7 +15,7 @@ use common::{
     client::topology,
     peer::Peer as _,
 };
-use dope::core::executor::task::{Context, Task, poll_fn};
+use dope::core::executor::task::{PollFn, Task, context::Context};
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::base::cell::local::Access;
 use sark_ws::{
@@ -73,7 +76,7 @@ fn close_seals_generation() {
                     .expect("retire next generation");
             }
         };
-        dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+        thread::raw::scope(peer, process::STACK, |join| {
             let result = (|| {
                 let opened = Gate::new();
                 let closed = Gate::new();
@@ -108,10 +111,10 @@ fn close_seals_generation() {
                         },
                         |app| {
                             assert!(
-                                dope_test::fibers::TEST
+                                fibers::TEST
                                     .try_wait(app, &opened, 1)
                                     .expect("open driver")
-                                    == dope_test::fibers::Wait::Reached
+                                    == fibers::Wait::Reached
                             );
                             let handle = app.root_client();
                             if !direct {
@@ -119,7 +122,7 @@ fn close_seals_generation() {
                                     handle.close(Close::parse(&[]).expect("empty close"))
                                 ));
                                 let mut send = handle.try_driver().expect("exclusive sender");
-                                app.drive(poll_fn(|cx: &mut Context<'_, '_>| {
+                                app.drive(PollFn::new(|cx: &mut Context<'_, '_>| {
                                     match cx.poll(close.as_mut()) {
                                         Poll::Pending => return Poll::Pending,
                                         Poll::Ready(result) => result.expect("WebSocket operation"),
@@ -138,13 +141,13 @@ fn close_seals_generation() {
                                 .expect("close driver");
                             }
                             assert!(
-                                dope_test::fibers::TEST
+                                fibers::TEST
                                     .try_wait(app, &closed, 1)
                                     .expect("close driver")
-                                    == dope_test::fibers::Wait::Reached
+                                    == fibers::Wait::Reached
                             );
                             if !direct {
-                                dope_test::fibers::TEST
+                                fibers::TEST
                                     .try_run(app, handle.wait_active())
                                     .expect("WebSocket operation")
                                     .as_ref()
@@ -154,14 +157,17 @@ fn close_seals_generation() {
                                     .expect("next generation driver")
                                     .expect("WebSocket operation");
                                 assert!(
-                                    dope_test::fibers::TEST
+                                    fibers::TEST
                                         .try_wait(app, &closed, 2)
                                         .expect("next close driver")
-                                        == dope_test::fibers::Wait::Reached
+                                        == fibers::Wait::Reached
                                 );
                             }
                         },
                         &mut (),
+                        |native| native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
                     )
                     .expect("WebSocket operation");
                 assert_eq!(messages.hits(), 1);
@@ -189,7 +195,7 @@ fn close_rejection_open() {
             .expect("WebSocket operation");
         stream.read_to_end(&mut Vec::new()).expect("retire peer");
     };
-    dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+    thread::raw::scope(peer, process::STACK, |join| {
         let result = (|| {
             let config = client::Config::new("localhost", "/");
             let config = config.expect("WebSocket configuration");
@@ -221,7 +227,7 @@ fn close_rejection_open() {
                     },
                     |app| {
                         let handle = app.root_client();
-                        dope_test::fibers::TEST
+                        fibers::TEST
                             .try_run(app, handle.wait_active())
                             .expect("WebSocket operation")
                             .as_ref()
@@ -229,6 +235,9 @@ fn close_rejection_open() {
                             .expect("WebSocket wait");
                     },
                     &mut (),
+                    |native| native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
                 )
                 .expect("WebSocket operation");
             assert_eq!(closed.hits(), 1);

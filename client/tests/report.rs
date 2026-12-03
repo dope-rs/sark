@@ -1,3 +1,7 @@
+use common::report;
+use dope::core::driver::schedule;
+use dope::core::executor::Build as _;
+use dope_test::reclaim::Events;
 use std::convert::Infallible;
 
 use dope::core::Errno;
@@ -16,7 +20,7 @@ use sark_client::conn::{Error, Kind};
 pub mod common;
 
 #[test]
-fn native_causes_keep_first_failure() {
+fn retains_first_native() {
     for expected in [
         Transmit::Io(SendFailure::Queued(Errno::BAD_DESCRIPTOR)),
         Transmit::Rejected(SendFailure::WriteShutdown(Vacancy::Full.into())),
@@ -56,7 +60,7 @@ fn native_causes_keep_first_failure() {
 }
 
 #[test]
-fn wire_and_native_causes_retain_the_original_borrow() {
+fn retains_wire_borrow() {
     use std::task::Poll;
 
     use dope::{
@@ -67,11 +71,15 @@ fn wire_and_native_causes_retain_the_original_borrow() {
     let text = String::from("original wire failure");
     let expected = Transmit::Rejected(SendFailure::Direct(Vacancy::IdentityExhausted.into()));
     let pool = <Retain as Policy<&str>>::try_pool(Count::new(1)).expect("failure store");
-    dope_test::run(
+    let mut retired = Events::default();
+    ().run(
         settings::Config::for_profile::<Balanced>(),
+        (),
+        (),
+        &mut retired,
         |(), _, core| {
-            let (_, lifecycle, control) = core.split();
-            let driver = lifecycle.context();
+            let (_, life, control) = core.split();
+            let driver = life.context();
             let layout = layout::Layout::single(
                 layout::Entries::new(2),
                 layout::Limit::new(
@@ -82,12 +90,12 @@ fn wire_and_native_causes_retain_the_original_borrow() {
             )
             .expect("reply layout");
             // SAFETY: every armed state and published cause ends before the enclosing pool.
-            for wire_first in [false, true] {
+            for is_wire in [false, true] {
                 let arena = reply::Storage::<(), usage::Usage>::try_new(
                     layout, driver.region_token().proof(),
                 )
                     .expect("reply storage")
-                    .try_arena::<common::report::Error, ()>()
+                    .try_arena::<report::Error, ()>()
                     .expect("reply arena");
                 let lane = arena.try_lane(reply::LaneIndex::ZERO).expect("reply lane");
                 let first = lane.register(driver.region_token(), [recv::Accepted::Unit], ())
@@ -106,7 +114,7 @@ fn wire_and_native_causes_retain_the_original_borrow() {
                 );
                 let wire = Failure::Wire(text.as_str());
                 let send = Failure::Transmit(expected);
-                for cause in if wire_first { [wire, send] } else { [send, wire] } {
+                for cause in if is_wire { [wire, send] } else { [send, wire] } {
                     <Retain as Policy<&str>>::failed(&state, driver.region_token(), cause);
                 }
                 let retained = match unsafe {
@@ -119,7 +127,7 @@ fn wire_and_native_causes_retain_the_original_borrow() {
                     let progress = {
                         let turn = control.begin();
                         let work = turn.turn().app();
-                        let _share = work.share::<{ dope::core::driver::schedule::LIMIT }>();
+                        let _share = work.share::<{ schedule::LIMIT }>();
                         <Retain as Policy<&str>>::retire(
                             &state,
                             driver.region_token(),
@@ -138,16 +146,16 @@ fn wire_and_native_causes_retain_the_original_borrow() {
                         ));
                     }
                 }
-                for registration in [first, second] {
+                for entry in [first, second] {
                     assert!(matches!(
-                        registration.poll_unit(driver.region_token(), None),
-                        Poll::Ready(Err(common::report::Error::Connection(Kind::Wire)))
+                        entry.poll_unit(driver.region_token(), None),
+                        Poll::Ready(Err(report::Error::Connection(Kind::Wire)))
                     ));
                     assert!(matches!(
-                        registration.poll_unit(driver.region_token(), None),
+                        entry.poll_unit(driver.region_token(), None),
                         Poll::Ready(Ok(()))
                     ));
-                    registration.retire();
+                    entry.retire();
                 }
                 assert!(retained.kind() == Kind::Wire);
                 let Error::Transmit { error, receive, wire: Some(detail) } = retained else {
@@ -171,6 +179,12 @@ fn wire_and_native_causes_retain_the_original_borrow() {
                 <Retain as Policy<&str>>::clear(&state, driver.region_token());
             }
         },
+        |native| native.expect("native life"),
+    );
+    assert!(
+        retired.0.is_empty(),
+        "unexpected retired operations: {:?}",
+        retired.0
     );
 }
 

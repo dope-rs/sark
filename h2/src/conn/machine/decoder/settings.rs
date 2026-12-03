@@ -29,9 +29,9 @@ where
     }
     .wire_bytes();
     let append = conn.egress.outbound.try_append([&ack])?;
-    let mut next = conn.state.settings.peer;
+    let mut next = conn.state.peer;
     let mut minimum: Option<u32> = None;
-    let before = conn.state.settings.peer.initial_window_size as i64;
+    let before = conn.state.peer.initial_window_size as i64;
     let mut adjust = false;
     let mut cursor = conn.ingress.input.bytes.cursor();
     let read = |cursor: &mut queue::Cursor<'_, C>, offset| -> Result<_, conn::Error> {
@@ -85,7 +85,7 @@ where
             offset += 6;
         }
     }
-    conn.state.settings.peer = next;
+    conn.state.peer = next;
     idle.apply(minimum, next.header_table_size);
     let total = frame::HEADER_LEN + header.length.into_usize();
     conn.ingress

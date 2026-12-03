@@ -31,9 +31,9 @@ fn preserves_full_registry() {
     assert!(
         rejected
             .as_ref()
-            .is_err_and(|error| ErrorCode::from(error) == ErrorCode::RefusedStream)
+            .is_err_and(|error| error.code() == ErrorCode::RefusedStream)
     );
-    assert!(conn.status().has_stream(first.id()));
+    assert!(conn.status().streams().get(first.id()).is_some());
     assert!(
         conn.streams().try_cancel(first, ErrorCode::Cancel).is_ok(),
         "release the original stream"

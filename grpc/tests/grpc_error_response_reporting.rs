@@ -3,10 +3,11 @@ pub mod common;
 use std::cell::Cell;
 
 use common::grpc::{
-    settings::{Diagnostic, Error as ServeError, Settings},
+    settings::{Diagnostic, Settings},
     wire::Peer,
 };
 use dope_test::harness::server::Pair;
+use o3::alloc;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::server::{Bank, config::Limits};
 use sark_h2::{conn, frame::numbers::ErrorCode, hpack::encode::fields, server::app};
@@ -23,10 +24,11 @@ fn reports_write_failure() {
                 reports: &reports,
                 observed: &observed,
             };
-            let bank = Bank::try_new(settings.connections.count(), settings.limits)
-                .map_err(ServeError::Bank)?;
+            let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
             let retired = settings
-                .try_report(&bank, context, listener, report)
+                .try_serve(&bank, context, listener, report, |native| {
+                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
+                })
                 .expect("server");
             assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
             assert_eq!(reports.get(), 2);
@@ -41,7 +43,7 @@ fn reports_write_failure() {
                     }
                 )))
             ));
-            Ok::<_, ServeError>(())
+            Ok::<_, alloc::Error>(())
         },
         |address| {
             assert_eq!(

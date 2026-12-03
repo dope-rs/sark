@@ -4,7 +4,8 @@ use dope::core::Errno;
 use dope::core::client;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::executor::task::{
-    Fiber, PollCall,
+    Fiber,
+    context::PollCall,
     wait::{self, Waiter},
 };
 use dope::manifold::app::receive;

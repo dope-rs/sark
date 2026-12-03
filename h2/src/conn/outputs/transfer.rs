@@ -1,28 +1,51 @@
+use std::{convert::Infallible, mem::MaybeUninit, ptr};
+
 use dope::{
-    core::io::transfer,
-    manifold::network::connection::egress::{NonEmpty, pair, reserve::demand},
+    core::{
+        driver::{self, route::Identity},
+        io::transfer,
+    },
+    manifold::network::{
+        connection::egress::{NonEmpty, exec, pair, reserve::demand},
+        listener::conn,
+        wire,
+    },
+    net::link::egress::{Geometry, Resident, data, load},
 };
 use o3::{
-    buffer::{bytes::window::reserve, pool, segments, write, write::consume},
-    mem::Return,
+    buffer::{
+        bytes::window::reserve,
+        hold, pool,
+        resident::bound::Bound,
+        segments,
+        write::{self, Sink, consume},
+    },
+    mem::{self, Return},
 };
-use sark_core::manifold::client::io;
+use sark_core::{
+    life::{exchange, owners},
+    manifold::client::io,
+};
+use sark_http::owner::{self, cause};
 
 use crate::{
     conn::{
+        machine::ops::state,
         outputs,
         outputs::{limits, payloads},
     },
     flow,
     frame::{controls, numbers},
+    server::{
+        runtime::output::{End, Failure, Progress, State},
+        task::Transport,
+    },
     stream,
 };
 
 pub(crate) struct Transfer<'a, 'd> {
     outbound: &'a mut outputs::Outbound<'d>,
 }
-
-pub(crate) mod raw;
 
 pub(crate) struct Pooled<'a, 'd> {
     selected: Selected<'a, 'd>,
@@ -35,7 +58,7 @@ pub(crate) enum Offer<'a, 'd> {
         owner: Prefix<'a, 'd>,
     },
     Body {
-        value: NonEmpty<pair::Source<segments::raw::Data<'d, (), core::convert::Infallible>>>,
+        value: NonEmpty<pair::Source<segments::raw::Data<'d, (), Infallible>>>,
         owner: Body<'a, 'd>,
     },
 }
@@ -79,7 +102,7 @@ impl<'a, 'd> Pooled<'a, 'd> {
             );
         }
         let sources = selected.slices();
-        let cause = match write::Sink::write_slices(&mut prefix, sources) {
+        let cause = match Sink::write_slices(&mut prefix, sources) {
             Ok(()) => return Ok(Self { selected, prefix }),
             Err(error) => error,
         };
@@ -185,7 +208,7 @@ impl<'a, 'd> Body<'a, 'd> {
     fn bind(
         self,
         prefix: pool::Cursor,
-        body: segments::raw::Data<'d, (), core::convert::Infallible>,
+        body: segments::raw::Data<'d, (), Infallible>,
     ) -> Result<Offer<'a, 'd>, io::Failure> {
         match pair::Source::try_new(prefix, body) {
             Ok(value) => Ok(Offer::Body { value, owner: self }),
@@ -197,7 +220,7 @@ impl<'a, 'd> Body<'a, 'd> {
         }
     }
 
-    fn restore(self, body: segments::raw::Data<'d, (), core::convert::Infallible>) {
+    fn restore(self, body: segments::raw::Data<'d, (), Infallible>) {
         let payload = match self.kind {
             payloads::Kind::Data(data) => payloads::Shared::Data { data, body },
             payloads::Kind::Wire { stream, mark } => payloads::Shared::Wire { stream, mark, body },
@@ -216,7 +239,7 @@ impl<'a, 'd> Body<'a, 'd> {
 }
 
 impl<'d> Return for Body<'_, 'd> {
-    type Item = NonEmpty<pair::Source<segments::raw::Data<'d, (), core::convert::Infallible>>>;
+    type Item = NonEmpty<pair::Source<segments::raw::Data<'d, (), Infallible>>>;
 
     fn return_item(self, value: Self::Item) {
         self.restore(value.into_inner().into_parts().1);
@@ -234,55 +257,6 @@ impl<'a, 'd> Selected<'a, 'd> {
             None => (&[][..], &[][..]),
         };
         [first, second, header, inline]
-    }
-
-    fn commit_to<W: write::Sink>(
-        self,
-        target: &mut W,
-    ) -> Result<(payloads::Write<'d>, Tail<'a>), W::Error> {
-        let sources = self.slices();
-        let prefix = sources.iter().map(|source| source.len()).sum();
-        target.write_slices(sources)?;
-        Ok(self.finish(prefix))
-    }
-
-    fn finish(self, prefix: usize) -> (payloads::Write<'d>, Tail<'a>) {
-        let Self {
-            bytes,
-            head,
-            barrier,
-            bound,
-        } = self;
-        *head = head.after(bytes.len());
-        let (payload, retained) = bound.remove();
-        let write = match payload {
-            None => payloads::Write::Buffered {
-                written: prefix,
-                accepted: None,
-            },
-            Some(payloads::Shared::Prefix(data)) => payloads::Write::Buffered {
-                written: prefix,
-                accepted: Some(data.credit),
-            },
-            Some(payloads::Shared::Data { data, body }) => payloads::Write::Split {
-                prefix_len: prefix,
-                credit: data.credit,
-                body,
-            },
-            Some(payloads::Shared::Wire { stream, body, .. }) => payloads::Write::Owned {
-                stream,
-                prefix_len: prefix,
-                body,
-            },
-        };
-        (
-            write,
-            Tail {
-                bytes: bytes.commit(),
-                retained,
-                barrier,
-            },
-        )
     }
 }
 
@@ -375,19 +349,41 @@ impl<'a, 'd> Transfer<'a, 'd> {
         )
     }
 
-    pub(crate) fn take_write(
+    pub(crate) fn take_write<R: crate::Role>(
         &mut self,
+        state: &mut state::State<R>,
         write: &mut [u8],
-    ) -> Result<payloads::Write<'d>, io::Error> {
+    ) -> Result<io::Output<segments::raw::Data<'d, (), Infallible>>, io::Error> {
         let transfer = Transfer::new(&mut *self.outbound);
         let capacity = transfer::Len::prefix(write.len(), transfer::Len::MAX);
         let capacity = demand::Prefix::<{ payloads::MAX_PREFIX }>::FULL.min(capacity);
-        let (selected, _) = transfer.select(capacity);
-        let mut target = write::raw::Slice::new(write);
-        let (write, _) = selected
-            .commit_to(&mut target)
+        let (selected, prefix) = transfer.select(capacity);
+        let prefix = prefix.len().into_raw();
+        let sources = selected.slices();
+        Sink::write_slices(&mut write::raw::Slice::new(write), sources)
             .map_err(io::Error::Capacity)?;
-        Ok(write)
+        let Selected {
+            bytes, head, bound, ..
+        } = selected;
+        *head = head.after(bytes.len());
+        let (payload, _) = bound.remove();
+        bytes.commit();
+        let body = match payload {
+            None => return Ok(io::Output::Buffered(prefix)),
+            Some(payloads::Shared::Prefix(data)) => {
+                state.accept_write(data.credit);
+                return Ok(io::Output::Buffered(prefix));
+            }
+            Some(payloads::Shared::Data { data, body }) => {
+                state.accept_write(data.credit);
+                body
+            }
+            Some(payloads::Shared::Wire { body, .. }) => body,
+        };
+        Ok(io::Output::Split {
+            prefix_len: prefix,
+            body,
+        })
     }
 }
 
@@ -415,3 +411,339 @@ const _: () = {
             )>()
     );
 };
+
+pub(crate) fn finish<'d, ID: Identity, W, C, B, G, M>(
+    state: &mut C,
+    conn: &mut conn::Ctx<'_, '_, 'd, ID, W, B, M::Tag, exec::Guaranteed<G>>,
+    driver: &mut driver::Local<'d>,
+    error: Option<numbers::ErrorCode>,
+    mode: &mut M,
+) -> Result<Progress, (Failure, Progress)>
+where
+    W: wire::Spec + 'd,
+    C: State<'d>,
+    B: data::raw::Payload<'d>,
+    segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<B>,
+    G: Bound,
+    M: Transport<'d, ID>,
+{
+    use dope::manifold::network::listener::conn::write::{self, body, error::Admission, output};
+
+    let end = match error {
+        Some(error) => {
+            state.protocol().control().goaway(error);
+            End::Close
+        }
+        None => state.settle(),
+    };
+    let owner = conn.id();
+    let mut progress = Progress::Blocked;
+    'flush: loop {
+        if !state.protocol().transfer().has_write() {
+            if matches!(end, End::Close) {
+                conn.close_after();
+            }
+            return Ok(progress);
+        }
+        let failure = 'admit: {
+            let mut storage = MaybeUninit::uninit();
+            let mut native = match conn.try_output(driver, &mut storage) {
+                Ok(native) => native,
+                Err(Admission::Deferred(_) | Admission::Closed) => {
+                    return Ok(progress);
+                }
+                Err(Admission::Rejected(cause)) => {
+                    break 'admit Failure::Capacity(cause);
+                }
+            };
+            let failure = 'prepare: {
+                let protocol = state.protocol();
+                let (selected, prefix) = protocol
+                    .egress
+                    .outbound
+                    .transfer()
+                    .select(demand::Prefix::<{ write::HEADER_CAPACITY }>::FULL);
+                let Selected {
+                    bytes,
+                    head,
+                    barrier,
+                    bound,
+                } = selected;
+                let payloads::Front {
+                    slot,
+                    bytes: retained,
+                    resident,
+                } = bound;
+                let cause = match slot {
+                    None => {
+                        let Some(total) = prefix.len().nonzero() else {
+                            write::Output::finish(native, write::End::Open);
+                            return Ok(progress);
+                        };
+                        let drained = bytes.total() + *retained == total.widen().get();
+                        let (first, second) = bytes.as_slices();
+                        if let Err(cause) =
+                            native
+                                .get_mut()
+                                .header()
+                                .write_slices([first, second, &[], &[]])
+                        {
+                            break 'prepare Failure::Prefix(cause);
+                        }
+                        *head = head.after(bytes.len());
+                        let mut tail = Tail {
+                            bytes: bytes.commit(),
+                            retained,
+                            barrier,
+                        };
+                        let end = match (&end, drained) {
+                            (End::Close, true) => write::End::Close,
+                            (End::Close, false) | (End::Keep, _) => write::End::Open,
+                        };
+                        protocol.state.flush_resets(&mut tail);
+                        write::Output::finish(native, end);
+                        progress = Progress::Committed;
+                        continue 'flush;
+                    }
+                    Some(front) => match front.get() {
+                        payloads::Shared::Prefix(data) => {
+                            let total = prefix.len().into_raw();
+                            let drained = bytes.total() + *retained == total;
+                            let (first, second) = bytes.as_slices();
+                            if let Err(cause) = native.get_mut().header().write_slices([
+                                first,
+                                second,
+                                data.header.as_slice(),
+                                data.inline.as_slice(),
+                            ]) {
+                                break 'prepare Failure::Prefix(cause);
+                            }
+                            *head = head.after(bytes.len());
+                            let mut front = front.unlink();
+                            let value =
+                                ptr::from_mut(front.get_mut()).cast::<payloads::DataSlot<'d>>();
+                            // SAFETY: the unlinked Prefix slot owns this initialized credit until forget.
+                            let credit = unsafe { ptr::addr_of!((*value).data.credit).read() };
+                            front.forget();
+                            payloads::Taken {
+                                bytes: &mut *retained,
+                                resident: &mut *resident,
+                                charge: total - bytes.len(),
+                                retained: 0,
+                            }
+                            .commit();
+                            let mut tail = Tail {
+                                bytes: bytes.commit(),
+                                retained,
+                                barrier,
+                            };
+                            let end = match (&end, drained) {
+                                (End::Close, true) => write::End::Close,
+                                (End::Close, false) | (End::Keep, _) => write::End::Open,
+                            };
+                            protocol.state.accept_write(credit);
+                            protocol.state.flush_resets(&mut tail);
+                            write::Output::finish(native, end);
+                            progress = Progress::Committed;
+                            continue 'flush;
+                        }
+                        payloads::Shared::Data { data, body } => {
+                            let wire = match transfer::NonZero::try_from(body.len()) {
+                                Ok(wire) => wire,
+                                Err(cause) => {
+                                    break 'prepare Failure::Input(io::Error::Body(
+                                        load::Error::Transfer(cause),
+                                    ));
+                                }
+                            };
+                            let held = match Resident::try_from(data::raw::Payload::resident_bytes(
+                                body,
+                            )) {
+                                Ok(resident) => resident,
+                                Err(cause) => {
+                                    break 'prepare Failure::Input(io::Error::Body(
+                                        load::Error::Resident(cause),
+                                    ));
+                                }
+                            };
+                            let geometry = Geometry::new(wire, held);
+                            let total = match wire.checked_add(prefix.len()) {
+                                Ok(total) => total,
+                                Err(cause) => {
+                                    break 'prepare Failure::Input(io::Error::Overflow(cause));
+                                }
+                            };
+                            let drained = bytes.total() + *retained == total.widen().get();
+                            let (first, second) = bytes.as_slices();
+                            if let Err(cause) = native.get_mut().header().write_slices([
+                                first,
+                                second,
+                                data.header.as_slice(),
+                                data.inline.as_slice(),
+                            ]) {
+                                break 'prepare Failure::Prefix(cause);
+                            }
+                            *head = head.after(bytes.len());
+                            let mut front = front.unlink();
+                            let value =
+                                ptr::from_mut(front.get_mut()).cast::<payloads::DataSlot<'d>>();
+                            let (credit, body) = unsafe {
+                                (
+                                    ptr::addr_of!((*value).data.credit).read(),
+                                    ptr::addr_of!((*value).body).read(),
+                                )
+                            };
+                            front.forget();
+                            payloads::Taken {
+                                bytes: &mut *retained,
+                                resident: &mut *resident,
+                                charge: total.widen().get() - bytes.len(),
+                                retained: geometry.resident().into_raw(),
+                            }
+                            .commit();
+                            let mut tail = Tail {
+                                bytes: bytes.commit(),
+                                retained,
+                                barrier,
+                            };
+                            let end = match (&end, drained) {
+                                (End::Close, true) => write::End::Close,
+                                (End::Close, false) | (End::Keep, _) => write::End::Open,
+                            };
+                            let stream = credit.stream();
+                            protocol.state.accept_write(credit);
+                            protocol.state.flush_resets(&mut tail);
+                            let charge = if M::ENABLED {
+                                body.charge()
+                            } else {
+                                hold::Charge::default()
+                            };
+                            let tag = M::owned(stream);
+                            // SAFETY: geometry and total describe this body and its initialized prefix.
+                            let result = unsafe {
+                                output::raw::publish_admitted(
+                                    native, body, geometry, total, tag, end,
+                                )
+                            };
+                            progress = Progress::Committed;
+                            match result {
+                                Ok(()) => {
+                                    if M::ENABLED {
+                                        owners::Projection::new(mode).apply(owner::Effect::new(
+                                            exchange::Id::new(owner, stream),
+                                            charge,
+                                            owner::Change::Handoff,
+                                        ));
+                                    }
+                                    continue 'flush;
+                                }
+                                Err(cause) => {
+                                    if M::ENABLED {
+                                        owners::Projection::new(mode).apply(owner::Effect::new(
+                                            exchange::Id::new(owner, stream),
+                                            charge,
+                                            owner::Change::StagingReleased(cause::Staging::Closed),
+                                        ));
+                                    }
+                                    cause
+                                }
+                            }
+                        }
+                        payloads::Shared::Wire { body, .. } => {
+                            let wire = match transfer::NonZero::try_from(body.len()) {
+                                Ok(wire) => wire,
+                                Err(cause) => {
+                                    break 'prepare Failure::Input(io::Error::Body(
+                                        load::Error::Transfer(cause),
+                                    ));
+                                }
+                            };
+                            let held = match Resident::try_from(data::raw::Payload::resident_bytes(
+                                body,
+                            )) {
+                                Ok(resident) => resident,
+                                Err(cause) => {
+                                    break 'prepare Failure::Input(io::Error::Body(
+                                        load::Error::Resident(cause),
+                                    ));
+                                }
+                            };
+                            let geometry = Geometry::new(wire, held);
+                            let total = match wire.checked_add(prefix.len()) {
+                                Ok(total) => total,
+                                Err(cause) => {
+                                    break 'prepare Failure::Input(io::Error::Overflow(cause));
+                                }
+                            };
+                            let drained = bytes.total() + *retained == total.widen().get();
+                            let (first, second) = bytes.as_slices();
+                            if let Err(cause) =
+                                native
+                                    .get_mut()
+                                    .header()
+                                    .write_slices([first, second, &[], &[]])
+                            {
+                                break 'prepare Failure::Prefix(cause);
+                            }
+                            *head = head.after(bytes.len());
+                            let mut front = front.unlink();
+                            let value =
+                                ptr::from_mut(front.get_mut()).cast::<payloads::WireSlot<'d>>();
+                            let (stream, body) = unsafe {
+                                (
+                                    ptr::addr_of!((*value).stream).read(),
+                                    ptr::addr_of!((*value).body).read(),
+                                )
+                            };
+                            front.forget();
+                            payloads::Taken {
+                                bytes: &mut *retained,
+                                resident: &mut *resident,
+                                charge: total.widen().get() - bytes.len(),
+                                retained: 0,
+                            }
+                            .commit();
+                            let mut tail = Tail {
+                                bytes: bytes.commit(),
+                                retained,
+                                barrier,
+                            };
+                            let end = match (&end, drained) {
+                                (End::Close, true) => write::End::Close,
+                                (End::Close, false) | (End::Keep, _) => write::End::Open,
+                            };
+                            protocol.state.flush_resets(&mut tail);
+                            let result = unsafe {
+                                output::raw::publish_admitted(
+                                    native,
+                                    body,
+                                    geometry,
+                                    total,
+                                    M::owned(stream),
+                                    end,
+                                )
+                            };
+                            progress = Progress::Committed;
+                            match result {
+                                Ok(()) => continue 'flush,
+                                Err(cause) => cause,
+                            }
+                        }
+                    },
+                };
+                match cause {
+                    body::Failure::Mismatch(cause) => {
+                        conn.close_after();
+                        return Err((Failure::Mismatch(cause), progress));
+                    }
+                    cause => conn.reject_write(cause),
+                }
+                return Ok(progress);
+            };
+            drop(native);
+            failure
+        };
+        conn.close_after();
+        return Err((failure, progress));
+    }
+}

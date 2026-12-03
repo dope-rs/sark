@@ -2,7 +2,7 @@ use std::num::NonZero;
 
 use common::{
     capacity::POST,
-    recipe::{config, listener},
+    recipe::{CONFIG, LISTENER},
 };
 use dope::{
     core::driver::{route::KeyTag, settings, settings::claim::Needs},
@@ -19,7 +19,7 @@ pub mod common;
 #[test]
 fn receive_layout() {
     let receive = settings::Receive::fixed::<2, { 64 << 10 }>();
-    let machine = server::Plan::new(config(), receive)
+    let machine = server::Plan::new(CONFIG, receive)
         .expect("server limits admit the receive layout")
         .build()
         .expect("receive layout builds an H2 machine");
@@ -46,7 +46,7 @@ fn preserves_protocol() {
         recv_window_target: 8192,
         ..Config::default()
     };
-    let plan = server::Plan::new(config(), settings::Receive::fixed::<2, 4096>())
+    let plan = server::Plan::new(CONFIG, settings::Receive::fixed::<2, 4096>())
         .expect("server plan")
         .with_config(protocol);
     let machine = plan.build().expect("server headroom");
@@ -74,7 +74,7 @@ fn receives_after_partial() {
 
     const RECEIVE: usize = 64 << 10;
     let machine = server::Plan::new(
-        config(),
+        CONFIG,
         settings::Receive::fixed::<2, { RECEIVE as u32 }>(),
     )
     .expect("server plan")
@@ -90,7 +90,7 @@ fn receives_after_partial() {
         .expect("request");
     server
         .ingress()
-        .ingest(client.output().first())
+        .ingest(client.output().0)
         .expect("request ingress");
     while server.ingress().poll_event().is_some() {}
     let mut wire = Vec::new();
@@ -139,7 +139,7 @@ fn extends_segments() {
     let machine = server::Plan::new(
         server::Config {
             max_connection_body_chunks: RETAINED,
-            ..config()
+            ..CONFIG
         },
         settings::Receive::fixed::<2, { 64 << 10 }>(),
     )
@@ -160,7 +160,7 @@ fn rejects_chunk_overflow() {
     let result = server::Plan::new(
         server::Config {
             max_connection_body_chunks: usize::MAX,
-            ..config()
+            ..CONFIG
         },
         settings::Receive::fixed::<2, { 64 << 10 }>(),
     )
@@ -179,7 +179,7 @@ fn rejects_chunk_overflow() {
 #[test]
 fn listener_receive_layout() {
     let receive = settings::Receive::fixed::<8, 4096>();
-    let plan = runtime::Plan::<KeyTag<7>>::new(listener(), receive, config())
+    let plan = runtime::Plan::<KeyTag<7>>::new(LISTENER, receive, CONFIG)
         .expect("listener and H2 limits form a valid runtime plan")
         .with_streams(NonZero::<usize>::MIN.saturating_add(511));
     let reqs = Needs::from_tree(&plan).expect("runtime plan declares finite resources");
@@ -196,7 +196,7 @@ fn rejects_zero_outbound() {
     assert!(
         (server::Config {
             max_outbound_bytes: 0,
-            ..config()
+            ..CONFIG
         }
         .validate())
             == (Err(server::ConfigError::ZeroOutbound))

@@ -1,9 +1,7 @@
 use std::{iter::FusedIterator, ops::ControlFlow};
 
 use o3::buffer::{
-    resident,
-    segments,
-    storage,
+    resident, segments, storage,
     write::{self, Sink as _},
 };
 
@@ -23,7 +21,10 @@ pub trait Destination<'place, 'd, S, Ranges: Copy + 'd = ()> {
         place: Self::Place,
         body: storage::NonEmpty<storage::Shared>,
     ) -> Self::Stored;
-    fn retained<const INPUT: bool>(place: Self::Place, body: segments::raw::Data<'d, (), Ranges>) -> Self::Stored;
+    fn retained<const INPUT: bool>(
+        place: Self::Place,
+        body: segments::raw::Data<'d, (), Ranges>,
+    ) -> Self::Stored;
     fn fixed<const DEFERRED: bool>(
         place: Self::Place,
         body: storage::NonEmpty<&'d [u8]>,
@@ -37,9 +38,6 @@ pub trait Body<'d, Ranges: Copy + 'd = ()>: Sized + Sealed {
 
     #[doc(hidden)]
     const INLINE: bool = false;
-
-    #[doc(hidden)]
-    const BORROWS_OWNER: bool = false;
 
     fn len(&self) -> usize;
 
@@ -471,7 +469,6 @@ impl<'input, 'd, Inline: Copy, Ranges: Copy + 'd> Body<'d, Ranges>
     type Prepared = Self;
 
     const INLINE: bool = true;
-    const BORROWS_OWNER: bool = true;
 
     fn len(&self) -> usize {
         self.as_ref().map_or(0, |body| body.len().get())
@@ -537,12 +534,13 @@ impl<'input, 'd, Ranges: Copy + 'd> Body<'d, Ranges>
     }
 }
 
-impl<'input, 'd, Ranges: Copy + 'd> Body<'d, Ranges> for &'input mut storage::Shared<resident::State<'d>> {
+impl<'input, 'd, Ranges: Copy + 'd> Body<'d, Ranges>
+    for &'input mut storage::Shared<resident::State<'d>>
+{
     type Bound = resident::bound::Unbounded;
     type Prepared = Option<storage::NonEmpty<Self>>;
 
     const INLINE: bool = true;
-    const BORROWS_OWNER: bool = true;
 
     fn len(&self) -> usize {
         storage::Shared::<resident::State<'_>>::as_ref(&**self).len()
@@ -563,7 +561,9 @@ impl<'input, 'd, Ranges: Copy + 'd> Body<'d, Ranges> for &'input mut storage::Sh
         match body {
             Some(source) => D::retained::<true>(
                 place,
-                segments::raw::Data::from(storage::NonEmpty::<storage::Shared<resident::State<'d>>>::from(source)),
+                segments::raw::Data::from(
+                    storage::NonEmpty::<storage::Shared<resident::State<'d>>>::from(source),
+                ),
             ),
             None => D::empty(place),
         }
@@ -571,7 +571,10 @@ impl<'input, 'd, Ranges: Copy + 'd> Body<'d, Ranges> for &'input mut storage::Sh
 }
 
 impl<'input, 'd, Ranges: Copy + 'd> Body<'d, Ranges>
-    for o3::buffer::raw::Input<&'input mut storage::Shared<resident::State<'d>>, core::ops::Range<usize>>
+    for o3::buffer::raw::Input<
+        &'input mut storage::Shared<resident::State<'d>>,
+        core::ops::Range<usize>,
+    >
 {
     type Bound = resident::bound::Unbounded;
     type Prepared = Option<storage::NonEmpty<storage::Shared<resident::State<'d>>>>;

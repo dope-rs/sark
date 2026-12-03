@@ -418,7 +418,6 @@ impl Handler {
             Mode::Task => {
                 let http = &paths.http;
                 let dispatch = quote::quote!(#http::payload::response::dispatch);
-                let normalization = quote::quote!(#ns_core::manifold::task::request);
                 let static_lifetime = syn::Lifetime::new("'static", proc_macro2::Span::call_site());
                 let owned = life.response(&static_lifetime, None, &state_lives);
                 let driver = state_lives
@@ -427,15 +426,8 @@ impl Handler {
                     .unwrap_or(&out_d);
                 let drive = life.response(&out_d, Some(driver), &state_lives);
                 let inline_param = generics.ident("__SarkInline");
-                let mode_param = generics.ident("__SarkNormalize");
-                let helper = syn::Ident::new(
-                    &names::encoded("__sark_body", &callable)
-                        .to_string()
-                        .to_lowercase(),
-                    callable.span(),
-                );
-                let [raw, admitted, state_arg, timer_arg, value] =
-                    generics.locals(["__input", "__request", "__state", "__timer", "__value"]);
+                let [admitted, state_arg, timer_arg] =
+                    generics.locals(["__request", "__state", "__timer"]);
                 let patterns = fun
                     .sig
                     .inputs
@@ -448,94 +440,24 @@ impl Handler {
                         )),
                     })
                     .collect::<syn::Result<Vec<_>>>()?;
+                let captures: Option<Vec<_>> = patterns
+                    .iter()
+                    .map(|pattern| match &**pattern {
+                        syn::Pat::Ident(pattern)
+                            if pattern.by_ref.is_none() && pattern.subpat.is_none() =>
+                        {
+                            Some(&pattern.ident)
+                        }
+                        _ => None,
+                    })
+                    .collect();
                 let body = fun.block.stmts.clone();
                 let state_value = state_at.map(|_| quote::quote!(#state_arg,));
-                let state_parameter = state_at.map(|_| quote::quote!(#state_arg: &'req #state,));
                 let has_timer = matches!(input.timer, Timer::Present);
                 let timer_value = has_timer.then(|| quote::quote!(#timer_arg,));
-                let timer_parameter = has_timer.then(|| {
-                    quote::quote!(
-                        #timer_arg: #ns_fiber::driver::schedule::clock::timer::Timer<'d>,
-                    )
-                });
                 let request_value = request.then(|| quote::quote!(#admitted,));
-                let call_input = request.then(|| {
-                    quote::quote!(
-                        #inline_param: Copy + 'd, #ranges_param: Copy + 'd,
-                    )
-                });
-                let call_args = params
-                    .iter()
-                    .map(|parameter| match parameter {
-                        syn::GenericParam::Type(parameter) => {
-                            let name = &parameter.ident;
-                            quote::quote!(#name)
-                        }
-                        syn::GenericParam::Const(parameter) => {
-                            let name = &parameter.ident;
-                            quote::quote!({ #name })
-                        }
-                        syn::GenericParam::Lifetime(parameter) => quote::quote!(#parameter),
-                    })
-                    .collect::<Vec<_>>();
-                let normal = quote::quote!(
-                    #mode_param as #normalization::Normalize<'d, #req, #inline_param, #ranges_param>
-                );
-                let normalize = normalize(
-                    paths,
-                    &generics,
-                    req,
-                    &quote::quote!(#inline_param),
-                    &quote::quote!(#ranges_param),
-                    &syn::parse_quote!('d),
-                    &quote::quote!(#mode_param),
-                    &quote::quote!(#output),
-                    &raw,
-                    &admitted,
-                );
-                let reject = if implicit {
-                    quote::quote!(::core::convert::Infallible)
-                } else {
-                    quote::quote!(#ns_core::route::Reject)
-                };
-                let source_mode = quote::quote!(
-                    <#req as #ns_core::route::Own<'d, #inline_param, #ranges_param>>::Input
-                );
-                let conditional = fun
-                    .attrs
-                    .iter()
-                    .filter(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let helper_definition = quote::quote! {
-                    #(#conditional)*
-                    fn #helper<'req, #(#task_lts,)* 'd, #(#params,)*
-                        #inline_param: Copy + 'd, #ranges_param: Copy + 'd, #mode_param>(
-                        #raw: <#normal>::Input, #state_parameter #timer_parameter
-                    ) -> impl #ns_fiber::dope::core::executor::task::Fiber<
-                        'd, Output = <#normal>::Output<#output>,
-                    > + 'req
-                    where
-                        'd: 'req,
-                        #(#bounds,)*
-                        #mode_param: #normalization::Normalize<
-                            'd, #req, #inline_param, #ranges_param,
-                        > + 'req,
-                        <#normal>::Input: 'req,
-                        <#normal>::Fields: 'req,
-                        <#normal>::Body: 'req,
-                    {
-                        #ns_fiber::dope_gen::fiber!('d, crate = #ns_fiber => async move {
-                            #normalize
-                            let #value: #output = async {
-                                let (#(#patterns,)*) =
-                                    (#request_value #state_value #timer_value);
-                                #(#body)*
-                            }.await;
-                            <#normal>::success::<#output>(#value)
-                        })
-                    }
-                };
+                let call_input = request
+                    .then(|| quote::quote!(#inline_param: Copy + 'd, #ranges_param: Copy + 'd,));
                 fun.sig.generics = syn::parse_quote!(
                     <'req, #(#task_lts,)* 'd, #(#params,)* #call_input>
                 );
@@ -550,44 +472,39 @@ impl Handler {
                     syn::parse_quote!(&'req #state),
                     syn::parse_quote!(#ns_fiber::driver::schedule::clock::timer::Timer<'d>),
                 );
-                for (index, argument) in fun.sig.inputs.iter_mut().enumerate() {
-                    let FnArg::Typed(argument) = argument else {
-                        continue;
-                    };
-                    let binding = if index == 0 && request {
-                        &admitted
-                    } else if state_at == Some(index) {
-                        &state_arg
-                    } else {
-                        &timer_arg
-                    };
-                    argument.pat = Box::new(syn::parse_quote!(#binding));
+                if captures.is_none() {
+                    for (index, argument) in fun.sig.inputs.iter_mut().enumerate() {
+                        let FnArg::Typed(argument) = argument else {
+                            continue;
+                        };
+                        let binding = if index == 0 && request {
+                            &admitted
+                        } else if state_at == Some(index) {
+                            &state_arg
+                        } else {
+                            &timer_arg
+                        };
+                        argument.pat = Box::new(syn::parse_quote!(#binding));
+                    }
                 }
-                let public_input = if request {
-                    quote::quote!(#admitted)
-                } else {
-                    quote::quote!(())
-                };
-                let public_inline = if request {
-                    quote::quote!(#inline_param)
-                } else {
-                    quote::quote!(())
-                };
-                let public_ranges = if request {
-                    quote::quote!(#ranges_param)
-                } else {
-                    quote::quote!(())
+                let bindings = match captures {
+                    Some(captures) => quote::quote!(let _ = (#(&#captures,)*);),
+                    None => quote::quote!(
+                        let (#(#patterns,)*) = (#request_value #state_value #timer_value);
+                    ),
                 };
                 fun.sig.asyncness = None;
                 fun.sig.output = syn::parse_quote!(-> impl
                     #ns_fiber::dope::core::executor::task::Fiber<'d, Output = #output> + 'req
                 );
                 fun.block = Box::new(syn::parse_quote!({
-                    self::#helper::<#(#call_args,)* #public_inline, #public_ranges, #normalization::Ready>(
-                        #public_input, #state_value #timer_value
-                    )
+                    #ns_fiber::dope_gen::fiber!('d, crate = #ns_fiber => async move {
+                        #bindings
+                        #(#body)*
+                    })
                 }));
-                definition = quote::quote!(#fun #helper_definition);
+                let call = function(&fun);
+                definition = quote::quote!(#fun);
                 quote::quote! {
                     impl #impl_lts #ns_core::manifold::Route<#state> for #name
                     where #(#bounds,)*
@@ -610,22 +527,6 @@ impl Handler {
                             Bound = <Self as #ns_core::manifold::Route<#state>>::Bound<'d>>,
                     {
                         type Output = #output;
-                        type Reject = #reject;
-
-                        fn invoke_task<'req>(
-                            (#raw, #state_arg, #timer_arg): (
-                                #source_mode, &'req #state,
-                                #ns_fiber::driver::schedule::clock::timer::Timer<'d>,
-                            ),
-                        ) -> impl #ns_fiber::dope::core::executor::task::Fiber<
-                            'd, Output = ::core::result::Result<Self::Output, Self::Reject>,
-                        > + 'req
-                        where 'd: 'req
-                        {
-                            self::#helper::<#(#call_args,)* #inline_param, #ranges_param, #source_mode>(
-                                #raw, #state_value #timer_value
-                            )
-                        }
 
                         fn invoke_ready<'req>(
                             (#admitted, #state_arg, #timer_arg): (
@@ -635,9 +536,7 @@ impl Handler {
                         ) -> impl #ns_fiber::dope::core::executor::task::Fiber<'d, Output = Self::Output> + 'req
                         where 'd: 'req
                         {
-                            self::#helper::<#(#call_args,)* #inline_param, #ranges_param, #normalization::Ready>(
-                                #admitted, #state_value #timer_value
-                            )
+                            #call(#request_value #state_value #timer_value)
                         }
                     }
                 }
@@ -723,50 +622,5 @@ fn function(fun: &syn::ItemFn) -> TokenStream {
         quote::quote!(self::#name)
     } else {
         quote::quote!(self::#name::<#(#arguments),*>)
-    }
-}
-
-pub(crate) fn normalize(
-    paths: &Paths,
-    generics: &crate::types::Generics,
-    req: &impl quote::ToTokens,
-    inline: &TokenStream,
-    ranges: &TokenStream,
-    driver: &syn::Lifetime,
-    mode: &TokenStream,
-    output: &TokenStream,
-    raw: &syn::Ident,
-    admitted: &syn::Ident,
-) -> TokenStream {
-    let core = &paths.core;
-    let http = &paths.http;
-    let built = generics.lifetime("__sark_built");
-    let [body_slot, body_owner, fields, id, result, error] = generics.locals([
-        "__body_slot",
-        "__body_owner",
-        "__fields",
-        "__id",
-        "__result",
-        "__error",
-    ]);
-    let normal = quote::quote!(#mode as #core::manifold::task::request::Normalize<
-        #driver, #req, #inline, #ranges
-    >);
-    quote::quote! {
-        let #admitted = #built: {
-            let mut #body_slot = ::core::mem::MaybeUninit::<<#normal>::Body>::uninit();
-            let (mut #body_owner, #fields, #id) = match <#normal>::start(
-                #raw, #http::o3::mem::slot::raw::Vacant::new(&mut #body_slot),
-            ) {
-                Ok(::core::ops::ControlFlow::Break(#admitted)) => break #built #admitted,
-                Ok(::core::ops::ControlFlow::Continue(#result)) => #result,
-                Err(#error) => return <#normal>::failure::<#output>(#error),
-            };
-            let #result = <#normal>::wait(#body_owner.get_mut()).await;
-            match <#normal>::finish(#body_owner, #fields, #result, #id) {
-                Ok(#admitted) => #admitted,
-                Err(#error) => return <#normal>::failure::<#output>(#error),
-            }
-        };
     }
 }

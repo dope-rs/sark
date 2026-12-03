@@ -6,7 +6,10 @@ use dope::core::driver::route::{KeyTag, table};
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::{settings, storage};
 use dope::core::executor;
-use dope::core::executor::{Build as _, session};
+use dope::core::executor::{
+    Build as _,
+    session::{self, Session},
+};
 use dope::core::io;
 use dope::core::topology::lending;
 use dope::manifold::app::env;
@@ -218,7 +221,7 @@ impl Plan {
                             &mut core.driver(),
                         )
                         .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
-                    core.with_quiesce(pool, GUARD, |app| {
+                    Session::run_for(core, pool, GUARD, |app| {
                         let handle = app.root_client();
                         run(Scope { app, handle })
                     })

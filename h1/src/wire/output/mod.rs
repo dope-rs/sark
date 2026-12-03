@@ -2,7 +2,7 @@ pub use sark_core::life::response::{Capture, Record};
 use sark_http::payload::compress::{Compression, Gzip};
 
 pub mod sink;
-pub use sink::{Error, Headers, Mode, gzip, head, identity};
+pub use sink::{Error, Headers, Mode, gzip, head};
 
 pub struct Select<const GZIP: bool>;
 
