@@ -3,7 +3,7 @@ use std::time;
 use crate::{Error, Failure, capacity, reply};
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::ready::wake::queue;
-use dope::core::executor::task::{Context, Fiber, poll_fn, time::sleep};
+use dope::core::executor::task::{Fiber, PollFn, context::Context, time::sleep};
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::terminal;
 use dope_fiber::reply::recv::attach;
@@ -58,7 +58,7 @@ where
 
         let net = &self.port.protocol.transport;
         let mut entry = queue::Registration::new();
-        poll_fn(move |cx: &mut Context<'_, 'd>| {
+        PollFn::new(move |cx: &mut Context<'_, 'd>| {
             if net.pool.responses.is_exhausted() {
                 entry.clear();
                 net.waiters.begin_drain();

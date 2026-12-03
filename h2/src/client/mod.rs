@@ -1,11 +1,8 @@
-mod plan;
-
 use dope::manifold::network::connection::egress::{NonEmpty, pair};
 use o3::{
     buffer::{pool, segments},
     mem::{self, Return},
 };
-pub use plan::Plan;
 use sark_core::manifold::client::io;
 
 use crate::{

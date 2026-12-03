@@ -1,6 +1,8 @@
+use std::{num::NonZero, ops::ControlFlow};
+
 use sark_core::manifold::stream::Boundary;
 
-use crate::{frame::numbers, stream};
+use crate::{conn::DataBlock, frame::numbers, stream};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct Increase {
@@ -175,18 +177,18 @@ impl<'a> Pair<'a> {
         self,
         stream: stream::Key,
         frame: numbers::Limit,
-        len: core::num::NonZero<usize>,
-        room: core::num::NonZero<usize>,
-        max: core::num::NonZero<usize>,
-    ) -> core::ops::ControlFlow<crate::conn::DataBlock, Debit<'a, core::num::NonZero<usize>>> {
-        let Some(conn) = core::num::NonZero::new(self.conn.available()) else {
-            return core::ops::ControlFlow::Break(crate::conn::DataBlock::ConnectionFlow);
+        len: NonZero<usize>,
+        room: NonZero<usize>,
+        max: NonZero<usize>,
+    ) -> ControlFlow<DataBlock, Debit<'a, NonZero<usize>>> {
+        let Some(conn) = NonZero::new(self.conn.available()) else {
+            return ControlFlow::Break(DataBlock::ConnectionFlow);
         };
-        let Some(window) = core::num::NonZero::new(self.stream.available()) else {
-            return core::ops::ControlFlow::Break(crate::conn::DataBlock::StreamFlow);
+        let Some(window) = NonZero::new(self.stream.available()) else {
+            return ControlFlow::Break(DataBlock::StreamFlow);
         };
-        let length = frame.take_positive(len.min(room).min(max).min(conn).min(window));
-        core::ops::ControlFlow::Continue(Debit {
+        let length = frame.take_nonzero(len.min(room).min(max).min(conn).min(window));
+        ControlFlow::Continue(Debit {
             pair: self,
             stream,
             length,
@@ -226,10 +228,6 @@ impl Reserved {
         self.stream
     }
 
-    pub(crate) const fn amount(&self) -> usize {
-        self.amount as usize
-    }
-
     pub(crate) fn accept(self, conn: &mut Window, stream: Option<&mut Window>) {
         Self::accept_one(conn, self.amount);
         if let Some(stream) = stream {
@@ -265,7 +263,6 @@ const _: () = {
 };
 
 impl<'a> Endpoint<'a> {
-    #[inline]
     pub(crate) fn receive_data(
         window: &'a mut u32,
         amount: numbers::Length,
@@ -280,7 +277,6 @@ impl<'a> Endpoint<'a> {
         )
     }
 
-    #[inline]
     pub(crate) fn new(
         window: &'a mut u32,
         base: u32,

@@ -2,14 +2,17 @@
 use std::{mem, pin};
 
 use app::step;
-use dope::{core::driver, manifold::network::datagram::send};
+use dope::{
+    core::{driver, driver::route},
+    manifold::network::datagram::send,
+};
 use dope_quic::{
     conn::id,
     runtime::{
         mux,
         mux::{auth, handler},
     },
-    stream,
+    stream::{self, release},
     wire::stream::Id,
 };
 use driver::schedule::{app, ready};
@@ -17,11 +20,11 @@ use mux::{app::Driver, router::Set};
 use o3::mem::quota;
 use ready::task::owner;
 use sark_core::{life, life::endpoint};
-use task::ingress::{item::Item, turn};
+use task::ingress::{head::Application, item::Item};
 
 use crate::manifold::{
     server,
-    server::{deadline, deadline::state::State, failure, rotation, task},
+    server::{Session, deadline, deadline::state::State, failure, rotation, task},
 };
 
 #[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
@@ -52,11 +55,11 @@ impl Default for Tasks {
 
 impl<'d, R, O, L, E, const ID: u8, B> Driver<'d, server::Handler<'d, R, O, L, E>, ID, B> for Tasks
 where
-    R: server::Application<'d, ID>,
+    R: Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-        + endpoint::Mode<id::Domain<id::Driver<'d>, ID>, send::Owner<'d, driver::route::KeyTag<ID>>>
+        + endpoint::Mode<id::Domain<id::Driver<'d>, ID>, send::Owner<'d, route::KeyTag<ID>>>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: dope_quic::stream::release::Mode,
+    O::Retention: release::Mode,
     L: rotation::Policy<'d>,
     E: deadline::Policy<'d>,
     E::State: State<'d>,
@@ -66,7 +69,7 @@ where
             ID,
             B,
             id::Driver<'d>,
-            Connection = server::Session<'d, R, ID, L, E::State, O::Retention>,
+            Connection = Session<'d, R, ID, L, E::State, O::Retention>,
         >,
 {
     fn has_work(&self, task: pin::Pin<&server::Handler<'d, R, O, L, E>>) -> bool {
@@ -76,7 +79,7 @@ where
     fn drive<'scope, 'turn, A>(
         &mut self,
         mut task: pin::Pin<&'scope mut server::Handler<'d, R, O, L, E>>,
-        conns: Set<'scope, 'd, A, server::Session<'d, R, ID, L, E::State, O::Retention>, ID, B>,
+        conns: Set<'scope, 'd, A, Session<'d, R, ID, L, E::State, O::Retention>, ID, B>,
         parent: ready::Target<'d>,
         work: app::Work<'turn, 'd>,
         driver: &mut driver::Local<'d>,
@@ -101,19 +104,16 @@ where
                 };
                 let Some(local) = conns.next(|handle, state, mut conn| {
                     let this = task.as_mut().project();
-                    turn::drive(
-                        Item::new(
-                            state,
-                            this.router,
-                            this.observer,
-                            &mut conn,
-                            handle,
-                            driver.driver_ref().clock().now(),
-                        ),
-                        this.lifetime,
-                        parent,
-                    );
-                    conn.sync_deadline(state.deadline());
+                    Item::new(
+                        state,
+                        this.router,
+                        this.observer,
+                        &mut conn,
+                        handle,
+                        driver.driver_ref().clock().now(),
+                    )
+                    .drive(this.lifetime, parent);
+                    conn.set_deadline(state.deadline());
                     let local = state.has_work();
                     conn.set_ready(local);
                     local

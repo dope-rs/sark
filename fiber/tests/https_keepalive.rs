@@ -1,3 +1,9 @@
+use common::server;
+use common::server::MAX_CONNECTIONS;
+use dope_tls::tls::endpoint;
+use sark_fiber::server::Serve as _;
+use std::cell::Cell;
+use std::convert::Infallible;
 pub mod common;
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -18,7 +24,7 @@ fn check_plain(bind: SocketAddr) -> Result<(), sockets::Error> {
 fn check_tls(bind: SocketAddr) -> Result<(), sockets::Error> {
     let mut client = sockets::Tls::connect(
         bind,
-        support::tls().client().expect("TLS client config"),
+        support::KEYS.try_client([]).expect("TLS client config"),
         Ipv4Addr::LOCALHOST.into(),
     )?;
     let body = b"discard only decrypted bytes";
@@ -58,13 +64,36 @@ fn check_tls(bind: SocketAddr) -> Result<(), sockets::Error> {
 
 #[test]
 fn https_streams_large_body() {
-    let (pair, plan) = Plan::isolated();
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        move |ready, listener| support::serve::<true>(plan.with_bound(listener), ready),
+        move |ready, listener| {
+            let failures = Cell::new(Vec::new());
+            let state = server::State(&failures);
+            let wire = endpoint::Config::from(
+                support::KEYS
+                    .try_server([], None)
+                    .expect("TLS server config"),
+            );
+
+            support::Routes::serve_with(
+                plan.with_bound(listener),
+                wire,
+                ready,
+                state,
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut (),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            let failures = failures.into_inner();
+            assert!(failures.is_empty(), "TLS failures: {failures:?}");
+            Ok::<(), Infallible>(())
+        },
         |bind| {
             let mut client = sockets::Tls::connect(
                 bind,
-                support::tls().client().expect("TLS client config"),
+                support::KEYS.try_client([]).expect("TLS client config"),
                 Ipv4Addr::LOCALHOST.into(),
             )?;
             client.request("/big", bind)?;
@@ -83,30 +112,113 @@ fn https_streams_large_body() {
 
 #[test]
 fn modes_reuse_connections() {
-    let (pair, plan) = Plan::isolated();
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run_unbound(
-        move |ready| support::serve::<false>(plan, ready),
+        move |ready| {
+            let failures = Cell::new(Vec::new());
+            let state = server::State(&failures);
+
+            support::Routes::serve(
+                plan,
+                ready,
+                state,
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut (),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            let failures = failures.into_inner();
+            assert!(failures.is_empty(), "TLS failures: {failures:?}");
+            Ok::<(), Infallible>(())
+        },
         check_plain,
     )
     .expect("configured HTTP server")
     .expect("plain keepalive");
 
-    let (pair, plan) = Plan::isolated();
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        move |ready, listener| support::serve::<false>(plan.with_bound(listener), ready),
+        move |ready, listener| {
+            let failures = Cell::new(Vec::new());
+            let state = server::State(&failures);
+
+            support::Routes::serve(
+                plan.with_bound(listener),
+                ready,
+                state,
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut (),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            let failures = failures.into_inner();
+            assert!(failures.is_empty(), "TLS failures: {failures:?}");
+            Ok::<(), Infallible>(())
+        },
         check_plain,
     )
     .expect("bound HTTP server")
     .expect("plain keepalive");
 
-    let (pair, plan) = Plan::isolated();
-    pair.run_unbound(move |ready| support::serve::<true>(plan, ready), check_tls)
-        .expect("configured TLS server")
-        .expect("TLS keepalive");
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
+    pair.run_unbound(
+        move |ready| {
+            let failures = Cell::new(Vec::new());
+            let state = server::State(&failures);
+            let wire = endpoint::Config::from(
+                support::KEYS
+                    .try_server([], None)
+                    .expect("TLS server config"),
+            );
 
-    let (pair, plan) = Plan::isolated();
+            support::Routes::serve_with(
+                plan,
+                wire,
+                ready,
+                state,
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut (),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            let failures = failures.into_inner();
+            assert!(failures.is_empty(), "TLS failures: {failures:?}");
+            Ok::<(), Infallible>(())
+        },
+        check_tls,
+    )
+    .expect("configured TLS server")
+    .expect("TLS keepalive");
+
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        move |ready, listener| support::serve::<true>(plan.with_bound(listener), ready),
+        move |ready, listener| {
+            let failures = Cell::new(Vec::new());
+            let state = server::State(&failures);
+            let wire = endpoint::Config::from(
+                support::KEYS
+                    .try_server([], None)
+                    .expect("TLS server config"),
+            );
+
+            support::Routes::serve_with(
+                plan.with_bound(listener),
+                wire,
+                ready,
+                state,
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut (),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            let failures = failures.into_inner();
+            assert!(failures.is_empty(), "TLS failures: {failures:?}");
+            Ok::<(), Infallible>(())
+        },
         check_tls,
     )
     .expect("bound TLS server")

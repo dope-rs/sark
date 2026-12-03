@@ -6,12 +6,11 @@ use std::{
 use ::dope::core::platform::affinity;
 use dope::runtime::process::failure::{create, execute};
 
-use crate::input;
 pub(super) use crate::worker::write;
 
 pub(super) enum Error<C, W> {
     Config(C),
-    Input(input::Error),
+    Input(clap::Error),
     Output(io::Error),
     Affinity(affinity::Error),
     Create(create::Error),

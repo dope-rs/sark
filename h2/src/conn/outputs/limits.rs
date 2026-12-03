@@ -1,6 +1,6 @@
 use std::{marker, num};
 
-use o3::buffer::bytes::window::reserve;
+use o3::buffer::{bytes::window::reserve, storage::inline};
 
 use crate::{
     Endpoint,
@@ -25,7 +25,7 @@ pub(crate) struct Wire(num::NonZero<usize>);
 #[derive(Clone, Copy)]
 pub(crate) struct Initial<R: crate::Role> {
     capacity: Capacity,
-    settings: config::Wire,
+    settings: inline::Bytes<42>,
     target: flow::Target,
     marker: marker::PhantomData<fn() -> R>,
 }
@@ -102,7 +102,7 @@ impl Wire {
 impl<R: crate::Role> Initial<R> {
     pub(crate) fn new(
         capacity: Capacity,
-        settings: config::Wire,
+        settings: inline::Bytes<42>,
         target: flow::Target,
     ) -> Result<Self, config::Error> {
         let required = Self::required(settings, target);
@@ -120,11 +120,11 @@ impl<R: crate::Role> Initial<R> {
         })
     }
 
-    pub(super) fn into_parts(self) -> (Capacity, config::Wire, flow::Target) {
+    pub(super) fn into_parts(self) -> (Capacity, inline::Bytes<42>, flow::Target) {
         (self.capacity, self.settings, self.target)
     }
 
-    fn required(settings: config::Wire, target: flow::Target) -> usize {
+    fn required(settings: inline::Bytes<42>, target: flow::Target) -> usize {
         frame::HEADER_LEN
             + settings.len()
             + match crate::Endpoint::of::<R>() {

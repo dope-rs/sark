@@ -43,8 +43,8 @@ fn retires_before_pressure() {
             result
         };
         assert!(result.is_err_and(|error| error.is_pressure()));
-        assert!(server.ingress().is_blocked());
-        assert!(!server.status().has_stream(id));
+        assert!(server.is_blocked());
+        assert!(!server.status().streams().get(id).is_some());
         assert!(
             matches!(server.ingress().poll_event(), Some(Event::StreamReset {
             stream_id: stream, error: ErrorCode::ProtocolError, ..
@@ -68,9 +68,14 @@ fn retires_output_once() {
             .respond(id, RESPONSE_OK, Boundary::More)
             .expect("response");
         server.transfer().drain(usize::MAX);
-        let credit = server.status().send_window();
+        let credit = server.status().flow().send_window();
         let body = Shared::try_copy(&RETAINED_BODY).expect("body owner");
-        let key = server.status().stream_key(id).expect("active stream");
+        let key = server
+            .status()
+            .streams()
+            .get(id)
+            .map(|(key, _)| key)
+            .expect("active stream");
         let sent = {
             let mut retained = body.try_clone().expect("retained body");
             Writer::try_parts(&mut server, key, &[], &mut retained, 0, Boundary::More)
@@ -94,7 +99,7 @@ fn retires_output_once() {
             })
             .expect("retained output retirement");
         assert_eq!(retired.charge.logical_bytes, RETAINED_BODY.len());
-        assert!(server.status().send_window() == credit);
+        assert!(server.status().flow().send_window() == credit);
         assert!(server.ingress().poll_event().is_none());
     }
 }

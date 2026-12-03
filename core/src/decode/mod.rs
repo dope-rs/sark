@@ -61,12 +61,6 @@ pub trait Decode<'d> {
     /// Response backing bound; executable adapters require it to outlive their driver.
     type Egress: bound::Bound;
 
-    /// Routes an admitted request while retaining every decoded field.
-    fn try_full(
-        &self,
-        head: RetainedHead<packed::Decoded, Selected<rules::RetainRaw>>,
-    ) -> Result<Self::Head, HeadError<Self::Cause>>;
-
     fn try_head(
         &self,
         head: RetainedHead<<Self::Plan as section::Policy>::Block, Selected<Self::Plan>>,

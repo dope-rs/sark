@@ -11,7 +11,7 @@ pub(in crate::server) enum Kind {
 }
 
 impl Kind {
-    pub(in crate::server::runtime) const fn next(self) -> Self {
+    pub(in crate::server) const fn next(self) -> Self {
         match self {
             Self::Protocol => Self::Semantic,
             Self::Semantic => Self::Output,
@@ -36,13 +36,13 @@ impl Schedule {
 
     pub(in crate::server) fn blocked<'a>(
         &self,
-        readiness: &'a set::State<Call, usize, 3>,
+        readyset: &'a set::State<Call, usize, 3>,
     ) -> Option<set::Entry<&'a set::State<Call, usize, 3>, Call, usize, 3>> {
-        let plane = readiness.get::<2>();
+        let plane = readyset.get::<2>();
         if self.retries == 0 || plane.is_empty() {
             return None;
         }
-        let tail = readiness.capacity() - self.waiting;
+        let tail = readyset.capacity() - self.waiting;
         if let Some(entry) = plane.find(index::Ordinal::new(self.waiting))
             && entry.index().raw() - self.waiting < self.retries.min(tail)
         {
@@ -59,13 +59,13 @@ impl Schedule {
 
     pub(in crate::server) fn output<'a>(
         &mut self,
-        readiness: &'a set::State<Call, usize, 3>,
+        readyset: &'a set::State<Call, usize, 3>,
     ) -> Option<set::Entry<&'a set::State<Call, usize, 3>, Call, usize, 3>> {
-        let blocked = self.blocked(readiness);
+        let blocked = self.blocked(readyset);
         let ready = if self.retry_next && blocked.is_some() {
             None
         } else {
-            set::Entry::take_front(readiness, set::Id::at::<1>())
+            set::Entry::take_front(readyset, set::Id::at::<1>())
         };
         match ready {
             Some(entry) => {
@@ -79,16 +79,12 @@ impl Schedule {
                 let rows = if index >= self.waiting {
                     index - self.waiting + 1
                 } else {
-                    readiness.capacity() - self.waiting + index + 1
+                    readyset.capacity() - self.waiting + index + 1
                 };
                 self.retries -= rows;
                 entry.clear(set::Id::at::<2>());
                 let next = index + 1;
-                self.waiting = if next == readiness.capacity() {
-                    0
-                } else {
-                    next
-                };
+                self.waiting = if next == readyset.capacity() { 0 } else { next };
                 Some(entry)
             }
         }

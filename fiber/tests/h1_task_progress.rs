@@ -1,32 +1,30 @@
+use dope::core::executor::{Build as _, session::Session};
+use sark_fiber::server::Serve as _;
+use std::convert::Infallible;
 pub mod common;
 
 use std::{
     io::{Read, Write},
     net::{Shutdown, TcpStream},
-    thread,
+    str, thread,
     time::{Duration, Instant},
 };
 
 use common::{
-    retained,
+    h1::retained,
     route::{
         chunked::{apps::ChunkedDispatch, peer::Peer},
         glue::{hello::HelloDispatch, timer::Chain},
     },
-    server::{self, MAX_CONNECTIONS, Plan, peer::Receive as _, try_serve},
+    server::{self, MAX_CONNECTIONS, Plan, peer::Receive as _},
 };
 use dope::core;
 use dope::core::BranchError;
-use dope::core::driver::route::{FrameworkTag, Tag, kind};
+use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::errors::Claim;
-use dope::core::driver::storage::With;
-use dope::core::executor::session;
-use dope::core::topology;
-use dope::manifold::network::wire;
-use dope_test::{
-    harness::{peer::Error as PeerError, server::Pair},
-    reclaim,
-};
+use dope::manifold::network::{listener::Watch, wire};
+use dope_test::harness::{peer, server::Pair};
+use sark_core::life::mode::Disabled;
 use sark_fiber::{
     Throughput,
     driver::{self, settings::Config},
@@ -35,132 +33,181 @@ use sark_h1::server::{date, run::prepare::Error};
 
 #[test]
 fn waits_after_eof() {
-    retained::run::<Chain, _>(Plan::isolated(), MAX_CONNECTIONS, |bind| {
-        let mut stream = TcpStream::connect(bind).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("bound response wait");
-        let start = Instant::now();
-        stream
-            .write_all(b"GET /chain HTTP/1.1\r\nHost: x\r\n\r\n")
-            .expect("write complete request");
-        stream
-            .shutdown(Shutdown::Write)
-            .expect("finish request input");
-        let mut response = String::new();
-        stream
-            .read_to_string(&mut response)
-            .expect("read response through close");
-        let elapsed = start.elapsed();
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
+    pair.run(
+        |context, listener| {
+            let failures = &Default::default();
+            Chain::serve(
+                plan.with_bound(listener),
+                context,
+                retained::State(failures),
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut (),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            let failures = failures.take();
+            assert!(failures.is_empty(), "retention: {failures:?}");
+            Ok::<(), Infallible>(())
+        },
+        |bind| {
+            let mut stream = TcpStream::connect(bind).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("bound response wait");
+            let start = Instant::now();
+            stream
+                .write_all(b"GET /chain HTTP/1.1\r\nHost: x\r\n\r\n")
+                .expect("write complete request");
+            stream
+                .shutdown(Shutdown::Write)
+                .expect("finish request input");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .expect("read response through close");
+            let elapsed = start.elapsed();
 
-        assert!(elapsed >= Duration::from_millis(90), "elapsed: {elapsed:?}",);
-        assert!(response.contains("200 OK"), "response: {response}");
-        assert!(response.ends_with("two slept"), "response: {response}");
-    });
+            assert!(elapsed >= Duration::from_millis(90), "elapsed: {elapsed:?}",);
+            assert!(response.contains("200 OK"), "response: {response}");
+            assert!(response.ends_with("two slept"), "response: {response}");
+        },
+    )
+    .expect("retained server");
 }
 
 const HEAD_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[test]
-fn input_deadline_spans_body() {
+fn body_deadline() {
     let pair = Pair::bind().expect("body deadline listener");
     let plan = Plan::new(pair.addr(), HEAD_TIMEOUT).build();
-    retained::run::<ChunkedDispatch, _>((pair, plan), MAX_CONNECTIONS, |address| {
-        for (head, dribble) in [
-            (
-                &b"POST /expect HTTP/1.1\r\nHost: local\r\nContent-Length: 4096\r\n\r\n"[..],
-                &b""[..],
-            ),
-            (
-                &b"POST /expect HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
-                &b"1\r\nx\r\n"[..],
-            ),
-            (
-                &b"POST /discard HTTP/1.1\r\nHost: local\r\nContent-Length: 4096\r\n\r\n"[..],
-                &b"x"[..],
-            ),
-        ] {
-            let socket = Peer::try_connect(address).expect("body peer").socket;
-            socket
-                .read_wait(Some(Duration::from_millis(50)))
-                .expect("dribble interval");
-            socket.write_all(head).expect("admit body");
-            let started = Instant::now();
-            loop {
-                assert!(
-                    started.elapsed() < Duration::from_secs(3),
-                    "input window renewed"
-                );
-                match socket.read(&mut [0; 512]) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(PeerError::Syscall(error)) if error.is_reset() => break,
-                    Err(PeerError::TimedOut) => {
-                        if !dribble.is_empty() {
-                            match socket.write_all(dribble) {
-                                Ok(()) => {}
-                                Err(PeerError::Syscall(error))
-                                    if error.is_pipe() || error.is_reset() =>
-                                {
-                                    break;
+    pair.run(
+        |context, listener| {
+            let failures = &Default::default();
+            ChunkedDispatch::serve(
+                plan.with_bound(listener),
+                context,
+                retained::State(failures),
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut (),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            let failures = failures.take();
+            assert!(failures.is_empty(), "retention: {failures:?}");
+            Ok::<(), Infallible>(())
+        },
+        |address| {
+            for (head, dribble) in [
+                (
+                    &b"POST /expect HTTP/1.1\r\nHost: local\r\nContent-Length: 4096\r\n\r\n"[..],
+                    &b""[..],
+                ),
+                (
+                    &b"POST /expect HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        [..],
+                    &b"1\r\nx\r\n"[..],
+                ),
+                (
+                    &b"POST /discard HTTP/1.1\r\nHost: local\r\nContent-Length: 4096\r\n\r\n"[..],
+                    &b"x"[..],
+                ),
+            ] {
+                let socket = Peer::try_connect(address).expect("body peer").socket;
+                socket
+                    .read_wait(Some(Duration::from_millis(50)))
+                    .expect("dribble interval");
+                socket.write_all(head).expect("admit body");
+                let started = Instant::now();
+                loop {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(3),
+                        "input window renewed"
+                    );
+                    match socket.read(&mut [0; 512]) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(peer::Error::Syscall(error)) if error.is_reset() => break,
+                        Err(peer::Error::TimedOut) => {
+                            if !dribble.is_empty() {
+                                match socket.write_all(dribble) {
+                                    Ok(()) => {}
+                                    Err(peer::Error::Syscall(error))
+                                        if error.is_pipe() || error.is_reset() =>
+                                    {
+                                        break;
+                                    }
+                                    Err(error) => panic!("body dribble: {error:?}"),
                                 }
-                                Err(error) => panic!("body dribble: {error:?}"),
                             }
                         }
+                        Err(error) => panic!("body deadline: {error:?}"),
                     }
-                    Err(error) => panic!("body deadline: {error:?}"),
                 }
+                assert!(
+                    started.elapsed() >= HEAD_TIMEOUT / 2,
+                    "body rejected before its deadline"
+                );
             }
-            assert!(
-                started.elapsed() >= HEAD_TIMEOUT / 2,
-                "body rejected before its deadline"
-            );
-        }
 
-        for (head, response, early) in [
-            (
-                &b"POST /expect HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\na"[..],
-                &b"ab"[..],
-                false,
-            ),
-            (
-                &b"POST /discard HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\na"[..],
-                &b"2"[..],
-                true,
-            ),
-        ] {
-            let mut peer = Peer::try_connect(address).expect("completed body peer");
-            peer.socket.write_all(head).expect("partial body");
-            if !early {
-                thread::sleep(Duration::from_millis(100));
-                peer.socket.write_all(b"b").expect("complete body");
+            for (head, response, early) in [
+                (
+                    &b"POST /expect HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\na"[..],
+                    &b"ab"[..],
+                    false,
+                ),
+                (
+                    &b"POST /discard HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\na"[..],
+                    &b"2"[..],
+                    true,
+                ),
+            ] {
+                let mut peer = Peer::try_connect(address).expect("completed body peer");
+                peer.socket.write_all(head).expect("partial body");
+                if !early {
+                    thread::sleep(Duration::from_millis(100));
+                    peer.socket.write_all(b"b").expect("complete body");
+                }
+                assert_eq!(
+                    peer.try_response().expect("body response"),
+                    (200, response.to_vec()),
+                );
+                if early {
+                    peer.socket
+                        .write_all(b"b")
+                        .expect("complete native discard");
+                }
+                thread::sleep(HEAD_TIMEOUT + Duration::from_millis(100));
+                assert_eq!(
+                    peer.try_exchange(b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\n")
+                        .expect("completed input cleared the lease"),
+                    (200, b"pong".to_vec()),
+                );
             }
-            assert_eq!(
-                peer.try_response().expect("body response"),
-                (200, response.to_vec()),
-            );
-            if early {
-                peer.socket
-                    .write_all(b"b")
-                    .expect("complete native discard");
-            }
-            thread::sleep(HEAD_TIMEOUT + Duration::from_millis(100));
-            assert_eq!(
-                peer.try_exchange(b"GET /ping HTTP/1.1\r\nHost: local\r\n\r\n")
-                    .expect("completed input cleared the lease"),
-                (200, b"pong".to_vec()),
-            );
-        }
-    });
+        },
+    )
+    .expect("retained server");
 }
 
 #[test]
-fn head_deadline_distinguishes_stalled_and_complete_requests() {
+fn head_deadline() {
     let harness = Pair::bind().expect("reserve test address");
     let plan = Plan::new(harness.addr(), HEAD_TIMEOUT).build();
     harness
         .run(
-            |context, listener| try_serve::<HelloDispatch, _>(plan, context, listener, (), MAX_CONNECTIONS),
+            |context, listener| {
+                HelloDispatch::serve(
+                    plan.with_bound(listener), context, (),
+                    sark_fiber::Config::new(MAX_CONNECTIONS), &mut (),
+                )
+                    .as_ref()
+                    .map_err(|error| error.cause())
+                    .expect("server execution");
+                Ok::<(), Infallible>(())
+            },
             |bind| {
                 let mut stalled = TcpStream::connect(bind).expect("stalled peer");
                 stalled.set_read_timeout(Some(Duration::from_secs(5))).expect("read deadline");
@@ -184,7 +231,7 @@ fn head_deadline_distinguishes_stalled_and_complete_requests() {
                         peer.write_all(part).expect("request head");
                     }
                     let (reply, _) = peer.try_to_close().expect("completed head response");
-                    let text = std::str::from_utf8(&reply).expect("UTF-8 response");
+                    let text = str::from_utf8(&reply).expect("UTF-8 response");
                     let (head, body) = text.split_once("\r\n\r\n").expect("response boundary");
                     assert!(head.starts_with("HTTP/1.1 200 ") && !text.contains("408"), "{text:?}");
                     assert_eq!(body, "hello");
@@ -209,51 +256,47 @@ fn timer_floor_covers_all() {
                 let plan = server.with_bound(listener);
                 let clock = date::Clock::new()
                     .map_err(|error| core::BranchError::First(Error::Date(error)))?;
-                let storage = With::new((), clock);
-                let prepared = topology::Plan::new(storage, plan)
-                    .with_install(baseline)
+                let layout = Needs::from_tree(&plan)
+                    .and_then(|needs| needs.apply_to(baseline))
                     .map_err(core::BranchError::Second)?;
-                assert!(prepared.layout().schedule().timers().count().get() > MAX_CONNECTIONS,);
-                {
-                    let mut reports = reclaim::Reports::new(
-                        prepared.layout(),
-                        [<FrameworkTag<kind::Any> as Tag>::ROUTE],
-                    );
-                    let mut finish = session::Completion::new();
-                    prepared.enter_with(
-                        context,
-                        |scope| {
-                            scope.lend(|plan, stage| {
-                                let app = HelloDispatch::new(
-                                    &(),
-                                    sark_fiber::Config::new(MAX_CONNECTIONS),
-                                );
-                                plan.install(stage, wire::Identity, app, |root, _wait, stage| {
-                                    let result = stage
-                                        .run_quiesce(&mut finish, root, Duration::from_secs(2))
-                                        .map_err(topology::Failure::Run)?;
-                                    result.map_err(|error| {
-                                        topology::Failure::Run(session::Error::Drive(error))
-                                    })
-                                })
-                                .map_err(topology::Failure::Install)?
-                            })
-                        },
-                        &mut reports,
-                        |result| {
-                            let result = result.map_err(topology::RunError::from);
-                            result
-                                .as_ref()
-                                .map_err(|error| error.cause())
-                                .expect("topology")
-                                .as_ref()
-                                .map_err(|error| error.cause())
-                                .expect("worker");
-                        },
-                    );
-                    server::reclaimed(&reports);
-                    Ok::<_, BranchError<Error, Claim>>(())
-                }
+                assert!(layout.schedule().timers().count().get() > MAX_CONNECTIONS);
+                context.run(
+                    layout,
+                    (),
+                    (),
+                    &mut (),
+                    |(), _, core| {
+                        let (prepared, deadline) = plan
+                            .prepare_in(wire::Identity, &clock, &mut core.driver())
+                            .expect("listener preparation");
+                        let app = HelloDispatch::try_new(
+                            &(),
+                            sark_fiber::Config::new(MAX_CONNECTIONS),
+                            Disabled,
+                            prepared.binding(core.driver().driver_ref()),
+                            deadline,
+                            &clock,
+                        )
+                        .expect("H1 application");
+                        let mut watch = Watch::new();
+                        let (watched, wait) = watch.split();
+                        let root = prepared
+                            .build(app, watched, &mut core.driver())
+                            .expect("listener build");
+                        let result = Session::run_for(core, root, Duration::from_secs(2), |app| {
+                            app.drive_until(wait)
+                        });
+                        watch
+                            .finish(result)
+                            .as_ref()
+                            .map_err(|error| error.cause())
+                            .expect("worker session")
+                            .as_ref()
+                            .expect("worker execution");
+                    },
+                    |native| native.expect("native lifecycle"),
+                );
+                Ok::<_, BranchError<Error, Claim>>(())
             },
             |bind| {
                 let mut tracked = TcpStream::connect(bind).expect("connect tracked");

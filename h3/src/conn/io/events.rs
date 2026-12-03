@@ -1,32 +1,29 @@
 use dope_quic::wire::stream::Id;
-use sark_http::field::metadata::section::{self, rules, state::Selected};
+use sark_core::manifold::stream::Boundary;
+use sark_http::field::metadata::{
+    block,
+    section::{self, rules, state::Selected},
+};
 
 use crate::{
     conn,
     conn::{
         event,
-        io::{Resume, Step, ingress::schedule},
+        io::{Resume, Step, ingress::schedule, write::budget},
         output,
     },
+    frame::Prefix,
 };
 
 type Event<'d, P, H> =
     event::Event<'d, Selected<P>, <P as section::Policy>::Block, event::Token, Id, H>;
 
 #[repr(transparent)]
-pub struct Events<
-    'a,
-    'd,
-    P: rules::Policy,
-    A: rules::Push,
-    H: sark_http::field::metadata::block::Initial,
-> {
+pub struct Events<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> {
     conn: &'a mut conn::Connection<'d, P, A, H>,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
-    Events<'a, 'd, P, A, H>
-{
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Events<'a, 'd, P, A, H> {
     pub(in crate::conn) const fn new(conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
@@ -36,7 +33,7 @@ impl<'d, P, A, H> Events<'_, 'd, P, A, H>
 where
     P: rules::Policy,
     A: rules::Push,
-    H: sark_http::field::metadata::block::Initial,
+    H: block::Initial,
 {
     pub fn poll_token(self) -> Result<Step<Event<'d, P, H>>, conn::Error> {
         let conn = self.conn;
@@ -71,7 +68,6 @@ where
         }
         let event = front.remove();
         if matches!(event, event::Event::QpackCancelled { .. }) {
-            // Every queued cancellation contributes one count until this removal.
             conn.ingress.cancellations -= 1;
         }
         Ok(Some(event))
@@ -79,7 +75,7 @@ where
 
     pub fn poll_write(self) -> Result<Option<output::Write<'d>>, conn::Error> {
         let conn = self.conn;
-        if let Err(error) = conn.publish_encoder()
+        if let Err(error) = conn.publish()
             && !conn.queues.is_pressure(&error)
         {
             return Err(error);
@@ -89,15 +85,11 @@ where
         {
             let bytes = conn.qpack.feedback.bytes();
             conn.queues.write_budget.release(
-                crate::conn::io::write::budget::WriteClass::Critical,
+                budget::WriteClass::Critical,
                 output::WriteCharge::new(bytes.len(), 0),
             );
             conn.qpack.feedback.clear();
-            let write = output::Write::single(
-                target,
-                crate::frame::Prefix::Inline(bytes),
-                sark_core::manifold::stream::Boundary::More,
-            );
+            let write = output::Write::single(target, Prefix::Inline(bytes), Boundary::More);
             Self::new(conn).resume()?;
             return Ok(Some(write));
         }
@@ -121,13 +113,6 @@ where
 }
 
 const _: () = assert!(
-    size_of::<
-        Events<
-            'static,
-            'static,
-            rules::RetainRaw,
-            rules::RejectPush,
-            sark_http::field::metadata::block::Response,
-        >,
-    >() == size_of::<usize>()
+    size_of::<Events<'static, 'static, rules::RetainRaw, rules::RejectPush, block::Response>>()
+        == size_of::<usize>()
 );

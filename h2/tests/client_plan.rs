@@ -1,11 +1,12 @@
 use dope::core::random;
 use sark_h2::{
-    ClientRole, client,
+    ClientRole,
     conn::{
         config::{self, Config, capacity::Encoder},
         machine::Connection,
     },
 };
+use sark_http::payload::compress::dynamic::hash;
 
 #[test]
 fn retains_custom_capacity() {
@@ -17,8 +18,9 @@ fn retains_custom_capacity() {
         ..Default::default()
     })
     .expect("validated client configuration");
-    let plan = client::Plan::from(config);
     let seed = random::Seed::acquire().expect("seed");
-    let conn: Connection<ClientRole> = plan.open_seeded(&seed).expect("client connection");
-    assert_eq!(conn.settings().table_cap(), 1024);
+    let conn: Connection<ClientRole> = config
+        .open_seeded(hash::Seed::new(&seed))
+        .expect("client connection");
+    assert_eq!(conn.encoder().capacity(), 1024);
 }

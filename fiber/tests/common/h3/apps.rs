@@ -1,11 +1,12 @@
 use o3::buffer::write::{self, Sink, consume};
-use std::{cell, mem, ops::ControlFlow, rc, task::Poll, time::Duration};
+use std::{cell, convert, mem, ops::ControlFlow, rc, task::Poll, time::Duration};
 
 use dope::core::driver::{
     schedule,
     schedule::{clock::timer::Timer, ready::wake},
+    storage::{Claimless, Context, Create, Plan},
 };
-use dope::core::executor::task::{Fiber, poll_fn, time::sleep::Sleep};
+use dope::core::executor::task::{Fiber, PollFn, time::sleep::Sleep};
 use dope_quic::{
     conn::{scope, stream::Error},
     errors::Code,
@@ -13,24 +14,27 @@ use dope_quic::{
     wire::stream::Id,
 };
 use dope_test::{fibers::Yield, harness::observe::VecCellExt as _};
+use o3::alloc;
 use o3::buffer::{
     Residency,
     resident::{self, bound},
     segments, storage,
 };
 use sark::{Guard, Head};
-use sark_core::duplex;
+use sark_core::{body, duplex};
 use sark_h3::frame;
 use sark_http::{
+    field,
     method::Method,
     payload::{
         fixed,
         response::{
+            self,
             dispatch::{
                 Stream,
                 chunk::{self, Chunk},
             },
-            status,
+            exact, headers, status,
         },
     },
     request,
@@ -43,6 +47,47 @@ use crate::common::h3::proof::{
         BodyReq, EmptyReq, JsonReq, LargeJsonReq, NamedPathReq, SegmentReq, StreamReq, TreeReq,
     },
 };
+
+pub(crate) struct StoragePlan {
+    pub(crate) cancel_dropped: rc::Rc<cell::Cell<usize>>,
+    pub(crate) errors: rc::Rc<Failures>,
+    pub(crate) stream: rc::Rc<Trace>,
+}
+
+impl Plan for StoragePlan {
+    type Output<'p, 'd>
+        = State<'d>
+    where
+        Self: 'd,
+        'd: 'p;
+}
+
+impl Claimless for StoragePlan {}
+
+impl Create for StoragePlan {
+    type Error = convert::Infallible;
+
+    fn try_build<'p, 'd>(self, _: Context<'_, 'd>) -> Result<Self::Output<'p, 'd>, Self::Error>
+    where
+        Self: 'd,
+        'd: 'p,
+    {
+        Ok(self.build())
+    }
+}
+
+impl StoragePlan {
+    pub(crate) fn build<'d>(self) -> State<'d> {
+        State {
+            admitted: cell::Cell::new(0),
+            waiters: cell::Cell::new(Vec::with_capacity(FAIR_REQUESTS)),
+            saved: cell::Cell::new(None),
+            cancel_dropped: self.cancel_dropped,
+            errors: self.errors,
+            stream: self.stream,
+        }
+    }
+}
 
 pub(crate) const SATURATED_ROUTE_REQUESTS: usize = schedule::LIMIT;
 
@@ -58,14 +103,14 @@ pub(crate) struct MetadataReq {
 
 #[sark_fiber::response(raw)]
 #[header("content-type", "text/plain")]
-pub(crate) struct MetadataReply {
+pub(crate) struct Metadata<'a> {
     status: status::Code,
-    body: &'static [u8],
+    body: &'a [u8],
 }
 
 #[sark_fiber::handler]
-pub(crate) fn metadata(request: MetadataReq) -> MetadataReply {
-    MetadataReply {
+pub(crate) fn metadata(request: MetadataReq) -> Metadata<'d> {
+    Metadata {
         status: status::Code::OK,
         body: if request.authority == b"x" && request.name == b"alice" && request.length == Some(0)
         {
@@ -134,7 +179,7 @@ impl State<'_> {
         Ok(())
     }
 
-    fn segments<'d, Ranges: Copy + 'd, B: sark_core::body::Policy<'d, Ranges>>(
+    fn segments<'d, Ranges: Copy + 'd, B: body::Policy<'d, Ranges>>(
         &self,
         payload: &B,
     ) -> Result<[*const u8; 2], FairReply<'d>> {
@@ -162,13 +207,6 @@ impl State<'_> {
 #[sark_fiber::response(raw)]
 #[header("x-sark-e2e", "owner")]
 pub(crate) struct Reply<B> {
-    pub(crate) status: status::Code,
-    pub(crate) body: B,
-}
-
-#[sark_fiber::response(raw)]
-#[header("x-sark-e2e", "owner")]
-pub(crate) struct SegmentReply<B> {
     pub(crate) status: status::Code,
     pub(crate) body: B,
 }
@@ -242,12 +280,12 @@ pub(crate) fn body_h<#[body] B>(req: BodyReq) -> Reply<B> {
 pub(crate) fn segmented_h<#[body] B>(
     req: SegmentReq,
     state: &State<'_>,
-) -> Result<SegmentReply<B>, FairReply<'d>> {
+) -> Result<Reply<B>, FairReply<'d>> {
     state.segments(&req.payload)?;
     if req.payload.as_slice().is_some() {
         return Err(state.fail(Failure::Coalesced));
     }
-    Ok(SegmentReply {
+    Ok(Reply {
         status: status::Code::OK,
         body: req.payload,
     })
@@ -271,8 +309,8 @@ pub(crate) async fn async_raw_h<'d>(
 #[derive(Debug)]
 pub enum StreamError<'d> {
     Empty(chunk::Empty<'d>),
-    Allocation(o3::alloc::Exhausted),
-    Read(&'static str),
+    Allocation(alloc::Exhausted),
+    Read(&'d str),
 }
 
 #[sark_fiber::handler]
@@ -309,7 +347,8 @@ pub(crate) async fn stream_h<'d>(
             let mut body = Vec::with_capacity(8192);
             body.resize(697, b'x');
             let body = storage::Shared::try_from(&mut body).map_err(StreamError::Allocation)?;
-            Chunk::try_new(storage::Shared::<resident::State<'_>>::from(body)).map_err(StreamError::Empty)
+            Chunk::try_new(storage::Shared::<resident::State<'_>>::from(body))
+                .map_err(StreamError::Empty)
         }))
         .chain((req.kind.as_slice() == b"fail").then_some(Err(StreamError::Read("read-failed"))));
     Stream::new(Some(
@@ -333,23 +372,23 @@ pub(crate) struct QpackFields(rc::Rc<Trace>);
 impl QpackFields {
     #[dope_fiber::fiber_fn('d)]
     async fn ready<'d>(state: &State<'d>) -> Self {
-        while state.stream.polls.get() < 4 {
+        while state.stream.polls.get() < 5 {
             Yield::new().await;
         }
         Self(rc::Rc::clone(&state.stream))
     }
 }
 
-impl sark_http::field::Source<sark_http::payload::response::headers::Application> for QpackFields {
+impl field::Source<headers::Application> for QpackFields {
     fn emit<'field, Out>(&'field self, mut sink: Out) -> Result<Out, Out::Error>
     where
-        Out: sark_http::field::Sink<'field, sark_http::payload::response::headers::Application>,
+        Out: field::Sink<'field, headers::Application>,
     {
         self.0.heads.set(self.0.heads.get() + 1);
         for _ in 0..2 {
             sink = sink.field(
                 sark_fiber::header_name!("x-qpack"),
-                sark_http::field::literal!(sark_http::field::Value::try_bytes(&[b'q'; 600])),
+                field::literal!(field::Value::try_bytes(&[b'q'; 600])),
             )?;
         }
         Ok(sink)
@@ -358,13 +397,13 @@ impl sark_http::field::Source<sark_http::payload::response::headers::Application
 
 pub(crate) struct Short;
 
-impl sark_http::payload::response::exact::Body for Short {
+impl exact::Body for Short {
     fn encoded_len(&self) -> usize {
         2
     }
 }
 
-impl sark_http::payload::response::Encode for Short {
+impl response::Encode for Short {
     fn encode<W>(self, out: &mut W) -> Result<(), consume::Error>
     where
         W: Sink<Error = consume::Error>,
@@ -374,10 +413,8 @@ impl sark_http::payload::response::Encode for Short {
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn short_h(
-    state: &State<'_>,
-) -> sark_http::payload::response::Exact<QpackFields, Short> {
-    sark_http::payload::response::Exact::new(
+pub(crate) async fn short_h(state: &State<'_>) -> response::Exact<QpackFields, Short> {
+    response::Exact::new(
         status::Code::OK,
         QpackFields(rc::Rc::clone(&state.stream)),
         Short,
@@ -401,8 +438,8 @@ pub(crate) async fn qpack_h<'d>(
 pub(crate) async fn qpack_fixed_h<'d>(
     req: BodyReq,
     state: &State<'_>,
-) -> sark_http::payload::response::Fixed<QpackFields, request::Bytes<'d>> {
-    sark_http::payload::response::Fixed::new(
+) -> response::Fixed<QpackFields, request::Bytes<'d>> {
+    response::Fixed::new(
         status::Code::OK,
         QpackFields::ready(state).await,
         req.payload,
@@ -545,7 +582,7 @@ pub(crate) fn fairness_gate<'state, 'd: 'state>(
     state: &'state State<'d>,
 ) -> impl Fiber<'d, Output = ()> + 'state {
     let mut admitted = false;
-    poll_fn(move |cx| {
+    PollFn::new(move |cx| {
         if !admitted {
             state.waiters.push(cx.completion());
             let count = state.admitted.get() + 1;
@@ -610,19 +647,19 @@ pub(crate) fn guarded_h() -> FairReply<'d> {
 
 pub const DUPLEX_INITIAL: &[u8] = &[0x62; 68];
 
-pub(crate) struct DuplexEcho {
+pub(crate) struct DuplexEcho<'a> {
     finished: bool,
-    initial: Option<&'static [u8]>,
+    initial: Option<&'a [u8]>,
     errors: rc::Rc<Failures>,
 }
 
-impl<'d> duplex::Session<'d> for DuplexEcho {
+impl<'d, 'a: 'd> duplex::Session<'d> for DuplexEcho<'a> {
     fn receive(
         &mut self,
-        input: segments::raw::Data<'d, (), std::convert::Infallible>,
+        input: segments::raw::Data<'d, (), convert::Infallible>,
         _: write::raw::Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
-        pending: &mut Option<segments::raw::Data<'d, (), std::convert::Infallible>>,
+        pending: &mut Option<segments::raw::Data<'d, (), convert::Infallible>>,
     ) -> duplex::Directive {
         if self.finished {
             self.errors.record(Failure::DuplexInput);
@@ -636,7 +673,7 @@ impl<'d> duplex::Session<'d> for DuplexEcho {
         &mut self,
         _: write::raw::Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), std::convert::Infallible>>,
+        _: &mut Option<segments::raw::Data<'d, (), convert::Infallible>>,
     ) -> duplex::Directive {
         if mem::replace(&mut self.finished, true) {
             self.errors.record(Failure::DuplexFinish);
@@ -648,21 +685,22 @@ impl<'d> duplex::Session<'d> for DuplexEcho {
         &mut self,
         _: write::raw::Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
-        pending: &mut Option<segments::raw::Data<'d, (), std::convert::Infallible>>,
+        pending: &mut Option<segments::raw::Data<'d, (), convert::Infallible>>,
     ) -> duplex::Directive {
         if self.finished {
             self.errors.record(Failure::DuplexActivate);
             return duplex::Directive::FinishSession;
         }
         if let Some(bytes) = self.initial.take() {
-            *pending = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(bytes));
+            *pending =
+                segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(bytes));
         }
         duplex::Directive::Wait
     }
 }
 
 #[sark_fiber::duplex]
-pub(crate) fn duplex_h(_: EmptyReq, state: &State<'_>) -> DuplexEcho {
+pub(crate) fn duplex_h<'state>(_: EmptyReq, state: &State<'state>) -> DuplexEcho<'state> {
     DuplexEcho {
         finished: false,
         initial: None,
@@ -671,7 +709,7 @@ pub(crate) fn duplex_h(_: EmptyReq, state: &State<'_>) -> DuplexEcho {
 }
 
 #[sark_fiber::duplex]
-pub(crate) fn duplex_start_h(_: EmptyReq, state: &State<'_>) -> DuplexEcho {
+pub(crate) fn duplex_start_h<'state>(_: EmptyReq, state: &State<'state>) -> DuplexEcho<'state> {
     DuplexEcho {
         finished: false,
         initial: Some(DUPLEX_INITIAL),
@@ -682,8 +720,8 @@ pub(crate) fn duplex_start_h(_: EmptyReq, state: &State<'_>) -> DuplexEcho {
 sark_fiber::define_task_route! {
 pub(crate) SrvApp: State<'_> => {
         GET "/metadata" => request(header) metadata,
-        POST "/decimal" => request(query) crate::common::decimal::decimal,
-        GET "/pipeline" => crate::common::full::Full,
+        POST "/decimal" => request(query) crate::common::route::body::decimal::sum,
+        GET "/pipeline" => crate::common::route::body::Full,
         POST "/body" => body_h,
         HEAD "/body" => body_h,
         POST "/segmented" => segmented_h,

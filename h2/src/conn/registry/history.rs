@@ -2,7 +2,13 @@ use core::marker;
 
 use o3::base::marker::ThreadBound;
 
-use crate::{Endpoint, conn::registry::Past, stream};
+use crate::{Endpoint, stream};
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Past {
+    Closed,
+    Idle,
+}
 
 #[must_use]
 pub(crate) struct Peer<'a, R: crate::Role> {

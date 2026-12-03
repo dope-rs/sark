@@ -101,7 +101,7 @@ fn key_send_is_zero_alloc() {
     let mut server = Connection::<ServerRole>::try_new().expect("server connection");
     server
         .ingress()
-        .ingest(client.output().first())
+        .ingest(client.output().0)
         .expect("ingest keyed upload");
     let mut payload = None;
     while let Some(event) = server.ingress().poll_event() {
@@ -117,9 +117,5 @@ fn key_send_is_zero_alloc() {
     let (stream, data, boundary) = payload.expect("one DATA event");
     assert!((stream.id()) == (key.id()));
     assert!(matches!(boundary, Boundary::End));
-    assert!(
-        data.chunks()
-            .flatten()
-            .eq(b"abcd")
-    );
+    assert!(data.chunks().flatten().eq(b"abcd"));
 }

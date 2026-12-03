@@ -1,5 +1,5 @@
 use o3::buffer::resident::bound;
-use sark_h2::server::service::Route;
+use sark_h2::server::service;
 
 use std::io::Write;
 
@@ -7,7 +7,7 @@ pub mod common;
 
 use std::{cell::Cell, convert::Infallible, time::Duration};
 
-use common::session::{Connect, try_serve};
+use common::session::{Connect, Serve};
 use dope_test::harness::server::Pair;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
@@ -33,17 +33,18 @@ use crate::common::{
 fn rejects_split_trailers() {
     let pair = Pair::bind().expect("H2 trailer harness");
     let bind = pair.addr();
-    pair.check(
+    pair.run(
         move |context, listener| {
             let calls = Cell::new(0);
-            let reports = try_serve(
-                Route::<_, bound::Unbounded>::new(Echo(&calls)),
-                Echo::try_plan(bind).expect("H2 server plan"),
-                context,
-                listener,
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("H2 server resources");
+            let reports = Echo::try_plan(bind)
+                .expect("H2 server plan")
+                .try_serve(
+                    service::Route::<_, bound::Unbounded>::new(Echo(&calls)),
+                    context,
+                    listener,
+                    |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+                )
+                .expect("H2 server resources");
             assert_eq!(calls.get(), 1);
             assert!(
                 reports.events().expect("H2 retirement").is_empty(),
@@ -144,7 +145,6 @@ fn rejects_split_trailers() {
             assert_eq!(fault, None, "healthy stream reset");
             assert_eq!(response, b"healthy");
         },
-        |result| result.expect("H2 server runtime"),
     )
     .expect("trailer rejection E2E");
 }

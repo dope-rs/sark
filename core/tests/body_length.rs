@@ -1,22 +1,23 @@
+use sark_core::body::flow;
 pub mod common;
-use o3::mem::slot;
+use common::BodyStorage;
 use sark_core::{
     body::{
-        Body,Error, Release as _,
+        Error,
         admit::{Length, Plan, Retention, Start},
         credit,
         credit::raw::Account,
     },
     manifold::stream::Boundary,
 };
-use std::mem::MaybeUninit;
+use std::{convert::Infallible, mem::MaybeUninit};
 
 #[test]
 fn rejects_body_overruns() {
     for (max, declared, expected) in [
         (
             16,
-            Some(4),
+            Length::Known(4),
             Error::LengthMismatch {
                 actual: 5,
                 declared: 4,
@@ -24,38 +25,55 @@ fn rejects_body_overruns() {
         ),
         (
             4,
-            None,
+            Length::Unknown,
             Error::TooLarge {
                 actual: 5,
                 limit: 4,
             },
         ),
     ] {
-        let open = common::discarded(max, declared).expect("open discarded input");
-        let mut storage = MaybeUninit::uninit();
-        let mut body = Body::<'_, ()>::start(slot::raw::Vacant::new(&mut storage), (), (), open)
-            .expect("infallible discarded codec");
-        assert_eq!(body.get_mut().discard(5), Err(expected));
-        assert_eq!(body.len(), 0);
+        let mut open = Plan::new(Retention::Discarded, max, declared)
+            .try_open(usize::MAX)
+            .expect("open discarded input");
+        assert_eq!(open.advance(5), Err(expected));
+        assert_eq!(open.len(), 0);
     }
 }
 
 #[test]
 fn declared_underrun_first() {
     Account::new().scope(|mut ledger| {
-        let open = common::discarded(16, Some(4)).expect("declared input must remain open");
+        let mut open = Plan::new(Retention::Discarded, 16, Length::Known(4))
+            .try_open(usize::MAX)
+            .expect("declared input must remain open");
+        open.advance(3).expect("admitted discarded prefix");
         let mut storage = MaybeUninit::uninit();
-        let (mut body, finished) = common::start::<(), _>(&mut storage, open, &ledger);
-        // SAFETY: the loan exclusively owns this initialized receiver.
-        unsafe { body.as_mut_ptr().as_mut() }.discard(3).expect("admitted discarded prefix");
-        // SAFETY: common::start returned both layouts from this same full root.
-        let failure = unsafe { Body::<'_, ()>::close_at(body, finished) }
-            .err().expect("declared underrun must reject completion");
-        let (body, error) = failure.into_parts();
-        assert_eq!(error, Error::LengthMismatch { actual: 3, declared: 4 });
-        assert_eq!(body.get().len(), 3);
+        let (body, finished) = BodyStorage::<()>::start(&mut storage, open, &ledger);
+        drop(body.into_uninit());
+        // SAFETY: BodyStorage::start returned the complete root and the narrow loan has ended.
+        let error =
+            unsafe { flow::raw::Receiver::<'_, (), (), Infallible>::close_at(finished.cast()) }
+                .err()
+                .expect("declared underrun must reject completion");
+        let body = unsafe {
+            ledger
+                .bind_mut(&mut *finished.cast::<flow::raw::Receiver<'_, (), (), Infallible>>())
+                .into_slot()
+        };
+        assert_eq!(
+            error,
+            Error::LengthMismatch {
+                actual: 3,
+                declared: 4
+            }
+        );
+        assert_eq!(body.len(), 3);
         assert!(ledger.retained().is_empty());
-        assert!(Body::release(body).try_abandon(&mut ledger, credit::Disabled).is_ok());
+        assert!(
+            body.release()
+                .try_abandon(&mut ledger, credit::Disabled)
+                .is_ok()
+        );
     });
 }
 
@@ -123,13 +141,18 @@ fn admit_declared_length() {
 
 #[test]
 fn overflow_keeps_operands() {
-    let open = common::discarded(usize::MAX, None).expect("unbounded input");
-    let mut storage = MaybeUninit::uninit();
-    let mut body = Body::<'_, ()>::start(slot::raw::Vacant::new(&mut storage), (), (), open)
-        .expect("infallible discarded codec");
-    assert_eq!(body.get_mut().discard(usize::MAX), Ok(()));
-    assert_eq!(body.get_mut().discard(1), Err(Error::Overflow { current: usize::MAX, added: 1 }));
-    assert_eq!(body.len(), usize::MAX);
+    let mut open = Plan::new(Retention::Discarded, usize::MAX, Length::Unknown)
+        .try_open(usize::MAX)
+        .expect("unbounded input");
+    assert_eq!(open.advance(usize::MAX), Ok(()));
+    assert_eq!(
+        open.advance(1),
+        Err(Error::Overflow {
+            current: usize::MAX,
+            added: 1
+        })
+    );
+    assert_eq!(open.len(), usize::MAX);
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use crate::common::capacity::POST;
 pub mod common;
 
 use std::{num::NonZero, pin::Pin};
@@ -27,9 +28,11 @@ use sark_http::field::metadata::{hpack::decode, section::rules};
 
 #[test]
 fn initial_encoder_clamp() {
+    use sark_h2::conn::config::capacity::Encoder;
+
     for table in [0, 128] {
         let mut client = Connection::<ClientRole>::with_config(Config {
-            hpack_encoder: conn::config::capacity::Encoder {
+            hpack_encoder: Encoder {
                 table,
                 ..Default::default()
             },
@@ -46,28 +49,32 @@ fn initial_encoder_clamp() {
         .expect("server");
         server
             .ingress()
-            .ingest(client.output().first())
+            .ingest(client.output().0)
             .expect("client preface");
         client.transfer().drain(usize::MAX);
         while server.ingress().poll_event().is_some() {}
         client
             .ingress()
-            .ingest(server.output().first())
+            .ingest(server.output().0)
             .expect("server settings");
         server.transfer().drain(usize::MAX);
         server
             .ingress()
-            .ingest(client.output().first())
+            .ingest(client.output().0)
             .expect("settings acknowledgement");
         client.transfer().drain(usize::MAX);
         assert!(matches!(
             server.ingress().poll_event(),
             Some(Event::SettingsAck)
         ));
-        capacity::try_start(&mut client).expect("request");
+        client
+            .streams()
+            .headers()
+            .request(POST, Boundary::More)
+            .expect("request");
         server
             .ingress()
-            .ingest(client.output().first())
+            .ingest(client.output().0)
             .expect("initial table update");
         assert!(matches!(
             server.ingress().poll_event(),
@@ -143,9 +150,11 @@ fn ack_requires_update() {
             ..Config::default()
         })
         .expect("server config");
-        let mut server =
-            Connection::<ServerRole, rules::RetainRaw, storage::Shared<resident::State<'_>>>::from_plan(plan)
-                .expect("server");
+        let mut server: Connection<
+            ServerRole,
+            rules::RetainRaw,
+            storage::Shared<resident::State<'_>>,
+        > = plan.open().expect("server");
         server.ingress().try_bind(budget).expect("bind receive");
         Session::new(&mut server).try_prime().expect("preface");
         let ack = Controls::new(Ack::Complete).try_settings(&[]).expect("ack");

@@ -52,7 +52,7 @@ fn timed_pair<'app, 'd: 'app, D: executor::raw::App<'d>>(
     let mut codes = [0; 2];
     for (code, (path, now)) in codes.iter_mut().zip([("/first", start), ("/second", next)]) {
         let reply = app
-            .drive_at(now, client.send_with(Method::GET, path, &[], &[]))
+            .drive_on(now, client.send_with(Method::GET, path, &[], &[]))
             .map_err(Step::Drive)?
             .expect("batch response");
         *code = reply.status().as_u16();
@@ -128,7 +128,7 @@ impl Flavor {
                     offset,
                     |app| {
                         app.app
-                            .drive_at(app.start, app.handle.wait_active())
+                            .drive_on(app.start, app.handle.wait_active())
                             .map_err(Step::Drive)?
                             .map_err(|error| Step::Wait(WaitError::Connector(error)))?;
                         timed_pair(app.app, &app.handle, app.start, gap)

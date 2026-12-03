@@ -1,19 +1,18 @@
-use o3::buffer::storage::Shared;
 use core::{
     convert::Infallible,
     mem::{ManuallyDrop, MaybeUninit},
 };
 use o3::{
     buffer::{
-        resident,
-        segments,
+        resident, segments,
+        storage::{self, Shared},
     },
     mem::slot,
 };
 use sark_core::body::{
-    self, Body, Codec, Segmented,
-    admit::{Finished, Length, Open, Plan, Retention, Track},
-    credit,
+    self, Segmented,
+    admit::{Buffered, Finished, Length, Open, Plan, Retention, Track},
+    credit, flow,
 };
 
 pub mod deadline;
@@ -26,63 +25,78 @@ pub mod trace;
 pub const LIMITS: credit::Limits = credit::Limits::new(16, 4);
 pub const CREDIT: credit::Amount = credit::Amount::new(3, segments::Count::ONE);
 
-pub fn retained(len: usize) -> Result<Track<Open>, body::Error> {
-    Plan::new(Retention::Retained, 16, Length::Known(len)).try_open(usize::MAX)
-}
-
 #[repr(C)]
-pub union BodyStorage<'d, C: Codec<'d>> {
-    open: ManuallyDrop<Body<'d, C>>,
-    finished: ManuallyDrop<Body<'d, C, (), (), Finished>>,
-    buffered: ManuallyDrop<Body<'d, C::Buffer, (), (), body::admit::Buffered>>,
+pub union BodyStorage<'d, C: flow::raw::Codec<'d>> {
+    open: ManuallyDrop<flow::raw::Receiver<'d, C, (), Infallible>>,
+    finished: ManuallyDrop<flow::raw::Receiver<'d, C, (), Infallible, Finished>>,
+    buffered: ManuallyDrop<flow::raw::Receiver<'d, C::Buffer, (), Infallible, Buffered>>,
 }
 
-pub fn start<'a, 'd, C, O: credit::Origin>(
-    storage: &'a mut MaybeUninit<BodyStorage<'d, C>>,
-    track: Track<Open>,
-    ledger: &credit::raw::Ledger<'_, O>,
-) -> (
-    credit::raw::Loan<slot::Occupied<'a, Body<'d, C>>, O>,
-    *mut MaybeUninit<Body<'d, C, (), (), Finished>>,
-)
+impl<'d, C> BodyStorage<'d, C>
 where
-    C: Codec<'d, Context = (), Buffer: body::Buffer<'d, Scan = ()>, InitError = Infallible>,
+    C: flow::raw::Buffer<'d>,
 {
-    let root = storage.as_mut_ptr();
-    let pointer = root.cast::<Body<'d, C>>();
-    // SAFETY: this one union owns both complete layouts at their common base.
-    let vacant = unsafe { slot::raw::Vacant::new(&mut *pointer.cast()) };
-    let owner = match Body::<'d, C>::start(vacant, (), (), track) {
-        Ok(owner) => owner,
-        Err(never) => match never {},
-    };
-    drop(owner.into_uninit());
-    // SAFETY: fresh zero-credit input belongs only to this ledger; the old
-    // occupied owner has relinquished destruction without moving its value.
-    let owner = unsafe { ledger.bind_mut(&mut *pointer).into_slot() };
-    (owner, root.cast())
+    pub fn start<'a, O: credit::Origin>(
+        storage: &'a mut MaybeUninit<Self>,
+        track: Track<Open>,
+        ledger: &credit::raw::Ledger<'_, O>,
+    ) -> (
+        credit::raw::Loan<slot::Occupied<'a, flow::raw::Receiver<'d, C, (), Infallible>>, O>,
+        *mut MaybeUninit<flow::raw::Receiver<'d, C, (), Infallible, Finished>>,
+    ) {
+        let root = storage.as_mut_ptr();
+        let pointer = root.cast::<flow::raw::Receiver<'d, C, (), Infallible>>();
+        // SAFETY: this one union owns both complete layouts at their common base.
+        let vacant = unsafe { slot::raw::Vacant::new(&mut *pointer.cast()) };
+        let owner =
+            flow::raw::Receiver::<'d, C, (), Infallible>::start(vacant, Default::default(), track);
+        drop(owner.into_uninit());
+        // SAFETY: fresh zero-credit input belongs only to this ledger; the old
+        // occupied owner has relinquished destruction without moving its value.
+        let owner = unsafe { ledger.bind_mut(&mut *pointer).into_slot() };
+        (owner, root.cast())
+    }
 }
 
-pub fn seed<O: credit::Origin, E: credit::Evidence>(
-    state: &mut credit::raw::Loan<slot::Occupied<'_, Body<'static, Segmented>>, O>,
-    ledger: &mut credit::raw::Ledger<'_, O>,
-    event: &mut E,
-) -> Result<(), body::PushError<Option<segments::raw::Data<'static>>, segments::assembly::Error>> {
-    Body::<'_, Segmented>::append(
-        &mut state.reborrow(),
-        ledger,
-        event,
-        segments::raw::Data::new(Shared::<resident::State<'_>>::from(b"abc".as_slice())),
-        LIMITS,
-        LIMITS,
-    )
-}
+impl<'d> BodyStorage<'d, Segmented> {
+    pub fn retained(len: usize) -> Result<Track<Open>, body::Error> {
+        Plan::new(Retention::Retained, 16, Length::Known(len)).try_open(usize::MAX)
+    }
 
-pub fn discarded(max_body: usize, declared: Option<usize>) -> Result<Track<Open>, body::Error> {
-    Plan::new(
-        Retention::Discarded,
-        max_body,
-        Length::from_option(declared),
-    )
-    .try_open(usize::MAX)
+    /// # Safety
+    /// The receiver is the fresh empty body returned by BodyStorage::start, with no data loans.
+    pub unsafe fn seed<O: credit::Origin, E: credit::Evidence>(
+        state: &mut credit::raw::Loan<
+            slot::Occupied<'_, flow::raw::Receiver<'d, Segmented, (), Infallible>>,
+            O,
+        >,
+        ledger: &mut credit::raw::Ledger<'_, O>,
+        event: &mut E,
+        source: storage::NonEmpty<Shared<resident::State<'d>>>,
+    ) -> Result<(), flow::PushError<Option<segments::raw::Data<'d, (), Infallible>>, segments::Error>>
+    {
+        let root = segments::raw::Header::try_new(segments::Plan {
+            segments: 1,
+            chains: 0,
+        })
+        .expect("native metadata");
+        let len = source.len().get();
+        let mut key = segments::raw::Key::EMPTY;
+        // SAFETY: the fresh key owns the sole disjoint partition; no source loan remains.
+        unsafe { key.try_insert(root.get(), source) }.expect("native input");
+        // SAFETY: the entire nonempty partition is transferred once from this same root.
+        let source = unsafe { key.try_take(root.get(), len) }.expect("native payload");
+        // SAFETY: the receiver is empty and this input was issued by the supplied root.
+        unsafe {
+            flow::raw::Receiver::join(
+                &mut state.reborrow(),
+                ledger,
+                event,
+                source,
+                root.get(),
+                LIMITS,
+                LIMITS,
+            )
+        }
+    }
 }

@@ -1,6 +1,6 @@
 //! Validated request ownership and projection.
 
-use std::{mem, ops};
+use std::{borrow::Borrow, mem, ops};
 
 use o3::{
     buffer::{pool, storage},
@@ -15,14 +15,117 @@ use sark_http::{
     request::{Bound, Error, Form, Id, Layout, span},
 };
 
-use crate::{body, request::frame::proof};
+use crate::{body, request::frame::proof, route};
 
 pub mod field;
 pub mod frame;
 pub mod path;
 pub mod raw;
 
+mod seal;
+pub(in crate::request) use seal::Seal;
+
 use request::Source;
+
+pub trait Projection<R: route::Schema>: Seal {
+    type Data<O: Source>;
+
+    fn borrow<O: Source>(head: &Self::Data<O>) -> Self::Data<&[u8]>;
+    fn retained(head: &Self::Data<storage::Shared>) -> usize;
+    fn retain(head: Self::Data<Bytes>) -> Self::Data<storage::Shared>;
+}
+
+pub trait Read<R: route::Schema>: Projection<R> {
+    fn project<O: Source>(head: raw::Parsed<Head<O, R::Frame>, R>) -> Self::Data<O>;
+}
+
+pub enum Wire {}
+pub struct Values<T, O = ()> {
+    pub value: T,
+    pub owner: O,
+}
+
+impl<T, O> Borrow<T> for Values<T, O> {
+    fn borrow(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<R: route::Schema> Read<R> for Wire {
+    fn project<O: Source>(head: raw::Parsed<Head<O, R::Frame>, R>) -> Self::Data<O> {
+        head
+    }
+}
+
+impl<R: route::Schema> Projection<R> for Wire {
+    type Data<O: Source> = raw::Parsed<Head<O, R::Frame>, R>;
+
+    fn borrow<O: Source>(head: &Self::Data<O>) -> Self::Data<&[u8]> {
+        raw::Parsed::borrow(head)
+    }
+
+    fn retained(head: &Self::Data<storage::Shared>) -> usize {
+        head.owner().as_ref().len()
+    }
+
+    fn retain(head: Self::Data<Bytes>) -> Self::Data<storage::Shared> {
+        raw::Parsed::retain(head)
+    }
+}
+
+impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeaders> + Copy> Read<R>
+    for Values<T>
+{
+    fn project<O: Source>(head: raw::Parsed<Head<O, R::Frame>, R>) -> T {
+        let value = T::from(*head.headers());
+        drop(head);
+        value
+    }
+}
+
+impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeaders> + Copy>
+    Projection<R> for Values<T>
+{
+    type Data<O: Source> = T;
+
+    fn borrow<O: Source>(head: &T) -> T {
+        *head
+    }
+
+    fn retained(_: &T) -> usize {
+        0
+    }
+
+    fn retain(head: T) -> T {
+        head
+    }
+}
+
+impl<R: route::Schema> Projection<R> for packed::Decoded {
+    type Data<O: Source> = Head<packed::Decoded<O>, R::Frame>;
+
+    fn borrow<O: Source>(head: &Self::Data<O>) -> Self::Data<&[u8]> {
+        Head {
+            owner: head.owner.borrow(),
+            target: head.target,
+            authority: head.authority,
+            route: head.route,
+        }
+    }
+
+    fn retained(head: &Self::Data<storage::Shared>) -> usize {
+        head.owner.as_bytes().len()
+    }
+
+    fn retain(head: Self::Data<Bytes>) -> Self::Data<storage::Shared> {
+        Head {
+            owner: head.owner.retain(),
+            target: head.target,
+            authority: head.authority,
+            route: head.route,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BindError {
@@ -143,9 +246,6 @@ impl<O, P> Head<O, P> {
         self.target.form()
     }
 
-    pub(in crate::request) const fn route(&self) -> Projection {
-        self.route.path()
-    }
     pub fn into_owner(self) -> O {
         self.owner
     }
@@ -161,10 +261,8 @@ impl<O> Head<O, proof::Peer> {
     }
 }
 
-impl<P, const PREFIX: usize> From<Head<packed::Decoded<o3::buffer::pool::Span, PREFIX>, P>>
-    for Head<Bytes, P>
-{
-    fn from(head: Head<packed::Decoded<o3::buffer::pool::Span, PREFIX>, P>) -> Self {
+impl<P, const PREFIX: usize> From<Head<packed::Decoded<pool::Span, PREFIX>, P>> for Head<Bytes, P> {
+    fn from(head: Head<packed::Decoded<pool::Span, PREFIX>, P>) -> Self {
         Self {
             owner: head.owner.into_bytes(),
             target: head.target,
@@ -229,22 +327,6 @@ enum Literal {
     Star,
 }
 
-pub(in crate::request) enum Projection {
-    Frame(ops::Range<usize>),
-    Root,
-    Star,
-}
-
-impl Route {
-    const fn path(self) -> Projection {
-        match self {
-            Self::Frame(span) => Projection::Frame(span.start()..span.end()),
-            Self::Literal(Literal::Root) => Projection::Root,
-            Self::Literal(Literal::Star) => Projection::Star,
-        }
-    }
-}
-
 const _: () = assert!(mem::size_of::<Route>() == mem::size_of::<span::Span>());
 
 impl<O: Source, P: proof::Proof> Head<O, P> {
@@ -283,13 +365,13 @@ impl<O: Source, P: proof::Proof> Head<O, P> {
 
 impl<'a, P> Head<&'a [u8], P> {
     pub fn path(&self) -> &'a [u8] {
-        match self.route() {
-            Projection::Frame(range) => {
+        match self.route {
+            Route::Frame(span) => {
                 // SAFETY: bind validates this route against the retained owner.
-                unsafe { self.owner.get_unchecked(range) }
+                unsafe { self.owner.get_unchecked(span.start()..span.end()) }
             }
-            Projection::Root => b"/",
-            Projection::Star => b"*",
+            Route::Literal(Literal::Root) => b"/",
+            Route::Literal(Literal::Star) => b"*",
         }
     }
 }

@@ -13,7 +13,7 @@ use sark_h3::{
 use sark_http::field::literal;
 use sark_http::field::metadata::block;
 
-use crate::common::field::entry;
+use crate::common::{conn::next_event, field::entry};
 pub mod common;
 
 use sark_http::{
@@ -418,7 +418,7 @@ fn field_paths_are_packed() {
         }
     );
     assert_eq!(
-        conn::Error::Qpack(error).error_code(),
+        conn::Error::Qpack(error).code::<false>(),
         ErrorCode::ExcessiveLoad
     );
 
@@ -448,7 +448,7 @@ fn field_paths_are_packed() {
             }
         );
         assert_eq!(
-            conn::Error::Qpack(error).error_code(),
+            conn::Error::Qpack(error).code::<false>(),
             ErrorCode::ExcessiveLoad
         );
     });
@@ -493,7 +493,7 @@ fn retains_literal_heads() {
                 .expect("literal block");
             let mut wire = Vec::new();
             frame::Payload::encode(frame::TYPE_HEADERS, &block, &mut wire).expect("headers frame");
-            let fragments = match encoding {
+            let parts = match encoding {
                 Encoding::Plain => {
                     let name = wire
                         .windows(7)
@@ -510,7 +510,7 @@ fn retains_literal_heads() {
                 Encoding::Huffman => [&[][..], &[][..], &wire],
             };
             let (fields, (allocs, _)) = Tracker::usage(|| {
-                for (part, bytes) in fragments.into_iter().enumerate() {
+                for (part, bytes) in parts.into_iter().enumerate() {
                     if bytes.is_empty() {
                         continue;
                     }
@@ -581,7 +581,7 @@ fn split_literal_capacity() {
         .position(|bytes| bytes == b"0123456789")
         .expect("literal value")
         + 5;
-    for (limit, written, additional, maximum) in [(38, 3, 4, 6), (48, 5, 5, 9)] {
+    for (limit, written, extra, maximum) in [(38, 3, 4, 6), (48, 5, 5, 9)] {
         let mut conn = Connection::<_, _, block::Plan>::with_config(Config {
             ingress: Ingress {
                 field_section_bytes: limit,
@@ -597,13 +597,14 @@ fn split_literal_capacity() {
         }
         let error = Receive::new(&mut conn)
             .borrowed(Id::ZERO, &wire[value..], Boundary::End)
-            .and_then(|()| crate::common::conn::next_event(&mut conn).map(|_| ()))
-            .expect_err("split literal exceeds field budget");
+            .and_then(|()| next_event(&mut conn).map(|_| ()))
+            .err()
+            .expect("split literal exceeds field budget");
         assert_eq!(
             error,
             conn::Error::Qpack(decoder::Error::LiteralCapacity {
                 written,
-                additional,
+                additional: extra,
                 maximum
             })
         );

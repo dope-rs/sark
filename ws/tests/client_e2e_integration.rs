@@ -1,3 +1,12 @@
+use dope::core::platform::thread;
+use dope::runtime::process;
+use dope_test::fibers;
+use dope_test::reclaim;
+use common::client::Failure;
+use common::client::Goal;
+use common::client::Probe;
+use common::protocol;
+use std::io;
 pub mod common;
 use std::{io::Write, net::TcpListener, rc::Rc, str, time::Duration};
 
@@ -17,8 +26,8 @@ use dope_test::harness::{
 use sark_ws::{client, client::mode, frame};
 
 #[test]
-fn terminal_frames_keep_diagnostics() -> Result<(), common::client::Failure> {
-    for (wire, expected) in common::protocol::TERMINAL {
+fn retains_terminal_cause() -> Result<(), Failure> {
+    for (wire, expected) in protocol::TERMINAL {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind peer");
         let address = listener.local_addr().expect("peer address");
         let peer = move || {
@@ -29,22 +38,26 @@ fn terminal_frames_keep_diagnostics() -> Result<(), common::client::Failure> {
                 .try_respond(&accept)
                 .expect("upgrade response");
             stream.write_all(wire).expect("malformed frame");
-            std::io::copy(&mut stream, &mut std::io::sink()).expect("client terminates");
+            io::copy(&mut stream, &mut io::sink()).expect("client terminates");
         };
-        dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+        thread::raw::scope(peer, process::STACK, |join| {
             let result = (|| {
-                let seen = common::client::Probe::new(
+                let seen = Probe::new(
                     address,
                     client::Config::new("localhost", "/").expect("configuration"),
                 )
-                .run(common::client::Goal::Close, &mut ())?;
+                .run(Goal::Close, &mut (), |native| {
+                    native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause()))
+                })?;
                 assert!(seen.is_open());
                 assert!(matches!(
                     seen.close(),
                     Some(client::CloseReason::Decode(client::Fault::Frame(actual)))
                         if *actual == expected
                 ));
-                Ok::<_, common::client::Failure>(())
+                Ok::<_, Failure>(())
             })();
             (result, join.finish())
         })
@@ -87,7 +100,7 @@ fn outbound_retains_layout() {
             (true, 8, Vec::new())
         );
     };
-    dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+    thread::raw::scope(peer, process::STACK, |join| {
         let result = (|| {
             let opened = Gate::new();
             let closed = Gate::new();
@@ -114,7 +127,7 @@ fn outbound_retains_layout() {
                     },
                     |app| {
                         let handle = app.root_client();
-                        dope_test::fibers::TEST
+                        fibers::TEST
                             .try_run(app, handle.wait_active())
                             .expect("WebSocket operation")
                             .as_ref()
@@ -131,13 +144,16 @@ fn outbound_retains_layout() {
                                 .expect("WebSocket operation");
                         }
                         assert!(
-                            dope_test::fibers::TEST
+                            fibers::TEST
                                 .try_wait(app, &closed, 1)
                                 .expect("close driver")
-                                == dope_test::fibers::Wait::Reached
+                                == fibers::Wait::Reached
                         );
                     },
                     &mut (),
+                    |native| native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
                 )
                 .expect("WebSocket operation");
             assert_eq!(messages.hits(), 0);
@@ -149,7 +165,7 @@ fn outbound_retains_layout() {
 
 #[test]
 fn controls_wait_capacity() {
-    let mut retired = dope_test::reclaim::Events(Vec::new());
+    let mut retired = reclaim::Events(Vec::new());
     {
         let bound = TcpListener::bind("127.0.0.1:0").expect("bind raw WebSocket peer");
         let addr = bound.local_addr().expect("raw peer address");
@@ -210,7 +226,7 @@ fn controls_wait_capacity() {
             );
         };
 
-        dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+        thread::raw::scope(peer, process::STACK, |join| {
             let result = (|| {
             let ping = Gate::new();
             let close = Gate::new();
@@ -239,19 +255,22 @@ fn controls_wait_capacity() {
                             },
                             |app| {
                                 assert!(
-                                    dope_test::fibers::TEST.try_wait(app, &ping, 1).expect("signal driver")
-                                        == dope_test::fibers::Wait::Reached,
+                                    fibers::TEST.try_wait(app, &ping, 1).expect("signal driver")
+                                        == fibers::Wait::Reached,
                                     "WebSocket ping reply deadline"
                                 );
                                 assert!(
-                                    dope_test::fibers::TEST.try_wait(app, &close, 1).expect("signal driver")
-                                        == dope_test::fibers::Wait::Reached,
+                                    fibers::TEST.try_wait(app, &close, 1).expect("signal driver")
+                                        == fibers::Wait::Reached,
                                     "WebSocket close reply deadline"
                                 );
                                 assert_eq!(ping.hits(), 1);
                                 assert_eq!(close.hits(), 1);
                             },
                     &mut retired,
+                    |native| native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
                 )
                 .expect("WebSocket operation");
 
@@ -304,14 +323,14 @@ fn borrowed_handler_retires() {
         stream
             .write_all(b"\x8a\x04loan\x88\x02\x03\xe8")
             .expect("send borrowed events");
-        std::io::copy(&mut stream, &mut std::io::sink()).expect("borrowed client terminates");
+        io::copy(&mut stream, &mut io::sink()).expect("borrowed client terminates");
     };
 
-    dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+    thread::raw::scope(peer, process::STACK, |join| {
         let result = (|| {
         let events = Trace::new();
         let closed = Gate::new();
-        let mut retired = dope_test::reclaim::Events(Vec::new());
+        let mut retired = reclaim::Events(Vec::new());
         let config = client::Config::new("localhost", "/");
         let config = config.expect("WebSocket configuration");
         let config = config.frame(4);
@@ -327,11 +346,14 @@ fn borrowed_handler_retires() {
                         },
                         |app| {
                             assert!(
-                                dope_test::fibers::TEST.try_wait(app, &closed, 1).expect("borrowed close driver")
-                                    == dope_test::fibers::Wait::Reached
+                                fibers::TEST.try_wait(app, &closed, 1).expect("borrowed close driver")
+                                    == fibers::Wait::Reached
                             );
                         },
                 &mut retired,
+                |native| native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
             )
             .expect("WebSocket operation");
 

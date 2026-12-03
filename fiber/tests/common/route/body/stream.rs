@@ -1,5 +1,7 @@
 use core::array;
-use std::{cell::Cell, fmt, rc::Rc};
+use std::{cell::Cell, fmt, rc::Rc, task::Poll};
+
+use dope::core::executor::task::{self, PollFn};
 
 use dope_test::{fibers::Yield, harness::observe::VecCellExt as _};
 use o3::buffer::{
@@ -15,10 +17,15 @@ use sark::http::payload::response::{
 };
 use sark_core::life::{self, audit};
 use sark_fiber::fiber::{IntoStream, IterStream};
-use sark_http::field::{self, Value};
+use sark_http::{
+    field::{self, Value},
+    payload::response::status,
+};
 
-use super::OwnedReply;
-use crate::common::chunks::{Chunks, Trace};
+use crate::common::{
+    chunks::{Chunks, Trace},
+    route::body::OwnedReply,
+};
 
 #[sark_fiber::request]
 pub struct EchoReq {
@@ -29,7 +36,7 @@ pub struct EchoReq {
 }
 
 #[sark_fiber::handler]
-pub fn greeting() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 2>>, [Entry<'static>; 1]> {
+pub(crate) fn greeting() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 2>>, [Entry<'d>; 1]> {
     [Chunk::from(b"hello"), Chunk::from(b" world")]
         .into_stream()
         .headers([Entry::new(
@@ -39,23 +46,23 @@ pub fn greeting() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 2>>, [Entry<'s
 }
 
 #[sark_fiber::handler]
-pub fn absent() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 0>>> {
+pub(crate) fn absent() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 0>>> {
     Stream::new(None)
 }
 
 #[sark_fiber::handler]
-pub fn array_handler() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 2>>> {
+pub(crate) fn array_handler() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 2>>> {
     [Chunk::from(b"hello "), Chunk::from(b"world!")].into_stream()
 }
 
 #[sark_fiber::handler]
-pub async fn empty() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 0>>> {
+pub(crate) async fn empty() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 0>>> {
     Yield::new().await;
     [].into_stream()
 }
 
 #[sark_fiber::handler]
-pub fn echo_handler<#[body] B: AsRef<[u8]>, F>(
+pub(crate) fn echo_handler<#[body] B: AsRef<[u8]>, F>(
     request: EchoReq,
     state: &State<F>,
 ) -> Output<'req, 'd>
@@ -99,7 +106,7 @@ sark_fiber::define_route! {
 }
 
 #[sark_fiber::handler]
-pub fn pending() -> Stream<Chunks<Chunk<'d>>, [Entry<'static>; 1]> {
+pub(crate) fn pending() -> Stream<Chunks<Chunk<'d>>, [Entry<'d>; 1]> {
     Stream::new(Some(Chunks::new(
         [
             Chunk::from(b"alpha"),
@@ -116,7 +123,7 @@ pub fn pending() -> Stream<Chunks<Chunk<'d>>, [Entry<'static>; 1]> {
 
 sark_fiber::define_route! {
     pub StreamPendingDispatch: () => {
-        GET "/pipeline" => crate::common::full::Full,
+        GET "/pipeline" => crate::common::route::body::Full,
         GET "/stream" => stream(capacity = 32) pending,
     }
 }
@@ -174,28 +181,25 @@ impl Failure<'_> {
 }
 
 #[sark_fiber::handler]
-pub fn failing(state: &Failure<'_>) -> Stream<Chunks<Result<Chunk<'d>, &'static str>>> {
+pub(crate) fn failing<'a>(state: &Failure<'a>) -> Stream<Chunks<Result<Chunk<'d>, &'a str>>> {
     state.stream("read-failed")
 }
 
 #[sark_fiber::handler]
-pub async fn later<'a>(state: &Failure<'a>) -> Stream<Chunks<Result<Chunk<'d>, &'a str>>> {
+pub(crate) async fn later<'a>(state: &Failure<'a>) -> Stream<Chunks<Result<Chunk<'d>, &'a str>>> {
     Yield::new().await;
-    dope::core::executor::task::poll_fn(|context| {
-        let work = context.work();
-        for _ in 0..work.remaining() {
-            drop(work.permit().expect("remaining credit"));
-        }
-        std::task::Poll::Ready(())
+    PollFn::new(|context| {
+        while let Some(_permit) = context.work().permit() {}
+        Poll::Ready(())
     })
     .await;
     state.stream(state.cause)
 }
 
 #[sark_fiber::handler]
-pub fn next() -> OwnedReply {
+pub(crate) fn next() -> OwnedReply {
     OwnedReply {
-        status: sark_http::payload::response::status::Code::OK,
+        status: status::Code::OK,
         body: b"next".to_vec(),
     }
 }
@@ -203,6 +207,7 @@ pub fn next() -> OwnedReply {
 sark_fiber::define_route! {
     pub StreamFailureDispatch<'a>: Failure<'a> => {
         GET "/direct" => stream(capacity = 1) failing,
+        HEAD "/direct" => stream(capacity = 1) failing,
         GET "/later" => async stream(capacity = global, body = discarded) later,
         HEAD "/later" => async stream(capacity = global, body = discarded) later,
         GET "/next" => next,

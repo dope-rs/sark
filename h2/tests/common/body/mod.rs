@@ -1,56 +1,54 @@
-use o3::buffer::segments;
-use sark_http::payload::response::dispatch;
-
-use std::{convert::Infallible, net, ops::ControlFlow, time::Duration};
-
-use dope::{
-    core::{driver::route::KeyTag, io::socket::option::Switch},
-    manifold::app::env::quota::PerIp,
-};
-use sark_h2::{conn::DataBlock, frame::numbers};
-use sark_http::{field, o3::buffer::resident::bound, payload::response::status::Code};
-
-use crate::common::headers::{TEXT, entry};
-use crate::common::session::{Connect, try_serve};
-
-pub mod fairness;
-
+use sark_core::route::Schema;
 use std::{
+    convert::Infallible,
     io::{self, Read, Write},
-    net::TcpStream,
+    net::{self, TcpStream},
+    ops::ControlFlow,
+    time::Duration,
 };
 
 use dope::{
     core::{
-        driver::{route::table::conn, settings},
-        io::socket,
+        driver::{
+            life::creation::Cause,
+            route::{KeyTag, table::conn},
+            settings,
+            settings::errors,
+        },
+        io::{Reclaimed, socket, socket::option::Switch},
+        topology::lending,
     },
-    manifold::network::listener::config,
+    manifold::{
+        self,
+        app::env::quota::PerIp,
+        network::listener::{self, config::Prepared},
+    },
     net::tcp,
+    runtime::process::failure::bus::Fault,
 };
-use dope_test::harness::server::Pair;
+use dope_test::{
+    harness::{scenario::run, server::Pair},
+    reclaim,
+};
+use o3::buffer::{resident::bound, segments};
 use sark_core::manifold::{Invoke, Route, stream::Boundary};
 use sark_h2::{
     ClientRole,
-    conn::{Error, event::Event, machine::Connection},
-    frame::Ack,
-    server::{self, Config, runtime, service::Request},
+    conn::{DataBlock, Error, config, event::Event, machine::Connection},
+    frame::{Ack, numbers},
+    server::{self, Config, runtime, service, service::Request},
     stream::Id,
 };
-use sark_http::payload::response::{Fixed, headers};
+use sark_http::{
+    field,
+    payload::response::{Fixed, dispatch, headers, status::Code},
+    request::Source,
+};
 
-pub fn headers<'f>(
-    path: &'f [u8],
-    length: &'f [u8],
-) -> Result<[field::Entry<'f>; 5], field::Error> {
-    Ok([
-        field::literal!(entry(b":method", b"POST")),
-        field::literal!(entry(b":scheme", b"http")),
-        entry(b":path", path)?,
-        field::literal!(entry(b":authority", b"localhost")),
-        entry(b"content-length", length)?,
-    ])
-}
+use crate::common::headers::{TEXT, entry};
+use crate::common::session::{Connect, Serve};
+
+pub mod fairness;
 
 pub const PROBE: [u8; 8] = *b"retained";
 
@@ -67,6 +65,25 @@ pub trait Configure {
         self,
         bind: net::SocketAddr,
     ) -> Result<runtime::Plan<KeyTag<0>>, server::ConfigError>;
+
+    fn try_serve<F>(
+        self,
+        pair: Pair,
+        peer: impl FnOnce(&mut Connection<ClientRole>, &mut TcpStream),
+        finish: F,
+        check: impl FnOnce(Result<(), ReadError>) + Send,
+    ) -> Result<Result<(), ReadError>, run::Error<Infallible>>
+    where
+        F: for<'e> FnOnce(
+                Result<
+                    lending::Result<
+                        manifold::BuildError<config::Error>,
+                        Result<(), listener::ExecutionError>,
+                        Fault,
+                    >,
+                    Cause<'e, &'e Infallible>,
+                >,
+            ) + Send;
 }
 
 impl Configure for Config {
@@ -75,7 +92,7 @@ impl Configure for Config {
         bind: net::SocketAddr,
     ) -> Result<runtime::Plan<KeyTag<0>>, server::ConfigError> {
         runtime::Plan::new(
-            config::Prepared {
+            Prepared {
                 bind,
                 connections: conn::Capacity::fixed::<4>(),
                 per_ip: Some(PerIp::fixed::<4>()),
@@ -92,10 +109,67 @@ impl Configure for Config {
             self,
         )
     }
+
+    fn try_serve<F>(
+        self,
+        pair: Pair,
+        peer: impl FnOnce(&mut Connection<ClientRole>, &mut TcpStream),
+        finish: F,
+        check: impl FnOnce(Result<(), ReadError>) + Send,
+    ) -> Result<Result<(), ReadError>, run::Error<Infallible>>
+    where
+        F: for<'e> FnOnce(
+                Result<
+                    lending::Result<
+                        manifold::BuildError<config::Error>,
+                        Result<(), listener::ExecutionError>,
+                        Fault,
+                    >,
+                    Cause<'e, &'e Infallible>,
+                >,
+            ) + Send,
+    {
+        let bind = pair.addr();
+        pair.check(
+            move |context, listener| {
+                let reports = self
+                    .try_plan(bind)
+                    .map_err(ReadError::Plan)?
+                    .try_serve(
+                        service::Route::<_, bound::Unbounded>::new(Echo),
+                        context,
+                        listener,
+                        finish,
+                    )
+                    .map_err(ReadError::Claim)?;
+                let events = reports.into_events().map_err(ReadError::Reclaim)?;
+                if events.is_empty() {
+                    Ok(())
+                } else {
+                    Err(ReadError::Retired(events))
+                }
+            },
+            |address| {
+                let mut socket = address
+                    .try_connect(Duration::from_secs(3))
+                    .map_err(ReadError::Io)?;
+                let mut client = Connection::<ClientRole>::try_new().map_err(ReadError::Config)?;
+                peer(&mut client, &mut socket);
+                Ok(())
+            },
+            check,
+        )
+    }
 }
 
 #[derive(Debug)]
 pub enum ReadError {
+    Field(field::Error),
+    Config(config::Error),
+    Plan(server::ConfigError),
+    Claim(errors::Claim),
+    Reclaim(reclaim::Error),
+    Retired(Vec<Reclaimed>),
     Io(io::Error),
     Protocol(Error),
     Closed,
@@ -103,13 +177,19 @@ pub enum ReadError {
 }
 
 pub trait Peer<'d> {
+    fn try_request(
+        &mut self,
+        path: &[u8],
+        length: &[u8],
+        boundary: Boundary,
+    ) -> Result<Id, ReadError>;
     fn try_send_all(&mut self, id: Id, bytes: &[u8], fin: bool) -> Result<(), ReadError>;
-    fn try_flush(&mut self, socket: &mut TcpStream) -> io::Result<()>;
-    fn try_events<T>(
+    fn try_flush<W: Write>(&mut self, socket: &mut W) -> io::Result<()>;
+    fn try_event(
         &mut self,
         socket: &mut TcpStream,
-        visit: impl FnMut(Event<'d, ClientRole>) -> Option<T>,
-    ) -> Result<T, ReadError>;
+        input: &mut [u8],
+    ) -> Result<Event<'d, ClientRole>, ReadError>;
     fn try_ping(&mut self, socket: &mut TcpStream) -> Result<(), ReadError>;
     fn try_read(&mut self, socket: &mut TcpStream, id: Id) -> Result<Vec<u8>, ReadError>;
     fn try_reset(
@@ -120,6 +200,25 @@ pub trait Peer<'d> {
 }
 
 impl<'d> Peer<'d> for Connection<'d, ClientRole> {
+    fn try_request(
+        &mut self,
+        path: &[u8],
+        length: &[u8],
+        boundary: Boundary,
+    ) -> Result<Id, ReadError> {
+        let fields = [
+            field::literal!(entry(b":method", b"POST")),
+            field::literal!(entry(b":scheme", b"http")),
+            entry(b":path", path).map_err(ReadError::Field)?,
+            field::literal!(entry(b":authority", b"localhost")),
+            entry(b"content-length", length).map_err(ReadError::Field)?,
+        ];
+        self.streams()
+            .headers()
+            .request(fields, boundary)
+            .map_err(ReadError::Protocol)
+    }
+
     fn try_send_all(&mut self, id: Id, bytes: &[u8], fin: bool) -> Result<(), ReadError> {
         let mut offset = 0;
         while offset < bytes.len() {
@@ -140,35 +239,33 @@ impl<'d> Peer<'d> for Connection<'d, ClientRole> {
         Ok(())
     }
 
-    fn try_flush(&mut self, socket: &mut TcpStream) -> io::Result<()> {
+    fn try_flush<W: Write>(&mut self, socket: &mut W) -> io::Result<()> {
         loop {
-            let bytes = self.output().first();
+            let bytes = self.output().0;
             if bytes.is_empty() {
                 return Ok(());
             }
             let len = bytes.len();
             socket.write_all(bytes)?;
+            socket.flush()?;
             self.transfer().drain(len);
         }
     }
 
-    fn try_events<T>(
+    fn try_event(
         &mut self,
         socket: &mut TcpStream,
-        mut visit: impl FnMut(Event<'d, ClientRole>) -> Option<T>,
-    ) -> Result<T, ReadError> {
-        let mut input = [0; 16 * 1024];
+        input: &mut [u8],
+    ) -> Result<Event<'d, ClientRole>, ReadError> {
         loop {
-            while let Some(event) = self.ingress().poll_event() {
-                if let Some(value) = visit(event) {
-                    return Ok(value);
-                }
+            if let Some(event) = self.ingress().poll_event() {
+                return Ok(event);
             }
             self.try_flush(socket).map_err(ReadError::Io)?;
-            let result = if self.ingress().is_blocked() {
+            let result = if self.is_blocked() {
                 self.ingress().resume()
             } else {
-                let read = socket.read(&mut input).map_err(ReadError::Io)?;
+                let read = socket.read(input).map_err(ReadError::Io)?;
                 if read == 0 {
                     return Err(ReadError::Closed);
                 }
@@ -176,45 +273,55 @@ impl<'d> Peer<'d> for Connection<'d, ClientRole> {
             };
             match result {
                 Err(Error::HeaderDecodeFull { .. } | Error::PayloadFull { .. })
-                    if self.ingress().has_event() => {}
+                    if self.has_event() => {}
                 result => result.map_err(ReadError::Protocol)?,
             }
         }
     }
 
     fn try_ping(&mut self, socket: &mut TcpStream) -> Result<(), ReadError> {
-        self.try_events(socket, |event| {
-            matches!(event, Event::Ping { ack: Ack::Complete, opaque } if opaque == PROBE)
-                .then_some(())
-        })
+        let mut input = [0; 16 * 1024];
+        loop {
+            if matches!(
+                self.try_event(socket, &mut input)?,
+                Event::Ping { ack: Ack::Complete, opaque } if opaque == PROBE
+            ) {
+                return Ok(());
+            }
+        }
     }
 
     fn try_read(&mut self, socket: &mut TcpStream, id: Id) -> Result<Vec<u8>, ReadError> {
         let mut body = Vec::new();
-        self.try_events(socket, |event| match event {
-            Event::Head {
-                stream_id: seen,
-                boundary,
-                ..
-            }
-            | Event::Trailers {
-                stream_id: seen,
-                boundary,
-                ..
-            } if seen == id => matches!(boundary, Boundary::End).then_some(()),
-            Event::Data {
-                stream_id: seen,
-                data,
-                boundary,
-            } if seen == id => {
-                for segment in data.chunks() {
-                    body.extend_from_slice(segment);
+        let mut input = [0; 16 * 1024];
+        loop {
+            let edge = match self.try_event(socket, &mut input)? {
+                Event::Head {
+                    stream_id: seen,
+                    boundary,
+                    ..
                 }
-                matches!(boundary, Boundary::End).then_some(())
+                | Event::Trailers {
+                    stream_id: seen,
+                    boundary,
+                    ..
+                } if seen == id => boundary,
+                Event::Data {
+                    stream_id: seen,
+                    data,
+                    boundary,
+                } if seen == id => {
+                    for segment in data.chunks() {
+                        body.extend_from_slice(segment);
+                    }
+                    boundary
+                }
+                _ => continue,
+            };
+            if matches!(edge, Boundary::End) {
+                return Ok(body);
             }
-            _ => None,
-        })?;
-        Ok(body)
+        }
     }
 
     fn try_reset(
@@ -222,76 +329,54 @@ impl<'d> Peer<'d> for Connection<'d, ClientRole> {
         socket: &mut TcpStream,
         id: Id,
     ) -> Result<numbers::ErrorCode, ReadError> {
-        self.try_events(socket, |event| {
+        let mut input = [0; 16 * 1024];
+        loop {
             if let Event::StreamReset {
                 stream_id: seen,
                 error,
                 ..
-            } = event
+            } = self.try_event(socket, &mut input)?
                 && seen == id
             {
-                return Some(error);
+                return Ok(error);
             }
-            None
-        })
+        }
     }
-}
-
-pub fn serve(
-    server: Config,
-    peer: impl FnOnce(&mut Connection<ClientRole>, &mut TcpStream),
-    terminal: fn(&dyn std::fmt::Debug) -> !,
-) {
-    let pair = Pair::bind().expect("H2 body-credit harness");
-    let bind = pair.addr();
-    pair.run(
-        move |context, listener| {
-            let reports = try_serve(
-                server::service::Route::<_, bound::Unbounded>::new(Echo),
-                server.try_plan(bind).expect("H2 server plan"),
-                context,
-                listener,
-                terminal,
-            )
-            .expect("H2 server resources");
-            assert!(
-                reports.events().expect("H2 retirement").is_empty(),
-                "{reports:?}"
-            );
-            Ok::<_, Infallible>(())
-        },
-        |address| {
-            let mut socket = address
-                .try_connect(Duration::from_secs(3))
-                .expect("H2 peer connection");
-            let mut client =
-                Connection::<ClientRole>::try_new().expect("default H2 client plan is valid");
-            peer(&mut client, &mut socket);
-        },
-    )
-    .expect("body-credit E2E");
 }
 
 pub struct Echo;
 
 impl Route<Self> for Echo {
-    type Request = Request<'static>;
+    type Request = Request;
     type Kind = dispatch::Sync;
     type Stream<'d> = dispatch::Never;
     type Bound<'d> = bound::Unbounded;
 }
 
-impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
-    for Echo
+impl<'d, 'value>
+    Invoke<
+        'd,
+        Self,
+        &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+        Infallible,
+    > for Echo
 {
     type Response<'req>
-        = Fixed<[headers::Entry<'req>; 1], &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>
+        = Fixed<
+        [headers::Entry<'req>; 1],
+        &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+    >
     where
         'd: 'req,
         Self: 'req;
 
-    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
-        request: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+    fn invoke<'req, 'state, O: Source + 'req>(
+        request: <Request as Schema>::View<
+            'req,
+            'd,
+            O,
+            &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+        >,
         _: &'state Self,
     ) -> Self::Response<'req>
     where

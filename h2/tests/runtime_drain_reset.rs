@@ -1,11 +1,11 @@
 use o3::buffer::resident::bound;
-use sark_h2::server::service::Route;
+use sark_h2::server::service;
 
 pub mod common;
 
 use std::{cell::Cell, convert::Infallible, num::NonZero, time::Duration};
 
-use common::{headers::Generated, recipe::Lexical, session::try_serve};
+use common::{headers::Generated, recipe::Lexical, session::Serve};
 use dope::manifold::network::listener::handler;
 use dope_test::harness::{peer::Peer, server::Pair};
 use o3::base::time::Positive;
@@ -30,14 +30,14 @@ fn reset_completes_drain() {
                         Positive::from_millis::<250>(),
                         Positive::from_secs::<10>(),
                     ));
-                let reports = try_serve(
-                    Route::<_, bound::Unbounded>::new(Lexical(&calls)),
-                    plan,
-                    source,
-                    listener,
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("H2 resources");
+                let reports = plan
+                    .try_serve(
+                        service::Route::<_, bound::Unbounded>::new(Lexical(&calls)),
+                        source,
+                        listener,
+                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+                    )
+                    .expect("H2 resources");
                 assert!(
                     reports.events().expect("H2 retirement").is_empty(),
                     "{reports:?}"
@@ -58,8 +58,8 @@ fn reset_completes_drain() {
                 let mut goaway = false;
                 let mut input = [0; 4096];
                 loop {
-                    while !client.output().is_empty() {
-                        let bytes = client.output().first();
+                    while client.queued() != 0 {
+                        let bytes = client.output().0;
                         socket.write_all(bytes).expect("H2 output");
                         let sent = bytes.len();
                         client.transfer().drain(sent);
@@ -98,7 +98,7 @@ fn reset_completes_drain() {
                 }
                 client.streams().cancel(stream, ErrorCode::Cancel);
                 socket
-                    .write_all(client.output().first())
+                    .write_all(client.output().0)
                     .expect("reset final request");
                 assert_eq!(
                     socket.read(&mut [0; 1]).expect("EOF before drain timeout"),

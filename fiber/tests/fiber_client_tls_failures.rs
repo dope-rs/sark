@@ -14,6 +14,7 @@ use common::client::{
     },
     tls,
 };
+use dope::{core::platform::thread, runtime::process};
 use dope_test::{fibers, harness::GUARD};
 use dope_tls::tls::endpoint;
 use sark_client::{Ready as _, config};
@@ -31,13 +32,13 @@ fn recycles_failures() {
     let server = move || {
         Server { listener }.try_truncate(
             tls::Keys::new(&tls::SEED)
-                .server()
+                .try_server([], None)
                 .expect("TLS server config"),
             &PATHS,
         )
     };
     let ((), served) =
-        dope::core::platform::thread::raw::scope(server, dope::runtime::process::STACK, |join| {
+        thread::raw::scope(server, process::STACK, |join| {
             let result = (|| {
                 let plan = (Plan::new(
                     addr,
@@ -46,7 +47,7 @@ fn recycles_failures() {
                         .timeout(Duration::from_secs(2)),
                     endpoint::Config::from(
                         tls::Keys::new(&tls::SEED)
-                            .client_plan()
+                            .try_plan()
                             .expect("TLS client setup"),
                     ),
                     4,
@@ -132,12 +133,12 @@ fn skips_blocked_report() {
     let server = move || {
         Server { listener }.try_retained(
             tls::Keys::new(&tls::SEED)
-                .server()
+                .try_server([], None)
                 .expect("TLS server config"),
         )
     };
     let ((), served) =
-        dope::core::platform::thread::raw::scope(server, dope::runtime::process::STACK, |join| {
+        thread::raw::scope(server, process::STACK, |join| {
             let result = (|| {
                 let plan = Plan::new(
                     addr,
@@ -148,7 +149,7 @@ fn skips_blocked_report() {
                         .failures(0),
                     endpoint::Config::from(
                         tls::Keys::new(&tls::SEED)
-                            .client_plan()
+                            .try_plan()
                             .expect("TLS client setup"),
                     ),
                     4,
@@ -157,7 +158,7 @@ fn skips_blocked_report() {
                 )
                 .expect("TLS client plan");
                 plan.enter(
-                    |mut app| {
+                    |app| {
                         let client = app.handle;
                         let [first, failed, second, third, finish] = RETAINED_PATHS;
                         let started = Instant::now();
@@ -241,7 +242,7 @@ fn rejects_report_overflow() {
             .failures(usize::MAX),
         endpoint::Config::from(
             tls::Keys::new(&tls::SEED)
-                .client_plan()
+                .try_plan()
                 .expect("TLS client setup"),
         ),
         1,

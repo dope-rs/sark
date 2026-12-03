@@ -12,7 +12,7 @@ use sark_h2::{
 #[test]
 fn server_starts_settings() {
     let conn = Connection::<ServerRole>::try_new().expect("server fixture");
-    let out = conn.output().first();
+    let out = conn.output().0;
     let h = Header::parse(out).expect("valid protocol fixture must be accepted");
     assert!((h.kind) == (frame::numbers::Type::Settings));
     assert!(h.flags.0 == 0);
@@ -21,7 +21,7 @@ fn server_starts_settings() {
 #[test]
 fn client_starts_frames() {
     let conn = Connection::<ClientRole>::try_new().expect("client fixture");
-    let out = conn.output().first();
+    let out = conn.output().0;
     assert!(out.len() >= CLIENT_PREFACE.len());
     assert_eq!(&out[..CLIENT_PREFACE.len()], CLIENT_PREFACE);
     let after = &out[CLIENT_PREFACE.len()..];
@@ -151,13 +151,13 @@ fn server_accepts_push_one() {
         .ingest(&preface)
         .expect("valid protocol fixture must be accepted");
 
-    assert!((conn.settings().peer().enable_push) == (config::Push::Enabled));
+    assert!((conn.status().peer().enable_push) == (config::Push::Enabled));
 }
 
 #[test]
 fn client_push_starts_off() {
     let conn = Connection::<ClientRole>::try_new().expect("client fixture");
-    assert!((conn.settings().peer().enable_push) == (config::Push::Disabled));
+    assert!((conn.status().peer().enable_push) == (config::Push::Disabled));
 }
 
 #[test]

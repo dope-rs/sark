@@ -1,31 +1,32 @@
+use dope::core::executor::{Build as _, session::Session};
+use dope_test::reclaim::Events;
 pub mod common;
 
-use std::{hint, num::NonZero};
+use std::{convert::Infallible, hint, num::NonZero, time::Duration};
 
-use dope::core::driver::route::KeyTag;
+use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind, table::conn};
 use dope::core::driver::schedule::ready::task::owner;
+use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::{Binding, settings};
+use dope::core::io::socket;
 use dope::manifold::app::receive::limits::Budget;
-use dope::manifold::network::wire;
-use dope::manifold::network::wire::Identity;
-use dope_test::alloc::Tracker;
+use dope::manifold::network::{
+    listener::{self, config::Prepared},
+    wire::Identity,
+};
+use dope::manifold::timing;
+use dope::runtime::random::HashState;
+use dope_test::{alloc::Tracker, harness::server::Pair, reclaim::Reports};
 use o3::buffer::hold::limits::Bound;
-use sark_core::decode::Decode;
-use sark_core::manifold::stream::Boundary;
+use sark_core::{life::mode, manifold::stream::Boundary};
 use sark_fiber::{Config, EmptyState};
 use sark_h1::server::{date, deadline::policies};
-use sark_h2::{
-    ClientRole, ServerRole,
-    conn::{config, event::Event, machine::Connection},
-    frame::{Block, layout::Headers},
-    hpack::encode::Encoder,
-    stream::Id,
-};
-use sark_http::field::metadata::block;
+use sark_h2::server::{runtime::Plan, task::timers};
+use sark_http::field::{self, Entry, Lower, Pseudo, Value};
 
 use crate::common::{
     h1::{DUPLEX_STATE, SingleDuplexApplication},
-    h2::server::{CONNECT, EXTENDED},
+    h2::{peer::Peer, server::CONFIG},
     route::glue::agnostic::{self, AgnApp},
 };
 
@@ -34,8 +35,12 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn duplex_bind_no_gzip() {
-    dope_test::run(
+    let mut retired = Events::default();
+    ().run(
         settings::Config::for_profile::<sark_fiber::Throughput>(),
+        (),
+        (),
+        &mut retired,
         |(), _, core| {
             let driver = core.driver();
             let clock = date::Clock::new().expect("HTTP date clock");
@@ -45,9 +50,10 @@ fn duplex_bind_no_gzip() {
             );
             let config = Config::new(1).with_budget(Budget::new(Bound::new(4096), 0));
             let (bound, allocs) = Tracker::count(|| {
-                SingleDuplexApplication::try_new::<_, 1, Identity, KeyTag<0>, _>(
+                SingleDuplexApplication::<KeyTag<0>, 1>::try_new::<Identity, KeyTag<0>, _, _>(
                     &DUPLEX_STATE,
                     config,
+                    mode::Disabled,
                     binding,
                     policies::HeadOnly,
                     &clock,
@@ -57,170 +63,167 @@ fn duplex_bind_no_gzip() {
             assert_eq!(allocs, 0);
             hint::black_box(&bound);
         },
+        |native| native.expect("native lifecycle"),
+    );
+    assert!(
+        retired.0.is_empty(),
+        "unexpected retired operations: {:?}",
+        retired.0
     );
 }
 
 #[test]
-fn routes_without_alloc() {
-    dope_test::run(
-        settings::Config::for_profile::<sark_fiber::Throughput>(),
-        |(), _, core| {
-            let driver = core.driver();
-            let binding = Binding::new(
-                driver.driver_ref().timer(),
-                owner::Capacity::new(NonZero::<u32>::MIN),
-            );
-            let app = AgnApp::try_h2::<wire::Identity, KeyTag<0>>(
-                EmptyState::REF,
-                Config::new(1),
-                binding,
-            )
-            .expect("generated runtime must bind");
-            let bad = [
-                agnostic::FIELDS.as_slice(),
-                agnostic::BAD_ENCODING.as_slice(),
-            ]
-            .concat();
-            for (fields, invalid) in [(agnostic::FIELDS.as_slice(), false), (bad.as_slice(), true)]
-            {
-                let mut encoder = Encoder::try_new(4096).expect("encoder");
-                let mut block = Vec::new();
-                encoder
-                    .try_encode(fields.iter().copied(), &mut block)
-                    .expect("fields");
-                let mut wire = Vec::new();
-                Headers::new(Id::FIRST_CLIENT, Boundary::More, Block::End, None, &block)
-                    .expect("HEADERS")
-                    .encode(&mut wire)
-                    .expect("frame");
-                let client = Connection::<ClientRole>::try_new().expect("client");
-                let mut server = Connection::<ServerRole>::try_new().expect("server");
-                server
-                    .ingress()
-                    .ingest(client.output().first())
-                    .expect("native preface");
-                server.ingress().ingest(&wire).expect("native headers");
-                let head = std::iter::from_fn(|| server.ingress().poll_event())
-                    .find_map(|event| match event {
-                        Event::Head { head, .. } => Some(head),
-                        _ => None,
-                    })
-                    .expect("admitted native head");
-                let (prepared, (count, bytes)) = Tracker::usage(|| app.try_full(head));
-                if invalid {
-                    assert!(matches!(
-                        prepared,
-                        Err(sark_core::decode::HeadError::Schema(
-                            agnostic::AgnAppHeadCause::R0001(sark_core::route::Error::Header {
-                                field: agnostic::PairReqIdentity::Header0,
-                                cause: sark_core::request::field::Error::AcceptEncoding(
-                                    sark_http::field::head::Error::Value
-                                ),
-                            })
-                        ))
-                    ));
-                } else {
-                    prepared.expect("route head must be valid");
-                    assert_eq!((count, bytes), (0, 0));
-                }
-            }
-        },
-    );
-}
-
-#[test]
-fn full_connect_forms() {
-    dope_test::run(
-        settings::Config::for_profile::<sark_fiber::Throughput>(),
-        |(), _, core| {
-            let driver = core.driver();
-            let binding = Binding::new(
-                driver.driver_ref().timer(),
-                owner::Capacity::new(NonZero::<u32>::MIN),
-            );
-            let app = SingleDuplexApplication::try_h2::<_, 1, Identity, KeyTag<0>>(
-                &DUPLEX_STATE,
-                Config::new(1),
-                binding,
-            )
-            .expect("generated runtime must bind");
-            for fields in [CONNECT.as_slice(), EXTENDED.as_slice()] {
-                let mut encoder = Encoder::try_new(4096).expect("encoder");
-                let mut block = Vec::new();
-                encoder
-                    .try_encode(fields.iter().map(|field| field.as_record()), &mut block)
-                    .expect("fields");
-                let mut wire = Vec::new();
-                Headers::new(Id::FIRST_CLIENT, Boundary::More, Block::End, None, &block)
-                    .expect("HEADERS")
-                    .encode(&mut wire)
-                    .expect("frame");
-                let client = Connection::<ClientRole>::try_new().expect("client");
-                let mut server = Connection::<ServerRole>::with_config(config::Config {
-                    local_settings: config::Settings {
-                        enable_connect_protocol: block::Connect::Enabled,
-                        ..config::Settings::DEFAULT
+fn native_routes() {
+    Pair::bind()
+        .expect("H2 listener")
+        .run(
+            |source, listener| {
+                let plan = Plan::<KeyTag<0>>::new(
+                    Prepared {
+                        bind: listener.local_addr(),
+                        connections: conn::Capacity::fixed::<1>(),
+                        per_ip: None,
+                        direct_flights: Default::default(),
+                        backlog: socket::Backlog::fixed::<1>(),
+                        stream: Default::default(),
+                        transport: Default::default(),
+                        egress: Default::default(),
                     },
-                    ..config::Config::default()
-                })
-                .expect("server");
-                server
-                    .ingress()
-                    .ingest(client.output().first())
-                    .expect("native preface");
-                server.ingress().ingest(&wire).expect("native headers");
-                let head = std::iter::from_fn(|| server.ingress().poll_event())
-                    .find_map(|event| match event {
-                        Event::Head { head, .. } => Some(head),
-                        _ => None,
-                    })
-                    .expect("admitted native CONNECT head");
-                assert!(
-                    app.try_full(head).is_ok(),
-                    "classic and extended CONNECT routes"
-                );
-            }
-        },
-    );
-}
-
-#[test]
-fn full_asterisk() {
-    dope_test::run(
-        settings::Config::for_profile::<sark_fiber::Throughput>(),
-        |(), _, core| {
-            let driver = core.driver();
-            let binding = Binding::new(
-                driver.driver_ref().timer(),
-                owner::Capacity::new(NonZero::<u32>::MIN),
-            );
-            let app =
-                AgnApp::try_h2::<Identity, KeyTag<0>>(EmptyState::REF, Config::new(1), binding)
-                    .expect("generated runtime must bind");
-            let mut encoder = Encoder::try_new(4096).expect("encoder");
-            let mut block = Vec::new();
-            encoder
-                .try_encode(agnostic::ASTERISK.iter().copied(), &mut block)
-                .expect("fields");
-            let mut wire = Vec::new();
-            Headers::new(Id::FIRST_CLIENT, Boundary::More, Block::End, None, &block)
-                .expect("HEADERS")
-                .encode(&mut wire)
-                .expect("frame");
-            let client = Connection::<ClientRole>::try_new().expect("client");
-            let mut server = Connection::<ServerRole>::try_new().expect("server");
-            server
-                .ingress()
-                .ingest(client.output().first())
-                .expect("native preface");
-            server.ingress().ingest(&wire).expect("native headers");
-            let head = std::iter::from_fn(|| server.ingress().poll_event())
-                .find_map(|event| match event {
-                    Event::Head { head, .. } => Some(head),
-                    _ => None,
-                })
-                .expect("admitted native OPTIONS head");
-            assert!(app.try_full(head).is_ok(), "full OPTIONS route");
-        },
-    );
+                    settings::Receive::fixed::<64, { 32 << 10 }>(),
+                    CONFIG,
+                )
+                .expect("H2 plan")
+                .with_bound(listener);
+                let layout = Needs::from_tree(&plan)
+                    .and_then(|needs| needs.exact::<timing::Throughput>())
+                    .expect("H2 resources");
+                let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                {
+                    let result = source.run(
+                        layout,
+                        (),
+                        (),
+                        &mut reports,
+                        |(), _, core| {
+                            let mut watch = listener::Watch::new();
+                            let hash =
+                                HashState::new(&core.driver(), listener::Domain::for_listener(0));
+                            let prepared = plan
+                                .tasks(1)
+                                .prepare_in::<Identity, _, _, _, _>(
+                                    Identity,
+                                    hash,
+                                    &mut core.driver(),
+                                )
+                                .expect("H2 storage")
+                                .try_config(timers::Disabled, ())
+                                .expect("H2 protocol");
+                            let app = AgnApp::try_h2::<Identity, KeyTag<0>>(
+                                EmptyState::REF,
+                                Config::new(1),
+                                prepared.binding(core.driver().driver_ref()),
+                            )
+                            .expect("H2 application");
+                            let result = {
+                                let (watch, wait) = watch.split();
+                                let listener = prepared
+                                    .build(app, watch, &mut core.driver())
+                                    .expect("H2 listener");
+                                Session::run_for(core, listener, Duration::from_secs(2), |app| {
+                                    app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
+                                })
+                            };
+                            watch.finish(result)
+                        },
+                        |native| native.expect("native lifecycle"),
+                    );
+                    result
+                        .as_ref()
+                        .expect("H2 session")
+                        .as_ref()
+                        .expect("H2 execution");
+                }
+                assert!(reports.into_events().expect("H2 reclamation").is_empty());
+                Ok::<(), Infallible>(())
+            },
+            |address| {
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer");
+                let mut peer = Peer::new(&mut socket, &mut client);
+                peer.try_settings().expect("H2 settings");
+                let named = [
+                    Entry::pseudo(
+                        Pseudo::Method,
+                        field::literal!(Value::try_bytes(agnostic::FIELDS[0].value)),
+                    ),
+                    Entry::pseudo(
+                        Pseudo::Scheme,
+                        field::literal!(Value::try_bytes(agnostic::FIELDS[1].value)),
+                    ),
+                    Entry::pseudo(
+                        Pseudo::Path,
+                        field::literal!(Value::try_bytes(agnostic::FIELDS[2].value)),
+                    ),
+                ];
+                let options = [
+                    Entry::pseudo(
+                        Pseudo::Method,
+                        field::literal!(Value::try_bytes(agnostic::ASTERISK[0].value)),
+                    ),
+                    Entry::pseudo(
+                        Pseudo::Scheme,
+                        field::literal!(Value::try_bytes(agnostic::ASTERISK[1].value)),
+                    ),
+                    Entry::pseudo(
+                        Pseudo::Authority,
+                        field::literal!(Value::try_bytes(agnostic::ASTERISK[2].value)),
+                    ),
+                    Entry::pseudo(
+                        Pseudo::Path,
+                        field::literal!(Value::try_bytes(agnostic::ASTERISK[3].value)),
+                    ),
+                ];
+                let bad = agnostic::BAD_ENCODING.map(|entry| {
+                    Entry::new(
+                        Lower::try_bytes(entry.name).expect("field name"),
+                        Value::try_bytes(entry.value).expect("field value"),
+                    )
+                });
+                for (fields, extra, code, body) in [
+                    (
+                        named.as_slice(),
+                        [].as_slice(),
+                        b"418".as_slice(),
+                        Some(b"named-pair".as_slice()),
+                    ),
+                    (named.as_slice(), bad.as_slice(), b"400".as_slice(), None),
+                    (
+                        options.as_slice(),
+                        [].as_slice(),
+                        b"200".as_slice(),
+                        Some(b"ok".as_slice()),
+                    ),
+                ] {
+                    let stream = peer
+                        .client
+                        .streams()
+                        .headers()
+                        .request((fields, extra), Boundary::End)
+                        .expect("H2 request");
+                    peer.try_flush().expect("H2 request publication");
+                    let (fields, actual) = peer.try_response(stream).expect("H2 response");
+                    assert_eq!(
+                        fields
+                            .iter()
+                            .find(|entry| entry.name == b":status")
+                            .map(|entry| entry.value.as_slice()),
+                        Some(code),
+                    );
+                    if let Some(body) = body {
+                        assert_eq!(actual, body);
+                    }
+                }
+            },
+        )
+        .expect("generated H2 routes");
 }

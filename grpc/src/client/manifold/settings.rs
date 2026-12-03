@@ -1,13 +1,14 @@
 use core::marker::PhantomData;
 use std::{mem, num::NonZero, time};
 
-use dope::core::driver::{route, storage};
 use dope::core::driver::settings::errors;
+use dope::core::driver::{route, storage};
 use dope::manifold::client::port;
 use dope::manifold::client::session::codec::staging;
 use dope::manifold::client::session::ingress;
-use dope::manifold::service::health;
+use dope::manifold::network::client::topology::plan::{Local, Plan, Spec, Standard};
 use dope::manifold::network::connection::egress::metadata::arena;
+use dope::manifold::service::health;
 use errors::Claim;
 use hold::limits;
 use o3::{
@@ -16,8 +17,7 @@ use o3::{
     depot::{capacity, queue::resident},
 };
 use port::error;
-use sark_h2::client;
-use dope::manifold::network::client::topology::plan::{Local, Plan, Spec, Standard};
+use sark_h2::{ClientRole, conn::config::Validated};
 
 use crate::{
     client::{
@@ -25,7 +25,7 @@ use crate::{
         manifold::{channel, conn},
         state::plan,
     },
-    protocol::{request::Scheme, section},
+    protocol::request::Scheme,
 };
 
 const MAX_CONNECTIONS: usize = u32::MAX as usize;
@@ -75,7 +75,7 @@ impl<ID: route::Identity> Settings<ID> {
     }
 
     pub fn try_new(
-        carrier: client::Plan<section::Plan>,
+        carrier: Validated<ClientRole>,
         limits: config::Limits,
         waiters: usize,
     ) -> Result<Self, Error> {
@@ -118,9 +118,8 @@ impl<ID: route::Identity> storage::Create for Settings<ID> {
         Self: 'd,
         'd: 'p,
     {
-        let backing = arena::Store::try_lanes(
-            self.plan.staging.retained(), self.plan.staging.capacity(),
-        )?;
+        let backing =
+            arena::Store::try_lanes(self.plan.staging.retained(), self.plan.staging.capacity())?;
         let receive = builder.receive().buffer_len().into_nonzero().get() as usize;
         let policy = sark_h2::INGRESS_RETENTION;
         let receive = policy
@@ -162,7 +161,7 @@ impl Layout {
     /// Application owners can still exhaust the resident budget; storage build
     /// adds the actual native receive allowance.
     fn new(
-        carrier: client::Plan<section::Plan>,
+        carrier: Validated<ClientRole>,
         limits: config::Limits,
         waiters: usize,
     ) -> Result<Self, Error> {
@@ -170,15 +169,12 @@ impl Layout {
         let policy = sark_h2::INGRESS_RETENTION;
         let inbound = policy
             .try_limit(limits.input_max())
-            .and_then(|payload| {
-                payload.try_add(policy.try_limit(carrier.inbound_capacity())?.bytes())
-            })
+            .and_then(|payload| payload.try_add(policy.try_limit(carrier.input_cap())?.bytes()))
             .map_err(Error::InboundResidentCapacity)?;
         let waiters = NonZero::new(waiters).ok_or(Error::WaiterCapacity { capacity: waiters })?;
         const {
             assert!(
-                DEFAULT_WRITE_CHUNK
-                    >= sark_h2::conn::event::MIN_RETAINED_WRITE_PREFIX_CAPACITY
+                DEFAULT_WRITE_CHUNK >= sark_h2::conn::event::MIN_RETAINED_WRITE_PREFIX_CAPACITY
             );
         }
         let prefixes =
@@ -196,10 +192,11 @@ impl Layout {
         if resident > u32::MAX as usize {
             return Err(Error::EgressResidentWidth { resident });
         }
-        let retained = dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::new(
-            dope::net::link::egress::Entries::new(DEFAULT_EGRESS_ENTRIES),
-            dope::net::link::egress::Resident::new(resident as u32),
-        ));
+        let retained =
+            dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::new(
+                dope::net::link::egress::Entries::new(DEFAULT_EGRESS_ENTRIES),
+                dope::net::link::egress::Resident::new(resident as u32),
+            ));
         let staging = port::Plan::new(1, retained).map_err(Error::Staging)?;
         Ok(Self {
             protocol,

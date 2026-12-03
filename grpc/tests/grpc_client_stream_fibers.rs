@@ -4,15 +4,17 @@ use common::{
     codec::Bytes,
     grpc::{
         clients,
-        session::{StreamRequest, SumReply, SumRequest},
+        session::{StreamReq, SumReply, SumRequest},
         settings::Settings,
     },
 };
+use dope::manifold::network::listener::handler::failures;
 use dope_test::{fibers, harness::server::Pair};
+use o3::{alloc, base::Either};
 use prost::bytes::Buf as _;
 use sark_grpc::{
     Code, Reason,
-    client::{manifold::Error, receive::Decoded},
+    client::{config, manifold::Error, receive::Decoded},
     details::Diagnostic,
     encode::Prost,
     metadata::Metadata,
@@ -26,13 +28,16 @@ fn admission_and_retirement() {
     pair.run(
         move |context, listener| {
             let bank = Bank::try_new(server.connections.count(), server.limits)?;
-            let retired = server.try_serve_on(&bank, context, listener).expect("gRPC server runtime");
+            let retired = server.try_serve(&bank, context, listener, failures::Close, |native| {
+                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
+                }).expect("gRPC server runtime");
             assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
-            Ok::<_, o3::alloc::Error>(())
+            Ok::<_, alloc::Error>(())
         },
         |address| {
-            let limits = sark_grpc::client::config::Limits::default()
+            let limits = config::Limits::default()
                 .try_calls(1).expect("one call");
+            let mut retired = clients::Shutdown(None);
             clients::Plan::new(address, limits, 1).expect("gRPC client plan")
                 .enter(|app, client| {
                     fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
@@ -55,10 +60,10 @@ fn admission_and_retirement() {
                             result, Err(Error::Protocol(status))
                                 if matches!(Diagnostic::from(&status), Diagnostic::Decode(_))
                         ));
-                        let request = StreamRequest { a: 2, b: 3, count: 2 };
+                        let request = StreamReq { a: 2, b: 3, count: 2 };
                         let mut response = client.stream(
                             b"/benchmark.BenchmarkService/StreamSum", None, &metadata,
-                            Prost::<StreamRequest>::new(), &request,
+                            Prost::<StreamReq>::new(), &request,
                         ).await.expect("stream after unary retirement");
                         let mut results = Vec::new();
                         loop {
@@ -74,30 +79,36 @@ fn admission_and_retirement() {
                         }
                         assert_eq!(results, [5, 6]);
                     })).expect("native typed roundtrip");
-                }, &mut clients::Shutdown)
+                }, &mut retired,
+                    |native| native.expect("native gRPC runtime"),
+                )
                 .expect("gRPC client runtime");
+            assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
         },
     ).expect("manifold roundtrip");
 }
 
 #[test]
-fn tiny_input_preserves_control_progress() {
-    for (input_bytes, message_bytes) in [(0, 0), (1, 2), (2, 2)] {
+fn tiny_input_progress() {
+    for (capacity, bytes) in [(0, 0), (1, 2), (2, 2)] {
         let pair = Pair::bind().expect("gRPC server");
         let server = Settings::new(pair.addr(), Limits::default());
         pair.run(
             move |context, listener| {
                 let bank = Bank::try_new(server.connections.count(), server.limits)?;
-                let retired = server.try_serve_on(&bank, context, listener).expect("gRPC server runtime");
+                let retired = server.try_serve(&bank, context, listener, failures::Close, |native| {
+                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
+                }).expect("gRPC server runtime");
                 assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
-                Ok::<_, o3::alloc::Error>(())
+                Ok::<_, alloc::Error>(())
             },
             |address| {
                 use sark_grpc::client::config::{Input, Limits};
                 let defaults = Input::default();
-                let input = Input::try_new(1, 8, 1, defaults.segments(), input_bytes).expect("bounded input");
+                let input = Input::try_new(1, 8, 1, defaults.segments(), capacity).expect("bounded input");
                 let limits = Limits::default().try_calls(1).expect("one call")
-                    .try_input(input).expect("input").try_bytes(message_bytes).expect("message");
+                    .try_input(input).expect("input").try_bytes(bytes).expect("message");
+                let mut retired = clients::Shutdown(None);
                 clients::Plan::new(address, limits, 1).expect("client plan")
                     .enter(|app, client| {
                         fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
@@ -111,14 +122,14 @@ fn tiny_input_preserves_control_progress() {
                             drop(response);
                             let request = SumRequest { a: 1, b: 0 };
                             let result = client.unary(path, None, &metadata, Prost::<SumRequest, SumReply>::new(), &request).await;
-                            if input_bytes == 2 {
+                            if capacity == 2 {
                                 assert_eq!(result.expect("two-byte message fits").result, 1);
                             } else {
                                 let Error::Protocol(status) = result.err().expect("payload limit") else {
                                     panic!("expected payload error");
                                 };
                                 assert_eq!(status.code(), Code::ResourceExhausted);
-                                if message_bytes == 0 {
+                                if bytes == 0 {
                                     assert!(matches!(Diagnostic::from(&status), Diagnostic::Local { reason: Reason::MessageLarge, .. }));
                                 } else {
                                     assert!(matches!(Diagnostic::from(&status), Diagnostic::Capacity {
@@ -130,7 +141,10 @@ fn tiny_input_preserves_control_progress() {
                                 .await.expect("payload release preserves control progress");
                             assert_eq!(response.result, 0);
                         })).expect("tiny input roundtrip");
-                    }, &mut clients::Shutdown).expect("client runtime");
+                    }, &mut retired,
+                        |native| native.expect("native gRPC runtime"),
+                    ).expect("client runtime");
+                assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
             },
         ).expect("tiny input native connection");
     }
@@ -141,7 +155,6 @@ fn rejected_calls_reset() {
     use common::grpc::native::Peer;
     use dope::core::io::socket::Listener;
     use sark_core::manifold::schedule::Insert;
-    use sark_grpc::client::config;
     use sark_h2::{
         frame::{numbers::ErrorCode, payload::Payload},
         stream::Id,
@@ -166,8 +179,9 @@ fn rejected_calls_reset() {
                 .try_calls(1)
                 .expect("one gRPC call")
         };
+        let mut retired = clients::Shutdown(None);
         clients::Plan::new(listener.local_addr(), limits, 2).expect("two H2 slots")
-            .enter_peer(listener, |app, client, listener| {
+            .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
                 fibers::TEST.try_run(app, client.wait_active())
                     .expect("client drive").expect("active connection");
                 let mut peer = fibers::TEST.try_run(app, Peer::accept(listener, &[
@@ -230,21 +244,23 @@ fn rejected_calls_reset() {
                 assert_eq!(reset.0.into_u32(), if unary { 1 } else { 3 });
                 assert_eq!(reset.1, if unary { ErrorCode::Cancel } else { ErrorCode::RefusedStream });
                 drop(retained);
-            }, &mut clients::Shutdown,
+            }, &mut retired,
+                |native| native.expect("native gRPC runtime"),
             )
             .expect("gRPC client runtime");
+        assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
     }
 }
 
 #[test]
-fn sender_notification_survives_cancel() {
+fn sender_cancel_progress() {
     use std::{cell::Cell, task::Poll};
 
     use common::{
         grpc::native::{CancelSender, Peer, Sender, ZERO_WINDOW},
         messages::{Observed, Probe},
     };
-    use dope::core::executor::task::{self as abi, batch};
+    use dope::core::executor::task::{self, PollFn, batch, race::Race};
     use dope::core::io::socket::Listener;
     use sark_h2::frame::payload::Payload;
 
@@ -268,9 +284,10 @@ fn sender_notification_survives_cancel() {
             Output::try_new(1).expect("one output owner"),
         )
         .expect("distinct call slots");
+        let mut retired = clients::Shutdown(None);
         clients::Plan::with_waiters(listener.local_addr(), limits, limits.calls(), 2)
             .expect("two sender registrations")
-            .enter_peer(listener, |app, client, listener| {
+            .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
                 fibers::TEST.try_run(app, client.wait_active())
                     .expect("client drive").expect("active connection");
                 let mut peer = fibers::TEST.try_run(app, Peer::accept(listener, ZERO_WINDOW))
@@ -278,7 +295,7 @@ fn sender_notification_survives_cancel() {
                 let waiting = Cell::new(0);
                 let waiting = &waiting;
                 let calls = dope_fiber::fiber!('_ => async move {
-                    let root = abi::poll_fn(|context| Poll::Ready(context.root_waker())).await;
+                    let root = PollFn::new(|context| Poll::Ready(context.root_waker())).await;
                             let metadata = Metadata::new();
                             let message = Probe { encodes: Cell::new(0), bytes: vec![b'x'] };
                             let mut held = client.open_request(b"/proof/Held", None, &metadata)
@@ -339,8 +356,7 @@ fn sender_notification_survives_cancel() {
                                 matches!(frame, Payload::Headers(_))
                             }).await);
                         }
-                        // Wake only the race root: Join still requires each sender's own readiness.
-                        abi::poll_fn(|_| if waiting.get() == 2 { Poll::Ready(()) } else { Poll::Pending }).await;
+                        PollFn::new(|_| if waiting.get() == 2 { Poll::Ready(()) } else { Poll::Pending }).await;
                         peer.write(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 6]).await;
                         if opening {
                             loop {
@@ -356,16 +372,18 @@ fn sender_notification_survives_cancel() {
                         }
                         loop { peer.next(|_| ()).await; }
                     });
-                let result: Result<o3::base::Either<(), ()>, _> = fibers::TEST.try_run(app, abi::race::Race::new(calls, release));
-                assert!(matches!(result.expect("canceled notification must wake the surviving sender"), o3::base::Either::Left(())));
-            }, &mut clients::Shutdown,
+                let result: Result<Either<(), ()>, _> = fibers::TEST.try_run(app, Race::new(calls, release));
+                assert!(matches!(result.expect("canceled notification must wake the surviving sender"), Either::Left(())));
+            }, &mut retired,
+                |native| native.expect("native gRPC runtime"),
             )
             .expect("gRPC client runtime");
+        assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
     }
 }
 
 #[test]
-fn queued_cancellations_release_before_refill() {
+fn cancel_before_refill() {
     use common::grpc::native::{CANCELLATION_RESPONSES, DEFAULT_SETTINGS, Peer};
     use dope::core::io::socket::Listener;
     use sark_grpc::client::config::{Input, Limits};
@@ -379,8 +397,9 @@ fn queued_cancellations_release_before_refill() {
         .expect("two-byte messages")
         .try_input(Input::try_new(3, 8, 2, 16, 2).expect("two retained response bytes"))
         .expect("bounded input");
+    let mut retired = clients::Shutdown(None);
     clients::Plan::new(listener.local_addr(), limits, 3).expect("client plan")
-        .enter_peer(listener, |app, client, listener| {
+        .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
             fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                 client.wait_active().await.expect("active connection");
                 let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
@@ -417,13 +436,15 @@ fn queued_cancellations_release_before_refill() {
                 assert_eq!(cursor.remaining(), 2);
                 assert_eq!([cursor.get_u8(), cursor.get_u8()], *b"ok");
             })).expect("cancellation batch completes");
-        }, &mut clients::Shutdown,
+        }, &mut retired,
+            |native| native.expect("native gRPC runtime"),
         )
         .expect("gRPC client runtime");
+    assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
 }
 
 #[test]
-fn split_cancellation_preserves_reused_claim() {
+fn split_cancel_reuse() {
     use common::grpc::native::{
         Peer, SPLIT_RETAINED_RESPONSE, SPLIT_REUSED_RESPONSE, UNIMPLEMENTED_RESPONSE, ZERO_WINDOW,
     };
@@ -431,7 +452,7 @@ fn split_cancellation_preserves_reused_claim() {
     use sark_grpc::client::config::{Input, Limits, Output};
     use sark_h2::frame::{numbers::ErrorCode, payload::Payload};
 
-    for response_first in [false, true] {
+    for reverse in [false, true] {
         let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native H2 peer");
         let limits = Limits::try_new(
             2,
@@ -440,8 +461,9 @@ fn split_cancellation_preserves_reused_claim() {
             Output::try_new(1).expect("one request owner"),
         )
         .expect("bounded client");
+        let mut retired = clients::Shutdown(None);
         clients::Plan::new(listener.local_addr(), limits, 2).expect("client plan")
-            .enter_peer(listener, |app, client, listener| {
+            .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
                 fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                     client.wait_active().await.expect("active connection");
                     let mut peer = Peer::accept(listener, ZERO_WINDOW).await;
@@ -470,7 +492,7 @@ fn split_cancellation_preserves_reused_claim() {
                     let mut live = client.open_bidi(b"/proof/Reused", None, &metadata)
                         .await.expect("terminal consumption frees the only response claim");
                     assert!(fibers::TEST.poll_once(live.send(Bytes, &message)).await.is_none());
-                    if response_first {
+                    if reverse {
                         drop(response);
                         drop(send);
                     } else {
@@ -497,8 +519,10 @@ fn split_cancellation_preserves_reused_claim() {
                     }
                     drop(retained);
                 })).expect("both split drop orders preserve the reused call");
-            }, &mut clients::Shutdown,
+            }, &mut retired,
+                |native| native.expect("native gRPC runtime"),
             )
             .expect("gRPC client runtime");
+        assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
     }
 }

@@ -1,5 +1,6 @@
 use o3::buffer::segments;
 use sark_core::manifold::{Invoke, Route};
+use sark_core::route::Schema;
 use sark_http::payload::response::dispatch;
 use std::convert::Infallible;
 
@@ -24,14 +25,19 @@ impl Repeater {
 }
 
 impl Route<Self> for Repeater {
-    type Request = Request<'static>;
+    type Request = Request;
     type Kind = dispatch::Sync;
     type Stream<'d> = dispatch::Never;
     type Bound<'d> = bound::Max<bound::Unbounded, bound::AtMost<0>>;
 }
 
-impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
-    for Repeater
+impl<'d, 'value>
+    Invoke<
+        'd,
+        Self,
+        &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+        Infallible,
+    > for Repeater
 {
     type Response<'req>
         = Result<Fixed<[Entry<'req>; 1], storage::Shared>, Static<'d, [Entry<'req>; 0]>>
@@ -40,7 +46,12 @@ impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Inf
         Self: 'req;
 
     fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
-        _: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+        _: <Request as Schema>::View<
+            'req,
+            'd,
+            O,
+            &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+        >,
         state: &'state Self,
     ) -> Self::Response<'req>
     where

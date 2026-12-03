@@ -1,6 +1,6 @@
 use std::{cell::Cell, collections::VecDeque, pin::Pin, rc::Rc, task::Poll};
 
-use dope::core::executor::task::{PollCall, Stream};
+use dope::core::executor::task::{Stream, context::PollCall};
 
 #[derive(Default)]
 pub struct Trace {

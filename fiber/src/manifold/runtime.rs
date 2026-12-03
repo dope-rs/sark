@@ -60,18 +60,6 @@ pub trait TaskRoute<'d, State, I: Copy = (), Ranges: Copy + 'd = ()>:
             Stream = Self::Stream<'d>,
             Bound = Self::Bound<'d>,
         >;
-    type Reject: Into<route::Reject>;
-
-    fn invoke_task<'req>(
-        input: (
-            <Self::Request as route::Own<'d, I, Ranges>>::Input,
-            &'req State,
-            timer::Timer<'d>,
-        ),
-    ) -> impl Fiber<'d, Output = Result<Self::Output, Self::Reject>> + 'req
-    where
-        'd: 'req;
-
     fn invoke_ready<'req>(
         input: (
             <Self::Request as route::Own<'d, I, Ranges>>::Ready,

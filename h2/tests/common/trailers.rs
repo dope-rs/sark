@@ -12,6 +12,7 @@ use std::{
 use dope::core::driver::route::KeyTag;
 use o3::alloc;
 use sark_core::manifold::{Invoke, Route, stream::Boundary};
+use sark_core::route::Schema;
 use sark_h2::{
     frame,
     frame::{
@@ -38,23 +39,36 @@ use crate::common::{
 pub struct Echo<'a>(pub &'a Cell<usize>);
 
 impl Route<Self> for Echo<'_> {
-    type Request = Request<'static>;
+    type Request = Request;
     type Kind = dispatch::Sync;
     type Stream<'d> = dispatch::Never;
     type Bound<'d> = bound::Unbounded;
 }
 
-impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
-    for Echo<'_>
+impl<'d, 'value>
+    Invoke<
+        'd,
+        Self,
+        &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+        Infallible,
+    > for Echo<'_>
 {
     type Response<'req>
-        = Fixed<[headers::Entry<'req>; 1], &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>
+        = Fixed<
+        [headers::Entry<'req>; 1],
+        &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+    >
     where
         'd: 'req,
         Self: 'req;
 
     fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
-        request: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+        request: <Request as Schema>::View<
+            'req,
+            'd,
+            O,
+            &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+        >,
         state: &'state Self,
     ) -> Self::Response<'req>
     where

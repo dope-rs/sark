@@ -1,24 +1,32 @@
-use std::{cell::Cell, time::Duration};
+use std::{convert::Infallible, ops::ControlFlow, time::Duration};
 
 use dope::{
-    core::executor,
     core::{
-        BranchError,
-        driver::{route::KeyTag, settings::errors::Claim},
+        client::provider,
+        driver::route::KeyTag,
+        executor::{self, session::Session},
         io::socket::Listener,
+        topology::lending,
     },
     manifold::{
-        network::listener::{self as native, conn},
+        self,
+        network::{
+            listener::{self, conn},
+            wire,
+        },
         timing::interval::Interval,
     },
     runtime::random::HashState,
 };
 use sark_core::life;
-use sark_fiber::{Config, dope::manifold::network::wire};
-use sark_h1::server::run::prepare;
+use sark_fiber::{Config, Throughput, server::Build};
+use sark_h1::server::{date, run};
 use sark_http::payload::response::status;
 
-use crate::common::{route::body::OwnedReply, server};
+use crate::common::{
+    route::body::OwnedReply,
+    server::{DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS},
+};
 
 pub static LARGE_STATIC_BODY: [u8; 32 * 1024] = [b's'; 32 * 1024];
 
@@ -72,90 +80,85 @@ sark_fiber::define_route! {
     }
 }
 
-pub fn record(
-    terminal: fn(&dyn std::fmt::Debug) -> !,
-    client: impl FnOnce(std::net::SocketAddr),
-) -> Vec<&'static str> {
-    let (pair, plan) = server::Plan::isolated();
-    let mut events = Vec::new();
-    pair.run(
-        |context, listener| {
-            let audits = Cell::new(None);
-            try_run(
-                plan,
-                context,
-                listener,
-                events::Log(Cell::from_mut(&mut events), &audits),
-                &audits,
-                terminal,
-            )
-        },
-        client,
-    )
-    .expect("observed H1 server");
-    events
-}
-
-pub fn try_run(
-    plan: server::Http1Plan,
-    context: impl executor::Build<Shutdown: executor::Startup<Error: std::fmt::Debug>>,
-    listener: Listener,
-    observer: impl for<'d> life::Observer<conn::Id<'d, KeyTag<{ server::HTTP_LISTENER_ID }>>, u64>,
-    audits: &Cell<Option<life::audit::Snapshot>>,
-    terminal: fn(&dyn std::fmt::Debug) -> !,
-) -> Result<(), BranchError<prepare::Error, Claim>> {
-    let mut reports = server::Plan::try_reports(&plan).map_err(BranchError::Second)?;
-    let (plan, clock, layout) = plan.with_bound(listener).prepare()?;
-    let generation = match context.try_build(layout) {
-        Ok(generation) => generation,
-        Err(cause) => terminal(&("driver creation", cause.kind())),
-    };
-    let result = generation.run(
-        (),
-        (),
-        |(), _, session| {
-            let (install, deadline) = plan.into_install(wire::Identity);
-            let hash = HashState::new(&session.driver(), native::Domain::for_listener(0));
-            let prepared = install
-                .prepare(hash, &mut session.driver())
-                .expect("listener preparation");
-            let binding = prepared.binding(session.driver().driver_ref());
-            let app = KeepAliveDispatch::try_new(
-                &(),
-                Config::new(server::MAX_CONNECTIONS),
-                life::mode::Observed::new(observer),
-                binding,
-                deadline,
-                &clock,
-            )
-            .expect("observed app");
-            let watch = native::Watch::new();
-            let listener = prepared
-                .build(app, &watch, &mut session.driver())
-                .expect("listener build");
-            let date = Interval::<KeyTag<{ server::DATE_UPDATER_ID }>>::every_second(
-                &mut session.driver(),
-            )
-            .expect("Date interval");
-            let root = sark_h1::server::run::Root::new(listener, &clock, date);
-            let outcome = session.with_quiesce(root, Duration::from_secs(2), |app| app.run());
-            match &outcome {
-                Ok(Ok(_)) => {}
-                Ok(Err(cause)) => terminal(&("drive", cause)),
-                Err(cause) => terminal(&("session", cause.cause())),
+impl KeepAliveDispatch {
+    pub fn try_run<C, O>(
+        plan: run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
+        context: C,
+        listener: Listener,
+        observer: O,
+    ) -> Result<
+        executor::Requested<C::Shutdown>,
+        provider::Error<
+            (
+                O,
+                run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
+                date::Clock,
+            ),
+            Build<Infallible>,
+            executor::Requested<C::Shutdown>,
+            listener::ExecutionError,
+            C::Shutdown,
+        >,
+    >
+    where
+        C: executor::Build,
+        O: for<'d> life::Observer<conn::Id<'d, KeyTag<HTTP_LISTENER_ID>>, u64>,
+    {
+        let (plan, clock, layout) = plan
+            .with_bound(listener)
+            .prepare()
+            .map_err(|cause| provider::Error::build(Build::Prepare(cause)))?;
+        let exec = match context.try_build(layout) {
+            Ok(exec) => exec,
+            Err(cause) => {
+                return Err(provider::Error::Create {
+                    operation: (observer, plan, clock),
+                    cause,
+                });
             }
-            drop(outcome);
-            assert!(watch.error().is_none(), "listener accept");
-        },
-        &mut reports,
-    );
-    result
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("driver retirement");
-    assert_eq!(audits.get(), None);
-    server::reclaimed(&reports);
-    Ok(())
+        };
+        provider::Error::completed(exec.run(
+            (),
+            (observer, plan, clock),
+            |(observer, plan, clock), _, session| {
+                let (install, deadline) = plan.into_install(wire::Identity);
+                let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+                let prepared = install
+                    .prepare(hash, &mut session.driver())
+                    .map_err(manifold::BuildError::Create)
+                    .map_err(Build::Listener)
+                    .map_err(lending::Error::Build)?;
+                let binding = prepared.binding(session.driver().driver_ref());
+                let app = Self::try_new(
+                    &(),
+                    Config::new(MAX_CONNECTIONS),
+                    life::mode::Observed::new(observer),
+                    binding,
+                    deadline,
+                    &clock,
+                )
+                .map_err(manifold::BuildError::Factory)
+                .map_err(Build::Listener)
+                .map_err(lending::Error::Build)?;
+                let watch = listener::Watch::new();
+                let listener = prepared
+                    .build(app, &watch, &mut session.driver())
+                    .map_err(manifold::BuildError::Create)
+                    .map_err(Build::Listener)
+                    .map_err(lending::Error::Build)?;
+                let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(&mut session.driver())
+                    .map_err(manifold::BuildError::Create)
+                    .map_err(Build::Listener)
+                    .map_err(lending::Error::Build)?;
+                let root = run::Root::new(listener, &clock, date);
+                let outcome = Session::run_for(session, root, Duration::from_secs(2), |app| {
+                    app.run(()).map(ControlFlow::Continue)
+                });
+                watch.finish(outcome).map_err(lending::Error::Run)
+            },
+            &mut (),
+        ))
+    }
 }
 
 pub mod encoding;

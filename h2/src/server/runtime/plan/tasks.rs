@@ -1,9 +1,12 @@
+use crate::server::task::{self, timers};
+use o3::buffer::segments;
 use std::{convert::Infallible, marker, mem};
 
 use dope::core::driver;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::manifold;
 use dope::manifold::app::{creation, env, receive};
+use dope::manifold::app::receive::limits::Budget;
 use dope::manifold::network::connection::egress::exec;
 use dope::manifold::network::connection::pool::change;
 use dope::manifold::network::listener;
@@ -29,7 +32,7 @@ type Bound<'watch, 'w, 'd, ID, R, W, M, D, P, A = (), G = R> = listener::Listene
     'w,
     'd,
     ID,
-    App<'d, ID, A, W, P, o3::buffer::segments::raw::Data<'d, (), Infallible>, (R, M, D), G>,
+    App<'d, ID, A, W, P, segments::raw::Data<'d, (), Infallible>, (R, M, D), G>,
     env::Bundle<tcp::Tcp, W, timing::Throughput>,
 >;
 
@@ -75,9 +78,9 @@ where
     B: change::Prepare<'w, 'd, ID, W>,
     E: data::raw::Payload<'d> + 'd,
 {
-    pub fn try_configure<G, A: app::Spec<'d, G>, D>(
+    pub fn try_config<G, A: app::Spec<'d, G>, D>(
         self,
-        deadlines: D,
+        policy: D,
         service: A,
     ) -> Result<
         Prepared<
@@ -92,10 +95,7 @@ where
             M,
             P,
             (
-                server::Config,
-                usize,
-                config::Config,
-                o3::buffer::hold::limits::Bound,
+                server::Plan<Budget>,
                 A,
                 D,
                 marker::PhantomData<fn() -> G>,
@@ -106,17 +106,18 @@ where
         let limits = self.protocol.config();
         let resident = self.protocol.resident_len();
         let machine = self.protocol.build()?;
-        let retention = crate::INGRESS_RETENTION
+        let retained = crate::INGRESS_RETENTION
             .try_limit(service.layout().bytes())
             .map_err(config::Error::IngressBudgetOverflow)?;
         Ok(Prepared {
             protocol: (
-                limits,
-                resident,
-                machine,
-                retention,
+                server::Plan {
+                    config: limits,
+                    receive: Budget::new(retained, resident),
+                    protocol: machine,
+                },
                 service,
-                deadlines,
+                policy,
                 marker::PhantomData,
             ),
             fault: self.fault,
@@ -140,10 +141,7 @@ impl<'w, 'd: 'w, ID: Identity + 'd, W, B, E, K: Copy + 'd, X: exec::Mode, M, P, 
         M,
         P,
         (
-            server::Config,
-            usize,
-            config::Config,
-            o3::buffer::hold::limits::Bound,
+            server::Plan<Budget>,
             A,
             D,
             marker::PhantomData<fn() -> G>,
@@ -165,10 +163,10 @@ where
         manifold::BuildError<Failure<Infallible>>,
     >
     where
-        R: crate::server::task::TaskCases<'d, ID>,
+        R: task::raw::Cases<'d, ID>,
         A: app::Select<'d, R, G>,
-        D: crate::server::task::timers::Policy<'d>,
-        App<'d, ID, A, W, P, o3::buffer::segments::raw::Data<'d, (), Infallible>, (R, M, D), G>:
+        D: timers::Policy<'d>,
+        App<'d, ID, A, W, P, segments::raw::Data<'d, (), Infallible>, (R, M, D), G>:
             handler::Application<
                     'w,
                     'd,
@@ -180,27 +178,24 @@ where
                     EgressMode = X,
                 >,
     {
-        let (limits, resident, machine, retention, service, deadlines, _) = self.protocol;
+        let (plan, service, policy, _) = self.protocol;
         let app = App::<
             'd,
             ID,
             A,
             W,
             P,
-            o3::buffer::segments::raw::Data<'d, (), Infallible>,
+            segments::raw::Data<'d, (), Infallible>,
             (R, M, D),
             G,
         >::try_task(
             router,
-            limits,
-            resident,
-            machine,
+            plan,
             self.task_cap,
             self.mode,
-            deadlines,
+            policy,
             self.fault,
             service,
-            retention,
         )
         .map_err(manifold::BuildError::Factory)?;
         self.listener

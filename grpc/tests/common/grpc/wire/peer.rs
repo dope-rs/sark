@@ -12,7 +12,7 @@ use sark_h2::{
 };
 use sark_http::field::{self, Entry, Lower, Pseudo, Value};
 
-use super::Failure;
+use crate::common::grpc::wire::Failure;
 
 pub struct Peer<'d> {
     pub socket: TcpStream,
@@ -81,7 +81,7 @@ impl<'d> Peer<'d> {
 
     pub fn try_flush(&mut self) -> Result<(), Failure> {
         loop {
-            let bytes = self.client.output().first();
+            let bytes = self.client.output().0;
             if bytes.is_empty() {
                 return Ok(());
             }

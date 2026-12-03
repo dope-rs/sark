@@ -60,5 +60,8 @@ impl<'a: 'd, 'd, const N: usize> From<&'a [u8; N]> for Chunk<'d> {
 
 const _: () = {
     assert!(size_of::<Chunk<'static>>() == size_of::<Shared<resident::State<'static>>>());
-    assert!(size_of::<Option<Chunk<'static>>>() == size_of::<Option<Shared<resident::State<'static>>>>());
+    assert!(
+        size_of::<Option<Chunk<'static>>>()
+            == size_of::<Option<Shared<resident::State<'static>>>>()
+    );
 };

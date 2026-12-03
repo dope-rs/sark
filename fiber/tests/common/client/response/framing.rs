@@ -6,7 +6,8 @@ pub const CHUNK: usize = 16 * 1024;
 pub const CHUNKS: usize = 160;
 pub const BODY: usize = 16 * 1024 * 1024;
 
-pub const CHUNKED: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+pub const CHUNKED: &[u8] =
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
      5\r\nhello\r\n7\r\n, world\r\n0\r\n\r\n";
 
 pub fn segmented(stream: &mut &Stream<'_>) -> Result<(), Error> {
@@ -48,7 +49,8 @@ pub fn single(stream: &mut &Stream<'_>) -> Result<(), Error> {
     stream.write_all(b"\r\n0\r\n\r\n")
 }
 
-pub const TRAILERS: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+pub const TRAILERS: &[u8] =
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
      3\r\nabc\r\n3\r\ndef\r\n0\r\nX-Checksum: 42\r\n\r\n";
 
 pub const BUFFERED_EOF: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbody until EOF";

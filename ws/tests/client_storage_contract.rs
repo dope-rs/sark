@@ -1,3 +1,6 @@
+use dope_test::reclaim;
+use dope::net::link::egress;
+use dope::core::executor::Build as _;
 use std::{mem, time};
 
 use dope::core::driver::settings;
@@ -25,16 +28,17 @@ fn handles_are_one_pointer() {
 #[test]
 fn ws_storage_layout() {
     use dope::manifold::network::client::topology::plan;
-    let mut retired = dope_test::reclaim::Events(Vec::new());
+    let mut retired = reclaim::Events(Vec::new());
     {
         let config = Config::new("127.0.0.1", "/");
         let config = config.expect("WebSocket configuration");
         let plan = Port::factory(config.message(1).outbound(1), 1, 1);
         let plan = plan.expect("WebSocket factory");
-        creation::try_run(
+        ().run(
             settings::Config::for_profile::<Balanced>(),
             plan,
             (),
+            &mut retired,
             |(), storage, _| {
                 assert!(matches!(
                     storage
@@ -50,10 +54,10 @@ fn ws_storage_layout() {
                     1,
                     plan::Spec::new(base, max)
                         .expect("valid backoff")
-                        .with_egress(dope::net::link::egress::Config::shared(
-                            dope::net::link::egress::Credit::new(
-                                dope::net::link::egress::Entries::new(2),
-                                dope::net::link::egress::Resident::new(16_523),
+                        .with_egress(egress::Config::shared(
+                            egress::Credit::new(
+                                egress::Entries::new(2),
+                                egress::Resident::new(16_523),
                             ),
                         )),
                 );
@@ -64,13 +68,7 @@ fn ws_storage_layout() {
                     "the installed WebSocket port retains its exact egress plan"
                 );
             },
-            &mut retired,
-            |result| {
-                result
-                    .as_ref()
-                    .map_err(creation::Error::cause)
-                    .expect("WebSocket storage lifecycle");
-            },
+            |native| native.expect("WebSocket storage lifecycle"),
         );
     };
     let retired = retired.0;

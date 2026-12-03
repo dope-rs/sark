@@ -4,7 +4,7 @@ use core::mem;
 use common::life::{Events, NativeStream};
 use o3::buffer::hold;
 use sark_core::{
-    body::credit::Evidence as _,
+    body::credit,
     life::{
         self, audit, exchange,
         mode::{Disabled, Observed},
@@ -21,7 +21,7 @@ fn keeps_exchange_tag() {
     });
     let mut session = Session::default();
     let first = sequence::Mode::open(&mut mode, &mut session, 0_u8);
-    life::Mode::body(&mut mode, first).head();
+    credit::Mutation::Head.record(&mut life::Mode::body(&mut mode, first));
     let charge = hold::Charge::from_owner(41, 64);
     let tag = sequence::Mode::tag(&mode, first, charge);
     assert_eq!(
@@ -30,7 +30,7 @@ fn keeps_exchange_tag() {
     );
 
     let second = sequence::Mode::open(&mut mode, &mut session, 0_u8);
-    life::Mode::body(&mut mode, second).head();
+    credit::Mutation::Head.record(&mut life::Mode::body(&mut mode, second));
     life::Mode::<u8, u64>::audit(&mut mode, 0, audit::Snapshot::default);
 
     assert!(sequence::Mode::transport(&mode, 0, tag) == Some((first, charge)));

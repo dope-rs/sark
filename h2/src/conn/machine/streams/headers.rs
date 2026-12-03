@@ -53,7 +53,9 @@ where
         let stream = self
             .conn
             .status()
-            .stream_key(id)
+            .streams()
+            .get(id)
+            .map(|(key, _)| key)
             .ok_or(conn::Error::UnknownStream(id))?;
         self.trail_key(stream, source)
     }
@@ -89,7 +91,7 @@ where
             egress,
             state:
                 state::State {
-                    settings,
+                    peer,
                     active_streams: active,
                     ..
                 },
@@ -107,7 +109,7 @@ where
         };
         egress.headers.prepare(
             source,
-            &settings.peer,
+            peer,
             stream::raw::Marked::new(key, matches!(boundary, Boundary::End)),
             send,
         )
@@ -207,13 +209,13 @@ where
         match result {
             ControlFlow::Continue(()) => Ok(()),
             ControlFlow::Break(full) => {
-                self.discard(key);
+                let _ = self.discard(key);
                 Err(full.into())
             }
         }
     }
 
-    pub fn discard(&mut self, key: stream::Key) -> bool {
+    pub fn discard(&mut self, key: stream::Key) -> ControlFlow<()> {
         self.conn.egress.headers.discard(key)
     }
 }
@@ -243,7 +245,7 @@ where
         {
             return Err(conn::Error::StreamGoneAway);
         }
-        let limit = match self.conn.state.settings.peer.max_concurrent_streams {
+        let limit = match self.conn.state.peer.max_concurrent_streams {
             Some(limit) => limit as usize,
             None => usize::MAX,
         };
@@ -254,8 +256,8 @@ where
             .next_local()
             .ok_or(conn::Error::StreamIdExhausted)?;
         let proof = next.id();
-        let send = self.conn.state.settings.peer.initial_window_size;
-        let recv = self.conn.state.settings.local.initial_window_size;
+        let send = self.conn.state.peer.initial_window_size;
+        let recv = self.conn.state.local.initial_window_size;
         let active = self.conn.state.active_streams.store.local_len();
         if active >= limit {
             return Err(conn::Error::StreamLimit { active, limit });
@@ -272,13 +274,7 @@ where
             outbound,
             headers: encoder,
         } = &mut self.conn.egress;
-        let method = encoder.encode(
-            outbound,
-            key,
-            source,
-            boundary,
-            &self.conn.state.settings.peer,
-        )?;
+        let method = encoder.encode(outbound, key, source, boundary, &self.conn.state.peer)?;
         vacant.insert(
             stream::Lifecycle::open_local(boundary, method),
             send,
@@ -307,7 +303,9 @@ where
         let stream = self
             .conn
             .status()
-            .stream_key(id)
+            .streams()
+            .get(id)
+            .map(|(key, _)| key)
             .ok_or(conn::Error::UnknownStream(id))?;
         self.respond_key(stream, source, boundary)
     }

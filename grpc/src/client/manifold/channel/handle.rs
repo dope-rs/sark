@@ -1,6 +1,6 @@
 use std::{borrow::BorrowMut, marker::PhantomData, mem, pin::Pin, task};
 
-use dope::core::executor::task::{Fiber, PollCall};
+use dope::core::executor::task::{Fiber, context::PollCall};
 use dope::{
     core::client,
     core::driver::{

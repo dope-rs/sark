@@ -51,7 +51,7 @@ fn forwards_never_indexed() {
         .expect("target preface");
     target
         .ingress()
-        .ingest(forward.output().first())
+        .ingest(forward.output().0)
         .expect("decode forwarded fields");
     let fields = target
         .ingress()

@@ -5,7 +5,7 @@ pub(crate) use client::Client;
 
 pub mod sessions;
 
-pub mod observer;
+pub mod probe;
 
 pub mod proof;
 

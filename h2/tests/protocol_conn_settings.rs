@@ -42,16 +42,16 @@ fn applies_peer_settings() {
         Some(Event::PrefaceComplete)
     ));
 
-    let initial = conn.status().send_window().value();
+    let initial = conn.status().flow().send_window().value();
     let peer = Controls::new(Ack::Required)
         .try_settings(&[(SettingId::InitialWindowSize as u16, 100_000)])
         .expect("protocol fixture");
     conn.ingress()
         .ingest(&peer)
         .expect("valid protocol fixture must be accepted");
-    assert_eq!(conn.status().send_window().value(), initial);
-    assert_eq!(conn.settings().peer().initial_window_size, 100_000);
-    let out = conn.output().first();
+    assert_eq!(conn.status().flow().send_window().value(), initial);
+    assert_eq!(conn.status().peer().initial_window_size, 100_000);
+    let out = conn.output().0;
     let h = Header::parse(out).expect("valid protocol fixture must be accepted");
     assert!((h.kind) == (frame::numbers::Type::Settings));
     assert!(h.flags.contains(Flags::ACK));
@@ -75,7 +75,7 @@ fn emits_settings_ack() {
     conn.ingress()
         .ingest(&ack)
         .expect("valid protocol fixture must be accepted");
-    assert!(conn.output().first().is_empty());
+    assert!(conn.output().0.is_empty());
     assert!(matches!(
         conn.ingress().poll_event(),
         Some(Event::SettingsAck)
@@ -200,10 +200,10 @@ fn client_applies_settings() {
     conn.ingress()
         .ingest(&peer)
         .expect("valid protocol fixture must be accepted");
-    assert_eq!(conn.settings().peer().header_table_size, 8192);
-    assert_eq!(conn.settings().table_cap(), 4096);
-    assert_eq!(conn.settings().table_limit(), 4096);
-    let out = conn.output().first();
+    assert_eq!(conn.status().peer().header_table_size, 8192);
+    assert_eq!(conn.encoder().capacity(), 4096);
+    assert_eq!(conn.encoder().max_size(), 4096);
+    let out = conn.output().0;
     let h = Header::parse(out).expect("valid protocol fixture must be accepted");
     assert!((h.kind) == (frame::numbers::Type::Settings));
     assert!(h.flags.contains(Flags::ACK));
@@ -261,11 +261,12 @@ fn peer_table_sets_limit() {
     assert!(foot == initial.hpack_foot());
     assert_eq!(foot.allocations(), 2);
 
-    let mut conn = Connection::<ClientRole>::from_plan(valid)
+    let mut conn: Connection<ClientRole> = valid
+        .open()
         .expect("valid protocol fixture must be accepted");
-    assert_eq!(conn.settings().local().header_table_size, 64);
-    assert_eq!(conn.settings().table_cap(), 8192);
-    assert_eq!(conn.settings().table_limit(), 4096);
+    assert_eq!(conn.status().local().header_table_size, 64);
+    assert_eq!(conn.encoder().capacity(), 8192);
+    assert_eq!(conn.encoder().max_size(), 4096);
     assert!(matches!(
         conn.ingress().poll_event(),
         Some(Event::PrefaceComplete)
@@ -278,9 +279,9 @@ fn peer_table_sets_limit() {
     conn.ingress()
         .ingest(&maximum)
         .expect("valid protocol fixture must be accepted");
-    assert_eq!(conn.settings().peer().header_table_size, u32::MAX);
-    assert_eq!(conn.settings().table_cap(), 8192);
-    assert_eq!(conn.settings().table_limit(), 8192);
+    assert_eq!(conn.status().peer().header_table_size, u32::MAX);
+    assert_eq!(conn.encoder().capacity(), 8192);
+    assert_eq!(conn.encoder().max_size(), 8192);
     assert!(matches!(
         conn.ingress().poll_event(),
         Some(Event::SettingsApplied)
@@ -293,8 +294,8 @@ fn peer_table_sets_limit() {
     conn.ingress()
         .ingest(&shrink)
         .expect("valid protocol fixture must be accepted");
-    assert_eq!(conn.settings().table_cap(), 8192);
-    assert_eq!(conn.settings().table_limit(), 128);
+    assert_eq!(conn.encoder().capacity(), 8192);
+    assert_eq!(conn.encoder().max_size(), 128);
     assert!(matches!(
         conn.ingress().poll_event(),
         Some(Event::SettingsApplied)
@@ -304,8 +305,8 @@ fn peer_table_sets_limit() {
     conn.ingress()
         .ingest(&maximum)
         .expect("valid protocol fixture must be accepted");
-    assert_eq!(conn.settings().table_cap(), 8192);
-    assert_eq!(conn.settings().table_limit(), 8192);
+    assert_eq!(conn.encoder().capacity(), 8192);
+    assert_eq!(conn.encoder().max_size(), 8192);
 }
 
 #[test]
@@ -327,7 +328,7 @@ fn duplicate_keeps_shrink() {
         .request([field::literal!(entry(b":method", b"GET"))], Boundary::End)
         .expect("request after settings");
     assert_eq!(
-        &conn.output().first()[frame::HEADER_LEN..],
+        &conn.output().0[frame::HEADER_LEN..],
         &[0x3f, 0xe1, 0x07, 0x3f, 0xe1, 0x1f, 0x82],
     );
 }
@@ -353,14 +354,14 @@ fn invalid_keeps_encoder() {
             value: 15_000,
         })
     ));
-    assert_eq!(conn.settings().peer().header_table_size, 4096);
-    assert_eq!(conn.settings().table_limit(), 4096);
-    assert!(conn.output().first().is_empty());
+    assert_eq!(conn.status().peer().header_table_size, 4096);
+    assert_eq!(conn.encoder().max_size(), 4096);
+    assert!(conn.output().0.is_empty());
     conn.streams()
         .headers()
         .request([field::literal!(entry(b":method", b"GET"))], Boundary::End)
         .expect("unchanged encoder after rejected settings");
-    assert_eq!(&conn.output().first()[frame::HEADER_LEN..], &[0x82]);
+    assert_eq!(&conn.output().0[frame::HEADER_LEN..], &[0x82]);
 }
 
 #[test]
@@ -423,7 +424,7 @@ fn ignores_unknown_setting() {
             .ingest(chunk)
             .expect("fragmented settings must be accepted");
     }
-    assert_eq!(conn.settings().peer().header_table_size, 9999);
+    assert_eq!(conn.status().peer().header_table_size, 9999);
     assert!(matches!(
         conn.ingress().poll_event(),
         Some(Event::SettingsApplied)

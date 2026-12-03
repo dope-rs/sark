@@ -5,10 +5,7 @@ use o3::{
     buffer::{Residency, hold, segments},
     depot::{
         array::Index,
-        queue::{
-            group,
-            group::capacity,
-        },
+        queue::{group, group::capacity},
     },
 };
 
@@ -100,23 +97,6 @@ pub(super) struct Taken<'a> {
     pub(super) resident: &'a mut usize,
     pub(super) charge: usize,
     pub(super) retained: usize,
-}
-
-pub(crate) enum Write<'d> {
-    Buffered {
-        written: usize,
-        accepted: Option<flow::Reserved>,
-    },
-    Split {
-        prefix_len: usize,
-        credit: flow::Reserved,
-        body: segments::raw::Data<'d, (), core::convert::Infallible>,
-    },
-    Owned {
-        stream: stream::Key,
-        prefix_len: usize,
-        body: segments::raw::Data<'d, (), core::convert::Infallible>,
-    },
 }
 
 impl Inline {
@@ -559,7 +539,11 @@ const _: () = {
     assert!(size_of::<Ledger<'static>>() == size_of::<(group::Ledger<Payload, 1>, usize, usize)>());
     assert!(
         size_of::<Entry<'static, 'static>>()
-            == size_of::<(group::raw::Entry<'static, Payload, 1>, &mut usize, &mut usize)>()
+            == size_of::<(
+                group::raw::Entry<'static, Payload, 1>,
+                &mut usize,
+                &mut usize
+            )>()
     );
     assert!(
         size_of::<Front<'static, 'static>>()

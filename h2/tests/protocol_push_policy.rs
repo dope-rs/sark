@@ -1,7 +1,10 @@
+use o3::buffer::storage::Shared;
+use sark_http::field::metadata::section::rules;
+
 use common::{
     hpack::{Fields, GET},
     protocol::{
-        self, Session,
+        Session,
         conn::Controls,
         session::{Frame, Wire},
     },
@@ -32,11 +35,13 @@ use crate::common::protocol::session::Authority;
 fn accepts_push_before_ack() {
     let mut local = Settings::DEFAULT;
     local.enable_push = config::Push::Disabled;
-    let mut conn = Connection::<ClientRole>::try_push::<Authority>(config::Config {
-        local_settings: local,
-        recv_window_target: 65_535,
-        ..Config::default()
-    })
+    let mut conn = Connection::<ClientRole, rules::RetainRaw, Shared, Authority>::with_config(
+        config::Config {
+            local_settings: local,
+            recv_window_target: 65_535,
+            ..Config::default()
+        },
+    )
     .expect("protocol scenario precondition");
     Session::new(&mut conn)
         .try_prime()
@@ -68,12 +73,13 @@ fn accepts_push_before_ack() {
         conn.ingress().poll_event(),
         Some(Event::PushPromise { .. })
     ));
-    assert!(
-        (conn
+    assert!(matches!(
+        conn
             .status()
-            .stream_state(Id::new(2).expect("fixture domain")))
-            == (Some(stream::State::ReservedRemote))
-    );
+            .streams()
+            .get(Id::new(2).expect("fixture domain")),
+        Some((_, value)) if value.state() == stream::State::ReservedRemote
+    ));
 }
 
 #[test]
@@ -126,22 +132,24 @@ fn rejects_push_after_ack() {
         )))
     ));
     assert!(
-        (conn
-            .status()
-            .stream_state(Id::new(2).expect("fixture domain")))
-        .is_none()
+        conn.status()
+            .streams()
+            .get(Id::new(2).expect("fixture domain"))
+            .is_none()
     );
     assert!(conn.ingress().poll_event().is_none());
 }
 
 #[test]
 fn push_respects_capacity() {
-    let mut conn = Connection::<ClientRole>::try_push::<Authority>(config::Config {
-        local_settings: Settings::DEFAULT,
-        recv_window_target: 65_535,
-        stream_capacity: 2,
-        ..Config::default()
-    })
+    let mut conn = Connection::<ClientRole, rules::RetainRaw, Shared, Authority>::with_config(
+        config::Config {
+            local_settings: Settings::DEFAULT,
+            recv_window_target: 65_535,
+            stream_capacity: 2,
+            ..Config::default()
+        },
+    )
     .expect("protocol scenario precondition");
     Session::new(&mut conn)
         .try_prime()
@@ -167,12 +175,13 @@ fn push_respects_capacity() {
                 .expect("protocol fixture"),
         )
         .expect("protocol scenario precondition");
-    assert!(
-        (conn
+    assert!(matches!(
+        conn
             .status()
-            .stream_state(Id::new(2).expect("fixture domain")))
-            == (Some(stream::State::ReservedRemote))
-    );
+            .streams()
+            .get(Id::new(2).expect("fixture domain")),
+        Some((_, value)) if value.state() == stream::State::ReservedRemote
+    ));
 
     while conn.ingress().poll_event().is_some() {}
     conn.ingress()
@@ -183,7 +192,7 @@ fn push_respects_capacity() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        (Wire::new(conn.output().first())
+        (Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol fixture"))
             == (Some((
@@ -194,7 +203,9 @@ fn push_respects_capacity() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(4).expect("fixture domain"))
+            .streams()
+            .get(Id::new(4).expect("fixture domain"))
+            .is_some()
     );
 }
 
@@ -210,7 +221,7 @@ fn all_push_hpack_splits() {
     .expect("protocol fixture");
 
     for split in 0..=block.len() {
-        let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+        let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
         Session::new(&mut conn)
             .try_start()
             .expect("protocol scenario precondition");

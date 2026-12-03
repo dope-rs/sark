@@ -1,23 +1,19 @@
+use crate::common::protocol::Session;
 pub mod common;
 
 use common::{
     hpack::{Fields, GET},
-    protocol::{
-        self,
-        session::{Frame, Wire},
-    },
+    protocol::session::{Frame, Wire},
 };
 use sark_core::manifold::stream::Boundary;
-use sark_h2::{
-    ServerRole, frame, frame::numbers::ErrorCode, stream::Id,
-};
+use sark_h2::{ServerRole, frame, frame::numbers::ErrorCode, stream::Id};
 
 #[test]
 fn post_goaway_refuses_head() {
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     let id = Id::new(3).expect("fixture domain");
     for split in [block.len(), block.len() / 2] {
-        let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+        let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
         conn.control().goaway(ErrorCode::NoError);
         conn.transfer().drain(usize::MAX);
 
@@ -43,17 +39,17 @@ fn post_goaway_refuses_head() {
                 .expect("refused CONTINUATION");
         }
 
-        assert!(!conn.status().has_stream(id));
+        assert!(!conn.status().streams().get(id).is_some());
         assert!(conn.ingress().poll_event().is_none());
         assert_eq!(
-            Wire::new(conn.output().first())
+            Wire::new(conn.output().0)
                 .try_reset()
                 .expect("protocol fixture"),
             Some((id, ErrorCode::RefusedStream))
         );
         conn.transfer().drain(usize::MAX);
 
-        let window = conn.status().recv_window().value();
+        let window = conn.status().flow().recv_window().value();
         conn.ingress()
             .ingest(
                 &Frame::new(3, b"x")
@@ -61,7 +57,7 @@ fn post_goaway_refuses_head() {
                     .expect("protocol fixture"),
             )
             .expect("refused stream remains closed");
-        assert_eq!(conn.status().recv_window().value(), window - 1);
+        assert_eq!(conn.status().flow().recv_window().value(), window - 1);
         conn.transfer().drain(usize::MAX);
 
         conn.ingress()
@@ -72,7 +68,7 @@ fn post_goaway_refuses_head() {
             )
             .expect("repeated HEADERS remain closed");
         assert_eq!(
-            Wire::new(conn.output().first())
+            Wire::new(conn.output().0)
                 .try_reset()
                 .expect("protocol fixture"),
             Some((id, ErrorCode::StreamClosed))
@@ -88,7 +84,7 @@ fn post_goaway_refuses_head() {
             )
             .expect("implicitly closed stream keeps HPACK state");
         assert_eq!(
-            Wire::new(conn.output().first())
+            Wire::new(conn.output().0)
                 .try_reset()
                 .expect("protocol fixture"),
             Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed))

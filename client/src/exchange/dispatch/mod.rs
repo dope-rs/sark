@@ -65,7 +65,10 @@ impl<'scope, 'request, 'app, 'd, B: Backend<'app, 'd>> Dispatch<'scope, 'request
 mod raw {
     use std::{pin::Pin, ptr, task};
 
-    use dope::core::executor::task::{Fiber, PollCall, context};
+    use dope::core::executor::task::{
+        Fiber,
+        context::{self, PollCall},
+    };
 
     use crate::Error;
 

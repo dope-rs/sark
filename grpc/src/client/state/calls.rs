@@ -147,7 +147,7 @@ impl<'d> Store<'d> {
         fault: &mut receive::Fault,
         waiters: &table::Table<'d>,
     ) -> Result<schedule::Report, crate::Status> {
-        while let Some(wake) = conn.flow().poll_wake() {
+        while let Some(wake) = conn.poll_wake() {
             self.records.wake(wake);
         }
         if egress == schedule::Egress::Released {

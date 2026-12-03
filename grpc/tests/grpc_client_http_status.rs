@@ -31,8 +31,9 @@ fn terminal_status_priority() {
     for (case, wire) in wires.into_iter().enumerate() {
         let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native peer");
         let limits = Limits::default().try_calls(2).expect("two calls");
+        let mut retired = clients::Shutdown(None);
         clients::Plan::new(listener.local_addr(), limits, 2).expect("plan")
-            .enter_peer(listener, |app, client, listener| {
+            .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
                 TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                     client.wait_active().await.expect("active");
                     let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
@@ -83,6 +84,9 @@ fn terminal_status_priority() {
                     assert_eq!(cursor.remaining(), 1);
                     assert_eq!(cursor.get_u8(), b'x');
                 })).expect("native status priority");
-            }, &mut clients::Shutdown).expect("runtime");
+            }, &mut retired,
+                |native| native.expect("native gRPC runtime"),
+            ).expect("runtime");
+        assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
     }
 }

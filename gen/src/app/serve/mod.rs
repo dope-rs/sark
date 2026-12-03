@@ -1,6 +1,6 @@
 use crate::{
-    app::{inputs, spec},
-    runtime::paths::Paths,
+    app::{inputs, route::Method, spec},
+    runtime::{H1, paths::Paths},
 };
 
 mod duplex;
@@ -30,6 +30,20 @@ impl<'a, M> RouteSpec<'a, M> {
             mode,
             prepared: quote::format_ident!("R{index:04}"),
         }
+    }
+}
+
+impl RouteSpec<'_, Mode<'_>> {
+    pub(in crate::app::serve) fn is_bodyless(&self) -> bool {
+        matches!(self.entry.method, Method::Get | Method::Head)
+    }
+
+    pub(in crate::app::serve) fn is_streaming(&self) -> bool {
+        self.entry.method != Method::Head
+            && match &self.mode {
+                Mode::Fiber { fiber, .. } => fiber.stream,
+                mode => matches!(mode, Mode::Stream { .. }),
+            }
     }
 }
 
@@ -78,19 +92,19 @@ impl<'a, 'spec> Execution<'a, 'spec> {
         let ns_fiber = &paths.fiber;
         let mut tasks = Vec::new();
         let mut fibers = Vec::new();
-        let mut slab_bounds = Vec::new();
+        let mut slabs = Vec::new();
         let owner = &spec.name;
         for route in &plan.entries {
             let task = match &route.mode {
                 Mode::Fiber { task: spec, fiber } => {
                     let task = Task::new(route, spec);
                     let future = &fiber.future;
-                    slab_bounds.push(quote::quote! {
+                    slabs.push(quote::quote! {
                         #future: #ns_fiber::dope::core::executor::task::Fiber<'d> + #l_env,
                     });
                     if let Some(inline) = &route.entry.inline {
                         let bound = &inline.bound;
-                        slab_bounds.push(quote::quote!(
+                        slabs.push(quote::quote!(
                             #bound: #ns_fiber::o3::buffer::resident::bound::Bound + 'static,
                         ));
                     }
@@ -107,7 +121,7 @@ impl<'a, 'spec> Execution<'a, 'spec> {
             fibers,
             identity: quote::format_ident!("__{}Task", owner),
             fiber: quote::format_ident!("__{}Fiber", owner),
-            slab_bounds,
+            slab_bounds: slabs,
         }
     }
 
@@ -126,14 +140,14 @@ impl<'a, 'spec> Execution<'a, 'spec> {
     pub(in crate::app::serve) fn queued_quota(&self, task: Task<'_, '_>) -> Option<usize> {
         self.queued()
             .filter(|task| task.capacity().is_some())
-            .position(|candidate| candidate.slot() == task.slot())
+            .position(|other| other.slot() == task.slot())
     }
 
-    pub(in crate::app::serve) fn stream_bounds(
+    pub(in crate::app::serve) fn stream_reqs(
         &self,
         paths: &Paths,
         spec: &spec::Spec,
-    ) -> (Vec<syn::Ident>, Vec<proc_macro2::TokenStream>) {
+    ) -> Vec<proc_macro2::TokenStream> {
         let core = &paths.core;
         let fiber = &paths.fiber;
         let http = &paths.http;
@@ -142,30 +156,24 @@ impl<'a, 'spec> Execution<'a, 'spec> {
             .iter()
             .filter(|task| matches!(task.route.mode, Mode::Stream { .. }))
             .map(|task| {
-                let item = spec
-                    .state_generics
-                    .ident(&format!("__ITEM{:04}", task.slot()));
                 let route = task.route();
-                let bound = quote::quote! {
+                quote::quote! {
                     <#route as #core::manifold::Route<#state>>::Stream<'d>:
-                        #fiber::dope::core::executor::task::Stream<'d, Item = #item>,
-                    #item: ::core::convert::TryInto<
-                        #http::payload::response::dispatch::chunk::Chunk<'d>,
-                        Error: ::core::fmt::Debug,
-                    >,
-                };
-                (item, bound)
+                        #fiber::dope::core::executor::task::Stream<'d, Item: ::core::convert::TryInto<
+                            #http::payload::response::dispatch::chunk::Chunk<'d>,
+                            Error: ::core::fmt::Debug,
+                        >>,
+                }
             })
-            .unzip()
+            .collect()
     }
 
     pub(in crate::app::serve) fn task_bounds(
         &self,
         paths: &Paths,
         spec: &spec::Spec,
-        inline_type: &proc_macro2::TokenStream,
+        in_type: &proc_macro2::TokenStream,
         ranges: &proc_macro2::TokenStream,
-        ready: bool,
     ) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
         use quote::quote;
         let core = &paths.core;
@@ -173,32 +181,25 @@ impl<'a, 'spec> Execution<'a, 'spec> {
         let state = spec.state.ty();
         let env = spec.state_generics.lifetime("env");
         let mut routes = proc_macro2::TokenStream::new();
-        let mut producers = proc_macro2::TokenStream::new();
-        let input = if ready { quote!(Ready) } else { quote!(Input) };
-        for (task, execution) in &self.fibers {
+        let mut makers = proc_macro2::TokenStream::new();
+        for (task, exec) in &self.fibers {
             let route = task.route();
-            let future = &execution.future;
-            let maker = &execution.maker;
+            let future = &exec.future;
+            let maker = &exec.maker;
             if let Some(inline) = &task.route.entry.inline {
                 let http = &paths.http;
                 let request = &inline.request;
                 let output = &inline.output;
                 let bound = &inline.bound;
-                let output = if ready {
-                    quote!(#output)
-                } else {
-                    let reject = inline.reject(paths);
-                    quote!(::core::result::Result<#output, #reject>)
-                };
-                producers.extend(quote! {
-                    #request: #core::route::Own<'d, #inline_type, #ranges>,
+                makers.extend(quote! {
+                    #request: #core::route::Own<'d, #in_type, #ranges>,
                     #output: #http::payload::response::dispatch::Response<'d, 'd, #route, #ranges,
                         Kind = #http::payload::response::dispatch::Sync,
                         Stream = #http::payload::response::dispatch::Never, Bound = #bound>,
                     #future: #fiber::dope::core::executor::task::Fiber<'d,
                         Output = #output>,
                     #maker: ::core::marker::Copy + #env + ::core::ops::FnOnce((
-                        <#request as #core::route::Own<'d, #inline_type, #ranges>>::#input,
+                        <#request as #core::route::Own<'d, #in_type, #ranges>>::Ready,
                         &#env #state,
                         #fiber::dope::core::driver::schedule::clock::timer::Timer<'d>,
                     )) -> #future,
@@ -206,25 +207,21 @@ impl<'a, 'spec> Execution<'a, 'spec> {
                 continue;
             }
             let actual =
-                quote!(#fiber::manifold::runtime::TaskRoute<'d, #state, #inline_type, #ranges>);
+                quote!(#fiber::manifold::runtime::TaskRoute<'d, #state, #in_type, #ranges>);
             routes.extend(quote!(#route: #actual,));
-            let output = if ready {
-                quote!(<#route as #actual>::Output)
-            } else {
-                quote!(::core::result::Result<<#route as #actual>::Output, <#route as #actual>::Reject>)
-            };
-            producers.extend(quote! {
+            let output = quote!(<#route as #actual>::Output);
+            makers.extend(quote! {
                 #future: #fiber::dope::core::executor::task::Fiber<'d,
                     Output = #output>,
                 #maker: ::core::marker::Copy + #env + ::core::ops::FnOnce((
                     <<#route as #core::manifold::Route<#state>>::Request
-                        as #core::route::Own<'d, #inline_type, #ranges>>::#input,
+                        as #core::route::Own<'d, #in_type, #ranges>>::Ready,
                     &#env #state,
                     #fiber::dope::core::driver::schedule::clock::timer::Timer<'d>,
                 )) -> #future,
             });
         }
-        (routes, producers)
+        (routes, makers)
     }
 
     pub(in crate::app::serve) fn outputs(
@@ -263,8 +260,8 @@ impl<'spec> ProtocolPlan<'spec> {
         spec: &'spec spec::Spec,
         duplex: &mut duplex::Plan<'spec>,
     ) -> Vec<RouteSpec<'spec, Mode<'spec>>> {
-        let mut direct_quota = 0;
-        let mut queued_quota = 0;
+        let mut direct = 0;
+        let mut queued = 0;
         let mut task = 0;
         let mut producer = 0;
         spec.route_specs
@@ -289,8 +286,8 @@ impl<'spec> ProtocolPlan<'spec> {
                                     capacity,
                                     slot: tslot,
                                     quota: capacity.as_ref().map(|_| {
-                                        let index = direct_quota;
-                                        direct_quota += 1;
+                                        let index = direct;
+                                        direct += 1;
                                         index
                                     }),
                                 },
@@ -298,8 +295,8 @@ impl<'spec> ProtocolPlan<'spec> {
                                     stream: *stream,
                                     body,
                                     quota: capacity.as_ref().map(|_| {
-                                        let index = queued_quota;
-                                        queued_quota += 1;
+                                        let index = queued;
+                                        queued += 1;
                                         index
                                     }),
                                     slot: pslot,
@@ -318,16 +315,19 @@ impl<'spec> ProtocolPlan<'spec> {
                                 task: TaskSpec {
                                     capacity,
                                     slot,
-                                    quota: capacity.as_ref().map(|_| {
-                                        let index = direct_quota;
-                                        direct_quota += 1;
-                                        index
-                                    }),
+                                    quota: capacity
+                                        .as_ref()
+                                        .filter(|_| entry.method != Method::Head)
+                                        .map(|_| {
+                                            let index = direct;
+                                            direct += 1;
+                                            index
+                                        }),
                                 },
                             },
                         )
                     }
-                    spec::Mode::Duplex => {
+                    spec::Mode::Duplex { .. } => {
                         let family = duplex.register(entry);
                         (spec::Kind::Duplex, Mode::Duplex { family })
                     }
@@ -351,18 +351,18 @@ impl<'spec> ProtocolPlan<'spec> {
 pub(super) fn build(
     paths: &Paths,
     spec: &spec::Spec,
-    h1: crate::runtime::H1,
+    h1: H1,
     entry: Option<&inputs::Serving>,
 ) -> syn::Result<proc_macro2::TokenStream> {
     let plan = ProtocolPlan::new(spec);
     let exec = Execution::new(paths, &plan);
     let h1 = match &h1 {
-        crate::runtime::H1::Available(cleartext) => {
-            Some(handle::H1Plan::new(paths, &plan, cleartext.as_ref()))
+        H1::Available(clear) => {
+            Some(handle::H1Plan::new(paths, &plan, clear.as_ref()))
         }
-        crate::runtime::H1::Missing => None,
+        H1::Missing => None,
     };
-    let definitions = spec
+    let defs = spec
         .route_specs
         .iter()
         .filter_map(|entry| entry.inline.as_ref())
@@ -370,15 +370,15 @@ pub(super) fn build(
             inline.definition(
                 paths,
                 match &h1 {
-                    Some(plan) => crate::runtime::H1::Available(plan.cleartext.cloned()),
-                    None => crate::runtime::H1::Missing,
+                    Some(plan) => H1::Available(plan.cleartext.cloned()),
+                    None => H1::Missing,
                 },
             )
         });
     let (body, run) = handle::build(paths, &plan, &exec, h1.as_ref(), entry)?;
     Ok(if entry.is_some() {
-        quote::quote!({ #(#definitions)* #body #run })
+        quote::quote!({ #(#defs)* #body #run })
     } else {
-        quote::quote!(#(#definitions)* #body)
+        quote::quote!(#(#defs)* #body)
     })
 }

@@ -37,10 +37,10 @@ use crate::common::protocol::rules::{Authority, Stable};
 
 #[test]
 fn survives_table_churn() {
-    let mut conn = Connection::<ServerRole, Stable>::from_plan(
-        Validated::new(Config::default()).expect("default H2 configuration must be valid"),
-    )
-    .expect("stable server plan accepts default configuration");
+    let mut conn: Connection<ServerRole, Stable> = Validated::new(Config::default())
+        .expect("default H2 configuration must be valid")
+        .open()
+        .expect("stable server plan accepts default configuration");
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
@@ -124,10 +124,10 @@ fn survives_table_churn() {
 
 #[test]
 fn keeps_connect_authority() {
-    let mut conn = Connection::<ServerRole, Stable>::from_plan(
-        Validated::new(Config::default()).expect("default H2 configuration must be valid"),
-    )
-    .expect("stable server plan accepts default configuration");
+    let mut conn: Connection<ServerRole, Stable> = Validated::new(Config::default())
+        .expect("default H2 configuration must be valid")
+        .open()
+        .expect("stable server plan accepts default configuration");
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
@@ -173,10 +173,10 @@ fn survives_direct_splits() {
     .encode_never();
 
     for split in 1..block.len() {
-        let mut conn = Connection::<ServerRole, Stable>::from_plan(
-            Validated::new(Config::default()).expect("default H2 configuration must be valid"),
-        )
-        .expect("stable server plan accepts default configuration");
+        let mut conn: Connection<ServerRole, Stable> = Validated::new(Config::default())
+            .expect("default H2 configuration must be valid")
+            .open()
+            .expect("stable server plan accepts default configuration");
         Session::new(&mut conn)
             .try_prime()
             .expect("protocol fixture");
@@ -230,10 +230,10 @@ fn survives_indexed_splits() {
     let name = b"stable-indexed-owner";
 
     for split in 1.. {
-        let mut conn = Connection::<ServerRole, Stable>::from_plan(
-            Validated::new(Config::default()).expect("default H2 configuration must be valid"),
-        )
-        .expect("stable server plan accepts default configuration");
+        let mut conn: Connection<ServerRole, Stable> = Validated::new(Config::default())
+            .expect("default H2 configuration must be valid")
+            .open()
+            .expect("stable server plan accepts default configuration");
         Session::new(&mut conn)
             .try_prime()
             .expect("protocol fixture");
@@ -318,10 +318,10 @@ fn survives_indexed_splits() {
 
 #[test]
 fn retains_split_integer() {
-    let mut conn = Connection::<ServerRole, Stable>::from_plan(
-        Validated::new(Config::default()).expect("configuration"),
-    )
-    .expect("connection");
+    let mut conn: Connection<ServerRole, Stable> = Validated::new(Config::default())
+        .expect("configuration")
+        .open()
+        .expect("connection");
     Session::new(&mut conn).try_prime().expect("preface");
     let mut encoder = Encoder::try_new(4096).expect("encoder");
     let (warm, indexed) = encoder.try_wide().expect("HPACK wide index");
@@ -360,10 +360,10 @@ fn retains_split_integer() {
 
 #[test]
 fn validates_push_method() {
-    let mut conn = Connection::<ClientRole, Discard>::from_plan(
-        Validated::new(Config::default()).expect("default H2 configuration must be valid"),
-    )
-    .expect("discarding client plan accepts default configuration");
+    let mut conn: Connection<ClientRole, Discard> = Validated::new(Config::default())
+        .expect("default H2 configuration must be valid")
+        .open()
+        .expect("discarding client plan accepts default configuration");
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
@@ -389,7 +389,7 @@ fn validates_push_method() {
 
     assert!(conn.ingress().poll_event().is_none());
     assert!(
-        (Wire::new(conn.output().first())
+        (Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol wire fixture"))
             == (Some((
@@ -401,10 +401,11 @@ fn validates_push_method() {
 
 #[test]
 fn validates_push_authority() {
-    let mut conn = Connection::<ClientRole, Discard, Shared, Authority>::from_plan(
-        Validated::new(Config::default()).expect("default H2 configuration must be valid"),
-    )
-    .expect("authority-checking client plan accepts default configuration");
+    let mut conn: Connection<ClientRole, Discard, Shared, Authority> =
+        Validated::new(Config::default())
+            .expect("default H2 configuration must be valid")
+            .open()
+            .expect("authority-checking client plan accepts default configuration");
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
@@ -430,7 +431,7 @@ fn validates_push_authority() {
 
     assert!(conn.ingress().poll_event().is_none());
     assert!(
-        (Wire::new(conn.output().first())
+        (Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol wire fixture"))
             == (Some((
@@ -441,6 +442,8 @@ fn validates_push_authority() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(2).expect("fixture domain"))
+            .streams()
+            .get(Id::new(2).expect("fixture domain"))
+            .is_some()
     );
 }

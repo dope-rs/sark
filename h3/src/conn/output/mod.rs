@@ -1,21 +1,177 @@
 //! Queued connection output and its wire prefixes.
 
-use core::mem;
+use std::{convert::Infallible, mem};
 
-use dope_quic::stream::send::Buffer;
-use o3::buffer::{
-    Residency, hold, segments,
-    write::{self, Reserved, consume},
+use dope_quic::{
+    conn::stream::resident::Tag,
+    stream::send::Buffer,
+    wire::{Mark, stream::Id, varint::VarInt},
 };
-use sark_http::{self, payload::response::dispatch::chunk::Chunk};
+use o3::{
+    buffer::{Residency, hold, segments},
+    depot::capacity,
+};
+use sark_core::manifold::stream::Boundary;
+use sark_http::payload::response::dispatch::chunk::Chunk;
 
-use crate::{conn, frame, qpack::encoder};
-
-pub use crate::conn::io::write::plan::record::{Content, Write};
+use crate::{conn::io::write::Stage as _, frame::Prefix, stream};
 
 mod sealed;
 
 pub(crate) use sealed::Sealed;
+
+pub enum Content<'d> {
+    Wire {
+        prefix: Prefix,
+        payload: Option<Vec<u8>>,
+    },
+    Data {
+        length: VarInt,
+        payload: Option<Buffer<'d>>,
+    },
+}
+
+pub struct Write<'d> {
+    stream_id: Id,
+    pub content: Content<'d>,
+    state: Tag,
+}
+
+impl Content<'_> {
+    pub(in crate::conn) fn charge(&self) -> WriteCharge {
+        match self {
+            Self::Wire { prefix, payload } => {
+                let prefix = prefix.charge();
+                let (wire, resident) = match payload {
+                    Some(bytes) => (bytes.len(), bytes.capacity()),
+                    None => (0, 0),
+                };
+                WriteCharge::new(prefix.wire_bytes + wire, prefix.resident_bytes + resident)
+            }
+            Self::Data { length, payload } => WriteCharge::new(
+                1 + usize::from(length.encoded_len()) + length.get() as usize,
+                payload.as_ref().map_or(0, Buffer::resident),
+            ),
+        }
+    }
+
+    pub(in crate::conn) fn retained(&self) -> hold::Charge {
+        match self {
+            Self::Data { payload, .. } => match payload {
+                Some(payload) => hold::Charge::from(payload),
+                None => hold::Charge::default(),
+            },
+            Self::Wire { prefix, payload } => {
+                let prefix = prefix.retention();
+                let body = match payload {
+                    Some(bytes) => hold::Charge::from_owner(bytes.len(), bytes.capacity()),
+                    None => hold::Charge::default(),
+                };
+                hold::Charge {
+                    logical_bytes: prefix.logical_bytes + body.logical_bytes,
+                    resident_bytes: prefix.resident_bytes + body.resident_bytes,
+                    owners: prefix.owners + body.owners,
+                }
+            }
+        }
+    }
+}
+
+impl<'d> Write<'d> {
+    pub(in crate::conn) fn new(
+        target: stream::Target,
+        content: Content<'d>,
+        boundary: Boundary,
+    ) -> Self {
+        let mark = match boundary {
+            Boundary::More => Mark::Clear,
+            Boundary::End => Mark::Set,
+        };
+        Self {
+            stream_id: target.stream_id(),
+            content,
+            state: Tag::new(target.key(), mark),
+        }
+    }
+
+    pub(in crate::conn) fn single(
+        target: stream::Target,
+        prefix: Prefix,
+        boundary: Boundary,
+    ) -> Self {
+        Self::new(
+            target,
+            Content::Wire {
+                prefix,
+                payload: None,
+            },
+            boundary,
+        )
+    }
+
+    pub(crate) fn target(&self) -> stream::Target {
+        match self.state.key() {
+            Some(key) => stream::Target::resident(self.stream_id, key),
+            None => stream::Target::new(self.stream_id),
+        }
+    }
+
+    pub const fn stream_id(&self) -> Id {
+        self.stream_id
+    }
+
+    pub const fn boundary(&self) -> Boundary {
+        match self.state.mark() {
+            Mark::Clear => Boundary::More,
+            Mark::Set => Boundary::End,
+        }
+    }
+
+    pub(in crate::conn) fn charge(&self) -> WriteCharge {
+        self.content.charge()
+    }
+
+    pub(crate) fn retained(&self) -> hold::Charge {
+        self.content.retained()
+    }
+
+    pub(in crate::conn) fn demand(&self) -> (usize, usize, usize, capacity::Count) {
+        match &self.content {
+            Content::Wire { prefix, payload } => {
+                let first = u32::from(!prefix.is_empty());
+                let prefix = if first == 0 {
+                    WriteCharge::default()
+                } else {
+                    prefix.charge()
+                };
+                let (wire, resident, second) = match payload {
+                    Some(bytes) if !bytes.is_empty() => (bytes.len(), bytes.capacity(), 1),
+                    _ => (0, 0, 0),
+                };
+                (
+                    prefix.wire_bytes + wire,
+                    prefix.resident_bytes + resident,
+                    (first + second) as usize,
+                    capacity::Count::new(first + second),
+                )
+            }
+            Content::Data { length, payload } => {
+                let (resident, segments, second) = match payload {
+                    Some(payload) if length.get() != 0 => {
+                        (payload.resident(), payload.segments(), 1)
+                    }
+                    Some(_) | None => (0, 0, 0),
+                };
+                (
+                    1 + usize::from(length.encoded_len()) + length.get() as usize,
+                    resident,
+                    1 + segments,
+                    capacity::Count::new(1 + second),
+                )
+            }
+        }
+    }
+}
 
 /// Immutable owners whose measured charges survive conversion into queued output.
 pub trait Payload<'d>: Sealed + Sized {
@@ -53,7 +209,7 @@ impl<'d> Payload<'d> for Chunk<'d> {
     }
 }
 
-impl<'d> Payload<'d> for segments::raw::Data<'d, (), core::convert::Infallible> {
+impl<'d> Payload<'d> for segments::raw::Data<'d, (), Infallible> {
     fn measure(&self) -> WriteCharge {
         WriteCharge::new(self.len().get(), self.resident())
     }
@@ -63,7 +219,7 @@ impl<'d> Payload<'d> for segments::raw::Data<'d, (), core::convert::Infallible> 
     }
 }
 
-impl<'d> Payload<'d> for &mut Option<segments::raw::Data<'d, (), core::convert::Infallible>> {
+impl<'d> Payload<'d> for &mut Option<segments::raw::Data<'d, (), Infallible>> {
     fn measure(&self) -> WriteCharge {
         match self.as_ref() {
             Some(data) => data.measure(),
@@ -73,91 +229,6 @@ impl<'d> Payload<'d> for &mut Option<segments::raw::Data<'d, (), core::convert::
 
     fn into_payload(self) -> Option<Buffer<'d>> {
         self.take().map(Buffer::from)
-    }
-}
-
-impl From<&encoder::Capacity<&mut encoder::State>> for frame::Prefix {
-    fn from(capacity: &encoder::Capacity<&mut encoder::State>) -> Self {
-        Self::Inline(capacity.pack())
-    }
-}
-
-impl frame::Prefix {
-    pub(in crate::conn) fn try_encode(
-        wire: &impl frame::Wire,
-        expected: usize,
-    ) -> Result<Self, conn::Error> {
-        let mut prefix = Self::new(expected);
-        match &mut prefix {
-            Self::Inline(bytes) => {
-                let mut output = bytes.fit(expected);
-                let mut writer = write::raw::Slice::new(output.as_mut());
-                wire.encode(&mut writer)
-                    .map_err(|error| conn::Error::prefix_write(expected, error))?;
-                writer.try_complete().map_err(conn::Error::prefix_length)?;
-                output.commit();
-            }
-            Self::Owned(bytes) => {
-                let mut writer = Reserved::try_exact(bytes, expected)
-                    .map_err(|error| conn::Error::Prefix {
-                        required: expected,
-                        error,
-                    })?
-                    .into_staged();
-                wire.encode(&mut writer)
-                    .map_err(|error| conn::Error::prefix_write(expected, error))?;
-                writer
-                    .try_complete()
-                    .map_err(conn::Error::prefix_length)?
-                    .commit();
-            }
-        }
-        Ok(prefix)
-    }
-
-    pub(in crate::conn) fn new(expected: usize) -> Self {
-        if expected <= conn::INLINE_PREFIX_CAPACITY {
-            Self::Inline(o3::buffer::storage::inline::Bytes::new())
-        } else {
-            Self::Owned(Vec::new())
-        }
-    }
-
-    fn resident_len(&self) -> usize {
-        match self {
-            Self::Inline(_) => 0,
-            Self::Owned(bytes) => bytes.capacity(),
-        }
-    }
-
-    pub(crate) fn charge(&self) -> WriteCharge {
-        WriteCharge::new(self.len(), self.resident_len())
-    }
-
-    pub(in crate::conn) fn retention(&self) -> hold::Charge {
-        match self {
-            Self::Inline(_) => hold::Charge::default(),
-            Self::Owned(bytes) => hold::Charge::from_owner(bytes.len(), bytes.capacity()),
-        }
-    }
-}
-
-impl conn::Error {
-    pub(in crate::conn) fn prefix_write(expected: usize, error: consume::Error) -> Self {
-        let (additional, room) = error.into_parts();
-        Self::PrefixWrite {
-            expected,
-            written: expected - room,
-            additional: additional.get(),
-        }
-    }
-
-    pub(in crate::conn) fn prefix_length(error: consume::Error) -> Self {
-        let (expected, actual) = error.into_parts();
-        Self::PrefixLength {
-            expected: expected.get(),
-            actual,
-        }
     }
 }
 

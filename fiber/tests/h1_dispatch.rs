@@ -1,3 +1,5 @@
+use sark_fiber::server::Serve as _;
+use std::convert::Infallible;
 pub mod common;
 
 use std::{
@@ -20,13 +22,24 @@ use common::{
     server::{
         MAX_CONNECTIONS, Plan,
         peer::{Endpoint as _, Receive as _, Response as _},
-        try_serve,
     },
 };
 
 #[test]
 fn handler_return_scopes() {
-    Plan::serve::<HygieneRoutes>(|bind| {
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
+    pair.run(
+        |context, listener| {
+            HygieneRoutes::serve(
+                plan.with_bound(listener), context, (),
+                sark_fiber::Config::new(MAX_CONNECTIONS), &mut (),
+            )
+                .as_ref()
+                .map_err(|error| error.cause())
+                .expect("server execution");
+            Ok::<(), Infallible>(())
+        },
+        |bind| {
         for (path, expected) in [("/standard", "ok"), ("/early", "early")] {
             let raw = if path == "/standard" {
                 bind.try_request(&[
@@ -42,12 +55,25 @@ fn handler_return_scopes() {
             let (_, body) = text.split_once("\r\n\r\n").expect("response body");
             assert_eq!(body, expected, "{path}");
         }
-    });
+    }
+    ).expect("H1 test server");
 }
 
 #[test]
 fn rejects_bad_authority() {
-    Plan::serve::<HelloDispatch>(|bind| {
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
+    pair.run(
+        |context, listener| {
+            HelloDispatch::serve(
+                plan.with_bound(listener), context, (),
+                sark_fiber::Config::new(MAX_CONNECTIONS), &mut (),
+            )
+                .as_ref()
+                .map_err(|error| error.cause())
+                .expect("server execution");
+            Ok::<(), Infallible>(())
+        },
+        |bind| {
         for (name, wire) in [
             (
                 "missing",
@@ -101,7 +127,8 @@ fn rejects_bad_authority() {
                 );
             }
         }
-    });
+    }
+    ).expect("H1 test server");
 }
 
 fn guarded_get(addr: net::SocketAddr, path: &str) -> Vec<u8> {
@@ -129,19 +156,22 @@ fn guarded_get(addr: net::SocketAddr, path: &str) -> Vec<u8> {
 
 #[test]
 fn guard_integration() {
-    let (harness, server) = Plan::isolated();
+    let (harness, server) = Plan::isolated().expect("isolated listener");
 
     harness
         .run(
             |context, listener| {
                 let events = Cell::new(Vec::new());
-                let result = try_serve::<GuardDispatch, _>(
-                    server,
+                GuardDispatch::serve(
+                    server.with_bound(listener),
                     context,
-                    listener,
                     State(&events),
-                    MAX_CONNECTIONS,
-                );
+                    sark_fiber::Config::new(MAX_CONNECTIONS),
+                    &mut (),
+                )
+                .as_ref()
+                .map_err(|error| error.cause())
+                .expect("server execution");
                 assert_eq!(
                     events.into_inner(),
                     [
@@ -153,7 +183,7 @@ fn guard_integration() {
                     ],
                     "guard scope and handler order",
                 );
-                result
+                Ok::<(), Infallible>(())
             },
             |bind| {
                 let resp = guarded_get(bind, "/log-pass");
@@ -180,7 +210,11 @@ fn guard_integration() {
                 assert_eq!(resp.status_line(), b"HTTP/1.1 404 Not Found", "404 status");
 
                 for (method, tail, status) in [
-                    ("GET", "Content-Length: 1\r\nExpect: 100-continue\r\n\r\n", 400),
+                    (
+                        "GET",
+                        "Content-Length: 1\r\nExpect: 100-continue\r\n\r\n",
+                        400,
+                    ),
                     ("HEAD", "Content-Length: 1\r\n\r\nx", 400),
                     (
                         "HEAD",
@@ -198,7 +232,9 @@ fn guard_integration() {
                     let request = format!(
                         "{method} /open HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{tail}"
                     );
-                    let response = bind.try_request(&[request.as_bytes()]).expect("body policy");
+                    let response = bind
+                        .try_request(&[request.as_bytes()])
+                        .expect("body policy");
                     assert!(
                         response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
                         "{method} {tail:?}: {response:?}",
@@ -211,77 +247,95 @@ fn guard_integration() {
 
 #[test]
 fn survives_bad_lengths() {
-    Plan::serve::<ClOverflowDispatch>(|bind| {
-        let lengths: &[&str] = &[
-            "4294967295",
-            "99999999999999999999999999999999999999",
-            "12abc",
-            "18446744073709551615",
-            "-5",
-            " ",
-        ];
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
+    pair.run(
+        |context, listener| {
+            ClOverflowDispatch::serve(
+                plan.with_bound(listener),
+                context,
+                (),
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut (),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            Ok::<(), Infallible>(())
+        },
+        |bind| {
+            let lengths: &[&str] = &[
+                "4294967295",
+                "99999999999999999999999999999999999999",
+                "12abc",
+                "18446744073709551615",
+                "-5",
+                " ",
+            ];
 
-        for clen in lengths {
-            let mut sock = TcpStream::connect(bind).expect("connect");
-            let req = format!("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: {clen}\r\n\r\n");
-            sock.write_all(req.as_bytes())
-                .expect("write invalid Content-Length request head");
-            let resp = sock.try_head().expect("invalid length response");
-            if !resp.is_empty() {
-                let text = String::from_utf8_lossy(&resp);
+            for clen in lengths {
+                let mut sock = TcpStream::connect(bind).expect("connect");
+                let req =
+                    format!("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: {clen}\r\n\r\n");
+                sock.write_all(req.as_bytes())
+                    .expect("write invalid Content-Length request head");
+                let resp = sock.try_head().expect("invalid length response");
+                if !resp.is_empty() {
+                    let text = String::from_utf8_lossy(&resp);
+                    assert!(
+                        text.starts_with("HTTP/1.1 4"),
+                        "bad Content-Length {clen:?} produced non-4xx response: {text}"
+                    );
+                }
+            }
+
+            for (path, fields, status) in [
+                ("/echo", "Connection: close, Upgrade\r\n", 400),
+                ("/echo", "Connection: close\r\nUpgrade: websocket\r\n", 400),
+                (
+                    "/missing",
+                    "Connection: close\r\nContent-Length: 1\r\n",
+                    400,
+                ),
+                ("/missing", "Connection: close\r\n", 404),
+            ] {
+                let prefix = format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n");
+                let response = bind
+                    .try_request(&[prefix.as_bytes(), fields.as_bytes(), b"\r\n"])
+                    .expect("framing response");
                 assert!(
-                    text.starts_with("HTTP/1.1 4"),
-                    "bad Content-Length {clen:?} produced non-4xx response: {text}"
+                    response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
+                    "{path} {fields:?}: {response:?}",
                 );
             }
-        }
 
-        for (path, fields, status) in [
-            ("/echo", "Connection: close, Upgrade\r\n", 400),
-            ("/echo", "Connection: close\r\nUpgrade: websocket\r\n", 400),
-            (
-                "/missing",
-                "Connection: close\r\nContent-Length: 1\r\n",
-                400,
-            ),
-            ("/missing", "Connection: close\r\n", 404),
-        ] {
-            let prefix = format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n");
-            let response = bind
-                .try_request(&[prefix.as_bytes(), fields.as_bytes(), b"\r\n"])
-                .expect("framing response");
-            assert!(
-                response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
-                "{path} {fields:?}: {response:?}",
+            let mut sock = TcpStream::connect(bind).expect("connect");
+            sock.set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set health-check response deadline");
+            sock.write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .expect("write health-check request");
+            let mut last = String::new();
+            sock.read_to_string(&mut last)
+                .expect("read health-check response");
+            assert!(last.contains("200 OK"), "server died after bad CL: {last}");
+            assert!(last.contains("pong"), "server died after bad CL: {last}");
+
+            let mut sock = TcpStream::connect(bind).expect("connect");
+            sock.set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set valid POST response deadline");
+            let body = b"hello-body";
+            let req = format!(
+                "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
             );
-        }
-
-        let mut sock = TcpStream::connect(bind).expect("connect");
-        sock.set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("set health-check response deadline");
-        sock.write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-            .expect("write health-check request");
-        let mut last = String::new();
-        sock.read_to_string(&mut last)
-            .expect("read health-check response");
-        assert!(last.contains("200 OK"), "server died after bad CL: {last}");
-        assert!(last.contains("pong"), "server died after bad CL: {last}");
-
-        let mut sock = TcpStream::connect(bind).expect("connect");
-        sock.set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("set valid POST response deadline");
-        let body = b"hello-body";
-        let req = format!(
-            "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        sock.write_all(req.as_bytes())
-            .expect("write valid POST request head");
-        sock.write_all(body).expect("write valid POST request body");
-        let mut resp = String::new();
-        sock.read_to_string(&mut resp)
-            .expect("read valid POST response");
-        assert!(resp.contains("200 "), "well-formed POST failed: {resp}");
-        assert!(resp.contains("echoed"), "echo handler not reached: {resp}");
-    });
+            sock.write_all(req.as_bytes())
+                .expect("write valid POST request head");
+            sock.write_all(body).expect("write valid POST request body");
+            let mut resp = String::new();
+            sock.read_to_string(&mut resp)
+                .expect("read valid POST response");
+            assert!(resp.contains("200 "), "well-formed POST failed: {resp}");
+            assert!(resp.contains("echoed"), "echo handler not reached: {resp}");
+        },
+    )
+    .expect("H1 test server");
 }

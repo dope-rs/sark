@@ -6,7 +6,7 @@ use sark::{Guard, Head};
 use sark_http::field::{Entry, Pseudo};
 
 pub mod apps;
-pub mod cleartext;
+pub mod plain;
 
 pub mod facts;
 

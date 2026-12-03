@@ -771,6 +771,7 @@ dependencies = [
  "o3",
  "sark-client",
  "sark-core",
+ "sark-fiber",
  "sark-gen",
  "sark-h1",
  "sark-h2",

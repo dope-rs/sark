@@ -3,7 +3,7 @@
 use o3::buffer::hold::evidence;
 use sequence::observed::{Session, Tag};
 
-use crate::life::{self, endpoint, exchange, sequence};
+use crate::life::{self, endpoint, exchange, response::Record, sequence};
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Default)]
@@ -56,27 +56,6 @@ where
         C: 'a,
         S: 'a;
 
-    fn response_committed(
-        &mut self,
-        exchange: exchange::Id<C, S>,
-        body_bytes: usize,
-        charge: o3::buffer::hold::Charge,
-        linked: o3::buffer::hold::Charge,
-    ) {
-        self.0.observe(life::Event::ResponseCommitted { exchange, body_bytes, charge, linked });
-    }
-
-    fn retained(
-        &mut self,
-        exchange: exchange::Id<C, S>,
-        proof: o3::buffer::hold::Charge,
-        change: sark_http::owner::Change,
-    ) {
-        life::owners::Projection::new(self).apply(
-            sark_http::owner::Effect::new(exchange, proof, change),
-        );
-    }
-
     fn observer(&mut self) -> Option<&mut Self::Observer> {
         Some(&mut self.0)
     }
@@ -99,8 +78,8 @@ where
     O: life::Observer<C, u64>,
 {
     type Session = Session;
-    type Response = life::response::Record;
+    type Response = Record;
     type TransportTag = Tag;
 }
 
-const _: () = assert!(core::mem::size_of::<Observed<()>>() == 0);
+const _: () = assert!(size_of::<Observed<()>>() == 0);

@@ -3,8 +3,10 @@ use std::num::NonZero;
 use o3::{
     alloc,
     buffer::{
-        self, hold, resident,
-        segments::queue,
+        self, hold,
+        pool::{self, owners, state},
+        resident,
+        segments::{self, queue},
         storage,
         write::consume::{self, Consume as _},
     },
@@ -16,7 +18,8 @@ use crate::{
     conn,
     conn::{
         event,
-        ingress::{self, events, payloads},
+        ingress::{self, events},
+        preface,
     },
     frame::{self, layout, numbers},
 };
@@ -36,6 +39,86 @@ pub(in crate::conn) fn frame_len(
     Ok(frame::HEADER_LEN + length.into_usize())
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::conn) struct Plan {
+    pub(in crate::conn) permits: pool::Width<1>,
+    pub(in crate::conn) segments: segments::Plan,
+}
+
+struct Store<'d> {
+    permits: pool::Pool<state::Uninit, owners::Plain<pool::Width<1>>>,
+    segments: mem::raw::Owner<
+        segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
+    >,
+}
+
+impl<'d> Store<'d> {
+    fn try_new(plan: Plan) -> Result<Self, alloc::Error> {
+        Ok(Self {
+            permits: pool::Pool::try_from(plan.permits)?,
+            segments: segments::raw::Header::try_new(plan.segments)?,
+        })
+    }
+
+    fn try_retain<C: session::Storage + Into<storage::Shared<resident::State<'d>>>>(
+        &self,
+        bytes: queue::Slice<'_, C>,
+        policy: &hold::Retention<C>,
+    ) -> Result<event::raw::DataPayload<'d>, conn::Error> {
+        let permit = self.try_permit()?;
+        let mut payload = event::raw::DataPayload {
+            bytes: event::Buf::new(),
+            permit,
+        };
+        unsafe {
+            self.segments.get().try_bound(
+                &bytes,
+                policy,
+                crate::INGRESS_RETENTION,
+                &mut payload.bytes.root,
+                &mut payload.bytes.key,
+            )?;
+        }
+        Ok(payload)
+    }
+
+    fn try_scoped<S: hold::raw::Retain<'d> + ?Sized>(
+        &self,
+        view: buffer::View<'_, S>,
+        budget: &resident::Budget<'d>,
+        choice: bool,
+    ) -> Result<event::raw::DataPayload<'d>, conn::Error> {
+        let permit = self.try_permit()?;
+        let mut payload = event::raw::DataPayload {
+            bytes: event::Buf::new(),
+            permit,
+        };
+        unsafe {
+            self.segments.get().try_retain::<S, conn::Error>(
+                view,
+                budget,
+                choice,
+                &mut payload.bytes.root,
+                &mut payload.bytes.key,
+            )?;
+        }
+        Ok(payload)
+    }
+
+    fn try_permit(
+        &self,
+    ) -> Result<pool::Span<owners::Plain<pool::Width<1>>, pool::Owned, pool::Frozen>, conn::Error>
+    {
+        let limit = self.permits.slots();
+        let used = limit - self.permits.available();
+        Ok(self
+            .permits
+            .acquire()
+            .ok_or(conn::Error::PayloadFull { used, limit })?
+            .freeze())
+    }
+}
+
 pub(crate) enum Frame<'a, C: session::Storage> {
     Queued(queue::Drain<'a, queue::Fifo<C>>),
     Headers(&'a mut bool),
@@ -48,7 +131,7 @@ pub(crate) enum Frame<'a, C: session::Storage> {
 pub(crate) struct Data<'a, 'd, S, B, C: session::Storage, E: event::Evidence, K: crate::Role> {
     pub(crate) frame: Frame<'a, C>,
     pub(crate) event: events::Vacant<'a, 'd, S, B, E, K>,
-    pub(crate) payload: event::DataPayload<'d>,
+    pub(crate) payload: event::raw::DataPayload<'d>,
 }
 
 pub(crate) struct FrameInput<
@@ -57,7 +140,7 @@ pub(crate) struct FrameInput<
 > {
     pub(crate) bytes: queue::Fifo<C>,
     pub(in crate::conn) retention: hold::Retention<C>,
-    pub(super) payloads: payloads::Store<'d>,
+    payloads: Store<'d>,
     preface: ingress::PrefacePhase,
 }
 
@@ -79,6 +162,18 @@ impl<C> Full<C> {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+pub(in crate::conn) enum Refill {
+    Added,
+    Exhausted,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Refill>() == core::mem::size_of::<bool>());
+    assert!(core::mem::align_of::<Refill>() == core::mem::align_of::<bool>());
+};
+
 pub(crate) enum Preface {
     Established,
     Progress,
@@ -90,7 +185,7 @@ impl<C: session::Storage> Frame<'_, C> {
     pub(crate) fn commit(self) {
         match self {
             Self::Queued(prefix) => prefix.commit(),
-            Self::Headers(committed) => *committed = true,
+            Self::Headers(done) => *done = true,
             Self::Borrowed { consumed, total } => *consumed = total,
         }
     }
@@ -105,7 +200,11 @@ impl<C: session::Storage> Frame<'_, C> {
 pub(crate) trait Source<'d, C: session::Storage> {
     fn copy<const N: usize>(&self, start: usize, target: &mut [u8; N]) -> Result<(), conn::Error>;
 
-    fn retain_data(&self, start: usize, len: usize) -> Result<event::DataPayload<'d>, conn::Error>;
+    fn retain_data(
+        &self,
+        start: usize,
+        len: usize,
+    ) -> Result<event::raw::DataPayload<'d>, conn::Error>;
 
     fn prepare(&mut self, total: usize) -> Result<Frame<'_, C>, conn::Error>;
 
@@ -153,6 +252,12 @@ pub(crate) trait Source<'d, C: session::Storage> {
 }
 
 impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> FrameInput<'d, C> {
+    pub(in crate::conn) fn root(
+        &self,
+    ) -> &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>> {
+        self.payloads.segments.get()
+    }
+
     pub(in crate::conn) fn copy_frame<const N: usize>(
         &self,
         header: layout::Header,
@@ -174,13 +279,13 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
 
     pub(super) fn try_new(
         capacity: queue::Capacity,
-        plan: payloads::Plan,
+        plan: Plan,
         preface: ingress::PrefacePhase,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
             bytes: queue::Fifo::try_with(capacity)?,
             retention: hold::Retention::default(),
-            payloads: payloads::Store::try_new(plan)?,
+            payloads: Store::try_new(plan)?,
             preface,
         })
     }
@@ -195,6 +300,21 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
 
     pub(crate) fn push(&mut self, bytes: C) -> Result<(), Full<C>> {
         self.bytes.try_push(bytes).map_err(Full)
+    }
+
+    pub(in crate::conn) fn refill(
+        &mut self,
+        source: &mut impl Iterator<Item = C>,
+    ) -> Result<Refill, conn::Error> {
+        let bytes = match source.next() {
+            Some(bytes) => bytes,
+            None => return Ok(Refill::Exhausted),
+        };
+        match self.push(bytes) {
+            Ok(()) => {}
+            Err(full) => return Err(full.reject()),
+        }
+        Ok(Refill::Added)
     }
 
     /// The next wire prefix after the decoder stopped needing more input.
@@ -245,16 +365,14 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
                     return Ok(Preface::Missing);
                 };
                 source.copy(&mut preface);
-                conn::preface::Prefix::default()
-                    .read(&preface)
-                    .map_err(|cause| {
-                        let (_, offset, expected, actual) = cause.into_parts();
-                        conn::Error::BadPreface {
-                            offset,
-                            expected,
-                            actual,
-                        }
-                    })?;
+                preface::Prefix::default().read(&preface).map_err(|cause| {
+                    let (_, offset, expected, actual) = cause.into_parts();
+                    conn::Error::BadPreface {
+                        offset,
+                        expected,
+                        actual,
+                    }
+                })?;
                 let event = events.vacant()?;
                 self.bytes
                     .try_consume(CLIENT_PREFACE.len())
@@ -332,18 +450,26 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Sourc
         Ok(())
     }
 
-    fn retain_data(&self, start: usize, len: usize) -> Result<event::DataPayload<'d>, conn::Error> {
+    fn retain_data(
+        &self,
+        start: usize,
+        len: usize,
+    ) -> Result<event::raw::DataPayload<'d>, conn::Error> {
         let have = self.bytes.len();
         let end = start.checked_add(len).ok_or(conn::Error::InputRange {
             offset: start,
             need: len,
             have,
         })?;
-        let bytes = self.bytes.prefix(usize::MAX).get(start..end).ok_or(conn::Error::InputRange {
-            offset: start,
-            need: len,
-            have,
-        })?;
+        let bytes =
+            self.bytes
+                .prefix(usize::MAX)
+                .get(start..end)
+                .ok_or(conn::Error::InputRange {
+                    offset: start,
+                    need: len,
+                    have,
+                })?;
         self.payloads.try_retain(bytes, &self.retention)
     }
 
@@ -353,17 +479,17 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Sourc
     }
 }
 
-pub(crate) struct Borrowed<'a, 'd, R: buffer::hold::raw::Retain<'d>> {
+pub(crate) struct Borrowed<'a, 'd, R: hold::raw::Retain<'d>> {
     source: &'a R,
     budget: &'a resident::Budget<'d>,
     bytes: &'a [u8],
     offset: usize,
     consumed: &'a mut usize,
-    payloads: &'a payloads::Store<'d>,
+    payloads: &'a Store<'d>,
 }
 
 impl<'d> FrameInput<'d, storage::Shared<resident::State<'d>>> {
-    pub(crate) fn borrowed<'a, R: buffer::hold::raw::Retain<'d>>(
+    pub(crate) fn borrowed<'a, R: hold::raw::Retain<'d>>(
         &'a self,
         source: &'a R,
         budget: &'a resident::Budget<'d>,
@@ -389,7 +515,7 @@ impl<'d> FrameInput<'d, storage::Shared<resident::State<'d>>> {
     }
 }
 
-impl<'d, R: buffer::hold::raw::Retain<'d>> Source<'d, storage::Shared<resident::State<'d>>>
+impl<'d, R: hold::raw::Retain<'d>> Source<'d, storage::Shared<resident::State<'d>>>
     for Borrowed<'_, 'd, R>
 {
     fn copy<const N: usize>(&self, start: usize, target: &mut [u8; N]) -> Result<(), conn::Error> {
@@ -406,7 +532,11 @@ impl<'d, R: buffer::hold::raw::Retain<'d>> Source<'d, storage::Shared<resident::
         Ok(())
     }
 
-    fn retain_data(&self, start: usize, len: usize) -> Result<event::DataPayload<'d>, conn::Error> {
+    fn retain_data(
+        &self,
+        start: usize,
+        len: usize,
+    ) -> Result<event::raw::DataPayload<'d>, conn::Error> {
         let end = start
             .checked_add(len)
             .filter(|end| *end <= self.bytes.len())
@@ -422,7 +552,10 @@ impl<'d, R: buffer::hold::raw::Retain<'d>> Source<'d, storage::Shared<resident::
         self.payloads.try_scoped(source, self.budget, choice)
     }
 
-    fn prepare(&mut self, total: usize) -> Result<Frame<'_, storage::Shared<resident::State<'d>>>, conn::Error> {
+    fn prepare(
+        &mut self,
+        total: usize,
+    ) -> Result<Frame<'_, storage::Shared<resident::State<'d>>>, conn::Error> {
         consume::Error::check(total, self.bytes.len()).map_err(conn::Error::Consume)?;
         Ok(Frame::Borrowed {
             consumed: self.consumed,

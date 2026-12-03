@@ -1,7 +1,7 @@
 use common::{
     hpack::{Fields, GET},
     protocol::{
-        self, Session,
+        Session,
         conn::{Control, Controls},
         session::{Authority, Frame},
     },
@@ -25,7 +25,7 @@ use sark_h2::{
 
 #[test]
 fn bad_data_keeps_credit() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
     let id = conn
         .streams()
         .headers()
@@ -39,10 +39,12 @@ fn bad_data_keeps_credit() {
         )
         .expect("protocol scenario precondition");
     conn.transfer().drain(usize::MAX);
-    let conn_old = conn.status().send_window();
+    let conn_old = conn.status().flow().send_window();
     let flow_old = conn
         .status()
-        .send_for(id)
+        .streams()
+        .get(id)
+        .map(|(_, value)| value.send_window())
         .expect("protocol scenario precondition");
 
     assert!(
@@ -58,10 +60,11 @@ fn bad_data_keeps_credit() {
                 },
             ))
     );
-    assert!(conn.output().first().is_empty());
-    assert!((conn.status().send_window()) == (conn_old));
-    assert!((conn.status().send_for(id)) == (Some(flow_old)));
-    assert!((conn.status().stream_state(id)) == (Some(stream::State::HalfClosedLocal)));
+    assert!(conn.output().0.is_empty());
+    assert!((conn.status().flow().send_window()) == (conn_old));
+    let entry = conn.status().streams().get(id);
+    assert!((entry.map(|(_, value)| value.send_window())) == (Some(flow_old)));
+    assert!((entry.map(|(_, value)| value.state())) == (Some(stream::State::HalfClosedLocal)));
 }
 
 #[test]
@@ -96,10 +99,11 @@ fn stalled_data_chunks() {
     }
     .expect("first DATA makes progress");
     assert_eq!(n1, 16_384);
-    let output = conn.output().len();
-    let credit = conn.status().send_window();
-    let flow = conn.status().send_for(id);
-    let state = conn.status().stream_state(id);
+    let output = conn.queued();
+    let credit = conn.status().flow().send_window();
+    let entry = conn.status().streams().get(id);
+    let flow = entry.map(|(_, value)| value.send_window());
+    let state = entry.map(|(_, value)| value.state());
 
     assert!(matches!(
         conn.streams()
@@ -113,10 +117,11 @@ fn stalled_data_chunks() {
             .expect("stalled stream remains writable"),
         ControlFlow::Break(DataBlock::Egress)
     ));
-    assert_eq!(conn.output().len(), output);
-    assert!((conn.status().send_window()) == (credit));
-    assert!((conn.status().send_for(id)) == (flow));
-    assert!((conn.status().stream_state(id)) == (state));
+    assert_eq!(conn.queued(), output);
+    assert!((conn.status().flow().send_window()) == (credit));
+    let entry = conn.status().streams().get(id);
+    assert!((entry.map(|(_, value)| value.send_window())) == (flow));
+    assert!((entry.map(|(_, value)| value.state())) == (state));
 
     conn.transfer().drain(usize::MAX);
     assert!(matches!(
@@ -129,7 +134,7 @@ fn stalled_data_chunks() {
 
 #[test]
 fn window_resumes_data() {
-    let mut conn = protocol::try_push::<Authority>().expect("protocol fixture");
+    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
 
     let id = conn
         .streams()
@@ -188,7 +193,7 @@ fn window_resumes_data() {
 
 #[test]
 fn settings_adjust_window() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     conn.ingress()
@@ -214,14 +219,15 @@ fn settings_adjust_window() {
         "scenario emits the expected event"
     );
 
-    let s1_old = conn
-        .status()
-        .send_for(Id::new(1).expect("fixture domain"))
+    let streams = conn.status().streams();
+    let s1_old = streams
+        .get(Id::new(1).expect("fixture domain"))
+        .map(|(_, value)| value.send_window())
         .expect("protocol scenario precondition")
         .value();
-    let s3_old = conn
-        .status()
-        .send_for(Id::new(3).expect("fixture domain"))
+    let s3_old = streams
+        .get(Id::new(3).expect("fixture domain"))
+        .map(|(_, value)| value.send_window())
         .expect("protocol scenario precondition")
         .value();
 
@@ -233,16 +239,19 @@ fn settings_adjust_window() {
         .expect("protocol scenario precondition");
 
     let delta = 100_000i32 - 65_535;
+    let streams = conn.status().streams();
     assert_eq!(
-        conn.status()
-            .send_for(Id::new(1).expect("fixture domain"))
+        streams
+            .get(Id::new(1).expect("fixture domain"))
+            .map(|(_, value)| value.send_window())
             .expect("protocol scenario precondition")
             .value(),
         s1_old + delta
     );
     assert_eq!(
-        conn.status()
-            .send_for(Id::new(3).expect("fixture domain"))
+        streams
+            .get(Id::new(3).expect("fixture domain"))
+            .map(|(_, value)| value.send_window())
             .expect("protocol scenario precondition")
             .value(),
         s3_old + delta

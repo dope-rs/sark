@@ -1,4 +1,4 @@
-use o3::buffer::hold;
+use o3::{buffer::hold, depot::queue::ring, mem::slot};
 use sark_core::manifold::stream::Boundary;
 
 use crate::{
@@ -6,7 +6,7 @@ use crate::{
         io::write::{budget, plan},
         output,
     },
-    stream,
+    frame, stream,
 };
 
 pub(in crate::conn) struct Entry<'d> {
@@ -16,7 +16,7 @@ pub(in crate::conn) struct Entry<'d> {
     charge: output::WriteCharge,
 }
 
-pub(in crate::conn) trait Stage<'d>: Sized {
+pub(crate) trait Stage<'d>: Sized {
     fn class(&self) -> budget::WriteClass;
     fn charge(&self) -> output::WriteCharge;
     fn into_write(self, target: stream::Target) -> output::Write<'d>;
@@ -25,7 +25,7 @@ pub(in crate::conn) trait Stage<'d>: Sized {
 impl<'d> Entry<'d> {
     pub(in crate::conn) fn single(
         class: budget::WriteClass,
-        prefix: crate::frame::Prefix,
+        prefix: frame::Prefix,
         boundary: Boundary,
     ) -> Self {
         Self {
@@ -41,7 +41,7 @@ impl<'d> Entry<'d> {
 
     pub(in crate::conn) fn frame(
         class: budget::WriteClass,
-        prefix: crate::frame::Prefix,
+        prefix: frame::Prefix,
         payload: Vec<u8>,
         boundary: Boundary,
     ) -> Self {
@@ -96,16 +96,48 @@ impl<'d> Stage<'d> for Entry<'d> {
     }
 }
 
-impl<'d, T: Stage<'d>> Stage<'d> for o3::mem::slot::Occupied<'_, T> {
+impl<'d> Stage<'d> for slot::Occupied<'_, Entry<'d>> {
     fn class(&self) -> budget::WriteClass {
-        (**self).class()
+        self.class
     }
 
     fn charge(&self) -> output::WriteCharge {
-        (**self).charge()
+        self.charge
     }
 
     fn into_write(self, target: stream::Target) -> output::Write<'d> {
         self.into_inner().into_write(target)
+    }
+}
+
+impl<'d> Stage<'d> for frame::Prefix {
+    fn class(&self) -> budget::WriteClass {
+        budget::WriteClass::Critical
+    }
+
+    fn charge(&self) -> output::WriteCharge {
+        let resident = match self {
+            Self::Inline(_) => 0,
+            Self::Owned(bytes) => bytes.capacity(),
+        };
+        output::WriteCharge::new(self.len(), resident)
+    }
+
+    fn into_write(self, target: stream::Target) -> output::Write<'d> {
+        output::Write::single(target, self, Boundary::More)
+    }
+}
+
+impl<'d> Stage<'d> for ring::Front<'_, ring::Fifo<(frame::Prefix, u64)>> {
+    fn class(&self) -> budget::WriteClass {
+        budget::WriteClass::Critical
+    }
+
+    fn charge(&self) -> output::WriteCharge {
+        self.get().0.charge()
+    }
+
+    fn into_write(self, target: stream::Target) -> output::Write<'d> {
+        output::Write::single(target, self.remove().0, Boundary::More)
     }
 }

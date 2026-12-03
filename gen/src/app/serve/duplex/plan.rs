@@ -1,3 +1,5 @@
+use std::iter;
+
 use crate::{app::spec, runtime::paths::Paths};
 
 #[derive(Clone, Copy)]
@@ -92,12 +94,12 @@ impl<'spec> Plan<'spec> {
         self.connect = self.connect.register(entry);
         for (slot, (route, enabled)) in self.set.iter_mut().enumerate() {
             if *route == &entry.route {
-                *enabled |= !entry.upgrade;
+                *enabled |= !entry.mode.is_upgrade();
                 return Id(slot);
             }
         }
         let id = Id(self.set.len());
-        self.set.push((&entry.route, !entry.upgrade));
+        self.set.push((&entry.route, !entry.mode.is_upgrade()));
         id
     }
 
@@ -112,17 +114,17 @@ impl<'spec> Plan<'spec> {
         self.connect
     }
 
-    fn families(&self, multiplexed: bool) -> impl Iterator<Item = (Id, &'spec syn::TypePath)> {
+    fn families(&self, mux: bool) -> impl Iterator<Item = (Id, &'spec syn::TypePath)> {
         self.set
             .iter()
             .enumerate()
             .filter_map(move |(slot, (route, enabled))| {
-                (!multiplexed || *enabled).then_some((Id(slot), *route))
+                (!mux || *enabled).then_some((Id(slot), *route))
             })
     }
 
-    fn ident(&self, multiplexed: bool) -> syn::Ident {
-        let suffix = if multiplexed && self.set.iter().any(|(_, enabled)| !enabled) {
+    fn ident(&self, mux: bool) -> syn::Ident {
+        let suffix = if mux && self.set.iter().any(|(_, enabled)| !enabled) {
             "TaskDuplex"
         } else {
             "Duplex"
@@ -130,18 +132,18 @@ impl<'spec> Plan<'spec> {
         quote::format_ident!("__{}{suffix}", self.spec.name)
     }
 
-    fn driver(&self, multiplexed: bool) -> Option<proc_macro2::TokenStream> {
+    fn driver(&self, mux: bool) -> Option<proc_macro2::TokenStream> {
         if matches!(self.spec.driver, spec::Driver::Absent) {
             return None;
         }
         let mut scope = self.spec.state_generics.clone();
         scope.include([syn::parse_quote!('d)]);
         let types = self
-            .families(multiplexed)
+            .families(mux)
             .map(|(_, route)| syn::Type::Path(route.clone()))
-            .chain(::core::iter::once(self.spec.state.ty().clone()))
+            .chain(iter::once(self.spec.state.ty().clone()))
             .collect::<Vec<_>>();
-        let scope = scope.used_by(types.iter(), ::core::iter::empty(), true);
+        let scope = scope.used_by(types.iter(), iter::empty(), true);
         scope
             .lifetimes
             .iter()
@@ -152,13 +154,13 @@ impl<'spec> Plan<'spec> {
     pub(in crate::app::serve) fn ty(
         &self,
         paths: &Paths,
-        multiplexed: bool,
+        mux: bool,
     ) -> proc_macro2::TokenStream {
         let l_env = self.spec.state_generics.lifetime("env");
         use quote::quote;
         let ns_core = &paths.core;
 
-        let mut families = self.families(multiplexed);
+        let mut families = self.families(mux);
         match (families.next(), families.next()) {
             (None, _) => return quote!(#ns_core::duplex::Never),
             (Some((_, route)), None) => {
@@ -167,8 +169,8 @@ impl<'spec> Plan<'spec> {
             }
             _ => {}
         }
-        let ident = self.ident(multiplexed);
-        let driver = self.driver(multiplexed);
+        let ident = self.ident(mux);
+        let driver = self.driver(mux);
         let lives = &self.spec.state_generics.lifetimes;
         let values = &self.spec.state_generics.arguments;
         quote!(#ident<#l_env, #( #lives, )* #driver #( #values, )*>)
@@ -177,29 +179,29 @@ impl<'spec> Plan<'spec> {
     pub(in crate::app::serve) fn constructors(
         &self,
         paths: &Paths,
-        parameters: &proc_macro2::TokenStream,
+        params: &proc_macro2::TokenStream,
         issuer: &proc_macro2::TokenStream,
         bounds: &proc_macro2::TokenStream,
-        multiplexed: bool,
+        mux: bool,
     ) -> proc_macro2::TokenStream {
         let core = &paths.core;
         let env = self.spec.state_generics.lifetime("env");
         let state = self.spec.state.ty();
         let value = self.spec.state_generics.local("__session");
-        let output = self.ty(paths, multiplexed);
-        self.families(multiplexed)
+        let output = self.ty(paths, mux);
+        self.families(mux)
             .map(|(family, route)| {
                 let slot = family.index();
                 let session =
                     quote::quote!(<#route as #core::duplex::Route<#env, #state>>::Session);
-                let constructed = self.wrap(family, multiplexed, quote::quote!(#value));
+                let wrapped = self.wrap(family, mux, quote::quote!(#value));
                 quote::quote! {
-                    impl #parameters #core::duplex::Construct<#session, #slot> for #issuer
+                    impl #params #core::duplex::Construct<#session, #slot> for #issuer
                     where #bounds {
                         type Output = #output;
 
                         fn construct(#value: #session) -> Self::Output {
-                            #constructed
+                            #wrapped
                         }
                     }
                 }
@@ -214,23 +216,23 @@ impl<'spec> Plan<'spec> {
     ) -> proc_macro2::TokenStream {
         let direct = (h1 && self.set.iter().any(|(_, enabled)| !enabled))
             .then(|| self.definition(paths, false));
-        let multiplexed = self.definition(paths, true);
-        quote::quote!(#direct #multiplexed)
+        let mux = self.definition(paths, true);
+        quote::quote!(#direct #mux)
     }
 
-    fn definition(&self, paths: &Paths, multiplexed: bool) -> proc_macro2::TokenStream {
+    fn definition(&self, paths: &Paths, mux: bool) -> proc_macro2::TokenStream {
         let symbols = &self.spec.state_generics;
-        let [v_input, v_output, v_scratch, v_pending, v_sess] =
+        let [v_input, v_output, v_buf, v_pend, v_sess] =
             symbols.locals(["input", "output", "scratch", "pending", "session"]);
         let l_env = self.spec.state_generics.lifetime("env");
         use quote::quote;
         let ns_core = &paths.core;
 
-        if self.families(multiplexed).nth(1).is_none() {
+        if self.families(mux).nth(1).is_none() {
             return proc_macro2::TokenStream::new();
         }
-        let ident = self.ident(multiplexed);
-        let driver = self.driver(multiplexed);
+        let ident = self.ident(mux);
+        let driver = self.driver(mux);
         let state = self.spec.state.ty();
         let lives = &self.spec.state_generics.lifetimes;
         let decls = &self.spec.state_generics.parameters;
@@ -238,7 +240,7 @@ impl<'spec> Plan<'spec> {
         let clauses = &self.spec.state_generics.predicates;
         let bounds = quote! { #( #lives: #l_env, )* #( #clauses, )* };
         let kinds: Vec<_> = self
-            .families(multiplexed)
+            .families(mux)
             .map(|(family, route)| {
                 let kind = family.variant();
                 quote! {
@@ -249,15 +251,15 @@ impl<'spec> Plan<'spec> {
             })
             .collect();
         let variants: Vec<_> = self
-            .families(multiplexed)
+            .families(mux)
             .map(|(family, _)| family.variant())
             .collect();
         let routes: Vec<_> = self
-            .families(multiplexed)
+            .families(mux)
             .map(|(_, route)| quote!(#route: #ns_core::duplex::Route<#l_env, #state>,))
             .collect();
         let limits: Vec<_> = self
-            .families(multiplexed)
+            .families(mux)
             .map(|(_, route)| {
                 quote! {
                     <#route as #ns_core::duplex::Route<#l_env, #state>>::Session:
@@ -289,20 +291,20 @@ impl<'spec> Plan<'spec> {
                     &mut self,
                     #v_input: #ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>,
                     #v_output: #ns_core::o3::buffer::write::raw::Slice<'_, &mut ::core::primitive::usize>,
-                    #v_scratch: &mut ::std::vec::Vec<::core::primitive::u8>,
-                    #v_pending: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>,
+                    #v_buf: &mut ::std::vec::Vec<::core::primitive::u8>,
+                    #v_pend: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>,
                 ) -> #ns_core::duplex::Directive {
-                    match self { #( Self::#variants(#v_sess) => #v_sess.receive(#v_input, #v_output, #v_scratch, #v_pending), )* }
+                    match self { #( Self::#variants(#v_sess) => #v_sess.receive(#v_input, #v_output, #v_buf, #v_pend), )* }
                 }
 
                 #[inline(always)]
-                fn finish(&mut self, #v_output: #ns_core::o3::buffer::write::raw::Slice<'_, &mut ::core::primitive::usize>, #v_scratch: &mut ::std::vec::Vec<::core::primitive::u8>, #v_pending: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>) -> #ns_core::duplex::Directive {
-                    match self { #( Self::#variants(#v_sess) => #v_sess.finish(#v_output, #v_scratch, #v_pending), )* }
+                fn finish(&mut self, #v_output: #ns_core::o3::buffer::write::raw::Slice<'_, &mut ::core::primitive::usize>, #v_buf: &mut ::std::vec::Vec<::core::primitive::u8>, #v_pend: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>) -> #ns_core::duplex::Directive {
+                    match self { #( Self::#variants(#v_sess) => #v_sess.finish(#v_output, #v_buf, #v_pend), )* }
                 }
 
                 #[inline(always)]
-                fn activate(&mut self, #v_output: #ns_core::o3::buffer::write::raw::Slice<'_, &mut ::core::primitive::usize>, #v_scratch: &mut ::std::vec::Vec<::core::primitive::u8>, #v_pending: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>) -> #ns_core::duplex::Directive {
-                    match self { #( Self::#variants(#v_sess) => #v_sess.activate(#v_output, #v_scratch, #v_pending), )* }
+                fn activate(&mut self, #v_output: #ns_core::o3::buffer::write::raw::Slice<'_, &mut ::core::primitive::usize>, #v_buf: &mut ::std::vec::Vec<::core::primitive::u8>, #v_pend: &mut ::core::option::Option<#ns_core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>) -> #ns_core::duplex::Directive {
+                    match self { #( Self::#variants(#v_sess) => #v_sess.activate(#v_output, #v_buf, #v_pend), )* }
                 }
             }
         }
@@ -311,13 +313,13 @@ impl<'spec> Plan<'spec> {
     pub(in crate::app::serve) fn wrap(
         &self,
         family: Id,
-        multiplexed: bool,
+        mux: bool,
         value: proc_macro2::TokenStream,
     ) -> proc_macro2::TokenStream {
-        if self.families(multiplexed).nth(1).is_none() {
+        if self.families(mux).nth(1).is_none() {
             return value;
         }
-        let ident = self.ident(multiplexed);
+        let ident = self.ident(mux);
         let kind = family.variant();
         quote::quote!(#ident::#kind(#value))
     }

@@ -6,7 +6,7 @@ use common::h2::{
     apps::{PHYSICAL_BODY, STATIC_DUPLEX_BODY, STATIC_DUPLEX_INPUT},
     events::Log,
     facts::{Identity, State},
-    peer::{Peer, try_send},
+    peer::Peer,
     server::{CONFIG, CONNECT, EXTENDED, Request, Server},
 };
 
@@ -48,15 +48,20 @@ fn prove_h2_duplex(connect: Connect, input: &'static [u8], expected: &'static [u
 
     harness
         .check(
-            move |context, listener| {
+            |context, listener| {
                 let log = Cell::new(Vec::new());
                 let server = Server::new(config, 8, State::default());
-                let result = server.try_run(context, listener, Observed::new(Log(&log, diagnose)));
+                let result = server.try_run(
+                    context,
+                    listener,
+                    Observed::new(Log(&log, diagnose)),
+                    |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+                );
                 assert_eq!(
                     server.state.header.get(),
                     Some(*b"retained-after-pseudo-fields")
                 );
-                result.map(|()| log.into_inner())
+                result.map(|()| facts = log.into_inner())
             },
             |address| {
                 let mut socket = Peer::try_open(address, Duration::from_secs(3)).expect("H2 peer");
@@ -73,7 +78,7 @@ fn prove_h2_duplex(connect: Connect, input: &'static [u8], expected: &'static [u
                     .try_settings()
                     .expect("H2 peer settings");
                 assert!(
-                    client.settings().peer().enable_connect_protocol == Connect::Enabled,
+                    client.status().peer().enable_connect_protocol == Connect::Enabled,
                     "the generated extended route must advertise ENABLE_CONNECT_PROTOCOL",
                 );
                 let stream = match connect {
@@ -85,7 +90,9 @@ fn prove_h2_duplex(connect: Connect, input: &'static [u8], expected: &'static [u
                     }
                 }
                 .expect("start CONNECT stream");
-                try_send(&mut client, stream, input, Boundary::End).expect("H2 peer send");
+                Peer::new(&mut socket, &mut client)
+                    .try_send(stream, input, Boundary::End)
+                    .expect("H2 peer send");
                 Peer::new(&mut socket, &mut client)
                     .try_flush()
                     .expect("H2 peer flush");
@@ -102,9 +109,7 @@ fn prove_h2_duplex(connect: Connect, input: &'static [u8], expected: &'static [u
                 );
                 assert_eq!(body, expected);
             },
-            |result| {
-                facts = result.expect("H2 setup");
-            },
+            |result| result.expect("H2 server"),
         )
         .expect("CONNECT duplex H2 runtime");
 
@@ -154,14 +159,20 @@ fn duplex_backpressure() {
 
     let duplex = harness
         .check(
-            move |context, listener| {
+            |context, listener| {
                 let log = Cell::new(Vec::new());
                 Server::new(config, 8, State::default())
-                    .try_run(context, listener, Observed::new(Log(&log, diagnose)))
-                    .map(|()| log.into_inner())
+                    .try_run(
+                        context,
+                        listener,
+                        Observed::new(Log(&log, diagnose)),
+                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+                    )
+                    .map(|()| facts = log.into_inner())
             },
             |address| {
-                let (mut socket, mut client) = Peer::connect(address);
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
                 let mut peer = Peer::new(&mut socket, &mut client);
                 peer.try_settings().expect("H2 peer settings");
                 let first = Request::new(b"/quick")
@@ -173,8 +184,10 @@ fn duplex_backpressure() {
                     .headers()
                     .request(CONNECT, Boundary::More)
                     .expect("start backpressured CONNECT stream");
-                try_send(peer.client, stream, b"first", Boundary::More).expect("H2 peer send");
-                try_send(peer.client, stream, b"last", Boundary::End).expect("H2 peer send");
+                peer.try_send(stream, b"first", Boundary::More)
+                    .expect("H2 peer send");
+                peer.try_send(stream, b"last", Boundary::End)
+                    .expect("H2 peer send");
                 peer.try_flush().expect("H2 peer flush");
 
                 let (_, bodies) = peer
@@ -184,9 +197,7 @@ fn duplex_backpressure() {
                 assert_eq!(bodies[1], b"firstlast");
                 u64::from(stream.into_u32())
             },
-            |result| {
-                facts = result.expect("H2 setup");
-            },
+            |result| result.expect("H2 server"),
         )
         .expect("backpressured CONNECT H2 runtime");
 
@@ -226,14 +237,20 @@ fn static_burst_no_owner() {
 
     let streams = harness
         .check(
-            move |context, listener| {
+            |context, listener| {
                 let log = Cell::new(Vec::new());
                 Server::new(config, BURST, State::default())
-                    .try_run(context, listener, Observed::new(Log(&log, diagnose)))
-                    .map(|()| log.into_inner())
+                    .try_run(
+                        context,
+                        listener,
+                        Observed::new(Log(&log, diagnose)),
+                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+                    )
+                    .map(|()| facts = log.into_inner())
             },
             move |address| {
-                let (mut socket, mut client) = Peer::connect(address);
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
                 let mut peer = Peer::new(&mut socket, &mut client);
                 let wanted = iter::repeat_with(|| {
                     Request::new(b"/physical")
@@ -256,9 +273,7 @@ fn static_burst_no_owner() {
                     .map(|stream| u64::from(stream.into_u32()))
                     .collect::<Vec<_>>()
             },
-            |result| {
-                facts = result.expect("H2 setup");
-            },
+            |result| result.expect("H2 server"),
         )
         .expect("observed H2 capacity-fill runtime");
 
@@ -287,11 +302,16 @@ fn large_owner_direct() {
     let mut facts = Vec::new();
     let stream = harness
         .check(
-            move |context, listener| {
+            |context, listener| {
                 let log = Cell::new(Vec::new());
                 Server::new(config, 1, State::try_body().expect("large response owner"))
-                    .try_run(context, listener, Observed::new(Log(&log, diagnose)))
-                    .map(|()| log.into_inner())
+                    .try_run(
+                        context,
+                        listener,
+                        Observed::new(Log(&log, diagnose)),
+                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+                    )
+                    .map(|()| facts = log.into_inner())
             },
             move |address| {
                 let (mut socket, mut client) =
@@ -308,9 +328,7 @@ fn large_owner_direct() {
                 assert!(bodies[0].iter().all(|byte| *byte == 0x6b));
                 u64::from(stream.into_u32())
             },
-            |result| {
-                facts = result.expect("H2 setup");
-            },
+            |result| result.expect("H2 server"),
         )
         .expect("unbounded H2 direct-fallback runtime");
 

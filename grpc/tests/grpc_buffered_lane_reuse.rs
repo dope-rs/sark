@@ -4,14 +4,16 @@ use common::{
     codec::Bytes,
     grpc::{
         call::egress::reply::Reply,
-        session::{StreamRequest, SumReply, SumRequest},
+        session::{StreamReq, SumReply, SumRequest},
         settings::Settings,
         wire::Peer,
     },
 };
 use std::ops::ControlFlow;
 
+use dope::manifold::network::listener::handler::failures;
 use dope_test::harness::server::Pair;
+use o3::alloc;
 use prost::Message as _;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
@@ -38,9 +40,11 @@ fn cancel_and_reuse() {
     pair.run(
         move |context, listener| {
             let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
-            let retired = settings.try_serve_on(&bank, context, listener).expect("server");
+            let retired = settings.try_serve(&bank, context, listener, failures::Close, |native| {
+                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
+                }).expect("server");
             assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
-            Ok::<_, o3::alloc::Error>(())
+            Ok::<_, alloc::Error>(())
         },
         |address| {
             let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
@@ -77,7 +81,7 @@ fn cancel_and_reuse() {
             peer.client.streams().try_cancel(pending, ErrorCode::Cancel)
                 .expect("cancel buffered and partial input");
 
-            let stream = StreamRequest { a: 2, b: 3, count: 2 }.encode_to_vec();
+            let stream = StreamReq { a: 2, b: 3, count: 2 }.encode_to_vec();
             let reply = Reply::try_reuse(
                 &mut peer, b"/benchmark.BenchmarkService/StreamSum", &[&stream], true,
             ).expect("same connection reuse");

@@ -5,6 +5,7 @@ mod failure;
 pub mod head;
 pub mod output;
 pub mod parsing;
+pub mod raw;
 pub mod recv;
 pub mod response;
 

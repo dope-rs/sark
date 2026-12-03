@@ -1,20 +1,22 @@
-use o3::buffer::storage::Shared;
 use dope::core::driver::route::Identity;
 use dope::manifold::network::listener::conn;
 use dope::manifold::network::wire::{open, terminal};
 use dope_tls::tls::Tls;
+use o3::buffer::storage::Shared;
 use o3::buffer::{
-    resident,
-    segments,
+    resident, segments,
     write::{self, Sink as _},
 };
 use sark_core::duplex;
 use sark_h1::server::listener::failure::Policy;
 use sark_http::payload::response::status::Code;
-use sark_ws::{frame, server as ws};
+use sark_ws::{
+    frame,
+    server::{Error, Message, Opening, Response, Session, app},
+};
 use std::convert::Infallible;
 
-use crate::common::{retained, server};
+use crate::common::{h1::retained, server};
 
 pub struct State<'a> {
     pub counters: &'a Duplex,
@@ -41,14 +43,14 @@ impl<'d> duplex::Session<'d> for Echo<'_> {
             self.counters.receive(input.len().get());
             return duplex::Directive::Wait;
         }
-        let directive = if self.finish_output_on_input {
+        let next = if self.finish_output_on_input {
             self.output_finished = true;
             duplex::Directive::FinishOutput
         } else {
             duplex::Directive::Wait
         };
         *pending = Some(input);
-        directive
+        next
     }
 
     fn finish(
@@ -58,15 +60,16 @@ impl<'d> duplex::Session<'d> for Echo<'_> {
         pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
     ) -> duplex::Directive {
         self.counters.finish();
-        if self.hold_output_on_finish {
-            *pending = segments::raw::Data::new(Shared::<resident::State<'_>>::from(b"finished".as_slice()));
+        let next = if self.hold_output_on_finish {
             duplex::Directive::Wait
         } else if self.output_finished {
-            duplex::Directive::FinishSession
+            return duplex::Directive::FinishSession;
         } else {
-            *pending = segments::raw::Data::new(Shared::<resident::State<'_>>::from(b"finished".as_slice()));
             duplex::Directive::FinishOutput
-        }
+        };
+        *pending =
+            segments::raw::Data::new(Shared::<resident::State<'_>>::from(b"finished".as_slice()));
+        next
     }
 
     fn activate(
@@ -77,10 +80,12 @@ impl<'d> duplex::Session<'d> for Echo<'_> {
     ) -> duplex::Directive {
         self.counters.activate();
         let written = output.remaining().min(b"ready".len());
-        output
-            .write_slice(&b"ready"[..written])
-            .expect("ready prefix");
-        *pending = segments::raw::Data::new(Shared::<resident::State<'_>>::from(&b"ready"[written..]));
+        if let Err(error) = output.write_slice(&b"ready"[..written]) {
+            self.counters.diagnostics.push(format!("{error:?}"));
+            return duplex::Directive::FinishSession;
+        }
+        *pending =
+            segments::raw::Data::new(Shared::<resident::State<'_>>::from(&b"ready"[written..]));
         duplex::Directive::Wait
     }
 }
@@ -89,7 +94,7 @@ impl<'d> duplex::Session<'d> for Echo<'_> {
 pub struct Connect {}
 
 #[sark_fiber::duplex]
-pub fn echo<'state>(_: Connect, state: &'state State<'_>) -> Echo<'state> {
+pub(crate) fn echo<'state>(_: Connect, state: &'state State<'_>) -> Echo<'state> {
     Echo {
         counters: state.counters,
         finish_output_on_input: state.finish_output_on_input,
@@ -100,37 +105,37 @@ pub fn echo<'state>(_: Connect, state: &'state State<'_>) -> Echo<'state> {
 
 pub struct Websocket<'state>(&'state Duplex);
 
-impl ws::app::Sink for Websocket<'_> {
-    fn opening(&self, request: ws::Opening<'_>) -> Result<(), ws::Error> {
+impl app::Sink for Websocket<'_> {
+    fn opening(&self, request: Opening<'_>) -> Result<(), Error> {
         self.0.activate();
         assert_eq!(request.authority, "x");
         assert_eq!(request.target, "/ws");
         assert_eq!(request.cookie, Some(b"session=good".as_slice()));
         if request.origin.is_some() {
-            Err(ws::Error::Forbidden)
+            Err(Error::Forbidden)
         } else {
             Ok(())
         }
     }
 
-    fn capacity(&self, payload: usize) -> Result<usize, ws::Error> {
+    fn capacity(&self, payload: usize) -> Result<usize, Error> {
         Ok(frame::Plan::new(0x1, true, payload, false)?.wire_len())
     }
 
     fn message(
         &self,
-        message: ws::Message<'_>,
-        out: &mut ws::Response<'_>,
-    ) -> Result<ControlFlow<()>, ws::Error> {
+        message: Message<'_>,
+        out: &mut Response<'_>,
+    ) -> Result<ControlFlow<()>, Error> {
         self.0.receive(1);
         match message {
-            ws::Message::Text(text) => out.try_text(text)?,
-            ws::Message::Binary(bytes) => out.try_binary(bytes)?,
+            Message::Text(text) => out.try_text(text)?,
+            Message::Binary(bytes) => out.try_binary(bytes)?,
         }
         Ok(ControlFlow::Continue(()))
     }
 
-    fn failed(&self, error: ws::Error) {
+    fn failed(&self, error: Error) {
         self.0.websocket_failures.push(error);
     }
 }
@@ -142,8 +147,11 @@ impl Drop for Websocket<'_> {
 }
 
 #[sark_fiber::duplex]
-pub fn websocket<'state>(_: Connect, state: &'state State<'_>) -> ws::Session<Websocket<'state>> {
-    ws::Session::new(Websocket(state.counters), 16 * 1024, 16 * 1024)
+pub(crate) fn websocket<'state>(
+    _: Connect,
+    state: &'state State<'_>,
+) -> Session<Websocket<'state>> {
+    Session::new(Websocket(state.counters), 16 * 1024, 16 * 1024)
 }
 
 pub const WEBSOCKET_OPENING: &[u8] = b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: session=good\r\n\r\n";
@@ -151,7 +159,7 @@ pub const WEBSOCKET_FRAMES: &[u8] = b"\x81\x84\0\0\0\0echo\x88\x80\0\0\0\0";
 pub const WEBSOCKET_REPLY: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x04echo\x88\x00";
 
 #[sark_fiber::handler]
-pub async fn wait<'state>(state: &State<'state>, timer: Timer<'_>) -> super::OwnedReply {
+pub(crate) async fn wait<'state>(state: &State<'state>, timer: Timer<'_>) -> super::OwnedReply {
     retained::State(&state.counters.timer_failures)
         .delay(timer, Duration::from_millis(50))
         .await;
@@ -197,7 +205,7 @@ use std::{cell::Cell, ops::ControlFlow, time::Duration};
 
 use dope_test::harness::{
     observe::VecCellExt as _,
-    peer::{Error, Stream},
+    peer::{self, Stream},
     signals::{LocalGate, Progress as _},
 };
 
@@ -210,7 +218,7 @@ pub struct Duplex {
     pub failures: Cell<Vec<server::Failure>>,
     pub timer_failures: Cell<Vec<retained::Failure>>,
     pub diagnostics: Cell<Vec<String>>,
-    websocket_failures: Cell<Vec<ws::Error>>,
+    websocket_failures: Cell<Vec<Error>>,
 }
 
 #[derive(Debug)]
@@ -220,7 +228,7 @@ pub struct Snapshot {
     pub after_finish: usize,
     pub dropped: u32,
     pub diagnostics: Vec<String>,
-    pub websocket_failures: Vec<ws::Error>,
+    pub websocket_failures: Vec<Error>,
 }
 
 impl Duplex {
@@ -272,11 +280,13 @@ impl Policy<Tls> for State<'_> {
 }
 
 pub trait Receive {
-    fn read_until(&self, buffered: &mut Vec<u8>, expected: &[u8]) -> Result<(), Error>;
+    fn read_until(&self, buffered: &mut Vec<u8>, expected: &[u8]) -> Result<(), peer::Error>;
 }
 
 impl Receive for Stream<'_> {
-    fn read_until(&self, buffered: &mut Vec<u8>, expected: &[u8]) -> Result<(), Error> {
+    fn read_until(&self, buffered: &mut Vec<u8>, expected: &[u8]) -> Result<(), peer::Error> {
+        use dope_test::harness::peer::Error;
+
         let mut incoming = [0_u8; 4096];
         while !buffered
             .windows(expected.len())

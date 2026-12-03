@@ -25,11 +25,7 @@ pub trait Connection<'d> {
     where
         Self: 'a;
 
-    fn has_event(&mut self) -> bool;
-
     fn ready(&mut self) -> Option<Self::Ready<'_>>;
-
-    fn poll_wake(&mut self) -> Option<schedule::Wake<Self::Key>>;
 
     fn reset(&mut self, stream: Self::Key, reason: Reset);
 

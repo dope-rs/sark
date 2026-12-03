@@ -165,7 +165,6 @@ impl<'a> Retained<'a> {
     }
 }
 
-#[derive(Default)]
 pub struct Settings {
     config: Config,
 }
@@ -195,10 +194,11 @@ impl Settings {
             },
         }
     }
-    pub fn try_connect<R: Role, A: Push>(
+    pub fn try_connect<'d, R: Role, A: Push>(
         self,
-    ) -> Result<Connection<'static, R, rules::RetainRaw, Shared, A>, ReplyError> {
-        let mut conn = Connection::<R>::try_push::<A>(self.config).map_err(ReplyError::Config)?;
+    ) -> Result<Connection<'d, R, rules::RetainRaw, Shared, A>, ReplyError> {
+        let mut conn = Connection::<R, rules::RetainRaw, Shared, A>::with_config(self.config)
+            .map_err(ReplyError::Config)?;
         Session::new(&mut conn)
             .try_prime()
             .map_err(ReplyError::Protocol)?;

@@ -371,7 +371,7 @@ fn manual_completion_checks() {
                         |mut app| {
                             let handle = app.handle;
                             let start = app.start;
-                            let failure = app.app.drive_at(start, handle.get("/decode"))
+                            let failure = app.app.drive_on(start, handle.get("/decode"))
                                 .expect("drive cached response")
                                 .err().expect("expired decode or completed checksum error");
                             assert_eq!(failure.attempt(), 1);
@@ -385,7 +385,7 @@ fn manual_completion_checks() {
                                 assert!(matches!(failure.cause(), Error::Timeout(cause)
                                     if cause.phase() == Phase::Decode && cause.elapsed() == Elapsed::Budget));
                             }
-                            let failure = app.app.drive_at(start, handle.get("/expired"))
+                            let failure = app.app.drive_on(start, handle.get("/expired"))
                                 .expect("drive expired dispatch")
                                 .err().expect("expired dispatch must not submit");
                             assert_eq!(failure.attempt(), 1);
@@ -394,7 +394,7 @@ fn manual_completion_checks() {
                                 if cause.phase() == Phase::Dispatch && cause.elapsed() == Elapsed::Budget));
                             let fresh = start.try_add(start.into_raw().elapsed())
                                 .expect("fresh manual sample");
-                            let response = app.app.drive_at(fresh, handle.get("/reuse"))
+                            let response = app.app.drive_on(fresh, handle.get("/reuse"))
                                 .expect("drive reuse").expect("reused response");
                             assert_eq!(response.contiguous(), Some(b"decoded".as_slice()));
                         },

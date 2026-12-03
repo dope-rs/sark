@@ -9,7 +9,10 @@ use std::{
 };
 
 use dope::core::{
-    executor::{self, session, task},
+    executor::{
+        self, session,
+        task::{self, PollFn},
+    },
     io as native,
 };
 use dope_test::fibers;
@@ -40,7 +43,7 @@ pub fn try_poll<'d, T>(
     fibers::TEST
         .try_run(
             app,
-            task::poll_fn(|cx| match run() {
+            PollFn::new(|cx| match run() {
                 Err(Read::Io(error))
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
                 {

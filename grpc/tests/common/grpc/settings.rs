@@ -1,25 +1,36 @@
-use std::net;
+use std::{cell::Cell, convert::Infallible, fmt, net};
 
+use dope::core::driver::life::creation::Cause;
 use dope::core::driver::route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn};
 use dope::core::driver::settings::{self, claim::Needs, errors};
-use dope::core::executor;
+use dope::core::executor::{
+    self,
+    session::{self, Session},
+};
 use dope::core::io::{
     Reclaimed,
     socket::{self, Listener, option},
 };
 use dope::manifold;
 use dope::manifold::app::env::quota;
-use dope::manifold::network::listener::{config::Flights, handler::failures};
+use dope::manifold::network::listener::{ExecutionError, config::Flights};
 use dope::manifold::network::{listener, wire};
 use dope::manifold::timing;
 use dope::net::tcp;
 use dope::runtime::random::HashState;
 use dope_test::reclaim::{self, Reports};
-use o3::alloc;
-use sark_grpc::server::{Bank, config::Limits};
-use sark_h2::server::{self, runtime, runtime::app::App};
-
-use super::session::App as Service;
+use o3::{alloc, buffer::segments};
+use sark_grpc::server::{
+    Bank,
+    config::Limits,
+    runtime::{run, state},
+};
+use sark_h2::conn::config;
+use sark_h2::server::{
+    self,
+    app::{self, Fault},
+    runtime::{self, app::App},
+};
 
 const H2: u8 = 0;
 
@@ -48,7 +59,7 @@ impl Settings {
         }
     }
 
-    pub fn h2<ID: Identity>(&self) -> Result<runtime::Plan<ID>, server::ConfigError> {
+    pub fn try_h2<ID: Identity>(&self) -> Result<runtime::Plan<ID>, server::ConfigError> {
         use dope::manifold::network::listener::config;
 
         let input = self.limits.input();
@@ -77,60 +88,54 @@ impl Settings {
         )
     }
 
-    pub fn try_serve_on<C: executor::Build>(
-        self,
-        bank: &Bank,
-        context: C,
-        listener: Listener,
-    ) -> Result<Vec<Reclaimed>, Error>
-    where
-        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
-    {
-        self.try_report(bank, context, listener, failures::Close)
-    }
-
-    pub fn try_report<C: executor::Build, R>(
+    pub fn try_serve<C: executor::Build, R>(
         self,
         bank: &Bank,
         context: C,
         listener: Listener,
         report: R,
+        finish: impl for<'cause> FnOnce(
+            Result<
+                Result<
+                    session::Result<
+                        Result<(), ExecutionError>,
+                        <C::Shutdown as executor::Startup>::Error,
+                    >,
+                    manifold::BuildError<config::Error>,
+                >,
+                Cause<'cause, &'cause Infallible>,
+            >,
+        ),
     ) -> Result<Vec<Reclaimed>, Error>
     where
-        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
-        for<'d> R: runtime::app::Fault<
-                'd,
-                wire::Identity,
-                sark_grpc::server::runtime::run::Failure,
-                KeyTag<H2>,
-                runtime::Build<sark_grpc::server::runtime::state::Error>,
-            >,
+        for<'d> R:
+            Fault<'d, wire::Identity, run::Failure, KeyTag<H2>, runtime::Build<state::Error>>,
     {
         let plan = self
-            .h2::<KeyTag<H2>>()
+            .try_h2::<KeyTag<H2>>()
             .map_err(Error::Config)?
             .with_bound(listener);
         let layout = Needs::from_tree(&plan)
             .and_then(|needs| needs.apply_to(settings::Config::for_profile::<timing::Throughput>()))
             .map_err(Error::Layout)?;
         let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let generation = match context.try_build(layout) {
-            Ok(generation) => generation,
-            Err(cause) => Err(cause.kind()).expect("gRPC driver"),
-        };
-        let outcome = generation.run(
+        context.run(
+            layout,
             (),
             (plan, bank, report),
+            &mut reports,
             |(plan, bank, report), _, core| {
+                use crate::common::grpc::session;
+
                 let (install, protocol) = plan.into_install(wire::Identity);
                 let app = App::<
                     KeyTag<H2>,
                     _,
                     wire::Identity,
                     R,
-                    o3::buffer::segments::raw::Data<'_, (), core::convert::Infallible>,
+                    segments::raw::Data<'_, (), Infallible>,
                     (),
-                    Service,
+                    session::App,
                 >::new(bank, protocol, report)
                 .map_err(manifold::BuildError::Factory)?;
                 let hash = HashState::new(&core.driver(), listener::Domain::for_listener(H2));
@@ -143,56 +148,39 @@ impl Settings {
                     let native = prepared
                         .build(app, watch, &mut core.driver())
                         .map_err(manifold::BuildError::Create)?;
-                    core.with_app(native, |app| app.drive_until(wait))
+                    Session::run(core, native, |app| {
+                        app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
+                    })
                 };
                 Ok::<_, manifold::BuildError<_>>(watch.finish(result))
             },
-            &mut reports,
+            finish,
         );
-        let result = outcome
-            .as_ref()
-            .map_err(|cause| cause.cause())
-            .expect("gRPC native retirement");
-        let result = result.as_ref().expect("gRPC installation");
-        let result = result
-            .as_ref()
-            .map_err(|cause| cause.cause())
-            .expect("gRPC session");
-        result.as_ref().expect("gRPC execution");
-        drop(outcome);
         reports.into_events().map_err(Error::Reclaim)
     }
 }
 
 pub struct Diagnostic<'a> {
-    pub reports: &'a std::cell::Cell<usize>,
-    pub observed: &'a std::cell::Cell<
-        Option<sark_h2::server::app::Error<sark_grpc::server::runtime::run::Failure>>,
-    >,
+    pub reports: &'a Cell<usize>,
+    pub observed: &'a Cell<Option<app::Error<run::Failure>>>,
 }
 
-impl<O> sark_h2::server::app::Response<O> for Diagnostic<'_> {}
+impl<O> app::Response<O> for Diagnostic<'_> {
+    type Target = Infallible;
 
-impl<O> sark_h2::server::app::Diagnostic<sark_grpc::server::runtime::run::Failure, O>
-    for Diagnostic<'_>
-{
-    fn diagnostic(
-        &mut self,
-        _: O,
-        cause: sark_h2::server::app::Error<sark_grpc::server::runtime::run::Failure>,
-    ) {
+    fn response<E: fmt::Debug + ?Sized>(target: &mut Infallible, _: O, _: &E) {
+        match *target {}
+    }
+}
+
+impl<O> app::Diagnostic<run::Failure, O> for Diagnostic<'_> {
+    fn diagnostic(&mut self, _: O, cause: app::Error<run::Failure>) {
         self.observed.set(Some(cause));
         self.reports.set(self.reports.get() + 1);
     }
 }
 
-impl<'d>
-    sark_h2::server::runtime::app::Fault<
-        'd,
-        wire::Identity,
-        sark_grpc::server::runtime::run::Failure,
-        KeyTag<H2>,
-        sark_h2::server::runtime::Build<sark_grpc::server::runtime::state::Error>,
-    > for Diagnostic<'_>
+impl<'d> Fault<'d, wire::Identity, run::Failure, KeyTag<H2>, runtime::Build<state::Error>>
+    for Diagnostic<'_>
 {
 }

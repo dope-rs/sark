@@ -1,6 +1,6 @@
 use std::{iter, ops::ControlFlow};
 
-use o3::buffer::pool;
+use o3::buffer::{pool, segments};
 use sark_h2::{
     conn::{config::capacity, event::Event},
     frame::numbers::ErrorCode,
@@ -24,12 +24,12 @@ use sark_h2::{
     stream::Id,
 };
 
-use crate::common::capacity::{Upload, try_start};
+use crate::common::capacity::{POST, Upload};
 
 #[test]
 fn large_block_grows_output() {
     let mut client = Connection::<ClientRole>::try_new().expect("construct the default client");
-    let before = client.output().len();
+    let before = client.queued();
     let stream = client
         .streams()
         .headers()
@@ -50,13 +50,12 @@ fn large_block_grows_output() {
         )
         .expect("admit a header block larger than the client preface");
     assert!((stream) == (Id::FIRST_CLIENT));
-    assert!(client.output().len() > before);
+    assert!(client.queued() > before);
 }
 
 #[test]
 fn continuation_retries() {
     use sark_core::manifold::client::io;
-    use sark_h2::conn::event::Write;
     use sark_h2::frame::{
         self,
         layout::Header,
@@ -96,7 +95,7 @@ fn continuation_retries() {
                 Boundary::End,
             )
             .expect("retain framed headers");
-        let queued = client.output().len();
+        let queued = client.queued();
         let prefixes = pool::Pool::try_new(1, 256).expect("transfer prefix pool");
         let prepared = client
             .transfer()
@@ -107,29 +106,29 @@ fn continuation_retries() {
         assert!(matches!(&offered, io::Offer::Body(_)));
         drop(offered);
         assert_eq!(prefixes.available(), 1);
-        assert_eq!(client.output().len(), queued);
+        assert_eq!(client.queued(), queued);
 
         let mut prefix = [0; 256];
         let (len, body) = match client
             .transfer()
-            .take_plain(&mut prefix)
+            .take_write(&mut prefix)
             .expect("retry retained headers")
         {
-            Write::Split {
+            io::Output::Split {
                 prefix_len: len,
                 body,
-                ..
-            }
-            | Write::Owned {
-                prefix_len: len,
-                body,
-                ..
             } => Some((len, body)),
-            Write::Buffered(_) => None,
+            io::Output::Buffered(_) => None,
         }
         .expect("retained headers");
-        assert_eq!(client.output().len(), 0);
-        let first = Header::parse(body.as_slice()).expect("HEADERS frame");
+        assert_eq!(client.queued(), 0);
+        let mut parts = Some(body);
+        let body = match segments::raw::Part::next(&mut parts).expect("retained header owner") {
+            segments::raw::Part::Contiguous(owner) => owner,
+            segments::raw::Part::Ranges(_, never) => match never {},
+        };
+        assert!(parts.is_none(), "one retained header owner");
+        let first = Header::parse(body.as_ref()).expect("HEADERS frame");
         assert_eq!(
             (
                 first.kind,
@@ -141,17 +140,17 @@ fn continuation_retries() {
         );
         let offset = frame::HEADER_LEN + first.length.into_usize();
         if flags == Flags::END_STREAM {
-            let last = Header::parse(&body.as_slice()[offset..]).expect("CONTINUATION frame");
+            let last = Header::parse(&body.as_ref()[offset..]).expect("CONTINUATION frame");
             assert_eq!(
                 (last.kind, last.flags.0, last.stream_id),
                 (Type::Continuation, Flags::END_HEADERS, id)
             );
             assert_eq!(
                 offset + frame::HEADER_LEN + last.length.into_usize(),
-                body.len()
+                body.len().get()
             );
         } else {
-            assert_eq!(offset, body.len());
+            assert_eq!(offset, body.len().get());
         }
 
         server
@@ -160,7 +159,11 @@ fn continuation_retries() {
             .expect("peer preface");
         server
             .ingress()
-            .ingest_owned(body)
+            .ingest_owned(
+                body.into_storage()
+                    .try_detach()
+                    .expect("independent header owner"),
+            )
             .expect("decode retained headers");
         let (stream, boundary, fields) = iter::from_fn(|| server.ingress().poll_event())
             .find_map(|event| match event {
@@ -204,8 +207,8 @@ fn request_reuses_id() {
         )),
         "{error:?}"
     );
-    assert_eq!(client.status().active_len(), 0);
-    assert!(!client.status().has_stream(Id::FIRST_CLIENT));
+    assert_eq!(client.status().streams().active_len(), 0);
+    assert!(!client.status().streams().get(Id::FIRST_CLIENT).is_some());
 
     client.transfer().drain(usize::MAX);
     assert!(
@@ -244,18 +247,24 @@ fn headers_ignore_headroom() {
     }
     let open = server
         .status()
-        .stream_key(open)
+        .streams()
+        .get(open)
+        .map(|(key, _)| key)
         .expect("current upload generation");
     server.streams().cancel(open, ErrorCode::Cancel);
-    let out_len = server.output().len();
+    let out_len = server.queued();
     assert_eq!(out_len, 64);
 
-    let id = try_start(&mut client).expect("capacity fixture");
+    let id = client
+        .streams()
+        .headers()
+        .request(POST, Boundary::More)
+        .expect("capacity fixture");
     server
         .ingress()
-        .ingest(client.output().first())
+        .ingest(client.output().0)
         .expect("ingest headers without consuming egress headroom");
-    assert_eq!(server.output().len(), out_len);
+    assert_eq!(server.queued(), out_len);
     assert!(matches!(server.ingress().poll_event(), Some(Event::Head {
             stream_id: received,
             ..
@@ -272,15 +281,23 @@ fn peer_limit_is_atomic() {
         ..Config::default()
     })
     .expect("construct the limited peer client");
-    let id = try_start(&mut client).expect("capacity fixture");
+    let id = client
+        .streams()
+        .headers()
+        .request(POST, Boundary::More)
+        .expect("capacity fixture");
     let mut server = Connection::<ServerRole>::try_new().expect("construct the response server");
     server
         .ingress()
-        .ingest(client.output().first())
+        .ingest(client.output().0)
         .expect("ingest the limited peer request");
     while server.ingress().poll_event().is_some() {}
     server.transfer().drain(usize::MAX);
-    let state = server.status().stream_state(id);
+    let state = server
+        .status()
+        .streams()
+        .get(id)
+        .map(|(_, value)| value.state());
 
     assert!(matches!(
         server.streams().headers().respond(
@@ -299,10 +316,15 @@ fn peer_limit_is_atomic() {
         }))
     ));
     assert!(
-        (server.status().stream_state(id)) == (state),
+        (server
+            .status()
+            .streams()
+            .get(id)
+            .map(|(_, value)| value.state()))
+            == (state),
         "a rejected block must not commit the stream transition"
     );
-    assert_eq!(server.output().len(), 0);
+    assert_eq!(server.queued(), 0);
 
     server
         .streams()
@@ -313,13 +335,24 @@ fn peer_limit_is_atomic() {
             Boundary::End,
         )
         .expect("send a response within the peer header-list limit");
-    assert!((server.status().stream_state(id)) == (Some(State::HalfClosedLocal)));
+    assert!(
+        (server
+            .status()
+            .streams()
+            .get(id)
+            .map(|(_, value)| value.state()))
+            == (Some(State::HalfClosedLocal))
+    );
 }
 
 #[test]
 fn local_limit_is_atomic() {
     let mut client = Connection::<ClientRole>::try_new().expect("construct the response client");
-    let id = try_start(&mut client).expect("capacity fixture");
+    let id = client
+        .streams()
+        .headers()
+        .request(POST, Boundary::More)
+        .expect("capacity fixture");
     let mut server = Connection::<ServerRole>::with_config(Config {
         outbound_capacity: 64,
         hpack_encoder: capacity::Encoder {
@@ -331,12 +364,13 @@ fn local_limit_is_atomic() {
     .expect("construct the locally bounded response server");
     server
         .ingress()
-        .ingest(client.output().first())
+        .ingest(client.output().0)
         .expect("ingest the response request");
     while server.ingress().poll_event().is_some() {}
     server.transfer().drain(usize::MAX);
-    let state = server.status().stream_state(id);
-    let key = server.status().stream_key(id).expect("response stream");
+    let active = server.status().streams().get(id);
+    let state = active.map(|(_, value)| value.state());
+    let key = active.map(|(key, _)| key).expect("response stream");
     for opaque in 0..3 {
         server
             .control()
@@ -365,8 +399,15 @@ fn local_limit_is_atomic() {
             limit: 48,
         }))
     ));
-    assert!((server.status().stream_state(id)) == (state));
-    assert_eq!(server.output().len(), 51);
+    assert!(
+        (server
+            .status()
+            .streams()
+            .get(id)
+            .map(|(_, value)| value.state()))
+            == (state)
+    );
+    assert_eq!(server.queued(), 51);
 
     server.transfer().drain(usize::MAX);
     let (writer, result) = Writer::headers(

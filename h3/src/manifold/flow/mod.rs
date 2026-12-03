@@ -1,4 +1,4 @@
-use sark_http::field::metadata::section::rules;
+use sark_http::field::metadata::{block, section::rules};
 mod egress;
 mod ingress;
 pub(in crate::manifold) mod report;
@@ -21,7 +21,14 @@ use send::admit;
 use stream::send;
 
 use crate::{
-    conn::io::write::Gate,
+    conn::{
+        Connection,
+        io::{
+            ingress::schedule,
+            write::{Gate, budget},
+        },
+        output::WriteCharge,
+    },
     link::{self, Flush, Receive},
     manifold::{self, credits, owners},
 };
@@ -55,13 +62,13 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv> Transport<'d, 'a, 'scope, ID
 
     fn pump<P, H, C, O>(
         &mut self,
-        h3: &mut crate::conn::Connection<'d, P, rules::RejectPush, H>,
+        h3: &mut Connection<'d, P, rules::RejectPush, H>,
         life: &mut O,
         handle: C,
     ) -> Result<report::Report, manifold::Error>
     where
         P: rules::Policy,
-        H: sark_http::field::metadata::block::Initial,
+        H: block::Initial,
         C: Copy,
         O: life::Mode<C, Id>,
         B: stream::Retain<'d>,
@@ -75,24 +82,24 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv> Transport<'d, 'a, 'scope, ID
 
     fn pump_as<P, H, C, O>(
         &mut self,
-        h3: &mut crate::conn::Connection<'d, P, rules::RejectPush, H>,
+        h3: &mut Connection<'d, P, rules::RejectPush, H>,
         life: &mut O,
         handle: C,
     ) -> Result<report::Report, manifold::Error>
     where
         P: rules::Policy,
-        H: sark_http::field::metadata::block::Initial,
+        H: block::Initial,
         C: Copy,
         O: life::Mode<C, Id>,
         B: stream::Retain<'d>,
     {
         let mut done = false;
         let flush = 'pump: {
-            if crate::conn::io::ingress::schedule::Status::new(h3).cancelled(None) {
+            if schedule::Status::new(h3).cancelled(None) {
                 break 'pump Flush::Blocked;
             }
             for _ in 0..32 {
-                if let Err(error) = h3.publish_encoder()
+                if let Err(error) = h3.publish()
                     && !h3.queues.is_pressure(&error)
                 {
                     return Err(error.into());
@@ -101,29 +108,27 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv> Transport<'d, 'a, 'scope, ID
                     && !h3.qpack.feedback.is_empty()
                 {
                     let bytes = h3.qpack.feedback.bytes();
-                    let charge = crate::conn::output::WriteCharge::new(bytes.len(), 0);
+                    let charge = WriteCharge::new(bytes.len(), 0);
                     match self.admit(target, bytes)? {
                         admit::Outcome::Admitted(admitted) => {
-                            h3.queues.write_budget.release(
-                                crate::conn::io::write::budget::WriteClass::Critical,
-                                charge,
-                            );
+                            h3.queues
+                                .write_budget
+                                .release(budget::WriteClass::Critical, charge);
                             h3.qpack.feedback.clear();
                             admitted.commit();
                         }
-                        admit::Outcome::Discarded(discarded) => {
-                            h3.queues.write_budget.release(
-                                crate::conn::io::write::budget::WriteClass::Critical,
-                                charge,
-                            );
+                        admit::Outcome::Discarded(gone) => {
+                            h3.queues
+                                .write_budget
+                                .release(budget::WriteClass::Critical, charge);
                             h3.qpack.feedback.clear();
-                            discarded.commit();
+                            gone.commit();
                         }
                         admit::Outcome::Blocked { .. } => break 'pump Flush::Blocked,
                         admit::Outcome::Failed { error, .. } => return Err(error.into()),
                     }
                     h3.events().resume()?;
-                    if crate::conn::io::ingress::schedule::Status::new(h3).cancelled(None) {
+                    if schedule::Status::new(h3).cancelled(None) {
                         break 'pump Flush::Blocked;
                     }
                     continue;
@@ -143,14 +148,14 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv> Transport<'d, 'a, 'scope, ID
                         owners::Projection::new(&mut *life, handle).admitted(charge, id);
                         admitted.commit();
                     }
-                    admit::Outcome::Discarded(discarded) => {
+                    admit::Outcome::Discarded(gone) => {
                         let charge = if O::ENABLED {
-                            discarded.get().retained()
+                            gone.get().retained()
                         } else {
                             Default::default()
                         };
-                        let cause = discarded.cause();
-                        discarded.commit();
+                        let cause = gone.cause();
+                        gone.commit();
                         owners::Projection::new(&mut *life, handle).discarded(charge, id, cause);
                     }
                     admit::Outcome::Blocked { .. } => break 'pump Flush::Blocked,
@@ -158,15 +163,13 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv> Transport<'d, 'a, 'scope, ID
                 }
                 done = true;
             }
-            if h3.queues.has_write(&h3.qpack.feedback) || h3.qpack.has_pending_encoder() {
+            if h3.queues.has_write(&h3.qpack.feedback) || h3.qpack.is_pending() {
                 Flush::Pending
             } else {
                 Flush::Drained
             }
         };
-        if flush != Flush::Blocked
-            || !crate::conn::io::ingress::schedule::Status::new(h3).cancelled(None)
-        {
+        if flush != Flush::Blocked || !schedule::Status::new(h3).cancelled(None) {
             let gate = match flush {
                 Flush::Blocked => Gate::Held,
                 Flush::Drained | Flush::Pending => Gate::Open,
@@ -195,7 +198,7 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv> Transport<'d, 'a, 'scope, ID
             .map_err(resident::Error::Stream)?;
         Ok(match self.scope.try_admit(id, source) {
             admit::Outcome::Admitted(admitted) => admit::Outcome::Admitted(admitted),
-            admit::Outcome::Discarded(discarded) => admit::Outcome::Discarded(discarded),
+            admit::Outcome::Discarded(gone) => admit::Outcome::Discarded(gone),
             admit::Outcome::Blocked { owner } => admit::Outcome::Blocked { owner },
             admit::Outcome::Failed { owner, error } => admit::Outcome::Failed {
                 owner,

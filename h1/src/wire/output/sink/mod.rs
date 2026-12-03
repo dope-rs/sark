@@ -2,6 +2,7 @@ use crate::{
     route,
     wire::response::{Context, consts, framing},
 };
+use o3::buffer::write::{self, Sink as _, consume};
 use sark_http::{
     h1::head::{request::Coding, response::Server},
     payload::{
@@ -13,7 +14,6 @@ use sark_http::{
 mod error;
 pub mod gzip;
 pub mod head;
-pub mod raw;
 pub use error::Error;
 
 pub enum Mode<'a, C: Compression> {
@@ -47,7 +47,12 @@ pub struct Headers<'a> {
 }
 
 impl<'a> Headers<'a> {
-    pub fn declared(self, prefix: &'static [u8], body: &'static [u8]) -> [&'a [u8]; 8] {
+    pub fn write_declared(
+        self,
+        prefix: &[u8],
+        body: &[u8],
+        mut out: write::raw::Slice<'_, &mut usize>,
+    ) -> Result<(), consume::Error> {
         let server = match self.server {
             Server::Include => consts::SERVER,
             Server::Omit => &[],
@@ -56,7 +61,7 @@ impl<'a> Headers<'a> {
             Some(date) => (consts::DATE, date, b"\r\n\r\n"),
             None => (&[], &[], consts::CRLF),
         };
-        [
+        out.write_slices([
             self.response.version().as_bytes(),
             prefix,
             self.response.connection_field(),
@@ -65,39 +70,15 @@ impl<'a> Headers<'a> {
             value,
             end,
             body,
-        ]
+        ])
     }
 
-    pub fn try_declared<V, C, E>(
-        self,
-        head: &sark_http::payload::response::declared::Head<V>,
-        mode: &Mode<'_, C>,
-        mut out: o3::buffer::write::raw::Slice<'_, &mut usize>,
-        capture: &mut E,
-    ) -> bool
-    where
-        C: Compression,
-        E: sark_core::life::response::Capture<sark_http::payload::response::dispatch::Sync>,
-    {
-        use o3::buffer::write::Sink as _;
-        let (status, prefix, body) = head.parts();
-        if !self.response.coding().identity()
-            || !matches!(mode, Mode::Plain)
-            || Content::new(self.response.method(), status.as_u16()) != Content::Allowed
-        {
-            return false;
+    pub fn identity(self, encoded: bool) -> Result<(), Error> {
+        if encoded || self.response.coding().identity() {
+            Ok(())
+        } else {
+            Err(Error::NotAcceptable(self.response.coding()))
         }
-        if out.write_slices(self.declared(prefix, body)).is_err() {
-            return false;
-        }
-        if let Some(record) = capture.record() {
-            *record = sark_core::life::response::Record::Copied(sark_http::owner::evidence::Copy {
-                read: body.len(),
-                written: body.len(),
-                cause: sark_http::owner::evidence::Cause::Inline,
-            });
-        }
-        true
     }
 
     pub fn omission<Status: status::Source>(
@@ -116,13 +97,5 @@ impl<'a> Headers<'a> {
                 Content::Allowed => None,
             },
         )
-    }
-}
-
-pub fn identity(response: Context, encoded: bool) -> Result<(), Error> {
-    if encoded || response.coding().identity() {
-        Ok(())
-    } else {
-        Err(Error::NotAcceptable(response.coding()))
     }
 }

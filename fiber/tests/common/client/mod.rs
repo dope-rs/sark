@@ -14,7 +14,12 @@ impl dope::core::io::Report for SocketReclaimed {
     fn report(&mut self, event: Reclaimed) {
         std::assert_matches!(
             event,
-            Reclaimed::Shutdown | Reclaimed::Socket { result: Ok(()), close: None, .. }
+            Reclaimed::Shutdown
+                | Reclaimed::Socket {
+                    result: Ok(()),
+                    close: None,
+                    ..
+                }
         );
     }
 }

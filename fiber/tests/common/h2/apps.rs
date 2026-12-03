@@ -1,5 +1,7 @@
 use core::mem;
+use std::rc::Rc;
 
+use dope_test::fibers::Yield;
 use o3::{
     base::Either,
     buffer::{resident::bound, segments, storage},
@@ -155,7 +157,7 @@ impl Guard<State> for RejectHead {
 }
 
 #[sark_fiber::handler]
-pub async fn nested<'d>(request: NestedReq, state: &State, timer: Timer<'_>) -> Reply<'d> {
+pub(crate) async fn nested<'d>(request: NestedReq, state: &State, timer: Timer<'_>) -> Reply<'d> {
     if !matches!(request.body.items.as_slice(), [first, second] if first.id == i64::MIN && second.tags.len() == 2)
         || request.body.featured.id != i64::MAX
     {
@@ -173,7 +175,7 @@ pub async fn nested<'d>(request: NestedReq, state: &State, timer: Timer<'_>) -> 
 }
 
 #[sark_fiber::handler]
-pub fn segmented<#[body] B>(request: SegmentReq, state: &State) -> RefReply<B> {
+pub(crate) fn segmented<#[body] B>(request: SegmentReq, state: &State) -> RefReply<B> {
     if request.payload.count() != segments::Count::TWO
         || request.payload.segment(0) != Some(b"first-".as_slice())
         || request.payload.segment(1) != Some(b"second".as_slice())
@@ -188,7 +190,7 @@ pub fn segmented<#[body] B>(request: SegmentReq, state: &State) -> RefReply<B> {
 }
 
 #[sark_fiber::handler]
-pub async fn large(request: LargeRequest, state: &State) -> StaticReply<'d> {
+pub(crate) async fn large(request: LargeRequest, state: &State) -> StaticReply<'d> {
     if request.body.value != 1 {
         state.invalid.set(true);
     }
@@ -199,7 +201,7 @@ pub async fn large(request: LargeRequest, state: &State) -> StaticReply<'d> {
 }
 
 #[sark_fiber::handler]
-pub async fn quick() -> StaticReply<'d> {
+pub(crate) async fn quick() -> StaticReply<'d> {
     StaticReply {
         status: status::Code::OK,
         body: fixed::Body::new(b"quick"),
@@ -207,19 +209,15 @@ pub async fn quick() -> StaticReply<'d> {
 }
 
 #[sark_fiber::handler]
-pub async fn stream_hold(state: &State) -> Stream<Chunks<Chunk<'d>>> {
-    dope_test::fibers::Yield::new().await;
+pub(crate) async fn stream_hold(state: &State) -> Stream<Chunks<Chunk<'d>>> {
+    Yield::new().await;
     Stream::new(Some(
-        Chunks::new(
-            [Chunk::from(b"held")],
-            Some(std::rc::Rc::clone(&state.stream)),
-        )
-        .park(true),
+        Chunks::new([Chunk::from(b"held")], Some(Rc::clone(&state.stream))).park(true),
     ))
 }
 
 #[sark_fiber::handler]
-pub fn guarded(state: &State) -> StaticReply<'d> {
+pub(crate) fn guarded(state: &State) -> StaticReply<'d> {
     if let Some(guard) = &state.guard {
         guard.handlers.set(guard.handlers.get().saturating_add(1));
     } else {
@@ -234,7 +232,7 @@ pub fn guarded(state: &State) -> StaticReply<'d> {
 pub const PHYSICAL_BODY: [u8; 256] = [b'p'; 256];
 
 #[sark_fiber::handler]
-pub async fn physical() -> StaticReply<'d> {
+pub(crate) async fn physical() -> StaticReply<'d> {
     StaticReply {
         status: status::Code::OK,
         body: fixed::Body::new(&PHYSICAL_BODY),
@@ -242,7 +240,7 @@ pub async fn physical() -> StaticReply<'d> {
 }
 
 #[sark_fiber::handler]
-pub fn unbounded(state: &State) -> Result<OwnedReply, StaticReply<'d>> {
+pub(crate) fn unbounded(state: &State) -> Result<OwnedReply, StaticReply<'d>> {
     let Some(body) = state.body.take() else {
         state.invalid.set(true);
         return Err(StaticReply {
@@ -257,7 +255,7 @@ pub fn unbounded(state: &State) -> Result<OwnedReply, StaticReply<'d>> {
 }
 
 #[sark_fiber::handler]
-pub fn ingress_flood<#[body] B>(request: FloodReq, state: &State) -> StaticReply<'d> {
+pub(crate) fn ingress_flood<#[body] B>(request: FloodReq, state: &State) -> StaticReply<'d> {
     if request.payload.as_slice() != Some(b"flood".as_slice()) {
         state.invalid.set(true);
     }
@@ -275,7 +273,7 @@ pub fn ingress_flood<#[body] B>(request: FloodReq, state: &State) -> StaticReply
 }
 
 #[sark_fiber::handler]
-pub fn ingress_probe(state: &State) -> StaticReply<'d> {
+pub(crate) fn ingress_probe(state: &State) -> StaticReply<'d> {
     if let Some(fairness) = &state.ingress {
         fairness.probe_seen_at.set(fairness.flood_started.get());
     } else {
@@ -288,7 +286,7 @@ pub fn ingress_probe(state: &State) -> StaticReply<'d> {
 }
 
 #[sark_fiber::handler]
-pub async fn blocked(state: &State, timer: Timer<'_>) -> StaticReply<'d> {
+pub(crate) async fn blocked(state: &State, timer: Timer<'_>) -> StaticReply<'d> {
     state.delay(timer, Duration::from_secs(5)).await;
     StaticReply {
         status: status::Code::OK,
@@ -297,7 +295,7 @@ pub async fn blocked(state: &State, timer: Timer<'_>) -> StaticReply<'d> {
 }
 
 #[sark_fiber::handler]
-pub async fn repark(state: &State, timer: Timer<'_>) -> StaticReply<'d> {
+pub(crate) async fn repark(state: &State, timer: Timer<'_>) -> StaticReply<'d> {
     state.delay(timer, Duration::from_secs(1)).await;
     state.delay(timer, Duration::from_secs(5)).await;
     StaticReply {
@@ -309,7 +307,11 @@ pub async fn repark(state: &State, timer: Timer<'_>) -> StaticReply<'d> {
 pub(crate) const RETAINED_NAME: &[u8] = &[b'h'; 1024];
 
 #[sark_fiber::handler]
-pub async fn retained_header<'d>(request: HeaderReq, state: &State, timer: Timer<'_>) -> Reply<'d> {
+pub(crate) async fn retained_header<'d>(
+    request: HeaderReq,
+    state: &State,
+    timer: Timer<'_>,
+) -> Reply<'d> {
     let pointer = request.name.as_slice().as_ptr();
     let id = request.name.id();
     if request.authority.id() != id
@@ -357,14 +359,14 @@ pub struct DuplexReq {
 }
 
 #[sark_fiber::duplex]
-pub fn duplex_echo(request: DuplexReq, state: &State) -> DuplexEcho {
+pub(crate) fn duplex_echo(request: DuplexReq, state: &State) -> DuplexEcho {
     state.header.set(request.marker.try_into().ok());
     DuplexEcho(0)
 }
 
 sark_fiber::define_task_route! {
     pub H2TaskApp: State => {
-        POST "/decimal" => request(query) crate::common::decimal::decimal,
+        POST "/decimal" => request(query) crate::common::route::body::decimal::sum,
         POST "/nested" => async(capacity = 8, body = json) nested,
         POST "/segmented" => segmented,
         POST "/large" => async(capacity = 8, body = json) large,
@@ -376,7 +378,7 @@ sark_fiber::define_task_route! {
         POST "/blocked" => async(capacity = 2, body = discarded) blocked,
         POST "/parked" => async(capacity = 8, body = discarded) repark,
         POST "/users/:user_id/teams/:team_id/retained-header" => request(path, header, query) async(capacity = 8, body = discarded) retained_header,
-        GET "/pipeline" => crate::common::full::Full,
+        GET "/pipeline" => crate::common::route::body::Full,
         POST "/tree0" => async(capacity = 1, body = discarded) quick,
         POST "/tree1" => async(capacity = 1, body = discarded) quick,
         POST "/tree2" => async(capacity = 1, body = discarded) quick,

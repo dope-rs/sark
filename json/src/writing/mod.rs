@@ -255,6 +255,9 @@ impl TrySize for String {
 }
 
 pub trait TryEncode: TrySize + Sized {
+    /// Upper bound for try_size, or usize::MAX when unknown.
+    const MAX_LEN: usize = usize::MAX;
+
     fn try_write<W: write::Sink>(&self, writer: &mut W) -> Result<(), W::Error>;
 
     /// Admits and writes one exact suffix, preserving the original prefix on failure.
@@ -278,12 +281,16 @@ pub trait TryEncode: TrySize + Sized {
 }
 
 impl TryEncode for u64 {
+    const MAX_LEN: usize = 20;
+
     fn try_write<W: write::Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
         writer.put_u64(*self)
     }
 }
 
 impl TryEncode for usize {
+    const MAX_LEN: usize = <u64 as TryEncode>::MAX_LEN;
+
     fn try_write<W: write::Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
         (*self as u64).try_write(writer)
     }
@@ -352,6 +359,8 @@ impl<T: TryEncode> exact::TryBody for Body<T> {
 }
 
 impl<T: TryEncode> Encode for Body<T> {
+    const MAX_LEN: usize = T::MAX_LEN;
+
     fn encode<W>(self, out: &mut W) -> Result<(), consume::Error>
     where
         W: write::Sink<Error = consume::Error>,

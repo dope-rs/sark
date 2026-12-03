@@ -1,41 +1,36 @@
 //! Private connection state shared by H2 execution adapters.
 
+use core::{convert::Infallible, fmt, marker};
 use o3::buffer::storage::Shared;
-use core::marker;
 
 use dope::core::driver::schedule::clock;
 use o3::buffer::resident;
 use sark_core::{
-    deadline::{self, timeline},
+    deadline::{self, timeline::Transition},
     life::{self, audit, exchange::Id},
 };
 use sark_http::field::metadata::section::rules;
 
-use crate::{conn::machine, server::task::timers, stream};
+use crate::{
+    conn::machine,
+    server::task::timers::{self, Transitions},
+    stream,
+};
 
 mod root;
 
 pub(crate) use root::try_sync;
 
-pub trait Transitions<C: Copy>: life::Mode<C, stream::Key> {
-    const EXCHANGE_DEADLINES: bool;
-
-    fn progress(&mut self, exchange: Id<C, stream::Key>);
-    fn started(&mut self, exchange: Id<C, stream::Key>);
-    fn ready(&mut self, exchange: Id<C, stream::Key>);
-    fn cancel(&mut self, key: stream::Key);
-}
-
-pub(crate) struct Projection<'a, 'd, C: Copy, M, D> {
+pub(crate) struct Projection<'a, 'd, M, D> {
     mode: &'a mut M,
     timer: Option<&'a mut timers::Controller<'d>>,
     now: clock::Moment<'d>,
     change: timers::Change,
     error: Option<deadline::Error<stream::Key>>,
-    marker: marker::PhantomData<fn(&mut C, &mut D)>,
+    marker: marker::PhantomData<fn(&mut D)>,
 }
 
-impl<'a, 'd, C: Copy, M, D> Projection<'a, 'd, C, M, D>
+impl<'a, 'd, M, D> Projection<'a, 'd, M, D>
 where
     D: timers::Policy<'d>,
 {
@@ -105,34 +100,26 @@ where
         }
     }
 
-    fn project(&mut self, event: life::Event<C, stream::Key>) {
+    fn project<C: Copy>(&mut self, event: life::Event<C, stream::Key>) {
         if !D::ENABLED {
             return;
         }
         let (exchange, step) = match event {
-            life::Event::ExchangeOpened(exchange) => (exchange, timeline::Transition::Open),
-            life::Event::HeadAdmitted(exchange) => (exchange, timeline::Transition::HeadAdmitted),
-            life::Event::InputFinished(exchange) => (exchange, timeline::Transition::InputFinished),
+            life::Event::ExchangeOpened(exchange) => (exchange, Transition::Open),
+            life::Event::HeadAdmitted(exchange) => (exchange, Transition::HeadAdmitted),
+            life::Event::InputFinished(exchange) => (exchange, Transition::InputFinished),
             life::Event::ResponseCommitted { exchange, .. } => {
-                (exchange, timeline::Transition::ResponseCommitted)
+                (exchange, Transition::ResponseCommitted)
             }
-            life::Event::ExchangeRetired(exchange) => (exchange, timeline::Transition::Retired),
-            life::Event::BuildReady(exchange) => (exchange, timeline::Transition::HandlerStarted),
+            life::Event::ExchangeRetired(exchange) => (exchange, Transition::Retired),
+            life::Event::BuildReady(exchange) => (exchange, Transition::HandlerStarted),
             _ => return,
         };
-        self.transition(exchange, step);
-    }
-
-    fn transition(&mut self, exchange: Id<C, stream::Key>, step: timeline::Transition) {
-        let Some(timer) = self.timer.as_mut() else {
-            return;
-        };
-        let result = timer.transition(exchange.stream(), step, self.now);
-        self.apply(result);
+        self.transition(exchange.stream(), step);
     }
 }
 
-impl<'d, C, M, D> life::Mode<C, stream::Key> for Projection<'_, 'd, C, M, D>
+impl<'d, C, M, D> life::Mode<C, stream::Key> for Projection<'_, 'd, M, D>
 where
     C: Copy,
     M: life::Mode<C, stream::Key>,
@@ -141,7 +128,7 @@ where
     const ENABLED: bool = M::ENABLED;
 
     type Retention = M::Retention;
-    type Observer = M::Observer;
+    type Observer = Self;
 
     type Body<'a>
         = M::Body<'a>
@@ -149,33 +136,8 @@ where
         Self: 'a,
         C: 'a;
 
-    fn response_committed(
-        &mut self,
-        exchange: Id<C, stream::Key>,
-        body_bytes: usize,
-        charge: <Self::Retention as o3::buffer::hold::evidence::Mode>::Projection,
-        linked: <Self::Retention as o3::buffer::hold::evidence::Mode>::Projection,
-    ) {
-        if D::ENABLED { self.transition(exchange, timeline::Transition::ResponseCommitted); }
-        self.mode.response_committed(exchange, body_bytes, charge, linked);
-    }
-
-    fn retained(
-        &mut self,
-        exchange: Id<C, stream::Key>,
-        proof: <Self::Retention as o3::buffer::hold::evidence::Mode>::Projection,
-        change: sark_http::owner::Change,
-    ) {
-        self.mode.retained(exchange, proof, change);
-    }
-
     fn observer(&mut self) -> Option<&mut Self::Observer> {
-        self.mode.observer()
-    }
-
-    fn observe(&mut self, event: life::Event<C, stream::Key>) {
-        self.project(event);
-        self.mode.observe(event);
+        Some(self)
     }
 
     fn audit<F>(&mut self, conn: C, project: F)
@@ -193,30 +155,45 @@ where
     }
 }
 
-impl<'d, C, M, D> Transitions<C> for Projection<'_, 'd, C, M, D>
+impl<'d, C, M, D> life::Observer<C, stream::Key> for Projection<'_, 'd, M, D>
 where
     C: Copy,
     M: life::Mode<C, stream::Key>,
     D: timers::Policy<'d>,
 {
-    const EXCHANGE_DEADLINES: bool = D::ENABLED;
+    fn observe(&mut self, event: life::Event<C, stream::Key>) {
+        self.project(event);
+        self.mode.observe(event);
+    }
 
-    fn progress(&mut self, exchange: Id<C, stream::Key>) {
-        if D::ENABLED {
-            self.transition(exchange, timeline::Transition::BodyProgress);
+    fn diagnostic<E: fmt::Debug>(&mut self, cause: &E) {
+        if let Some(observer) = self.mode.observer() {
+            life::Observer::diagnostic(observer, cause);
         }
     }
 
-    fn started(&mut self, exchange: Id<C, stream::Key>) {
-        if D::ENABLED {
-            self.transition(exchange, timeline::Transition::HandlerStarted);
+    fn audit(&mut self, conn: C, state: audit::Snapshot) {
+        if let Some(observer) = self.mode.observer() {
+            life::Observer::audit(observer, conn, state);
         }
     }
+}
 
-    fn ready(&mut self, exchange: Id<C, stream::Key>) {
-        if D::ENABLED {
-            self.transition(exchange, timeline::Transition::ResponseReady);
+impl<'d, M, D> Transitions for Projection<'_, 'd, M, D>
+where
+    D: timers::Policy<'d>,
+{
+    const ENABLED: bool = D::ENABLED;
+
+    fn transition(&mut self, key: stream::Key, step: Transition) {
+        if !D::ENABLED {
+            return;
         }
+        let Some(timer) = self.timer.as_mut() else {
+            return;
+        };
+        let result = timer.transition(key, step, self.now);
+        self.apply(result);
     }
 
     fn cancel(&mut self, key: stream::Key) {
@@ -230,3 +207,15 @@ where
 }
 
 const _: () = assert!(core::mem::size_of::<Option<stream::Key>>() == core::mem::size_of::<u64>());
+
+impl Transitions for Infallible {
+    const ENABLED: bool = false;
+
+    fn transition(&mut self, _: stream::Key, _: Transition) {
+        match *self {}
+    }
+
+    fn cancel(&mut self, _: stream::Key) {
+        match *self {}
+    }
+}

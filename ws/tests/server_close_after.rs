@@ -13,7 +13,7 @@ use common::{
     echo::{Closing, Echo},
     peer::Peer as _,
     protocol::Payload as _,
-    server::{self, Build},
+    server::{Build, Plan},
 };
 
 #[test]
@@ -21,7 +21,7 @@ fn reply_precedes_eof() {
     for (request, reply) in [(1, 32), (128 * 1024, 32), (128 * 1024, 128 * 1024)] {
         Pair::bind()
             .expect("listener")
-            .check(
+            .run(
                 move |context, bound| {
                     let calls = Cell::new(0);
                     let failure = Cell::new(None);
@@ -34,18 +34,16 @@ fn reply_precedes_eof() {
                             failed: &|error| failure.set(Some(error)),
                         },
                     };
-                    let (config, app, layout) =
-                        server::try_new(Echo::config(bound.local_addr()), sink)?;
-                    server::run(
-                        config,
+                    let (plan, app) = Plan::try_new(Echo::config(bound.local_addr()), sink)?;
+                    plan.run(
                         app,
                         bound,
-                        layout,
                         context,
                         |app, wait| {
                             app.drive_until(wait).expect("server drive");
                         },
                         &mut (),
+                        |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
                     );
                     assert_eq!(calls.get(), 1);
                     let failure = failure.take();
@@ -70,7 +68,6 @@ fn reply_precedes_eof() {
                     assert!(buffered.is_empty());
                     assert_eq!(socket.read(&mut [0; 1]).expect("server EOF"), 0);
                 },
-                |result| result.expect("server layout"),
             )
             .expect("server execution");
     }

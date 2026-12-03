@@ -10,7 +10,10 @@ use dope::{
     },
     core::{
         executor,
-        executor::{Build as _, session},
+        executor::{
+            Build as _,
+            session::{self, Session},
+        },
         topology::lending,
     },
     manifold::timing,
@@ -72,12 +75,11 @@ impl Plan {
                     let client = port
                         .try_bind(&mut session.driver())
                         .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
-                    session
-                        .with_quiesce(client, GUARD, |app| {
-                            let handle = app.root_client();
-                            run(Scope { app, handle })
-                        })
-                        .map_err(lending::Error::Run)
+                    Session::run_for(session, client, GUARD, |app| {
+                        let handle = app.root_client();
+                        run(Scope { app, handle })
+                    })
+                    .map_err(lending::Error::Run)
                 },
                 report,
             ),
@@ -117,12 +119,11 @@ impl Plan {
                         .now()
                         .try_add(offset)
                         .map_err(|error| lending::Error::Build(Failure::Clock(error)))?;
-                    session
-                        .with_at_for(client, start, GUARD, |app| {
-                            let handle = app.root_client();
-                            run(Clock { app, handle, start })
-                        })
-                        .map_err(lending::Error::Run)
+                    Session::run_at(session, client, start, GUARD, |app| {
+                        let handle = app.root_client();
+                        run(Clock { app, handle, start })
+                    })
+                    .map_err(lending::Error::Run)
                 },
                 report,
             ),

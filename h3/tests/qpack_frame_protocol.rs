@@ -320,8 +320,9 @@ fn initial_capacity_zero() {
             Boundary::More,
         )
         .and_then(|()| next_event(&mut conn).map(|_| ()))
-        .expect_err("capacity instruction required");
-    assert_eq!(error.error_code(), ErrorCode::QpackEncoderStream);
+        .err()
+        .expect("capacity instruction required");
+    assert_eq!(error.code::<false>(), ErrorCode::QpackEncoderStream);
 }
 
 #[test]
@@ -348,9 +349,10 @@ fn bounded_payload_error() {
             Boundary::More,
         )
         .and_then(|()| next_event(&mut conn).map(|_| ()))
-        .expect_err("bounded settings integer");
+        .err()
+        .expect("bounded settings integer");
     assert!(matches!(error, Error::Parse(ParseError::PayloadInteger(cause)) if cause == short));
-    assert_eq!(error.error_code(), ErrorCode::Payload);
+    assert_eq!(error.code::<false>(), ErrorCode::Payload);
 }
 
 #[test]
@@ -364,8 +366,9 @@ fn reserved_frames() {
         let error = Receive::new(&mut conn)
             .owned(Id::ZERO, vec![kind, 0], Boundary::More)
             .and_then(|()| next_event(&mut conn).map(|_| ()))
-            .expect_err("reserved frame type");
-        assert_eq!(error.error_code(), ErrorCode::FrameUnexpected);
+            .err()
+            .expect("reserved frame type");
+        assert_eq!(error.code::<false>(), ErrorCode::FrameUnexpected);
     }
     assert!(matches!(
         Payload::parse(&[0x21, 0], 256),

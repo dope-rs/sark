@@ -3,10 +3,15 @@ use quote::{format_ident, quote};
 
 use crate::{
     app::{
-        serve::{self, handle},
+        inputs,
+        serve::{
+            self,
+            handle::{self, task::h2},
+        },
         spec,
     },
     runtime::paths::Paths,
+    types,
 };
 
 pub(in crate::app::serve::handle) struct Body {
@@ -15,36 +20,13 @@ pub(in crate::app::serve::handle) struct Body {
     pub(super) h3: TokenStream,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::app::serve::handle) enum Protocol {
-    H2,
-    H3,
-}
-
-impl Protocol {
-    pub(in crate::app::serve::handle) fn inline(self) -> TokenStream {
-        match self {
-            Self::H2 => quote!(::core::convert::Infallible),
-            Self::H3 => quote!(()),
-        }
+impl Body {
+    pub(super) fn name(spec: &spec::Spec) -> syn::Ident {
+        format_ident!("{}H3Incoming", spec.name)
     }
 
-    pub(super) fn name(self, spec: &spec::Spec) -> syn::Ident {
-        format_ident!(
-            "{}{}Incoming",
-            spec.name,
-            match self {
-                Self::H2 => "H2",
-                Self::H3 => "H3",
-            }
-        )
-    }
-
-    pub(in crate::app::serve::handle) fn raw(self, spec: &spec::Spec) -> syn::Ident {
-        spec.state_generics.ident(match self {
-            Self::H2 => "__h2_incoming_raw",
-            Self::H3 => "__h3_incoming_raw",
-        })
+    pub(super) fn raw(spec: &spec::Spec) -> syn::Ident {
+        spec.state_generics.ident("__h3_incoming_raw")
     }
 }
 
@@ -57,12 +39,13 @@ pub(in crate::app::serve::handle) enum Phase {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app::serve::handle) enum Stage {
     Buffered(Phase),
+    BufferedFinish,
     Ready,
     Receiving(Phase),
 }
 
 pub(in crate::app::serve::handle) struct Product {
-    pub(in crate::app::serve::handle) fields: Vec<(&'static str, TokenStream)>,
+    pub(in crate::app::serve::handle) fields: Vec<(syn::Ident, TokenStream)>,
     pub(in crate::app::serve::handle) codec: TokenStream,
     pub(in crate::app::serve::handle) layout: TokenStream,
 }
@@ -80,44 +63,24 @@ impl Product {
     pub(in crate::app::serve::handle) fn h1_layout(
         paths: &Paths,
         tag: &syn::Ident,
-        fields: &[(&str, TokenStream)],
+        fields: &[(syn::Ident, TokenStream)],
     ) -> TokenStream {
         let h1 = &paths.h1;
-        let ingress = fields.iter().any(|(field, _)| *field == "ingress");
-        let types = fields.iter().flat_map(|(field, ty)| {
-            let empty = (*field == "frame" && !ingress).then(|| quote!(()));
-            empty.into_iter().chain([ty.clone()])
-        });
+        let types = fields.iter().map(|(_, ty)| ty);
         quote!(#h1::session::raw::Input<#tag, #(#types),*>)
     }
 
     pub(in crate::app::serve::handle) fn fields(&self) -> TokenStream {
-        let fields = self.fields.iter().map(|(name, ty)| {
-            let name = format_ident!("{name}");
-            quote!(#name: #ty,)
-        });
+        let fields = self.fields.iter().map(|(name, ty)| quote!(#name: #ty,));
         quote!(#(#fields)*)
     }
 }
 
-impl<M> serve::RouteSpec<'_, M> {
-    fn h3_stages(&self) -> impl Iterator<Item = Stage> + Clone {
-        use Phase::{Finished, Open};
-        use Stage::{Buffered, Ready, Receiving};
-        let stages: &[Stage] = match self.kind {
-            spec::Kind::Sync => &[Buffered(Open)],
-            spec::Kind::Stream => &[Buffered(Open), Ready],
-            spec::Kind::Fiber => &[Receiving(Open), Receiving(Finished)],
-            spec::Kind::Duplex => &[],
-        };
-        stages.iter().copied()
-    }
-}
-
-impl serve::RouteSpec<'_, serve::Mode<'_>> {
-    pub(in crate::app::serve::handle) fn h1_stages(
-        &self,
-    ) -> impl Iterator<Item = (&'static str, Stage, bool)> + Clone {
+impl Stage {
+    pub(in crate::app::serve::handle) fn h1(
+        mode: &serve::Mode<'_>,
+        empty: bool,
+    ) -> impl Iterator<Item = (syn::Ident, Stage, bool)> + Clone {
         const WAITS: [(&str, Phase, bool); 5] = [
             ("InputFixed", Phase::Open, true),
             ("InputChunked", Phase::Open, false),
@@ -125,32 +88,40 @@ impl serve::RouteSpec<'_, serve::Mode<'_>> {
             ("WorkFixed", Phase::Open, true),
             ("WorkChunked", Phase::Open, false),
         ];
-        let (count, receiving) = match &self.mode {
+        let (count, recv) = match mode {
             serve::Mode::Fiber { fiber, .. } => (
                 match fiber.body {
-                    crate::app::inputs::Body::Json => 5,
-                    crate::app::inputs::Body::Contiguous => 3,
+                    inputs::Body::Json => 5,
+                    inputs::Body::Contiguous => 3,
                     _ => 2,
                 },
                 true,
             ),
             _ => (2, false),
         };
-        WAITS[..count].iter().map(move |&(name, phase, fixed)| {
-            let stage = if receiving {
-                Stage::Receiving(phase)
-            } else {
-                Stage::Buffered(phase)
-            };
-            (name, stage, fixed)
-        })
+        WAITS[..if empty { 0 } else { count }]
+            .iter()
+            .map(move |&(name, phase, fixed)| {
+                let stage = if recv {
+                    Stage::Receiving(phase)
+                } else {
+                    Stage::Buffered(phase)
+                };
+                (format_ident!("{name}"), stage, fixed)
+            })
+            .chain(recv.then(|| {
+                (
+                    format_ident!("FinishBuffered"),
+                    Stage::BufferedFinish,
+                    false,
+                )
+            }))
     }
-}
 
-impl Stage {
     pub(super) fn name<M>(self, item: &serve::RouteSpec<'_, M>) -> syn::Ident {
         let (family, phase) = match self {
             Self::Buffered(phase) => ("Buffered", phase),
+            Self::BufferedFinish => return format_ident!("{}BufferedFinish", item.prepared),
             Self::Ready => return format_ident!("{}BufferedReady", item.prepared),
             Self::Receiving(phase) => ("Receiving", phase),
         };
@@ -169,34 +140,34 @@ impl Stage {
     ) -> Product {
         let core = &paths.core;
         let http = &paths.http;
-        let inline = Protocol::H3.inline();
+        let inline = quote!(());
         let ranges = quote!(::core::convert::Infallible);
-        let raw = Protocol::H3.raw(spec);
+        let raw = Body::raw(spec);
         let schema =
             item.entry
                 .schema(paths, spec.state.ty(), &spec.state_generics.lifetime("env"));
-        let receiving = matches!(self, Self::Receiving(_));
-        let head = if receiving {
+        let recv = matches!(self, Self::Receiving(_));
+        let head = if recv {
             quote!(<#schema as #core::route::Own<'d, #inline, #ranges>>::Fields)
         } else {
             quote!(<<#schema as #core::route::Schema>::Head
-                as #core::request::raw::Projection<#schema>>::Data<
+                as #core::request::Projection<#schema>>::Data<
                     #http::field::metadata::section::storage::Bytes>)
         };
         let codec = codec(paths, &schema, &inline, &ranges, item.kind, false);
-        let buffer = if receiving {
-            quote!(<#codec as #core::body::Codec<'d>>::Buffer)
+        let buffer = if recv {
+            quote!(<#codec as #core::body::flow::raw::Codec<'d>>::Buffer)
         } else {
             codec.clone()
         };
-        let account = quote!(<#buffer as #core::body::Buffer<'d>>::Credit);
+        let account = quote!(<#buffer as #core::body::flow::raw::Buffer<'d>>::Credit);
         let body = self.body_type(paths, &codec, &inline, &ranges, &account, &quote!(usize));
-        let (fields, layout) = if receiving {
+        let (fields, layout) = if recv {
             (
                 vec![
-                    ("id", quote!(#http::request::Id<'d>)),
-                    ("fields", head.clone()),
-                    ("body", body.clone()),
+                    (format_ident!("id"), quote!(#http::request::Id<'d>)),
+                    (format_ident!("fields"), head.clone()),
+                    (format_ident!("body"), body.clone()),
                 ],
                 quote!(#core::decode::incoming::raw::Buffered<
                     #raw::Tag, #head, #body, #http::request::Id<'d>,
@@ -204,7 +175,10 @@ impl Stage {
             )
         } else {
             (
-                vec![("head", head.clone()), ("body", body.clone())],
+                vec![
+                    (format_ident!("head"), head.clone()),
+                    (format_ident!("body"), body.clone()),
+                ],
                 quote!(#core::decode::incoming::raw::Buffered<#raw::Tag, #head, #body>),
             )
         };
@@ -220,10 +194,10 @@ impl Stage {
     pub(in crate::app::serve::handle) fn h1_product(
         self,
         paths: &Paths,
-        names: &crate::types::Generics,
+        names: &types::Generics,
         tag: &syn::Ident,
         schema: &TokenStream,
-        task: Option<&crate::app::inputs::Body>,
+        task: Option<&inputs::Body>,
         fixed: bool,
     ) -> Product {
         let core = &paths.core;
@@ -231,15 +205,20 @@ impl Stage {
         let h1 = &paths.h1;
         let fiber = &paths.fiber;
         let identity = names.ident("__ID");
-        let discarded = matches!(task, Some(crate::app::inputs::Body::Discarded));
-        let finished = matches!(self, Self::Receiving(Phase::Finished));
+        let buffered = self == Self::BufferedFinish;
+        let discard = !buffered && matches!(task, Some(inputs::Body::Discarded));
+        let finished = buffered || matches!(self, Self::Receiving(Phase::Finished));
         let (fields, codec, id, account) = if task.is_some() {
-            let (codec, account) = if discarded {
+            let (codec, account) = if discard {
                 (quote!(()), quote!(()))
             } else {
                 (
                     quote!(<#schema as #core::route::Own<'d>>::Codec),
-                    quote!(#core::body::credit::raw::Account),
+                    if buffered {
+                        quote!(())
+                    } else {
+                        quote!(#core::body::credit::raw::Account)
+                    },
                 )
             };
             (
@@ -251,7 +230,7 @@ impl Stage {
         } else {
             (
                 quote!(<<#schema as #core::route::Schema>::Head
-                as #core::request::raw::Projection<#schema>>::Data<
+                as #core::request::Projection<#schema>>::Data<
                     #http::o3::buffer::storage::Shared>),
                 quote!(<#schema as #core::route::Schema>::Body),
                 quote!(()),
@@ -259,14 +238,14 @@ impl Stage {
             )
         };
         let buffer = if task.is_some() {
-            quote!(<#codec as #core::body::Codec<'d>>::Buffer)
+            quote!(<#codec as #core::body::flow::raw::Codec<'d>>::Buffer)
         } else {
             codec.clone()
         };
-        let amount = if task.is_some() {
-            quote!(<#buffer as #core::body::Buffer<'d>>::Credit)
+        let amount = if task.is_some() && !buffered {
+            quote!(<#buffer as #core::body::flow::raw::Buffer<'d>>::Credit)
         } else {
-            quote!(<#buffer as #core::body::Buffer<'d>>::Parts)
+            quote!(<#buffer as #core::body::flow::raw::Buffer<'d>>::Parts)
         };
         let bound = if fixed && !finished {
             quote!(::core::num::NonZero<usize>)
@@ -275,30 +254,27 @@ impl Stage {
         };
         let body = self.body_type(paths, &codec, &quote!(()), &quote!(()), &amount, &bound);
         let frame = if fixed {
-            quote!(#h1::wire::body::fixed::Fixed)
+            quote!(#h1::wire::raw::Fixed)
         } else {
             quote!(())
         };
-        let ingress = if finished || discarded {
+        let ingress = if finished || discard {
             quote!(())
         } else {
-            quote!(<#buffer as #core::body::Buffer<'d>>::Ingress)
+            quote!(<#buffer as #core::body::flow::raw::Buffer<'d>>::Ingress)
         };
         let response = quote!(#h1::wire::response::Context);
         let exchange = quote!(#core::life::exchange::Id<
             #fiber::dope::manifold::network::listener::conn::Id<'d, #identity>, u64>);
-        let mut fields = vec![
-            ("fields", fields),
-            ("response", response),
-            ("exchange", exchange),
-            ("id", id),
-            ("account", account),
-            ("body", body),
+        let request = quote!(#core::decode::incoming::raw::Buffered<(), #fields, #body, #id>);
+        let fields = vec![
+            (format_ident!("response"), response),
+            (format_ident!("exchange"), exchange),
+            (format_ident!("account"), account),
+            (format_ident!("request"), request),
+            (format_ident!("ingress"), ingress),
+            (format_ident!("frame"), frame),
         ];
-        if !finished {
-            fields.push(("ingress", ingress));
-        }
-        fields.push(("frame", frame));
         let layout = Product::h1_layout(paths, tag, &fields);
         Product {
             fields,
@@ -320,7 +296,7 @@ pub(super) fn codec(
     if kind == spec::Kind::Fiber {
         let own = quote!(<#schema as #core::route::Own<'d, #inline, #ranges>>::Codec);
         if guarded {
-            quote!(<#own as #core::body::Codec<'d>>::Buffer)
+            quote!(<#own as #core::body::flow::raw::Codec<'d>>::Buffer)
         } else {
             own
         }
@@ -341,13 +317,15 @@ impl Stage {
     ) -> TokenStream {
         let core = &paths.core;
         let phase = match self {
-            Self::Receiving(Phase::Finished) => quote!(#core::body::admit::Finished),
+            Self::Receiving(Phase::Finished) | Self::BufferedFinish => {
+                quote!(#core::body::admit::Finished)
+            }
             Self::Buffered(Phase::Finished) | Self::Ready => quote!(#core::body::admit::Buffered),
             Self::Buffered(Phase::Open) | Self::Receiving(Phase::Open) => {
                 quote!(#core::body::admit::Open)
             }
         };
-        quote!(#core::body::Body<'d, #codec, #inline, #ranges, #phase, #account, #bound>)
+        quote!(#core::body::flow::raw::Receiver<'d, #codec, #inline, #ranges, #phase, #account, #bound>)
     }
 }
 
@@ -355,16 +333,16 @@ pub(in crate::app::serve::handle) fn build(
     paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
 ) -> syn::Result<Body> {
-    let (h2_definition, h2) = match paths.h2() {
-        Some(_) => super::h2::incoming(paths, context)?,
+    let (h2def, h2) = match paths.h2() {
+        Some(_) => h2::incoming(paths, context)?,
         None => (TokenStream::new(), TokenStream::new()),
     };
-    let (h3_definition, h3) = match paths.h3() {
+    let (h3def, h3) = match paths.h3() {
         Some(_) => define_h3(paths, context.plan.spec, &context.plan.entries),
         None => (TokenStream::new(), TokenStream::new()),
     };
     Ok(Body {
-        definition: quote!(#h2_definition #h3_definition),
+        definition: quote!(#h2def #h3def),
         h2,
         h3,
     })
@@ -376,7 +354,6 @@ fn define_h3<M>(
     entries: &[serve::RouteSpec<'_, M>],
 ) -> (TokenStream, TokenStream) {
     let core = &paths.core;
-    let h3 = &paths.h3;
     let fiber = &paths.fiber;
     let stored = entries
         .iter()
@@ -385,20 +362,14 @@ fn define_h3<M>(
     let lives = &scope.lifetimes;
     let params = &scope.parameters;
     let args = &scope.arguments;
-    let parameters = if stored.clone().next().is_some() {
-        quote!(#(#lives,)* #(#params,)*)
+    let (decl, actual, bounds) = if stored.clone().next().is_some() {
+        (
+            quote!(#(#lives,)* #(#params,)*),
+            quote!(#(#lives,)* #(#args,)*),
+            spec.scope_bounds(paths, &scope, stored.map(|item| item.entry)),
+        )
     } else {
-        quote!('d,)
-    };
-    let arguments = if stored.clone().next().is_some() {
-        quote!(#(#lives,)* #(#args,)*)
-    } else {
-        quote!('d,)
-    };
-    let bounds = if stored.clone().next().is_some() {
-        spec.scoped_request_bounds(paths, &scope, stored.map(|item| item.entry))
-    } else {
-        TokenStream::new()
+        (quote!('d,), quote!('d,), TokenStream::new())
     };
     let sources = entries
         .iter()
@@ -416,9 +387,9 @@ fn define_h3<M>(
             }
         });
     let bounds = quote!(#bounds #(#sources)*);
-    let where_clause = (!bounds.is_empty()).then(|| quote!(where #bounds));
-    let raw = Protocol::H3.raw(spec);
-    let ident = Protocol::H3.name(spec);
+    let clause = (!bounds.is_empty()).then(|| quote!(where #bounds));
+    let raw = Body::raw(spec);
+    let ident = Body::name(spec);
     let vis = &spec.vis;
     let mut variants = Vec::new();
     let mut tags = Vec::new();
@@ -426,8 +397,17 @@ fn define_h3<M>(
     let mut release = Vec::new();
     let mut count = 0usize;
     for item in entries {
-        let mut receiving = None;
-        for stage in item.h3_stages() {
+        let mut recv = None;
+        let stages: &[Stage] = match item.kind {
+            spec::Kind::Sync => &[Stage::Buffered(Phase::Open)],
+            spec::Kind::Stream => &[Stage::Buffered(Phase::Open), Stage::Ready],
+            spec::Kind::Fiber => &[
+                Stage::Receiving(Phase::Open),
+                Stage::Receiving(Phase::Finished),
+            ],
+            spec::Kind::Duplex => &[],
+        };
+        for &stage in stages {
             let variant = stage.name(item);
             let value = proc_macro2::Literal::usize_unsuffixed(count);
             count += 1;
@@ -437,9 +417,9 @@ fn define_h3<M>(
             let layout = product.layout;
             proofs.push(Product::proof(&layout, true));
             match stage {
-                Stage::Receiving(Phase::Open) => receiving = Some(layout.clone()),
+                Stage::Receiving(Phase::Open) => recv = Some(layout.clone()),
                 Stage::Receiving(Phase::Finished) => {
-                    if let Some(open) = receiving.take() {
+                    if let Some(open) = recv.take() {
                         proofs.push(quote! {
                             assert!(::core::mem::offset_of!(#open, body)
                                 == ::core::mem::offset_of!(#layout, body));
@@ -449,27 +429,12 @@ fn define_h3<M>(
                 _ => {}
             }
             variants.push(quote!(#variant { #fields } = #value,));
-            if stage == Stage::Ready {
-                release.push(quote! {
-                    Self::#variant { .. } => {
-                        let input = unsafe { input.project(pointer.cast::<#layout>()) };
-                        Some(<#layout as #core::body::Release>::release(input))
-                    }
-                });
-            } else {
-                let field = if matches!(stage, Stage::Receiving(_)) {
-                    quote!(fields)
-                } else {
-                    quote!(head)
-                };
-                release.push(quote! {
-                    Self::#variant { #field, body, .. } => {
-                        let value = ::core::ptr::from_mut(#field);
-                        let body = ::core::ptr::NonNull::from(body);
-                        unsafe { #h3::manifold::server::raw::release_incoming(input, value, body) }
-                    }
-                });
-            }
+            release.push(quote! {
+                Self::#variant { .. } => {
+                    let input = unsafe { input.project(pointer.cast::<#layout>()) };
+                    Some(input.release())
+                }
+            });
         }
     }
     if count == 0 {
@@ -488,19 +453,19 @@ fn define_h3<M>(
         let name = tag(&name);
         quote!(pub(super) const #name: Tag = #value;)
     });
-    let ty = quote!(#ident<#arguments>);
+    let ty = quote!(#ident<#actual>);
     (
         quote! {
             #[repr(#repr)]
-            #vis enum #ident<#parameters> #where_clause { #(#variants)* }
-            impl<#parameters> #ty #where_clause {
+            #vis enum #ident<#decl> #clause { #(#variants)* }
+            impl<#decl> #ty #clause {
                 const __LAYOUT: () = { #(#proofs)* };
             }
             mod #raw {
                 pub(super) type Tag = #repr;
                 #(#tags)*
             }
-            impl<#parameters> #core::decode::incoming::Incoming for #ty #where_clause {
+            impl<#decl> #core::decode::incoming::Incoming for #ty #clause {
                 fn release<O: #core::body::credit::Origin>(
                     mut input: #core::body::credit::raw::Loan<
                         #core::o3::mem::slot::Occupied<'_, Self>, O,

@@ -1,14 +1,15 @@
-use o3::buffer::storage::Shared;
-use std::mem::{self, MaybeUninit};
+use std::{
+    mem::{ManuallyDrop, MaybeUninit, align_of, size_of},
+    ptr,
+};
 
 use o3::{
     buffer::{
-        resident,
-        segments,
-        storage::NonEmpty,
+        self, resident, segments,
+        storage::{NonEmpty, Shared},
     },
     depot::arena::linked,
-    mem::raw::Owner,
+    mem,
 };
 use prost::bytes::Buf;
 use sark_h2::conn::event;
@@ -32,8 +33,8 @@ pub enum Compression {
     Compressed,
 }
 
-const _: () = assert!(mem::size_of::<Compression>() == mem::size_of::<bool>());
-const _: () = assert!(mem::align_of::<Compression>() == mem::align_of::<bool>());
+const _: () = assert!(size_of::<Compression>() == size_of::<bool>());
+const _: () = assert!(align_of::<Compression>() == align_of::<bool>());
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Wire {
@@ -41,7 +42,8 @@ pub struct Wire {
 }
 
 pub struct Frame<'d, S = Plain> {
-    root: MaybeUninit<Owner<segments::raw::Header<NonEmpty<Shared<resident::State<'d>>>>>>,
+    root:
+        MaybeUninit<mem::raw::Owner<segments::raw::Header<NonEmpty<Shared<resident::State<'d>>>>>>,
     key: segments::raw::Key,
     state: S,
 }
@@ -98,6 +100,25 @@ impl<'d, S> Frame<'d, S> {
     pub fn is_empty(&self) -> bool {
         self.key.is_empty()
     }
+
+    pub fn len(&self) -> usize {
+        if self.key.is_empty() {
+            return 0;
+        }
+        // SAFETY: only a successful first write installs this root and key together.
+        unsafe { self.root.assume_init_ref().get().len(&self.key) }
+    }
+
+    pub(crate) fn usage(&self) -> segments::Plan {
+        if self.key.is_empty() {
+            return segments::Plan {
+                segments: 0,
+                chains: 0,
+            };
+        }
+        // SAFETY: the same frame owns this root's sole partition.
+        unsafe { self.root.assume_init_ref().get().usage(&self.key) }
+    }
 }
 
 impl Frame<'_> {
@@ -124,7 +145,28 @@ pub struct Cursor<'a, 'd> {
     remaining: usize,
 }
 
-impl Cursor<'_, '_> {
+impl<'a, 'd> Cursor<'a, 'd> {
+    pub fn new<S>(frame: &'a Frame<'d, S>) -> Self {
+        if frame.key.is_empty() {
+            return Self {
+                parts: None,
+                current: &[],
+                remaining: 0,
+            };
+        }
+        // SAFETY: this immutable frame loan keeps its original root and key live.
+        let (left, mut parts) = unsafe { frame.root.assume_init_ref().get().runs(&frame.key) };
+        let current = match parts.next() {
+            Some(owner) => owner.as_ref(),
+            None => &[],
+        };
+        Self {
+            parts: Some(parts),
+            current,
+            remaining: left,
+        }
+    }
+
     fn is_equal(&mut self, other: &mut Self) -> bool {
         if self.remaining() != other.remaining() {
             return false;
@@ -172,133 +214,73 @@ impl Buf for Cursor<'_, '_> {
     }
 }
 
-mod raw {
-    use super::*;
-    use std::{mem::ManuallyDrop, ptr};
-
-    impl<S> Drop for Frame<'_, S> {
-        fn drop(&mut self) {
-            if !self.key.is_empty() {
-                // SAFETY: the nonempty key retains this exact root and its sole partition.
-                unsafe {
-                    self.key.clear(self.root.assume_init_ref().get());
-                    self.root.assume_init_drop();
-                }
+impl<S> Drop for Frame<'_, S> {
+    fn drop(&mut self) {
+        if !self.key.is_empty() {
+            // SAFETY: the nonempty key retains this exact root and its sole partition.
+            unsafe {
+                self.key.clear(self.root.assume_init_ref().get());
+                self.root.assume_init_drop();
             }
         }
     }
+}
 
-    impl<'d, S> Frame<'d, S> {
-        pub fn len(&self) -> usize {
-            if self.key.is_empty() {
-                return 0;
+impl<'d> Frame<'d, Wire> {
+    pub fn into_plain(self) -> Result<Frame<'d>, Reason> {
+        match self.state.compression {
+            Compression::Plain => {
+                let value = ManuallyDrop::new(self);
+                // SAFETY: Wire is Copy metadata; the original root and key move once.
+                Ok(unsafe {
+                    Frame {
+                        root: ptr::read(&value.root),
+                        key: ptr::read(&value.key),
+                        state: Plain,
+                    }
+                })
             }
-            // SAFETY: only a successful first write installs this root and key together.
-            unsafe { self.root.assume_init_ref().get().len(&self.key) }
-        }
-
-        pub(crate) fn usage(&self) -> segments::Plan {
-            if self.key.is_empty() {
-                return segments::Plan {
-                    segments: 0,
-                    chains: 0,
-                };
-            }
-            // SAFETY: the same frame owns this root's sole partition.
-            unsafe { self.root.assume_init_ref().get().usage(&self.key) }
+            Compression::Compressed => Err(Reason::Compression),
         }
     }
 
-    impl<'d> Frame<'d, Wire> {
-        pub fn into_plain(self) -> Result<Frame<'d>, Reason> {
-            match self.state.compression {
-                Compression::Plain => {
-                    let value = ManuallyDrop::new(self);
-                    // SAFETY: Wire is Copy metadata; the original root and key move once.
-                    Ok(unsafe {
-                        Frame {
-                            root: ptr::read(&value.root),
-                            key: ptr::read(&value.key),
-                            state: Plain,
-                        }
-                    })
-                }
-                Compression::Compressed => Err(Reason::Compression),
-            }
-        }
-
-        pub(super) fn append(
-            &mut self,
-            input: &mut event::DataPayload<'d>,
-            destination: &segments::raw::Header<NonEmpty<Shared<resident::State<'d>>>>,
-            limit: usize,
-        ) -> Result<usize, segments::Error> {
-            if self.key.is_empty() {
-                // SAFETY: this frame's uninitialized final root and empty key belong together.
-                // The native input root and connection's destination were allocated separately.
-                unsafe {
-                    event::raw::move_prefix::<1>(
-                        input,
-                        destination,
-                        &mut self.key,
-                        [&mut self.root],
-                        limit,
-                    )
-                }
-            } else {
-                // SAFETY: later writes use the already retained original destination root.
-                let destination = unsafe { self.root.assume_init_ref().get() };
-                unsafe {
-                    event::raw::move_prefix::<0>(input, destination, &mut self.key, [], limit)
-                }
-            }
+    fn append(
+        &mut self,
+        input: &mut event::raw::DataPayload<'d>,
+        target: &segments::raw::Header<NonEmpty<Shared<resident::State<'d>>>>,
+        limit: usize,
+    ) -> Result<usize, segments::Error> {
+        if self.key.is_empty() {
+            // SAFETY: this frame's uninitialized final root and empty key belong together.
+            // The native input root and connection's destination were allocated separately.
+            unsafe { input.move_prefix::<1>(target, &mut self.key, [&mut self.root], limit) }
+        } else {
+            // SAFETY: later writes use the already retained original destination root.
+            let target = unsafe { self.root.assume_init_ref().get() };
+            unsafe { input.move_prefix::<0>(target, &mut self.key, [], limit) }
         }
     }
+}
 
-    // SAFETY: the immutable frame keeps exactly its admitted byte partition live.
-    unsafe impl o3::buffer::raw::Initializer for &Frame<'_> {
-        fn len(&self) -> usize {
-            Frame::len(self)
-        }
-
-        unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
-            if target.is_empty() {
-                return;
-            }
-            // SAFETY: the same source length is positive, so its original root is initialized.
-            let (_, parts) = unsafe { self.root.assume_init_ref().get().runs(&self.key) };
-            let mut destination = target.as_mut_ptr().cast::<u8>();
-            for part in parts {
-                let bytes: &[u8] = part.as_ref();
-                // SAFETY: these disjoint ordered runs exactly cover the admitted destination.
-                unsafe {
-                    destination.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-                    destination = destination.add(bytes.len());
-                }
-            }
-        }
+// SAFETY: the immutable frame keeps exactly its admitted byte partition live.
+unsafe impl buffer::raw::Initializer for &Frame<'_> {
+    fn len(&self) -> usize {
+        Frame::len(self)
     }
 
-    impl<'a, 'd> Cursor<'a, 'd> {
-        pub fn new<S>(frame: &'a Frame<'d, S>) -> Self {
-            if frame.key.is_empty() {
-                return Self {
-                    parts: None,
-                    current: &[],
-                    remaining: 0,
-                };
-            }
-            // SAFETY: this immutable frame loan keeps its original root and key live.
-            let (remaining, mut parts) =
-                unsafe { frame.root.assume_init_ref().get().runs(&frame.key) };
-            let current = match parts.next() {
-                Some(owner) => owner.as_ref(),
-                None => &[],
-            };
-            Self {
-                parts: Some(parts),
-                current,
-                remaining,
+    unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
+        if target.is_empty() {
+            return;
+        }
+        // SAFETY: the same source length is positive, so its original root is initialized.
+        let (_, parts) = unsafe { self.root.assume_init_ref().get().runs(&self.key) };
+        let mut target = target.as_mut_ptr().cast::<u8>();
+        for part in parts {
+            let bytes: &[u8] = part.as_ref();
+            // SAFETY: these disjoint ordered runs exactly cover the admitted target.
+            unsafe {
+                target.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                target = target.add(bytes.len());
             }
         }
     }

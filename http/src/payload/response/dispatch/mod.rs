@@ -52,7 +52,10 @@ pub trait Transaction<'req, 'd, S, Ranges: Copy + 'd = (), Kind = Sync>: Sized {
         body: Body<'body>,
     ) -> Self::Done
     where
-        H: field::Source<headers::Application>;
+        H: field::Source<headers::Application>,
+    {
+        self.fixed::<Status, _, _>(status, fields, body)
+    }
 
     fn sized_static<'body: 'd, Status: status::Source, H, const N: usize>(
         self,

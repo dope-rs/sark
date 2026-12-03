@@ -2,7 +2,7 @@ use crate::{
     app::{
         serve::{
             self, duplex,
-            handle::{decode, dispatch, head},
+            handle::{decode, dispatch, head, task::h2},
         },
         spec,
     },
@@ -65,7 +65,10 @@ pub(in crate::app) fn build(
                 const _: () = ::core::assert!(::core::mem::size_of::<#name>() == 0);
             },
         ),
-        spec::State::Bound(_) => {
+        spec::State::Bound(_)
+        | spec::State::Declared { .. }
+        | spec::State::Setup { .. }
+        | spec::State::Value(_) => {
             let decl = quote!(<#l_state, #( #lives: #l_state, )* #( #decls, )*>);
             let args = quote!(<#l_state, #( #lives, )* #( #values, )*>);
             let router = quote! {
@@ -91,47 +94,49 @@ pub(in crate::app) fn build(
             (args, router)
         }
     };
-    let decoder_decl = match &spec.state {
+    let decode_d = match &spec.state {
         spec::State::Empty(_) => quote!(<'d>),
-        spec::State::Bound(_) => quote!(<'d, #l_state, #( #lives: #l_state, )* #( #decls, )*>),
+        spec::State::Bound(_)
+        | spec::State::Declared { .. }
+        | spec::State::Setup { .. }
+        | spec::State::Value(_) => quote!(<'d, #l_state, #( #lives: #l_state, )* #( #decls, )*>),
     };
-    let decode_bounds = spec.decode_bounds(paths);
-    let decoder = decode.implement(
-        paths,
-        &decoder_decl,
-        quote!(#name #args where #decode_bounds),
-    );
+    let decode_b = spec.decode(paths);
+    let decoder = decode.implement(paths, &decode_d, quote!(#name #args where #decode_b));
     let native = paths
         .h2()
         .map(|h2| -> syn::Result<proc_macro2::TokenStream> {
-            let (definition, incoming) = super::task::h2::sync_incoming(paths, spec, entries)?;
+            let (def, incoming) = h2::sync_incoming(paths, spec, entries)?;
             let core = &paths.core;
             let state = match &spec.state {
                 spec::State::Empty(_) => quote!(#core::manifold::EmptyState::REF),
-                spec::State::Bound(_) => quote!(self.#f_state),
+                spec::State::Bound(_)
+        | spec::State::Declared { .. }
+        | spec::State::Setup { .. }
+        | spec::State::Value(_) => quote!(self.#f_state),
             };
-            let invoke_bounds = spec.invoke_bounds(
+            let invoke_b = spec.invocations(
                 paths,
                 spec.route_specs.iter(),
-                &super::task::body::Protocol::H2.inline(),
+                &quote!(::core::convert::Infallible),
                 &quote!(::core::convert::Infallible),
                 false,
             );
-            let methods = super::task::h2::sync(paths, spec, entries, &head, h2, &state)?;
+            let methods = h2::sync(paths, spec, entries, &head, h2, &state)?;
             Ok(quote! {
-                #definition
-                impl #decoder_decl #h2::server::task::RequestTypes<'d> for #name #args
+                #def
+                impl #decode_d #h2::server::task::RequestTypes<'d> for #name #args
                 where
                     #bounds
-                    #invoke_bounds
+                    #invoke_b
                     <Self as #core::decode::Decode<'d>>::Egress: 'd,
                 {
                     type Incoming = #incoming;
                 }
-                impl #decoder_decl #h2::server::task::SyncCases<'d> for #name #args
+                impl #decode_d #h2::server::task::raw::SyncCases<'d> for #name #args
                 where
                     #bounds
-                    #invoke_bounds
+                    #invoke_b
                     <Self as #core::decode::Decode<'d>>::Egress: 'd,
                 {
                     #methods

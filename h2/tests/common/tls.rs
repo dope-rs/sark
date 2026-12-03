@@ -1,24 +1,48 @@
-use o3::buffer::segments;
+use sark_core::life::exchange;
+use o3::{alloc, buffer::segments};
 use sark_core::manifold::{Invoke, Route};
+use sark_core::route::Schema;
 use sark_http::payload::response::Body as _;
 use sark_http::payload::response::dispatch;
-use std::convert::Infallible;
+use std::{convert::Infallible, fmt};
 
 use std::{
     cell::Cell,
     io::{self, Read, Write},
-    net::{Shutdown, SocketAddr, TcpStream},
+    net::{IpAddr, Shutdown, SocketAddr, TcpStream},
     sync::Arc,
     time::Duration,
 };
 
-use dope_tls::rustls::{self, ClientConnection, StreamOwned, pki_types::ServerName};
+use dope::{
+    core::driver::route::KeyTag,
+    manifold::network::{
+        listener::conn::Id,
+        wire::{open, terminal},
+    },
+};
+use dope_tls::{
+    rustls::{self, ClientConnection, StreamOwned},
+    tls::{Tls, roles},
+};
 use o3::{base::marker::ThreadBound, buffer::resident::bound};
-use sark_h2::{ClientRole, conn::machine::Connection, server::service::Request};
+use sark_h2::{
+    conn::Error::HeaderEncode,
+    frame::{self, numbers::ErrorCode},
+    hpack::encode::fields::Error::List,
+    server::{
+        app::{self, Fault},
+        app::Error::Connection,
+        runtime,
+        service::Request,
+    },
+    stream::Key,
+};
 use sark_http::payload::{
     fixed::Body,
     response::{Static, headers::Entry, status::Code},
 };
+use sark_http::request::Source;
 
 pub const SEED: [u8; 32] = [11; 32];
 pub const RECORDS: usize = 65;
@@ -30,14 +54,19 @@ pub const RESPONSE: &[u8] = b"retained";
 pub struct Retained<'a>(pub &'a Cell<usize>);
 
 impl Route<Self> for Retained<'_> {
-    type Request = Request<'static>;
+    type Request = Request;
     type Kind = dispatch::Sync;
     type Stream<'d> = dispatch::Never;
     type Bound<'d> = bound::AtMost<0>;
 }
 
-impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
-    for Retained<'_>
+impl<'d, 'value>
+    Invoke<
+        'd,
+        Self,
+        &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+        Infallible,
+    > for Retained<'_>
 {
     type Response<'req>
         = Static<'d, [Entry<'req>; 0]>
@@ -45,8 +74,13 @@ impl<'d, 'value> Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Inf
         'd: 'req,
         Self: 'req;
 
-    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
-        request: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+    fn invoke<'req, 'state, O: Source + 'req>(
+        request: <Request as Schema>::View<
+            'req,
+            'd,
+            O,
+            &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+        >,
         state: &'state Self,
     ) -> Self::Response<'req>
     where
@@ -72,6 +106,7 @@ pub enum Error {
     Closed { buffered: usize },
     Handshake { exchanges: usize },
     Stalled,
+    Record { bytes: usize },
 }
 
 pub struct Peer {
@@ -83,9 +118,9 @@ impl Peer {
     pub fn connect(
         address: SocketAddr,
         config: Arc<rustls::ClientConfig>,
-        name: ServerName<'static>,
+        name: IpAddr,
     ) -> Result<Self, Error> {
-        let state = ClientConnection::new(config, name).map_err(Error::Tls)?;
+        let state = ClientConnection::new(config, name.into()).map_err(Error::Tls)?;
         let socket = TcpStream::connect(address).map_err(Error::Io)?;
         socket
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -99,7 +134,7 @@ impl Peer {
         };
         let mut buffered = 0;
         for _ in 0..64 {
-            peer.flush_handshake()?;
+            peer.flush_tls()?;
             if !peer.inner.conn.is_handshaking() {
                 return Ok(peer);
             }
@@ -118,12 +153,12 @@ impl Peer {
                 .process_new_packets()
                 .map_err(Error::Tls)?
                 .plaintext_bytes_to_read();
-            peer.flush_handshake()?;
+            peer.flush_tls()?;
         }
         Err(Error::Handshake { exchanges: 64 })
     }
 
-    fn flush_handshake(&mut self) -> Result<(), Error> {
+    fn flush_tls(&mut self) -> Result<(), Error> {
         while self.inner.conn.wants_write() {
             if self
                 .inner
@@ -146,6 +181,20 @@ impl Peer {
         self.inner.read_to_end(&mut plain)?;
         Ok(plain)
     }
+
+    pub fn write_record(&mut self, mut bytes: Vec<u8>, count: usize) -> Result<(), Error> {
+        let length = (16_384usize - frame::HEADER_LEN)
+            .checked_sub(bytes.len())
+            .ok_or(Error::Record { bytes: bytes.len() })? as u32;
+        bytes.extend_from_slice(&length.to_be_bytes()[1..]);
+        bytes.extend_from_slice(&[255, 0, 0, 0, 0, 0]);
+        bytes.resize(16_384, 0);
+        for _ in 0..count {
+            self.write_all(&bytes).map_err(Error::Io)?;
+            self.flush().map_err(Error::Io)?;
+        }
+        Ok(())
+    }
 }
 
 impl Read for Peer {
@@ -164,33 +213,6 @@ impl Write for Peer {
     }
 }
 
-pub trait Output {
-    fn flush(&mut self, wire: &mut Peer) -> io::Result<()>;
-}
-
-impl Output for Connection<'_, ClientRole> {
-    fn flush(&mut self, wire: &mut Peer) -> io::Result<()> {
-        loop {
-            let bytes = self.output().first();
-            if bytes.is_empty() {
-                return Ok(());
-            }
-            let length = bytes.len();
-            wire.write_all(bytes)?;
-            wire.flush()?;
-            self.transfer().drain(length);
-        }
-    }
-}
-
-pub fn padded(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
-    let length = 16384usize.checked_sub(bytes.len())?.checked_sub(9)? as u32;
-    bytes.extend_from_slice(&length.to_be_bytes()[1..]);
-    bytes.extend_from_slice(&[255, 0, 0, 0, 0, 0]);
-    bytes.resize(16384, 0);
-    Some(bytes)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unexpected {
     Response,
@@ -203,42 +225,32 @@ pub enum Unexpected {
 
 pub struct Diagnostic<'a>(pub &'a Cell<Result<usize, Unexpected>>);
 
-impl<'d>
-    sark_h2::server::app::Response<
-        dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
-    > for Diagnostic<'_>
-{
-    fn response(
-        &mut self,
-        _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
-        _: sark_h2::stream::Key,
-        _: &dyn std::fmt::Debug,
+impl<'d> app::Response<exchange::Id<Id<'d, KeyTag<0>>, Key>> for Diagnostic<'_> {
+    type Target = Self;
+
+    fn target(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+
+    fn response<E: fmt::Debug + ?Sized>(
+        target: &mut Self::Target,
+        _: exchange::Id<Id<'d, KeyTag<0>>, Key>,
+        _: &E,
     ) {
-        self.0.set(self.0.get().and(Err(Unexpected::Response)));
+        target.0.set(target.0.get().and(Err(Unexpected::Response)));
     }
 }
 
-impl<'d>
-    sark_h2::server::app::Diagnostic<
-        std::convert::Infallible,
-        dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
-    > for Diagnostic<'_>
-{
-    fn diagnostic(
-        &mut self,
-        _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
-        cause: sark_h2::server::app::Error<std::convert::Infallible>,
-    ) {
+impl<'d> app::Diagnostic<Infallible, Id<'d, KeyTag<0>>> for Diagnostic<'_> {
+    fn diagnostic(&mut self, _: Id<'d, KeyTag<0>>, cause: app::Error<Infallible>) {
         assert!(matches!(
             cause,
-            sark_h2::server::app::Error::Connection(sark_h2::conn::Error::HeaderEncode(
-                sark_h2::hpack::encode::fields::Error::List {
-                    used: 0,
-                    name: 7,
-                    value: 3,
-                    limit: 1,
-                }
-            ))
+            Connection(HeaderEncode(List {
+                used: 0,
+                name: 7,
+                value: 3,
+                limit: 1,
+            }))
         ));
         self.0.set(match self.0.get() {
             Ok(count) => Ok(count + 1),
@@ -247,58 +259,41 @@ impl<'d>
     }
 }
 
-impl<'d>
-    sark_h2::server::runtime::app::Fault<
-        'd,
-        dope_tls::tls::Tls<dope_tls::tls::roles::Server>,
-        std::convert::Infallible,
-        dope::core::driver::route::KeyTag<0>,
-        sark_h2::server::runtime::Build<o3::alloc::Error>,
-    > for Diagnostic<'_>
+impl<'d> app::Response<Id<'d, KeyTag<0>>> for Diagnostic<'_> {
+    type Target = Self;
+
+    fn target(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+
+    fn response<E: fmt::Debug + ?Sized>(target: &mut Self::Target, _: Id<'d, KeyTag<0>>, _: &E) {
+        target.0.set(target.0.get().and(Err(Unexpected::Output)));
+    }
+}
+
+impl<'d> Fault<'d, Tls<roles::Server>, Infallible, KeyTag<0>, runtime::Build<alloc::Error>>
+    for Diagnostic<'_>
 {
-    fn open<'w>(
-        &mut self,
-        _: dope::manifold::network::wire::open::Error<
-            'w,
-            dope_tls::tls::Tls<dope_tls::tls::roles::Server>,
-        >,
-    ) where
+    fn open<'w>(&mut self, _: open::Error<'w, Tls<roles::Server>>)
+    where
         'd: 'w,
     {
         self.0.set(self.0.get().and(Err(Unexpected::Open)));
     }
 
-    fn wire<'w>(
-        &mut self,
-        _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
-        _: dope::manifold::network::wire::terminal::Error<
-            'w,
-            dope_tls::tls::Tls<dope_tls::tls::roles::Server>,
-        >,
-    ) where
+    fn wire<'w>(&mut self, _: Id<'d, KeyTag<0>>, _: terminal::Error<'w, Tls<roles::Server>>)
+    where
         'd: 'w,
     {
         self.0.set(self.0.get().and(Err(Unexpected::Wire)));
     }
 
-    fn construction(&mut self, _: sark_h2::server::runtime::Build<o3::alloc::Error>) {
+    fn construction(&mut self, _: runtime::Build<alloc::Error>) {
         self.0.set(self.0.get().and(Err(Unexpected::Construction)));
     }
 
-    fn output(
-        &mut self,
-        _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
-        _: sark_h2::server::runtime::output::Failure,
-    ) {
-        self.0.set(self.0.get().and(Err(Unexpected::Output)));
-    }
-
-    fn failed(
-        &mut self,
-        _: dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<0>>,
-        cause: sark_h2::server::app::Error<std::convert::Infallible>,
-    ) -> sark_h2::frame::numbers::ErrorCode {
-        let code = sark_h2::frame::numbers::ErrorCode::from(&cause);
+    fn failed(&mut self, _: Id<'d, KeyTag<0>>, cause: app::Error<Infallible>) -> ErrorCode {
+        let code = ErrorCode::from(&cause);
         self.0.set(self.0.get().and(Err(Unexpected::Input)));
         code
     }

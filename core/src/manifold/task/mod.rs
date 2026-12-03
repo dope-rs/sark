@@ -1,27 +1,20 @@
 //! Protocol-neutral task capabilities owned by a multiplexed application.
 
+use dope_core::executor::task::storage::fixed::schedule::selected;
+use sark_http::request;
+
 pub mod app;
 mod error;
-pub mod request;
 pub mod response;
 
 pub use error::Error;
 
 #[pin_project::pin_project]
 #[repr(C)]
-pub struct Future<'d, Tag, F> {
-    pub tag: Tag,
-    #[pin]
-    pub future: F,
-    pub id: sark_http::request::Id<'d>,
-}
-
-#[pin_project::pin_project]
-#[repr(C)]
 pub struct Head<'d, Tag, O> {
     pub tag: Tag,
     pub completed: O,
-    pub id: sark_http::request::Id<'d>,
+    pub id: request::Id<'d>,
 }
 
 #[pin_project::pin_project]
@@ -42,7 +35,7 @@ impl<Tag, S> Body<Tag, S> {
 #[repr(C)]
 pub struct Fixed<'d, Tag, O> {
     pub tag: Tag,
-    pub id: sark_http::request::Id<'d>,
+    pub id: request::Id<'d>,
     pub output: O,
 }
 
@@ -90,7 +83,7 @@ pub fn cancel<'slot, 'd, F, Target: Copy, Source: 'slot, Case, const COUNT: usiz
     quota: [&mut u32; COUNT],
 ) -> Target
 where
-    Case: dope_core::executor::task::storage::fixed::schedule::selected::Variant<F>,
+    Case: selected::Variant<F>,
 {
     const {
         assert!(COUNT <= 1);
@@ -102,65 +95,17 @@ where
     target
 }
 
-pub trait Place<'d, const ROUTE: usize, const COUNT: usize>: Storage<'d> {
-    type Future;
-    type Tag: Copy
-        + dope_core::executor::task::storage::fixed::schedule::selected::Variant<
-            Self,
-            Value = Future<'d, Self::Tag, Self::Future>,
+pub trait Place<'d, R, const ROUTE: usize, const COUNT: usize>: Storage<'d> {
+    type Route;
+    type Output: sark_http::payload::response::dispatch::Response<
+            'd,
+            'd,
+            Self::Route,
+            core::convert::Infallible,
         >;
+    type Future: dope_core::executor::task::Fiber<'d, Output = Self::Output>;
+    type Terminal;
+    type Tag: Copy
+        + selected::Variant<Self, Value = selected::Future<Self::Tag, Self::Future, request::Id<'d>>>;
     const TAG: Self::Tag;
-    fn quota(quotas: &mut Self::Quotas) -> [&mut u32; COUNT];
-    fn install<'slot, 's, D, T: Copy, Source: 'slot>(
-        admission: dope_core::executor::task::storage::fixed::schedule::Admission<
-            'slot,
-            's,
-            'd,
-            Self,
-            D,
-            T,
-            Source,
-        >,
-        future: Self::Future,
-        id: sark_http::request::Id<'d>,
-        target: T,
-    ) -> (
-        dope_core::executor::task::storage::fixed::schedule::Id<'s, 'd, D>,
-        dope_core::executor::task::storage::fixed::schedule::selected::State<
-            'slot,
-            'd,
-            Self,
-            T,
-            Source,
-            Self::Tag,
-        >,
-    ) {
-        admission.install::<Self::Tag>(
-            Future {
-                tag: Self::TAG,
-                future,
-                id,
-            },
-            target,
-        )
-    }
-
-    fn insert<'slot, 's, D, T: Copy, Source: 'slot>(
-        admission: dope_core::executor::task::storage::fixed::schedule::Admission<
-            'slot,
-            's,
-            'd,
-            Self,
-            D,
-            T,
-            Source,
-        >,
-        future: Self::Future,
-        id: sark_http::request::Id<'d>,
-        target: T,
-    ) -> dope_core::executor::task::storage::fixed::schedule::Id<'s, 'd, D> {
-        let (id, state) = Self::install(admission, future, id, target);
-        o3::mem::Return::return_item(state, ());
-        id
-    }
 }

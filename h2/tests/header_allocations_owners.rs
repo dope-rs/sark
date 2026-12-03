@@ -30,8 +30,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn run_has_no_alloc() {
     let config = (Validated::new(Config::default())).expect("default H2 configuration");
-    let mut conn =
-        (Connection::<ServerRole, rules::Discard>::from_plan(config)).expect("server allocation");
+    let mut conn: Connection<ServerRole, rules::Discard> =
+        (config.open()).expect("server allocation");
     Session::new(&mut conn)
         .try_prime()
         .expect("client preface and settings");
@@ -73,8 +73,8 @@ fn run_has_no_alloc() {
 #[test]
 fn run_combines_owners() {
     let config = (Validated::new(Config::default())).expect("default H2 configuration");
-    let mut conn =
-        (Connection::<ServerRole, rules::Discard>::from_plan(config)).expect("server allocation");
+    let mut conn: Connection<ServerRole, rules::Discard> =
+        (config.open()).expect("server allocation");
     Session::new(&mut conn)
         .try_prime()
         .expect("client preface and settings");
@@ -104,8 +104,8 @@ fn run_combines_owners() {
 #[test]
 fn feed_releases_owners() {
     let config = (Validated::new(Config::default())).expect("default H2 configuration");
-    let mut conn =
-        (Connection::<ServerRole, rules::Discard>::from_plan(config)).expect("server allocation");
+    let mut conn: Connection<ServerRole, rules::Discard> =
+        (config.open()).expect("server allocation");
     Session::new(&mut conn)
         .try_prime()
         .expect("client preface and settings");
@@ -141,8 +141,8 @@ fn feed_releases_owners() {
 #[test]
 fn run_releases_before_pull() {
     let config = (Validated::new(Config::default())).expect("default H2 configuration");
-    let mut conn =
-        (Connection::<ServerRole, rules::Discard>::from_plan(config)).expect("server allocation");
+    let mut conn: Connection<ServerRole, rules::Discard> =
+        (config.open()).expect("server allocation");
     Session::new(&mut conn)
         .try_prime()
         .expect("client preface and settings");
@@ -187,8 +187,8 @@ fn run_stops_when_blocked() {
         ..Config::default()
     }))
     .expect("single-event server config");
-    let mut conn =
-        (Connection::<ServerRole, rules::Discard>::from_plan(config)).expect("server allocation");
+    let mut conn: Connection<ServerRole, rules::Discard> =
+        (config.open()).expect("server allocation");
     conn.transfer().drain(usize::MAX);
     (conn.ingress().ingest(CLIENT_PREFACE))
         .as_ref()
@@ -273,8 +273,8 @@ fn blocked_keeps_owner() {
         ..Config::default()
     }))
     .expect("single-event server config");
-    let mut conn =
-        (Connection::<ServerRole, rules::Discard>::from_plan(config)).expect("server allocation");
+    let mut conn: Connection<ServerRole, rules::Discard> =
+        (config.open()).expect("server allocation");
     conn.transfer().drain(usize::MAX);
     (conn.ingress().ingest(CLIENT_PREFACE))
         .as_ref()

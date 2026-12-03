@@ -12,13 +12,14 @@ use o3::buffer::hold::{self, evidence::Mode};
 use resident::Local;
 use sark_core::life::{self, Observer as _, audit, exchange, mode, owners};
 use sark_http::{
-    field::metadata::section::rules,
+    field::metadata::{block, section::rules},
     owner::{self, cause},
 };
 use send::admit;
 use stream::{release, send};
 
 use crate::{
+    conn::io::write::budget,
     frame,
     manifold::{self, Diagnostic},
 };
@@ -48,20 +49,14 @@ impl<'a, O, C> Projection<'a, O, C> {
 }
 
 impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
-    pub(in crate::manifold) fn close<
-        P: rules::Policy,
-        H: sark_http::field::metadata::block::Initial,
-    >(
+    pub(in crate::manifold) fn close<P: rules::Policy, H: block::Initial>(
         self,
         session: manifold::Session<'_, P, H>,
     ) -> Closed {
         if O::ENABLED {
             let mut queues = session.h3.queues;
-            let order = [
-                crate::conn::io::write::budget::WriteClass::Critical,
-                crate::conn::io::write::budget::WriteClass::Regular,
-            ]
-            .map(|class| (class.lane(), ()));
+            let order = [budget::WriteClass::Critical, budget::WriteClass::Regular]
+                .map(|class| (class.lane(), ()));
             while let Some((id, charge)) = queues
                 .writes
                 .take_first(order)
@@ -139,11 +134,13 @@ where
             release::Cause::Closed => cause::Transport::Closed,
             release::Cause::PeerRetired => cause::Transport::PeerRetired,
         };
-        self.observer.retained(
-            exchange::Id::new(self.handle, id),
-            proof,
-            owner::Change::TransportReleased(cause),
-        );
+        if O::ENABLED {
+            owners::Projection::new(self.observer).apply(owner::Effect::new(
+                exchange::Id::new(self.handle, id),
+                proof.into(),
+                owner::Change::TransportReleased(cause),
+            ));
+        }
     }
 }
 

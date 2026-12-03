@@ -67,7 +67,7 @@ fn rejects_complete() {
             }) if id == Id::FIRST_CLIENT)
         );
         assert_eq!(
-            Wire::new(conn.output().first())
+            Wire::new(conn.output().0)
                 .try_reset()
                 .expect("server reset"),
             Some((Id::FIRST_CLIENT, ErrorCode::ProtocolError)),

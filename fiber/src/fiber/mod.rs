@@ -1,6 +1,6 @@
 use std::task;
 
-use dope::core::executor::task::{PollCall, Stream};
+use dope::core::executor::task::{Stream, context::PollCall};
 use sark_http::payload::response::dispatch::{self, chunk};
 
 /// A stream that yields iterator chunks without allocation.

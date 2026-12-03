@@ -1,18 +1,16 @@
+use sark::core::body::flow;
 use std::{mem::MaybeUninit, num::NonZero, task::Poll};
 
 use dope::core::driver::{self, schedule::ready::task::owner};
 use dope_test::scope;
-use o3::{buffer::{resident, segments}, mem::slot};
+use o3::{buffer::{resident, segments, storage::Shared}, mem::slot};
 use sark::{
     core::{
-        body::{self, Codec, Receiving, admit::Finished},
-        request::raw::Parsed,
+        body::admit::Finished,
         route,
-        route::raw::PathCapture,
     },
     http::{
         h1::target::Target,
-        o3::buffer::storage::Shared,
         request,
         request::{Form, Layout},
     },
@@ -26,6 +24,8 @@ use sark::core::body::admit::{Length, Plan, Retention};
 
 #[test]
 fn retained_metadata() {
+    use sark::core::{request::raw::{Parsed, Read}, route::raw::PathCapture};
+
     let wire = b"POST http://origin.example/echo/item-42?q=1 HTTP/1.1\r\nHost: ignored.example\r\nContent-Length: 13\r\n\r\nborrowed-body";
     let hlen = wire
         .windows(4)
@@ -70,35 +70,38 @@ fn retained_metadata() {
                 .expect("body range");
             let head = Head::bind(request.project(0..hlen).expect("head range"), layout)
                 .expect("request layout");
-            let body = body::try_new(track, segments::raw::Data::new(o3::buffer::storage::Shared::<resident::State<'_>>::from(tail)).expect("nonempty body"))
+            let body = track.try_body(segments::raw::Data::new(Shared::<resident::State<'_>>::from(tail)).expect("nonempty body"))
                 .expect("body admission");
             // SAFETY: this head retains the validated wire; ParamReq has no headers,
             // and its only capture is `item-42` at 6..13 within `/echo/item-42`.
             let parsed = unsafe {
-                Parsed::<_, ParamReq>::new(
+                Parsed::<_, ParamReq<'static>>::new(
                     head,
                     <ParamReqParamsRaw as route::Params>::from_match((PathCapture::new(6, 13),)),
                     (),
                 )
             };
-            let head = <<ParamReq as route::Schema>::Head as
-                sark::core::request::raw::Read<ParamReq>>::project(parsed);
+            let head = <<ParamReq<'static> as route::Schema>::Head as
+                Read<ParamReq<'static>>>::project(parsed);
             let mut storage = MaybeUninit::uninit();
             let id = ids.try_next().expect("request id");
-            let fields = <ParamReq as route::Own>::fields(head, id)
+            let fields = <ParamReq<'static> as route::Own<'_>>::fields(head, id)
                 .expect("retained request fields");
-            let mut body = Receiving::<<ParamReq as route::Own>::Codec<'_>, Finished, ()>::buffered(
+            let mut body = flow::raw::Body::<
+                <ParamReq<'static> as route::Own<'_>>::Codec, (), (), Finished, _,
+            >::buffered(
                 slot::raw::Vacant::new(&mut storage),
-                <<ParamReq as route::Own>::Codec<'_> as Codec<'_>>::context(id),
+                <<ParamReq<'static> as route::Own<'_>>::Codec as flow::raw::Codec<'_>>::context(id),
                 body,
             ).expect("retained request body");
-            let part = match body.get_mut().poll_finished(NonZero::<usize>::MAX) {
+            let part = match body.get_mut().poll(NonZero::<usize>::MAX) {
                 Poll::Ready(output) => Some(output),
                 Poll::Pending => None,
             }.expect("non-JSON request must be immediately ready")
                 .expect("retained body conversion");
-            let output = Receiving::finish_buffered(body, part);
-            let req = <ParamReq as route::Own>::finish(fields, output, blen, id);
+            let output =
+                <<ParamReq<'static> as route::Own<'_>>::Codec as flow::raw::Codec<'_>>::finish(body, part);
+            let req = <ParamReq<'static> as route::Own<'_>>::finish(fields, output, blen, id);
 
             assert_eq!(req.id.as_slice(), b"item-42");
             assert_eq!(req.payload.as_slice(), b"borrowed-body");

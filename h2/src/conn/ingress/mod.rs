@@ -1,6 +1,6 @@
 use std::num::NonZero;
 
-use o3::buffer::{pool, segments::queue, storage};
+use o3::buffer::{pool, resident, segments::queue, storage};
 use sark_core::life::session;
 use sark_http::{
     self,
@@ -20,7 +20,6 @@ pub(crate) mod events;
 pub(crate) mod header;
 pub(crate) mod headers;
 pub(crate) mod input;
-pub(super) mod payloads;
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,7 +39,7 @@ pub(super) struct Fields {
 pub(super) struct Config {
     pub(super) capacity: queue::Capacity,
     pub(super) event_capacity: NonZero<u32>,
-    pub(super) retention: payloads::Plan,
+    pub(super) retention: input::Plan,
     pub(super) headers: Fields,
     pub(super) preface: PrefacePhase,
 }
@@ -49,7 +48,7 @@ pub(super) struct Ingress<
     'd,
     K: crate::Role,
     P: rules::Policy,
-    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>> = storage::Shared,
+    C: session::Storage + Into<storage::Shared<resident::State<'d>>> = storage::Shared,
     E: event::Evidence = event::Retirement,
 > {
     pub(super) input: input::FrameInput<'d, C>,
@@ -63,7 +62,7 @@ pub(super) struct Ingress<
 impl<
     'd,
     P: rules::Policy,
-    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     E: event::Evidence,
     K: crate::Role,
 > Ingress<'d, K, P, C, E>

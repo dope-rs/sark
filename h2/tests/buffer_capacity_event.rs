@@ -1,7 +1,7 @@
 use std::num::NonZero;
 
 use sark_h2::{conn::event::Event, frame::numbers::ErrorCode};
-use sark_http::field::metadata::{block::Validation, hpack::decode::limit::Admission};
+use sark_http::field::metadata::{block::Validation, hpack::decode::Admission};
 pub mod common;
 
 use sark_core::manifold::stream::Boundary;
@@ -34,8 +34,7 @@ fn events_are_not_replayed() {
         .expect("queue the second ping");
 
     assert!(
-        client.ingress().ingest(server.output().first())
-            == Err(Error::EventFull { used: 1, limit: 1 })
+        client.ingress().ingest(server.output().0) == Err(Error::EventFull { used: 1, limit: 1 })
     );
     assert!(matches!(
         client.ingress().poll_event(),
@@ -76,7 +75,7 @@ fn headers_resume_once() {
         .control()
         .ping([2; 8])
         .expect("queue the second ping");
-    let mut wire = client.output().first().to_vec();
+    let mut wire = client.output().0.to_vec();
     client.transfer().drain(usize::MAX);
 
     let mut encoder = Encoder::try_new(4096).expect("HPACK encoder capacity");
@@ -118,7 +117,7 @@ fn headers_resume_once() {
 }
 
 #[test]
-fn cancelled_headers_resume_once() {
+fn cancelled_headers_resume() {
     let (mut client, mut server, id) = capacity::Upload::new(Config {
         event_capacity: 2,
         ..Config::default()
@@ -128,13 +127,18 @@ fn cancelled_headers_resume_once() {
     for value in [1, 2] {
         client.control().ping([value; 8]).expect("fill events");
     }
-    let mut wire = client.output().first().to_vec();
+    let mut wire = client.output().0.to_vec();
     Headers::new(id, Boundary::End, Block::More, None, &[])
         .expect("pending trailers")
         .encode(&mut wire)
         .expect("header frame");
     server.ingress().ingest(&wire).expect("header prefix");
-    let key = server.status().stream_key(id).expect("active stream");
+    let key = server
+        .status()
+        .streams()
+        .get(id)
+        .map(|(key, _)| key)
+        .expect("active stream");
     server.streams().cancel(key, ErrorCode::Cancel);
 
     let mut encoder = Encoder::try_new(4096).expect("HPACK encoder");
@@ -170,7 +174,7 @@ fn cancelled_headers_resume_once() {
     }
     server.ingress().resume().expect("finish cancelled headers");
     assert!(server.ingress().poll_event().is_none());
-    assert!(!server.status().has_stream(id));
+    assert!(!server.status().streams().get(id).is_some());
 }
 
 #[test]
@@ -186,7 +190,7 @@ fn reset_resumes_once() {
         .control()
         .ping([2; 8])
         .expect("queue the second ping");
-    let mut wire = client.output().first().to_vec();
+    let mut wire = client.output().0.to_vec();
     client.transfer().drain(usize::MAX);
 
     let mut encoder = Encoder::try_new(4096).expect("HPACK encoder capacity");
@@ -234,7 +238,7 @@ fn reset_resumes_once() {
         "boundary rejection precedes header validation"
     );
     assert!(server.ingress().poll_event().is_none());
-    assert!(!server.status().has_stream(id));
+    assert!(!server.status().streams().get(id).is_some());
 }
 
 #[test]
@@ -272,5 +276,5 @@ fn malformed_cause() {
     assert!(matches!(check.sealed, Validation::Valid), "{check:?}");
     assert!(matches!(check.finished, Validation::Malformed), "{check:?}");
     assert!(server.ingress().poll_event().is_none());
-    assert!(!server.status().has_stream(id));
+    assert!(!server.status().streams().get(id).is_some());
 }

@@ -1,6 +1,7 @@
+use crate::common::protocol::Session;
 use common::{
     hpack::Fields,
-    protocol::{self, rules::Request, session::Frame},
+    protocol::{rules::Request, session::Frame},
 };
 use sark_h2::{ServerRole, conn::event::Event, stream::Id};
 pub mod common;
@@ -11,7 +12,7 @@ use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn continues_after_failure() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     let bad = Fields::new(&[
         Entry::new(b":scheme", b"http"),
         Entry::new(b":path", b"/"),
@@ -47,7 +48,7 @@ fn continues_after_failure() {
 
 #[test]
 fn keeps_dynamic_updates() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     let mut encoder = Encoder::try_new(4096).expect("HPACK encoder capacity");
     let bad = Fields::new(&[
         Entry::new(b":method", b"GET"),

@@ -1,3 +1,5 @@
+use sark_ws::fragment::Utf8;
+use common::server::Plan;
 use std::{
     cell::Cell,
     io::{Read as _, Write as _},
@@ -38,8 +40,8 @@ use common::{
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn reports_fault_before_deferred_close() {
-    let fault = inbound::Fault::CloseText(sark_ws::fragment::Utf8 {
+fn fault_precedes_close() {
+    let fault = inbound::Fault::CloseText(Utf8 {
         valid: 0,
         error: Some(1),
     });
@@ -64,7 +66,9 @@ fn reports_fault_before_deferred_close() {
         let mut output = write::raw::Slice::new(&mut bytes);
         for chunk in [&wire[..split], &wire[split..]] {
             let input = storage::Shared::try_copy(chunk).expect("frame owner");
-            if let Some(input) = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(input)) {
+            if let Some(input) =
+                segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(input))
+            {
                 let _ = session.receive(input, output.reborrow(), &mut scratch, &mut None);
             }
         }
@@ -113,12 +117,10 @@ fn fault_survives_eof() {
                 option::Buffer::try_from(1024_usize).expect("buffer"),
             )
             .expect("listener configuration");
-            let layout = common::server::layout(&config).expect("listener layout");
-            common::server::run(
-                config,
+            let plan = Plan::try_from(config).expect("listener layout");
+            plan.run(
                 App::new(sink, "/".into(), 16 * 1024 * 1024, 16 * 1024 * 1024),
                 bound,
-                layout,
                 (),
                 |app, _wait| {
                     let mut socket = TcpStream::try_socket(bind).expect("connection");
@@ -169,6 +171,7 @@ fn fault_survives_eof() {
                     );
                 },
                 &mut (),
+                |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
             assert_eq!(calls.get(), 1);
             assert_eq!(failure.get(), expected);
@@ -217,12 +220,10 @@ fn overflow_survives_eof() {
                 option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
             )
             .expect("listener configuration");
-            let layout = common::server::layout(&config).expect("listener layout");
-            common::server::run(
-                config,
+            let plan = Plan::try_from(config).expect("listener layout");
+            plan.run(
                 app,
                 bound,
-                layout,
                 (),
                 |app, _wait| {
                     let held = TcpStream::try_socket(bind).expect("held connection");
@@ -310,6 +311,7 @@ fn overflow_survives_eof() {
                     );
                 },
                 &mut (),
+                |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
             assert_eq!(calls.get(), 1);
             let failure = failure.take();
@@ -318,8 +320,8 @@ fn overflow_survives_eof() {
                     Some(server::Error::Capacity(error)) => error,
                     error => panic!("exact accumulator overflow: {error:?}"),
                 };
-                let (required, available) = error.into_parts();
-                assert_eq!(required.get(), available + 1);
+                let (required, capacity) = error.into_parts();
+                assert_eq!(required.get(), capacity + 1);
             } else {
                 assert!(
                     matches!(

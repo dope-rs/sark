@@ -10,7 +10,7 @@ use sark::http::payload::response::dispatch::{Stream, chunk::Chunk};
 use sark_fiber::fiber::{IntoStream, IterStream};
 use sark_http::payload::{fixed, response::status};
 
-use crate::common::retained::{Failure, State};
+use crate::common::h1::retained::{Failure, State};
 
 #[derive(Clone, Copy)]
 pub struct Domain;
@@ -21,7 +21,10 @@ impl owner::Source for Domain {
 
 impl owner::Identity for Domain {
     fn parts(self) -> (owner::Lane, owner::Generation) {
-        (SlotIndex::ZERO.into(), owner::Generation::from_route(Epoch::INITIAL))
+        (
+            SlotIndex::ZERO.into(),
+            owner::Generation::from_route(Epoch::INITIAL),
+        )
     }
 }
 
@@ -32,7 +35,7 @@ pub struct Output<'d> {
 }
 
 #[sark_fiber::handler]
-pub fn sync_handler() -> Output<'d> {
+pub(crate) fn sync_handler() -> Output<'d> {
     Output {
         status: status::Code::OK,
         body: fixed::Body::new(b"sync"),
@@ -40,7 +43,7 @@ pub fn sync_handler() -> Output<'d> {
 }
 
 #[sark_fiber::handler]
-pub async fn narrow_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
+pub(crate) async fn narrow_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
     state.delay(timer, Duration::ZERO).await;
     Output {
         status: status::Code::OK,
@@ -49,7 +52,7 @@ pub async fn narrow_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> 
 }
 
 #[sark_fiber::handler]
-pub async fn wide_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
+pub(crate) async fn wide_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
     let padding = [7u8; 256];
     state.delay(timer, Duration::ZERO).await;
     if padding != [7; 256] {
@@ -62,7 +65,7 @@ pub async fn wide_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Ou
 }
 
 #[sark_fiber::handler]
-pub async fn held_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
+pub(crate) async fn held_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
     state.delay(timer, Duration::from_secs(30)).await;
     Output {
         status: status::Code::OK,
@@ -71,7 +74,7 @@ pub async fn held_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Ou
 }
 
 #[sark_fiber::handler]
-pub fn stream_handler() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 1>>> {
+pub(crate) fn stream_handler() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 1>>> {
     [Chunk::from(b"stream")].into_stream()
 }
 
@@ -80,6 +83,7 @@ sark_fiber::define_route! {
         GET "/held" => async(capacity = global, body = discarded) held_handler,
         GET "/quick" => async(capacity = global, body = discarded) narrow_handler,
         GET "/stream" => stream(capacity = global) stream_handler,
+        POST "/json" => async(capacity = global, body = json) crate::common::route::chunked::apps::async_json,
     }
 }
 

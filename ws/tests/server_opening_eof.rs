@@ -1,3 +1,4 @@
+use common::server::Plan;
 use std::{
     cell::Cell,
     io::{Read as _, Write as _},
@@ -75,12 +76,10 @@ fn opening_survives_eof() {
                 option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
             )
             .expect("listener configuration");
-            let layout = common::server::layout(&config).expect("listener layout");
-            common::server::run(
-                config,
+            let plan = Plan::try_from(config).expect("listener layout");
+            plan.run(
                 app,
                 bound,
-                layout,
                 (),
                 |app, _wait| {
                     let mut held = TcpStream::try_socket(bind).expect("held peer");
@@ -139,6 +138,7 @@ fn opening_survives_eof() {
                     );
                 },
                 &mut (),
+                |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
             assert_eq!(calls.get(), 1);
             assert_eq!(errors.get(), usize::from(reject));

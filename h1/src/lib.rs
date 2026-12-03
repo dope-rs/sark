@@ -12,6 +12,7 @@ pub mod wire;
 
 pub use input::{Cursor, Input, View};
 use sark_http::h1;
+pub use sark_ws;
 
 /// Canonical zero-copy interim response emitted only when an admitted request
 /// actually suspends for body input.

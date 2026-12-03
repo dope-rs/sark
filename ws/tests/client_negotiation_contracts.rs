@@ -1,3 +1,7 @@
+use dope::core::platform::thread;
+use dope::runtime::process;
+use common::client::Failure;
+use common::client::Goal;
 pub mod common;
 
 use common::client::Probe;
@@ -24,7 +28,7 @@ fn reject_negotiation() {
 }
 
 #[test]
-fn handshake_error_survives() -> Result<(), common::client::Failure> {
+fn handshake_error_survives() -> Result<(), Failure> {
     use std::{io::Read as _, net::TcpListener, time::Duration};
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind peer");
@@ -36,14 +40,18 @@ fn handshake_error_survives() -> Result<(), common::client::Failure> {
             .expect("read timeout");
         assert_eq!(stream.read(&mut [0; 1]).expect("closed handshake"), 0);
     };
-    dope::core::platform::thread::raw::scope(peer, dope::runtime::process::STACK, |join| {
+    thread::raw::scope(peer, process::STACK, |join| {
         let result = (|| {
             let config = client::Config::new("localhost", "/");
             let config = config.expect("endpoint");
             let probe = Probe::new(address, config)
                 .with_headers(vec![("X-Large".into(), "x".repeat(16 * 1024))]);
             let probe = probe.expect("headers");
-            let seen = probe.run(common::client::Goal::Close, &mut ())?;
+            let seen = probe.run(Goal::Close, &mut (), |native| {
+                native.expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause()))
+            })?;
             assert!(matches!(
                 seen.close(),
                 Some(client::CloseReason::Handshake(client::Error::Header(
@@ -54,7 +62,7 @@ fn handshake_error_survives() -> Result<(), common::client::Failure> {
                     }
                 )))
             ));
-            Ok::<_, common::client::Failure>(())
+            Ok::<_, Failure>(())
         })();
         (result, join.finish())
     })

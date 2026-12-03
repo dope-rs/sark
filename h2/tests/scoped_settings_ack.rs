@@ -1,9 +1,10 @@
+use sark_core::manifold::stream::Boundary;
 pub mod common;
 
 use std::pin::Pin;
 
 use common::{
-    capacity::try_start,
+    capacity::POST,
     protocol::{Session, conn::Controls},
 };
 use o3::{
@@ -35,9 +36,11 @@ fn scoped_ack_pressure() {
             ..Config::default()
         })
         .expect("server config");
-        let mut server =
-            Connection::<ServerRole, rules::RetainRaw, storage::Shared<resident::State<'_>>>::from_plan(plan)
-                .expect("server");
+        let mut server: Connection<
+            ServerRole,
+            rules::RetainRaw,
+            storage::Shared<resident::State<'_>>,
+        > = plan.open().expect("server");
         server.ingress().try_bind(budget).expect("bind receive");
         Session::new(&mut server).try_prime().expect("preface");
         let ping = Controls::new(Ack::Complete)
@@ -48,11 +51,15 @@ fn scoped_ack_pressure() {
         }
         let mut client = Connection::<ClientRole>::try_new().expect("client");
         client.transfer().drain(usize::MAX);
-        let stream = try_start(&mut client).expect("request");
+        let stream = client
+            .streams()
+            .headers()
+            .request(POST, Boundary::More)
+            .expect("request");
         let mut wire = Controls::new(Ack::Complete)
             .try_settings(&[])
             .expect("SETTINGS ACK");
-        wire.extend_from_slice(client.output().first());
+        wire.extend_from_slice(client.output().0);
         let pool = Pool::try_new(1, 16_384).expect("receive pool");
         let mut owner = pool
             .try_copy(&wire)

@@ -12,7 +12,7 @@ use dope_quic::{
     stream::Recv,
     wire::stream::Id,
 };
-use sark_http::field::metadata::section::rules;
+use sark_http::field::metadata::{block, section::rules};
 
 use crate::{conn::event, frame};
 
@@ -21,7 +21,7 @@ pub mod encoder;
 mod error;
 pub mod flow;
 pub mod owners;
-mod requests;
+pub mod requests;
 pub mod server;
 mod session;
 
@@ -144,7 +144,7 @@ impl<'conn> Notification<'conn> {
     pub(in crate::manifold) fn bind<
         'd,
         P: rules::Policy,
-        H: sark_http::field::metadata::block::Initial,
+        H: block::Initial,
         const ID: u8,
         B: Recv,
     >(

@@ -10,6 +10,7 @@ use std::{
 
 use o3::alloc;
 use sark_core::manifold::stream::Boundary;
+use sark_grpc::{Status, metadata::Metadata, protocol::request};
 use sark_h2::{
     ClientRole,
     conn::{
@@ -26,24 +27,13 @@ use sark_h2::{
 };
 use sark_http::field::metadata::map::Owned;
 
-pub fn flush(client: &mut Connection<'_, ClientRole>, wire: &mut impl io::Write) -> io::Result<()> {
-    loop {
-        let output = client.output().first();
-        if output.is_empty() {
-            return wire.flush();
-        }
-        wire.write_all(output)?;
-        let length = output.len();
-        client.transfer().drain(length);
-    }
-}
-
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
     Alloc(alloc::Error),
     Config(config::Error),
     Connection(conn::Error),
+    Rpc(Status),
     Parse(numbers::ParseError),
     Closed,
     MissingHeaders,
@@ -69,16 +59,78 @@ pub enum Error {
     },
 }
 
-pub struct Peer<'a, 'd> {
-    pub socket: &'a mut TcpStream,
+pub struct Peer<'a, 'd, W = TcpStream> {
+    pub socket: &'a mut W,
     pub client: &'a mut Connection<'d, ClientRole>,
 }
-impl<'a, 'd> Peer<'a, 'd> {
-    pub fn new(socket: &'a mut TcpStream, client: &'a mut Connection<'d, ClientRole>) -> Self {
+impl<'a, 'd, W: io::Write> Peer<'a, 'd, W> {
+    pub fn new(socket: &'a mut W, client: &'a mut Connection<'d, ClientRole>) -> Self {
         Self { socket, client }
     }
-    pub fn connect(addr: SocketAddr) -> (TcpStream, Connection<'d, ClientRole>) {
-        Self::try_connect(addr, Duration::from_secs(3)).expect("H2 peer connection")
+
+    pub fn try_flush(&mut self) -> Result<(), Error> {
+        loop {
+            let output = self.client.output().0;
+            if output.is_empty() {
+                return self.socket.flush().map_err(Error::Io);
+            }
+            self.socket.write_all(output).map_err(Error::Io)?;
+            let length = output.len();
+            self.client.transfer().drain(length);
+        }
+    }
+
+    pub fn try_send(&mut self, stream: Id, bytes: &[u8], boundary: Boundary) -> Result<(), Error> {
+        let (key, _) = self
+            .client
+            .status()
+            .streams()
+            .get(stream)
+            .ok_or(Error::UnknownStream(stream))?;
+        let mut offset = 0;
+        loop {
+            let outcome = self
+                .client
+                .streams()
+                .try_to(key, &bytes[offset..], &[], boundary, Limit::MAX)
+                .map_err(Error::Connection)?;
+            let sent = match outcome {
+                ControlFlow::Continue(0) => {
+                    if offset != bytes.len() {
+                        return Err(Error::Incomplete {
+                            sent: offset,
+                            expected: bytes.len(),
+                        });
+                    }
+                    return Ok(());
+                }
+                ControlFlow::Continue(sent) => sent,
+                ControlFlow::Break(cause) => return Err(Error::Blocked(cause)),
+            };
+            offset += sent;
+            if offset == bytes.len() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl<'d> Peer<'_, 'd> {
+    pub fn try_rpc(&mut self, path: &[u8], payload: &[u8]) -> Result<(Vec<Owned>, Vec<u8>), Error> {
+        let metadata = Metadata::new();
+        let fields =
+            request::Fields::new(path, Some(b"localhost"), &metadata).map_err(Error::Rpc)?;
+        let stream = self
+            .client
+            .streams()
+            .headers()
+            .request(fields, Boundary::More)
+            .map_err(Error::Connection)?;
+        self.try_send(stream, payload, Boundary::End)?;
+        self.try_flush()?;
+        let response = self.try_response(stream)?;
+        self.try_flush()?;
+        Ok(response)
     }
 
     pub fn try_connect(
@@ -93,10 +145,6 @@ impl<'a, 'd> Peer<'a, 'd> {
         let socket = TcpStream::connect(addr)?;
         socket.set_read_timeout(Some(timeout))?;
         Ok(socket)
-    }
-
-    pub fn try_flush(&mut self) -> Result<(), Error> {
-        flush(self.client, self.socket).map_err(Error::Io)
     }
 
     pub fn try_faults(&mut self, stream: Id) -> Result<(), Error> {
@@ -173,7 +221,7 @@ impl<'a, 'd> Peer<'a, 'd> {
         };
 
         let fragment = fragment.get();
-        let output = client.output().first();
+        let output = client.output().0;
         let mut offset = CLIENT_PREFACE.len();
         let mut frame = None;
         while offset < output.len() {
@@ -300,7 +348,7 @@ impl<'a, 'd> Peer<'a, 'd> {
                     Event::GoAway { .. } => return Err(Error::GoAway),
                     _ => continue,
                 };
-                headers = fields.try_to_owned().map_err(Error::Alloc)?;
+                headers.extend(fields.try_to_owned().map_err(Error::Alloc)?);
                 if matches!(boundary, Boundary::End) {
                     break 'read;
                 }
@@ -360,15 +408,15 @@ impl<'a, 'd> Peer<'a, 'd> {
                     drained = true;
                     let (stream, fields, boundary) = match event {
                         Event::Head {
-                            stream_id,
+                            stream_id: id,
                             head,
                             boundary,
-                        } => (stream_id, head.into_parts().0, boundary),
+                        } => (id, head.into_parts().0, boundary),
                         Event::Trailers {
-                            stream_id,
+                            stream_id: id,
                             head,
                             boundary,
-                        } => (stream_id, head.into_parts().0, boundary),
+                        } => (id, head.into_parts().0, boundary),
                         Event::Data {
                             stream_id: stream,
                             data,
@@ -428,41 +476,5 @@ impl<'a, 'd> Peer<'a, 'd> {
             });
         }
         Ok((order, bodies))
-    }
-}
-
-pub fn try_send(
-    client: &mut Connection<'_, ClientRole>,
-    stream: Id,
-    bytes: &[u8],
-    boundary: Boundary,
-) -> Result<(), Error> {
-    let key = client
-        .status()
-        .stream_key(stream)
-        .ok_or(Error::UnknownStream(stream))?;
-    let mut offset = 0;
-    loop {
-        let outcome = client
-            .streams()
-            .try_to(key, &bytes[offset..], &[], boundary, Limit::MAX)
-            .map_err(Error::Connection)?;
-        let sent = match outcome {
-            ControlFlow::Continue(0) => {
-                if offset != bytes.len() {
-                    return Err(Error::Incomplete {
-                        sent: offset,
-                        expected: bytes.len(),
-                    });
-                }
-                return Ok(());
-            }
-            ControlFlow::Continue(sent) => sent,
-            ControlFlow::Break(cause) => return Err(Error::Blocked(cause)),
-        };
-        offset += sent;
-        if offset == bytes.len() {
-            return Ok(());
-        }
     }
 }

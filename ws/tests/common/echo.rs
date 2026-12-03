@@ -1,20 +1,29 @@
 //! Echo over the real server event loop, exercising the zero-copy
 //! recv fast path (`ChunkSource`): batched, large, fragmented and split writes.
 
-use std::{cell::Cell, net::SocketAddr, ops};
+use std::{cell::Cell, convert::Infallible, net::SocketAddr, ops};
 
 pub const OPENING: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
 use dope::{
     core::{
-        driver::route::{FrameworkTag, Tag, kind},
-        io::socket::Backlog,
+        BranchError,
+        driver::{
+            life::creation::Cause,
+            route::{FrameworkTag, Tag, kind},
+        },
+        executor::{drive, session},
+        io::{Reclaimed, socket::Backlog},
     },
-    manifold::app::env::quota,
+    manifold::{
+        app::{creation, env::quota},
+        network::listener,
+    },
+    runtime::process::failure::bus::Fault,
 };
 use dope_test::{
     alloc::{Activity, Tracker},
-    harness::server::Pair,
+    harness::{scenario::run, server},
     reclaim,
 };
 use sark_ws::{
@@ -22,7 +31,17 @@ use sark_ws::{
     server::{Config, Error, Message, Response, app::Sink},
 };
 
-use crate::common::server::{self, Build};
+use crate::common::server::{Build, Plan};
+
+#[derive(Debug)]
+pub enum Failure {
+    Build(Build),
+    Activity(Activity),
+    Handler(Error),
+    Reclaim(reclaim::Error),
+    Retired(Vec<Reclaimed>),
+    Calls { expected: usize, actual: usize },
+}
 
 pub struct Echo<'a> {
     pub calls: &'a Cell<usize>,
@@ -42,6 +61,87 @@ impl<'a> Echo<'a> {
             max_frame_payload: 16 * 1024 * 1024,
             max_message_size: 16 * 1024 * 1024,
         }
+    }
+
+    pub fn run(
+        expected: usize,
+        repeat: Option<&[u8]>,
+        limit: Option<usize>,
+        client: impl FnOnce(SocketAddr),
+        finish: impl for<'e> FnOnce(
+            Result<
+                Result<
+                    (
+                        session::Result<Result<(), drive::Error>, Fault>,
+                        Option<listener::AcceptError>,
+                    ),
+                    creation::Error,
+                >,
+                Cause<'e, &'e Infallible>,
+            >,
+        ) + Send,
+        check: impl FnOnce(Result<(), Failure>) + Send,
+    ) -> Result<(), BranchError<server::Error, run::Error<Infallible>>> {
+        server::Pair::bind()
+            .map_err(BranchError::First)?
+            .check(
+                move |ctx, bound| {
+                    let calls = Cell::new(0);
+                    let failed = Cell::new(None);
+                    let activity = |usage| {
+                        if usage != Activity::default() {
+                            failed.set(failed.take().or(Some(Failure::Activity(usage))));
+                        }
+                    };
+                    let sink = Echo {
+                        calls: &calls,
+                        repeat,
+                        activity: &activity,
+                        failed: &|error| {
+                            if !matches!(&error, Error::Open(_))
+                                && !matches!(&error, Error::Frame(cause)
+                                    if matches!(cause.close_code(), 1002 | 1007 | 1009))
+                            {
+                                failed.set(failed.take().or(Some(Failure::Handler(error))));
+                            }
+                        },
+                    };
+                    let mut config = Echo::config(bound.local_addr());
+                    if let Some(limit) = limit {
+                        config.max_message_size = limit;
+                    }
+                    let (plan, app) = Plan::try_new(config, sink).map_err(Failure::Build)?;
+                    let mut reports = reclaim::Reports::new(
+                        plan.layout(),
+                        [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+                    );
+                    plan.run(
+                        app,
+                        bound,
+                        ctx,
+                        |app, wait| app.drive_until(wait).map(|_| ()),
+                        &mut reports,
+                        finish,
+                    );
+                    if let Some(error) = failed.take() {
+                        return Err(error);
+                    }
+                    let events = reports.into_events().map_err(Failure::Reclaim)?;
+                    if !events.is_empty() {
+                        return Err(Failure::Retired(events));
+                    }
+                    if calls.get() != expected {
+                        return Err(Failure::Calls {
+                            expected,
+                            actual: calls.get(),
+                        });
+                    }
+                    Ok(())
+                },
+                client,
+                check,
+            )
+            .map_err(BranchError::Second)
     }
 }
 
@@ -94,58 +194,4 @@ impl Sink for Closing<'_> {
     fn failed(&self, error: Error) {
         self.echo.failed(error);
     }
-}
-
-pub fn run_echo(
-    expected: usize,
-    repeat: Option<&[u8]>,
-    message_limit: Option<usize>,
-    client: impl FnOnce(SocketAddr),
-) {
-    Pair::bind()
-        .expect("harness")
-        .check(
-            move |ctx, bound| {
-                let calls = Cell::new(0);
-                let activity = |usage| assert_eq!(usage, Activity::default());
-                let sink = Echo {
-                    calls: &calls,
-                    repeat,
-                    activity: &activity,
-                    failed: &|error| {
-                        assert!(
-                            matches!(&error, Error::Open(_))
-                                || matches!(&error,
-                        Error::Frame(cause) if matches!(cause.close_code(), 1002 | 1007 | 1009)),
-                            "WebSocket echo: {error:?}"
-                        );
-                    },
-                };
-                let mut config = Echo::config(bound.local_addr());
-                if let Some(limit) = message_limit {
-                    config.max_message_size = limit;
-                }
-                let (config, app, layout) = server::try_new(config, sink)?;
-                let mut reports =
-                    reclaim::Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-                server::run(
-                    config,
-                    app,
-                    bound,
-                    layout,
-                    ctx,
-                    |app, wait| {
-                        drop(app.drive_until(wait).expect("echo server drive"));
-                    },
-                    &mut reports,
-                );
-                let events = reports.events().expect("valid reclamation");
-                assert!(events.is_empty(), "{reports:?}");
-                assert_eq!(calls.get(), expected);
-                Ok::<_, Build>(())
-            },
-            client,
-            |result| result.expect("WebSocket server layout"),
-        )
-        .expect("harness")
 }

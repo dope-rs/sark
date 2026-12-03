@@ -2,9 +2,18 @@ use dope::core::driver::schedule::clock;
 use std::{net::SocketAddr, pin::Pin, rc};
 
 use dope_quic::{
-    conn::{id, scope, stream::BoundEvent},
-    runtime::mux::{self, handler},
-    stream::Retain,
+    conn::{
+        id, scope,
+        stream::{self, BoundEvent},
+        wire::ingress::events,
+    },
+    errors::{Receive, detail},
+    runtime::mux::{
+        self,
+        handler::{self, writable},
+    },
+    rustls,
+    stream::{Retain, release},
 };
 use o3::buffer::hold::evidence;
 use sark_core::manifold::stream::Boundary;
@@ -14,6 +23,7 @@ use sark_h3::{
         io::Step,
         options::plan,
     },
+    frame::ErrorCode,
     manifold::{Notification, Session},
     stream::Owned,
 };
@@ -22,7 +32,7 @@ use sark_http::{
     payload::compress::dynamic::hash,
 };
 
-use crate::common::h3::proof::{DIALER, Dispatch, Failure, Result, Shared, connection_key};
+use crate::common::h3::proof::{DIALER, Dispatch, Failure, Shared, connection_key};
 
 pub(crate) struct Link<'d> {
     pub(crate) h3: Session<'d>,
@@ -48,7 +58,7 @@ impl<'d> Link<'d> {
         proof: &Shared<'_>,
         quic: &mut scope::Access<'_, 'd, DIALER, B>,
         dispatch: Dispatch,
-    ) -> Result<()> {
+    ) -> Result<(), Failure> {
         let index = usize::try_from(self.handle.index()).map_err(Failure::Index)?;
         let requests = proof.read()?.requests.clone();
         for (slot, request) in requests.iter().enumerate() {
@@ -192,19 +202,22 @@ impl Client<'_> {
         &self,
         link: &mut Link<'d>,
         quic: &mut scope::Access<'_, 'd, DIALER, B>,
-    ) -> Result<()> {
+    ) -> Result<(), Failure> {
         loop {
             let result = link
                 .h3
                 .ingress()
-                .consume(quic, |event| -> Result<_> {
+                .consume(quic, |event| -> Result<_, Failure> {
                     let done = event.completion();
                     let mut tail = None;
                     'headers: {
                         let (stream, fields) = match event {
                             Event::Settings(_) if !link.sent => break 'headers,
-                            Event::Rejected { stream_id, error } => {
-                                return Err(Failure::Receive(error.into_error(*stream_id).into()));
+                            Event::Rejected {
+                                stream_id: id,
+                                error,
+                            } => {
+                                return Err(Failure::Receive(error.into_error(*id).into()));
                             }
                             Event::Headers { message, head, .. } => {
                                 (message.stream_id(), head.fields())
@@ -273,16 +286,14 @@ impl Client<'_> {
                                     ))),
                                     None if matches!(done, Completion::Stopped { .. })
                                         && code.get()
-                                            == sark_h3::frame::ErrorCode::RequestCancelled
-                                                .wire_value() =>
+                                            == ErrorCode::RequestCancelled.wire_value() =>
                                     {
                                         proof.replies.error_ok[slot] = true;
                                     }
                                     None if proof.cancel.issued
                                         && slot == 0
                                         && code.get()
-                                            == sark_h3::frame::ErrorCode::RequestCancelled
-                                                .wire_value() => {}
+                                            == ErrorCode::RequestCancelled.wire_value() => {}
                                     None => proof.fail(Failure::Scenario(format!(
                                         "stream {} failed with H3 code {}",
                                         stream.get(),
@@ -358,7 +369,7 @@ impl Client<'_> {
         link: &mut Link<'d>,
         conn: &mut scope::Access<'scope, 'd, DIALER, B>,
         event: Notification<'scope>,
-    ) -> Result<()> {
+    ) -> Result<(), Failure> {
         link.h3
             .ingress()
             .ingest(conn, event)
@@ -408,7 +419,7 @@ impl Client<'_> {
 
 impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Client<'_> {
     type Connection = Link<'d>;
-    type Writable = handler::writable::Off;
+    type Writable = writable::Off;
 
     const ESTABLISHED: bool = true;
     const STREAMS: bool = true;
@@ -470,7 +481,7 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
         _: clock::Moment<'d>,
     ) -> mux::Disposition {
         let this = self.get_mut();
-        if let dope_quic::conn::stream::Event::Readable { id } = event.event() {
+        if let stream::Event::Readable { id } = event.event() {
             match this.proof.read() {
                 Ok(proof)
                     if proof
@@ -492,22 +503,17 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
         mux::Disposition::Accept
     }
 
-    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, _: dope_quic::errors::Receive, _: usize) {
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, _: Receive, _: usize) {
         self.proof.reject();
     }
 }
 
-impl<'d> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, DIALER>>
-    for Pin<&mut Client<'_>>
-{
+impl<'d> release::Sink<id::Handle<id::Driver<'d>, DIALER>> for Pin<&mut Client<'_>> {
     type Mode = evidence::Off;
 }
 
-impl<'peer, 'd>
-    dope_quic::conn::wire::ingress::events::Sink<
-        id::Handle<id::Driver<'d>, DIALER>,
-        &'peer SocketAddr,
-    > for Pin<&mut Client<'_>>
+impl<'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, DIALER>, &'peer SocketAddr>
+    for Pin<&mut Client<'_>>
 {
     const DIAGNOSTICS: bool = true;
 
@@ -515,17 +521,12 @@ impl<'peer, 'd>
         &mut self,
         _: id::Handle<id::Driver<'d>, DIALER>,
         _: &'peer SocketAddr,
-        _: &dope_quic::rustls::Error,
+        _: &rustls::Error,
     ) {
         self.proof.reject();
     }
 
-    fn diagnostic(
-        &mut self,
-        _: &'peer SocketAddr,
-        _: usize,
-        _: &dope_quic::errors::detail::Diagnostic,
-    ) {
+    fn diagnostic(&mut self, _: &'peer SocketAddr, _: usize, _: &detail::Diagnostic) {
         self.proof.reject();
     }
 }

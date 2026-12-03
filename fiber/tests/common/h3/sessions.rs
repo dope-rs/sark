@@ -4,6 +4,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     num,
     rc::Rc,
+    result,
     time::{Duration, Instant},
 };
 
@@ -12,13 +13,23 @@ use dope::core::driver::route::{KeyTag, Tag};
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::{demands, errors};
 use dope::core::driver::{life::domain, settings};
-use dope::core::executor::{Build as _, create, session, task::storage::fixed::schedule::queue};
-use dope::core::io::Reclaimed;
+use dope::core::executor::{
+    self, Build as _,
+    session::{self, Session},
+    task::storage::fixed::schedule::queue,
+};
 use dope::core::io::event::batch::Flow;
+use dope::core::io::{Reclaimed, datagram};
 use dope::manifold::timing;
 use dope_quic::{
-    conn::life::{options::Options, tls::clients::Authority},
-    proto::cid,
+    conn::{
+        id,
+        life::{
+            options::{Options, builder},
+            tls::clients::Authority,
+        },
+    },
+    proto::{cid, param},
     runtime::{
         endpoint::{
             self, client,
@@ -28,19 +39,22 @@ use dope_quic::{
         receive, routing,
     },
     rustls::ServerConfig,
+    wire::stream::Id,
 };
 use dope_test::{fibers, harness::GUARD, reclaim};
+use o3::base::cell::region;
 use sark_core::life;
 use sark_h3::{
     conn::options,
+    frame,
     manifold::server::{self, deadline, failure, rotation, startup},
 };
 use sark_http::payload::compress::dynamic::hash;
 
 use crate::common::h3::{
     Client,
-    apps::SrvApp,
-    observer::{ConfigError, Probe, StoragePlan, config_with_streams},
+    apps::{SrvApp, StoragePlan},
+    probe::Probe,
     proof::{
         Cancellation, Connect, DIALER, Dispatch, Failure, LISTENER, Metric, Proof, Shared,
         ledger::Verification, request::Spec,
@@ -48,25 +62,15 @@ use crate::common::h3::{
     runtime::{AsyncRuntime, RunPlan},
 };
 
-type Result<'a, T> = std::result::Result<T, Error<'a>>;
-type Planned<'g, Q, P> = Result<'static, (Plan<'g, LISTENER, receive::Retained, Q>, P)>;
-
-pub fn plain(
-    (address, reservation): (SocketAddr, UdpSocket),
-    tls: ServerConfig,
-    options: Options,
-    endpoint: Config,
-) -> Planned<'static, routing::Plain, UdpSocket> {
-    let plan = Plan::new(address, tls, options, endpoint).map_err(Error::Endpoint)?;
-    Ok((plan, reservation))
-}
+type Result<'a, T> = result::Result<T, Error<'a>>;
+type Planned<'g, Q, P> = Result<'g, (Plan<'g, LISTENER, receive::Retained, Q>, P)>;
 
 #[derive(Debug)]
 pub enum Error<'a> {
     Overflow(Metric, usize, usize),
     Index(num::TryFromIntError),
     Reserve(io::Error),
-    Group(dope::core::io::datagram::Error),
+    Group(datagram::Error),
     Config(ConfigError),
     Tls(dope_tls::Error),
     Endpoint(endpoint::PlanError),
@@ -76,9 +80,9 @@ pub enum Error<'a> {
     Claims(errors::Claim),
     Bind(startup::BindError<queue::PrepareError>),
     Dialer(endpoint::BindError),
-    Session(session::Error<std::result::Result<(), fibers::Run>>),
+    Session(session::Error<result::Result<(), fibers::Run>>),
     Run(fibers::Run),
-    Create(create::Kind<'a>),
+    Create(executor::Kind<'a>),
     Enter {
         cause: domain::Cause<&'a Infallible>,
         output: Option<&'a Result<'a, ()>>,
@@ -106,13 +110,35 @@ pub struct Scenario<'a> {
 }
 
 impl<'a> Scenario<'a> {
-    pub(crate) fn try_prepare<'g, Q: routing::LocalRoute, P>(
-        &mut self,
+    pub fn plain<'g>(
+        (address, port): (SocketAddr, UdpSocket),
+        tls: ServerConfig,
+        options: Options,
+        endpoint: Config,
+    ) -> Planned<'g, routing::Plain, UdpSocket> {
+        let plan = Plan::new(address, tls, options, endpoint).map_err(Error::Endpoint)?;
+        Ok((plan, port))
+    }
+
+    pub fn new(name: &'a str, requests: Vec<Spec<'a>>, bodies: Vec<Option<&'a [u8]>>) -> Self {
+        Self {
+            name,
+            requests,
+            expected_bodies: bodies,
+            task_capacity: 1,
+            cancellation: None,
+            must_finish_before_last: None,
+            linked: 0,
+        }
+    }
+
+    pub(crate) fn try_prepare<'s, 'g: 's, Q: routing::LocalRoute, P>(
+        &'s mut self,
         protocol: options::Config,
-        send_bytes: Option<num::NonZero<usize>>,
+        send: Option<num::NonZero<usize>>,
         make: impl FnOnce((SocketAddr, UdpSocket), ServerConfig, Options, Config) -> Planned<'g, Q, P>,
     ) -> Result<
-        '_,
+        's,
         (
             settings::Config,
             StoragePlan,
@@ -137,7 +163,7 @@ impl<'a> Scenario<'a> {
             .iter()
             .filter(|request| matches!(request.dispatch, Dispatch::Established | Dispatch::Initial))
             .find_map(|request| {
-                (request.expect.error == Some(sark_h3::frame::ErrorCode::ExcessiveLoad))
+                (request.expect.error == Some(frame::ErrorCode::ExcessiveLoad))
                     .then_some(request.data.bytes.len())
             });
         let slots = self
@@ -172,7 +198,7 @@ impl<'a> Scenario<'a> {
         let policy = Authority::try_new(client, address.ip().into())
             .map_err(|error| Error::Tls(error.into()))?;
         let streams = u64::try_from(self.requests.len()).map_err(Error::Index)?;
-        let options = config_with_streams(streams, send_bytes).map_err(Error::Config)?;
+        let options = config_with_streams(streams, send).map_err(Error::Config)?;
         let params = options.params().clone();
         let mut proof = Proof::new(
             mem::take(&mut self.requests),
@@ -199,7 +225,7 @@ impl<'a> Scenario<'a> {
         }
         let mut tls = identity.server().map_err(Error::Tls)?;
         tls.alpn_protocols = vec![b"h3".to_vec()];
-        let (plan, reservation) = make((address, port), tls, options, endpoint)?;
+        let (plan, port) = make((address, port), tls, options, endpoint)?;
         let plan = startup::Plan::try_from(plan, config).map_err(Error::Application)?;
         let client = client::Plan::new(bind, endpoint).map_err(Error::Client)?;
         let shared = Rc::clone(&proof);
@@ -207,7 +233,7 @@ impl<'a> Scenario<'a> {
             plan,
             proof: shared,
             client,
-            reservation,
+            reservation: port,
             task_capacity: self.task_capacity.try_into().map_err(Error::Capacity)?,
         };
         let storage = StoragePlan {
@@ -225,11 +251,11 @@ impl<'a> Scenario<'a> {
         mut self,
         make: impl FnOnce((SocketAddr, UdpSocket), ServerConfig, Options, Config) -> Planned<'g, Q, P>,
         protocol: options::Config,
-        send_bytes: Option<num::NonZero<usize>>,
+        send: Option<num::NonZero<usize>>,
         lifetime: L,
         policy: impl for<'d> deadline::Policy<'d>,
         diagnose: D,
-        observe: impl FnOnce(Probe<'a, D>) -> O,
+        observe: impl FnOnce(Probe<'a, D>) -> result::Result<O, Failure>,
         done: impl for<'error> FnOnce(Result<'error, Proof<'a>>) -> Out,
     ) -> Out
     where
@@ -237,12 +263,8 @@ impl<'a> Scenario<'a> {
         D: Fn(&dyn fmt::Debug),
         O: for<'d> server::Mode<'d, LISTENER> + failure::Packet,
     {
-        let observed = <O as life::Mode<
-            dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'static>, LISTENER>,
-            dope_quic::wire::stream::Id,
-        >>::ENABLED;
-        let (layout, storage, topology, proof) = match self.try_prepare(protocol, send_bytes, make)
-        {
+        let observed = <O as life::Mode<id::Handle<id::Driver<'a>, LISTENER>, Id>>::ENABLED;
+        let (layout, storage, topology, proof) = match self.try_prepare(protocol, send, make) {
             Ok(prepared) => prepared,
             Err(error) => return done(Err(error)),
         };
@@ -251,18 +273,18 @@ impl<'a> Scenario<'a> {
             <KeyTag<DIALER> as Tag>::ROUTE,
         ];
         let mut reclaim = reclaim::Reports::<_>::new(layout, routes);
-        let generation = match ().try_build(layout) {
-            Ok(generation) => generation,
+        let run = match ().try_build(layout) {
+            Ok(run) => run,
             Err(error) => return done(Err(Error::Create(error.kind()))),
         };
-        let outcome = generation.run(
+        let outcome = run.run(
             storage,
             (),
             |_, storage, core| {
-                sark_fiber::o3::base::cell::region::Token::scope(|token| {
+                region::Token::scope(|token| {
                     let RunPlan {
                         plan,
-                        proof: run_proof,
+                        proof: active,
                         client,
                         reservation: port,
                         task_capacity: capacity,
@@ -274,8 +296,9 @@ impl<'a> Scenario<'a> {
                         let deadline = driver
                             .driver_ref()
                             .clock()
-                            .deadline_at(run_proof.read().map_err(Error::Proof)?.network.deadline);
-                        let observer = observe(Probe(Rc::clone(&run_proof), diagnose));
+                            .deadline_at(active.read().map_err(Error::Proof)?.network.deadline);
+                        let observer =
+                            observe(Probe(Rc::clone(&active), diagnose)).map_err(Error::Proof)?;
                         let startup::Plan { endpoint, config } = plan;
                         let binding = endpoint.binding(driver.driver_ref());
                         let socket = endpoint
@@ -304,7 +327,7 @@ impl<'a> Scenario<'a> {
                             endpoint::Run::new(server::Tasks::new()),
                         );
                         let client = client
-                            .bind(Client::new(seed, Rc::clone(&run_proof)), driver)
+                            .bind(Client::new(seed, Rc::clone(&active)), driver)
                             .map_err(Error::Dialer)?;
                         AsyncRuntime {
                             server,
@@ -312,7 +335,7 @@ impl<'a> Scenario<'a> {
                             deadline,
                         }
                     };
-                    core.with_quiesce(runtime, GUARD, |app| run_proof.failures.try_wait(app))
+                    Session::run_for(core, runtime, GUARD, |app| active.failures.try_wait(app))
                         .map_err(Error::Session)?
                         .map_err(Error::Run)
                 })
@@ -443,4 +466,32 @@ impl<'a> Scenario<'a> {
             .map_err(Error::Verification)?;
         Ok(())
     }
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Params(param::Error),
+    Options(builder::Invalid),
+}
+
+pub(crate) fn config_with_streams(
+    streams: u64,
+    send: Option<num::NonZero<usize>>,
+) -> result::Result<Options, ConfigError> {
+    let params = param::Set::builder()
+        .idle_ms(30_000)
+        .initial_data(1 << 20)
+        .local_bidi(1 << 20)
+        .remote_bidi(1 << 20)
+        .stream_uni(1 << 20)
+        .bidi_count(streams)
+        .uni_count(8)
+        .try_build()
+        .map_err(ConfigError::Params)?;
+    let options = Options::builder().params(params);
+    let options = match send {
+        Some(limit) => options.send_bytes(limit.get()),
+        None => options,
+    };
+    options.try_build().map_err(ConfigError::Options)
 }

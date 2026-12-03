@@ -13,10 +13,10 @@ mod turn;
 pub use read::{Calls, Drain, Event, Read};
 pub(in crate::server) use turn::Turn;
 
-pub(in crate::server) fn pending<'d, ID, W, C, B, K: Copy, M: exec::Mode>(
+pub(in crate::server) fn pending<'d, ID, W, C, B, K: Copy, M: exec::Mode, F>(
     state: &mut C,
     connection: &mut Ctx<'_, '_, 'd, ID, W, B, K, M>,
-    error: &impl Fault,
+    error: &app::Error<F>,
 ) -> bool
 where
     ID: Identity,
@@ -28,26 +28,7 @@ where
         return false;
     }
     let protocol = state.protocol();
-    protocol.ingress().is_blocked()
-        && (!protocol.output().is_empty()
+    protocol.is_blocked()
+        && (protocol.queued() != 0
             || matches!(connection.pending_output(), egress::Pending::Present))
-}
-
-pub(in crate::server) trait Fault: From<conn::Error> {
-    fn connection(&self) -> Option<&conn::Error>;
-}
-
-impl Fault for conn::Error {
-    fn connection(&self) -> Option<&conn::Error> {
-        Some(self)
-    }
-}
-
-impl<E> Fault for app::Error<E> {
-    fn connection(&self) -> Option<&conn::Error> {
-        match self {
-            Self::Connection(error) => Some(error),
-            Self::Application(_) => None,
-        }
-    }
 }

@@ -1,8 +1,10 @@
+use dope_core::executor::Build as _;
+use dope_test::reclaim::Events;
 pub mod common;
 
 use std::{num::NonZero, ops};
 
-use common::requests::{HEAD_LEN, WIRE, try_layout};
+use common::requests::{HEAD_LEN, Schema, WIRE};
 use dope_core::driver::{Binding, schedule::ready::task::owner::Capacity, settings};
 use dope_test::alloc::Tracker;
 use o3::buffer::storage;
@@ -25,46 +27,59 @@ fn rejects_foreign_span() {
 
 #[test]
 fn splits_without_alloc() {
-    dope_test::run(settings::Config::default(), |(), _, core| {
-        let binding = Binding::new(
-            core.driver_ref().timer(),
-            Capacity::new(NonZero::<u32>::MIN),
-        );
-        let ids = Seq::new(binding.sequence());
-        let id = ids
-            .try_next()
-            .expect("request id namespace must remain available");
-        let request = storage::Shared::try_copy(&WIRE[..HEAD_LEN]).expect("head storage");
-        let pointer = request.as_ref().as_ptr();
-        let layout = try_layout().expect("request layout");
-        let (parts, allocations) = Tracker::count(|| {
-            let head = Head::<_>::bind(request, layout).expect("retained head");
-            Parts::from_head(id, head)
-        });
-        assert_eq!(allocations, 0);
-        let head = parts
-            .try_frame_at(0..HEAD_LEN)
-            .expect("head projection must fit the retained frame");
-        assert_eq!(head.as_slice().as_ptr(), pointer);
-        assert!(matches!(
-            parts.try_frame_at(ops::Range { start: 2, end: 1 }),
-            Err(frame::Error::Order {
-                start: 2,
-                end: 1,
-                capacity: HEAD_LEN
-            })
-        ));
-        assert!(matches!(
-            parts.try_frame_at(0..HEAD_LEN + 1),
-            Err(frame::Error::Bounds { start: 0, end, capacity: HEAD_LEN })
-                if end == HEAD_LEN + 1
-        ));
-    });
+    let mut events = Events::default();
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut events,
+        |(), _, core| {
+            let binding = Binding::new(
+                core.driver_ref().timer(),
+                Capacity::new(NonZero::<u32>::MIN),
+            );
+            let ids = Seq::new(binding.sequence());
+            let id = ids
+                .try_next()
+                .expect("request id namespace must remain available");
+            let request = storage::Shared::try_copy(&WIRE[..HEAD_LEN]).expect("head storage");
+            let pointer = request.as_ref().as_ptr();
+            let layout = Schema::try_layout().expect("request layout");
+            let (parts, allocs) = Tracker::count(|| {
+                let head = Head::<_>::bind(request, layout).expect("retained head");
+                Parts::from_head(id, head)
+            });
+            assert_eq!(allocs, 0);
+            let head = parts
+                .try_frame_at(0..HEAD_LEN)
+                .expect("head projection must fit the retained frame");
+            assert_eq!(head.as_slice().as_ptr(), pointer);
+            assert!(matches!(
+                parts.try_frame_at(ops::Range { start: 2, end: 1 }),
+                Err(frame::Error::Order {
+                    start: 2,
+                    end: 1,
+                    capacity: HEAD_LEN
+                })
+            ));
+            assert!(matches!(
+                parts.try_frame_at(0..HEAD_LEN + 1),
+                Err(frame::Error::Bounds { start: 0, end, capacity: HEAD_LEN })
+                    if end == HEAD_LEN + 1
+            ));
+        },
+        |native| native.expect("native lifecycle"),
+    );
+    assert!(
+        events.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        events.0
+    );
 }
 
 #[test]
 fn keeps_bound_owner() {
-    let layout = try_layout().expect("request layout");
+    let layout = Schema::try_layout().expect("request layout");
     let bound = Bound::try_bind(WIRE, layout).expect("bound owner");
     let head = Head::<_>::try_bound(bound).expect("request head");
     assert_eq!(head.borrow().path(), b"/items");

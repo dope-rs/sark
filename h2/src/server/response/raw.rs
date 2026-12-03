@@ -1,20 +1,148 @@
-use o3::buffer::storage::Shared;
-use std::{mem::MaybeUninit, ptr::NonNull, slice};
+use std::{
+    convert::Infallible,
+    marker::PhantomData,
+    mem::{self, MaybeUninit},
+    ptr::{self, NonNull},
+    slice,
+};
 
 use o3::{
-    buffer::{hold, resident},
+    buffer::{
+        hold, resident, segments,
+        storage::{self, NonEmpty, Shared},
+        write,
+    },
     mem::slot,
 };
 use sark_core::{
-    body::{self, credit},
-    life::{self, owners},
+    body::{admit, credit, flow},
+    life::{self, exchange, owners, session},
+    manifold::{
+        schedule,
+        stream::Boundary,
+        task::response::{State, StreamSlot},
+    },
 };
 use sark_http::{
-    field::metadata::section::rules,
+    field::{self, Response, metadata::section::rules},
     owner::{self, cause},
+    payload::{
+        fixed, owned,
+        response::{
+            Body, Content, Destination,
+            dispatch::{self, chunk},
+            encoded, headers,
+            status::{self, Code},
+        },
+    },
+    request,
 };
 
-use crate::{conn::machine, frame::numbers, server, stream};
+use crate::{
+    conn::{self, event, machine, machine::streams, outputs::headers::Encoded},
+    frame::numbers,
+    server::{response::Head, task},
+    stream,
+};
+
+#[doc(hidden)]
+#[repr(u8)]
+pub enum Pending<'d> {
+    Empty = 0,
+    Inline(Inline) = INLINE_TAG,
+    Retained(segments::raw::Data<'d, (), Infallible>) = 2,
+}
+
+impl<'d> Pending<'d> {
+    pub(super) const fn empty() -> Self {
+        Self::Empty
+    }
+
+    pub(in crate::server) fn single(body: NonEmpty<Shared<resident::State<'d>>>) -> Self {
+        Self::Retained(segments::raw::Data::from(body))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Retained(body) => body.len().get(),
+            Self::Inline(body) => body.len(),
+            Self::Empty => 0,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn retention(&self) -> hold::Charge {
+        match self {
+            Self::Retained(body) => body.charge(),
+            Self::Inline(body) => hold::Charge::from_commit(body.len(), 0, 0),
+            Self::Empty => hold::Charge::default(),
+        }
+    }
+
+    /// # Safety
+    /// The caller exclusively owns this original Empty pending value.
+    pub unsafe fn spare(&mut self) -> &mut [MaybeUninit<u8>; Inline::CAPACITY] {
+        let value = ptr::from_mut(self).cast::<InlineLayout>();
+        unsafe { &mut *ptr::addr_of_mut!((*value).value.bytes) }
+    }
+
+    /// # Safety
+    /// The same Empty value contains the initialized prefix admitted by its Slice.
+    pub unsafe fn commit(&mut self, extent: usize) {
+        if extent != 0 {
+            let value = ptr::from_mut(self).cast::<InlineLayout>();
+            unsafe {
+                ptr::addr_of_mut!((*value).value.extent).write(extent as u8);
+                ptr::addr_of_mut!((*value).value.sent).write(0);
+                ptr::addr_of_mut!((*value).tag).write(INLINE_TAG);
+            }
+        }
+    }
+
+    pub fn release<O, C: Copy, F, E, M, const LOCAL: bool, const CLOSED: bool>(
+        input: credit::raw::Loan<slot::Occupied<'_, Self>, O>,
+        conn: &mut machine::Connection<
+            'd,
+            crate::ServerRole,
+            F,
+            Shared<resident::State<'d>>,
+            rules::RejectPush,
+            E,
+        >,
+        owner: C,
+        key: stream::Key,
+        mode: &mut M,
+        code: numbers::ErrorCode,
+    ) where
+        O: credit::Origin,
+        F: rules::Policy,
+        E: event::Evidence,
+        M: life::Mode<C, stream::Key>,
+    {
+        retire::<_, _, _, _, LOCAL, CLOSED>(conn, owner, key, mode, code);
+        let charge = if M::ENABLED {
+            input.retention()
+        } else {
+            hold::Charge::default()
+        };
+        drop(input);
+        if M::ENABLED {
+            owners::Projection::new(mode).apply(owner::Effect::new(
+                exchange::Id::new(owner, key),
+                charge,
+                owner::Change::StagingReleased(if CLOSED {
+                    cause::Staging::Closed
+                } else {
+                    cause::Staging::Reset
+                }),
+            ));
+        }
+    }
+}
 
 #[repr(C)]
 pub struct Inline {
@@ -26,7 +154,7 @@ pub struct Inline {
 
 impl Inline {
     pub(in crate::server::response) const CAPACITY: usize =
-        size_of::<Shared<resident::State<'static>>>() - size_of::<usize>() - 2 * size_of::<u8>();
+        size_of::<Shared<resident::State<'_>>>() - size_of::<usize>() - 2 * size_of::<u8>();
 
     pub(crate) fn as_slice(&self) -> &[u8] {
         // SAFETY: encoding initialized exactly the prefix through extent;
@@ -44,7 +172,6 @@ impl Inline {
     }
 
     pub(crate) fn advance(&mut self, written: usize) {
-        // The H2 outcome admits written within the exact offered suffix.
         self.sent = self.sent.wrapping_add(written as u8);
     }
 }
@@ -52,13 +179,11 @@ impl Inline {
 const _: () = {
     assert!(Inline::CAPACITY > 0);
     assert!(Inline::CAPACITY <= u8::MAX as usize);
-    assert!(
-        size_of::<Inline>() + size_of::<usize>() == size_of::<Shared<resident::State<'static>>>()
-    );
+    assert!(size_of::<Inline>() + size_of::<usize>() == size_of::<Shared<resident::State<'_>>>());
     assert!(align_of::<Inline>() == align_of::<usize>());
 };
 
-pub(super) const INLINE_TAG: u8 = 1;
+const INLINE_TAG: u8 = 1;
 
 #[repr(C)]
 struct InlineLayout {
@@ -67,137 +192,68 @@ struct InlineLayout {
 }
 
 const _: () = {
-    assert!(size_of::<super::Pending<'_>>() >= size_of::<InlineLayout>());
-    assert!(align_of::<super::Pending<'_>>() >= align_of::<InlineLayout>());
+    assert!(size_of::<Pending<'_>>() >= size_of::<InlineLayout>());
+    assert!(align_of::<Pending<'_>>() >= align_of::<InlineLayout>());
 };
-
-/// # Safety
-/// The caller exclusively owns this original Empty pending value.
-pub unsafe fn inline_bytes<'a>(
-    pending: &'a mut super::Pending<'_>,
-) -> &'a mut [MaybeUninit<u8>; Inline::CAPACITY] {
-    let value = std::ptr::from_mut(pending).cast::<InlineLayout>();
-    unsafe { &mut *std::ptr::addr_of_mut!((*value).value.bytes) }
-}
-
-/// # Safety
-/// The same Empty value contains the initialized prefix admitted by its Slice.
-pub unsafe fn commit_inline(pending: &mut super::Pending<'_>, extent: usize) {
-    if extent != 0 {
-        let value = std::ptr::from_mut(pending).cast::<InlineLayout>();
-        unsafe {
-            std::ptr::addr_of_mut!((*value).value.extent).write(extent as u8);
-            std::ptr::addr_of_mut!((*value).value.sent).write(0);
-            std::ptr::addr_of_mut!((*value).tag).write(INLINE_TAG);
-        }
-    }
-}
-
-pub fn head<'a, 'd>(
-    mut target: o3::mem::slot::raw::Vacant<'a, super::Head<'d>>,
-    state: sark_core::manifold::task::response::State,
-    count: super::Count,
-) -> o3::mem::slot::Occupied<'a, super::Head<'d>> {
-    let target_ptr = target.get_mut().as_mut_ptr();
-    // SAFETY: the caller's vacancy retains this exact final head field exclusively.
-    unsafe {
-        std::ptr::addr_of_mut!((*target_ptr).pending).write(super::Pending::empty());
-        std::ptr::addr_of_mut!((*target_ptr).state).write(state);
-        std::ptr::addr_of_mut!((*target_ptr).linked).write(o3::buffer::hold::Charge::default());
-        std::ptr::addr_of_mut!((*target_ptr).copied).write(false);
-        std::ptr::addr_of_mut!((*target_ptr).count).write(count);
-        target.assume_init()
-    }
-}
 
 #[repr(C)]
 #[doc(hidden)]
 pub struct HeadLayout<'d, T> {
     pub(in crate::server) tag: T,
-    pub head: super::Head<'d>,
+    pub head: Head<'d>,
 }
 
 #[repr(C)]
 #[doc(hidden)]
-pub struct BodyLayout<'d, T, S = sark_core::manifold::task::response::State> {
+pub struct BodyLayout<'d, T, S = State> {
     pub(in crate::server) tag: T,
-    pub pending: super::Pending<'d>,
+    pub pending: Pending<'d>,
     pub(in crate::server) state: S,
 }
 
-/// # Safety
-/// The generated value has the primitive representation T and its only field is Head.
-pub unsafe fn head_ptr<'d, T: Copy, I>(
-    value: std::ptr::NonNull<I>,
-) -> std::ptr::NonNull<super::Head<'d>> {
-    unsafe {
-        value
-            .byte_add(std::mem::offset_of!(HeadLayout<'d, T>, head))
-            .cast()
+impl<'d, T: Copy> HeadLayout<'d, T> {
+    /// # Safety
+    /// The original value contains this exact selected Head layout.
+    pub unsafe fn head<I>(value: NonNull<I>) -> NonNull<Head<'d>> {
+        unsafe { value.byte_add(mem::offset_of!(Self, head)).cast() }
     }
 }
 
-/// # Safety
-/// The exact Head prefix is initialized, its loan ended, and all other old payload fields were consumed.
-pub unsafe fn body_tag<T: Copy>(tag: *mut T, body: T) {
-    const {
-        assert!(
-            std::mem::offset_of!(HeadLayout<'_, T>, head)
-                + std::mem::offset_of!(super::Head<'_>, pending)
-                == std::mem::offset_of!(BodyLayout<'_, T>, pending)
-        );
-        assert!(
-            std::mem::offset_of!(HeadLayout<'_, T>, head)
-                + std::mem::offset_of!(super::Head<'_>, state)
-                == std::mem::offset_of!(BodyLayout<'_, T>, state)
-        );
-    }
-    unsafe { tag.write(body) };
-}
-
-pub(in crate::server) fn into_pending<'d>(
-    head: o3::mem::slot::Occupied<'_, super::Head<'d>>,
-) -> super::Pending<'d> {
-    let mut vacant = head.into_uninit();
-    // Only Pending owns destruction; the remaining Head fields are plain facts.
-    unsafe { std::ptr::addr_of!((*vacant.get_mut().as_mut_ptr()).pending).read() }
-}
-
-/// # Safety
-/// target is this same generated Incoming's newly admitted, uninitialized place;
-/// body_tag selects its original Body layout with this exact primitive tag type.
-pub(in crate::server) unsafe fn chunk<'d, I, T: Copy, K: Copy, M>(
-    target: std::ptr::NonNull<I>,
-    body_tag: T,
-    source: sark_http::payload::response::dispatch::chunk::Chunk<'d>,
-) -> o3::buffer::hold::Charge
-where
-    M: sark_core::life::Mode<K, crate::stream::Key>,
-{
-    let body = target.cast::<BodyLayout<'d, T>>().as_ptr();
-    unsafe {
-        std::ptr::addr_of_mut!((*body).pending).write(super::Pending::single(source.into_owner()));
-        std::ptr::addr_of_mut!((*body).state)
-            .write(sark_core::manifold::task::response::State::Streaming);
-        std::ptr::addr_of_mut!((*body).tag).write(body_tag);
-    }
-    if M::ENABLED {
-        unsafe { (*body).pending.retention() }
-    } else {
-        o3::buffer::hold::Charge::default()
+impl<'d, T: Copy> BodyLayout<'d, T> {
+    /// # Safety
+    /// The original vacant input admits this complete Body layout and tag.
+    pub(in crate::server) unsafe fn chunk<I, K: Copy, M>(
+        target: NonNull<I>,
+        tag: T,
+        source: chunk::Chunk<'d>,
+    ) -> hold::Charge
+    where
+        M: life::Mode<K, stream::Key>,
+    {
+        let body = target.cast::<Self>().as_ptr();
+        unsafe {
+            ptr::addr_of_mut!((*body).pending).write(Pending::single(source.into_owner()));
+            ptr::addr_of_mut!((*body).state).write(State::Streaming);
+            ptr::addr_of_mut!((*body).tag).write(tag);
+        }
+        if M::ENABLED {
+            unsafe { (*body).pending.retention() }
+        } else {
+            hold::Charge::default()
+        }
     }
 }
 
 #[repr(C)]
 pub struct Status<Tag> {
     pub tag: Tag,
-    pub code: sark_http::payload::response::status::Code,
+    pub code: Code,
 }
 
 #[repr(C)]
 pub struct Duplex<'d, Tag, H, B> {
     pub tag: Tag,
-    pub response: MaybeUninit<super::Head<'d>>,
+    pub response: MaybeUninit<Head<'d>>,
     pub head: H,
     pub content_length: Option<usize>,
     pub body: B,
@@ -210,7 +266,7 @@ pub struct DuplexState<Tag, I> {
 }
 
 pub(in crate::server) fn retire<'d, C: Copy, F, E, M, const LOCAL: bool, const CLOSED: bool>(
-    connection: &mut machine::Connection<
+    conn: &mut machine::Connection<
         'd,
         crate::ServerRole,
         F,
@@ -218,223 +274,19 @@ pub(in crate::server) fn retire<'d, C: Copy, F, E, M, const LOCAL: bool, const C
         rules::RejectPush,
         E,
     >,
-    connection_id: C,
+    owner: C,
     key: stream::Key,
     mode: &mut M,
     code: numbers::ErrorCode,
 ) where
     F: rules::Policy,
-    E: crate::conn::event::Evidence,
+    E: event::Evidence,
     M: life::Mode<C, stream::Key>,
 {
     if LOCAL && !CLOSED {
-        if let Some(write) = connection.streams().retire(key, code) {
-            crate::server::task::release_retired(mode, connection_id, write, cause::Staging::Reset);
+        if let Some(write) = conn.streams().retire(key, code) {
+            write.release(mode, owner, cause::Staging::Reset);
         }
-    }
-}
-
-pub fn credited<'d, I: body::Release, O, C: Copy, F, E, M, const LOCAL: bool, const CLOSED: bool>(
-    input: credit::raw::Loan<slot::Occupied<'_, I>, O>,
-    ledger: &mut credit::raw::Ledger<'_, O>,
-    connection: &mut machine::Connection<
-        'd,
-        crate::ServerRole,
-        F,
-        Shared<resident::State<'d>>,
-        rules::RejectPush,
-        E,
-    >,
-    connection_id: C,
-    key: stream::Key,
-    mode: &mut M,
-    code: numbers::ErrorCode,
-) -> Result<(), server::payload::Error>
-where
-    O: credit::Origin,
-    F: rules::Policy,
-    E: crate::conn::event::Evidence,
-    M: life::Mode<C, stream::Key>,
-{
-    let release = I::release(input);
-    released::<_, _, _, _, _, LOCAL, CLOSED>(
-        release,
-        ledger,
-        connection,
-        connection_id,
-        key,
-        mode,
-        code,
-    )
-}
-
-pub fn ready<'d, I, O, C: Copy, F, E, M, const LOCAL: bool, const CLOSED: bool>(
-    input: credit::raw::Loan<slot::Occupied<'_, I>, O>,
-    connection: &mut machine::Connection<
-        'd,
-        crate::ServerRole,
-        F,
-        Shared<resident::State<'d>>,
-        rules::RejectPush,
-        E,
-    >,
-    connection_id: C,
-    key: stream::Key,
-    mode: &mut M,
-    code: numbers::ErrorCode,
-) where
-    O: credit::Origin,
-    F: rules::Policy,
-    E: crate::conn::event::Evidence,
-    M: life::Mode<C, stream::Key>,
-{
-    drop(input);
-    retire::<_, _, _, _, LOCAL, CLOSED>(connection, connection_id, key, mode, code);
-}
-
-pub fn pending<'d, O, C: Copy, F, E, M, const LOCAL: bool, const CLOSED: bool>(
-    input: credit::raw::Loan<slot::Occupied<'_, server::response::Pending<'d>>, O>,
-    connection: &mut machine::Connection<
-        'd,
-        crate::ServerRole,
-        F,
-        Shared<resident::State<'d>>,
-        rules::RejectPush,
-        E,
-    >,
-    connection_id: C,
-    key: stream::Key,
-    mode: &mut M,
-    code: numbers::ErrorCode,
-) where
-    O: credit::Origin,
-    F: rules::Policy,
-    E: crate::conn::event::Evidence,
-    M: life::Mode<C, stream::Key>,
-{
-    retire::<_, _, _, _, LOCAL, CLOSED>(connection, connection_id, key, mode, code);
-    let charge = if M::ENABLED {
-        input.get().retention()
-    } else {
-        hold::Charge::default()
-    };
-    drop(input);
-    if M::ENABLED {
-        owners::Projection::new(mode).apply(owner::Effect::new(
-            life::exchange::Id::new(connection_id, key),
-            charge,
-            owner::Change::StagingReleased(if CLOSED {
-                cause::Staging::Closed
-            } else {
-                cause::Staging::Reset
-            }),
-        ));
-    }
-}
-
-/// # Safety
-/// This Status, End, or Task variant has no field requiring destruction.
-pub unsafe fn empty<'d, I, O, C: Copy, F, E, M, const LOCAL: bool, const CLOSED: bool>(
-    input: credit::raw::Loan<slot::Occupied<'_, I>, O>,
-    connection: &mut machine::Connection<
-        'd,
-        crate::ServerRole,
-        F,
-        Shared<resident::State<'d>>,
-        rules::RejectPush,
-        E,
-    >,
-    connection_id: C,
-    key: stream::Key,
-    mode: &mut M,
-    code: numbers::ErrorCode,
-) where
-    O: credit::Origin,
-    F: rules::Policy,
-    E: crate::conn::event::Evidence,
-    M: life::Mode<C, stream::Key>,
-{
-    retire::<_, _, _, _, LOCAL, CLOSED>(connection, connection_id, key, mode, code);
-    drop(input.into_uninit());
-}
-
-/// # Safety
-/// HEAD and DUPLEX describe this selected output on the same connection/key.
-/// A duplex output owns that key's outstanding duplex reservation.
-pub unsafe fn output<
-    'd,
-    I,
-    O,
-    C: Copy,
-    F,
-    E,
-    M,
-    const HEAD: bool,
-    const DUPLEX: bool,
-    const LOCAL: bool,
-    const CLOSED: bool,
->(
-    input: credit::raw::Loan<slot::Occupied<'_, I>, O>,
-    connection: &mut machine::Connection<
-        'd,
-        crate::ServerRole,
-        F,
-        Shared<resident::State<'d>>,
-        rules::RejectPush,
-        E,
-    >,
-    connection_id: C,
-    key: stream::Key,
-    mode: &mut M,
-    code: numbers::ErrorCode,
-) where
-    O: credit::Origin,
-    F: rules::Policy,
-    E: crate::conn::event::Evidence,
-    M: life::Mode<C, stream::Key>,
-{
-    retire::<_, _, _, _, LOCAL, CLOSED>(connection, connection_id, key, mode, code);
-    if HEAD {
-        connection.streams().headers().discard(key);
-    }
-    drop(input);
-    if DUPLEX {
-        unsafe { connection.release_duplex(key) };
-    }
-}
-
-fn released<'d, O, C: Copy, F, E, M, const LOCAL: bool, const CLOSED: bool>(
-    release: credit::Release<O>,
-    ledger: &mut credit::raw::Ledger<'_, O>,
-    connection: &mut machine::Connection<
-        'd,
-        crate::ServerRole,
-        F,
-        Shared<resident::State<'d>>,
-        rules::RejectPush,
-        E,
-    >,
-    connection_id: C,
-    key: stream::Key,
-    mode: &mut M,
-    code: numbers::ErrorCode,
-) -> Result<(), server::payload::Error>
-where
-    O: credit::Origin,
-    F: rules::Policy,
-    E: crate::conn::event::Evidence,
-    M: life::Mode<C, stream::Key>,
-{
-    let result = {
-        let mut evidence = mode.body(life::exchange::Id::new(connection_id, key));
-        release.try_abandon(ledger, &mut evidence)
-    };
-    match result {
-        Ok(()) => {
-            retire::<_, _, _, _, LOCAL, CLOSED>(connection, connection_id, key, mode, code);
-            Ok(())
-        }
-        Err(error) => Err(server::payload::Error::Body(body::Error::Credit(error))),
     }
 }
 
@@ -450,20 +302,20 @@ pub(in crate::server) unsafe fn entry<
     const LOCAL: bool,
     const CLOSED: bool,
 >(
-    entry: sark_core::manifold::schedule::Entry<'_, stream::Key, I, N>,
+    entry: schedule::Entry<'_, stream::Key, I, N>,
     credit: &mut credit::raw::Account,
-    connection: &mut machine::Connection<'d, crate::ServerRole, F, Shared<resident::State<'d>>>,
-    connection_id: C,
+    conn: &mut machine::Connection<'d, crate::ServerRole, F, Shared<resident::State<'d>>>,
+    owner: C,
     key: stream::Key,
     mode: &mut M,
     code: numbers::ErrorCode,
 ) where
-    I: crate::server::task::Inputs<'d>,
+    I: task::raw::Inputs<'d>,
     F: rules::Policy,
     M: life::Mode<C, stream::Key>,
 {
     credit.scope(|mut ledger| {
-        let mut entry = core::mem::ManuallyDrop::new(entry);
+        let mut entry = mem::ManuallyDrop::new(entry);
         let mut input = unsafe { ledger.bind_mut(&mut *entry).into_slot() };
         let payload = NonNull::from(unsafe { input.as_mut_ptr().as_mut() }.get_mut());
         let metadata = input.as_mut_ptr();
@@ -472,8 +324,8 @@ pub(in crate::server) unsafe fn entry<
         if let Err(error) = I::reset::<_, _, _, _, _, LOCAL, CLOSED>(
             input,
             &mut ledger,
-            connection,
-            connection_id,
+            conn,
+            owner,
             key,
             mode,
             code,
@@ -481,54 +333,13 @@ pub(in crate::server) unsafe fn entry<
             if CLOSED {
                 M::diagnostic(mode, &error);
             } else if LOCAL {
-                retire::<_, _, _, _, true, false>(
-                    connection,
-                    connection_id,
-                    key,
-                    mode,
-                    error.code(),
-                );
+                retire::<_, _, _, _, true, false>(conn, owner, key, mode, error.code());
             } else {
-                connection.streams().cancel(key, error.code());
+                conn.streams().cancel(key, error.code());
             }
         }
         drop(vacant);
     });
-}
-
-impl<'d> sark_core::duplex::input::Buf<'d> for crate::conn::event::Buf<'d> {
-    type Input = crate::conn::event::DataPayload<'d>;
-    type Error = crate::server::payload::Error;
-    type Receipt = ();
-
-    fn state(&self) -> sark_core::duplex::input::Buffer {
-        if self.is_empty() {
-            sark_core::duplex::input::Buffer::Empty
-        } else {
-            sark_core::duplex::input::Buffer::Queued
-        }
-    }
-
-    fn push(
-        &mut self,
-        input: Self::Input,
-    ) -> Result<(), o3::mem::Rejected<Self::Input, Self::Error>> {
-        // The private H2 Input issuer and its selected event retain this exact native Header.
-        unsafe { input.try_append(self) }.map_err(|rejected| {
-            let (input, error) = rejected.into_parts();
-            o3::mem::Rejected::new(input, crate::server::payload::Error::Segments(error))
-        })
-    }
-
-    fn take(&mut self) -> sark_core::duplex::input::Take<'d, Self::Receipt> {
-        match crate::conn::event::Buf::take(self) {
-            None => sark_core::duplex::input::Take::Empty,
-            Some(input) => sark_core::duplex::input::Take::Item {
-                input: input.into_inline(),
-                receipt: (),
-            },
-        }
-    }
 }
 
 pub trait Guarded: Sized {
@@ -536,7 +347,7 @@ pub trait Guarded: Sized {
         input: credit::raw::Loan<slot::Occupied<'_, Self>, O>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         mode: &mut M,
-        call: life::exchange::Id<C, stream::Key>,
+        call: exchange::Id<C, stream::Key>,
     ) -> Result<(), credit::Error>;
 }
 
@@ -545,37 +356,533 @@ impl Guarded for () {
         input: credit::raw::Loan<slot::Occupied<'_, Self>, O>,
         _: &mut credit::raw::Ledger<'_, O>,
         _: &mut M,
-        _: life::exchange::Id<C, stream::Key>,
+        _: exchange::Id<C, stream::Key>,
     ) -> Result<(), credit::Error> {
         drop(input);
         Ok(())
     }
 }
 
-impl Guarded for crate::conn::event::Buf<'_> {
+impl Guarded for event::Buf<'_> {
     fn release<O: credit::Origin, C: Copy, M: life::Mode<C, stream::Key>>(
         input: credit::raw::Loan<slot::Occupied<'_, Self>, O>,
         _: &mut credit::raw::Ledger<'_, O>,
         _: &mut M,
-        _: life::exchange::Id<C, stream::Key>,
+        _: exchange::Id<C, stream::Key>,
     ) -> Result<(), credit::Error> {
         drop(input);
         Ok(())
     }
 }
 
-impl<'d, C, P> Guarded
-    for body::Body<'d, C, core::convert::Infallible, core::convert::Infallible, P>
+impl<'d, C, P> Guarded for flow::raw::Receiver<'d, C, Infallible, Infallible, P>
 where
-    C: body::Codec<'d>,
-    P: body::admit::Phase,
+    C: flow::raw::Codec<'d>,
+    P: admit::Phase,
 {
     fn release<O: credit::Origin, K: Copy, M: life::Mode<K, stream::Key>>(
         input: credit::raw::Loan<slot::Occupied<'_, Self>, O>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         mode: &mut M,
-        call: life::exchange::Id<K, stream::Key>,
+        call: exchange::Id<K, stream::Key>,
     ) -> Result<(), credit::Error> {
-        body::Release::release(input).try_abandon(ledger, &mut mode.body(call))
+        input.release().try_abandon(ledger, &mut mode.body(call))
+    }
+}
+
+#[doc(hidden)]
+pub struct Encoder<'head, 'd, W, M, A, C, const READY: bool = false> {
+    native: W,
+    target: &'head mut Head<'d>,
+    id: Option<request::Id<'d>>,
+    storage: A,
+    mode: PhantomData<(M, C)>,
+}
+
+impl<'head, 'd, W, M, A, C, const READY: bool> Encoder<'head, 'd, W, M, A, C, READY> {
+    /// # Safety
+    /// The original native head has initialized Empty pending storage.
+    /// READY preserves the same connection's prior idle-header admission.
+    pub unsafe fn new(
+        native: W,
+        target: &'head mut Head<'d>,
+        id: Option<request::Id<'d>>,
+        storage: A,
+    ) -> Self {
+        Self {
+            native,
+            target,
+            id,
+            storage,
+            mode: PhantomData,
+        }
+    }
+}
+
+impl<'connection, 'head, 'd, F, B, E, M, A, C, const READY: bool>
+    Encoder<
+        'head,
+        'd,
+        (
+            &'connection mut machine::Connection<'d, crate::ServerRole, F, B, rules::RejectPush, E>,
+            stream::Key,
+        ),
+        M,
+        A,
+        C,
+        READY,
+    >
+where
+    F: rules::Policy,
+    B: session::Storage + Into<storage::Shared<resident::State<'d>>>,
+    E: event::Evidence,
+    C: Copy,
+    M: life::Mode<C, stream::Key>,
+{
+    fn writer(
+        native: (
+            &'connection mut machine::Connection<'d, crate::ServerRole, F, B, rules::RejectPush, E>,
+            stream::Key,
+        ),
+        status: Code,
+    ) -> Result<
+        streams::Writer<'connection, 'd, crate::ServerRole, F, B, rules::RejectPush, E>,
+        conn::Error,
+    > {
+        if status.is_info() {
+            return Err(conn::Error::Informational(status));
+        }
+        if READY {
+            streams::Writer::new(native.0, native.1)
+        } else {
+            native.try_into()
+        }
+    }
+
+    fn prepare<S, H, V>(
+        native: streams::Writer<'connection, 'd, crate::ServerRole, F, B, rules::RejectPush, E>,
+        target: &mut Head<'d>,
+        id: Option<request::Id<'d>>,
+        storage: A,
+        fields: H,
+        value: V,
+        end: Boundary,
+        source: Option<S>,
+    ) -> Result<
+        (
+            streams::Writer<
+                'connection,
+                'd,
+                crate::ServerRole,
+                F,
+                B,
+                rules::RejectPush,
+                E,
+                NonNull<Encoded>,
+            >,
+            A::Owner,
+        ),
+        (
+            streams::Writer<'connection, 'd, crate::ServerRole, F, B, rules::RejectPush, E>,
+            conn::Error,
+        ),
+    >
+    where
+        H: field::Source,
+        V: Body<'d, Infallible>,
+        A: StreamSlot<S>,
+    {
+        let boundary = if value.is_empty() {
+            end
+        } else {
+            Boundary::More
+        };
+        let native = native.prepare(fields, boundary)?;
+        if source.is_some() {
+            target.state = State::Streaming;
+        }
+        let value = match <V as Body<'d, Infallible>>::try_prepare(value) {
+            Ok(value) => value,
+            Err(error) => return Err((native.discard(), conn::Error::Response(error))),
+        };
+        if let Err(error) = <V as Body<'d, Infallible>>::store::<false, S, Self>(value, target, id)
+        {
+            return Err((native.discard(), error));
+        }
+        Ok((native, storage.insert(source)))
+    }
+}
+
+impl<'connection, 'head, 'response, 'd: 'response, F, B, E, M, A, C, S, Kind, const READY: bool>
+    dispatch::Transaction<'response, 'd, S, Infallible, Kind>
+    for Encoder<
+        'head,
+        'd,
+        (
+            &'connection mut machine::Connection<'d, crate::ServerRole, F, B, rules::RejectPush, E>,
+            stream::Key,
+        ),
+        M,
+        A,
+        C,
+        READY,
+    >
+where
+    F: rules::Policy,
+    B: session::Storage + Into<storage::Shared<resident::State<'d>>>,
+    E: event::Evidence,
+    C: Copy,
+    M: life::Mode<C, stream::Key>,
+    A: StreamSlot<S>,
+{
+    type Done = Result<
+        Result<
+            (
+                streams::Writer<
+                    'connection,
+                    'd,
+                    crate::ServerRole,
+                    F,
+                    B,
+                    rules::RejectPush,
+                    E,
+                    NonNull<Encoded>,
+                >,
+                A::Owner,
+            ),
+            (
+                streams::Writer<'connection, 'd, crate::ServerRole, F, B, rules::RejectPush, E>,
+                conn::Error,
+            ),
+        >,
+        conn::Error,
+    >;
+
+    fn fixed<
+        Status: status::Source,
+        H: field::Source<headers::Application>,
+        V: Body<'d, Infallible>,
+    >(
+        self,
+        status: Status::Value,
+        fields: H,
+        body: V,
+    ) -> Self::Done {
+        let status = Status::code(status);
+        let Self {
+            native,
+            target,
+            id,
+            storage,
+            ..
+        } = self;
+        let mut native = Self::writer(native, status)?;
+        match native
+            .method()
+            .map(|method| Content::new(method, status.as_u16()))
+        {
+            Ok(Content::Forbidden | Content::Suppressed | Content::Empty) => Ok(Self::prepare(
+                native,
+                target,
+                id,
+                storage,
+                Response::new(status, fields),
+                fixed::Body::new(&[]),
+                Boundary::End,
+                None::<S>,
+            )),
+            Ok(Content::Allowed | Content::Tunnel) => Ok(Self::prepare(
+                native,
+                target,
+                id,
+                storage,
+                Response::new(status, fields),
+                body,
+                Boundary::End,
+                None::<S>,
+            )),
+            Err(error) => Ok(Err((native, error))),
+        }
+    }
+
+    fn sized_static<
+        'body: 'd,
+        Status: status::Source,
+        H: field::Source<headers::Application>,
+        const N: usize,
+    >(
+        self,
+        status: Status::Value,
+        fields: H,
+        body: &'body [u8; N],
+    ) -> Self::Done {
+        let status = Status::code(status);
+        let Self {
+            native,
+            target,
+            id,
+            storage,
+            ..
+        } = self;
+        let mut native = Self::writer(native, status)?;
+        let length = field::Entry::content_length::<N>();
+        let (length, bytes): (_, &[u8]) = match native
+            .method()
+            .map(|method| Content::new(method, status.as_u16()))
+        {
+            Ok(Content::Allowed) => (Some(length), body),
+            Ok(Content::Suppressed) => ((status != Code::RESET_CONTENT).then_some(length), &[]),
+            Ok(Content::Forbidden | Content::Empty) => (None, &[]),
+            Ok(Content::Tunnel) => (None, body),
+            Err(error) => return Ok(Err((native, error))),
+        };
+        Ok(Self::prepare(
+            native,
+            target,
+            id,
+            storage,
+            (Response::new(status, fields), length),
+            fixed::Body::new(bytes),
+            Boundary::End,
+            None::<S>,
+        ))
+    }
+
+    fn encoded<const EXACT: bool, Status: status::Source>(
+        self,
+        status: Status::Value,
+        fields: impl field::Source<headers::Application>,
+        body: impl encoded::Source<EXACT>,
+    ) -> Self::Done {
+        let status = Status::code(status);
+        let Self {
+            native,
+            target,
+            id,
+            storage,
+            ..
+        } = self;
+        let mut native = Self::writer(native, status)?;
+        match native
+            .method()
+            .map(|method| Content::new(method, status.as_u16()))
+        {
+            Ok(Content::Forbidden | Content::Suppressed | Content::Empty) => {
+                return Ok(Self::prepare(
+                    native,
+                    target,
+                    id,
+                    storage,
+                    Response::new(status, fields),
+                    fixed::Body::new(&[]),
+                    Boundary::End,
+                    None::<S>,
+                ));
+            }
+            Ok(Content::Allowed | Content::Tunnel) => {}
+            Err(error) => return Ok(Err((native, error))),
+        }
+        let limit = match body.try_limit() {
+            Ok(limit) => limit,
+            Err(error) => {
+                drop(body);
+                return Ok(Err((native, conn::Error::Size(error.into()))));
+            }
+        };
+        'inline: {
+            let bytes = unsafe { target.pending.spare() };
+            let dest = match write::raw::Slice::uninit(bytes).try_limit(limit, 0) {
+                Ok(dest) => dest,
+                Err(_) => break 'inline,
+            };
+            let extent = match encoded::write::<EXACT, _, _>(body, dest) {
+                Ok(extent) => extent,
+                Err(error) => return Ok(Err((native, conn::Error::Build(error)))),
+            };
+            let boundary = if extent == 0 {
+                Boundary::End
+            } else {
+                Boundary::More
+            };
+            let native = match native.prepare(Response::new(status, fields), boundary) {
+                Ok(native) => native,
+                Err(error) => return Ok(Err(error)),
+            };
+            unsafe { target.pending.commit(extent) };
+            return Ok(Ok((native, storage.insert(None))));
+        }
+        let body = if EXACT {
+            match encoded::build::<_, storage::Exact>(body, limit) {
+                Ok(body) => body.into_shared(),
+                Err(error) => return Ok(Err((native, conn::Error::Build(error)))),
+            }
+        } else {
+            match encoded::build::<_, storage::Owned>(body, limit) {
+                Ok(body) => body.freeze(),
+                Err(error) => return Ok(Err((native, conn::Error::Build(error)))),
+            }
+        };
+        match storage::NonEmpty::try_new(body) {
+            Ok(body) => {
+                let native = match native.prepare(Response::new(status, fields), Boundary::More) {
+                    Ok(native) => native,
+                    Err(error) => return Ok(Err(error)),
+                };
+                target.pending = Pending::single(body.into());
+                Ok(Ok((native, storage.insert(None))))
+            }
+            Err(body) => {
+                let native = match native.prepare(Response::new(status, fields), Boundary::End) {
+                    Ok(native) => native,
+                    Err(error) => return Ok(Err(error)),
+                };
+                drop(body);
+                Ok(Ok((native, storage.insert(None))))
+            }
+        }
+    }
+
+    fn stream<Status: status::Source>(
+        self,
+        status: Status::Value,
+        fields: impl field::Source<headers::Application>,
+        source: Option<S>,
+    ) -> Self::Done
+    where
+        S: dispatch::Source<Kind>,
+    {
+        let status = Status::code(status);
+        let Self {
+            native,
+            target,
+            id,
+            storage,
+            ..
+        } = self;
+        let mut native = Self::writer(native, status)?;
+        let content = match native
+            .method()
+            .map(|method| Content::new(method, status.as_u16()))
+        {
+            Ok(Content::Forbidden | Content::Suppressed | Content::Empty) => {
+                return Ok(Self::prepare(
+                    native,
+                    target,
+                    id,
+                    storage,
+                    Response::new(status, fields),
+                    fixed::Body::new(&[]),
+                    Boundary::End,
+                    None::<S>,
+                ));
+            }
+            Ok(content @ (Content::Allowed | Content::Tunnel)) => content,
+            Err(error) => return Ok(Err((native, error))),
+        };
+        let Some(source) = source else {
+            return Ok(Self::prepare(
+                native,
+                target,
+                id,
+                storage,
+                Response::new(status, fields),
+                fixed::Body::new(&[]),
+                Boundary::End,
+                None::<S>,
+            ));
+        };
+        if <S as dispatch::Source<Kind>>::KNOWN && matches!(content, Content::Allowed) {
+            let mut digits = [MaybeUninit::uninit(); 20];
+            let length = field::Entry::content_length_in(
+                <S as dispatch::Source<Kind>>::length(&source),
+                &mut digits,
+            );
+            return Ok(Self::prepare(
+                native,
+                target,
+                id,
+                storage,
+                (Response::new(status, fields), [length]),
+                fixed::Body::new(&[]),
+                Boundary::More,
+                Some(source),
+            ));
+        }
+        Ok(Self::prepare(
+            native,
+            target,
+            id,
+            storage,
+            Response::new(status, fields),
+            fixed::Body::new(&[]),
+            Boundary::More,
+            Some(source),
+        ))
+    }
+}
+
+impl<'place, 'head, 'd: 'place, W, M, A, C: Copy, S, const READY: bool>
+    Destination<'place, 'd, S, Infallible> for Encoder<'head, 'd, W, M, A, C, READY>
+where
+    M: life::Mode<C, stream::Key>,
+{
+    type Place = &'place mut Head<'d>;
+    type Stored = Result<(), conn::Error>;
+
+    fn empty(_: Self::Place) -> Self::Stored {
+        Ok(())
+    }
+
+    fn owned(head: Self::Place, body: storage::NonEmpty<Vec<u8>>) -> Self::Stored {
+        let body = storage::NonEmpty::<storage::Shared>::try_from(body)
+            .map_err(storage::AllocError::Exhausted)
+            .map_err(owned::Error::Storage)
+            .map_err(conn::Error::Response)?;
+        head.pending = Pending::single(body.into());
+        Ok(())
+    }
+
+    fn allocated(head: Self::Place, body: storage::NonEmpty<storage::Owned>) -> Self::Stored {
+        if M::ENABLED {
+            head.linked = hold::Charge::default();
+        }
+        head.pending = Pending::single(storage::NonEmpty::<storage::Shared>::from(body).into());
+        Ok(())
+    }
+
+    fn shared<const COPIED: bool>(
+        head: Self::Place,
+        body: storage::NonEmpty<storage::Shared>,
+    ) -> Self::Stored {
+        if COPIED {
+            head.copied = true;
+        } else if M::ENABLED {
+            head.linked = hold::Charge::default();
+        }
+        head.pending = Pending::single(body.into());
+        Ok(())
+    }
+
+    fn retained<const INPUT: bool>(
+        head: Self::Place,
+        body: segments::raw::Data<'d, (), Infallible>,
+    ) -> Self::Stored {
+        if M::ENABLED {
+            head.linked = if INPUT {
+                body.charge()
+            } else {
+                hold::Charge::default()
+            };
+        }
+        head.pending = Pending::Retained(body);
+        Ok(())
+    }
+
+    fn fixed<const DEFERRED: bool>(
+        head: Self::Place,
+        body: storage::NonEmpty<&'d [u8]>,
+    ) -> Self::Stored {
+        head.pending = Pending::single(body.into());
+        Ok(())
     }
 }

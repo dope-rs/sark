@@ -2,14 +2,13 @@ use crate::{
     app::serve::{
         duplex::Connect,
         flat,
-        handle::{self, decode, dispatch, head, tasks},
+        handle::{self, decode, dispatch, head, task::body::Body, tasks},
     },
     macros::tokens::local,
     runtime::paths::Paths,
 };
 
 pub(super) mod body;
-pub(super) use body::Body;
 pub(super) mod h2;
 mod route;
 
@@ -20,8 +19,8 @@ pub(super) fn build(
     parser: &head::Head,
     tasks: &tasks::Tasks,
     body: &Body,
-    h2_queued: &flat::Flat,
-    h3_queued: &flat::Flat,
+    h2_queue: &flat::Flat,
+    h3_queue: &flat::Flat,
 ) -> syn::Result<proc_macro2::TokenStream> {
     let [f_core, f_tasks] = ["core", "tasks"].map(local);
     let symbols = &ctx.plan.spec.state_generics;
@@ -45,26 +44,26 @@ pub(super) fn build(
     let bdef = &body.definition;
     let duplex = &ctx.plan.duplex;
     let raw = duplex.ty(paths, true);
-    let constructor_bounds = spec.request_bounds(
+    let ctor_b = spec.requests(
         paths,
         spec.route_specs
             .iter()
             .filter(|entry| !matches!(entry.mode, crate::app::spec::Mode::Sync)),
     );
-    let constructor_futures = &ctx.exec.slab_bounds;
-    let constructors = duplex.constructors(
+    let ctor_f = &ctx.exec.slab_bounds;
+    let ctors = duplex.constructors(
         paths,
         def,
         &quote!(#name #args),
-        &quote!(#constructor_bounds #(#constructor_futures)*),
+        &quote!(#ctor_b #(#ctor_f)*),
         true,
     );
-    let application_bounds = quote! {
-        #constructor_bounds
-        #(#constructor_futures)*
+    let app_b = quote! {
+        #ctor_b
+        #(#ctor_f)*
         #raw: #ns_core::duplex::Session<'d>,
     };
-    let metadata_bounds = spec.decode_bounds(paths);
+    let meta_b = spec.decode(paths);
     let ext = match duplex.connect() {
         Connect::Enabled => quote!(#ns_http::field::metadata::block::Connect::Enabled),
         Connect::Disabled => quote!(#ns_http::field::metadata::block::Connect::Disabled),
@@ -97,7 +96,7 @@ pub(super) fn build(
     } else {
         quote!(match *#n_error {})
     };
-    let plan_definition = &parser.plan;
+    let plan_def = &parser.plan;
     let plan = &parser.names.head_plan;
     let egress = decode::egress(
         paths,
@@ -179,28 +178,30 @@ pub(super) fn build(
                 #work
             }
 
+    };
+    let wake = quote! {
             fn wake(
                 self: ::core::pin::Pin<&mut Self>,
                 #sarg: #ns_fiber::dope::core::driver::schedule::ready::task::owner::Scope<
                     Self::Target,
                 >,
-            ) -> bool {
+            ) -> #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake {
                 #probe
             }
 
     };
     let native = native(
-        paths, ctx, disp, parser, tasks, body, &controls, h2_queued, h3_queued,
+        paths, ctx, disp, parser, tasks, body, &controls, &wake, h2_queue, h3_queue,
     )?;
     Ok(quote! {
         #bdef
-        #plan_definition
+        #plan_def
 
-        #constructors
+        #ctors
 
         impl #def #ns_core::duplex::Application<'d> for #name #args
         where
-            #application_bounds
+            #app_b
         {
             type Duplex = #raw;
             const CONNECT: #ns_http::field::metadata::block::Connect = #ext;
@@ -210,8 +211,8 @@ pub(super) fn build(
         impl #pdef #ns_core::manifold::task::app::Spec<'d>
             for #name #mux
         where
-            #application_bounds
-            #metadata_bounds
+            #app_b
+            #meta_b
         {
             type Plan = #plan;
             type Egress = #egress;
@@ -232,8 +233,9 @@ fn native(
     tasks: &tasks::Tasks,
     body: &Body,
     controls: &proc_macro2::TokenStream,
-    h2_queued: &flat::Flat,
-    h3_queued: &flat::Flat,
+    wake: &proc_macro2::TokenStream,
+    h2_queue: &flat::Flat,
+    h3_queue: &flat::Flat,
 ) -> syn::Result<proc_macro2::TokenStream> {
     use quote::quote;
     let names = &context.plan.spec.state_generics;
@@ -241,37 +243,58 @@ fn native(
     let fiber = &paths.fiber;
     let http = &paths.http;
     let name = &context.name;
-    let core_name = &context.core_ident;
+    let core_id = &context.core_ident;
     let shape = &dispatch.shape;
     let bounds = &shape.base_bounds;
     let env = names.lifetime("env");
     let brand = names.lifetime("brand");
-    let full_task = &context.exec.fiber;
+    let full = &context.exec.fiber;
     let [id, wire, mode, report, fields] = names.idents(["__ID", "__W", "__M", "__P", "__F"]);
     let turn = names.lifetime("__turn");
-    let [native, work, driver, conns, life, build, parent] = names.locals([
-        "__native", "__work", "__driver", "__conns", "__life", "__build", "__parent",
+    let [
+        native,
+        work,
+        driver,
+        conns,
+        life,
+        build,
+        parent,
+        requests,
+        registry,
+        index,
+        limits,
+    ] = names.locals([
+        "__native",
+        "__work",
+        "__driver",
+        "__conns",
+        "__life",
+        "__build",
+        "__parent",
+        "__requests",
+        "__registry",
+        "__index",
+        "__limits",
     ]);
     let mutable = context.exec.queued().next().is_some().then(|| quote!(mut));
     let h2 = paths
         .h2()
         .map(|h2| -> syn::Result<proc_macro2::TokenStream> {
-            let (task_bounds, producer_bounds) = context.exec.task_bounds(
+            let (task_b, prod_b) = context.exec.task_bounds(
                 paths,
                 context.plan.spec,
-                &body::Protocol::H2.inline(),
                 &quote!(::core::convert::Infallible),
-                true,
+                &quote!(::core::convert::Infallible),
             );
-            let invoke_bounds = context.plan.spec.invoke_bounds(
+            let invoke_b = context.plan.spec.invocations(
                 paths,
                 context
                     .plan
                     .spec
                     .route_specs
                     .iter()
-                    .filter(|entry| !entry.upgrade),
-                &body::Protocol::H2.inline(),
+                    .filter(|entry| !entry.mode.is_upgrade()),
+                &quote!(::core::convert::Infallible),
                 &quote!(::core::convert::Infallible),
                 false,
             );
@@ -286,29 +309,30 @@ fn native(
             } else {
                 quote!(#h2::server::task::works::PlainGraph)
             };
-            let parameters = shape.native_parameters(quote! {
+            let params = shape.parameters(quote! {
                 #id: #fiber::Identity + 'd,
                 #wire: #fiber::dope::manifold::network::wire::Spec + #env,
             });
-            let arguments = shape.core.with_native(
+            let call_a = shape.core.with_native(
                 quote!(#fiber::manifold::runtime::Prepared<#h2::server::Target<'d, #id>>),
                 &id,
                 &wire,
-                &h2_queued.ty,
+                &h2_queue.ty,
             );
-            let request = quote!(#name<#core_name #arguments, #core::life::mode::Disabled, ()>);
-            let queued_type = if context.exec.queued().next().is_some() {
-                h2_queued.ty.clone()
+            let request = quote!(#name<#core_id #call_a, #core::life::mode::Disabled, ()>);
+            let queue_t = if context.exec.queued().next().is_some() {
+                h2_queue.ty.clone()
             } else {
                 quote!(::core::convert::Infallible)
             };
-            let actual_bounds = quote!(#bounds #task_bounds #producer_bounds #invoke_bounds);
+            let actual_b = quote!(#bounds #task_b #prod_b #invoke_b);
+            let places = flat::placements(paths, context, h2_queue, &params, &request, &actual_b);
             let selected = if context.exec.queued().next().is_some() {
-                let methods = tasks::h2(paths, context, h2_queued, &request);
+                let methods = tasks::h2(paths, context, h2_queue, &request);
                 quote! {
-                    unsafe impl #parameters #h2::server::task::Queued<'d, #id, #request>
-                        for #queued_type
-                    where #actual_bounds {
+                    unsafe impl #params #h2::server::task::raw::Queued<'d, #id, #request>
+                        for #queue_t
+                    where #actual_b {
                         #methods
                     }
                 }
@@ -316,24 +340,28 @@ fn native(
                 proc_macro2::TokenStream::new()
             };
             let task = names.local("__task");
+            let [call, observe] = names.locals(["__call", "__observe"]);
             let this = names.local("this");
             let [f_core, f_tasks, f_quotas] = ["core", "tasks", "quotas"].map(local);
-            let has_tasks = context.exec.queued().next().is_some();
+            let active = context.exec.queued().next().is_some();
             let quotas = if context.exec.queued().any(|task| task.capacity().is_some()) {
                 quote!(#this.#f_quotas)
             } else {
                 quote!(&mut [])
             };
-            let (drive, cancel) = if has_tasks {
+            let (drive, cancel) = if active {
                 (
                     quote! {
                         let #this = self.project().#f_core.project();
-                        #native.drive::<#queued_type>(#this.#f_tasks, #quotas, #work, #driver)
+                        #native.drive::<#queue_t>(
+                            #this.#f_tasks, #quotas, #requests, #registry, #index, #limits,
+                            #work, #driver,
+                        )
                     },
                     quote! {
                         let #this = self.project().#f_core.project();
                         unsafe {
-                            #h2::server::task::cancel(#this.#f_tasks, #quotas, #task)
+                            #task.cancel(#this.#f_tasks, #quotas, #call, #observe)
                         }
                     },
                 )
@@ -342,73 +370,87 @@ fn native(
                 (
                     quote!((#core::manifold::server::drain::Progress::default(), false)),
                     quote! { match #task.task() {
-                        #full_task::__Never(#never, _) => match *#never {},
+                        #full::__Never(#never, _) => match *#never {},
                     } },
                 )
             };
-            let lifecycle = h2::task(
+            let life_op = h2::task(
                 paths,
                 context,
                 parser,
                 h2,
-                &parameters,
+                &params,
                 &request,
-                &actual_bounds,
+                &actual_b,
+                &h2_queue.ty,
             )?;
             Ok(quote! {
-                impl #parameters #h2::server::task::RequestTypes<'d> for #request
-                where #actual_bounds {
+                #places
+                impl #params #h2::server::task::RequestTypes<'d> for #request
+                where #actual_b {
                     type Incoming = #incoming;
                 }
-                impl #parameters #h2::server::task::Worker<'d, #id> for #request
-                where #actual_bounds {
-                    type Task = #full_task<#brand, 'd, #id>;
+                impl #params #h2::server::task::Worker<'d, #id> for #request
+                where #actual_b {
+                    type Task = #full<#brand, 'd, #id>;
                     type Work = #graph;
                     #controls
-                    fn cancel(
+                    #wake
+                    fn cancel<#mode>(
                         self: ::core::pin::Pin<&mut Self>,
-                        #task: #h2::server::task::RemovedTask<'_, Self::Task>,
-                    ) -> bool { #cancel }
+                        #task: #h2::server::task::raw::Removed<'_, Self::Task>,
+                        #call: #core::life::exchange::Id<
+                            #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
+                            #h2::stream::Key,
+                        >,
+                        #observe: &mut #mode,
+                    )
+                    where #mode: #core::life::Mode<
+                        #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
+                        #h2::stream::Key,
+                    > { #cancel }
                     fn drive_tasks<#turn, #mode, #report, #fields>(
                         self: ::core::pin::Pin<&mut Self>,
-                        #native: &mut #h2::server::task::Completion<
-                            '_, 'd, #id, Self::Task, Self, #mode, #report, #fields,
+                        #native: &mut #h2::server::task::raw::Completion<
+                            '_, 'd, #id, Self, #mode, #report, #fields,
                         >,
+                        #requests: &mut #h2::server::task::raw::Requests<'d, Self, 9>,
+                        #registry: &mut #h2::server::task::registry::Table,
+                        #index: &mut #core::o3::depot::map::direct::Table<#h2::stream::Key, Self::Task>,
+                        #limits: &#h2::server::Config,
                         #work: #fiber::dope::core::driver::schedule::app::Work<#turn, 'd>,
                         #driver: &mut #fiber::dope::core::driver::Local<'d>,
                     ) -> (#core::manifold::server::drain::Progress, bool)
                     where
-                        #mode: #h2::server::task::Transitions<
+                        #mode: #core::life::Mode<#fiber::dope::manifold::network::listener::conn::Id<'d, #id>, #h2::stream::Key, Observer: #h2::server::task::timers::Transitions>,
+                        #report: #h2::server::app::Response<#core::life::exchange::Id<
                             #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
-                        >,
-                        #report: #h2::server::app::Response<
-                            #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
-                        >,
+                            #h2::stream::Key,
+                        >>,
                         #fields: #http::field::metadata::section::rules::Policy,
                     { #drive }
                 }
                 #selected
-                #lifecycle
+                #life_op
             })
         })
         .transpose()?;
     let h3 = paths.h3().map(|h3| {
-        let (task_bounds, producer_bounds) = context.exec.task_bounds(
+        let (task_b, prod_b) = context.exec.task_bounds(
             paths,
             context.plan.spec,
-            &body::Protocol::H3.inline(),
+            &quote!(()),
             &quote!(::core::convert::Infallible),
-            true,
         );
-        let invoke_bounds = context.plan.spec.invoke_bounds(
+        let invoke_b = context.plan.spec.invocations(
             paths,
             context
                 .plan
                 .spec
                 .route_specs
                 .iter()
-                .filter(|entry| !entry.upgrade),
-            &body::Protocol::H3.inline(),
+                .filter(|entry| !entry.mode.is_upgrade()),
+            &quote!(()),
             &quote!(::core::convert::Infallible),
             false,
         );
@@ -422,12 +464,22 @@ fn native(
             "__Auth",
         ]);
         let scope = names.lifetime("__scope");
-        let parameters = shape.native_parameters(quote!(const #id: u8,));
-        let arguments = shape.core.with_native(
+        let params = shape.parameters(quote!(const #id: u8,));
+        let call_a = shape.core.with_native(
             quote!(#fiber::manifold::runtime::Prepared<#h3::manifold::server::Handle<'d, #id>>),
             quote!(#fiber::dope::core::driver::route::KeyTag<#id>),
             quote!(#fiber::dope::manifold::network::wire::Identity),
-            &h3_queued.ty,
+            &h3_queue.ty,
+        );
+        let request = quote!(#name<#core_id #call_a, #core::life::mode::Disabled, ()>);
+        let actual_b = quote!(#bounds #task_b #prod_b #invoke_b);
+        let places = flat::placements(
+            paths,
+            context,
+            h3_queue,
+            &params,
+            &request,
+            &actual_b,
         );
         let drive = &tasks.h3_drive_body;
         let selected = &tasks.h3_selected;
@@ -436,21 +488,21 @@ fn native(
         let task = names.local("__task");
         let begin = route::h3_begin(paths, context, parser, h3);
         let push = route::h3_push(paths, context, h3);
-        let poll = route::h3_poll(paths, context, h3, &h3_queued.name);
+        let poll = route::h3_poll(paths, context, h3, &h3_queue.name);
         let finish = route::h3_finish(paths, context, h3);
-        let connection = quote!(#h3::quic::conn::id::Handle<#h3::quic::conn::id::Driver<'d>, #id>);
+        let conn = quote!(#h3::quic::conn::id::Handle<#h3::quic::conn::id::Driver<'d>, #id>);
         quote! {
-            impl #parameters #h3::manifold::server::Application<'d, #id>
-                for #name<#core_name #arguments, #core::life::mode::Disabled, ()>
-            where #bounds #task_bounds #producer_bounds #invoke_bounds {
-                type Task = #full_task<#brand, 'd, #fiber::dope::core::driver::route::KeyTag<#id>>;
+            #places
+            impl #params #h3::manifold::server::task::ingress::head::Application<'d, #id> for #request
+            where #actual_b {
+                type Task = #full<#brand, 'd, #fiber::dope::core::driver::route::KeyTag<#id>>;
                 type Incoming = #incoming;
                 #selected
                 #controls
                 fn resume(
                     self: ::core::pin::Pin<&mut Self>,
                     #task: &Self::Task,
-                ) -> bool { #resume }
+                ) -> ::core::ops::ControlFlow<()> { #resume }
                 fn cancel(self: ::core::pin::Pin<&mut Self>, #task: Self::Task) { #cancel }
                 #begin
                 #push
@@ -476,8 +528,8 @@ fn native(
                     #fiber::dope::core::driver::schedule::app::step::Flow,
                 >
                 where
-                    #observer: #core::life::Mode<#connection, #h3::quic::wire::stream::Id>
-                        + #h3::manifold::server::failure::Sink<#connection>,
+                    #observer: #core::life::Mode<#conn, #h3::quic::wire::stream::Id>
+                        + #h3::manifold::server::failure::Sink<#conn>,
                     #observer::Retention: #h3::quic::stream::release::Mode,
                     #rotation: #h3::manifold::server::rotation::Policy<'d>,
                     #deadline: #h3::manifold::server::deadline::Policy<'d>,

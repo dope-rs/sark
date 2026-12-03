@@ -9,7 +9,7 @@ use common::{
         native::{Peer, UNIMPLEMENTED_RESPONSE, ZERO_WINDOW},
     },
 };
-use dope::core::executor::task::{self as abi, batch, context};
+use dope::core::executor::task::{self, PollFn, batch, context};
 use dope::core::io::socket::Listener;
 use dope_test::fibers;
 use sark_grpc::{client::manifold::Error, details::Diagnostic, metadata::Metadata};
@@ -37,10 +37,12 @@ fn finish_wakes_sender() {
         Output::try_new(1).expect("one output owner"),
     )
     .expect("limits");
+    let mut retired = clients::Shutdown(None);
     let (result, finished, quiet) = clients::Plan::new(listener.local_addr(), limits, 2)
         .expect("client plan")
         .enter_peer(
             listener,
+            |cause| cause.eliminate(),
             |app, client, listener| {
                 fibers::TEST
                     .try_run(app, client.wait_active())
@@ -104,7 +106,7 @@ fn finish_wakes_sender() {
                 let quiet = fibers::TEST
                     .try_run(
                         app,
-                        abi::poll_fn(|ctx: &mut context::Context<'_, '_>| {
+                        PollFn::new(|ctx: &mut context::Context<'_, '_>| {
                             let ready = ctx.driver().driver_ref().ready().has_ready();
                             if !ready || left == 0 {
                                 return Poll::Ready(!ready);
@@ -145,9 +147,11 @@ fn finish_wakes_sender() {
                 }));
                 (result, finished.get(), quiet)
             },
-            &mut clients::Shutdown,
+            &mut retired,
+            |native| native.expect("native gRPC runtime"),
         )
         .expect("client runtime");
+    assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
     assert!(finished, "finish failed after releasing its queued owner");
     assert!(
         quiet,

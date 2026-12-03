@@ -57,7 +57,7 @@ struct Failure<'app, 'd>(ReplyError<'app, 'd, REDIS_CONNECTOR_ID>);
 
 impl AsRef<[u8]> for Failure<'_, '_> {
     fn as_ref(&self) -> &[u8] {
-        store::reply_message(self.0.kind())
+        store::reply_message(&self.0)
     }
 }
 

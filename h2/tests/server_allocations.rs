@@ -3,7 +3,7 @@ pub mod common;
 use std::pin::Pin;
 
 use common::{
-    capacity::try_start,
+    capacity::POST,
     protocol::{conn::Controls, session::Frame},
     retain::Frames,
 };
@@ -37,19 +37,25 @@ fn scoped_retains_payload() {
                 .try_budget(if controls { 25 } else { len }, token.proof())
                 .expect("final payload and control prefix budget");
             let mut client = Connection::<ClientRole>::try_new().expect("client");
-            let stream = try_start(&mut client).expect("request");
+            let stream = client
+                .streams()
+                .headers()
+                .request(POST, Boundary::More)
+                .expect("request");
             let plan = Validated::new(Config {
                 payload_capacity: capacity::Payload::new(1, 1).expect("one retained payload"),
                 ..Config::default()
             })
             .expect("server config");
-            let mut server =
-                Connection::<ServerRole, rules::RetainRaw, storage::Shared<resident::State<'_>>>::from_plan(plan)
-                    .expect("server");
+            let mut server: Connection<
+                ServerRole,
+                rules::RetainRaw,
+                storage::Shared<resident::State<'_>>,
+            > = plan.open().expect("server");
             server
                 .ingress()
                 .ingest_owned(storage::Shared::<resident::State<'_>>::from(
-                    storage::Shared::try_copy(client.output().first()).expect("request owner"),
+                    storage::Shared::try_copy(client.output().0).expect("request owner"),
                 ))
                 .expect("request head");
             while server.ingress().poll_event().is_some() {}
@@ -82,10 +88,12 @@ fn scoped_retains_payload() {
                 .as_ptr()
                 .wrapping_add(if controls { 36 } else { 18 });
             let before = (
-                server.status().recv_window().value(),
+                server.status().flow().recv_window().value(),
                 server
                     .status()
-                    .recv_for(stream)
+                    .streams()
+                    .get(stream)
+                    .map(|(_, value)| value.recv_window())
                     .expect("stream window")
                     .value(),
             );
@@ -132,10 +140,12 @@ fn scoped_retains_payload() {
             let debit = (len + if controls { 3 } else { 0 }) as i32;
             assert_eq!(
                 (
-                    server.status().recv_window().value(),
+                    server.status().flow().recv_window().value(),
                     server
                         .status()
-                        .recv_for(stream)
+                        .streams()
+                        .get(stream)
+                        .map(|(_, value)| value.recv_window())
                         .expect("stream window")
                         .value(),
                 ),

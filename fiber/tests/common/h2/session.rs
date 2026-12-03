@@ -16,7 +16,9 @@ impl<'d> duplex::Session<'d> for DuplexEcho {
         *pending = if !(&input).into_iter().flatten().eq(STATIC_DUPLEX_INPUT) {
             Some(input)
         } else {
-            segments::raw::Data::new(Shared::<resident::State<'_>>::from(STATIC_DUPLEX_BODY.as_slice()))
+            segments::raw::Data::new(Shared::<resident::State<'_>>::from(
+                STATIC_DUPLEX_BODY.as_slice(),
+            ))
         };
         duplex::Directive::FinishSession
     }
@@ -29,7 +31,9 @@ impl<'d> duplex::Session<'d> for DuplexEcho {
     ) -> duplex::Directive {
         match self.0 {
             1 => {
-                *pending = segments::raw::Data::new(Shared::<resident::State<'_>>::from(b"late".as_slice()));
+                *pending = segments::raw::Data::new(Shared::<resident::State<'_>>::from(
+                    b"late".as_slice(),
+                ));
                 duplex::Directive::Wait
             }
             3 => duplex::Directive::Wait,

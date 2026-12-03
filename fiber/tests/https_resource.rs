@@ -8,21 +8,22 @@ use common::{
     support::{self, Mode, Routes, resource},
 };
 use dope::core::BranchError;
-use dope::core::driver::life::creation::Attempt;
-use dope::core::driver::life::domain::Teardown;
-use dope::core::driver::route::{FrameworkTag, Tag, kind};
+use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::errors;
 use dope::core::driver::storage;
 use dope::core::executor::Build as _;
 use dope::manifold;
-use dope::manifold::network::{listener as native, wire};
+use dope::manifold::network::{listener, wire};
 use dope::manifold::timing::interval::{Component, Interval};
 use dope::runtime::random::HashState;
-use dope_test::reclaim;
 use dope_tls::tls::{self, endpoint, roles};
+use sark_core::life::mode::Disabled;
 use sark_fiber::{Config, Throughput};
-use sark_h1::server::{date, run::prepare};
+use sark_h1::server::{
+    date,
+    run::{Root, prepare},
+};
 
 #[test]
 fn preserves_resource() {
@@ -33,7 +34,7 @@ fn preserves_resource() {
     };
 
     for mode in [Mode::Plain, Mode::Tls] {
-        let (harness, server) = server::Plan::isolated();
+        let (harness, server) = server::Plan::isolated().expect("isolated listener");
         match mode {
             Mode::Plain => harness
                 .run(
@@ -42,77 +43,76 @@ fn preserves_resource() {
                         let clock = date::Clock::new().map_err(BranchError::First)?;
                         let failures = Cell::new(Vec::new());
                         let state = server::State(&failures);
-                        let layout = Needs::from_tree(&(
-                            Component::<dope::core::driver::route::KeyTag<2>>::every_second(),
-                            &plan,
-                        ))
-                        .and_then(|needs| needs.resolve::<Throughput>())
-                        .map_err(BranchError::Second)?;
-                        let mut reports = reclaim::Reports::new(
-                            layout,
-                            [<FrameworkTag<kind::Any> as Tag>::ROUTE],
-                        );
-                        let mut attempt = Attempt::new();
-                        let generation = context
-                            .try_build(&mut attempt, layout)
-                            .expect("driver creation");
-                        let mut teardown = Teardown::default();
-                        let result = generation.run(
-                            &mut teardown,
-                            (),
-                            (),
-                            |(), _, session| {
-                                let tick = resource::Tick::try_new(&mut session.driver())
-                                    .map_err(BranchError::First)?;
-                                let wire = wire::Identity;
-                                let (install, deadline) = plan.into_install(wire);
-                                let hash = HashState::new(
-                                    &session.driver(),
-                                    native::Domain::for_listener(0),
-                                );
-                                let prepared = install
-                                    .prepare(hash, &mut session.driver())
-                                    .map_err(|error| {
-                                        BranchError::Second(manifold::BuildError::Create(error))
-                                    })?;
-                                let binding = prepared.binding(session.driver().driver_ref());
-                                let app = Routes::try_new(
-                                    &state,
-                                    Config::new(server::MAX_CONNECTIONS),
-                                    binding,
-                                    deadline,
-                                    &clock,
-                                )
-                                .map_err(|error| {
-                                    BranchError::Second(manifold::BuildError::Factory(error))
-                                })?;
-                                let watch = native::Watch::new();
-                                let listener = prepared
-                                    .build(app, &watch, &mut session.driver())
-                                    .map_err(|error| {
-                                    BranchError::Second(manifold::BuildError::Create(error))
-                                })?;
-                                let date =
-                                    Interval::<dope::core::driver::route::KeyTag<1>>::every_second(
-                                        &mut session.driver(),
+                        let layout =
+                            Needs::from_tree(&(Component::<KeyTag<2>>::every_second(), &plan))
+                                .and_then(|needs| needs.resolve::<Throughput>())
+                                .map_err(BranchError::Second)?;
+                        let created = match context.try_build(layout) {
+                            Ok(native) => native,
+                            Err(error) => panic!("driver creation: {:?}", error.kind()),
+                        };
+                        created
+                            .run(
+                                (),
+                                (),
+                                |(), _, session| {
+                                    let tick = resource::Tick::try_new(&mut session.driver())
+                                        .map_err(BranchError::First)?;
+                                    let wire = wire::Identity;
+                                    let (install, deadline) = plan.into_install(wire);
+                                    let hash = HashState::new(
+                                        &session.driver(),
+                                        listener::Domain::for_listener(0),
+                                    );
+                                    let prepared = install
+                                        .prepare(hash, &mut session.driver())
+                                        .map_err(|error| {
+                                            BranchError::Second(manifold::BuildError::Create(error))
+                                        })?;
+                                    let binding = prepared.binding(session.driver().driver_ref());
+                                    let app = Routes::try_new(
+                                        &state,
+                                        Config::new(server::MAX_CONNECTIONS),
+                                        Disabled,
+                                        binding,
+                                        deadline,
+                                        &clock,
                                     )
                                     .map_err(|error| {
-                                        BranchError::Second(manifold::BuildError::Create(error))
+                                        BranchError::Second(manifold::BuildError::Factory(error))
                                     })?;
-                                let root = sark_h1::server::run::Root::new(listener, &clock, date);
-                                tick.serve(root, session);
-                                assert!(watch.error().is_none(), "listener accept");
-                                Ok(())
-                            },
-                            &mut reports,
-                        );
-                        result
+                                    let watch = listener::Watch::new();
+                                    let listener = prepared
+                                        .build(app, &watch, &mut session.driver())
+                                        .map_err(|error| {
+                                            BranchError::Second(manifold::BuildError::Create(error))
+                                        })?;
+                                    let date =
+                                        Interval::<KeyTag<1>>::every_second(&mut session.driver())
+                                            .map_err(|error| {
+                                                BranchError::Second(manifold::BuildError::Create(
+                                                    error,
+                                                ))
+                                            })?;
+                                    let root = Root::new(listener, &clock, date);
+                                    let (result, matched) = tick.serve(root, session);
+                                    assert!(
+                                        matched,
+                                        "client must retain the installed interval route"
+                                    );
+                                    result
+                                        .expect("provider session")
+                                        .expect("HTTP listener drive");
+                                    assert!(watch.error().is_none(), "listener accept");
+                                    Ok(())
+                                },
+                                &mut (),
+                            )
                             .as_ref()
                             .map_err(|error| error.cause())
                             .expect("resource driver")
                             .as_ref()
                             .expect("interval and HTTP installation");
-                        server::reclaimed(&reports);
                         let failures = failures.into_inner();
                         assert!(
                             failures.is_empty(),
@@ -130,7 +130,9 @@ fn preserves_resource() {
             Mode::Tls => harness
                 .run(
                     move |context, listener| {
-                        let config = support::tls().server().expect("TLS server config");
+                        let config = support::KEYS
+                            .try_server([], None)
+                            .expect("TLS server config");
                         let wire = endpoint::Config::from(config);
                         let plan = server.with_bound(listener);
                         let owner = plan
@@ -141,88 +143,85 @@ fn preserves_resource() {
                         let storage = storage::Value::new(owner);
                         let failures = Cell::new(Vec::new());
                         let state = server::State(&failures);
-                        let layout = Needs::from_tree(&(
-                            Component::<dope::core::driver::route::KeyTag<2>>::every_second(),
-                            &plan,
-                        ))
-                        .and_then(|needs| needs.resolve::<Throughput>())
-                        .map_err(BranchError::Second)?;
-                        let mut reports = reclaim::Reports::new(
-                            layout,
-                            [<FrameworkTag<kind::Any> as Tag>::ROUTE],
-                        );
-                        let mut attempt = Attempt::new();
-                        let generation = context
-                            .try_build(&mut attempt, layout)
-                            .expect("driver creation");
-                        let mut teardown = Teardown::default();
-                        let result = generation.run(
-                            &mut teardown,
-                            storage,
-                            (),
-                            |(), storage, session| {
-                                let tick = resource::Tick::try_new(&mut session.driver())
-                                    .map_err(BranchError::First)?;
-                                let wire =
-                                    storage.pinned().get_ref().bind(wire).map_err(|error| {
-                                        BranchError::Second(BranchError::First(error))
-                                    })?;
-                                let (install, deadline) = plan.into_install(wire);
-                                let hash = HashState::new(
-                                    &session.driver(),
-                                    native::Domain::for_listener(0),
-                                );
-                                let prepared = install
-                                    .prepare(hash, &mut session.driver())
-                                    .map_err(|error| {
-                                        BranchError::Second(BranchError::Second(
-                                            manifold::BuildError::Create(error),
-                                        ))
-                                    })?;
-                                let binding = prepared.binding(session.driver().driver_ref());
-                                let app = Routes::try_new(
-                                    &state,
-                                    Config::new(server::MAX_CONNECTIONS),
-                                    binding,
-                                    deadline,
-                                    &clock,
-                                )
-                                .map_err(|error| {
-                                    BranchError::Second(BranchError::Second(
-                                        manifold::BuildError::Factory(error),
-                                    ))
-                                })?;
-                                let watch = native::Watch::new();
-                                let listener = prepared
-                                    .build(app, &watch, &mut session.driver())
-                                    .map_err(|error| {
-                                    BranchError::Second(BranchError::Second(
-                                        manifold::BuildError::Create(error),
-                                    ))
-                                })?;
-                                let date =
-                                    Interval::<dope::core::driver::route::KeyTag<1>>::every_second(
-                                        &mut session.driver(),
+                        let layout =
+                            Needs::from_tree(&(Component::<KeyTag<2>>::every_second(), &plan))
+                                .and_then(|needs| needs.resolve::<Throughput>())
+                                .map_err(BranchError::Second)?;
+                        let created = match context.try_build(layout) {
+                            Ok(native) => native,
+                            Err(error) => panic!("driver creation: {:?}", error.kind()),
+                        };
+                        created
+                            .run(
+                                storage,
+                                (),
+                                |(), storage, session| {
+                                    let tick = resource::Tick::try_new(&mut session.driver())
+                                        .map_err(BranchError::First)?;
+                                    let wire =
+                                        storage.pinned().get_ref().bind(wire).map_err(|error| {
+                                            BranchError::Second(BranchError::First(error))
+                                        })?;
+                                    let (install, deadline) = plan.into_install(wire);
+                                    let hash = HashState::new(
+                                        &session.driver(),
+                                        listener::Domain::for_listener(0),
+                                    );
+                                    let prepared = install
+                                        .prepare(hash, &mut session.driver())
+                                        .map_err(|error| {
+                                            BranchError::Second(BranchError::Second(
+                                                manifold::BuildError::Create(error),
+                                            ))
+                                        })?;
+                                    let binding = prepared.binding(session.driver().driver_ref());
+                                    let app = Routes::try_new(
+                                        &state,
+                                        Config::new(server::MAX_CONNECTIONS),
+                                        Disabled,
+                                        binding,
+                                        deadline,
+                                        &clock,
                                     )
                                     .map_err(|error| {
                                         BranchError::Second(BranchError::Second(
-                                            manifold::BuildError::Create(error),
+                                            manifold::BuildError::Factory(error),
                                         ))
                                     })?;
-                                let root = sark_h1::server::run::Root::new(listener, &clock, date);
-                                tick.serve(root, session);
-                                assert!(watch.error().is_none(), "listener accept");
-                                Ok(())
-                            },
-                            &mut reports,
-                        );
-                        result
+                                    let watch = listener::Watch::new();
+                                    let listener = prepared
+                                        .build(app, &watch, &mut session.driver())
+                                        .map_err(|error| {
+                                            BranchError::Second(BranchError::Second(
+                                                manifold::BuildError::Create(error),
+                                            ))
+                                        })?;
+                                    let date =
+                                        Interval::<KeyTag<1>>::every_second(&mut session.driver())
+                                            .map_err(|error| {
+                                                BranchError::Second(BranchError::Second(
+                                                    manifold::BuildError::Create(error),
+                                                ))
+                                            })?;
+                                    let root = Root::new(listener, &clock, date);
+                                    let (result, matched) = tick.serve(root, session);
+                                    assert!(
+                                        matched,
+                                        "client must retain the installed interval route"
+                                    );
+                                    result
+                                        .expect("provider session")
+                                        .expect("HTTP listener drive");
+                                    assert!(watch.error().is_none(), "listener accept");
+                                    Ok(())
+                                },
+                                &mut (),
+                            )
                             .as_ref()
                             .map_err(|error| error.cause())
                             .expect("resource driver")
                             .as_ref()
                             .expect("interval and HTTP installation");
-                        server::reclaimed(&reports);
                         let failures = failures.into_inner();
                         assert!(failures.is_empty(), "TLS failures: {failures:?}");
                         Ok::<(), BranchError<prepare::Error, errors::Claim>>(())
@@ -230,7 +229,7 @@ fn preserves_resource() {
                     |bind| {
                         let mut client = sockets::Tls::connect(
                             bind,
-                            support::tls().client().expect("TLS client config"),
+                            support::KEYS.try_client([]).expect("TLS client config"),
                             Ipv4Addr::LOCALHOST.into(),
                         )?;
                         client.request("/hello", bind)?;

@@ -4,7 +4,7 @@ use o3::buffer::storage::Shared;
 use std::{mem, ops};
 
 use o3::{buffer, buffer::resident, mem::rc};
-use request::{Projection, field, frame::proof, path};
+use request::{Literal, Route, field, frame::proof, path};
 use sark_http::request::{Bytes, span};
 
 use crate::{request, route};
@@ -43,16 +43,16 @@ impl<'d, R: route::Schema> Path<'_, request::raw::Parsed<request::Parts<'d, R::F
     /// Retains a capture within this route, whose end fits the immutable owner.
     pub fn try_get(self) -> Result<Bytes<'d>, rc::Error> {
         let range = self.cap.start()..self.cap.end();
-        Ok(match self.req.owner().head.route() {
-            Projection::Frame(path) => {
-                let start = path.start + range.start;
-                let end = path.start + range.end;
+        Ok(match self.req.owner().head.route {
+            Route::Frame(path) => {
+                let start = path.start() + range.start;
+                let end = path.start() + range.end;
                 let owner = self.req.owner().head.owner();
                 let frame = unsafe { buffer::raw::Segment::try_project(owner, start..end) }?;
                 Bytes::from_shared(self.req.owner().id, frame)
             }
-            Projection::Root => self.static_path(b"/", range),
-            Projection::Star => self.static_path(b"*", range),
+            Route::Literal(Literal::Root) => self.static_path(b"/", range),
+            Route::Literal(Literal::Star) => self.static_path(b"*", range),
         })
     }
 

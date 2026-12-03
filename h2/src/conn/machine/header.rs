@@ -50,7 +50,10 @@ impl Header {
             }
         };
         let exchange = match action {
-            Action::Deliver => conn.state.active_streams.store.key(pending.stream_id),
+            Action::Deliver => match conn.state.active_streams.store.find(pending.stream_id) {
+                Some((key, _)) => Some(key),
+                None => None,
+            },
             Action::Reset(_) => None,
         };
         Some(Self {

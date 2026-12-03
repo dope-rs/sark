@@ -5,10 +5,19 @@ use std::{marker, ops};
 use dope_quic::wire::varint;
 use o3::{
     alloc,
-    buffer::write::{self, Sink},
+    buffer::{
+        hold,
+        storage::inline,
+        write::{self, Reserved, Sink},
+    },
 };
 
-use crate::sources;
+use sark_core::{
+    body::{self, credit},
+    route,
+};
+
+use crate::{conn, qpack::encoder, sources};
 
 mod control;
 mod data;
@@ -25,7 +34,7 @@ pub(crate) use stream::Stream;
 pub(crate) use wire::Wire;
 #[derive(PartialEq, Eq)]
 pub enum Prefix {
-    Inline(o3::buffer::storage::inline::Bytes),
+    Inline(inline::Bytes),
     Owned(Vec<u8>),
 }
 
@@ -43,6 +52,58 @@ impl ops::Deref for Prefix {
 impl From<Vec<u8>> for Prefix {
     fn from(bytes: Vec<u8>) -> Self {
         Self::Owned(bytes)
+    }
+}
+
+impl From<&encoder::Capacity<&mut encoder::State>> for Prefix {
+    fn from(capacity: &encoder::Capacity<&mut encoder::State>) -> Self {
+        Self::Inline(capacity.pack())
+    }
+}
+
+impl Prefix {
+    pub(crate) fn try_encode(wire: &impl Wire, expected: usize) -> Result<Self, conn::Error> {
+        let mut prefix = Self::new(expected);
+        match &mut prefix {
+            Self::Inline(bytes) => {
+                let mut output = bytes.fit(expected);
+                let mut writer = write::raw::Slice::new(output.as_mut());
+                wire.encode(&mut writer)
+                    .map_err(|error| conn::Error::prefix_write(expected, error))?;
+                writer.try_complete().map_err(conn::Error::prefix_len)?;
+                output.commit();
+            }
+            Self::Owned(bytes) => {
+                let mut writer = Reserved::try_exact(bytes, expected)
+                    .map_err(|error| conn::Error::Prefix {
+                        required: expected,
+                        error,
+                    })?
+                    .into_staged();
+                wire.encode(&mut writer)
+                    .map_err(|error| conn::Error::prefix_write(expected, error))?;
+                writer
+                    .try_complete()
+                    .map_err(conn::Error::prefix_len)?
+                    .commit();
+            }
+        }
+        Ok(prefix)
+    }
+
+    pub(crate) fn new(expected: usize) -> Self {
+        if expected <= conn::INLINE_PREFIX_CAPACITY {
+            Self::Inline(inline::Bytes::new())
+        } else {
+            Self::Owned(Vec::new())
+        }
+    }
+
+    pub(crate) fn retention(&self) -> hold::Charge {
+        match self {
+            Self::Inline(_) => hold::Charge::default(),
+            Self::Owned(bytes) => hold::Charge::from_owner(bytes.len(), bytes.capacity()),
+        }
     }
 }
 
@@ -98,6 +159,37 @@ impl ErrorCode {
         self.wire_code() as u64
     }
 }
+impl From<&body::Error> for ErrorCode {
+    fn from(error: &body::Error) -> Self {
+        match error {
+            body::Error::TooLarge { .. }
+            | body::Error::Overflow { .. }
+            | body::Error::Credit(
+                credit::Error::ByteOverflow { .. }
+                | credit::Error::ChunkOverflow { .. }
+                | credit::Error::ByteLimit { .. }
+                | credit::Error::ChunkLimit { .. },
+            ) => Self::ExcessiveLoad,
+            body::Error::LengthMismatch { .. } | body::Error::InputFinished => Self::Message,
+            body::Error::SegmentMismatch
+            | body::Error::Credit(
+                credit::Error::ByteUnderflow { .. } | credit::Error::ChunkUnderflow { .. },
+            ) => Self::Internal,
+        }
+    }
+}
+
+impl From<route::Reject> for ErrorCode {
+    fn from(error: route::Reject) -> Self {
+        match error {
+            route::Reject::BadRequest => Self::Message,
+            route::Reject::Internal => Self::Internal,
+            route::Reject::Unavailable => Self::RequestRejected,
+            route::Reject::PayloadTooLarge => Self::ExcessiveLoad,
+        }
+    }
+}
+
 impl From<ErrorCode> for u64 {
     fn from(code: ErrorCode) -> Self {
         code.wire_value()
@@ -407,4 +499,4 @@ impl<'a> Payload<'a> {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<ErrorCode>() == core::mem::size_of::<u16>());
+const _: () = assert!(size_of::<ErrorCode>() == size_of::<u16>());

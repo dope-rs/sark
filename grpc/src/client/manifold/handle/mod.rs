@@ -23,7 +23,7 @@ use crate::client::{
         ops::{Upload, cancels},
     },
     receive,
-    state::ticket::Ticket,
+    state::ticket::{Consume, Ticket},
 };
 
 type Wait<'a, 'target, 'd> = Option<(
@@ -200,45 +200,57 @@ where
     ) -> task::Poll<Result<Delivery<'app, 'd, P, K::Output>, error::Error>>
     where
         'life: 'target,
-        K: Ticket<'d, D>,
+        K: Consume<'d, D>,
     {
         let shared = &self.port.shared;
         let state = token.borrow_mut(&shared.state);
         shared.drain(state);
-        let active = state.active_mut(self.connection)?;
-        let ready = active.ready;
-        let result = active
-            .session
-            .poll(key, &shared.completion_waiters, &mut self.call, decoder);
-        ready.wake();
-        match result? {
-            receive::Progress::Ready(value) => {
-                task::Poll::Ready(Ok(Delivery::new(value, ready, self.bound)))
-            }
-            receive::Progress::Pending(index) => {
-                if let Some(error) = state.terminal() {
-                    return task::Poll::Ready(Err(error));
+        let index = 'pending: {
+            let active = state.active_mut(self.connection)?;
+            let ready = active.ready;
+            let response = match key.poll(
+                &mut active.session.ingress.claims,
+                &mut active.session.ingress.fault,
+            ) {
+                Err(status) => {
+                    ready.wake();
+                    return task::Poll::Ready(Err(error::Error::Protocol(status)));
                 }
-                if let Some((lease, wake)) = wait {
-                    // SAFETY: this index comes from this Shared's Claims poll.
-                    unsafe {
-                        table::Table::try_keep(
-                            depot::raw::Proof::new((
-                                &shared.completion_waiters,
-                                bounded::raw::U32::<0, { u32::MAX - 1 }>::from_proven(
-                                    index.index() as u32,
-                                )
-                                .into(),
-                            )),
-                            lease,
-                            wake,
-                        )
+                Ok(receive::Progress::Ready(response)) => response,
+                Ok(receive::Progress::Pending(index)) => {
+                    if let Some(status) = active.session.ingress.fault.take() {
+                        let status = status.take().0;
+                        ready.wake();
+                        return task::Poll::Ready(Err(error::Error::Protocol(status)));
                     }
-                    .map_err(error::Error::Completion)?;
+                    ready.wake();
+                    break 'pending index;
                 }
-                task::Poll::Pending
-            }
+            };
+            let value = K::consume(response, &mut self.call, decoder);
+            active.session.refill(&shared.completion_waiters);
+            ready.wake();
+            return task::Poll::Ready(Ok(Delivery::new(value?, ready, self.bound)));
+        };
+        if let Some(error) = state.terminal() {
+            return task::Poll::Ready(Err(error));
         }
+        if let Some((lease, wake)) = wait {
+            // SAFETY: this index comes from this Shared's Claims poll.
+            unsafe {
+                table::Table::try_keep(
+                    depot::raw::Proof::new((
+                        &shared.completion_waiters,
+                        bounded::raw::U32::<0, { u32::MAX - 1 }>::from_proven(index.index() as u32)
+                            .into(),
+                    )),
+                    lease,
+                    wake,
+                )
+            }
+            .map_err(error::Error::Completion)?;
+        }
+        task::Poll::Pending
     }
 }
 
@@ -344,11 +356,11 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity>
         wait: Wait<'_, 'target, 'd>,
         decoder: D,
     ) -> task::Poll<
-        Result<Delivery<'app, 'd, P, <receive::UnaryKey as Ticket<'d, D>>::Output>, error::Error>,
+        Result<Delivery<'app, 'd, P, <receive::UnaryKey as Consume<'d, D>>::Output>, error::Error>,
     >
     where
         'life: 'target,
-        receive::UnaryKey: Ticket<'d, D>,
+        receive::UnaryKey: Consume<'d, D>,
     {
         let Some((_, key)) = self.call.as_ref() else {
             return task::Poll::Ready(Err(error::Error::Protocol(crate::Status::new(

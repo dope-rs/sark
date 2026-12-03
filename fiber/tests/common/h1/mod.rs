@@ -2,6 +2,8 @@ use o3::buffer::{segments, write};
 pub mod branches;
 pub mod chunked;
 pub mod fields;
+pub mod retained;
+pub mod stacks;
 pub mod terminal;
 
 use core::{convert::Infallible, marker::PhantomData};

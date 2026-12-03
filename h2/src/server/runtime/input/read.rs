@@ -1,22 +1,43 @@
+use crate::{
+    frame::numbers,
+    server::{
+        Config, response,
+        task::{self, registry, timers},
+    },
+    stream,
+};
+use core::{convert::Infallible, pin};
+use dope::{core::driver::route::Identity, manifold::network::listener::conn::Id};
+use o3::{
+    buffer::{resident, storage::Shared},
+    depot::{array::Index, map::direct},
+};
+use sark_core::life::{self, exchange};
+use sark_core::manifold::stream::Boundary;
+use sark_http::{
+    field::metadata::section::{
+        rules,
+        state::{RetainedHead, Selected},
+    },
+    owner::cause,
+};
 use std::ops::ControlFlow;
 
 use dope::manifold::network::wire;
 use sark_core::manifold::{
     schedule,
     server::{
-        self,
+        self, Connection as _,
         drain::{self, Progress},
     },
 };
 
 use crate::{
-    conn::{self, event},
+    ServerRole,
+    conn::{self, event, machine},
     server::{
         app,
-        runtime::{
-            Connection,
-            input::{Fault as _, Turn},
-        },
+        runtime::input::Turn,
     },
 };
 
@@ -25,7 +46,9 @@ where
     E: event::Evidence,
     A: app::Spec<'d, R>,
 {
-    pub connection: &'a mut Connection<'d, A, E, R>,
+    pub connection: &'a mut machine::Connection<
+        'd, ServerRole, A::Fields, Shared<resident::State<'d>>, rules::RejectPush, E,
+    >,
     pub(in crate::server) http: &'a mut H,
     pub turn: app::Turn<'a, 'work, 'd, O>,
     pub egress: schedule::Egress,
@@ -49,7 +72,7 @@ where
         'd: 'w,
         W: wire::Spec,
     {
-        if self.connection.status().is_closing() {
+        if self.connection.status().lifecycle().is_closing() {
             source.discard();
             return Ok(Progress::default());
         }
@@ -57,12 +80,11 @@ where
             source.discard();
             return Err(error.into());
         }
-        let result =
-            if self.connection.ingress().has_event() || self.connection.ingress().is_blocked() {
-                self.resume_inner::<W>(app, state)
-            } else {
-                Ok(Progress::default())
-            };
+        let result = if self.connection.has_event() || self.connection.is_blocked() {
+            self.resume_inner::<W>(app, state)
+        } else {
+            Ok(Progress::default())
+        };
         let result = match result {
             Ok(total) if total.is_exhausted() => return Ok(total),
             Ok(total) => self.drive(app, state, total, Some(&mut *source)),
@@ -70,7 +92,7 @@ where
         };
         if let Err(error) = &result
             && (!error.connection().is_some_and(conn::Error::is_pressure)
-                || !self.connection.ingress().is_blocked())
+                || !self.connection.is_blocked())
         {
             source.discard();
         }
@@ -82,7 +104,7 @@ where
         app: &mut A,
         state: &mut A::State,
     ) -> Result<Progress, app::Error<A::Failure>> {
-        if self.connection.status().is_closing() {
+        if self.connection.status().lifecycle().is_closing() {
             return Ok(Progress::default());
         }
         self.resume_inner::<W>(app, state)
@@ -94,7 +116,7 @@ where
         state: &mut A::State,
     ) -> Result<Progress, app::Error<A::Failure>> {
         let total = self.drain(app, state, false)?;
-        if total.is_exhausted() || !self.connection.ingress().is_blocked() {
+        if total.is_exhausted() || !self.connection.is_blocked() {
             return Ok(total);
         }
         self.drive::<W>(app, state, total, None)
@@ -129,7 +151,7 @@ where
             };
             let drained = self.drain(app, state, true)?;
             total.merge(drained);
-            if drained.is_exhausted() && self.connection.ingress().is_blocked() {
+            if drained.is_exhausted() && self.connection.is_blocked() {
                 return Ok(total);
             }
             if drained.is_exhausted() || !drained.has_drained() {
@@ -139,23 +161,23 @@ where
     }
 }
 
-pub enum Event<'d, C: server::Connection<'d> + ?Sized, Selected> {
+pub enum Event<'d, F: rules::Policy, S> {
     Head {
-        message: C::Message,
-        head: sark_http::field::metadata::section::state::RetainedHead<C::Fields, C::Selection>,
+        message: conn::Message,
+        head: RetainedHead<F::Block, Selected<F>>,
     },
     Data {
-        selected: Selected,
-        data: C::Data,
-        boundary: sark_core::manifold::stream::Boundary,
+        selected: S,
+        data: event::raw::DataPayload<'d>,
+        boundary: Boundary,
     },
     Trailers {
-        selected: Selected,
-        head: sark_http::field::metadata::section::state::RetainedHead<C::Fields, C::Selection, ()>,
-        boundary: sark_core::manifold::stream::Boundary,
+        selected: S,
+        head: RetainedHead<F::Block, Selected<F>, ()>,
+        boundary: Boundary,
     },
     Reset {
-        selected: Selected,
+        selected: S,
     },
 }
 
@@ -166,7 +188,7 @@ pub trait Calls {
 }
 
 impl Calls for () {
-    type Entry = core::convert::Infallible;
+    type Entry = Infallible;
 
     fn entry(self, _: crate::stream::Key) -> Option<Self::Entry> {
         None
@@ -200,7 +222,7 @@ pub trait Drain<'d> {
     ) -> Result<
         ControlFlow<
             (),
-            Option<Event<'d, Connection<'d, Self::App, Self::Evidence, Self::Router>, S::Entry>>,
+            Option<Event<'d, <Self::App as app::Spec<'d, Self::Router>>::Fields, S::Entry>>,
         >,
         conn::Error,
     >;
@@ -232,7 +254,7 @@ where
         &mut self,
         events: &mut drain::Events<'_, 'd>,
         calls: S,
-    ) -> Result<ControlFlow<(), Option<Event<'d, Connection<'d, A, E, R>, S::Entry>>>, conn::Error>
+    ) -> Result<ControlFlow<(), Option<Event<'d, A::Fields, S::Entry>>>, conn::Error>
     {
         use sark_core::manifold::stream::Message as _;
 
@@ -280,7 +302,334 @@ where
     }
 
     fn poll_wake(&mut self) -> Option<schedule::Wake<crate::stream::Key>> {
-        use sark_core::manifold::server::Connection as _;
         self.connection.poll_wake()
+    }
+}
+
+impl<'a, 'work, 'd, ID, R, Q, A, P, G> Drain<'d>
+    for Read<
+        'a,
+        'work,
+        'd,
+        A,
+        event::Retirement,
+        Id<'d, ID>,
+        (
+            pin::Pin<&mut R>,
+            &mut registry::Table,
+            &mut direct::Table<stream::Key, R::Task>,
+            &mut task::raw::Requests<'d, R, 9>,
+            &mut Q,
+            Config,
+        ),
+        P,
+        G,
+    >
+where
+    ID: Identity + 'd,
+    R: task::raw::Cases<'d, ID>,
+    Q: life::Mode<Id<'d, ID>, stream::Key, Observer: timers::Transitions>,
+    A: app::Select<'d, R, G>,
+    P: app::Diagnostic<A::Failure, Id<'d, ID>>,
+{
+    type App = A;
+    type Router = G;
+    type Evidence = event::Retirement;
+
+    fn next<S: Calls>(
+        &mut self,
+        events: &mut drain::Events<'_, 'd>,
+        calls: S,
+    ) -> Result<
+        ControlFlow<(), Option<Event<'d, A::Fields, S::Entry>>>,
+        conn::Error,
+    > {
+        use sark_core::manifold::stream::Message as _;
+        let (router, tasks, index, requests, mode, limits) = &mut *self.http;
+        let (tasks, index, requests, mode, limits) = (
+            &mut **tasks,
+            &mut **index,
+            &mut **requests,
+            &mut **mode,
+            *limits,
+        );
+        let Some(mut ready) = self.connection.ready() else {
+            return Ok(ControlFlow::Break(()));
+        };
+        if let Some((key, data, boundary)) = ready.data_stream() {
+            if let Some(selected) = calls.entry(key) {
+                if events.permit().is_none() {
+                    return Ok(ControlFlow::Break(()));
+                }
+                let data = unsafe { ready.take_data(key, data, boundary) };
+                return Ok(ControlFlow::Continue(Some(Event::Data {
+                    selected,
+                    data,
+                    boundary,
+                })));
+            }
+            let selected = requests
+                .requests
+                .entry(key)
+                .map(schedule::Occupied::into_inner);
+            if selected
+                .as_ref()
+                .is_some_and(|entry| entry.lane() == Some(Index::<9>::at::<7>()))
+            {
+                return Ok(ControlFlow::Break(()));
+            }
+            if events.permit().is_none() {
+                return Ok(ControlFlow::Break(()));
+            }
+            let data = unsafe { ready.take_data(key, data, boundary) };
+            let Some(selected) = selected else {
+                data.discard();
+                return Ok(ControlFlow::Continue(None));
+            };
+            let control = task::raw::Requests::<'d, R, 9>::receive(
+                selected,
+                &mut requests.body_credit,
+                self.connection,
+                [data],
+                boundary,
+                self.turn.owner(),
+                &mut (router.as_mut(), &mut *tasks, &mut *index, self.turn.wake()),
+                limits,
+                mode,
+                self.report,
+            );
+            requests.requests.account(control);
+            return Ok(ControlFlow::Continue(None));
+        }
+        if events.permit().is_none() {
+            return Ok(ControlFlow::Break(()));
+        }
+        if Q::ENABLED
+            && let Some(cause) = ready.rejection()
+        {
+            life::Mode::diagnostic(mode, cause);
+        }
+        let owner = self.turn.owner();
+        match drain::Ready::take(ready) {
+            server::Event::Head { message, head } => {
+                if A::is_request(head.fields()) {
+                    if let Some(observer) = mode.observer() {
+                        timers::Transitions::cancel(observer, message.key());
+                    }
+                    return Ok(ControlFlow::Continue(Some(Event::Head { message, head })));
+                }
+                let key = message.key();
+                mode.observe(life::Event::ExchangeOpened(exchange::Id::new(owner, key)));
+                if let ControlFlow::Break(code) = A::begin(
+                    router.as_mut(),
+                    head,
+                    requests,
+                    tasks,
+                    index,
+                    mode,
+                    limits,
+                    &mut self.turn,
+                    self.connection,
+                    key,
+                    message.boundary(),
+                    self.report,
+                )? {
+                    requests.reset(
+                        router.as_mut(),
+                        self.connection,
+                        tasks,
+                        index,
+                        owner,
+                        key,
+                        code,
+                        mode,
+                    );
+                }
+            }
+            server::Event::Trailers { message, head } => {
+                if let Some(selected) = calls.entry(message.key()) {
+                    return Ok(ControlFlow::Continue(Some(Event::Trailers {
+                        selected,
+                        head,
+                        boundary: message.boundary(),
+                    })));
+                }
+                if matches!(message.boundary(), Boundary::End) {
+                    let key = message.key();
+                    if let Some(selected) = requests.requests.entry(key) {
+                        mode.observe(life::Event::InputFinished(exchange::Id::new(owner, key)));
+                        let control = task::raw::Requests::<'d, R, 9>::receive(
+                            selected.into_inner(),
+                            &mut requests.body_credit,
+                            self.connection,
+                            [],
+                            Boundary::End,
+                            owner,
+                            &mut (router.as_mut(), &mut *tasks, &mut *index, self.turn.wake()),
+                            limits,
+                            mode,
+                            self.report,
+                        );
+                        requests.requests.account(control);
+                    }
+                }
+                drop(head);
+            }
+            server::Event::Reset {
+                stream,
+                reason,
+                retired,
+            } => {
+                if let Some(selected) = calls.entry(stream) {
+                    if let Some(write) = retired {
+                        write.release(mode, owner, cause::Staging::PeerRetired);
+                    }
+                    return Ok(ControlFlow::Continue(Some(Event::Reset { selected })));
+                }
+                if let Some(observer) = mode.observer() {
+                    timers::Transitions::cancel(observer, stream);
+                }
+                if let Some(write) = retired {
+                    write.release(mode, owner, cause::Staging::PeerRetired);
+                }
+                let call = exchange::Id::new(owner, stream);
+                let code = numbers::ErrorCode::from_reason(reason);
+                let mut retired = false;
+                if let Some(entry) = requests.requests.entry(stream) {
+                    unsafe {
+                        response::raw::entry::<_, _, _, _, 9, false, false>(
+                            entry.into_inner(),
+                            &mut requests.body_credit,
+                            self.connection,
+                            owner,
+                            stream,
+                            mode,
+                            code,
+                        );
+                    }
+                    retired = true;
+                }
+                if let Some(task) = tasks.take_stream(index, stream) {
+                    retired = true;
+                    R::cancel(router.as_mut(), task, call, mode);
+                }
+                if retired {
+                    call.retire(mode, life::Outcome::Cancelled);
+                }
+            }
+            server::Event::Data { message, data } => {
+                if let Some(selected) = calls.entry(message.key()) {
+                    return Ok(ControlFlow::Continue(Some(Event::Data {
+                        selected,
+                        data,
+                        boundary: message.boundary(),
+                    })));
+                }
+                let key = message.key();
+                let Some(selected) = requests.requests.entry(key) else {
+                    data.discard();
+                    return Ok(ControlFlow::Continue(None));
+                };
+                let control = task::raw::Requests::<'d, R, 9>::receive(
+                    selected.into_inner(),
+                    &mut requests.body_credit,
+                    self.connection,
+                    [data],
+                    message.boundary(),
+                    owner,
+                    &mut (router.as_mut(), &mut *tasks, &mut *index, self.turn.wake()),
+                    limits,
+                    mode,
+                    self.report,
+                );
+                requests.requests.account(control);
+            }
+            server::Event::Retired(write) => {
+                write.release(mode, owner, cause::Staging::PeerRetired);
+            }
+            server::Event::Established => mode.observe(life::Event::SessionEstablished(owner)),
+            server::Event::Control => {}
+        }
+        Ok(ControlFlow::Continue(None))
+    }
+
+    fn poll_wake(&mut self) -> Option<schedule::Wake<stream::Key>> {
+        let wake = self.connection.poll_wake()?;
+        if self.http.3.requests.wake(wake) != 0 {
+            self.turn.wake().wake();
+        }
+        Some(wake)
+    }
+
+    fn drain(
+        &mut self,
+        app: &mut A,
+        state: &mut A::State,
+        retry: bool,
+    ) -> Result<drain::Progress, app::Error<A::Failure>> {
+        let work = self.turn.work();
+        let reserve = A::reserve(work);
+        let mut progress = app.drive(state, self)?;
+        let (router, tasks, index, requests, mode, limits) = &mut *self.http;
+        let (tasks, index, requests, mode, limits) = (
+            &mut **tasks,
+            &mut **index,
+            &mut **requests,
+            &mut **mode,
+            *limits,
+        );
+        if !A::ENABLED {
+            requests.flow_wakes(self.connection);
+        }
+        if requests
+            .pump::<_, _, _, _, _, _, true>(
+                self.connection,
+                self.turn.owner(),
+                &mut (router.as_mut(), &mut *tasks, &mut *index, self.turn.wake()),
+                limits,
+                work,
+                mode,
+                self.report,
+            )
+            .turns
+            != 0
+        {
+            progress.record();
+        }
+        if self.connection.is_blocked() && requests.requests.has_runnable() {
+            if !A::ENABLED {
+                requests.flow_wakes(self.connection);
+            }
+            if requests
+                .pump::<_, _, _, _, _, _, false>(
+                    self.connection,
+                    self.turn.owner(),
+                    &mut (router.as_mut(), &mut *tasks, &mut *index, self.turn.wake()),
+                    limits,
+                    work,
+                    mode,
+                    self.report,
+                )
+                .turns
+                != 0
+            {
+                progress.record();
+            }
+        }
+        drop(reserve);
+        if retry && !progress.has_drained() && !progress.is_exhausted() {
+            progress.merge(requests.batch::<_, _, A, G, _>(
+                router.as_mut(),
+                self.connection,
+                tasks,
+                index,
+                mode,
+                limits,
+                &mut self.turn,
+                self.report,
+            ));
+        }
+        requests.wakes::<ID, A, G>(self.connection, self.turn.wake(), state);
+        Ok(progress)
     }
 }

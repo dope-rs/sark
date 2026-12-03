@@ -60,7 +60,7 @@ impl<'d> State<'d> {
         >,
         waiters: &table::Table<'d>,
     ) -> Result<Flush, Failure> {
-        let before = self.connection.output().len();
+        let before = self.connection.queued();
         {
             let prepared = match self.connection.transfer().prepare(prefix) {
                 Ok(prepared) => prepared,
@@ -259,7 +259,7 @@ impl<'d> State<'d> {
         before: usize,
         waiters: &table::Table<'d>,
     ) -> Result<schedule::Report, crate::Status> {
-        let egress = if self.connection.output().len() < before {
+        let egress = if self.connection.queued() < before {
             schedule::Egress::Released
         } else {
             schedule::Egress::Unchanged
@@ -331,7 +331,7 @@ impl<'d> State<'d> {
         if self.ingress.fault.has_error() {
             return;
         }
-        if (self.ingress.pending.is_some() || self.connection.ingress().has_event())
+        if (self.ingress.pending.is_some() || self.connection.has_event())
             && let Err(status) =
                 self.ingress
                     .drive(&mut self.calls, &mut self.connection, Ok(()), waiters)
@@ -339,7 +339,7 @@ impl<'d> State<'d> {
             self.ingress.fault.store(status);
             return;
         }
-        if self.ingress.pending.is_none() && self.connection.ingress().is_blocked() {
+        if self.ingress.pending.is_none() && self.connection.is_blocked() {
             let result = self.connection.ingress().resume();
             if let Err(status) =
                 self.ingress
@@ -348,31 +348,6 @@ impl<'d> State<'d> {
                 self.ingress.fault.store(status);
             }
         }
-    }
-
-    pub(in crate::client) fn poll<K: Ticket<'d, D>, D>(
-        &mut self,
-        key: K,
-        waiters: &table::Table<'d>,
-        call: &mut Option<(stream::Key, K)>,
-        decoder: D,
-    ) -> Result<receive::Progress<K::Output>, crate::Status> {
-        let value = match key.take(
-            &mut self.ingress.claims,
-            &mut self.ingress.fault,
-            call,
-            decoder,
-        )? {
-            receive::Progress::Ready(value) => value,
-            receive::Progress::Pending(index) => {
-                if let Some(error) = self.ingress.fault.take() {
-                    return Err(error.take().0);
-                }
-                return Ok(receive::Progress::Pending(index));
-            }
-        };
-        self.refill(waiters);
-        Ok(receive::Progress::Ready(value?))
     }
 
     pub(in crate::client) fn reserve<D: crate::Codec>(

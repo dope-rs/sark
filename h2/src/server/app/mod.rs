@@ -1,26 +1,47 @@
 //! Static application binding for HTTP server carriers.
 
+use std::{convert::Infallible, fmt::Debug, ops::ControlFlow, pin::Pin};
+
+use crate::stream;
 use dope::core::driver::{
     self,
-    schedule::{app, clock, ready},
+    route::Identity,
+    schedule::{
+        app::{Reservation, Work},
+        clock, ready,
+    },
+};
+use dope::manifold::network::{
+    listener::{conn::Id, handler::failures},
+    wire::{self, failure, open, terminal},
 };
 use o3::{
-    base::cell::region,
-    buffer::resident,
-    depot::{capacity, index::set},
-    mem::slot,
+    buffer::{resident, storage::Shared},
+    depot::{capacity, map::direct},
 };
 use resident::bound;
-use sark_http::field::metadata::section::rules;
+use sark_http::field::metadata::section::{
+    self, rules,
+    state::{RetainedHead, Selected},
+};
 
+use sark_core::life::{self, exchange};
 use sark_core::manifold::{
     schedule,
     server::{drain, timing},
+    stream::Boundary,
+    task::app,
 };
 
 use crate::{
-    conn::{self, event},
-    server::runtime::{Connection, Drain, Read},
+    ServerRole,
+    conn::{self, event, machine},
+    frame::numbers,
+    server::{
+        self,
+        runtime::{Drain, Read},
+        task::{self, registry, timers},
+    },
 };
 
 mod error;
@@ -71,7 +92,7 @@ impl Capacity {
 /// Borrowed resources for one application admission turn.
 pub struct Turn<'a, 'work, 'd, O> {
     owner: O,
-    work: app::Work<'work, 'd>,
+    work: Work<'work, 'd>,
     wake: ready::Target<'d>,
     driver: &'a mut driver::Local<'d>,
 }
@@ -79,7 +100,7 @@ pub struct Turn<'a, 'work, 'd, O> {
 impl<'a, 'work, 'd, O> Turn<'a, 'work, 'd, O> {
     pub fn new(
         owner: O,
-        work: app::Work<'work, 'd>,
+        work: Work<'work, 'd>,
         wake: ready::Target<'d>,
         driver: &'a mut driver::Local<'d>,
     ) -> Self {
@@ -98,7 +119,7 @@ impl<'a, 'work, 'd, O> Turn<'a, 'work, 'd, O> {
         self.owner
     }
 
-    pub const fn work(&self) -> app::Work<'work, 'd> {
+    pub const fn work(&self) -> Work<'work, 'd> {
         self.work
     }
 
@@ -124,10 +145,9 @@ pub trait Spec<'d, R>: Sized {
 
     fn state(&self, capacity: Capacity) -> Result<Self::State, Self::Build>;
 
-    fn accepts(head: &<Self::Fields as sark_http::field::metadata::section::Policy>::Block)
-    -> bool;
+    fn is_request(head: &<Self::Fields as section::Policy>::Block) -> bool;
 
-    fn reserve<'work>(work: app::Work<'work, 'd>) -> app::Reservation<'work, 'd> {
+    fn reserve<'work>(work: Work<'work, 'd>) -> Reservation<'work, 'd> {
         work.share::<2>()
     }
 
@@ -142,98 +162,169 @@ pub trait Spec<'d, R>: Sized {
         P: Diagnostic<Self::Failure, O>,
         Read<'a, 'work, 'd, Self, E, O, H, P, R>: Drain<'d, App = Self, Router = R, Evidence = E>;
 
-    fn close<E: event::Evidence, O: Copy>(
-        &mut self,
-        state: &mut Self::State,
-        carrier: &mut Connection<'d, Self, E, R>,
-        owner: O,
-    );
-
-    fn wake(state: &mut Self::State, wake: schedule::Wake<crate::stream::Key>) -> bool;
-
-    fn released(state: &mut Self::State);
-
     fn activity(state: &Self::State) -> schedule::Quiescence;
 }
 
 pub trait Response<O> {
-    fn response(&mut self, _: O, _: crate::stream::Key, _: &dyn std::fmt::Debug) {}
+    type Target;
+
+    fn target(&mut self) -> Option<&mut Self::Target> {
+        None
+    }
+
+    fn response<E: Debug + ?Sized>(target: &mut Self::Target, owner: O, cause: &E);
 }
 
-pub trait Diagnostic<E, O>: Response<O> {
+pub trait Diagnostic<E, O>: Response<exchange::Id<O, stream::Key>> {
     fn diagnostic(&mut self, _: O, cause: Error<E>) {
         drop(cause);
     }
 }
 
+pub(in crate::server) fn report<O, E: Debug + ?Sized, P: Response<O>>(
+    report: &mut P,
+    owner: O,
+    cause: &E,
+) {
+    if let Some(target) = report.target() {
+        P::response(target, owner, cause);
+    }
+}
+
+pub(in crate::server) fn respond<C: Copy, M, E: Debug, P>(
+    mode: &mut M,
+    call: exchange::Id<C, stream::Key>,
+    cause: &E,
+    target: &mut P,
+) where
+    M: life::Mode<C, stream::Key>,
+    P: Response<exchange::Id<C, stream::Key>>,
+{
+    if M::ENABLED {
+        mode.diagnostic(cause);
+    } else {
+        report(target, call, cause);
+    }
+}
+
+pub trait Fault<'d, W: wire::Spec, E, ID: Identity, B>:
+    Diagnostic<E, Id<'d, ID>> + Response<Id<'d, ID>>
+{
+    fn open<'w>(&mut self, cause: open::Error<'w, W>)
+    where
+        'd: 'w,
+    {
+        drop(cause);
+    }
+
+    fn wire<'w>(&mut self, _: Id<'d, ID>, cause: terminal::Error<'w, W>)
+    where
+        'd: 'w,
+    {
+        drop(cause);
+    }
+
+    fn construction(&mut self, cause: B) {
+        drop(cause);
+    }
+
+    fn failed(&mut self, _: Id<'d, ID>, cause: Error<E>) -> numbers::ErrorCode {
+        numbers::ErrorCode::from(&cause)
+    }
+}
+
+impl<O> Response<O> for failures::Close {
+    type Target = Infallible;
+
+    fn response<E: Debug + ?Sized>(target: &mut Infallible, _: O, _: &E) {
+        match *target {}
+    }
+}
+
+impl<E, O> Diagnostic<E, O> for failures::Close {}
+
+impl<'d, W, E, ID: Identity, B> Fault<'d, W, E, ID, B> for failures::Close where
+    W: wire::Spec<OpenFailure = failure::Never, TerminalFailure = failure::Never>
+{
+}
+
 pub trait Select<'d, R, G>: Spec<'d, G> {
     const ENABLED: bool;
 
-    fn begin<ID, M, P>(
-        router: std::pin::Pin<&mut R>,
-        head: sark_http::field::metadata::section::state::RetainedHead<
-            <Self::Fields as sark_http::field::metadata::section::Policy>::Block,
-            sark_http::field::metadata::section::state::Selected<Self::Fields>,
+    fn wake(
+        _: &mut Self::State,
+        requests: &mut schedule::Runtime<stream::Key, R::Incoming, conn::DataBlock, 9>,
+        wake: schedule::Wake<stream::Key>,
+        parent: ready::Target<'d>,
+    ) where
+        R: task::RequestTypes<'d>,
+    {
+        if requests.wake(wake) != 0 {
+            parent.wake();
+        }
+    }
+
+    fn released(
+        _: &mut Self::State,
+        requests: &mut schedule::Runtime<stream::Key, R::Incoming, conn::DataBlock, 9>,
+    ) where
+        R: task::RequestTypes<'d>,
+    {
+        requests.wake_egress();
+    }
+
+    fn closing<E: event::Evidence, O: Copy, M>(
+        &mut self,
+        _: &mut Self::State,
+        _: &mut machine::Connection<
+            'd, ServerRole, Self::Fields, Shared<resident::State<'d>>, rules::RejectPush, E,
         >,
-        book: &mut crate::server::task::Requests<'d, R, 9>,
-        tasks: &mut crate::server::task::TaskTable,
-        index: &mut crate::server::task::TaskIndex<R::Task>,
+        owner: O,
         mode: &mut M,
-        limits: crate::server::Config,
-        turn: &mut Turn<'_, '_, 'd, dope::manifold::network::listener::conn::Id<'d, ID>>,
-        connection: &mut crate::conn::machine::Connection<
-            'd,
-            crate::ServerRole,
-            Self::Fields,
-            o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>,
-        >,
-        key: crate::stream::Key,
-        boundary: sark_core::manifold::stream::Boundary,
+    ) where
+        M: life::Mode<O, stream::Key>,
+    {
+        mode.observe(life::Event::SessionClosing(owner));
+    }
+
+    fn deadline<D: timers::Policy<'d>>(
+        &self,
+        _: &Self::State,
+        timers: &D,
+        state: &mut D::State,
+    ) -> Option<clock::Deadline<'d>> {
+        D::controller(timers, state).and_then(|timer| timer.deadline())
+    }
+
+    fn begin<ID, M, P>(
+        router: Pin<&mut R>,
+        head: RetainedHead<<Self::Fields as section::Policy>::Block, Selected<Self::Fields>>,
+        book: &mut task::raw::Requests<'d, R, 9>,
+        tasks: &mut registry::Table,
+        index: &mut direct::Table<stream::Key, R::Task>,
+        mode: &mut M,
+        limits: server::Config,
+        turn: &mut Turn<'_, '_, 'd, Id<'d, ID>>,
+        conn: &mut machine::Connection<'d, ServerRole, Self::Fields, Shared<resident::State<'d>>>,
+        key: stream::Key,
+        boundary: Boundary,
         report: &mut P,
-    ) -> Result<core::ops::ControlFlow<crate::frame::numbers::ErrorCode>, crate::conn::Error>
+    ) -> Result<ControlFlow<numbers::ErrorCode>, conn::Error>
     where
-        ID: dope::core::driver::route::Identity + 'd,
-        R: crate::server::task::TaskCases<'d, ID>,
-        M: crate::server::task::Transitions<dope::manifold::network::listener::conn::Id<'d, ID>>,
-        P: Response<dope::manifold::network::listener::conn::Id<'d, ID>>;
+        ID: Identity + 'd,
+        R: task::raw::Cases<'d, ID>,
+        M: life::Mode<Id<'d, ID>, stream::Key, Observer: timers::Transitions>,
+        P: Response<exchange::Id<Id<'d, ID>, stream::Key>>;
 }
 
-pub type Slot<'id, 'a, C> = region::Value<region::Identity<'id>, slot::raw::Vacant<'a, C>>;
-pub type Ready<'id, 'a, I> =
-    region::Value<region::Identity<'id>, set::Entry<&'a set::State<I, usize, 3>, I, usize, 3>>;
-pub type Io<'id, 'a, I> = region::Value<region::Identity<'id>, &'a mut I>;
-pub type Begin<'id, 'a, 'row, C> = region::Value<
-    region::Identity<'id>,
-    slot::Occupied<'a, schedule::Vacant<'row, crate::stream::Key, C, conn::DataBlock, 7>>,
->;
-
-/// # Safety
-/// Publish only the selected call and return completed call payloads initialized.
-pub unsafe trait Application<'d> {
-    /// # Safety
-    /// The vacancy and ready entry belong to this same selected call.
-    unsafe fn begin_call<'id>(
-        head: Self::CallHead,
-        limits: &Self::CallLimits,
-        call: Begin<'id, '_, '_, Self::Call>,
-        ready: Ready<'id, '_, Self::CallIndex>,
-        boundary: sark_core::manifold::stream::Boundary,
-    );
-
-    type Call;
-    type CallHead;
-    type CallIo;
-    type CallIndex;
-    type CallLimits;
-
-    /// # Safety
-    /// The slot contains completed Input from the same IO and ready row.
-    /// Consume Input once and initialize the slot before returning.
-    unsafe fn respond_call<'id>(
-        call: Slot<'id, '_, Self::Call>,
-        ready: Ready<'id, '_, Self::CallIndex>,
-        io: Io<'id, '_, Self::CallIo>,
-        limits: &Self::CallLimits,
+pub trait Service<'d, R>: Spec<'d, R> {
+    fn close<E: event::Evidence, O: Copy>(
+        &mut self,
+        state: &mut Self::State,
+        carrier: &mut machine::Connection<
+            'd, ServerRole, Self::Fields, Shared<resident::State<'d>>, rules::RejectPush, E,
+        >,
+        owner: O,
     );
 }
 
@@ -243,14 +334,14 @@ pub trait Timed<'d, R>: Spec<'d, R, Timing = timing::On> {
 
 impl<'d, R> Spec<'d, R> for ()
 where
-    R: sark_core::manifold::task::app::Spec<'d>,
+    R: app::Spec<'d>,
 {
-    type Failure = core::convert::Infallible;
+    type Failure = Infallible;
     type Fields = R::Plan;
     type Egress = R::Egress;
     type State = ();
     type Timing = timing::On;
-    type Build = core::convert::Infallible;
+    type Build = Infallible;
 
     fn layout(&self) -> Layout {
         Layout::new(0, 0)
@@ -260,7 +351,7 @@ where
         Ok(())
     }
 
-    fn accepts(_: &<Self::Fields as sark_http::field::metadata::section::Policy>::Block) -> bool {
+    fn is_request(_: &<Self::Fields as section::Policy>::Block) -> bool {
         false
     }
 
@@ -279,26 +370,12 @@ where
         let mut events = drain::Events::new(read.turn.work());
         loop {
             match read.next(&mut events, ()).map_err(Error::Connection)? {
-                core::ops::ControlFlow::Break(()) => break,
-                core::ops::ControlFlow::Continue(event) => drop(event),
+                ControlFlow::Break(()) => break,
+                ControlFlow::Continue(event) => drop(event),
             }
         }
         Ok(events.finish())
     }
-
-    fn close<E: event::Evidence, O: Copy>(
-        &mut self,
-        _: &mut (),
-        _: &mut Connection<'d, Self, E, R>,
-        _: O,
-    ) {
-    }
-
-    fn wake(_: &mut (), _: schedule::Wake<crate::stream::Key>) -> bool {
-        false
-    }
-
-    fn released(_: &mut ()) {}
 
     fn activity(_: &()) -> schedule::Quiescence {
         schedule::Quiescence::Quiet
@@ -307,43 +384,35 @@ where
 
 impl<'d, R> Select<'d, R, R> for ()
 where
-    R: sark_core::manifold::task::app::Spec<'d>,
+    R: app::Spec<'d>,
 {
     const ENABLED: bool = false;
 
     fn begin<ID, M, P>(
-        router: std::pin::Pin<&mut R>,
-        head: sark_http::field::metadata::section::state::RetainedHead<
-            <Self::Fields as sark_http::field::metadata::section::Policy>::Block,
-            sark_http::field::metadata::section::state::Selected<Self::Fields>,
-        >,
-        book: &mut crate::server::task::Requests<'d, R, 9>,
-        tasks: &mut crate::server::task::TaskTable,
-        index: &mut crate::server::task::TaskIndex<R::Task>,
+        router: Pin<&mut R>,
+        head: RetainedHead<<Self::Fields as section::Policy>::Block, Selected<Self::Fields>>,
+        book: &mut task::raw::Requests<'d, R, 9>,
+        tasks: &mut registry::Table,
+        index: &mut direct::Table<stream::Key, R::Task>,
         mode: &mut M,
-        limits: crate::server::Config,
-        turn: &mut Turn<'_, '_, 'd, dope::manifold::network::listener::conn::Id<'d, ID>>,
-        connection: &mut crate::conn::machine::Connection<
-            'd,
-            crate::ServerRole,
-            Self::Fields,
-            o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>,
-        >,
-        key: crate::stream::Key,
-        boundary: sark_core::manifold::stream::Boundary,
+        limits: server::Config,
+        turn: &mut Turn<'_, '_, 'd, Id<'d, ID>>,
+        conn: &mut machine::Connection<'d, ServerRole, Self::Fields, Shared<resident::State<'d>>>,
+        key: stream::Key,
+        boundary: Boundary,
         report: &mut P,
-    ) -> Result<core::ops::ControlFlow<crate::frame::numbers::ErrorCode>, crate::conn::Error>
+    ) -> Result<ControlFlow<numbers::ErrorCode>, conn::Error>
     where
-        ID: dope::core::driver::route::Identity + 'd,
-        R: crate::server::task::TaskCases<'d, ID>,
-        M: crate::server::task::Transitions<dope::manifold::network::listener::conn::Id<'d, ID>>,
-        P: Response<dope::manifold::network::listener::conn::Id<'d, ID>>,
+        ID: Identity + 'd,
+        R: task::raw::Cases<'d, ID>,
+        M: life::Mode<Id<'d, ID>, stream::Key, Observer: timers::Transitions>,
+        P: Response<exchange::Id<Id<'d, ID>, stream::Key>>,
     {
         R::begin(
             router,
             head,
             book,
-            connection,
+            conn,
             key,
             boundary,
             turn.owner(),
@@ -355,14 +424,5 @@ where
             mode,
             report,
         )
-    }
-}
-
-impl<'d, R> Timed<'d, R> for ()
-where
-    R: sark_core::manifold::task::app::Spec<'d>,
-{
-    fn deadline(&self, _: &()) -> Option<clock::Deadline<'d>> {
-        None
     }
 }

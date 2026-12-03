@@ -1,7 +1,7 @@
 use common::{
     hpack::Fields,
     protocol::{
-        self, Session,
+        Session,
         rules::{Request, Settings},
         session::{self, Frame, Wire},
     },
@@ -29,8 +29,8 @@ fn accepts_trailers() {
             ..config::Config::default()
         })
         .expect("header limits");
-        let mut conn = Connection::<ServerRole, rules::RetainRaw<26>>::from_plan(plan)
-            .expect("prefixed header storage");
+        let mut conn: Connection<ServerRole, rules::RetainRaw<26>> =
+            plan.open().expect("prefixed header storage");
         Session::new(&mut conn).try_prime().expect("preface");
         let initial = Request::new(&[]).try_encode().expect("request head");
         conn.ingress()
@@ -76,7 +76,7 @@ fn accepts_trailers() {
                 }) if head.fields().get(b"x") == Some(value.as_slice())
             ));
             assert!(
-                Wire::new(conn.output().first())
+                Wire::new(conn.output().0)
                     .try_reset()
                     .expect("protocol wire fixture")
                     .is_none()
@@ -88,7 +88,7 @@ fn accepts_trailers() {
                     error: ErrorCode::ProtocolError,
                     validation: Some(rejected),
                     ..
-                }) if rejected.admit == sark_http::field::metadata::hpack::decode::limit::Admission::Exceeded
+                }) if rejected.admit == sark_http::field::metadata::hpack::decode::Admission::Exceeded
             ));
         }
     }
@@ -101,7 +101,7 @@ fn rejects_pseudo_trailer() {
         Entry::new(b"te", b"trailers"),
         Entry::new(b"content-length", b"0"),
     ] {
-        let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+        let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
         let initial = Frame::new(
             1,
             &Request::new(&[]).try_encode().expect("protocol fixture"),
@@ -143,7 +143,7 @@ fn rejects_pseudo_trailer() {
                 stream_id, error: ErrorCode::ProtocolError, ..
             }) if stream_id == Id::new(1).expect("fixture domain")
         ));
-        let rst = Wire::new(conn.output().first())
+        let rst = Wire::new(conn.output().0)
             .try_reset()
             .expect("protocol wire fixture")
             .expect("RST_STREAM emitted");
@@ -159,7 +159,7 @@ fn rejects_pseudo_trailer() {
 
 #[test]
 fn validates_continuation() {
-    let mut conn = protocol::try_connection::<ServerRole>().expect("protocol fixture");
+    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     let block = Fields::new(&[
         Entry::new(b":scheme", b"http"),
         Entry::new(b":path", b"/"),
@@ -191,7 +191,7 @@ fn validates_continuation() {
         })
         .expect("request CONTINUATION frame fits ingress");
     assert!(conn.ingress().poll_event().is_none());
-    let rst = Wire::new(conn.output().first())
+    let rst = Wire::new(conn.output().0)
         .try_reset()
         .expect("protocol wire fixture")
         .expect("RST_STREAM emitted");
@@ -235,7 +235,7 @@ fn rejects_split_limit() {
         })
         .expect("oversized CONTINUATION frame fits ingress");
     assert!(conn.ingress().poll_event().is_none());
-    let rst = Wire::new(conn.output().first())
+    let rst = Wire::new(conn.output().0)
         .try_reset()
         .expect("protocol wire fixture")
         .expect("RST_STREAM emitted");
@@ -249,6 +249,8 @@ fn rejects_split_limit() {
     assert!(
         !conn
             .status()
-            .has_stream(Id::new(1).expect("fixture domain"))
+            .streams()
+            .get(Id::new(1).expect("fixture domain"))
+            .is_some()
     );
 }

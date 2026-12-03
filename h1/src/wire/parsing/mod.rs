@@ -7,7 +7,7 @@ pub enum Rejection<'d> {
     Failed(Failure),
 }
 
-impl Rejection<'static> {
+impl<'d> Rejection<'d> {
     pub fn cold(
         error: sark_http::h1::head::Error<core::convert::Infallible, core::convert::Infallible>,
     ) -> Self {
@@ -32,7 +32,7 @@ impl<'d> From<Failure> for Rejection<'d> {
     }
 }
 
-impl From<core::convert::Infallible> for Rejection<'static> {
+impl<'d> From<core::convert::Infallible> for Rejection<'d> {
     fn from(never: core::convert::Infallible) -> Self {
         match never {}
     }

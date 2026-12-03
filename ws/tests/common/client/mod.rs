@@ -1,9 +1,12 @@
 pub mod topology;
 use std::{cell, net, task::Poll};
 
-use dope::core::executor::drive;
-use dope::core::executor::task;
+use dope::core::driver::life::creation;
+use dope::core::executor::task::{self, PollFn, wait};
+use dope::core::executor::{drive, session};
+use dope::core::io;
 use dope_test::fibers;
+use o3::alloc;
 use sark_ws::{
     client,
     client::{headers, mode},
@@ -15,6 +18,7 @@ pub enum Failure {
     Runtime(drive::Error),
     Guard(fibers::Run),
     Client(client::Error),
+    Active(client::Active<wait::Cause>),
 }
 
 /// Events captured from one installed WebSocket client.
@@ -81,10 +85,16 @@ impl Probe {
         self
     }
 
-    pub fn run<Report: dope::core::io::Report>(
+    pub fn run<Report: io::Report>(
         self,
         goal: Goal<'_>,
         policy: &mut Report,
+        finish: impl for<'cause> FnOnce(
+            Result<
+                Result<session::Result<Result<Observation, Failure>>, topology::Error>,
+                creation::Cause<'cause, &'cause alloc::Error>,
+            >,
+        ) -> Result<Observation, Failure>,
     ) -> Result<Observation, Failure> {
         let state = cell::Cell::new(Observation::default());
         let hook = Capture {
@@ -102,9 +112,7 @@ impl Probe {
                         fibers::TEST
                             .try_run(app, handle.wait_active())
                             .map_err(Failure::Guard)?
-                            .as_ref()
-                            .map_err(|cause| cause.cause())
-                            .expect("WebSocket opening");
+                            .map_err(|cause| Failure::Active(cause.cause()))?;
                     }
                     match goal {
                         Goal::Open => return Ok(state.take()),
@@ -119,7 +127,7 @@ impl Probe {
                     fibers::TEST
                         .try_run(
                             app,
-                            task::poll_fn(|cx| {
+                            PollFn::new(|cx| {
                                 let observed = state.take();
                                 let ready = if closing {
                                     observed.close.is_some()
@@ -138,6 +146,7 @@ impl Probe {
                     Ok(state.take())
                 },
                 policy,
+                finish,
             );
         result.map_err(Failure::Topology)?
     }

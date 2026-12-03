@@ -72,8 +72,8 @@ where
         deadline: impl policies::Policy<'d, ListenerId>,
     ) -> listener::Install<'w, ListenerId, env::Bundle<tcp::Tcp, W, P>, R> {
         let timing = match deadline.timeout(self.head_timeout) {
-            Some(timeout) => handler::Timing::timeout(timeout),
-            None => handler::Timing::managed(),
+            Some(timeout) => handler::Timing::Timeout(timeout),
+            None => handler::Timing::Managed,
         };
         listener::Install::new(self.listener, wire)
             .with_bound(bound)

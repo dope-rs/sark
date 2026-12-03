@@ -2,7 +2,7 @@ use std::convert::Infallible;
 
 use crate::{Error, Failure, Safety, reply, timeout};
 use dope::core::driver::schedule::clock::Check;
-use dope::core::executor::task::{Context, Fiber, poll_fn, time::budget};
+use dope::core::executor::task::{Fiber, PollFn, context::Context, time::budget};
 use reply::decode::Decoder;
 use sark_http::payload::compress::inflate::Checked;
 
@@ -12,7 +12,7 @@ pub(crate) fn scoped<'app, 'd, E>(
     check: Option<Check<'d, budget::Elapsed>>,
 ) -> impl Fiber<'d, Output = Result<reply::Scoped<'app, 'd>, Failure<E>>> {
     let mut response = Some(response);
-    poll_fn(move |context: &mut Context<'_, 'd>| {
+    PollFn::new(move |context: &mut Context<'_, 'd>| {
         use std::task::Poll;
 
         let Some(response) = response.take() else {

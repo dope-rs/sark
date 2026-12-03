@@ -1,3 +1,4 @@
+use sark_h3::manifold::server::task::ingress::head;
 use std::{net::SocketAddr, rc::Rc};
 
 use dope::core::control;
@@ -22,7 +23,7 @@ use super::{
 #[coordinate]
 pub(crate) struct Native<'a, 'd, A, O>
 where
-    A: server::Application<'d, LISTENER>,
+    A: head::Application<'d, LISTENER>,
     O: server::Mode<'d, LISTENER>,
 {
     #[pin]
@@ -61,7 +62,7 @@ where
 
 impl<'a, 'd, A, O> Native<'a, 'd, A, O>
 where
-    A: server::Application<'d, LISTENER>,
+    A: head::Application<'d, LISTENER>,
     O: server::Mode<'d, LISTENER>,
 {
     fn coordinate(mut this: native_coord::Fields<'_, 'a, 'd, A, O>) -> control::Flow {

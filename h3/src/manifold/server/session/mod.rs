@@ -1,4 +1,7 @@
-use sark_http::{field::metadata::section::rules, payload::compress::dynamic::hash};
+use sark_http::{
+    field::metadata::{block, section::rules},
+    payload::compress::dynamic::hash,
+};
 
 use crate::manifold::{
     Phase,
@@ -6,37 +9,34 @@ use crate::manifold::{
 };
 pub(super) mod egress;
 pub(in crate::manifold) mod finish;
-pub(super) mod input;
-mod retire;
 use std::pin;
 
 use dope::core::driver::schedule::clock;
 use dope_quic::{
     conn::{id, scope, stream::resident::Handle},
-    errors, stream,
+    errors,
+    stream::{self, release, send::admit::Cause},
     wire::stream::Id,
 };
+use finish::Retire;
 use flow::report::Report;
 use io::ingress::schedule;
+use o3::{buffer::hold::evidence, depot::arena::hash::errors::Create};
 use owners::Projection;
-use requests::{
-    book,
-    exchange::{Reset, Termination},
-};
-use retire::Retire;
+use requests::exchange::{Reset, Termination};
 use sark_core::{
     deadline::Poll,
     life::{self, audit, exchange, session},
 };
 
 use crate::{
-    conn::{io, io::write::Gate},
+    conn::{self, io, io::write::Gate},
     frame,
     link::Flush,
     manifold,
     manifold::{
         flow, owners, requests,
-        server::{self, deadline, failure, rotation},
+        server::{self, deadline, failure, rotation, startup, task::ingress::head},
     },
 };
 
@@ -52,51 +52,50 @@ pub(super) enum Drive {
 }
 
 pub(in crate::manifold) fn discard_response<C: Copy>(
-    h3: &mut manifold::Session<'_, impl rules::Policy, sark_http::field::metadata::block::Plan>,
+    h3: &mut manifold::Session<'_, impl rules::Policy, block::Plan>,
     life: &mut impl life::Mode<C, Id>,
     handle: C,
     stream: Id,
-) -> Result<(), crate::conn::Error> {
+) -> Result<(), conn::Error> {
     let (retired, result) = match h3.h3_mut().queues.discard(stream) {
         Ok(retired) => (retired, Ok(())),
         Err((error, retired)) => (retired, Err(error)),
     };
-    Projection::new(life, handle).discarded(retired, stream, stream::send::admit::Cause::Reset);
+    Projection::new(life, handle).discarded(retired, stream, Cause::Reset);
     result
 }
 
 pub struct Session<
     'd,
-    A: server::Application<'d, ID>,
+    A: head::Application<'d, ID>,
     const ID: u8,
     L: rotation::Policy<'d> = session::Disabled,
     E = deadline::Disabled,
-    M: dope_quic::stream::release::Mode = o3::buffer::hold::evidence::Off,
+    M: release::Mode = evidence::Off,
 > {
-    pub(in crate::manifold) h3:
-        manifold::Session<'d, A::Plan, sark_http::field::metadata::block::Plan>,
-    pub(in crate::manifold) requests: book::Book<'d, A, M, ID>,
+    pub(in crate::manifold) h3: manifold::Session<'d, A::Plan, block::Plan>,
+    pub(in crate::manifold) requests: server::raw::Book<'d, A, M, ID>,
     pub(super) rotation: L::Drain,
     pub(in crate::manifold) deadline: E,
 }
 
 impl<
     'd,
-    A: server::Application<'d, ID>,
+    A: head::Application<'d, ID>,
     L: rotation::Policy<'d>,
     E: State<'d>,
-    M: dope_quic::stream::release::Mode,
+    M: release::Mode,
     const ID: u8,
 > Session<'d, A, ID, L, E, M>
 {
     pub(super) fn try_new<P: deadline::Policy<'d, State = E>>(
-        config: &server::Setup,
+        config: &startup::Setup,
         policy: &P,
         seed: hash::Seed,
     ) -> Result<Self, Build> {
         let mut h3 =
             manifold::Session::from_seed(config.protocol.clone(), seed).map_err(Build::Protocol)?;
-        let requests = book::Book::try_new(config.requests).map_err(Build::Requests)?;
+        let requests = server::raw::Book::try_new(config).map_err(Build::Requests)?;
         let deadline = policy
             .try_state(config.requests.capacity())
             .map_err(Build::Deadlines)?;
@@ -158,12 +157,11 @@ impl<
             Poll::Renewed => return Ok(Drive::Progress),
             Poll::Expired(due) => due,
         };
-        let Some(item) = self.requests.resolve_due(due) else {
+        let Some(id) = self.requests.entries.try_id(due.key) else {
             return Ok(Drive::Progress);
         };
-        let id = item.id();
         let flow = exchange::Id::new(handle, id.stream_id());
-        let expiry = flow.begin_expiry(life, item.phase());
+        let expiry = flow.begin_expiry(life, due.phase);
         let resident = self
             .h3
             .bind(conn, id.local())
@@ -191,13 +189,26 @@ impl<
                     .map_err(deadline::Expire::Request)?;
             }
         }
-        let retired = finish::release(self, conn, id, now).map_err(|error| match error {
+        let retired = self.release(conn, id, now).map_err(|error| match error {
             Retire::Target(error) => deadline::Expire::Target(error),
             Retire::Schedule(error) => deadline::Expire::Schedule(error),
         });
         expiry.finish(life);
         retired?;
         Ok(Drive::Progress)
+    }
+
+    fn release<R: stream::Recv>(
+        &mut self,
+        quic: &mut scope::Access<'_, 'd, ID, R>,
+        id: requests::Id,
+        now: clock::Moment<'d>,
+    ) -> Result<(), Retire> {
+        finish::retained(&mut self.deadline, id, now)?;
+        if !self.requests.entries.contains(id) {
+            finish::retire_slot(&mut self.h3, quic, id, false)?;
+        }
+        Ok(())
     }
 
     pub(in crate::manifold::server) fn finish<R, O>(
@@ -213,7 +224,7 @@ impl<
         R: stream::Recv,
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
     {
-        let retired = finish::release(self, quic, id, now);
+        let retired = self.release(quic, id, now);
         flow.retire(life, outcome);
         retired
     }
@@ -258,7 +269,7 @@ impl<
             rotation,
             deadline,
         } = self;
-        let closed = owners::Projection::new(life, handle).close(h3);
+        let closed = Projection::new(life, handle).close(h3);
         let snapshot = requests.drain_owned(app, life, handle);
         let owners = usize::from(!snapshot.is_zero(REQUEST_ROOTS));
         let snapshot = closed.apply(
@@ -281,7 +292,7 @@ impl<
     pub(super) fn egress_work(&self) -> Option<egress::Work> {
         let h3 = self.h3.h3();
         match (
-            h3.queues.has_write(&h3.qpack.feedback) || h3.qpack.has_pending_encoder(),
+            h3.queues.has_write(&h3.qpack.feedback) || h3.qpack.is_pending(),
             h3.session.write_gate(),
             !self.requests.entries.is_empty::<true>(),
         ) {
@@ -314,7 +325,7 @@ impl<
         let finished = self.requests.try_finish(
             id,
             app,
-            server::Head {
+            head::Head {
                 h3: &mut self.h3,
                 deadline: &mut self.deadline,
                 life,
@@ -343,7 +354,7 @@ impl<
             Err(requests::Error::Lookup(error)) => life.diagnostic(&error),
             Err(requests::Error::Identity) => {}
             Err(error) => {
-                let code = server::request_error_code(error);
+                let code = error.code();
                 self.reject(life, quic, handle, id, code, now)
             }
         }
@@ -383,7 +394,7 @@ impl<
         match self.requests.reset(id, proof) {
             Ok(Reset::Cancelled | Reset::Missing) => {}
             Err(error) => {
-                manifold::close_connection_scoped(quic, server::request_error_code(error));
+                manifold::close_connection_scoped(quic, error.code());
                 return;
             }
         }
@@ -398,6 +409,27 @@ impl<
         ) {
             manifold::close_connection_scoped(quic, error.code());
         }
+    }
+
+    pub(in crate::manifold::server) fn reject_new<'scope, O, R>(
+        &mut self,
+        life: &mut O,
+        quic: &mut scope::Access<'scope, 'd, ID, R>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+        resident: Handle<'scope>,
+        failure: Create<requests::Tag>,
+    ) where
+        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,
+        R: stream::Recv,
+    {
+        let code = match failure {
+            Create::Full { .. } => frame::ErrorCode::ExcessiveLoad,
+            Create::Occupied { .. } => {
+                manifold::close_connection_scoped(quic, frame::ErrorCode::Internal);
+                return;
+            }
+        };
+        self.reject_fresh(life, quic, handle, resident, code);
     }
 
     pub(in crate::manifold::server) fn reject_fresh<
@@ -415,13 +447,17 @@ impl<
         let stream = resident.id();
         let flow = exchange::Id::new(handle, stream);
         life.observe(life::Event::ExchangeOpened(flow));
-        let rejected = (|| -> Result<(), manifold::Error> {
-            self.h3.ingress().reject(quic, stream)?;
+        let rejected: Result<(), manifold::Error> = 'reject: {
+            if let Err(error) = self.h3.ingress().reject(quic, stream) {
+                break 'reject Err(error);
+            }
             let app = errors::Code::from_u16(code.wire_code());
-            quic.try_stop(resident, app)?;
+            if let Err(error) = quic.try_stop(resident, app) {
+                break 'reject Err(error.into());
+            }
             Projection::new(life, handle).reset_bound(quic, resident, code);
             Ok(())
-        })();
+        };
         flow.retire(life, life::Outcome::Rejected);
         if let Err(error) = rejected {
             manifold::close_connection_scoped(quic, error.code());

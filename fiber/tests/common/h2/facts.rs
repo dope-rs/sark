@@ -2,7 +2,10 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 
 use dope::core::driver::schedule::clock::timer::Timer;
 use dope::core::executor::task::{Fiber, time::sleep};
-use o3::buffer::{storage, write::{self, SpareExt as _}};
+use o3::buffer::{
+    storage,
+    write::{self, SpareExt as _},
+};
 
 pub const ROUTE: u8 = 0;
 

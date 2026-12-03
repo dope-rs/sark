@@ -1,5 +1,6 @@
 use o3::buffer::segments;
 use sark_core::manifold::{Invoke, Route};
+use sark_core::route::Schema;
 use sark_http::payload::response::Body as _;
 use sark_http::payload::response::dispatch;
 use std::convert::Infallible;
@@ -29,24 +30,34 @@ pub struct Fairness<'a, F> {
 }
 
 impl<F: Fn()> Route<Self> for Fairness<'_, F> {
-    type Request = Request<'static>;
+    type Request = Request;
     type Kind = dispatch::Sync;
     type Stream<'d> = dispatch::Never;
     type Bound<'d> = bound::Unbounded;
 }
 
 impl<'d, 'value, F: Fn()>
-    Invoke<'d, Self, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>, Infallible>
-    for Fairness<'_, F>
+    Invoke<
+        'd,
+        Self,
+        &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+        Infallible,
+    > for Fairness<'_, F>
 {
     type Response<'req>
-        = Fixed<[Entry<'req>; 1], &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>
+        =
+        Fixed<[Entry<'req>; 1], &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>
     where
         'd: 'req,
         Self: 'req;
 
     fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
-        request: Request<'req, O, &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>,
+        request: <Request as Schema>::View<
+            'req,
+            'd,
+            O,
+            &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+        >,
         state: &'state Self,
     ) -> Self::Response<'req>
     where

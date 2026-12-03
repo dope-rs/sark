@@ -1,18 +1,27 @@
+use std::convert::Infallible;
+
 use dope_quic::wire::{
     stream::{Id, Kind},
     varint,
 };
-use o3::buffer::{hold, resident, segments, storage};
+use o3::{
+    buffer::{hold, resident, segments, storage},
+    depot::capacity,
+};
 use sark_core::manifold::stream::Boundary;
-use sark_http::{self, field, field::metadata::section::rules, payload::response::Method};
+use sark_http::{
+    self, field,
+    field::metadata::{block, section::rules},
+    payload::response::Method,
+};
 
 use crate::{
     conn,
     conn::{
         event,
         io::{
-            Stream,
-            outbound::{Prepared, Section},
+            Prepared, Stream,
+            prepared::Section,
             write::{Entry, budget},
         },
         push,
@@ -29,14 +38,12 @@ pub struct Send<
     'd,
     P: rules::Policy = rules::RetainRaw,
     A: rules::Push = rules::RejectPush,
-    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+    H: block::Initial = block::Response,
 > {
     conn: &'a mut conn::Connection<'d, P, A, H>,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
-    Send<'a, 'd, P, A, H>
-{
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P, A, H> {
     pub const fn new(conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
@@ -62,8 +69,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::bl
 
         let conn = self.conn;
         let target = target.into();
-        let encoder_capacity =
-            o3::depot::capacity::Count::new((conn.qpack.qpack_encoder.maximum() / 32) as u32);
+        let capacity = capacity::Count::new((conn.qpack.qpack_encoder.maximum() / 32) as u32);
         let (fields, method) = Section::frame(
             target,
             TYPE_HEADERS,
@@ -89,7 +95,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::bl
             &mut conn.queues,
             conn.session.qpack_encoder,
             &mut conn.qpack.pending_encoder,
-            encoder_capacity,
+            capacity,
         );
         let retained = pending.commit(None, Boundary::More)?;
         if let Some(outgoing) = outgoing {
@@ -107,8 +113,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::bl
         let conn = self.conn;
         let target = target.into();
         let data = frame::Data::new(data).map_err(conn::Error::Parse)?;
-        let prefix =
-            crate::frame::Prefix::try_encode(&data, crate::frame::Wire::encoded_len(&data))?;
+        let prefix = frame::Prefix::try_encode(&data, frame::Wire::encoded_len(&data))?;
         conn.queues.enqueue(
             target,
             Entry::single(budget::WriteClass::Regular, prefix, boundary),
@@ -137,8 +142,9 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::bl
     ) -> Result<(), conn::Error> {
         let conn = self.conn;
         let target = target.into();
-        let mut data =
-            segments::raw::Data::<'d, (), core::convert::Infallible>::new(storage::Shared::<resident::State<'_>>::from(data));
+        let mut data = segments::raw::Data::<'d, (), Infallible>::new(storage::Shared::<
+            resident::State<'_>,
+        >::from(data));
         conn.reply()
             .send(target, &mut data, boundary)
             .map_err(|(error, _)| error)?;
@@ -174,8 +180,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::bl
                 cutoff,
             }));
         }
-        let encoder_capacity =
-            o3::depot::capacity::Count::new((conn.qpack.qpack_encoder.maximum() / 32) as u32);
+        let capacity = capacity::Count::new((conn.qpack.qpack_encoder.maximum() / 32) as u32);
         let prepared = encoder::Prepared::prepare(
             &mut conn.qpack.qpack_encoder,
             target.stream_id().get(),
@@ -211,7 +216,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::bl
             &mut conn.queues,
             conn.session.qpack_encoder,
             &mut conn.qpack.pending_encoder,
-            encoder_capacity,
+            capacity,
         );
         let retained = pending.commit(None, Boundary::More)?;
         promise.commit();
@@ -277,8 +282,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::bl
     fn control(self, control: frame::Control) -> Result<(), conn::Error> {
         let conn = self.conn;
         let stream = conn.session.control.ok_or(conn::Error::ControlMissing)?;
-        let prefix =
-            crate::frame::Prefix::try_encode(&control, crate::frame::Wire::encoded_len(&control))?;
+        let prefix = frame::Prefix::try_encode(&control, frame::Wire::encoded_len(&control))?;
         conn.queues.enqueue(stream, prefix)
     }
 }

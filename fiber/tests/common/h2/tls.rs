@@ -1,39 +1,75 @@
-use std::{cell::Cell, convert::Infallible, iter, sync::Arc};
+use sark_core::life::exchange;
+use std::{
+    cell::Cell,
+    convert::Infallible,
+    fmt, io, iter, mem,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    task::Poll,
+};
 
 use dope::{
     core::{
-        driver::{route::KeyTag, route::table::conn::Capacity, settings},
-        io::socket::{self, Listener},
+        driver::{
+            route::{KeyTag, table::conn::Capacity},
+            settings,
+        },
+        executor::task::PollFn,
+        io::socket,
     },
     manifold::network::{
-        listener::{config, conn},
-        wire,
+        listener::{
+            config::{Flights, Prepared},
+            conn::Id,
+        },
+        wire::{open, terminal},
     },
-    net::tcp,
+    net::{link::egress, tcp},
 };
 use dope_test::{alloc::Tracker, fibers::Yield};
 use dope_tls::{
-    config::raw::Identity,
     rustls,
     tls::{Tls, roles},
 };
-use o3::depot::{capacity, heap};
-use sark_core::manifold::stream::Boundary;
-use sark_grpc::{Code as GrpcCode, metadata, protocol::request, server::call};
-use sark_h2::server::{
-    app,
-    runtime::{self, Plan},
-    task::{
-        self,
-        timers::{Controller, Policy},
+use o3::{
+    alloc,
+    base::cell::region,
+    depot::{capacity, heap, index::set},
+    mem::slot,
+};
+use sark_core::{
+    deadline::config::Config,
+    manifold::{schedule, stream::Boundary},
+};
+use sark_grpc::{
+    Code, metadata,
+    protocol::request,
+    server::{
+        call,
+        config::{Call, Limits},
+        runtime::{run, state},
     },
+};
+use sark_h2::{
+    conn::{self, DataBlock},
+    frame::numbers::ErrorCode,
+    server::{
+        app::{self, Fault},
+        task::{
+            self,
+            timers::{Controller, Policy},
+        },
+    },
+    stream::Key,
 };
 use sark_http::{
     field::{self, Entry, Pseudo, Value},
-    payload::{fixed, response::status::Code},
+    payload::{fixed, response::status},
 };
 
-use crate::common::client::tls::SEED;
+use crate::common::{
+    h2::apps::{DuplexEcho, DuplexReq},
+    route::body::tunnels::Connect,
+};
 
 pub const RESPONSE: &[u8] = b"shared async route";
 pub const UNARY: &[u8] = b"/benchmark.BenchmarkService/GetSum";
@@ -52,16 +88,32 @@ pub struct State(pub Cell<usize>, pub bool);
 
 pub struct WireFaults<'a> {
     pub opens: &'a Cell<usize>,
-    pub terminals: &'a Cell<Result<usize, &'static str>>,
+    pub terminals: &'a Cell<Result<usize, &'a str>>,
 }
 
-impl<'d> app::Response<conn::Id<'d, KeyTag<2>>> for WireFaults<'_> {
-    fn response(
-        &mut self,
-        _: conn::Id<'d, KeyTag<2>>,
-        _: sark_h2::stream::Key,
-        _: &dyn std::fmt::Debug,
+impl<'d> app::Response<exchange::Id<Id<'d, KeyTag<2>>, Key>> for WireFaults<'_> {
+    type Target = Self;
+
+    fn target(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+
+    fn response<E: fmt::Debug + ?Sized>(
+        target: &mut Self::Target,
+        _: exchange::Id<Id<'d, KeyTag<2>>, Key>,
+        _: &E,
     ) {
+        target.terminals.set(
+            target
+                .terminals
+                .get()
+                .and(Err("unexpected H2 task wire failure")),
+        );
+    }
+}
+
+impl<'d> app::Diagnostic<Infallible, Id<'d, KeyTag<2>>> for WireFaults<'_> {
+    fn diagnostic(&mut self, _: Id<'d, KeyTag<2>>, _: app::Error<Infallible>) {
         self.terminals.set(
             self.terminals
                 .get()
@@ -70,20 +122,25 @@ impl<'d> app::Response<conn::Id<'d, KeyTag<2>>> for WireFaults<'_> {
     }
 }
 
-impl<'d> app::Diagnostic<Infallible, conn::Id<'d, KeyTag<2>>> for WireFaults<'_> {
-    fn diagnostic(&mut self, _: conn::Id<'d, KeyTag<2>>, _: app::Error<Infallible>) {
-        self.terminals.set(
-            self.terminals
+impl<'d> app::Response<Id<'d, KeyTag<2>>> for WireFaults<'_> {
+    type Target = Self;
+
+    fn target(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+
+    fn response<E: fmt::Debug + ?Sized>(target: &mut Self::Target, _: Id<'d, KeyTag<2>>, _: &E) {
+        target.terminals.set(
+            target
+                .terminals
                 .get()
                 .and(Err("unexpected H2 task wire failure")),
         );
     }
 }
 
-impl<'d> runtime::app::Fault<'d, Tls<roles::Server>, Infallible, KeyTag<2>, task::Build>
-    for WireFaults<'_>
-{
-    fn open<'w>(&mut self, cause: wire::open::Error<'w, Tls<roles::Server>>)
+impl<'d> Fault<'d, Tls<roles::Server>, Infallible, KeyTag<2>, task::Build> for WireFaults<'_> {
+    fn open<'w>(&mut self, cause: open::Error<'w, Tls<roles::Server>>)
     where
         'd: 'w,
     {
@@ -98,11 +155,8 @@ impl<'d> runtime::app::Fault<'d, Tls<roles::Server>, Infallible, KeyTag<2>, task
         self.opens.set(self.opens.get() + 1);
     }
 
-    fn wire<'w>(
-        &mut self,
-        id: conn::Id<'d, KeyTag<2>>,
-        cause: wire::terminal::Error<'w, Tls<roles::Server>>,
-    ) where
+    fn wire<'w>(&mut self, id: Id<'d, KeyTag<2>>, cause: terminal::Error<'w, Tls<roles::Server>>)
+    where
         'd: 'w,
     {
         assert_eq!(id.index().get(), 0);
@@ -111,7 +165,7 @@ impl<'d> runtime::app::Fault<'d, Tls<roles::Server>, Infallible, KeyTag<2>, task
             matches!(
                 &cause,
                 dope_tls::Error::Io(error)
-                    if error.kind() == std::io::ErrorKind::UnexpectedEof
+                    if error.kind() == io::ErrorKind::UnexpectedEof
             ),
             "{cause:?}"
         );
@@ -128,25 +182,13 @@ impl<'d> runtime::app::Fault<'d, Tls<roles::Server>, Infallible, KeyTag<2>, task
         );
     }
 
-    fn output(&mut self, _: conn::Id<'d, KeyTag<2>>, _: runtime::output::Failure) {
+    fn failed(&mut self, _: Id<'d, KeyTag<2>>, cause: app::Error<Infallible>) -> ErrorCode {
         self.terminals.set(
             self.terminals
                 .get()
                 .and(Err("unexpected H2 task wire failure")),
         );
-    }
-
-    fn failed(
-        &mut self,
-        _: conn::Id<'d, KeyTag<2>>,
-        cause: app::Error<Infallible>,
-    ) -> sark_h2::frame::numbers::ErrorCode {
-        self.terminals.set(
-            self.terminals
-                .get()
-                .and(Err("unexpected H2 task wire failure")),
-        );
-        sark_h2::frame::numbers::ErrorCode::from(&cause)
+        ErrorCode::from(&cause)
     }
 }
 
@@ -155,43 +197,56 @@ pub struct MixedFaults<'a> {
     pub pressure: bool,
 }
 
-impl<'d> app::Response<conn::Id<'d, KeyTag<2>>> for MixedFaults<'_> {
-    fn response(
-        &mut self,
-        _: conn::Id<'d, KeyTag<2>>,
-        _: sark_h2::stream::Key,
-        cause: &dyn std::fmt::Debug,
+impl<'d> app::Response<exchange::Id<Id<'d, KeyTag<2>>, Key>> for MixedFaults<'_> {
+    type Target = Self;
+
+    fn target(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+
+    fn response<E: fmt::Debug + ?Sized>(
+        target: &mut Self::Target,
+        _: exchange::Id<Id<'d, KeyTag<2>>, Key>,
+        cause: &E,
     ) {
-        let previous = self.terminal.replace(Ok(None));
-        self.terminal
+        let previous = target.terminal.replace(Ok(None));
+        target
+            .terminal
             .set(previous.and(Err(format!("mixed response: {cause:?}"))));
     }
 }
 
-impl<'d> app::Diagnostic<sark_grpc::server::runtime::run::Failure, conn::Id<'d, KeyTag<2>>>
-    for MixedFaults<'_>
-{
-    fn diagnostic(
-        &mut self,
-        _: conn::Id<'d, KeyTag<2>>,
-        cause: app::Error<sark_grpc::server::runtime::run::Failure>,
-    ) {
+impl<'d> app::Diagnostic<run::Failure, Id<'d, KeyTag<2>>> for MixedFaults<'_> {
+    fn diagnostic(&mut self, _: Id<'d, KeyTag<2>>, cause: app::Error<run::Failure>) {
         let previous = self.terminal.replace(Ok(None));
         self.terminal
             .set(previous.and(Err(format!("mixed drive: {cause:?}"))));
     }
 }
 
-impl<'d>
-    runtime::app::Fault<
-        'd,
-        Tls<roles::Server>,
-        sark_grpc::server::runtime::run::Failure,
-        KeyTag<2>,
-        task::Build<sark_grpc::server::runtime::state::Error>,
-    > for MixedFaults<'_>
+impl<'d> app::Response<Id<'d, KeyTag<2>>> for MixedFaults<'_> {
+    type Target = Self;
+
+    fn target(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+
+    fn response<E: fmt::Debug + ?Sized>(
+        target: &mut Self::Target,
+        _: Id<'d, KeyTag<2>>,
+        cause: &E,
+    ) {
+        let previous = target.terminal.replace(Ok(None));
+        target
+            .terminal
+            .set(previous.and(Err(format!("mixed output: {cause:?}"))));
+    }
+}
+
+impl<'d> Fault<'d, Tls<roles::Server>, run::Failure, KeyTag<2>, task::Build<state::Error>>
+    for MixedFaults<'_>
 {
-    fn open<'w>(&mut self, cause: wire::open::Error<'w, Tls<roles::Server>>)
+    fn open<'w>(&mut self, cause: open::Error<'w, Tls<roles::Server>>)
     where
         'd: 'w,
     {
@@ -200,11 +255,8 @@ impl<'d>
             .set(previous.and(Err(format!("mixed TLS open: {:?}", cause.into_cause()))));
     }
 
-    fn wire<'w>(
-        &mut self,
-        _: conn::Id<'d, KeyTag<2>>,
-        cause: wire::terminal::Error<'w, Tls<roles::Server>>,
-    ) where
+    fn wire<'w>(&mut self, _: Id<'d, KeyTag<2>>, cause: terminal::Error<'w, Tls<roles::Server>>)
+    where
         'd: 'w,
     {
         let previous = self.terminal.replace(Ok(None));
@@ -212,12 +264,12 @@ impl<'d>
             .set(previous.and(Err(format!("mixed wire: {:?}", cause.into_parts().0))));
     }
 
-    fn construction(&mut self, cause: task::Build<sark_grpc::server::runtime::state::Error>) {
+    fn construction(&mut self, cause: task::Build<state::Error>) {
         assert!(
             matches!(
                 cause,
                 task::Build::Deadlines(
-                    heap::Error::Allocation { capacity, error: o3::alloc::Exhausted, .. }
+                    heap::Error::Allocation { capacity, error: alloc::Exhausted, .. }
                 ) if capacity.raw() == 2
             ),
             "{cause:?}"
@@ -230,23 +282,13 @@ impl<'d>
         });
     }
 
-    fn output(&mut self, _: conn::Id<'d, KeyTag<2>>, cause: runtime::output::Failure) {
-        let previous = self.terminal.replace(Ok(None));
-        self.terminal
-            .set(previous.and(Err(format!("mixed output: {cause:?}"))));
-    }
-
-    fn failed(
-        &mut self,
-        _: conn::Id<'d, KeyTag<2>>,
-        cause: app::Error<sark_grpc::server::runtime::run::Failure>,
-    ) -> sark_h2::frame::numbers::ErrorCode {
+    fn failed(&mut self, _: Id<'d, KeyTag<2>>, cause: app::Error<run::Failure>) -> ErrorCode {
         let previous = self.terminal.replace(Ok(None));
         self.terminal.set(match (self.pressure, &cause) {
-            (false, app::Error::Connection(sark_h2::conn::Error::CriticalDeadline))
+            (false, app::Error::Connection(conn::Error::CriticalDeadline))
             | (
                 true,
-                app::Error::Connection(sark_h2::conn::Error::HeaderDecodeFull {
+                app::Error::Connection(conn::Error::HeaderDecodeFull {
                     used: 1,
                     limit: 1,
                 }),
@@ -257,11 +299,11 @@ impl<'d>
             },
             _ => previous.and(Err(format!("mixed drive: {cause:?}"))),
         });
-        sark_h2::frame::numbers::ErrorCode::from(&cause)
+        ErrorCode::from(&cause)
     }
 }
 
-pub struct Deadlines(pub sark_core::deadline::config::Config, pub bool);
+pub struct Deadlines(pub Config, pub bool);
 
 impl<'d> Policy<'d> for Deadlines {
     const ENABLED: bool = true;
@@ -282,34 +324,31 @@ impl<'d> Policy<'d> for Deadlines {
 
 #[sark_fiber::response(raw)]
 pub struct Reply<'d> {
-    status: Code,
+    status: status::Code,
     body: fixed::Body<'d>,
 }
 
 #[sark_fiber::handler]
-pub async fn shared(request: super::apps::DuplexReq, state: &State) -> Reply<'d> {
+pub(crate) async fn shared(request: DuplexReq, state: &State) -> Reply<'d> {
     if !request.marker.is_empty() {
         drop(request);
-        dope::core::executor::task::poll_fn(|_| std::task::Poll::<()>::Pending).await;
+        PollFn::new(|_| Poll::<()>::Pending).await;
     }
     Yield::new().await;
     state.0.set(state.0.get() + 1);
     Reply {
-        status: Code::OK,
+        status: status::Code::OK,
         body: fixed::Body::new(RESPONSE),
     }
 }
 
 #[sark_fiber::duplex]
-pub fn half_close(
-    _: crate::common::route::body::tunnels::Connect,
-    state: &State,
-) -> super::apps::DuplexEcho {
-    super::apps::DuplexEcho(if state.1 { 1 } else { 3 })
+pub(crate) fn half_close(_: Connect, state: &State) -> DuplexEcho {
+    DuplexEcho(if state.1 { 1 } else { 3 })
 }
 
 sark_fiber::define_route! {
-    pub Shared: State => {
+    pub(crate) Shared: State => {
         GET "/shared" => request(header) async(capacity = 1, body = discarded) shared,
         CONNECT "*" => half_close,
     }
@@ -319,44 +358,49 @@ pub struct Rpc;
 
 // SAFETY: the native issuer pairs each selected call with its ready entry and IO root;
 // respond consumes the original Input and returns the selected output initialized.
-unsafe impl<'d> sark_h2::server::app::Application<'d> for Rpc {
-    type Call = call::State<
+unsafe impl<'d> call::raw::Application<'d> for Rpc {
+    type Call = call::raw::State<
         'd,
         request::Head,
         iter::Take<iter::Repeat<[u8; 0]>>,
-        GrpcCode,
+        Code,
         metadata::Decoded,
     >;
-    type CallIo = sark_grpc::server::runtime::state::Io<'d>;
-    type CallIndex = sark_grpc::server::config::Call;
-    type CallHead = request::Head;
-    type CallLimits = sark_grpc::server::config::Limits;
 
     unsafe fn begin_call<'id>(
-        head: Self::CallHead,
-        limits: &Self::CallLimits,
-        call: app::Begin<'id, '_, '_, Self::Call>,
-        ready: app::Ready<'id, '_, Self::CallIndex>,
+        head: request::Head,
+        limits: &Limits,
+        call: region::Value<
+            region::Identity<'id>,
+            slot::Occupied<'_, schedule::Vacant<'_, Key, Self::Call, DataBlock, 7>>,
+        >,
+        ready: region::Value<
+            region::Identity<'id>,
+            set::Entry<&'_ set::State<Call, usize, 3>, Call, usize, 3>,
+        >,
         boundary: Boundary,
     ) {
         if head.path() != UNARY && head.path() != STREAM {
             drop(head);
             // SAFETY: this original call vacancy has no input payload.
-            unsafe { call::raw::reject(call, GrpcCode::Unimplemented) };
+            unsafe { Self::Call::reject(call, Code::Unimplemented) };
             return;
         }
         // SAFETY: retain this Head and initialize Input in the original call.
-        unsafe { call::raw::input(call, head, limits.bytes(), boundary, ready) };
+        unsafe { Self::Call::begin(call, head, limits.bytes(), boundary, ready) };
     }
 
     unsafe fn respond_call<'id>(
-        mut call: app::Slot<'id, '_, Self::Call>,
-        mut ready: app::Ready<'id, '_, Self::CallIndex>,
-        mut io: app::Io<'id, '_, Self::CallIo>,
-        limits: &Self::CallLimits,
+        mut call: region::Value<region::Identity<'id>, slot::raw::Vacant<'_, Self::Call>>,
+        mut ready: region::Value<
+            region::Identity<'id>,
+            set::Entry<&'_ set::State<Call, usize, 3>, Call, usize, 3>,
+        >,
+        mut io: region::Value<region::Identity<'id>, &'_ mut state::raw::Io<'d>>,
+        limits: &Limits,
     ) {
-        let head = unsafe { call::raw::route(&mut call) };
-        let trailers = std::mem::take(unsafe { call::raw::trailers(&mut call) });
+        let head = unsafe { Self::Call::route(&mut call) };
+        let trailers = mem::take(unsafe { Self::Call::trailers(&mut call) });
         assert_eq!(
             head.metadata().values(b"x-request").next(),
             Some(b"request-only".as_slice())
@@ -367,75 +411,61 @@ unsafe impl<'d> sark_h2::server::app::Application<'d> for Rpc {
             trailers.values(b"x-request-tail").next(),
             Some(b"tail-only".as_slice())
         );
-        let result =
-            match unsafe { call::raw::complete::<(), _, _, _>(&mut call, &mut ready, &mut io) } {
-                Ok(()) => {
-                    if head.path() == UNARY {
-                        drop(head);
-                        drop(trailers);
-                        unsafe { call::raw::unary(&mut call, &mut io, &[0u8; 0], limits) }
-                    } else {
-                        let (count, code) = match head.metadata().values(b"x-count").next() {
-                            Some(b"3") => (3, GrpcCode::Ok),
-                            Some(b"0") => (0, GrpcCode::Ok),
-                            _ => (0, GrpcCode::InvalidArgument),
-                        };
-                        let messages = iter::repeat([]).take(count);
-                        drop(head);
-                        drop(trailers);
-                        match code {
-                            GrpcCode::Ok => {
-                                // SAFETY: Input is consumed; the same row and ready own the producer.
-                                unsafe { call::raw::stream(&mut call, messages, ready) };
-                                Ok(())
-                            }
-                            code => Err(code),
-                        }
-                    }
-                }
-                Err(code) => {
+        let result = match unsafe { Self::Call::complete::<()>(&mut call, &mut ready, &mut io) } {
+            Ok(()) => {
+                if head.path() == UNARY {
                     drop(head);
                     drop(trailers);
-                    Err(code)
+                    unsafe { Self::Call::unary(&mut call, &mut io, &[0u8; 0], limits) }
+                } else {
+                    let (count, code) = match head.metadata().values(b"x-count").next() {
+                        Some(b"3") => (3, Code::Ok),
+                        Some(b"0") => (0, Code::Ok),
+                        _ => (0, Code::InvalidArgument),
+                    };
+                    let messages = iter::repeat([]).take(count);
+                    drop(head);
+                    drop(trailers);
+                    match code {
+                        Code::Ok => {
+                            // SAFETY: Input is consumed; the same row and ready own the producer.
+                            unsafe { Self::Call::stream(&mut call, messages, ready) };
+                            Ok(())
+                        }
+                        code => Err(code),
+                    }
                 }
-            };
+            }
+            Err(code) => {
+                drop(head);
+                drop(trailers);
+                Err(code)
+            }
+        };
         if let Err(code) = result {
-            // Input is consumed; failed encoding owns no initialized output bytes.
-            unsafe { call::raw::status(&mut call, code) };
+            // SAFETY: Input is consumed; failed encoding owns no initialized output bytes.
+            unsafe { Self::Call::status(&mut call, code) };
         }
     }
 }
 
-pub fn plan(listener: Listener) -> Result<Plan<KeyTag<2>>, sark_h2::server::ConfigError> {
-    Ok(Plan::new(
-        config::Prepared {
-            bind: listener.local_addr(),
-            connections: Capacity::fixed::<1>(),
-            per_ip: None,
-            direct_flights: Default::default(),
-            backlog: socket::Backlog::fixed::<1>(),
-            stream: tcp::StreamConfig::default(),
-            transport: Default::default(),
-            egress: Default::default(),
-        },
-        settings::Receive::fixed::<64, { 32 << 10 }>(),
-        super::server::CONFIG,
-    )?
-    .with_bound(listener))
-}
+pub const LISTENER: Prepared<tcp::Tcp> = Prepared {
+    bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    connections: Capacity::fixed::<1>(),
+    per_ip: None,
+    direct_flights: Flights::Minimum,
+    backlog: socket::Backlog::fixed::<1>(),
+    stream: tcp::StreamConfig {
+        recv_buffer_size: None,
+        send_buffer_size: None,
+        no_delay: None,
+        keep_alive: None,
+        keep_alive_idle: None,
+        keep_alive_interval: None,
+        keep_alive_retries: None,
+    },
+    transport: tcp::Config::for_tcp(Some(socket::Reuse::Address), None),
+    egress: egress::Config::DEFAULT,
+};
 
-pub fn server_config(
-    fragment: Option<usize>,
-) -> Result<Arc<rustls::ServerConfig>, dope_tls::Error> {
-    let mut config = Identity::from_seed(&SEED)?.server()?;
-    config.alpn_protocols.push(b"h2".to_vec());
-    config.max_fragment_size = fragment;
-    Ok(Arc::new(config))
-}
-
-pub fn client_config() -> Result<Arc<rustls::ClientConfig>, dope_tls::Error> {
-    let key = Identity::try_public_key_from_seed(&SEED)?;
-    let mut config = Identity::client(key)?;
-    config.alpn_protocols.push(b"h2".to_vec());
-    Ok(Arc::new(config))
-}
+pub const RECEIVE: settings::Receive = settings::Receive::fixed::<64, { 32 << 10 }>();

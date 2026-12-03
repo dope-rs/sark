@@ -1,10 +1,17 @@
 use std::{cell::Cell, fmt};
 
-use dope::{core::driver::route::Identity, manifold::network::listener::conn};
+use dope::{
+    core::driver::route::{Identity, KeyTag},
+    manifold::network::{listener::conn, wire},
+};
 use dope_test::harness::signals::Progress;
 use o3::buffer::{hold, pool};
-use sark_core::life::{self, audit};
-use sark_h2::stream;
+use sark_core::life::{self, audit, exchange};
+use sark_h2::{
+    frame::numbers,
+    server::app::{self, Fault},
+    stream,
+};
 #[derive(Clone, Copy)]
 pub struct Log<'a, 'name, F>(pub &'a Cell<Vec<(&'name str, u64)>>, pub F);
 
@@ -19,6 +26,62 @@ impl Progress for Count<'_, '_> {
         let hits = facts.iter().filter(|event| event.0 == self.event).count() as u32;
         self.facts.set(facts);
         hits
+    }
+}
+
+pub struct Faults<'a>(pub &'a mut Vec<String>);
+
+impl<'d> app::Response<exchange::Id<conn::Id<'d, KeyTag<0>>, stream::Key>> for Faults<'_> {
+    type Target = Self;
+
+    fn target(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+
+    fn response<E: fmt::Debug + ?Sized>(
+        target: &mut Self::Target,
+        call: exchange::Id<conn::Id<'d, KeyTag<0>>, stream::Key>,
+        cause: &E,
+    ) {
+        let id = call.connection();
+        let stream = call.stream();
+        assert_eq!(id.index().get(), 0);
+        assert_eq!(stream.id().into_u32(), 1 + 2 * target.0.len() as u32);
+        target.0.push(format!("{cause:?}"));
+    }
+}
+
+impl<'d, E: fmt::Debug> app::Diagnostic<E, conn::Id<'d, KeyTag<0>>> for Faults<'_> {
+    fn diagnostic(&mut self, _: conn::Id<'d, KeyTag<0>>, cause: app::Error<E>) {
+        self.0.push(format!("diagnostic: {cause:?}"));
+    }
+}
+
+impl<'d> app::Response<conn::Id<'d, KeyTag<0>>> for Faults<'_> {
+    type Target = Self;
+
+    fn target(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+
+    fn response<E: fmt::Debug + ?Sized>(
+        target: &mut Self::Target,
+        _: conn::Id<'d, KeyTag<0>>,
+        cause: &E,
+    ) {
+        target.0.push(format!("output: {cause:?}"));
+    }
+}
+
+impl<'d, E: fmt::Debug, B: fmt::Debug> Fault<'d, wire::Identity, E, KeyTag<0>, B> for Faults<'_> {
+    fn construction(&mut self, cause: B) {
+        self.0.push(format!("construction: {cause:?}"));
+    }
+
+    fn failed(&mut self, _: conn::Id<'d, KeyTag<0>>, cause: app::Error<E>) -> numbers::ErrorCode {
+        let code = numbers::ErrorCode::from(&cause);
+        self.0.push(format!("failed: {cause:?}"));
+        code
     }
 }
 

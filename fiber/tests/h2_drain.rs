@@ -43,10 +43,13 @@ fn sent_completes_drain() {
                         Positive::from_millis::<250>(),
                         Positive::from_secs::<10>(),
                     ))
-                    .try_run(context, listener, mode::Disabled)
+                    .try_run(context, listener, mode::Disabled, |native| {
+                        assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}")
+                    })
             },
             |address| {
-                let (mut socket, mut client) = Peer::connect(address);
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
                 let mut peer = Peer::new(&mut socket, &mut client);
                 peer.try_settings().expect("H2 settings");
                 peer.try_pause().expect("pause response window");
@@ -117,21 +120,21 @@ fn sent_completes_drain() {
                 assert!(goaway && ended);
                 assert_eq!(body, 2 << 20);
             },
-            |result| result.expect("H2 setup"),
+            |result| result.expect("H2 server"),
         )
         .expect("response drain runtime");
 }
 
 #[test]
 fn deadline_completes_drain() {
-    for (blocked, streaming) in [(false, false), (true, false), (true, true)] {
+    for (blocked, streamed) in [(false, false), (true, false), (true, true)] {
         let timer =
             config::Config::try_new(Phase::Total, Duration::from_millis(500)).expect("deadline");
         Pair::bind()
             .expect("server")
             .check(
                 move |context, listener| {
-                    let state = if blocked && !streaming {
+                    let state = if blocked && !streamed {
                         State::try_body().expect("large response owner")
                     } else {
                         State::default()
@@ -141,47 +144,47 @@ fn deadline_completes_drain() {
                             Positive::from_millis::<250>(),
                             Positive::from_secs::<10>(),
                         ));
-                    server.try_run(context, listener, timer).map(|output| {
-                        if streaming {
-                            assert_eq!(server.state.stream.polls.get(), 2);
-                            assert_eq!(server.state.stream.drops.get(), 1);
-                            assert!(!server.state.stream.moved.get());
-                        }
-                        output
-                    })
+                    server
+                        .try_run(context, listener, timer, |native| {
+                            assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}")
+                        })
+                        .inspect(|()| {
+                            if streamed {
+                                assert_eq!(server.state.stream.polls.get(), 2);
+                                assert_eq!(server.state.stream.drops.get(), 1);
+                                assert!(!server.state.stream.moved.get());
+                            }
+                        })
                 },
                 |address| {
-                    let (mut socket, mut client) = Peer::connect(address);
+                    let (mut socket, mut client) =
+                        Peer::try_connect(address, Duration::from_secs(3))
+                            .expect("H2 peer connection");
                     let mut peer = Peer::new(&mut socket, &mut client);
                     peer.try_settings().expect("H2 settings");
                     if blocked {
                         peer.try_pause().expect("pause response window");
                     }
-                    let stream = peer
-                        .client
-                        .streams()
-                        .headers()
-                        .request(
-                            Request::new(if streaming {
-                                b"/stream"
-                            } else if blocked {
-                                b"/unbounded"
-                            } else {
-                                b"/nested"
-                            })
-                            .try_headers()
-                            .expect("valid request fields"),
-                            if blocked {
-                                Boundary::End
-                            } else {
-                                Boundary::More
-                            },
-                        )
-                        .expect("request");
+                    let stream = Request::new(if streamed {
+                        b"/stream"
+                    } else if blocked {
+                        b"/unbounded"
+                    } else {
+                        b"/nested"
+                    })
+                    .try_start(
+                        peer.client,
+                        if blocked {
+                            Boundary::End
+                        } else {
+                            Boundary::More
+                        },
+                    )
+                    .expect("request");
                     peer.try_flush().expect("H2 peer flush");
                     let mut goaway = false;
                     let mut reset = false;
-                    let mut committed = false;
+                    let mut commit = false;
                     let mut input = [0; 4096];
                     loop {
                         let received = peer
@@ -217,14 +220,14 @@ fn deadline_completes_drain() {
                                     reset = true;
                                 }
                                 Event::Head {
-                                    stream_id,
+                                    stream_id: id,
                                     boundary,
                                     ..
                                 } => {
                                     assert!(blocked);
-                                    assert_eq!(stream_id, stream);
+                                    assert_eq!(id, stream);
                                     assert!(matches!(boundary, Boundary::More));
-                                    committed = true;
+                                    commit = true;
                                 }
                                 event => {
                                     assert!(
@@ -236,9 +239,9 @@ fn deadline_completes_drain() {
                         }
                     }
                     assert!(goaway && reset);
-                    assert_eq!(committed, blocked);
+                    assert_eq!(commit, blocked);
                 },
-                |result| result.expect("H2 setup"),
+                |result| result.expect("H2 server"),
             )
             .expect("deadline runtime");
     }
@@ -250,43 +253,64 @@ fn releases_before_notify() {
         .expect("H2 harness")
         .check(
             |context, listener| {
-                let pool = pool::Pool::try_new(1, 16).expect("one response slot");
-                let body = pool
-                    .try_copy(b"retained")
-                    .expect("response fits")
-                    .expect("free slot")
-                    .into_shared();
-                let state = State::default();
-                state.body.set(Some(body));
-                let log = Cell::new(Vec::new());
-                let released = Cell::new(None);
-                Server::new(CONFIG, 1, state)
-                    .try_run(
-                        context,
-                        listener,
-                        mode::Observed::new(PoolLog {
-                            log: Log(&log, diagnose),
-                            pool: &pool,
-                            released: &released,
-                        }),
-                    )
-                    .map(|()| (log.into_inner(), released.get()))
+                {
+                    let pool = pool::Pool::try_new(1, 16).expect("one response slot");
+                    let body = pool
+                        .try_copy(b"retained")
+                        .expect("response fits")
+                        .expect("free slot")
+                        .into_shared();
+                    let state = State::default();
+                    state.body.set(Some(body));
+                    let log = Cell::new(Vec::new());
+                    let released = Cell::new(None);
+                    Server::new(CONFIG, 1, state)
+                        .try_run(
+                            context,
+                            listener,
+                            mode::Observed::new(PoolLog {
+                                log: Log(&log, diagnose),
+                                pool: &pool,
+                                released: &released,
+                            }),
+                            |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+                        )
+                        .map(|()| (log.into_inner(), released.get()))
+                }
+                .map(|(facts, released)| {
+                    assert_eq!(released, Some((hold::Charge::from_owner(8, 16), 1)));
+                    let events = facts
+                        .iter()
+                        .filter_map(|&(kind, _)| {
+                            matches!(
+                                kind,
+                                "response-committed"
+                                    | "response-staging-released"
+                                    | "terminal"
+                                    | "exchange-retired"
+                            )
+                            .then_some(kind)
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        events,
+                        [
+                            "response-committed",
+                            "response-staging-released",
+                            "terminal",
+                            "exchange-retired"
+                        ]
+                    );
+                })
             },
             |address| {
-                let (mut socket, mut client) = Peer::connect(address);
+                let (mut socket, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
                 let mut peer = Peer::new(&mut socket, &mut client);
                 peer.try_settings().expect("H2 settings");
                 peer.try_pause().expect("block response DATA");
-                let stream = peer
-                    .client
-                    .streams()
-                    .headers()
-                    .request(
-                        Request::new(b"/unbounded")
-                            .try_headers()
-                            .expect("request fields"),
-                        Boundary::End,
-                    )
+                let stream = Request::new(b"/unbounded")
+                    .try_start(peer.client, Boundary::End)
                     .expect("response stream");
                 peer.try_flush().expect("request flush");
                 let mut input = [0; 4096];
@@ -299,8 +323,8 @@ fn releases_before_notify() {
                         .expect("response input");
                     while let Some(event) = peer.client.ingress().poll_event() {
                         if matches!(event, Event::Head {
-                            stream_id, boundary: Boundary::More, ..
-                        } if stream_id == stream)
+                            stream_id: id, boundary: Boundary::More, ..
+                        } if id == stream)
                         {
                             return;
                         }
@@ -308,32 +332,7 @@ fn releases_before_notify() {
                     peer.try_flush().expect("settings acknowledgement");
                 }
             },
-            |result| {
-                let (facts, released) = result.expect("H2 setup");
-                assert_eq!(released, Some((hold::Charge::from_owner(8, 16), 1)));
-                let events = facts
-                    .iter()
-                    .filter_map(|&(kind, _)| {
-                        matches!(
-                            kind,
-                            "response-committed"
-                                | "response-staging-released"
-                                | "terminal"
-                                | "exchange-retired"
-                        )
-                        .then_some(kind)
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    events,
-                    [
-                        "response-committed",
-                        "response-staging-released",
-                        "terminal",
-                        "exchange-retired"
-                    ]
-                );
-            },
+            |result| result.expect("H2 server"),
         )
         .expect("observed H2 body retirement");
 }

@@ -1,5 +1,7 @@
 pub mod common;
 
+use std::ops::ControlFlow;
+
 use common::{
     codec::Bytes,
     grpc::{
@@ -8,7 +10,9 @@ use common::{
         wire::Peer,
     },
 };
+use dope::manifold::network::listener::handler::failures;
 use dope_test::harness::server::Pair;
+use o3::alloc;
 use prost::Message as _;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
@@ -23,7 +27,7 @@ use sark_grpc::{
     },
 };
 use sark_h2::{
-    conn::{DataOutcome, config, event},
+    conn::{config::Config, event::Event},
     frame::numbers::ErrorCode,
 };
 
@@ -98,12 +102,14 @@ fn accept_capacity() {
     pair.run(
         move |context, listener| {
             let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
-            let retired = settings.try_serve_on(&bank, context, listener).expect("server runtime");
+            let retired = settings.try_serve(&bank, context, listener, failures::Close, |native| {
+                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
+                }).expect("server runtime");
             assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
-            Ok::<_, o3::alloc::Error>(())
+            Ok::<_, alloc::Error>(())
         },
         |address| {
-            let mut peer = Peer::try_config(address, config::Config::default()).expect("native peer");
+            let mut peer = Peer::try_config(address, Config::default()).expect("native peer");
             let path = b"/benchmark.BenchmarkService/GetSum";
             let first = peer.client.streams().headers()
                 .request(Peer::try_headers(path).expect("headers"), Boundary::More).expect("first call");
@@ -114,43 +120,44 @@ fn accept_capacity() {
             while !refused {
                 peer.try_read().expect("capacity response");
                 while let Some(item) = peer.client.ingress().poll_event() {
-                    if let event::Event::StreamReset { stream_id, error, .. } = item {
-                        assert_eq!(stream_id.id(), second);
+                    if let Event::StreamReset { stream_id: id, error, .. } = item {
+                        assert_eq!(id.id(), second);
                         assert_eq!(error, ErrorCode::RefusedStream);
                         refused = true;
                     }
                 }
                 peer.try_flush().expect("control output");
             }
-            assert_eq!(peer.client.settings().peer().max_concurrent_streams, Some(1));
+            assert_eq!(peer.client.status().peer().max_concurrent_streams, Some(1));
 
             let message = SumRequest { a: 1, b: 2 }.encode_to_vec();
             let mut request = Vec::new();
             Bytes::try_frame(Compression::Plain, &message, &mut request).expect("request frame");
             assert!(matches!(
                 peer.client.streams().try_send(first, &request, Boundary::End).expect("complete first request"),
-                DataOutcome::Sent(written) if written.get() == request.len()
+                ControlFlow::Continue(written) if written == request.len()
             ));
             peer.try_flush().expect("first request body");
             let mut wire = Vec::new();
             let status = 'complete: loop {
                 peer.try_read().expect("accepted call response");
                 while let Some(item) = peer.client.ingress().poll_event() {
-                    match item {
-                        event::Event::Data { stream_id, data, .. } if stream_id.id() == first => {
+                    let fields = match item {
+                        Event::Data { stream_id: id, data, .. } if id.id() == first => {
                             for bytes in data.chunks() { wire.extend_from_slice(bytes); }
+                            continue;
                         }
-                        event::Event::Head { stream_id, head, boundary: Boundary::End }
-                        | event::Event::Trailers { stream_id, head, boundary: Boundary::End }
-                            if stream_id.id() == first =>
-                        {
-                            break 'complete Status::from_fields(&head.into_parts().0).expect("status");
+                        Event::Head { stream_id: id, head, boundary: Boundary::End }
+                            if id.id() == first => head.into_parts().0,
+                        Event::Trailers { stream_id: id, head, boundary: Boundary::End }
+                            if id.id() == first => head.into_parts().0,
+                        Event::StreamReset { stream_id: id, error, .. } => {
+                            assert_ne!(id.id(), first, "accepted call reset: {error:?}");
+                            continue;
                         }
-                        event::Event::StreamReset { stream_id, error, .. } => {
-                            assert_ne!(stream_id.id(), first, "accepted call reset: {error:?}");
-                        }
-                        _ => {}
-                    }
+                        _ => continue,
+                    };
+                    break 'complete Status::from_fields(&fields).expect("status");
                 }
                 peer.try_flush().expect("response credit");
             };

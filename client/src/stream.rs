@@ -2,7 +2,11 @@ use std::{convert::Infallible, num::NonZero, task};
 
 use crate::{Error, Failure, Safety, capacity, protocol::response, timeout};
 use dope::core::driver::schedule::clock::Check;
-use dope::core::executor::task::{Context, Fiber, PollCall, time::budget};
+use dope::core::executor::task::{
+    Fiber,
+    context::{Context, PollCall},
+    time::budget,
+};
 use dope::{
     core::client,
     core::driver::route::Identity,

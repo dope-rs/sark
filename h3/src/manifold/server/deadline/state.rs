@@ -1,9 +1,9 @@
 use dope::core::driver::schedule::clock;
 use sark_core::deadline::{Poll, timeline};
 
-use crate::manifold::requests::{
-    self,
-    book::timers::{Due, Error},
+use crate::manifold::{
+    requests,
+    server::deadline::{Due, Error},
 };
 
 pub trait State<'d> {

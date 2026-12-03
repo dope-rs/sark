@@ -1,5 +1,5 @@
 use core::mem;
-use std::rc::Rc;
+use std::{num::NonZero, rc::Rc};
 
 use dope::{
     core::driver::{
@@ -9,8 +9,10 @@ use dope::{
     core::{control, executor},
 };
 use dope_quic::{
+    conn::stream,
     errors::Code,
     runtime::{endpoint, endpoint::client, receive, routing},
+    wire::stream::Id,
 };
 use sark_h3::{frame, manifold::server::startup::Plan};
 
@@ -53,7 +55,7 @@ where
     fn try_step(
         mut this: async_runtime_coord::Fields<'_, 'a, 'd, S>,
         proof: &Shared<'a>,
-    ) -> super::proof::Result<control::Flow> {
+    ) -> Result<control::Flow, Failure> {
         {
             let mut proof = proof.write()?;
             if proof.is_cancelled() {
@@ -111,7 +113,7 @@ where
                 None
             }
         };
-        if let Some((target, action, stream, decoder_open)) = cancel {
+        if let Some((target, action, stream, dec_open)) = cancel {
             let Some(handle) = this.client.sole() else {
                 return Err(Failure::Scenario(
                     "cancellation target connection is no longer active".to_owned(),
@@ -137,11 +139,10 @@ where
                         use sark_h3::qpack::stream::Instruction;
 
                         let mut wire = Vec::new();
-                        let decoder = if decoder_open {
-                            // start_scope opens client control stream 2, then decoder stream 6.
+                        let decoder = if dec_open {
                             conn.resolve_send(
-                                dope_quic::wire::stream::Id::new(6)
-                                    .ok_or(dope_quic::conn::stream::Error::InvalidStream)
+                                Id::new(6)
+                                    .ok_or(stream::Error::InvalidStream)
                                     .map_err(Failure::Stream)?,
                             )
                             .map_err(Failure::Stream)?
@@ -149,22 +150,20 @@ where
                             wire.push(frame::STREAM_TYPE_QPACK_DECODER.get() as u8);
                             conn.open_uni().map_err(Failure::Stream)?
                         };
-                        let instruction = match action {
+                        let inst = match action {
                             CancelAction::QpackAcknowledgment => {
                                 Instruction::SectionAcknowledgment {
                                     stream_id: stream.get(),
                                 }
                             }
                             CancelAction::QpackIncrement => Instruction::InsertCountIncrement {
-                                increment: std::num::NonZero::<u64>::MIN,
+                                increment: NonZero::<u64>::MIN,
                             },
                             _ => Instruction::StreamCancellation {
                                 stream_id: stream.get(),
                             },
                         };
-                        instruction
-                            .try_encode(&mut wire)
-                            .map_err(Failure::Allocation)?;
+                        inst.try_encode(&mut wire).map_err(Failure::Allocation)?;
                         conn.send(decoder, &wire)
                     }
                     CancelAction::KeyClose => {
