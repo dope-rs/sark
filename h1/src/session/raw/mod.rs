@@ -2,23 +2,20 @@ use crate::{
     pump,
     route::PolicyOf,
     server::{date, deadline, payload},
-    session::{
-        self, Completion, Empty, Flow, Full, MINIMUM, Request, Response, extend, fragment, publish,
-        reject,
-    },
+    session::{self, Completion, Empty, Flow, Full, Request, extend, fragment, publish, reject},
     switch,
     wire::{
         self, InputError,
         body::{Complete, Payload},
         head::{Cold, Connection, Header},
-        output::{self, Destination, Encoder, Headers, Written},
+        output::{self, Headers, Written},
         parsing::Rejection,
         recv,
         response::{self, Context},
     },
 };
 use core::{
-    borrow::{Borrow, BorrowMut},
+    borrow::Borrow,
     convert::Infallible,
     fmt::Debug,
     mem::{ManuallyDrop, MaybeUninit, align_of, forget, size_of, take},
@@ -29,15 +26,19 @@ use core::{
     slice, str,
     task::Poll,
 };
-use dope::core::executor::task;
+use dope::core::executor::task::storage::{
+    Scope,
+    fixed::{Id, Slab, direct},
+};
+use dope::core::executor::task::{Fiber, Stream, context};
 use dope::{
     core::driver::{self, route::Identity},
     manifold::network::{
-        connection::egress::{self, exec, reserve},
+        conn::egress::{self, exec, reserve},
         listener::conn::{
             self,
             write::{
-                self, HEADER_CAPACITY, Output,
+                self, HEADER_CAPACITY,
                 body::{Error, Failure},
                 error,
             },
@@ -67,7 +68,7 @@ use sark_core::{
         response::{Capture, Record},
         sequence,
     },
-    manifold::{self, Content},
+    manifold::{Content, task::response::StreamSlot},
     request::{BindError, Projection, Read, Values, Wire, frame::proof},
     route::{self, Reject, field::query, guard},
 };
@@ -85,12 +86,10 @@ use sark_http::{
         target,
     },
     method,
-    owner::evidence,
     payload::{
-        compress::Compression,
         fixed,
         response::{
-            Content as HttpContent, Method,
+            Method,
             dispatch::{self, chunk::Chunk},
         },
     },
@@ -98,11 +97,6 @@ use sark_http::{
     request::{self, span::Span},
 };
 use sark_ws::server;
-use task::context;
-use task::storage::{
-    fixed::{Id, Slab, direct::Admit},
-    scope::Scope,
-};
 
 pub trait Activity<K = Infallible>: Default {
     type Key;
@@ -255,16 +249,12 @@ pub struct Input<T, P, E, A, Request, G, F> {
     pub frame: F,
 }
 
-type Schema<R, State> = <R as manifold::Route<State>>::Request;
-
 type StreamPool<'brand, 'store, 'd, Flat, Domain, const N: usize> =
     Scope<'brand, Pin<&'store mut Slab<'d, Flat, N, Domain, slab::Heap>>>;
-type StreamAdmit<'pool, 'brand, 'd, Flat, Domain> =
-    Admit<'pool, 'brand, 'd, Flat, Domain, slab::Heap>;
 
 // SAFETY: shared access cannot advance either cursor. The borrowed slice and
 // exclusive Snapshot keep their exact visible bytes until the loan is consumed.
-unsafe impl buffer::raw::Source for &mut crate::input::Cursor<'_, '_> {}
+unsafe impl buffer::raw::Source for &mut crate::Cursor<'_, '_> {}
 
 impl<'d, Tag: Copy, H, C, P, B, G, F, K: Copy>
     Input<
@@ -519,7 +509,6 @@ where
     }
 }
 
-type Codec<R, State> = <Schema<R, State> as route::Schema>::Body;
 type BufferedInput<'d, Tag, Q, K, B, Frame> = Input<
     Tag,
     Context,
@@ -559,10 +548,16 @@ impl<'d> Reserve<'d, 0> for () {
     }
 }
 
-impl<'pool, 'brand, 'store, 'd, const Q: usize, const N: usize, Flat, Domain> Reserve<'d, Q>
-    for &'pool mut Scope<'brand, Pin<&'store mut Slab<'d, Flat, N, Domain, slab::Heap>>>
+impl<'pool, 'brand, 'store, 'd, const Q: usize, const N: usize, Flat, Domain, Case> Reserve<'d, Q>
+    for (
+        &'pool mut Scope<'brand, Pin<&'store mut Slab<'d, Flat, N, Domain, slab::Heap>>>,
+        Case,
+    )
 {
-    type Permit = Admit<'pool, 'brand, 'd, Flat, Domain, slab::Heap>;
+    type Permit = (
+        direct::raw::Admit<'pool, 'brand, 'd, Flat, Domain, slab::Heap>,
+        Case,
+    );
     type Error = fixed::Body<'d>;
 
     fn reserve(self, quota: &[&mut u32; Q]) -> Result<Self::Permit, Self::Error> {
@@ -574,7 +569,8 @@ impl<'pool, 'brand, 'store, 'd, const Q: usize, const N: usize, Flat, Domain> Re
                 return Err(canned::SERVICE_UNAVAILABLE);
             }
         }
-        self.admit().ok_or(canned::SERVICE_UNAVAILABLE)
+        let admitted = self.0.admit().ok_or(canned::SERVICE_UNAVAILABLE)?;
+        Ok((admitted, self.1))
     }
 }
 
@@ -583,18 +579,126 @@ type QueryInput<Q, S> =
 type HeadData<Q, O> = <<Q as route::Schema>::Head as Projection<Q>>::Data<O>;
 
 mod execute;
-mod seal;
 pub(in crate::session::raw) use execute::Execute;
-pub(in crate::session::raw) use seal::Seal;
 
-pub trait Origin<'input, 'cursor: 'input, 'fresh: 'input, const FRESH: bool, Q, H, Line>:
+pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool, Q, H, Line> {
+    type Wire: buffer::raw::Source;
+    type Head: Borrow<line::Parts>;
+    type Source;
+    type Backing<'loan>: request::Source;
+
+    fn head(&self) -> &Self::Head;
+    fn input(&self) -> crate::View<'_>;
+    fn into_parts(self) -> (&'input mut crate::Cursor<'cursor, 'fresh>, Self::Source);
+}
+
+impl<'input, 'cursor, 'fresh, Q, H, Line> Seal<'input, 'cursor, 'fresh, true, Q, H, Line>
+    for line::Request<&'input mut crate::Cursor<'cursor, 'fresh>>
+{
+    type Wire = &'input mut crate::Cursor<'cursor, 'fresh>;
+    type Head = Self;
+    type Source = ();
+    type Backing<'loan> = &'loan [u8];
+
+    fn head(&self) -> &Self {
+        self
+    }
+
+    fn input(&self) -> crate::View<'_> {
+        self.owner().view()
+    }
+
+    fn into_parts(self) -> (&'input mut crate::Cursor<'cursor, 'fresh>, ()) {
+        (self.into_source(), ())
+    }
+}
+
+impl<'input, 'cursor, 'fresh, Q, H, Line, S> Seal<'input, 'cursor, 'fresh, false, Q, H, Line>
+    for (S, &'input mut crate::Cursor<'cursor, 'fresh>)
+where
+    S: Borrow<line::Parts>,
+{
+    type Wire = recv::Buffer;
+    type Head = S;
+    type Source = S;
+    type Backing<'loan> = storage::Shared;
+
+    fn head(&self) -> &S {
+        &self.0
+    }
+
+    fn input(&self) -> crate::View<'_> {
+        self.1.view()
+    }
+
+    fn into_parts(self) -> (&'input mut crate::Cursor<'cursor, 'fresh>, S) {
+        (self.1, self.0)
+    }
+}
+
+pub trait Origin<Q, H, O>: Borrow<H::Data<O>> + Sized
+where
+    Q: route::Schema,
+    H: Projection<Q>,
+    O: request::Source,
+{
+    type Kept;
+
+    fn release(source: slot::Occupied<'_, Self>) -> Self::Kept;
+}
+
+impl<'loan, Q: route::Schema> Origin<Q, Wire, &'loan [u8]>
+    for <Wire as Projection<Q>>::Data<&'loan [u8]>
+{
+    type Kept = ();
+
+    fn release(source: slot::Occupied<'_, Self>) {
+        drop(source);
+    }
+}
+
+impl<Q: route::Schema> Origin<Q, Wire, storage::Shared>
+    for <Wire as Projection<Q>>::Data<storage::Shared>
+{
+    type Kept = storage::Shared;
+
+    fn release(source: slot::Occupied<'_, Self>) -> Self::Kept {
+        source.into_inner().into_owner().into_owner()
+    }
+}
+
+impl<Q, T, S, O> Origin<Q, Values<T>, O> for Values<T, S>
+where
+    Q: route::Schema<Frame = proof::Maybe, RawParams = ()>,
+    T: From<Q::RawHeaders> + Copy,
+    O: request::Source,
+{
+    type Kept = S;
+
+    fn release(source: slot::Occupied<'_, Self>) -> S {
+        source.into_inner().owner
+    }
+}
+
+impl<Q, T> Origin<Q, Values<T>, storage::Shared> for T
+where
+    Q: route::Schema<Frame = proof::Maybe, RawParams = ()>,
+    T: From<Q::RawHeaders> + Copy,
+{
+    type Kept = ();
+
+    fn release(source: slot::Occupied<'_, Self>) {
+        drop(source);
+    }
+}
+
+pub trait ReadHead<'input, 'cursor, 'fresh, const FRESH: bool, Q, H, Line>:
     Seal<'input, 'cursor, 'fresh, FRESH, Q, H, Line> + Sized
 where
     Q: route::Schema,
-    H: wire::raw::Storage<Q, Line>,
+    H: Projection<Q>,
 {
-    type Complete<'loan>: Borrow<H::Data<Self::Backing<'loan>>>;
-    type Kept;
+    type Complete<'loan>: Origin<Q, H, Self::Backing<'loan>>;
     type Rejected;
 
     /// # Safety
@@ -627,19 +731,14 @@ where
         params: Q::RawParams,
         fields: Q::RawHeaders,
     ) -> Result<Self::Complete<'loan>, Rejected<Self::Rejected, wire::Failure>>;
-
-    fn release<'loan>(complete: Self::Complete<'loan>) -> Self::Kept;
 }
 
-impl<'input, 'cursor: 'input, 'fresh: 'input, Q, Line>
-    Origin<'input, 'cursor, 'fresh, true, Q, Wire, Line>
+impl<'input, 'cursor, 'fresh, Q, Line> ReadHead<'input, 'cursor, 'fresh, true, Q, Wire, Line>
     for line::Request<&'input mut crate::Cursor<'cursor, 'fresh>>
 where
     Q: route::Schema,
-    Wire: wire::raw::Storage<Q, Line>,
 {
-    type Complete<'loan> = HeadData<Q, &'loan [u8]>;
-    type Kept = ();
+    type Complete<'loan> = <Wire as Projection<Q>>::Data<&'loan [u8]>;
     type Rejected = ();
 
     unsafe fn borrowed(
@@ -648,8 +747,8 @@ where
         layout: request::Layout,
         params: Q::RawParams,
         fields: Q::RawHeaders,
-    ) -> Result<HeadData<Q, &[u8]>, wire::Failure> {
-        unsafe { borrowed_head(self.owner().view(), end, layout, params, fields) }
+    ) -> Result<<Wire as Projection<Q>>::Data<&[u8]>, wire::Failure> {
+        unsafe { borrowed_head::<Q>(self.owner().view(), end, layout, params, fields) }
     }
 
     unsafe fn retained(
@@ -658,8 +757,8 @@ where
         layout: request::Layout,
         params: Q::RawParams,
         fields: Q::RawHeaders,
-    ) -> Result<HeadData<Q, storage::Shared>, wire::Failure> {
-        unsafe { retained_head(self.owner().view(), end, layout, params, fields) }
+    ) -> Result<<Wire as Projection<Q>>::Data<storage::Shared>, wire::Failure> {
+        unsafe { retained_head::<Q>(self.owner().view(), end, layout, params, fields) }
     }
 
     unsafe fn complete<'loan>(
@@ -670,27 +769,20 @@ where
         params: Q::RawParams,
         fields: Q::RawHeaders,
     ) -> Result<Self::Complete<'loan>, Rejected<(), wire::Failure>> {
-        unsafe { borrowed_head(input, end, layout, params, fields) }
+        unsafe { borrowed_head::<Q>(input, end, layout, params, fields) }
             .map_err(|error| Rejected::new((), error))
-    }
-
-    fn release<'loan>(complete: Self::Complete<'loan>) {
-        drop(complete);
     }
 }
 
-impl<'input, 'cursor: 'input, 'fresh: 'input, Q, Line>
-    Origin<'input, 'cursor, 'fresh, false, Q, Wire, Line>
+impl<'input, 'cursor, 'fresh, Q, Line> ReadHead<'input, 'cursor, 'fresh, false, Q, Wire, Line>
     for (
         line::Request<recv::Buffer>,
         &'input mut crate::Cursor<'cursor, 'fresh>,
     )
 where
     Q: route::Schema,
-    Wire: wire::raw::Storage<Q, Line, Source = line::Request<recv::Buffer>>,
 {
-    type Complete<'loan> = HeadData<Q, storage::Shared>;
-    type Kept = storage::Shared;
+    type Complete<'loan> = <Wire as Projection<Q>>::Data<storage::Shared>;
     type Rejected = storage::Shared;
 
     unsafe fn borrowed(
@@ -699,9 +791,9 @@ where
         layout: request::Layout,
         params: Q::RawParams,
         fields: Q::RawHeaders,
-    ) -> Result<HeadData<Q, &[u8]>, wire::Failure> {
+    ) -> Result<<Wire as Projection<Q>>::Data<&[u8]>, wire::Failure> {
         unsafe {
-            borrowed_head(
+            borrowed_head::<Q>(
                 crate::View::Buffered(self.0.view()),
                 end,
                 layout,
@@ -717,9 +809,9 @@ where
         layout: request::Layout,
         params: Q::RawParams,
         fields: Q::RawHeaders,
-    ) -> Result<HeadData<Q, storage::Shared>, wire::Failure> {
+    ) -> Result<<Wire as Projection<Q>>::Data<storage::Shared>, wire::Failure> {
         unsafe {
-            retained_head(
+            retained_head::<Q>(
                 crate::View::Buffered(self.0.view()),
                 end,
                 layout,
@@ -737,7 +829,7 @@ where
         params: Q::RawParams,
         fields: Q::RawHeaders,
     ) -> Result<Self::Complete<'loan>, Rejected<storage::Shared, wire::Failure>> {
-        use sark_core::request::raw::Parsed;
+        use sark_core::request;
 
         let owner = source
             .into_source()
@@ -747,27 +839,23 @@ where
                 let (owner, error) = rejected.into_parts();
                 Rejected::new(owner, wire::Failure::Input(InputError::Range(error)))
             })?;
-        unsafe { Parsed::try_bind(owner, layout, params, fields) }.map_err(|rejected| {
-            let (owner, error) = rejected.into_parts();
-            Rejected::new(owner, wire::Failure::Bind(error))
-        })
-    }
-
-    fn release<'loan>(complete: Self::Complete<'loan>) -> storage::Shared {
-        complete.into_owner().into_owner()
+        unsafe { request::raw::Parsed::try_bind(owner, layout, params, fields) }.map_err(
+            |rejected| {
+                let (owner, error) = rejected.into_parts();
+                Rejected::new(owner, wire::Failure::Bind(error))
+            },
+        )
     }
 }
 
-impl<'input, 'cursor: 'input, 'fresh: 'input, const FRESH: bool, Q, T, Line, O>
-    Origin<'input, 'cursor, 'fresh, FRESH, Q, Values<T>, Line> for O
+impl<'input, 'cursor, 'fresh, const FRESH: bool, Q, T, Line, O>
+    ReadHead<'input, 'cursor, 'fresh, FRESH, Q, Values<T>, Line> for O
 where
     Q: route::Schema<Frame = proof::Maybe, RawParams = ()>,
     T: From<Q::RawHeaders> + Copy,
-    Values<T>: wire::raw::Storage<Q, Line>,
     O: Seal<'input, 'cursor, 'fresh, FRESH, Q, Values<T>, Line>,
 {
     type Complete<'loan> = Values<T, Self::Source>;
-    type Kept = Self::Source;
     type Rejected = ();
 
     unsafe fn borrowed(
@@ -803,10 +891,6 @@ where
             owner: source,
         })
     }
-
-    fn release<'loan>(complete: Self::Complete<'loan>) -> Self::Source {
-        complete.owner
-    }
 }
 
 /// # Safety
@@ -817,13 +901,13 @@ unsafe fn borrowed_head<Q: route::Schema>(
     layout: request::Layout,
     params: Q::RawParams,
     fields: Q::RawHeaders,
-) -> Result<HeadData<Q, &[u8]>, wire::Failure> {
-    use sark_core::request::raw::Parsed;
+) -> Result<<Wire as Projection<Q>>::Data<&[u8]>, wire::Failure> {
+    use sark_core::request;
 
     let wire = input
         .try_get(0..end.get() as usize)
         .map_err(|error| wire::Failure::Input(InputError::Range(error)))?;
-    unsafe { Parsed::try_bind(wire.as_slice(), layout, params, fields) }
+    unsafe { request::raw::Parsed::try_bind(wire.as_slice(), layout, params, fields) }
         .map_err(|rejected| wire::Failure::Bind(rejected.discard()))
 }
 
@@ -835,9 +919,9 @@ unsafe fn retained_head<Q: route::Schema>(
     layout: request::Layout,
     params: Q::RawParams,
     fields: Q::RawHeaders,
-) -> Result<HeadData<Q, storage::Shared>, wire::Failure> {
+) -> Result<<Wire as Projection<Q>>::Data<storage::Shared>, wire::Failure> {
     use o3::buffer::Residency as _;
-    use sark_core::request::raw::Parsed;
+    use sark_core::request;
 
     let owner = match input
         .try_get(0..end.get() as usize)
@@ -851,7 +935,7 @@ unsafe fn retained_head<Q: route::Schema>(
         }
         input => input.try_retain().map_err(wire::Failure::Input)?,
     };
-    unsafe { Parsed::try_bind(owner, layout, params, fields) }
+    unsafe { request::raw::Parsed::try_bind(owner, layout, params, fields) }
         .map_err(|rejected| wire::Failure::Bind(rejected.discard()))
 }
 
@@ -995,7 +1079,7 @@ where
                 Some(record) => {
                     let fact = take(record);
                     session::copied(life, exchange, fact);
-                    let (native, charge) = Output::measure_observed(native);
+                    let (native, len, charge) = write::raw::Output::measure(native);
                     let linked = match fact {
                         Record::Linked => charge,
                         Record::Copied(_) | Record::None => Default::default(),
@@ -1003,7 +1087,7 @@ where
                     life.commit_link(
                         &mut turn.writer.output.session,
                         exchange,
-                        native.charge().bytes().get(),
+                        len,
                         charge,
                         linked,
                     );
@@ -1084,7 +1168,7 @@ where
     drop(source);
     turn.writer.capture = Default::default();
     if N == 1 && Sink::write_slice(&mut native.get_mut().header(), body[0].as_slice()).is_err() {
-        return turn.complete(input, Output::stage(native, body[0]), life, id);
+        return turn.complete(input, write::raw::Output::stage(native, body[0]), life, id);
     }
     unsafe { turn.idle(state, input, native, life, id) }
 }
@@ -1103,7 +1187,7 @@ unsafe fn guard_external<
     M,
     L,
     Source,
-    Z,
+    const MEASURED: bool,
 >(
     state: *mut Root,
     turn: &mut Turn<'_, 'd, Activity, L::Session, Switch, L::Response>,
@@ -1113,7 +1197,7 @@ unsafe fn guard_external<
     exchange: exchange::Id<conn::Id<'d, ID>, u64>,
     consumed: usize,
     source: Source,
-    native: Full<'out, 'a, 'w, 'd, ID, W, Content<'d, F>, L::TransportTag, M, Z>,
+    native: Full<'out, 'a, 'w, 'd, ID, W, Content<'d, F>, L::TransportTag, M, MEASURED>,
 ) -> session::Completion
 where
     ID: Identity,
@@ -1124,7 +1208,6 @@ where
     Activity: self::Activity,
     Switch: switch::Engine<'d>,
     L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
-    Z: write::Measurement + Copy,
 {
     exchange.retire(life, life::Outcome::Rejected);
     if let Err(error) = input.advance(consumed) {
@@ -1133,7 +1216,7 @@ where
         life.diagnostic(&error);
         turn.writer.output.reason = Some(error.body());
         drop(source);
-        let mut native = Output::clear(native);
+        let mut native = write::raw::Output::clear(native);
         native.get_mut().truncate(turn.writer.checkpoint);
         turn.writer.capture = Default::default();
         return unsafe { turn.idle(state, input, native, life, id) };
@@ -1218,7 +1301,7 @@ where
     if end.is_some() {
         return Ok(end);
     }
-    let source = if H::CAPTURE_WIRE {
+    let source: H::Source = if H::CAPTURE_WIRE {
         let capacity = match NonZero::new(input.as_slice().len()) {
             Some(capacity) => capacity,
             None => NonZero::<usize>::MIN,
@@ -1226,7 +1309,7 @@ where
         let source: line::Request<recv::Buffer> = line.try_snapshot(capacity)?;
         source.into()
     } else {
-        <H as wire::raw::Storage<Q, Line>>::Source::try_from((line, NonZero::<usize>::MIN))
+        TryFrom::try_from((line, NonZero::<usize>::MIN))
             .map_err(Into::<storage::AllocError>::into)?
     };
     let mut token = <<H as wire::raw::Storage<Q, Line>>::Token as Default>::default();
@@ -1386,15 +1469,10 @@ where
         let output = unsafe {
             slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request.body).cast())
         };
-        let receiver = flow::raw::Receiver::<
-            'd,
-            Self::Codec,
-            (),
-            (),
-            admit::Open,
-            Self::Parts,
-            B,
-        >::start(output, scan, track);
+        let receiver =
+            flow::raw::Receiver::<'d, Self::Codec, (), (), admit::Open, Self::Parts, B>::start(
+                output, scan, track,
+            );
         drop(receiver.into_uninit());
         unsafe {
             ptr::addr_of_mut!((*selected).request.head).write(fields);
@@ -1488,10 +1566,7 @@ where
             slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request.body).cast())
         };
         let receiver = match <Q::Codec as flow::raw::Codec<'d>>::start::<(), (), Self::Parts, B>(
-            output,
-            id,
-            scan,
-            track,
+            output, id, scan, track,
         ) {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -1637,15 +1712,10 @@ where
         let output = unsafe {
             slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request.body).cast())
         };
-        let receiver = flow::raw::Receiver::<
-            'd,
-            Self::Codec,
-            (),
-            (),
-            admit::Open,
-            Self::Parts,
-            B,
-        >::start(output, scan, track);
+        let receiver =
+            flow::raw::Receiver::<'d, Self::Codec, (), (), admit::Open, Self::Parts, B>::start(
+                output, scan, track,
+            );
         drop(receiver.into_uninit());
         unsafe {
             ptr::addr_of_mut!((*selected).request.head).write(fields);
@@ -1945,258 +2015,6 @@ where
         life: &mut L,
         exchange: Option<exchange::Id<conn::Id<'d, ID>, u64>>,
     );
-
-    /// # Safety
-    /// child, id and response are member's exact disjoint projections; FRESH selects Future or its completed value.
-    /// destination only installs this member's typed variants after their old value ends.
-    unsafe fn poll_task<
-        'slot,
-        'w,
-        const ACTIVATE: bool,
-        const FRESH: bool,
-        const STREAM: bool,
-        const Q: usize,
-        F,
-        Reply,
-        R,
-        A,
-    >(
-        member: slab::raw::Anchored<'slot, Self::Task, ID>,
-        child: NonNull<()>,
-        id: *const request::Id<'d>,
-        response: *const Context,
-        target: A,
-        output: &mut Response<'d, Self::Activity, L::Session>,
-        quota: [&mut u32; Q],
-        life: &mut L,
-        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        clock: &date::Clock,
-        ctx: &mut conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            W,
-            Content<'d, Self::Frame>,
-            L::TransportTag,
-            Self::Mode,
-        >,
-        driver: &mut driver::Local<'d>,
-        polling: bool,
-    ) -> ControlFlow<()>
-    where
-        'd: 'w,
-        for<'mode> reserve::Capacity<HEADER_CAPACITY>:
-            TryFrom<&'mode <Self::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
-        L::TransportTag: 'd,
-        R: PolicyOf,
-        F: task::Fiber<'d, Output = Reply>,
-        Reply: dispatch::Response<'d, 'd, R>,
-        A: Destination<
-                Reply::Stream,
-                Capture = dispatch::Sync,
-                Completed = Reply,
-                Id = request::Id<'d>,
-            >,
-    {
-        const {
-            assert!(Q <= 1);
-        }
-        let Response {
-            active,
-            session,
-            reason: action,
-            connection: connect,
-        } = output;
-        if !ACTIVATE && action.is_some() {
-            return ControlFlow::Continue(());
-        }
-        let mut out_slot;
-        let done;
-        let native = 'admitted: {
-            if !FRESH {
-                if !polling && ctx.pending_output() == egress::Pending::Present {
-                    return ControlFlow::Break(());
-                }
-                out_slot = MaybeUninit::uninit();
-                let cause = {
-                    let admitted = ctx.try_output(driver, &mut out_slot);
-                    match admitted {
-                        Ok(native) => {
-                            done = unsafe { ptr::read(child.cast::<Reply>().as_ptr()) };
-                            break 'admitted native;
-                        }
-                        Err(cause) => cause,
-                    }
-                };
-                match cause {
-                    error::Admission::Deferred(_) => {
-                        task_ready::<_, _, false, 1>(life, exchange);
-                        return ControlFlow::Break(());
-                    }
-                    error::Admission::Closed => {
-                        member.discard();
-                        *active = <Self::Activity>::default();
-                        for credit in quota {
-                            *credit += 1;
-                        }
-                        if matches!(*connect, Connection::Close) {
-                            ctx.close_after();
-                        }
-                    }
-                    error::Admission::Rejected(cause) => {
-                        member.discard();
-                        *active = <Self::Activity>::default();
-                        for credit in quota {
-                            *credit += 1;
-                        }
-                        ctx.reject_write(Failure::Capacity(cause));
-                    }
-                }
-                task_ready::<_, _, false, 0>(life, exchange);
-                exchange.retire(life, life::Outcome::Rejected);
-                return ControlFlow::Break(());
-            }
-            if !polling {
-                return ControlFlow::Break(());
-            }
-            if L::ENABLED && ctx.work().remaining() == 0 {
-                ctx.wake_target().wake();
-                return ControlFlow::Break(());
-            }
-            let selected = child.cast::<F>().as_ptr();
-            let polled = {
-                let mut cx = context::Context::new(ctx.wake_target(), ctx.work(), driver);
-                let child = unsafe { Pin::new_unchecked(&mut *selected) };
-                unsafe { context::raw::poll_budgeted(child, &mut cx) }
-            };
-            let Poll::Ready(value) = polled else {
-                life.observe(life::Event::TaskPollPending(exchange));
-                return ControlFlow::Break(());
-            };
-            unsafe {
-                ptr::drop_in_place(selected);
-            }
-            out_slot = MaybeUninit::uninit();
-            let cause = {
-                let admitted = ctx.try_output(driver, &mut out_slot);
-                match admitted {
-                    Ok(native) => {
-                        done = value;
-                        break 'admitted native;
-                    }
-                    Err(cause) => cause,
-                }
-            };
-            match cause {
-                error::Admission::Deferred(_) => {
-                    unsafe {
-                        target.defer(value, *id, *response);
-                    }
-                    task_ready::<_, _, true, 1>(life, exchange);
-                    return ControlFlow::Break(());
-                }
-                error::Admission::Closed => {
-                    drop(value);
-                    unsafe {
-                        task_release([member], active, quota);
-                    }
-                    if matches!(*connect, Connection::Close) {
-                        ctx.close_after();
-                    }
-                }
-                error::Admission::Rejected(cause) => {
-                    drop(value);
-                    unsafe {
-                        task_release([member], active, quota);
-                    }
-                    ctx.reject_write(Failure::Capacity(cause));
-                }
-            }
-            task_ready::<_, _, true, 0>(life, exchange);
-            exchange.retire(life, life::Outcome::Rejected);
-            return ControlFlow::Break(());
-        };
-        let (id, response) = unsafe { (*id, *response) };
-        let mark = native.len();
-        let date = match R::POLICY.date {
-            Date::Include => Some(clock.load()),
-            Date::Omit => None,
-        };
-        let response = response.with_connection(*connect);
-        let mut capture = L::Response::default();
-        let result = <Reply as dispatch::Response<'d, 'd, R>>::consume(
-            done,
-            Encoder {
-                native,
-                date: Headers {
-                    value: match &date {
-                        Some(date) => Some(date.as_bytes()),
-                        None => None,
-                    },
-                    server: R::POLICY.server,
-                    response,
-                },
-                mode: output::Mode::new::<false>(R::POLICY.mode, response.coding(), &mut ()),
-                id: Some(id),
-                capture: &mut capture,
-                stream: target,
-            },
-        );
-        let result = if STREAM {
-            unsafe {
-                task_complete::<_, _, _, _, _, _, _, _, _, FRESH, 1, Q>(
-                    result,
-                    life,
-                    session,
-                    exchange,
-                    &mut capture,
-                    connect,
-                    mark,
-                    [member],
-                    active,
-                    quota,
-                )
-            }
-        } else {
-            unsafe {
-                task_release([member], active, quota);
-            }
-            unsafe {
-                task_complete::<
-                    ID,
-                    W,
-                    Self::Frame,
-                    Self::Mode,
-                    L,
-                    Self::Task,
-                    ID,
-                    Self::Activity,
-                    (A::Key, A::Member),
-                    FRESH,
-                    0,
-                    0,
-                >(
-                    result,
-                    life,
-                    session,
-                    exchange,
-                    &mut capture,
-                    connect,
-                    mark,
-                    [],
-                    active,
-                    [],
-                )
-            }
-        };
-        if let Err(cause) = result {
-            ctx.reject_write(cause);
-            task_ready::<_, _, FRESH, 0>(life, exchange);
-            exchange.retire(life, life::Outcome::Rejected);
-        }
-        ControlFlow::Break(())
-    }
 
     fn poll<const ACTIVATE: bool>(
         self: Pin<&mut Self>,
@@ -2697,7 +2515,7 @@ where
     >
     where
         'd: 'a + 'w,
-        O: Origin<
+        O: ReadHead<
                 'input,
                 'cursor,
                 'fresh,
@@ -2730,7 +2548,6 @@ where
         const CONNECT: bool,
         Zip,
         P,
-        A,
         O,
     >(
         origin: O,
@@ -2767,8 +2584,7 @@ where
         Self::Schema: route::Schema<Head = Self::Storage>,
         <Self::Schema as route::Schema>::Body: flow::raw::Buffer<'d>,
         P: Reserve<'d, Q>,
-        A: From<P::Permit>,
-        O: Origin<'input, 'cursor, 'fresh, FRESH, Self::Schema, Self::Storage, Self::Line>,
+        O: ReadHead<'input, 'cursor, 'fresh, FRESH, Self::Schema, Self::Storage, Self::Line>,
         O::Head: Borrow<QueryInput<Self::Schema, O::Wire>>,
         Self: Execute<
                 'env,
@@ -2784,7 +2600,7 @@ where
                 L,
                 <<<Self as Head<'env, 'd, ID, W, L, OP>>::Schema as route::Schema>::Body as flow::raw::Codec<'d>>::Output<(), ()>,
                 Zip,
-                A,
+                P::Permit,
             >,
         for<'frame> Self: Execute<
                 'env,
@@ -2800,7 +2616,7 @@ where
                 L,
                 <<<Self as Head<'env, 'd, ID, W, L, OP>>::Schema as route::Schema>::Body as flow::raw::Buffer<'d>>::Ready<'frame>,
                 Zip,
-                A,
+                P::Permit,
             >,
         for<'frame, 'ranges> Self: Execute<
                 'env,
@@ -2820,7 +2636,7 @@ where
                     u32,
                 >,
                 Zip,
-                A,
+                P::Permit,
             >,
 {
         let turn_ptr = ptr::from_mut(turn);
@@ -2965,7 +2781,7 @@ where
                     };
                     drop(received);
                     let target = match reserve.reserve(&quota) {
-                        Ok(permit) => A::from(permit),
+                        Ok(permit) => permit,
                         Err(reason) => {
                             drop(source);
                             return ControlFlow::Break(unsafe {
@@ -3011,8 +2827,8 @@ where
                                 '_,
                             >,
                             Zip,
-                            A,
-                        >>::execute::<FRESH, O, _>(
+                            P::Permit,
+                        >>::execute::<true, FRESH, O::Backing<'_>, _, _>(
                             native,
                             source,
                             value,
@@ -3112,7 +2928,7 @@ where
                             break 'value Rejection::Failed(wire::Failure::Admission(error));
                         }
                         let target = match reserve.reserve(&quota) {
-                            Ok(permit) => A::from(permit),
+                            Ok(permit) => permit,
                             Err(reason) => {
                                 drop(source);
                                 return ControlFlow::Break(unsafe {
@@ -3141,7 +2957,11 @@ where
                                     Err(cause) => error = cause,
                                 }
                             }
-                            let source = O::release(source.into_inner());
+                            let source = <O::Complete<'_> as Origin<
+                                Self::Schema,
+                                Self::Storage,
+                                O::Backing<'_>,
+                            >>::release(source);
                             if POLLED {
                                 drop(source);
                                 life.reject(exchange);
@@ -3189,8 +3009,8 @@ where
                             L,
                             <<Self::Schema as route::Schema>::Body as flow::raw::Buffer<'d>>::Ranged<'_, '_, u32>,
                             Zip,
-                            A,
-                        >>::execute::<FRESH, O, _>(
+                            P::Permit,
+                        >>::execute::<true, FRESH, O::Backing<'_>, _, _>(
                                         native,
                                         source,
                                         value,
@@ -3242,8 +3062,8 @@ where
                             L,
                             <<Self::Schema as route::Schema>::Body as flow::raw::Codec<'d>>::Output<(), ()>,
                             Zip,
-                            A,
-                        >>::execute::<FRESH, O, _>(
+                            P::Permit,
+                        >>::execute::<true, FRESH, O::Backing<'_>, _, _>(
                                         native,
                                         source,
                                         value,
@@ -3285,7 +3105,7 @@ where
                         }
                     };
                     let target = match reserve.reserve(&quota) {
-                        Ok(permit) => A::from(permit),
+                        Ok(permit) => permit,
                         Err(reason) => {
                             drop(pages);
                             drop(source);
@@ -3312,7 +3132,11 @@ where
                         Ok(value) => value,
                         Err(rejected) => {
                             let (pages, error) = rejected.into_parts();
-                            let source = O::release(source.into_inner());
+                            let source = <O::Complete<'_> as Origin<
+                                Self::Schema,
+                                Self::Storage,
+                                O::Backing<'_>,
+                            >>::release(source);
                             drop(pages);
                             if POLLED {
                                 drop(source);
@@ -3353,8 +3177,8 @@ where
                                 (),
                             >,
                             Zip,
-                            A,
-                        >>::execute::<FRESH, O, _>(
+                            P::Permit,
+                        >>::execute::<true, FRESH, O::Backing<'_>, _, _>(
                             native,
                             source,
                             value,
@@ -3381,7 +3205,7 @@ where
                     };
                 };
                 let target = match reserve.reserve(&quota) {
-                    Ok(permit) => A::from(permit),
+                    Ok(permit) => permit,
                     Err(reason) => {
                         drop(source);
                         return ControlFlow::Break(unsafe {
@@ -3415,8 +3239,8 @@ where
                         L,
                         <<Self::Schema as route::Schema>::Body as flow::raw::Buffer<'d>>::Ready<'_>,
                         Zip,
-                        A,
-                    >>::execute::<FRESH, O, _>(
+                        P::Permit,
+                    >>::execute::<true, FRESH, O::Backing<'_>, _, _>(
                         native,
                         source,
                         value,
@@ -3442,7 +3266,10 @@ where
                     )
                 };
             };
-            let source = O::release(source.into_inner());
+            let source =
+                <O::Complete<'_> as Origin<Self::Schema, Self::Storage, O::Backing<'_>>>::release(
+                    source,
+                );
             return ControlFlow::Break(unsafe {
                 turn.reject(state, input, life, id, exchange, source, denied, native)
             });
@@ -3493,7 +3320,17 @@ where
         'd: 'a + 'w,
         line::Request<&'input mut crate::Cursor<'cursor, 'fresh>>: Check<'d, Self::State, Self::Guard, Self::Method>
             + Borrow<Self::Input<&'input mut crate::Cursor<'cursor, 'fresh>>>
-            + Origin<'input, 'cursor, 'fresh, true, Self::Schema, Self::Storage, Self::Line>,
+            + ReadHead<
+                'input,
+                'cursor,
+                'fresh,
+                true,
+                Self::Schema,
+                Self::Storage,
+                Self::Line,
+                Wire = &'input mut crate::Cursor<'cursor, 'fresh>,
+                Head = line::Request<&'input mut crate::Cursor<'cursor, 'fresh>>,
+            >,
         wire::Failure: From<<Self::Admission as head::Admission>::Error>,
     {
         let input = request.owner().view();
@@ -3596,7 +3433,17 @@ where
         (
             <Self::Storage as wire::raw::Storage<Self::Schema, Self::Line>>::Source,
             &'input mut crate::Cursor<'cursor, 'fresh>,
-        ): Origin<'input, 'cursor, 'fresh, false, Self::Schema, Self::Storage, Self::Line>,
+        ): ReadHead<
+                'input,
+                'cursor,
+                'fresh,
+                false,
+                Self::Schema,
+                Self::Storage,
+                Self::Line,
+                Wire = recv::Buffer,
+                Head = <Self::Storage as wire::raw::Storage<Self::Schema, Self::Line>>::Source,
+            >,
         wire::Failure: From<<Self::Admission as head::Admission>::Error>,
     {
         let length = request.as_ref().len();
@@ -3744,7 +3591,17 @@ where
         (
             <Self::Storage as wire::raw::Storage<Self::Schema, Self::Line>>::Source,
             &'input mut crate::Cursor<'cursor, 'fresh>,
-        ): Origin<'input, 'cursor, 'fresh, false, Self::Schema, Self::Storage, Self::Line>,
+        ): ReadHead<
+                'input,
+                'cursor,
+                'fresh,
+                false,
+                Self::Schema,
+                Self::Storage,
+                Self::Line,
+                Wire = recv::Buffer,
+                Head = <Self::Storage as wire::raw::Storage<Self::Schema, Self::Line>>::Source,
+            >,
         wire::Failure: From<<Self::Admission as head::Admission>::Error>,
     {
         let selected = state.cast::<Value<
@@ -3810,7 +3667,20 @@ where
 
     /// # Safety
     /// Selected is this root's sole initialized input product; terminal loans end before root reuse.
-    unsafe fn respond<'out, 'a, 'w, const POLLED: bool, const Q: usize, B, Parser, E, Zip, P, A>(
+    unsafe fn respond<
+        'out,
+        'a,
+        'w,
+        const POLLED: bool,
+        const Q: usize,
+        const FAMILY: usize,
+        const CONNECT: bool,
+        B,
+        Parser,
+        E,
+        Zip,
+        P,
+    >(
         selected: slot::Occupied<
             '_,
             BufferedInput<'d, Self::Tag, Self::Schema, conn::Id<'d, ID>, B, Parser>,
@@ -3822,7 +3692,7 @@ where
         life: &mut L,
         id: conn::Id<'d, ID>,
         app: &'env Self::State,
-        gzip: &mut Zip,
+        gzip: Zip,
         clock: &date::Clock,
         reserve: P,
         quota: [&mut u32; Q],
@@ -3848,22 +3718,27 @@ where
         B: admit::Extent,
         E: From<ingress::Error>,
         wire::Failure: From<E>,
-        Self::Route: manifold::Route<Self::State, Request = Self::Schema> + PolicyOf,
-        Self::Activity: self::Activity<A::Key>,
-        Codec<Self::Route, Self::State>: flow::raw::Buffer<'d>,
-        Zip: Compression,
+        Self::Schema: route::Schema<Head = Self::Storage>,
+        HeadData<Self::Schema, storage::Shared>:
+            Origin<Self::Schema, Self::Storage, storage::Shared>,
         P: Reserve<'d, Q>,
-        A: Destination<<Self::Route as manifold::Route<Self::State>>::Stream<'d>> + From<P::Permit>,
-        L::Response: Capture<A::Capture>,
-        for<'value> Self::Route: manifold::Invoke<
+        Self: Execute<
+                'env,
                 'd,
-                Self::State,
-                &'value mut <Codec<Self::Route, Self::State> as flow::raw::Codec<'d>>::Output<
-                    (),
-                    (),
-                >,
+                POLLED,
+                false,
+                Q,
+                FAMILY,
+                CONNECT,
+                OP,
+                ID,
+                W,
+                L,
+                <<<Self as Head<'env, 'd, ID, W, L, OP>>::Schema as route::Schema>::Body as flow::raw::Codec<'d>>::Output<(), ()>,
+                Zip,
+                P::Permit,
             >,
-    {
+{
         let mut storage = selected.into_uninit();
         let exchange = unsafe { (*storage.get_mut().as_mut_ptr()).exchange };
         let Some(complete) = (unsafe {
@@ -3883,7 +3758,7 @@ where
             return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
         };
         let response = unsafe { (*storage.get_mut().as_mut_ptr()).response };
-        let stamp = if matches!(<Self::Route as PolicyOf>::POLICY.date, Date::Include) {
+        let stamp = if Self::WANT_DATE {
             Some(clock.load())
         } else {
             None
@@ -3913,7 +3788,7 @@ where
                 .assume_init()
         };
         let target = match reserve.reserve(&quota) {
-            Ok(permit) => A::from(permit),
+            Ok(permit) => permit,
             Err(reason) => {
                 drop(body);
                 drop(head);
@@ -3928,7 +3803,7 @@ where
                 return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
             }
         };
-        let mut value = match flow::raw::Receiver::complete(body) {
+        let value = match flow::raw::Receiver::complete(body) {
             Ok(value) => value,
             Err(rejected) => {
                 let (body, error) = rejected.into_parts();
@@ -3953,156 +3828,41 @@ where
                 return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
             }
         };
-        let mut consumed = complete.consumed;
-        let outcome = turn
-            .writer
-            .write::<false, false, POLLED, false, OP, ID, W, L, Self, _, Zip, A, _>(
-                Borrow::borrow(&head),
-                BorrowMut::borrow_mut(&mut value),
-                app,
-                date,
-                response,
-                gzip,
-                &[],
-                &mut consumed,
-                &mut turn.remaining,
-                life,
-                exchange,
-                target,
-                native,
-            );
-        drop(value);
         unsafe {
-            publish_response::<false, POLLED, Q, ID, W, L, Self, A::Key, A::Member, _>(
-                outcome, quota, state, turn, input, life, id, exchange, response, consumed, 0, head,
-            )
-        }
-    }
-
-    /// # Safety
-    /// Selected owns the exact current input product and every residual field until final consumption.
-    unsafe fn connect<
-        'out,
-        'a,
-        'w,
-        const FAMILY: usize,
-        B,
-        Parser,
-        E,
-    >(
-        selected: slot::Occupied<'_, BufferedInput<'d, Self::Tag, Self::Schema, conn::Id<'d, ID>, B, Parser>>,
-        progress: Result<Option<Complete>, E>,
-        input: &mut crate::Cursor<'_, '_>,
-        state: *mut Self::Request,
-        turn: &mut Turn<'_, 'd, Self::Activity, L::Session, Self::Switch, L::Response>,
-        life: &mut L,
-        id: conn::Id<'d, ID>,
-        app: &'env Self::State,
-        empty: Self::Tag,
-        mut native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, Self::Frame>, L::TransportTag, Self::Mode>,
-    ) -> ControlFlow<
-        session::Completion,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, Self::Frame>, L::TransportTag, Self::Mode>,
-    >
-    where
-        'd: 'a + 'w + 'env,
-        L: deadline::Mode<'d, ID, TransportTag: 'd>,
-        B: admit::Extent,
-        E: From<ingress::Error>,
-        wire::Failure: From<E>,
-        Self::Route: duplex::Route<'env, Self::State, Request = Self::Schema>,
-        <Self::Route as duplex::Route<'env, Self::State>>::Session: duplex::Session<'d>,
-        DuplexCodec<'env, Self::Route, Self::State>: flow::raw::Buffer<'d>,
-        for<'value> Self::Schema: route::Project<
+            <Self as Execute<
+                'env,
                 'd,
-                &'value mut <DuplexCodec<'env, Self::Route, Self::State> as flow::raw::Codec<'d>>::Output<(), ()>,
-            >,
-        Self: duplex::Construct<
-                <Self::Route as duplex::Route<'env, Self::State>>::Session,
+                POLLED,
+                false,
+                Q,
                 FAMILY,
-            >,
-        <Self as duplex::Construct<
-            <Self::Route as duplex::Route<'env, Self::State>>::Session,
-            FAMILY,
-        >>::Output: duplex::Session<'d>,
-        Self::Switch: switch::Engine<
-                'd,
-                Raw = machine::Machine<
-                    'd,
-                    <Self as duplex::Construct<
-                        <Self::Route as duplex::Route<'env, Self::State>>::Session,
-                        FAMILY,
-                    >>::Output,
-                >,
-            >,
-{
-        let mut storage = selected.into_uninit();
-        let exchange = unsafe { (*storage.get_mut().as_mut_ptr()).exchange };
-        let Some(complete) = (unsafe {
-            turn.receive
-                .resume::<Self::Tag, B, Parser, E, Self::Schema, _, _>(
-                    &mut storage,
-                    progress,
-                    input,
-                    &mut turn.writer.output.reason,
-                    &mut turn.progress.body,
-                    life,
-                    exchange,
-                    empty,
-                )
-        }) else {
-            drop(storage);
-            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
-        };
-        let response = unsafe { (*storage.get_mut().as_mut_ptr()).response };
-        let selected = storage.get_mut().as_mut_ptr();
-        let Some(body) = (unsafe {
-            complete_parts::<Self::Tag, B, Parser, Self::Schema, ID, W, Self::Frame, Self::Mode, L>(
-                storage,
-                complete.body_len,
+                CONNECT,
+                OP,
+                ID,
+                W,
+                L,
+                <<<Self as Head<'env, 'd, ID, W, L, OP>>::Schema as route::Schema>::Body as flow::raw::Codec<'d>>::Output<(), ()>,
+                Zip,
+                P::Permit,
+            >>::execute::<false, false, storage::Shared, _, _>(
+                native,
+                head,
+                value,
+                input,
+                Self::wire(&[]),
+                state,
+                turn,
                 life,
+                id,
                 exchange,
-                empty,
-                &mut turn.writer.output.reason,
-                turn.writer.checkpoint,
-                &mut turn.writer.capture,
-                &mut native,
-            )
-        }) else {
-            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
-        };
-        let head: slot::Occupied<'_, HeadData<Self::Schema, storage::Shared>> = unsafe {
-            slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request.head).cast())
-                .assume_init()
-        };
-
-        let mut value = match flow::raw::Receiver::complete(body) {
-            Ok(value) => value,
-            Err(rejected) => {
-                let (body, error) = rejected.into_parts();
-
-                drop(body);
-                drop(head);
-                exchange.retire(life, life::Outcome::Rejected);
-                life.diagnostic(&error);
-                turn.writer.output.reason = Some(wire::Failure::Route(Reject::Unavailable).body());
-
-                native.get_mut().truncate(turn.writer.checkpoint);
-                turn.writer.capture = Default::default();
-
-                return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
-            }
-        };
-        let consumed = complete.consumed;
-        let outcome = open_duplex_value::<Self::Route, Self::State, storage::Shared, _>(
-            Borrow::borrow(&head),
-            BorrowMut::borrow_mut(&mut value),
-            app,
-        );
-        drop(value);
-        unsafe {
-            publish_connect::<false, FAMILY, OP, ID, W, L, Self, _>(
-                outcome, state, turn, input, life, id, exchange, response, consumed, head, native,
+                response,
+                app,
+                Self::date(date),
+                gzip,
+                quota,
+                target,
+                complete.consumed,
+                0,
             )
         }
     }
@@ -4110,6 +3870,9 @@ where
     /// # Safety
     /// The selected root owns the exact input/work layouts and their tags.
     unsafe fn receive_task<
+        'pool,
+        'brand,
+        'store,
         'input,
         'cursor: 'input,
         'fresh: 'input,
@@ -4120,10 +3883,11 @@ where
         const EMPTY: bool,
         const BUILD: bool,
         const Q: usize,
+        const N: usize,
         B,
         O,
-        P,
-        A,
+        F,
+        Case,
         Maker,
         Timer,
     >(
@@ -4142,7 +3906,8 @@ where
         life: &mut L,
         id: conn::Id<'d, ID>,
         app: &'env Self::State,
-        reserve: P,
+        pool: &'pool mut StreamPool<'brand, 'store, 'd, Self::Task, ID, N>,
+        case: Case,
         quota: [&mut u32; Q],
         maker: &Maker,
         timer: &Timer,
@@ -4172,7 +3937,7 @@ where
     where
         'd: 'a + 'w,
         L: deadline::Mode<'d, ID, TransportTag: 'd>,
-        Self::Activity: self::Activity<A::Key>,
+        Self::Activity: self::Activity<Id<'brand, 'd, ID>>,
         Self::State: 'env,
         Self::Schema: route::Own<'d> + route::Schema<Head = Self::Storage>,
         B: Buffering<
@@ -4181,10 +3946,9 @@ where
                 Codec = <Self::Schema as route::Own<'d>>::Codec,
                 Id = request::Id<'d>,
             >,
-        O: Origin<'input, 'cursor, 'fresh, FRESH, Self::Schema, Self::Storage, Self::Line>,
+        O: ReadHead<'input, 'cursor, 'fresh, FRESH, Self::Schema, Self::Storage, Self::Line>,
         O::Head: Borrow<QueryInput<Self::Schema, O::Wire>>,
-        P: Reserve<'d, Q, Error = fixed::Body<'d>>,
-        A: Destination<dispatch::Never, Id = request::Id<'d>> + From<P::Permit>,
+        Case: Install<'d, F, Self::Task>,
         Maker: Copy
             + FnOnce(
                 (
@@ -4192,7 +3956,7 @@ where
                     &'env Self::State,
                     Timer,
                 ),
-            ) -> A::Future,
+            ) -> F,
         Timer: Copy,
     {
         let denied = 'body: {
@@ -4355,27 +4119,8 @@ where
                 Ok(Poll::Ready(request)) => {
                     let (input, source) = origin.into_parts();
                     return unsafe {
-                        install_task::<
-                            false,
-                            true,
-                            Q,
-                            Self::Request,
-                            Self::Activity,
-                            Self::Switch,
-                            ID,
-                            W,
-                            Self::Frame,
-                            Self::Mode,
-                            L,
-                            Self::State,
-                            _,
-                            _,
-                            Timer,
-                            Maker,
-                            P,
-                            A,
-                        >(
-                            state, turn, input, life, reserve, quota, source, exchange, req_id,
+                        install_task::<OP, true, Q, N, Self, ID, W, L, _, Timer, Maker, F, Case>(
+                            state, turn, input, life, pool, case, quota, source, exchange, req_id,
                             response, used, request, maker, app, timer, native,
                         )
                     };
@@ -4440,7 +4185,7 @@ where
                 &'value mut <DuplexCodec<'env, Self::Route, Self::State> as flow::raw::Buffer<'d>>::Ready<'frame>,
             >,
         DuplexHead<'env, Self::Route, Self::State>: Read<DuplexRequest<'env, Self::Route, Self::State>>,
-        O: Origin<
+        O: ReadHead<
                 'input,
                 'cursor,
                 'fresh,
@@ -4629,13 +4374,15 @@ where
         const N: usize,
         Timer,
         Maker,
-        A,
+        F,
+        Case,
     >(
         input: &mut crate::Cursor<'_, '_>,
         state: *mut Self::Request,
         turn: &mut Turn<'_, 'd, Self::Activity, L::Session, Self::Switch, L::Response>,
         life: &mut L,
         pool: &'pool mut StreamPool<'brand, 'store, 'd, Self::Task, ID, N>,
+        case: Case,
         quota: [&mut u32; Q],
         maker: &Maker,
         app: &'env Self::State,
@@ -4668,22 +4415,9 @@ where
                     &'env Self::State,
                     Timer,
                 ),
-            ) -> A::Future,
+            ) -> F,
         Timer: Copy,
-        A: Destination<
-                dispatch::Never,
-                Id = request::Id<'d>,
-                Key = Id<'brand, 'd, ID>,
-                Member = slab::raw::Anchored<
-                    'pool,
-                    Self::Task,
-                    ID,
-                    { u32::MAX },
-                    false,
-                    1,
-                    slab::Heap,
-                >,
-            > + From<StreamAdmit<'pool, 'brand, 'd, Self::Task, ID>>,
+        Case: Install<'d, F, Self::Task>,
     {
         let (exchange, id, response) = if BUFFERED {
             let selected =
@@ -4773,31 +4507,13 @@ where
                 turn.idle(state, input, native, life, exchange.connection())
             }),
             Ok(Poll::Ready(request)) => unsafe {
-                install_task::<
-                    false,
-                    false,
-                    Q,
-                    Self::Request,
-                    Self::Activity,
-                    Self::Switch,
-                    ID,
-                    W,
-                    Self::Frame,
-                    Self::Mode,
-                    L,
-                    Self::State,
-                    _,
-                    (),
-                    Timer,
-                    Maker,
-                    _,
-                    A,
-                >(
+                install_task::<OP, false, Q, N, Self, ID, W, L, _, Timer, Maker, F, Case>(
                     state,
                     turn,
                     input,
                     life,
                     pool,
+                    case,
                     quota,
                     (),
                     exchange,
@@ -4831,7 +4547,8 @@ where
         E,
         Timer,
         Maker,
-        A,
+        F,
+        Case,
     >(
         progress: Result<Option<Complete>, E>,
         input: &mut crate::Cursor<'_, '_>,
@@ -4839,6 +4556,7 @@ where
         turn: &mut Turn<'_, 'd, Self::Activity, L::Session, Self::Switch, L::Response>,
         life: &mut L,
         pool: &'pool mut StreamPool<'brand, 'store, 'd, Self::Task, ID, N>,
+        case: Case,
         quota: [&mut u32; Q],
         maker: &Maker,
         app: &'env Self::State,
@@ -4875,22 +4593,9 @@ where
                     &'env Self::State,
                     Timer,
                 ),
-            ) -> A::Future,
+            ) -> F,
         Timer: Copy,
-        A: Destination<
-                dispatch::Never,
-                Id = request::Id<'d>,
-                Key = Id<'brand, 'd, ID>,
-                Member = slab::raw::Anchored<
-                    'pool,
-                    Self::Task,
-                    ID,
-                    { u32::MAX },
-                    false,
-                    1,
-                    slab::Heap,
-                >,
-            > + From<StreamAdmit<'pool, 'brand, 'd, Self::Task, ID>>,
+        Case: Install<'d, F, Self::Task>,
     {
         use dope::core::BranchError::{First, Second};
         let target = unsafe {
@@ -5097,31 +4802,13 @@ where
                 turn.idle(state, input, native, life, exchange.connection())
             }),
             Ok(Poll::Ready((consumed, request))) => unsafe {
-                install_task::<
-                    false,
-                    true,
-                    Q,
-                    Self::Request,
-                    Self::Activity,
-                    Self::Switch,
-                    ID,
-                    W,
-                    Self::Frame,
-                    Self::Mode,
-                    L,
-                    Self::State,
-                    _,
-                    (),
-                    Timer,
-                    Maker,
-                    _,
-                    A,
-                >(
+                install_task::<OP, true, Q, N, Self, ID, W, L, _, Timer, Maker, F, Case>(
                     state,
                     turn,
                     input,
                     life,
                     pool,
+                    case,
                     quota,
                     (),
                     exchange,
@@ -5154,7 +4841,8 @@ where
         E,
         Timer,
         Maker,
-        A,
+        F,
+        Case,
     >(
         progress: Result<Option<Complete>, E>,
         input: &mut crate::Cursor<'_, '_>,
@@ -5162,6 +4850,7 @@ where
         turn: &mut Turn<'_, 'd, Self::Activity, L::Session, Self::Switch, L::Response>,
         life: &mut L,
         pool: &'pool mut StreamPool<'brand, 'store, 'd, Self::Task, ID, N>,
+        case: Case,
         quota: [&mut u32; Q],
         maker: &Maker,
         app: &'env Self::State,
@@ -5195,22 +4884,9 @@ where
                     &'env Self::State,
                     Timer,
                 ),
-            ) -> A::Future,
+            ) -> F,
         Timer: Copy,
-        A: Destination<
-                dispatch::Never,
-                Id = request::Id<'d>,
-                Key = Id<'brand, 'd, ID>,
-                Member = slab::raw::Anchored<
-                    'pool,
-                    Self::Task,
-                    ID,
-                    { u32::MAX },
-                    false,
-                    1,
-                    slab::Heap,
-                >,
-            > + From<StreamAdmit<'pool, 'brand, 'd, Self::Task, ID>>,
+        Case: Install<'d, F, Self::Task>,
     {
         let target = unsafe {
             ptr::addr_of_mut!(
@@ -5319,31 +4995,13 @@ where
         credit::Mutation::BuildReady.record(&mut event);
         drop(event);
         unsafe {
-            install_task::<
-                false,
-                true,
-                Q,
-                Self::Request,
-                Self::Activity,
-                Self::Switch,
-                ID,
-                W,
-                Self::Frame,
-                Self::Mode,
-                L,
-                Self::State,
-                _,
-                (),
-                Timer,
-                Maker,
-                _,
-                A,
-            >(
+            install_task::<OP, true, Q, N, Self, ID, W, L, _, Timer, Maker, F, Case>(
                 state,
                 turn,
                 input,
                 life,
                 pool,
+                case,
                 quota,
                 (),
                 exchange,
@@ -5358,6 +5016,105 @@ where
             )
         }
     }
+}
+
+/// # Safety
+/// State, input, and native are the issuing owners of this selected request.
+unsafe fn install_task<
+    'env,
+    'd,
+    'pool,
+    'brand,
+    'store,
+    'out,
+    'a,
+    'w,
+    const OP: usize,
+    const ADVANCE: bool,
+    const Q: usize,
+    const N: usize,
+    D,
+    ID,
+    W,
+    L,
+    Source,
+    Timer,
+    Maker,
+    F,
+    Case,
+>(
+    state: *mut D::Request,
+    turn: &mut Turn<'_, 'd, D::Activity, L::Session, D::Switch, L::Response>,
+    input: &mut crate::Cursor<'_, '_>,
+    life: &mut L,
+    pool: &'pool mut StreamPool<'brand, 'store, 'd, D::Task, ID, N>,
+    case: Case,
+    mut quota: [&mut u32; Q],
+    source: Source,
+    exchange: exchange::Id<conn::Id<'d, ID>, u64>,
+    id: request::Id<'d>,
+    response: Context,
+    consumed: usize,
+    request: <D::Schema as route::Own<'d>>::Ready,
+    maker: &Maker,
+    app: &'env D::State,
+    timer: &Timer,
+    native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+) -> ControlFlow<
+    session::Completion,
+    Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+>
+where
+    'd: 'a + 'w,
+    ID: Identity,
+    W: Spec + 'd,
+    L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
+    D: Head<'env, 'd, ID, W, L, OP>,
+    D::Schema: route::Own<'d>,
+    D::Activity: self::Activity<Id<'brand, 'd, ID>>,
+    Case: Install<'d, F, D::Task>,
+    Maker: Copy + FnOnce((<D::Schema as route::Own<'d>>::Ready, &'env D::State, Timer)) -> F,
+    Timer: Copy,
+{
+    const {
+        assert!(Q <= 1);
+    }
+    let (mut admitted, case) = match Reserve::reserve((pool, case), &quota) {
+        Ok(admitted) => admitted,
+        Err(reason) => {
+            drop(request);
+            exchange.retire(life, life::Outcome::Rejected);
+            turn.writer.capture = Default::default();
+            turn.writer.output.reason = Some(reason);
+            drop(source);
+            return ControlFlow::Break(unsafe {
+                turn.idle(state, input, native, life, exchange.connection())
+            });
+        }
+    };
+    let mut future = ManuallyDrop::new((*maker)((request, app, *timer)));
+    let future =
+        unsafe { slot::raw::Vacant::new(&mut *ptr::from_mut(&mut *future).cast()).assume_init() };
+    drop(
+        case.start(admitted.vacant(), future, id, response)
+            .into_uninit(),
+    );
+    // SAFETY: the selected constructor initialized this exact admission without pinning.
+    let (key, member) = unsafe { admitted.publish() };
+    for credit in &mut quota {
+        **credit -= 1;
+    }
+    <D::Activity as self::Activity<_>>::park(&mut turn.writer.output.active, key);
+    life.observe(life::Event::TaskAdmitted(exchange));
+    if ADVANCE {
+        input.consume_max(consumed);
+        turn.receive.ranges.clear();
+    }
+    turn.writer.connection = turn.writer.connection.join(response.connection());
+    turn.writer.capture = Default::default();
+    drop(source);
+    drop(member);
+    ControlFlow::Break(unsafe { turn.idle(state, input, native, life, exchange.connection()) })
 }
 
 /// # Safety
@@ -5403,7 +5160,7 @@ where
     W: Spec + 'd,
     L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
     D: Head<'env, 'd, ID, W, L, OP>,
-    O: Origin<'input, 'cursor, 'fresh, FRESH, D::Schema, D::Storage, D::Line>,
+    O: ReadHead<'input, 'cursor, 'fresh, FRESH, D::Schema, D::Storage, D::Line>,
     O::Head: Check<'d, D::State, D::Guard, D::Method> + Borrow<D::Input<O::Wire>>,
     wire::Failure: From<<D::Admission as head::Admission>::Error>,
 {
@@ -5501,7 +5258,7 @@ where
                     (),
                 > as dispatch::Response<'_, 'd>>::consume(
                     reply,
-                    Encoder {
+                    output::Encoder::<_, _, _, _, false> {
                         native,
                         date: Headers {
                             value: match &stamp {
@@ -5581,173 +5338,10 @@ fn admit_body<const EMPTY: bool>(
 }
 
 pub struct Writer<'a, 'd, A, S, C> {
-    pub output: &'a mut session::Response<'d, A, S>,
+    pub output: &'a mut Response<'d, A, S>,
     pub capture: C,
     pub connection: Connection,
     pub checkpoint: usize,
-}
-
-impl<'turn, 'd, Active, S, C> Writer<'turn, 'd, Active, S, C> {
-    fn write<
-        'value,
-        'env,
-        'out,
-        'a,
-        'w,
-        const HEAD: bool,
-        const FRESH: bool,
-        const POLLED: bool,
-        const REPEAT: bool,
-        const OP: usize,
-        ID,
-        W,
-        L,
-        D,
-        V,
-        Zip,
-        A,
-        O,
-    >(
-        &mut self,
-        source: &HeadData<D::Schema, O>,
-        value: &'value mut V,
-        app: &'env D::State,
-        date: Option<&[u8; 29]>,
-        response: Context,
-        gzip: &mut Zip,
-        input: &[u8],
-        consumed: &mut usize,
-        left: &mut u32,
-        life: &mut L,
-        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        target: A,
-        mut native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-    ) -> Written<
-        'd,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-        Full<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-        (A::Key, A::Member),
-    >
-    where
-        'd: 'a + 'w,
-        ID: Identity,
-        W: Spec + 'd,
-        L: deadline::Mode<'d, ID, Session = S, Response = C, TransportTag: 'd>,
-        D: Head<'env, 'd, ID, W, L, OP>,
-        D::Route: manifold::Route<D::State, Request = D::Schema>
-            + PolicyOf
-            + manifold::Invoke<'d, D::State, &'value mut V>,
-        Zip: Compression,
-        A: Destination<<D::Route as manifold::Route<D::State>>::Stream<'d>>,
-        C: Capture<dispatch::Sync> + Capture<A::Capture>,
-        O: request::Source,
-    {
-        let outcome = 'reply: {
-            let request = match <D::Schema as route::Project<'d, &'value mut V>>::try_view::<O>(
-                source, value,
-            ) {
-                Ok(request) => request,
-                Err(error) => {
-                    drop(target);
-                    break 'reply Written::Rejected(
-                        native,
-                        wire::Failure::Route(
-                            <D::Schema as route::Project<'d, &'value mut V>>::reject(error),
-                        ),
-                    );
-                }
-            };
-            let reply = <D::Route as manifold::Invoke<'d, D::State, &'value mut V>>::invoke::<O>(
-                request, app,
-            );
-            let headers = Headers {
-                value: date,
-                server: <D::Route as PolicyOf>::POLICY.server,
-                response,
-            };
-            let mode = if POLLED {
-                output::Mode::new::<false>(
-                    <D::Route as PolicyOf>::POLICY.mode,
-                    response.coding(),
-                    gzip,
-                )
-            } else {
-                output::Mode::new::<true>(
-                    <D::Route as PolicyOf>::POLICY.mode,
-                    response.coding(),
-                    gzip,
-                )
-            };
-            if !POLLED
-                && let Some(head) = <<D::Route as manifold::Invoke<
-                    'd,
-                    D::State,
-                    &'value mut V,
-                >>::Response<'_> as dispatch::Response<'_, 'd, D::Route>>::DECLARED
-            {
-                let (status, prefix, body) = head.parts();
-                if response.coding().identity()
-                    && matches!(mode, output::Mode::Plain)
-                    && HttpContent::new(response.method(), status.as_u16()) == HttpContent::Allowed
-                    && headers.write_declared(prefix, body, native.get_mut().header()).is_ok()
-                {
-                    if let Some(record) = <C as Capture<dispatch::Sync>>::record(&mut self.capture) {
-                        *record = Record::Copied(evidence::Copy {
-                            read: body.len(),
-                            written: body.len(),
-                            cause: evidence::Cause::Inline,
-                        });
-                    }
-                    drop(reply);
-                    drop(target);
-                    if FRESH
-                        && REPEAT
-                        && <D::Route as manifold::Route<D::State>>::DECLARATION.is_some()
-                        && <L as deadline::Mode<'d, ID>>::REPEAT.is_some()
-                        && matches!(response.connection(), Connection::KeepAlive)
-                    {
-                        let mut out = native.get_mut().header();
-                        // SAFETY: this is the admitted nonempty request for the completed response.
-                        let (prefix, mut incoming) = unsafe { input.split_at_unchecked(*consumed) };
-                        // SAFETY: the successful response includes its nonempty HTTP version.
-                        let width = unsafe { NonZero::new_unchecked(out.len() - self.checkpoint) };
-                        let mut room = out.remaining();
-                        let mut repeated = 0u32;
-                        while repeated < *left && room >= MINIMUM && room >= width.get() {
-                            let Some(next) = incoming.strip_prefix(prefix) else {
-                                break;
-                            };
-                            repeated += 1;
-                            room -= width.get();
-                            incoming = next;
-                        }
-                        if let Some(count) = NonZero::new(repeated) {
-                            let total = width.get() * count.get() as usize;
-                            // SAFETY: the first wire is initialized and the scan admitted total.
-                            unsafe { out.repeat(width, total) };
-                            *left -= count.get();
-                            *consumed += *consumed * count.get() as usize;
-                        }
-                    }
-                    break 'reply Written::Inline(native);
-                }
-            }
-            <<D::Route as manifold::Invoke<'d, D::State, &'value mut V>>::Response<'_> as dispatch::Response<'_, 'd, D::Route>>::consume(
-            reply, Encoder {
-                native, date: headers, mode, id: None, capture: &mut self.capture, stream: target,
-            },
-        )
-        };
-        if !HEAD
-            && !POLLED
-            && let Written::Rejected(_, cause) = &outcome
-        {
-            exchange.retire(life, life::Outcome::Rejected);
-            life.diagnostic(cause);
-            self.output.reason = Some(cause.body());
-        }
-        outcome
-    }
 }
 
 pub struct Turn<'a, 'd, A, S, T: switch::Engine<'d>, C> {
@@ -5858,10 +5452,10 @@ impl<'d, A: Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd, A, S, T
         Ok(())
     }
 
-    pub fn complete<'out, 'n, 'w, ID, W, B, K, M, Z, L>(
+    pub fn complete<'out, 'n, 'w, ID, W, B, K, M, const MEASURED: bool, L>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
-        native: Full<'out, 'n, 'w, 'd, ID, W, B, K, M, Z>,
+        native: Full<'out, 'n, 'w, 'd, ID, W, B, K, M, MEASURED>,
         life: &mut L,
         id: conn::Id<'d, ID>,
     ) -> Completion
@@ -5872,7 +5466,6 @@ impl<'d, A: Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd, A, S, T
         B: data::raw::Payload<'d>,
         K: Copy + Default + 'd,
         M: exec::Mode,
-        Z: write::Measurement + Copy,
         L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag = K>,
     {
         self.settle(input, None)?;
@@ -5908,12 +5501,12 @@ impl<'d, A: Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd, A, S, T
     {
         self.settle(input, None)?;
         if let Some(reason) = self.writer.output.reason {
-            if native.is_empty() {
+            if native.written().get() == 0 {
                 self.writer.output.reason = None;
                 self.writer.output.connection = Connection::Close;
                 self.writer.connection = Connection::Close;
                 if !reason.is_empty() {
-                    let native = Output::stage(native, reason);
+                    let native = write::raw::Output::stage(native, reason);
                     return Ok(publish(
                         native,
                         life,
@@ -5924,7 +5517,7 @@ impl<'d, A: Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd, A, S, T
                     .map(|()| Flow::Continue));
                 }
             }
-            Output::finish(native, self.writer.connection.into());
+            write::raw::Output::finish(native, self.writer.connection.into());
             return Ok(Ok(Flow::Continue));
         }
         let flow = if self.writer.output.active.is_active() {
@@ -5934,9 +5527,9 @@ impl<'d, A: Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd, A, S, T
             Flow::Continue
         };
         if unsafe { &*state }.has_work() && self.writer.checkpoint == 0 {
-            Output::finish_and_wake(native, self.writer.connection.into());
+            write::raw::Output::finish_wake(native, self.writer.connection.into());
         } else {
-            Output::finish(native, self.writer.connection.into());
+            write::raw::Output::finish(native, self.writer.connection.into());
         }
         Ok(Ok(flow))
     }
@@ -5960,7 +5553,7 @@ impl<'d, A: Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd, A, S, T
     {
         self.settle(input, None)?;
         let reason = if let Some(reason) = self.writer.output.reason
-            && native.is_empty()
+            && native.written().get() == 0
         {
             self.writer.output.reason = None;
             self.writer.output.connection = Connection::Close;
@@ -5970,10 +5563,10 @@ impl<'d, A: Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd, A, S, T
             crate::CONTINUE_100
         };
         if reason.is_empty() {
-            Output::finish(native, self.writer.connection.into());
+            write::raw::Output::finish(native, self.writer.connection.into());
             Ok(Ok(Flow::Continue))
         } else {
-            let native = Output::stage(native, reason);
+            let native = write::raw::Output::stage(native, reason);
             Ok(publish(
                 native,
                 life,
@@ -5999,7 +5592,7 @@ impl<'d, A: Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd, A, S, T
         M: exec::Mode,
     {
         self.settle(input, None)?;
-        Output::finish(native, self.writer.connection.into());
+        write::raw::Output::finish(native, self.writer.connection.into());
         Ok(Ok(Flow::Continue))
     }
 
@@ -6023,7 +5616,7 @@ impl<'d, A: Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd, A, S, T
         } else {
             Flow::Continue
         };
-        Output::finish(native, self.writer.connection.into());
+        write::raw::Output::finish(native, self.writer.connection.into());
         Ok(Ok(flow))
     }
 
@@ -6050,7 +5643,7 @@ impl<'d, A: Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd, A, S, T
             }
         };
         self.settle(input, Some(staged))?;
-        Output::finish(native, self.writer.connection.into());
+        write::raw::Output::finish(native, self.writer.connection.into());
         Ok(Ok(Flow::Continue))
     }
 }
@@ -6201,7 +5794,7 @@ where
             if Sink::write_slice(&mut native.get_mut().header(), body.as_slice()).is_err() {
                 return ControlFlow::Break(turn.complete(
                     input,
-                    Output::stage(native, body),
+                    write::raw::Output::stage(native, body),
                     life,
                     id,
                 ));
@@ -6287,7 +5880,7 @@ where
             &mut turn.writer.output.reason,
         );
         drop(source);
-        let mut native = Output::clear(native);
+        let mut native = write::raw::Output::clear(native);
         native.get_mut().truncate(mark);
         turn.writer.capture = Default::default();
         return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
@@ -6300,8 +5893,7 @@ where
         Some(record) => {
             let fact = take(record);
             session::copied(life, exchange, fact);
-            let (native, charge) = Output::measure_observed(native);
-            let len = native.charge().bytes().get();
+            let (native, len, charge) = write::raw::Output::measure(native);
             let linked = match fact {
                 Record::Linked => charge,
                 Record::Copied(_) | Record::None => Default::default(),
@@ -6496,109 +6088,6 @@ type TaskBuffered<'d, Tag, R, K> =
         (),
     >;
 
-unsafe fn install_task<
-    'env,
-    'out,
-    'a,
-    'w,
-    'd: 'a + 'w,
-    const HEAD: bool,
-    const ADVANCE: bool,
-    const Q: usize,
-    Root,
-    Activity,
-    Switch,
-    ID,
-    W,
-    B,
-    M,
-    L,
-    State,
-    Input,
-    Source,
-    Timer,
-    Maker,
-    P,
-    A,
->(
-    state: *mut Root,
-    turn: &mut Turn<'_, 'd, Activity, L::Session, Switch, L::Response>,
-    input: &mut crate::Cursor<'_, '_>,
-    life: &mut L,
-    pool: P,
-    mut quota: [&mut u32; Q],
-    source: Source,
-    exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-    id: request::Id<'d>,
-    response: Context,
-    consumed: usize,
-    request: Input,
-    maker: &Maker,
-    app: &'env State,
-    timer: &Timer,
-    native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, B>, L::TransportTag, M>,
-) -> ControlFlow<
-    session::Completion,
-    Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, B>, L::TransportTag, M>,
->
-where
-    Root: session::Request,
-    Switch: switch::Engine<'d>,
-    ID: Identity,
-    W: Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    M: exec::Mode,
-    L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
-    Activity: self::Activity + self::Activity<A::Key>,
-    Maker: Copy + FnOnce((Input, &'env State, Timer)) -> A::Future,
-    Timer: Copy,
-    P: Reserve<'d, Q, Error = fixed::Body<'d>>,
-    A: Destination<dispatch::Never, Id = request::Id<'d>> + From<P::Permit>,
-{
-    const {
-        assert!(Q <= 1);
-    }
-    let admitted = match Reserve::reserve(pool, &quota) {
-        Ok(admitted) => admitted,
-        Err(reason) => {
-            drop(request);
-            if HEAD {
-                turn.receive.ranges.clear();
-                life.reject(exchange);
-                turn.writer.output.reason = Some(reason);
-                turn.writer.capture = Default::default();
-            } else {
-                exchange.retire(life, life::Outcome::Rejected);
-                turn.writer.capture = Default::default();
-                turn.writer.output.reason = Some(reason);
-            }
-            drop(source);
-            return ControlFlow::Break(unsafe {
-                turn.idle(state, input, native, life, exchange.connection())
-            });
-        }
-    };
-    let future = (*maker)((request, app, *timer));
-    let (key, member) = A::from(admitted).start(future, id, response);
-    for credit in &mut quota {
-        **credit -= 1;
-    }
-    <Activity as self::Activity<_>>::park(&mut turn.writer.output.active, key);
-    if HEAD {
-        life.observe(life::Event::InputFinished(exchange));
-    }
-    life.observe(life::Event::TaskAdmitted(exchange));
-    if ADVANCE {
-        input.consume_max(consumed);
-        turn.receive.ranges.clear();
-    }
-    turn.writer.connection = turn.writer.connection.join(response.connection());
-    turn.writer.capture = Default::default();
-    drop(source);
-    drop(member);
-    ControlFlow::Break(unsafe { turn.idle(state, input, native, life, exchange.connection()) })
-}
-
 /// # Safety
 /// The payload and head facts were admitted from this same input prefix.
 unsafe fn buffer_task<
@@ -6638,7 +6127,7 @@ where
     R: route::Own<'d>,
     R::Head: wire::raw::Storage<R, Line>,
     B: admit::Extent,
-    O: Origin<'input, 'cursor, 'fresh, FRESH, R, R::Head, Line>,
+    O: ReadHead<'input, 'cursor, 'fresh, FRESH, R, R::Head, Line>,
 {
     let input = origin.input();
     let len = received.len();
@@ -6663,9 +6152,7 @@ where
                     }?;
                     (head, body)
                 } else {
-                    let hold = input
-                        .try_retain_prefix(consumed)
-                        .map_err(wire::Failure::Input)?;
+                    let hold = input.try_prefix(consumed).map_err(wire::Failure::Input)?;
                     let head = unsafe { origin.retained(head_len, layout, params, raw) }?;
                     (
                         head,
@@ -6676,9 +6163,7 @@ where
                 }
             }
             (Payload::Chunked(chunks), admit::Retention::Retained) => {
-                let hold = input
-                    .try_retain_prefix(consumed)
-                    .map_err(wire::Failure::Input)?;
+                let hold = input.try_prefix(consumed).map_err(wire::Failure::Input)?;
                 let ranges =
                     unsafe { hold::raw::Set::from_parts(&hold, chunks.into_ranges(), len) };
                 let source = ranges.try_retain().map_err(wire::Failure::View)?;
@@ -7071,7 +6556,7 @@ where
     if !UPGRADE {
         let body = fixed::Body::new(response.version().connect());
         if Sink::write_slice(&mut native.get_mut().header(), body.as_slice()).is_err() {
-            let native = Output::stage(native, body);
+            let native = write::raw::Output::stage(native, body);
             turn.settle(input, Some(staged))?;
             return Ok(session::publish(
                 native,
@@ -7195,7 +6680,7 @@ unsafe fn task_inline<
             unsafe {
                 task_release(members, active, quota);
             }
-            Output::finish(native, connect.into());
+            write::raw::Output::finish(native, connect.into());
             task_ready::<_, _, FRESH, 0>(life, exchange);
         }
         Some(record) => {
@@ -7205,7 +6690,7 @@ unsafe fn task_inline<
             unsafe {
                 task_release(members, active, quota);
             }
-            Output::finish(native, connect.into());
+            write::raw::Output::finish(native, connect.into());
             task_ready::<_, _, FRESH, 0>(life, exchange);
             life.commit_link(session, exchange, len, empty, empty);
             life.accept(session, exchange, empty);
@@ -7255,14 +6740,13 @@ where
             unsafe {
                 task_release(members, active, quota);
             }
-            Output::try_publish(native, tag, connect.into())?;
+            write::raw::Output::try_publish(native, tag, connect.into())?;
             task_ready::<_, _, FRESH, 0>(life, exchange);
         }
         Some(record) => {
             let fact = take(record);
             session::copied(life, exchange, fact);
-            let (native, charge) = Output::measure_observed(native);
-            let len = native.charge().bytes().get();
+            let (native, len, charge) = write::raw::Output::measure(native);
             let linked = match fact {
                 Record::Linked => charge,
                 Record::Copied(_) | Record::None => hold::Charge::default(),
@@ -7275,7 +6759,7 @@ where
             unsafe {
                 task_release(members, active, quota);
             }
-            Output::try_publish(native, tag, connect.into())?;
+            write::raw::Output::try_publish(native, tag, connect.into())?;
             task_ready::<_, _, FRESH, 0>(life, exchange);
             life.commit_link(session, exchange, len, charge, linked);
             life.accept(session, exchange, charge);
@@ -7367,7 +6851,7 @@ where
                     );
                 }
             } else {
-                let native = Output::stage(native, body);
+                let native = write::raw::Output::stage(native, body);
                 unsafe {
                     task_external::<_, _, _, _, _, _, _, _, FRESH, N, Q>(
                         native, life, session, exchange, capture, *connect, members, active, quota,
@@ -7382,7 +6866,7 @@ where
         },
         Written::Stream(native, key) => {
             drop(key);
-            Output::finish_and_wake(native, (*connect).into());
+            write::raw::Output::finish_wake(native, (*connect).into());
             task_ready::<_, _, FRESH, 1>(life, exchange);
             let empty = hold::Charge::default();
             life.commit(session, exchange, 0, empty);
@@ -7399,10 +6883,10 @@ where
                 task_release(members, active, quota);
             }
             if body.is_empty() {
-                Output::finish(native, (*connect).into());
+                write::raw::Output::finish(native, (*connect).into());
             } else {
-                let native = Output::stage(native, body);
-                Output::try_publish(native, L::TransportTag::default(), (*connect).into())?;
+                let native = write::raw::Output::stage(native, body);
+                write::raw::Output::try_publish(native, L::TransportTag::default(), (*connect).into())?;
             }
             task_ready::<_, _, FRESH, 0>(life, exchange);
             exchange.retire(life, life::Outcome::Rejected);
@@ -7484,7 +6968,7 @@ where
     L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
 {
     let (value, cause) = error.into_parts();
-    ctx.reject_write(cause);
+    ctx.reject(conn::Failure::Write(cause));
     *connect = Connection::Close;
     ctx.close_after();
     drop(value);
@@ -7551,8 +7035,8 @@ where
             return ControlFlow::Break(());
         }
         Error::Closed => {}
-        Error::Rejected(cause) => ctx.reject_write(Failure::Capacity(cause)),
-        Error::Unavailable(cause) => ctx.reject_write(Failure::Reserve(cause)),
+        Error::Rejected(cause) => ctx.reject(conn::Failure::Write(Failure::Capacity(cause))),
+        Error::Unavailable(cause) => ctx.reject(conn::Failure::Write(Failure::Reserve(cause))),
     }
     *connect = Connection::Close;
     ctx.close_after();
@@ -7612,7 +7096,7 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
             slot::raw::Vacant::new(pending).insert((value, tag))
         };
         let charge = value.0.as_inner().retention();
-        if let Err(error) = ctx.admit(value, driver) {
+        if let Err(error) = ctx.try_send(value, driver) {
             return frame_deferred::<_, _, _, _, _, _, FRESH, false, Q>(
                 error, member, live_tag, quota, life, session, exchange, connect, ctx,
             );
@@ -7646,12 +7130,13 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
         W,
         M,
         L,
-        A,
+        End,
     >(
         &mut self,
         member: slab::raw::Anchored<'_, Flat, Domain>,
         child: NonNull<S>,
-        target: A,
+        parent: NonNull<Flat>,
+        end: End,
         quota: [&mut u32; Q],
         life: &mut L,
         session: &mut L::Session,
@@ -7667,15 +7152,16 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
         M: exec::Mode<Bound = B>,
         L: sequence::Mode<conn::Id<'d, ID>, TransportTag = Tag>,
         Tag: 'd,
-        S: task::Stream<'d>,
-        A: Destination<S, End = ()>,
+        S: Stream<'d>,
+        Flat: From<End>,
+        End: Copy,
         S::Item: TryInto<Chunk<'d>, Error: Debug>,
     {
         use write::body;
         const {
             assert!(Q <= 1);
         }
-        if ACTIVATE && ctx.pending_output() == egress::Pending::Present {
+        if ACTIVATE && ctx.pending() == egress::Pending::Present {
             return ControlFlow::Break(());
         }
         if matches!(self, Self::Pending { .. }) {
@@ -7683,7 +7169,7 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
             *live_tag = 1;
             let value = unsafe { slot::raw::Vacant::new(pending).assume_init() };
             let charge = value.0.as_inner().retention();
-            if let Err(error) = ctx.admit(value, driver) {
+            if let Err(error) = ctx.try_send(value, driver) {
                 return frame_deferred::<_, _, _, _, _, _, FRESH, true, Q>(
                     error, member, live_tag, quota, life, session, exchange, connect, ctx,
                 );
@@ -7692,11 +7178,11 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
         }
         loop {
             if L::ENABLED && ctx.work().remaining() == 0 {
-                ctx.wake_target().wake();
+                ctx.control().wake_target().wake();
                 return ControlFlow::Break(());
             }
             let polled = {
-                let mut cx = context::Context::new(ctx.wake_target(), ctx.work(), driver);
+                let mut cx = context::Context::new(ctx.control().wake_target(), ctx.work(), driver);
                 match cx.try_continue() {
                     context::Continue::Exhausted => Poll::Pending,
                     context::Continue::Permit(permit) => {
@@ -7709,7 +7195,7 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
                             Poll::Ready(None) => {
                                 unsafe {
                                     ptr::drop_in_place(child.as_ptr());
-                                    target.end(());
+                                    parent.as_ptr().write(Flat::from(end));
                                 }
                                 Poll::Ready(None)
                             }
@@ -7759,7 +7245,7 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
                     };
                     let value = slot::raw::Vacant::new(pending).insert((value, tag));
                     let charge = value.0.as_inner().retention();
-                    if let Err(error) = ctx.admit(value, driver) {
+                    if let Err(error) = ctx.try_send(value, driver) {
                         return frame_deferred::<_, _, _, _, _, _, FRESH, true, Q>(
                             error, member, live_tag, quota, life, session, exchange, connect, ctx,
                         );
@@ -7794,7 +7280,7 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
         const {
             assert!(Q <= 1);
         }
-        if ACTIVATE && ctx.pending_output() == egress::Pending::Present {
+        if ACTIVATE && ctx.pending() == egress::Pending::Present {
             return ControlFlow::Break(());
         }
         unsafe {
@@ -7882,7 +7368,7 @@ impl Receiving {
         P: Buffering<'d, Q>,
         Q::Head: wire::raw::Storage<Q, Line>,
         E: credit::Evidence,
-        O: Origin<'input, 'cursor, 'fresh, FRESH, Q, Q::Head, Line>,
+        O: ReadHead<'input, 'cursor, 'fresh, FRESH, Q, Q::Head, Line>,
     {
         let input = origin.input();
         let Self {
@@ -8162,5 +7648,418 @@ impl Receiving {
             life.observe(life::Event::InputFinished(exchange));
         }
         Ok(())
+    }
+}
+
+/// # Safety
+/// Move source into the matching phase at place, keeping id/context unchanged.
+/// Return that slot's sole destruction right, without pinning or other retained borrows.
+pub unsafe trait Install<'d, F, Flat> {
+    type Reply;
+
+    fn start<'slot>(
+        self,
+        place: slot::raw::Vacant<'slot, Flat>,
+        future: slot::Occupied<'_, F>,
+        id: request::Id<'d>,
+        response: Context,
+    ) -> slot::Occupied<'slot, Flat>;
+
+    fn defer<'slot>(
+        self,
+        place: slot::raw::Vacant<'slot, Flat>,
+        reply: slot::Occupied<'_, Self::Reply>,
+        id: request::Id<'d>,
+        response: Context,
+    ) -> slot::Occupied<'slot, Flat>;
+}
+pub struct Response<'d, A, S> {
+    pub active: A,
+    pub session: S,
+    pub reason: Option<fixed::Body<'d>>,
+    pub connection: Connection,
+}
+
+impl<'d, A, S> Response<'d, A, S> {
+    pub(super) fn send<'w, ID, W, B, K, M>(
+        &mut self,
+        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, B>, K, M>,
+        driver: &mut driver::Local<'d>,
+    ) -> ControlFlow<()>
+    where
+        'd: 'w,
+        ID: Identity,
+        W: Spec + 'w + 'd,
+        B: data::raw::Payload<'d> + 'd,
+        K: Copy + Default + 'd,
+        M: exec::Mode,
+    {
+        use dope::manifold::network::listener::conn::write::body;
+
+        let Some(reason) = self.reason else {
+            return ControlFlow::Continue(());
+        };
+        self.connection = Connection::Close;
+        let failure = 'write: {
+            if reason.is_empty() {
+                break 'write None;
+            }
+            let value = match body::prepare::<_, M::Bound>(reason.as_slice()) {
+                Ok(value) => value,
+                Err(error) => {
+                    let (_, cause) = error.into_parts();
+                    break 'write Some(cause);
+                }
+            };
+            let mut pending = MaybeUninit::uninit();
+            let value = slot::raw::Vacant::new(&mut pending).insert((value, K::default()));
+            match ctx.try_send(value, driver) {
+                Ok(()) => None,
+                Err(error) => {
+                    let (value, cause) = error.into_parts();
+                    drop(value);
+                    match cause {
+                        body::Error::Deferred(_) => return ControlFlow::Break(()),
+                        body::Error::Closed => None,
+                        body::Error::Rejected(cause) => Some(body::Failure::Capacity(cause)),
+                        body::Error::Unavailable(cause) => Some(body::Failure::Reserve(cause)),
+                    }
+                }
+            }
+        };
+        self.reason = None;
+        match failure {
+            Some(cause) => ctx.reject(conn::Failure::Write(cause)),
+            None => ctx.close_after(),
+        }
+        ControlFlow::Break(())
+    }
+
+    pub fn poll<'s, 'w, const ACTIVATE: bool, const N: usize, ID, W, L, D>(
+        &mut self,
+        pool: &mut Scope<'s, Pin<&mut Slab<'d, D::Task, N, ID, slab::Heap>>>,
+        quotas: &mut D::Quotas,
+        life: &mut L,
+        clock: &date::Clock,
+        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+        driver: &mut driver::Local<'d>,
+        polling: bool,
+    ) -> ControlFlow<()>
+    where
+        'd: 'w,
+        ID: Identity,
+        W: Spec + 'd,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S, TransportTag: 'd>,
+        D: Dispatch<'d, ID, W, L, Activity = A>,
+        A: Activity<Key = Id<'s, 'd, ID>>,
+    {
+        let Some(exchange) = life.current(&self.session, ctx.id()) else {
+            return ControlFlow::Break(());
+        };
+        let Some(key) = <A as Activity>::key(&self.active) else {
+            return ControlFlow::Continue(());
+        };
+        let Some(member) = pool.entry(key) else {
+            ctx.close_after();
+            life.observe(life::Event::TaskCancelled(exchange));
+            exchange.retire(life, life::Outcome::Cancelled);
+            return ControlFlow::Break(());
+        };
+        D::poll_slot::<ACTIVATE>(
+            member, self, quotas, life, clock, ctx, driver, polling, exchange,
+        )
+    }
+
+    fn discard<'s, const N: usize, ID, W, L, D>(
+        &mut self,
+        pool: &mut Scope<'s, Pin<&mut Slab<'d, D::Task, N, ID, slab::Heap>>>,
+        quotas: &mut D::Quotas,
+        life: &mut L,
+        exchange: Option<exchange::Id<conn::Id<'d, ID>, u64>>,
+    ) where
+        ID: Identity,
+        W: Spec + 'd,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S>,
+        D: Dispatch<'d, ID, W, L, Activity = A>,
+        A: Activity<Key = Id<'s, 'd, ID>>,
+    {
+        let Some(key) = <A as Activity>::key(&self.active) else {
+            return;
+        };
+        match pool.entry(key) {
+            Some(member) => D::cancel_slot(member, &mut self.active, quotas, life, exchange),
+            None => {
+                self.active = Default::default();
+                if let Some(exchange) = exchange {
+                    life.observe(life::Event::TaskCancelled(exchange));
+                    exchange.retire(life, life::Outcome::Cancelled);
+                }
+            }
+        }
+    }
+}
+
+impl<'s, 'd, ID: Identity, S> Response<'d, Option<Id<'s, 'd, ID>>, S> {
+    pub fn cancel<const N: usize, W, L, D>(
+        &mut self,
+        pool: &mut Scope<'s, Pin<&mut Slab<'d, D::Task, N, ID, slab::Heap>>>,
+        quotas: &mut D::Quotas,
+        life: &mut L,
+        id: conn::Id<'d, ID>,
+    ) where
+        W: Spec + 'd,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S>,
+        D: Dispatch<'d, ID, W, L, Activity = Option<Id<'s, 'd, ID>>>,
+    {
+        let exchange = life.current(&self.session, id);
+        self.discard::<N, ID, W, L, D>(pool, quotas, life, exchange);
+    }
+}
+
+impl<'s, 'd, ID: Identity, B: Bound, K: Copy, S>
+    Response<'d, Active<Id<'s, 'd, ID>, (egress::NonEmpty<payload::Frame<'d>, B>, K)>, S>
+{
+    pub fn cancel<const N: usize, W, L, D>(
+        &mut self,
+        pool: &mut Scope<'s, Pin<&mut Slab<'d, D::Task, N, ID, slab::Heap>>>,
+        quotas: &mut D::Quotas,
+        life: &mut L,
+        id: conn::Id<'d, ID>,
+    ) where
+        W: Spec + 'd,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S, TransportTag = K>,
+        D: Dispatch<
+                'd,
+                ID,
+                W,
+                L,
+                Activity = Active<Id<'s, 'd, ID>, (egress::NonEmpty<payload::Frame<'d>, B>, K)>,
+            >,
+        D::Mode: exec::Mode<Bound = B>,
+    {
+        let exchange = life.current(&self.session, id);
+        self.active.cancel(life, &mut self.session, id);
+        self.discard::<N, ID, W, L, D>(pool, quotas, life, exchange);
+    }
+}
+
+impl<'d, A, S> Response<'d, A, S> {
+    /// # Safety
+    /// Child is the selected Future or completed Reply, according to FRESH.
+    /// Member exclusively owns that phase; id and response are its disjoint fields.
+    pub unsafe fn complete<
+        'slot,
+        'w,
+        const ACTIVATE: bool,
+        const FRESH: bool,
+        const STREAM: bool,
+        const Q: usize,
+        ID,
+        W,
+        L,
+        D,
+        F,
+        Reply,
+        R,
+        Case,
+        Marker,
+        Key,
+        Member,
+    >(
+        &mut self,
+        member: slab::raw::Anchored<'slot, D::Task, ID>,
+        child: NonNull<()>,
+        id: *const request::Id<'d>,
+        response: *const Context,
+        parent: NonNull<D::Task>,
+        case: Case,
+        stream: Marker,
+        quota: [&mut u32; Q],
+        life: &mut L,
+        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
+        clock: &date::Clock,
+        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+        driver: &mut driver::Local<'d>,
+        polling: bool,
+    ) -> ControlFlow<()>
+    where
+        'd: 'w,
+        ID: Identity,
+        W: Spec + 'd,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S, TransportTag: 'd>,
+        D: Dispatch<'d, ID, W, L, Activity = A>,
+        A: Activity,
+        for<'mode> reserve::Capacity<HEADER_CAPACITY>:
+            TryFrom<&'mode <D::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
+        R: PolicyOf,
+        F: Fiber<'d, Output = Reply>,
+        Reply: dispatch::Response<'d, 'd, R>,
+        Case: Install<'d, F, D::Task, Reply = Reply>,
+        (slot::raw::Vacant<'slot, D::Task>, Marker):
+            StreamSlot<Reply::Stream, Owner = Option<(Key, Member)>>,
+    {
+        const {
+            assert!(Q <= 1);
+        }
+        let Response {
+            active,
+            session,
+            reason: action,
+            connection: connect,
+        } = self;
+        if !ACTIVATE && action.is_some() {
+            return ControlFlow::Continue(());
+        }
+        let mut ready;
+        let reply = if FRESH {
+            if !polling {
+                return ControlFlow::Break(());
+            }
+            if L::ENABLED && ctx.work().remaining() == 0 {
+                ctx.control().wake_target().wake();
+                return ControlFlow::Break(());
+            }
+            let selected = child.cast::<F>().as_ptr();
+            let polled = {
+                let mut cx = context::Context::new(ctx.control().wake_target(), ctx.work(), driver);
+                let future = unsafe { Pin::new_unchecked(&mut *selected) };
+                unsafe { context::raw::poll_budgeted(future, &mut cx) }
+            };
+            let Poll::Ready(value) = polled else {
+                life.observe(life::Event::TaskPollPending(exchange));
+                return ControlFlow::Break(());
+            };
+            ready = ManuallyDrop::new(value);
+            unsafe {
+                ptr::drop_in_place(selected);
+            }
+            unsafe { slot::raw::Vacant::new(&mut *ptr::from_mut(&mut *ready).cast()).assume_init() }
+        } else {
+            if !polling && ctx.pending() == egress::Pending::Present {
+                return ControlFlow::Break(());
+            }
+            unsafe {
+                slot::raw::Vacant::new(&mut *child.cast::<MaybeUninit<Reply>>().as_ptr())
+                    .assume_init()
+            }
+        };
+        let mut out_slot = MaybeUninit::uninit();
+        let native = 'admitted: {
+            let cause = {
+                match write::raw::Output::try_new(ctx, driver, &mut out_slot) {
+                    Ok(native) => break 'admitted native,
+                    Err(cause) => cause,
+                }
+            };
+            let cause = match cause {
+                error::Admission::Deferred(_) => {
+                    if FRESH {
+                        let (id, response) = unsafe { (*id, *response) };
+                        let place = unsafe { slot::raw::Vacant::new(&mut *parent.as_ptr().cast()) };
+                        drop(case.defer(place, reply, id, response).into_uninit());
+                    } else {
+                        drop(reply.into_uninit());
+                    }
+                    task_ready::<_, _, FRESH, 1>(life, exchange);
+                    return ControlFlow::Break(());
+                }
+                error::Admission::Closed => None,
+                error::Admission::Rejected(cause) => Some(Failure::Capacity(cause)),
+            };
+            drop(reply);
+            unsafe {
+                task_release([member], active, quota);
+            }
+            if let Some(cause) = cause {
+                ctx.reject(conn::Failure::Write(cause));
+            } else if matches!(*connect, Connection::Close) {
+                ctx.close_after();
+            }
+            task_ready::<_, _, FRESH, 0>(life, exchange);
+            exchange.retire(life, life::Outcome::Rejected);
+            return ControlFlow::Break(());
+        };
+        let (id, response) = unsafe { (*id, *response) };
+        let mark = native.written().into_usize();
+        let date = match R::POLICY.date {
+            Date::Include => Some(clock.load()),
+            Date::Omit => None,
+        };
+        let response = response.with_connection(*connect);
+        let mut capture = L::Response::default();
+        let result = <Reply as dispatch::Response<'d, 'd, R>>::consume(
+            reply.into_inner(),
+            output::Encoder::<_, _, _, _, false> {
+                native,
+                date: Headers {
+                    value: match &date {
+                        Some(date) => Some(date.as_bytes()),
+                        None => None,
+                    },
+                    server: R::POLICY.server,
+                    response,
+                },
+                mode: output::Mode::new::<false>(R::POLICY.mode, response.coding(), &mut ()),
+                id: Some(id),
+                capture: &mut capture,
+                stream: (
+                    unsafe { slot::raw::Vacant::new(&mut *parent.as_ptr().cast()) },
+                    stream,
+                ),
+            },
+        );
+        let result = if STREAM {
+            unsafe {
+                task_complete::<_, _, _, _, _, _, _, _, _, FRESH, 1, Q>(
+                    result,
+                    life,
+                    session,
+                    exchange,
+                    &mut capture,
+                    connect,
+                    mark,
+                    [member],
+                    active,
+                    quota,
+                )
+            }
+        } else {
+            unsafe {
+                task_release([member], active, quota);
+            }
+            unsafe {
+                task_complete::<
+                    ID,
+                    W,
+                    D::Frame,
+                    D::Mode,
+                    L,
+                    D::Task,
+                    ID,
+                    D::Activity,
+                    (Key, Member),
+                    FRESH,
+                    0,
+                    0,
+                >(
+                    result,
+                    life,
+                    session,
+                    exchange,
+                    &mut capture,
+                    connect,
+                    mark,
+                    [],
+                    active,
+                    [],
+                )
+            }
+        };
+        if let Err(cause) = result {
+            ctx.reject(conn::Failure::Write(cause));
+            task_ready::<_, _, FRESH, 0>(life, exchange);
+            exchange.retire(life, life::Outcome::Rejected);
+        }
+        ControlFlow::Break(())
     }
 }

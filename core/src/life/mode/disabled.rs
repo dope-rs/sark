@@ -55,5 +55,5 @@ impl<C: Copy> sequence::Mode<C> for Disabled {
 
     type Response = ();
     type Session = ();
-    type TransportTag = ();
+    type TransportTag = [u8; 0];
 }

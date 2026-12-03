@@ -1,9 +1,11 @@
 pub mod common;
 
-use std::{cell::Cell, convert::Infallible, num::NonZero};
+use dope::core::io::Reclaimed;
+
+use std::{cell::Cell, convert::Infallible, num::NonZero, str};
 
 use common::{
-    route::keep::{KeepAliveDispatch, encoding, events::Log},
+    route::keep::{encoding, events::Log},
     server::{self, peer::Endpoint as _},
 };
 use sark_http::payload::compress::Gzip;
@@ -15,10 +17,10 @@ fn frames_compressed() {
     harness.run(|context, listener| {
         let events = Cell::new(Vec::new());
         let audits = Cell::new(None);
-        KeepAliveDispatch::try_run(
+        assert!(server::Plan::try_run(
             plan, context, listener,
             encoding::Observer(Log(&events, &audits), Cell::from_mut(&mut errors)),
-        ).as_ref().map_err(|cause| cause.cause()).expect("observed H1 server");
+        ).as_ref().map_err(|cause| cause.cause()).expect("observed H1 server").1.events().expect("native reclamation").iter().all(|event| matches!(event, Reclaimed::Shutdown)));
         assert_eq!(audits.get(), None);
         Ok::<_, Infallible>(())
     }, |bind| {
@@ -50,7 +52,7 @@ fn frames_compressed() {
             );
             let reply = bind.try_request(&[request.as_bytes()]).expect("encoded response");
             let end = reply.windows(4).position(|part| part == b"\r\n\r\n").expect("response head") + 4;
-            let head = std::str::from_utf8(&reply[..end]).expect("response fields");
+            let head = str::from_utf8(&reply[..end]).expect("response fields");
             let body = &reply[end..];
             assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{request}\n{head}");
             if status == 200 {
@@ -84,7 +86,7 @@ fn frames_compressed() {
                     "{method} /encoding-gzip?shape={shape}&status={status}&calls=0&fields=1 HTTP/1.1\r\nHost: fixture\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n"
                 );
                 let reply = bind.try_request(&[request.as_bytes()]).expect("omitted response");
-                let reply = std::str::from_utf8(&reply).expect("omitted fields");
+                let reply = str::from_utf8(&reply).expect("omitted fields");
                 let (head, body) = reply.split_once("\r\n\r\n").expect("omitted head");
                 assert!(head.starts_with(&format!("HTTP/1.1 {status} ")));
                 assert!(body.is_empty());

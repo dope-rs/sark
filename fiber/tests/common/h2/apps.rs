@@ -1,4 +1,3 @@
-use core::mem;
 use std::rc::Rc;
 
 use dope_test::fibers::Yield;
@@ -6,7 +5,6 @@ use o3::{
     base::Either,
     buffer::{resident::bound, segments, storage},
 };
-use sark_core::duplex;
 use sark_http::{
     field::{self, Value},
     method::Method,
@@ -345,9 +343,6 @@ pub(crate) async fn retained_header<'d>(
 
 pub struct DuplexEcho(pub(super) u8);
 
-pub const DUPLEX_LAYOUT: (usize, usize) =
-    (mem::size_of::<DuplexEcho>(), mem::align_of::<DuplexEcho>());
-
 pub const STATIC_DUPLEX_INPUT: &[u8] = b"static-duplex";
 
 pub const STATIC_DUPLEX_BODY: [u8; 256] = [b'd'; 256];
@@ -365,6 +360,7 @@ pub(crate) fn duplex_echo(request: DuplexReq, state: &State) -> DuplexEcho {
 }
 
 sark_fiber::define_task_route! {
+    #[grpc]
     pub H2TaskApp: State => {
         POST "/decimal" => request(query) crate::common::route::body::decimal::sum,
         POST "/nested" => async(capacity = 8, body = json) nested,
@@ -394,16 +390,6 @@ sark_fiber::define_task_route! {
         CONNECT("sark-echo") "/duplex" => request(header) duplex_echo,
         POST "/stream" => async stream(capacity = 2, body = discarded) stream_hold,
         POST "/direct/stream" => stream(capacity = 1) crate::common::route::body::stream::pending,
-    }
-}
-
-pub trait Layout<'d>: duplex::Application<'d> {
-    fn layout(&self) -> (usize, usize);
-}
-
-impl<'d, R: duplex::Application<'d>> Layout<'d> for R {
-    fn layout(&self) -> (usize, usize) {
-        (mem::size_of::<R::Duplex>(), mem::align_of::<R::Duplex>())
     }
 }
 

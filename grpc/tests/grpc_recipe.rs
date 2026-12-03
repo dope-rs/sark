@@ -11,7 +11,7 @@ fn drops_prefix() {
 
     let cap = conn::Capacity::fixed::<4>().count();
     let limits = Limits::default().try_calls(1).expect("one call");
-    let (result, cold) = Tracker::measure(|| Bank::try_new(cap, limits));
+    let (result, cold) = Tracker::measure(|| Bank::<()>::try_new(cap, limits));
     let bank = result.expect("readiness residents");
     assert_eq!(cold[2], 0);
     let ((), freed) = Tracker::measure(|| drop(bank));
@@ -19,7 +19,7 @@ fn drops_prefix() {
 
     for fail in 0..cold[0] {
         let (result, usage) =
-            Tracker::measure(|| Tracker::fail_after(fail, || Bank::try_new(cap, limits)));
+            Tracker::measure(|| Tracker::fail_after(fail, || Bank::<()>::try_new(cap, limits)));
         assert_eq!(
             result.err().expect("readiness allocation failure"),
             alloc::Error::Exhausted

@@ -1,3 +1,4 @@
+use dope::core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
 use std::{
     convert::Infallible,
     fmt, io, mem,
@@ -18,8 +19,8 @@ use dope::core::executor::{
     session::{self, Session},
     task::storage::fixed::schedule::queue,
 };
-use dope::core::io::event::batch::Flow;
-use dope::core::io::{Reclaimed, datagram};
+
+use dope::core::io::datagram;
 use dope::manifold::timing;
 use dope_quic::{
     conn::{
@@ -88,7 +89,7 @@ pub enum Error<'a> {
         output: Option<&'a Result<'a, ()>>,
     },
     Reclaim(&'a reclaim::Error),
-    Reclaimed(&'a [Reclaimed]),
+    Reclaimed(&'a [crate::common::Reported]),
     Proof(Failure),
     Fixture(Vec<Failure>),
     Verification(Verification),

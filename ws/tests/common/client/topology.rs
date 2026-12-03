@@ -1,3 +1,4 @@
+use dope::core::dope_sys::io::reactor::event;
 use std::{net, time};
 
 use dope::core::driver::settings;
@@ -7,15 +8,15 @@ use dope::core::executor::{
     Build as _,
     session::{self, Session},
 };
-use dope::core::io;
+
 use dope::manifold::app::{creation, env};
+use dope::manifold::client::conn::engine::Machine;
 use dope::manifold::client::session::{
     Parser,
     codec::{self, staging},
     ingress,
 };
 use dope::manifold::client::{app, side};
-use dope::manifold::network::client::Engine;
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::wire;
 use dope::manifold::service::{bindings::failures, discover, health, sync};
@@ -24,7 +25,13 @@ use dope::net::tcp;
 use dope::runtime::random::HashState;
 use dope_test::harness::GUARD;
 use o3::{alloc, buffer::storage::Shared};
-use sark_ws::{client, client::channel};
+use sark_ws::{
+    client,
+    client::{
+        channel::{self, Factory},
+        codec::Logic,
+    },
+};
 
 const MAX_CONNECTIONS: usize = u32::MAX as usize;
 
@@ -82,7 +89,7 @@ impl Plan {
         self
     }
 
-    pub fn enter<H, M, R, Report: io::Report>(
+    pub fn enter<H, M, R, Report: event::Report<Event = crate::common::Reported>>(
         self,
         handler: H,
         run: impl for<'app, 'env, 'life, 'd> FnOnce(
@@ -90,16 +97,21 @@ impl Plan {
                 'app,
                 'env,
                 'd,
-                Engine<
+                Machine<
                     'd,
                     'd,
                     KeyTag<0>,
-                    client::Logic<'life, 'd, H, M>,
-                    sync::Preserve,
-                    net::SocketAddr,
+                    Logic<'life, 'd, H, M>,
+                    service::Pool<
+                        'd,
+                        KeyTag<0>,
+                        tcp::Tcp,
+                        sync::Preserve,
+                        net::SocketAddr,
+                        16,
+                        discover::Watched<channel::Demand<'life, 'd, net::SocketAddr>>,
+                    >,
                     env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>,
-                    16,
-                    discover::Watched<channel::Demand<'life, 'd, net::SocketAddr>>,
                     side::Disabled,
                     failures::Root,
                 >,
@@ -108,11 +120,11 @@ impl Plan {
         ) -> R,
         policy: &mut Report,
         finish: impl for<'cause> FnOnce(
-            Result<Result<session::Result<R>, Error>, Cause<'cause, &'cause alloc::Error>>,
+            Result<Result<Result<R, session::Error<R>>, Error>, Cause<'cause, &'cause alloc::Error>>,
         ) -> R,
     ) -> Result<R, Error>
     where
-        for<'life, 'd> client::Logic<'life, 'd, H, M>: Parser<
+        for<'life, 'd> Logic<'life, 'd, H, M>: Parser<
                 'd,
                 'd,
                 wire::Identity,
@@ -133,7 +145,7 @@ impl Plan {
             backoff,
             receive,
         } = self;
-        let port = channel::Port::factory(config, capacity, waiters).map_err(Error::Config)?;
+        let port = Factory::<KeyTag<0>>::new(config, capacity, waiters).map_err(Error::Config)?;
         let connect =
             plan::Layout::<KeyTag<0>, MAX_CONNECTIONS>::new(capacity).map_err(Error::Claim)?;
         let layout = claim::Needs::from_tree(&(&port, &connect))
@@ -158,7 +170,7 @@ impl Plan {
                 let plan = port
                     .plan(backoff.0, backoff.1)
                     .map_err(Error::Plan)?;
-                let logic = client::Logic::<_, M>::new(port, handler);
+                let logic = Logic::<_, M>::new(port, handler);
                 let wire = wire::Identity;
                 let pool = plan.bind(wire, hash)
                     .watch::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>, 16>(

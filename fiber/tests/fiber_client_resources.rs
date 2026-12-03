@@ -2,6 +2,7 @@ use dope::core::executor::{
     Build as _,
     session::{Completed, Session},
 };
+use std::convert::Infallible;
 pub mod common;
 
 use std::{mem, net::SocketAddr, time};
@@ -42,7 +43,8 @@ fn retains_provider_state() {
         pin,
     };
 
-    use cartel_redis::client::{plan, settings, settings::init};
+    use cartel_redis::client::{plan, settings};
+    use cartel_redis::protocol::parser::frame;
     use common::server::accept::Listeners;
     use common::{
         h2::{
@@ -76,10 +78,7 @@ fn retains_provider_state() {
     use sark_core::{life::mode, manifold::stream::Boundary};
     use sark_fiber::{Config, Throughput};
     use sark_h1::server::{date::Clock, run::prepare};
-    use sark_h2::server::{
-        runtime::{Plan, startup},
-        task::timers::Disabled,
-    };
+    use sark_h2::server::runtime::Plan;
     use sark_http::field::{self, Entry, Pseudo, Value};
 
     let harness = Pair::bind().expect("bind dependent listener");
@@ -110,13 +109,15 @@ fn retains_provider_state() {
                 let bytes = first.as_bytes();
                 let observed = &encoded;
                 let provider = plan::Plan::<2>::new(
-                    settings::Config::new(generics::REDIS).expect("Redis limits"),
+                    settings::Builder::new(generics::REDIS)
+                        .build()
+                        .expect("Redis limits"),
                 )
                 .assemble::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
                     service::Snapshot::empty(service::Revision::new(1)),
                     settings::DEFAULT_BACKOFF,
                     settings::DEFAULT_BACKOFF_MAXIMUM,
-                    init::Plan::new(),
+                    frame::Plan::new(),
                 )
                 .expect("Redis provider plan");
                 let plan = plan.with_bound(listener);
@@ -175,7 +176,7 @@ fn retains_provider_state() {
                                             &session.driver(),
                                             Domain::for_listener(3),
                                         );
-                                        let h2 = match h2.tasks(2).prepare_in(
+                                        let (pending, h2) = match h2.tasks(2).prepare_in(
                                             Identity,
                                             hash,
                                             &mut session.driver(),
@@ -187,7 +188,7 @@ fn retains_provider_state() {
                                                         session,
                                                         head,
                                                         BranchError::Second(BranchError::Second(
-                                                            BuildError::Create(cause),
+                                                            cause,
                                                         )),
                                                     ),
                                                     (),
@@ -244,23 +245,12 @@ fn retains_provider_state() {
                                                 );
                                             }
                                         };
-                                        let h2 = match h2.try_config(Disabled, ()) {
-                                            Ok(prepared) => prepared,
-                                            Err(cause) => {
-                                                return (
-                                                    session.reject(BranchError::Second(
-                                                        BranchError::Second(BuildError::Factory(
-                                                            startup::Failure::Protocol(cause),
-                                                        )),
-                                                    )),
-                                                    (),
-                                                );
-                                            }
-                                        };
-                                        let router = match App::try_h2::<Identity, KeyTag<3>>(
+
+                                        let router = match App::try_h2(
                                             h2_brand,
                                             state,
                                             config,
+                                            pending,
                                             h2.binding(session.driver().driver_ref()),
                                         ) {
                                             Ok(router) => router,
@@ -494,15 +484,16 @@ fn fixed_host_is_borrowed() {
     .enter(
         (),
         |scope| {
-            let client = scope.handle;
-            let (host, alloc) = Tracker::usage(|| client.host());
-            assert_eq!(host, "Example.TEST:8080");
-            assert_eq!(alloc, (0, 0));
+            Ok::<_, Infallible>({
+                let client = scope.handle;
+                let (host, alloc) = Tracker::usage(|| client.host());
+                assert_eq!(host, "Example.TEST:8080");
+                assert_eq!(alloc, (0, 0));
+            })
         },
         &mut Shutdown,
-        |cause| panic!("{cause:?}"),
     )
-    .expect("fixed application shutdown");
+    .unwrap_or_else(|cause| panic!("{}: {:?}", "fixed application shutdown", cause.cause()));
 }
 
 #[test]
@@ -512,15 +503,18 @@ fn host_borrows_authority() {
         .enter(
             (),
             |app| {
-                let client = app.handle;
-                let (host, alloc) = Tracker::usage(|| client.host());
-                assert_eq!(host, "[2001:DB8::1]:8080");
-                assert_eq!(alloc, (0, 0));
+                Ok::<_, Infallible>({
+                    let client = app.handle;
+                    let (host, alloc) = Tracker::usage(|| client.host());
+                    assert_eq!(host, "[2001:DB8::1]:8080");
+                    assert_eq!(alloc, (0, 0));
+                })
             },
             &mut Shutdown,
-            |cause| panic!("{cause:?}"),
         )
-        .expect("on-demand application shutdown");
+        .unwrap_or_else(|cause| {
+            panic!("{}: {:?}", "on-demand application shutdown", cause.cause())
+        });
 }
 
 #[test]

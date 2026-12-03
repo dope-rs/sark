@@ -11,7 +11,7 @@ use dope::manifold::app::creation;
 use dope::manifold::client::open as opening;
 use dope::manifold::client::{conn, port, session};
 use dope::manifold::network::client::topology::plan;
-use dope::manifold::network::connection::egress::metadata::arena;
+use dope::manifold::network::conn::egress::metadata::arena;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::{failure, terminal};
 use dope::manifold::service::bindings::failures::{end, start};

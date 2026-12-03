@@ -81,7 +81,7 @@ pub(super) fn build(
     let output = plan.output(paths);
     let frame = plan.frame(paths);
     let exec = quote!(
-        #fiber::dope::manifold::network::connection::egress::exec::Guaranteed<#bound>
+        #fiber::dope::manifold::network::conn::egress::exec::Guaranteed<#bound>
     );
     let enabled = matches!(plan.source.duplex.state(), duplex::State::Enabled);
     let source = plan.source.duplex.state().input_type(paths);
@@ -183,7 +183,7 @@ pub(super) fn build(
     let notify = |activate: bool| {
         quote! {
             let #this = self.as_mut().project();
-            let #date = #this.#f_stamp.get_mut();
+            let #date = #this.#f_stamp;
             #state.notify::<#activate, #slots, #identity, #wire, _, _>(
                 #this.#f_core, #this.#f_life, #clockref, &mut #ctx, #driver, #scratch,
             );
@@ -194,7 +194,7 @@ pub(super) fn build(
         let [drained, wake] = names.locals(["drained", "wake_target"]);
         quote! {
             if !<_ as #h1::switch::Engine<'d>>::is_http(&#state.transitions) {
-                let #wake = #ctx.wake_target();
+                let #wake = #ctx.control().wake_target();
                 #ctx = match #ctx.try_drain() {
                     Ok(mut #drained) => {
                         if matches!(
@@ -217,7 +217,7 @@ pub(super) fn build(
     let project = plan.upgrade.then(|| {
         quote! {
             let #this = self.as_mut().project();
-            let #date = #this.#f_stamp.get_mut();
+            let #date = #this.#f_stamp;
         }
     });
     let eof = quote! {
@@ -233,9 +233,8 @@ pub(super) fn build(
         #state.close::<#identity, #wire, _, _>(#this.#f_core, #this.#f_life, #id);
     };
     let pending = names.local("pending");
-    let blocked = enabled.then(|| {
-        quote!(<_ as #h1::switch::Engine<'d>>::is_blocked(&#state.transitions) ||)
-    });
+    let blocked =
+        enabled.then(|| quote!(<_ as #h1::switch::Engine<'d>>::is_blocked(&#state.transitions) ||));
     let methods = &dispatch.methods.method_mask;
     let [req_body, routed, stored] = chunk::build(paths, context, plan, selected, direct);
     let cancel = chunk::cancel(paths, context, plan);
@@ -253,14 +252,12 @@ pub(super) fn build(
         names.locals(["turn", "lifecycle", "clock", "native", "input", "line"]);
     let empty = quote!(#http::o3::mem::slot::Occupied<
         #out_lt,
-        #fiber::dope::manifold::network::listener::conn::write::Output<
+        #fiber::dope::manifold::network::listener::conn::write::raw::Output<
             #ctx_lt, #ctx_wire, 'd, #identity, #wire, #output, #tag, #exec,
-            #fiber::dope::manifold::network::connection::egress::reserve::Capacity<{
+            #fiber::dope::manifold::network::conn::egress::reserve::Capacity<{
                 #fiber::dope::manifold::network::listener::conn::write::HEADER_CAPACITY
             }>,
-            <#exec as #fiber::dope::manifold::network::connection::egress::exec::Mode>::Bound,
-            ::core::mem::MaybeUninit<#fiber::dope::net::link::egress::Charge>,
-            false,
+            <#exec as #fiber::dope::manifold::network::conn::egress::exec::Mode>::Bound,
         >,
     >);
     let result = quote!(::core::ops::ControlFlow<
@@ -384,7 +381,7 @@ pub(super) fn build(
             const NOTIFY: bool = true;
 
             fn connection(
-                self: ::core::pin::Pin<&Self>, _: &#fiber::dope::core::random::Seed,
+                self: ::core::pin::Pin<&Self>, _: &#fiber::dope::core::driver::Seed,
             ) -> Result<Self::Conn, Self::Build> { Ok(#initial) }
 
             fn build_failed(self: ::core::pin::Pin<&mut Self>, #error: Self::Build) {
@@ -414,7 +411,7 @@ pub(super) fn build(
                     #h1::server::deadline::Body::None,
                 );
                 if let Err(#cause) = #deadline.try_apply(&mut #ctx, #now) {
-                    #ctx.reject_deadline(#cause);
+                    #ctx.reject(#listener::conn::Failure::Deadline(#cause));
                 }
             }
 
@@ -449,16 +446,16 @@ pub(super) fn build(
 
             fn close_gate(
                 self: ::core::pin::Pin<&Self>, #state: &Self::Conn, _: #ctx_ref,
-            ) -> #fiber::dope::manifold::network::connection::slot::types::CloseGate {
+            ) -> #fiber::dope::manifold::network::conn::slot::types::CloseGate {
                 #state.close_gate()
             }
 
             fn is_blocked(
                 self: ::core::pin::Pin<&Self>, #state: &Self::Conn, _: #ctx_ref,
-                #pending: #fiber::dope::manifold::network::connection::egress::Pending,
+                #pending: #fiber::dope::manifold::network::conn::egress::Pending,
             ) -> bool {
                 #blocked
-                matches!(#pending, #fiber::dope::manifold::network::connection::egress::Pending::Present)
+                matches!(#pending, #fiber::dope::manifold::network::conn::egress::Pending::Present)
                     && !#state.can_receive()
             }
 
@@ -618,7 +615,7 @@ fn input(
             ) -> Result<#receive::Outcome, #scoped::Pending<#scope_lt>>
             where #wire_lt: #scope_lt {
                 let #this = self.project();
-                let #date = #this.#f_stamp.get_mut();
+                let #date = #this.#f_stamp;
                 let Some(#head) = #input.head() else {
                     return Ok(#receive::Outcome::Continue);
                 };
@@ -637,7 +634,7 @@ fn input(
             ) -> #receive::Outcome
             where #wire_lt: #scope_lt {
                 let #this = self.project();
-                let #date = #this.#f_stamp.get_mut();
+                let #date = #this.#f_stamp;
                 let #bytes = #input.as_ref();
                 let mut #tail = #h1::pump::Tail::Empty;
                 let #flow = #state.receive(
@@ -681,7 +678,7 @@ fn input(
                     #driver: &mut #fiber::dope::core::driver::Local<'d>,
                 ) -> Result<#receive::Outcome, #scoped::Pending<#scope_lt>> {
                     let #this = self.project();
-                    let #date = #this.#f_stamp.get_mut();
+                    let #date = #this.#f_stamp;
                     #storage
                     #state.receive_head(
                         #this.#f_core, #this.#f_life, #clockref, #ctx, #head, #driver, #scratch,
@@ -831,4 +828,3 @@ fn audit(
         }
     }
 }
-

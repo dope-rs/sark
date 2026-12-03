@@ -5,11 +5,11 @@ use std::{convert::Infallible, mem, ops};
 
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::ready;
-use dope::core::{driver, random};
+use dope::core::{driver, driver::Seed};
 use dope::manifold::client::app::request;
 use dope::manifold::client::session::response::flow;
 use dope::manifold::client::{close, conn};
-use dope::manifold::network::connection::egress::pair;
+use dope::manifold::network::conn::egress::pair;
 use o3::buffer::{pool, resident, segments};
 
 use crate::client::{
@@ -57,7 +57,7 @@ impl<'d, ID: Identity> State<'d, ID> {
         &mut self,
         lifetime: conn::Lifetime<'d, ID>,
         ready: ready::Target<'d>,
-        seed: &random::Seed,
+        seed: &Seed,
     ) -> Result<(), close::Reason> {
         self.phase.connect(lifetime, ready, self.protocol, seed)
     }
@@ -154,9 +154,7 @@ impl<'d> Pending<'d> {
         if let Some(active) = state.phase.get_mut(conn) {
             let output = active.has_output();
             let result = match item {
-                Self::Owner(_) => active
-                    .session
-                    .ingest(item, &shared.completion_waiters),
+                Self::Owner(_) => active.session.ingest(item, &shared.completion_waiters),
                 Self::Resume => active.session.resume(&shared.completion_waiters),
             };
             if !output && active.has_output() {

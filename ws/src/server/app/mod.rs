@@ -1,11 +1,11 @@
 use std::{convert, mem, pin, ptr};
 
 use conn::write::{self, body, error};
-use dope::core::{driver, driver::route::Identity, random::Seed};
+use dope::core::{driver, driver::Seed, driver::route::Identity};
 use dope::manifold::{
     app::receive,
     network::{
-        connection::{
+        conn::{
             egress::{self, exec},
             slot::types::CloseGate,
         },
@@ -58,6 +58,9 @@ impl<'w, 'd: 'w, ID: Identity, H: Sink> handler::Application<'w, 'd, ID> for App
     type EgressMode = exec::Fallible;
     type Input = receive::Coupled;
     const NOTIFY: bool = true;
+    const TIMING: handler::Timing = handler::Timing::Timeout(
+        <timing::Throughput as timing::Policy>::CONNECT_DEADLINE.get(),
+    );
 
     fn connection(self: pin::Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(ConnState::new(self.max_message_size))
@@ -65,10 +68,6 @@ impl<'w, 'd: 'w, ID: Identity, H: Sink> handler::Application<'w, 'd, ID> for App
 
     fn build_failed(self: pin::Pin<&mut Self>, cause: Self::Build) {
         match cause {}
-    }
-
-    fn timing(&self) -> handler::Timing {
-        handler::Timing::Timeout(<timing::Throughput as timing::Policy>::CONNECT_DEADLINE.get())
     }
 
     fn accept(
@@ -79,7 +78,7 @@ impl<'w, 'd: 'w, ID: Identity, H: Sink> handler::Application<'w, 'd, ID> for App
         use conn::deadline::Error;
 
         let now = conn.work().clock().now();
-        let error = match conn.try_ensure_deadline(now) {
+        let error = match conn.try_ensure(now) {
             Ok(()) => return receive::Outcome::Continue,
             Err(Error::Disabled) => server::Error::OpenTimerDisabled,
             Err(Error::Sealed) => server::Error::OpenTimerSealed,
@@ -202,7 +201,7 @@ impl<H: Sink> App<H> {
         }
         let chunk = chunk.as_ref();
         if state.phase == Phase::Handshake && state.acc.is_empty() && chunk.len() <= WS_MAX_ACC {
-            match conn.pending_output() {
+            match conn.pending() {
                 egress::Pending::Present => {}
                 egress::Pending::Absent => match opening::admit(&self.path, chunk) {
                     Ok(None) => {
@@ -232,7 +231,7 @@ impl<H: Sink> App<H> {
                             driver,
                         ) {
                             Commit::Committed => {
-                                conn.cancel_deadline();
+                                conn.cancel();
                                 return Outcome::Continue;
                             }
                             Commit::Closed => return Outcome::CloseAfter,
@@ -248,7 +247,7 @@ impl<H: Sink> App<H> {
             && state.acc.is_empty()
             && chunk.len() <= WS_MAX_ACC
         {
-            match conn.pending_output() {
+            match conn.pending() {
                 egress::Pending::Present => {}
                 egress::Pending::Absent => {
                     match self.try_direct(state, &mut conn, chunk, None, driver) {
@@ -288,7 +287,7 @@ impl<H: Sink> App<H> {
     ) -> Commit {
         let cause = 'admit: {
             let mut slot = mem::MaybeUninit::uninit();
-            let mut native = match conn.try_prefix(driver, &mut slot) {
+            let mut native = match write::raw::Output::try_prefix(conn, driver, &mut slot) {
                 Ok(native) => native,
                 Err(cause) => break 'admit cause,
             };
@@ -319,7 +318,7 @@ impl<H: Sink> App<H> {
             } else {
                 write::End::Open
             };
-            write::Output::finish(native, end);
+            write::raw::Output::finish(native, end);
             return match Self::send_pending(state, conn, driver) {
                 Commit::Committed | Commit::Deferred => Commit::Committed,
                 Commit::Closed => Commit::Closed,
@@ -336,7 +335,7 @@ impl<H: Sink> App<H> {
     ) -> Commit {
         let cause = 'admit: {
             let mut slot = mem::MaybeUninit::uninit();
-            let mut native = match conn.try_prefix(driver, &mut slot) {
+            let mut native = match write::raw::Output::try_prefix(conn, driver, &mut slot) {
                 Ok(native) => native,
                 Err(cause) => break 'admit cause,
             };
@@ -347,7 +346,7 @@ impl<H: Sink> App<H> {
                 }
             }
             state.phase = Phase::Closed;
-            write::Output::finish(native, write::End::Close);
+            write::raw::Output::finish(native, write::End::Close);
             return Commit::Committed;
         };
         Self::rejected(state, conn, cause)
@@ -369,7 +368,7 @@ impl<H: Sink> App<H> {
         let opening = matches!(state.phase, Phase::Handshake | Phase::Opening);
         let cause = 'admit: {
             let mut slot = mem::MaybeUninit::uninit();
-            let mut native = match conn.try_prefix(driver, &mut slot) {
+            let mut native = match write::raw::Output::try_prefix(conn, driver, &mut slot) {
                 Ok(native) => native,
                 Err(cause) => break 'admit cause,
             };
@@ -389,15 +388,15 @@ impl<H: Sink> App<H> {
             } else {
                 write::End::Open
             };
-            write::Output::finish(native, end);
+            write::raw::Output::finish(native, end);
             if opening && !matches!(state.phase, Phase::Handshake | Phase::Opening) {
-                conn.cancel_deadline();
+                conn.cancel();
             }
             Self::send_pending(state, conn, driver);
             return;
         };
         if Self::rejected(state, conn, cause) == Commit::Closed && opening {
-            conn.cancel_deadline();
+            conn.cancel();
         }
     }
 
@@ -414,7 +413,7 @@ impl<H: Sink> App<H> {
             }
             error::Admission::Rejected(cause) => {
                 state.phase = Phase::Closed;
-                conn.reject_write(body::Failure::Capacity(cause));
+                conn.reject(conn::Failure::Write(body::Failure::Capacity(cause)));
                 Commit::Closed
             }
         }
@@ -439,7 +438,7 @@ impl<H: Sink> App<H> {
                 slot::raw::Vacant::new(&mut *ptr::from_mut(value).cast::<mem::MaybeUninit<_>>())
                     .assume_init()
             };
-            match conn.admit::<storage::Shared, 0>(value, driver) {
+            match conn.try_send::<storage::Shared, 0>(value, driver) {
                 Ok(()) => {
                     // SAFETY: admission consumed the field; retire only its old Option.
                     unsafe { pending.write(None) };
@@ -465,7 +464,7 @@ impl<H: Sink> App<H> {
                     // SAFETY: the exact field was dropped; retire its old tag.
                     unsafe { pending.write(None) };
                     state.phase = Phase::Closed;
-                    conn.reject_write(cause);
+                    conn.reject(conn::Failure::Write(cause));
                     return Commit::Closed;
                 }
             }

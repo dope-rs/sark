@@ -1,5 +1,7 @@
 use crate::life;
-use o3::mem::slot;
+use dope_core::executor::task::storage::fixed::{Id, direct};
+use o3::{depot::arena::slab, mem::slot};
+use std::convert::Infallible;
 
 /// The actual destination of a fixed or streaming response.
 pub trait StreamSlot<S> {
@@ -9,10 +11,11 @@ pub trait StreamSlot<S> {
 }
 
 impl<S> StreamSlot<S> for () {
-    type Owner = ();
+    type Owner = Option<(Infallible, Infallible)>;
 
-    fn insert(self, source: Option<S>) {
+    fn insert(self, source: Option<S>) -> Self::Owner {
         drop(source);
+        None
     }
 }
 
@@ -24,17 +27,63 @@ impl<'a, S> StreamSlot<S> for slot::raw::Vacant<'a, S> {
     }
 }
 
-impl<'a, Tag, S> StreamSlot<S> for (slot::raw::Vacant<'a, super::Body<Tag, S>>, Tag) {
-    type Owner = Option<slot::Occupied<'a, super::Body<Tag, S>>>;
+impl<'a, Tag, S, Held> StreamSlot<S>
+    for (slot::raw::Vacant<'a, super::Body<Tag, S, Held>>, Tag, Held)
+{
+    type Owner = Option<slot::Occupied<'a, super::Body<Tag, S, Held>>>;
+
+    fn insert(self, source: Option<S>) -> Self::Owner {
+        let (place, tag, held) = self;
+        source.map(|stream| place.insert(super::Body { tag, held, stream }))
+    }
+}
+
+impl<'a, 's, 'd, F, D, A: slab::Storage, Tag, S> StreamSlot<S>
+    for (direct::raw::Admit<'a, 's, 'd, F, D, A>, Tag)
+where
+    F: From<super::Body<Tag, S, ()>>,
+{
+    type Owner = Option<(
+        Id<'s, 'd, D>,
+        slab::raw::Anchored<'a, F, D, { u32::MAX }, false, 1, A>,
+    )>;
 
     fn insert(self, source: Option<S>) -> Self::Owner {
         let (place, tag) = self;
         source.map(|stream| {
-            place.insert(super::Body {
+            place.insert(F::from(super::Body {
                 tag,
-                held: true,
+                held: (),
                 stream,
-            })
+            }))
+        })
+    }
+}
+
+impl<'a, F, S> StreamSlot<S> for (slot::raw::Vacant<'a, F>, ()) {
+    type Owner = Option<(Infallible, Infallible)>;
+
+    fn insert(self, source: Option<S>) -> Self::Owner {
+        drop(source);
+        None
+    }
+}
+
+impl<'a, F, Tag, S> StreamSlot<S> for (slot::raw::Vacant<'a, F>, (Tag,))
+where
+    F: From<super::Body<Tag, S, ()>>,
+{
+    type Owner = Option<((), ())>;
+
+    fn insert(self, source: Option<S>) -> Self::Owner {
+        let (mut place, (tag,)) = self;
+        source.map(|stream| {
+            place.get_mut().write(F::from(super::Body {
+                tag,
+                held: (),
+                stream,
+            }));
+            ((), ())
         })
     }
 }

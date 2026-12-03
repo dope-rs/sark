@@ -115,12 +115,9 @@ fn finishes_outputs() {
                                     reply
                                 },
                                 |peer| {
-                                    assert_eq!(
-                                        fibers::TEST
-                                            .try_wait(app, &facts.closed, closed.into())
-                                            .expect("listener progress"),
-                                        fibers::Wait::Reached
-                                    );
+                                    fibers::TEST
+                                        .try_wait(app, &facts.closed, closed.into())
+                                        .expect("listener progress");
                                     let reply = peer.finish().expect("listener operation");
                                     if rejected {
                                         assert!(reply.is_empty());
@@ -232,7 +229,7 @@ fn switch_moves_tail_once() {
                 let ready = fibers::TEST.try_wait(app, &sent, 1);
                 let error = facts.error.take();
                 assert!(error.is_none(), "handoff callback failure");
-                assert_eq!(ready.expect("listener progress"), fibers::Wait::Reached);
+                ready.expect("listener progress");
                 assert_eq!(facts.first.get(), Some(b'R'));
                 assert!(!facts.replaced.get());
                 assert_eq!(moved.hits(), 0, "send progress forged a commit");
@@ -259,18 +256,12 @@ fn switch_moves_tail_once() {
                         .try_run(app, fibers::Yield::new())
                         .expect("listener progress");
                 }
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(app, &moved, 1)
-                        .expect("listener progress"),
-                    fibers::Wait::Reached
-                );
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(app, &closed, 1)
-                        .expect("listener progress"),
-                    fibers::Wait::Reached
-                );
+                fibers::TEST
+                    .try_wait(app, &moved, 1)
+                    .expect("listener progress");
+                fibers::TEST
+                    .try_wait(app, &closed, 1)
+                    .expect("listener progress");
                 assert_eq!(reply.as_slice(), handoffs::SWITCH_BYTES.as_slice());
                 let error = facts.error.take();
                 assert!(error.is_none(), "handoff callback failure");

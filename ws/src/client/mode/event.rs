@@ -1,6 +1,6 @@
 use dope::{
     core::driver::route::Identity,
-    manifold::{client::conn, network::connection::egress},
+    manifold::{client::conn, network::conn::egress},
 };
 use o3::{
     base::cell::{local::Access, region},

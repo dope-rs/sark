@@ -1,6 +1,6 @@
-use dope_test::reclaim;
-use dope::net::link::egress;
 use dope::core::executor::Build as _;
+use dope::net::link::egress;
+use dope_test::reclaim;
 use std::{mem, time};
 
 use dope::core::driver::settings;
@@ -10,7 +10,8 @@ use dope::manifold::service::health;
 use dope::manifold::timing::Balanced;
 use sark_ws::client::{
     self, Config, Error, Layout,
-    channel::{PlanError, Port},
+    channel::{Factory, PlanError},
+    codec::Logic,
 };
 
 #[test]
@@ -20,7 +21,7 @@ fn handles_are_one_pointer() {
         mem::size_of::<&'static ()>()
     );
     assert_eq!(
-        mem::size_of::<client::Logic<'static, 'static, ()>>(),
+        mem::size_of::<Logic<'static, 'static, ()>>(),
         mem::size_of::<&()>()
     );
 }
@@ -32,7 +33,7 @@ fn ws_storage_layout() {
     {
         let config = Config::new("127.0.0.1", "/");
         let config = config.expect("WebSocket configuration");
-        let plan = Port::factory(config.message(1).outbound(1), 1, 1);
+        let plan = Factory::<KeyTag<0>>::new(config.message(1).outbound(1), 1, 1);
         let plan = plan.expect("WebSocket factory");
         ().run(
             settings::Config::for_profile::<Balanced>(),
@@ -54,12 +55,10 @@ fn ws_storage_layout() {
                     1,
                     plan::Spec::new(base, max)
                         .expect("valid backoff")
-                        .with_egress(egress::Config::shared(
-                            egress::Credit::new(
-                                egress::Entries::new(2),
-                                egress::Resident::new(16_523),
-                            ),
-                        )),
+                        .with_egress(egress::Config::shared(egress::Credit::new(
+                            egress::Entries::new(2),
+                            egress::Resident::new(16_523),
+                        ))),
                 );
                 let actual = actual.expect("installed WebSocket plan");
                 let expected = expected.expect("expected WebSocket plan");
@@ -85,16 +84,16 @@ fn ws_storage_bounds() {
     let config = Config::new("127.0.0.1", "/");
     let config = config.expect("WebSocket configuration");
     assert!(matches!(
-        Port::factory(config, 0, 1),
+        Factory::<KeyTag<0>>::new(config, 0, 1),
         Err(Error::Layout(Layout::EntryZero { lanes: 0, each: 1 }))
     ));
     let config = Config::new("127.0.0.1", "/");
     let config = config.expect("WebSocket configuration");
-    assert!(Port::factory(config.outbound(usize::MAX), 1, 1).is_ok());
+    assert!(Factory::<KeyTag<0>>::new(config.outbound(usize::MAX), 1, 1).is_ok());
     let config = Config::new("127.0.0.1", "/");
     let config = config.expect("WebSocket configuration");
     assert!(matches!(
-        Port::factory(config.message(usize::MAX).outbound(usize::MAX), 1, 1),
+        Factory::<KeyTag<0>>::new(config.message(usize::MAX).outbound(usize::MAX), 1, 1),
         Err(Error::Layout(Layout::Resident {
             base: usize::MAX,
             added: 14,

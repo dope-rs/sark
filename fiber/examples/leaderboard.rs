@@ -1,7 +1,7 @@
 use std::process::{ExitCode, Termination};
 
-use cartel_redis::protocol::parser::frame::raw::Groups;
-use o3::buffer::write::Sink;
+use cartel_redis::protocol::parser::frame::Groups;
+use o3::buffer::{storage::Shared, write::Sink};
 use sark::http::request::Bytes;
 use sark_http::payload::response::{exact::Overflow, status::Code};
 use sark_json::writing::{TryEncode, TrySize};
@@ -15,9 +15,9 @@ const REDIS_CONNECTOR_ID: u8 = 2;
 
 mod error;
 pub mod input;
+mod output;
 mod scores;
 pub mod store;
-mod worker;
 
 #[sark_json::json(try_encode)]
 struct Added {
@@ -94,21 +94,21 @@ impl<'region, 's, 'app, 'd> From<Failure<'region, 's, 'app, 'd>> for Error<'regi
 #[sark::request]
 struct Submit {
     #[query("user", default = "")]
-    user: o3::buffer::storage::Shared,
+    user: Shared,
     #[query("value", default = "")]
-    value: o3::buffer::storage::Shared,
+    value: Shared,
 }
 
 #[sark::request(ordered)]
 struct Top {
     #[query("n", default = "10")]
-    n: o3::buffer::storage::Shared,
+    n: Shared,
 }
 
 #[sark::request]
 struct Rank {
     #[path]
-    user: o3::buffer::storage::Shared,
+    user: Shared,
 }
 
 sark::define_route! {

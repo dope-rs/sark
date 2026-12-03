@@ -37,7 +37,7 @@ pub trait Session<K: Copy + Default>: Default {
     }
 }
 
-impl Session<()> for () {}
+impl Session<[u8; 0]> for () {}
 
 pub trait Mode<C: Copy>: life::Mode<C, u64> {
     const UNOBSERVED: Option<Unobserved<Self>> = None;

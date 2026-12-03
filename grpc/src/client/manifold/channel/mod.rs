@@ -10,12 +10,12 @@ use dope::manifold::app::{creation, env};
 use dope::manifold::client::session::codec::staging;
 use dope::manifold::client::session::ingress;
 use dope::manifold::client::{conn, port, side};
-use dope::manifold::network::client::Pool;
+use dope::manifold::client::conn::engine::Machine;
 use dope::manifold::network::client::topology::plan;
-use dope::manifold::network::connection::{egress::pair, pool::change};
+use dope::manifold::network::conn::{egress::pair, pool::change};
 use dope::manifold::network::wire;
 use dope::manifold::service;
-use dope::manifold::service::{bindings::failures, health, sync};
+use dope::manifold::service::{bindings::failures, discover, health, sync};
 use dope::net;
 use dope::runtime::random::HashState;
 use o3::{
@@ -240,16 +240,21 @@ impl<'d, ID: Identity + 'd> Port<'d, ID> {
         failure: H,
         driver: &mut driver::Local<'d>,
     ) -> Result<
-        Pool<
+        Machine<
             'life,
             'd,
             ID,
-            { u32::MAX as usize },
             Driver<'life, 'd, ID>,
-            sync::Preserve,
-            <E::Transport as net::Transport>::Addr,
+            service::Pool<
+                'd,
+                ID,
+                <E as env::Spec>::Transport,
+                sync::Preserve,
+                <E::Transport as net::Transport>::Addr,
+                16,
+                discover::Silent<{ u32::MAX as usize }>,
+            >,
             E,
-            16,
             side::Disabled,
             H,
         >,

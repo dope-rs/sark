@@ -5,8 +5,9 @@ pub mod common;
 use std::{thread, time::Duration};
 
 use common::{
-    h1::retained::{self, Echo, EchoDispatch, NESTED, Post, wire},
-    route::body::retained as users,
+    h1::retained::{self, Echo, NESTED, Post},
+    route::body::retained::EchoDispatch,
+    route::chunked::peer::Peer,
     server::{MAX_CONNECTIONS, Plan},
 };
 
@@ -16,7 +17,7 @@ fn pipeline_keeps_bytes() {
     pair.run(
         |context, listener| {
 let failures = &Default::default();
-    users::EchoDispatch::serve(
+    EchoDispatch::serve(
         plan.with_bound(listener), context, retained::State(failures),
         sark_fiber::Config::new(MAX_CONNECTIONS), &mut (),
     )
@@ -28,7 +29,7 @@ let failures = &Default::default();
     Ok::<(), Infallible>(())
 },
         |bind| {
-        let mut peer = retained::try_connect(bind).expect("connect");
+        let mut peer = Peer::try_open(bind, Duration::from_secs(3)).expect("connect");
 
         let req1 = b"GET http://origin.example/users/USER-REQ1/teams/TEAM-REQ1?q=kept HTTP/1.1\r\nHost: ignored.example\r\nx-echo-marker: MARKER-REQ1-VALUE\r\n\r\n";
         let req2 = b"GET /users/USER-REQ2/teams/TEAM-REQ2 HTTP/1.1\r\nHost: yyyyyyyyyyyyyyyyyyyyyyyy\r\nx-echo-marker: ZZZZZZZZZZZZZZZZZZZZZZZZ\r\n\r\n";
@@ -58,13 +59,13 @@ let failures = &Default::default();
 }
 
 #[test]
-fn retains_split_and_whole_requests() {
+fn retains_request_parts() {
     for split in [true, false] {
         let (pair, plan) = Plan::isolated().expect("isolated listener");
         pair.run(
             |context, listener| {
                 let failures = &Default::default();
-                EchoDispatch::serve(
+                retained::EchoDispatch::serve(
                     plan.with_bound(listener),
                     context,
                     retained::State(failures),
@@ -79,7 +80,7 @@ fn retains_split_and_whole_requests() {
                 Ok::<(), Infallible>(())
             },
             |bind| {
-                let mut peer = retained::try_connect(bind).expect("connect");
+                let mut peer = Peer::try_open(bind, Duration::from_secs(3)).expect("connect");
                 let requests = [
                     Echo::new("REQ1ID", "MARKER-ONE", "BODY-REQ1-AAAA"),
                     Echo::new("REQ2ID", "MARKER-TWO", "BODY-REQ2-BBBB"),
@@ -124,7 +125,7 @@ fn body_transfer() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
-            EchoDispatch::serve(
+            retained::EchoDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
@@ -140,9 +141,9 @@ fn body_transfer() {
         },
         |bind| {
             let payload = vec![b'x'; 16 * 1024];
-            let mut peer = retained::try_connect(bind).expect("connect");
+            let mut peer = Peer::try_open(bind, Duration::from_secs(3)).expect("connect");
             peer.socket
-                .write_all(&wire(&payload))
+                .write_all(&Post::retained(&payload).wire())
                 .expect("write retained body request");
 
             let (status, body) = peer.try_text().expect("HTTP response");
@@ -161,7 +162,7 @@ fn listener_admission() {
     pair.run(
         |context, listener| {
 let failures = &Default::default();
-    EchoDispatch::serve(
+    retained::EchoDispatch::serve(
         plan.with_bound(listener), context, retained::State(failures),
         sark_fiber::Config::new(TASKS), &mut (),
     )
@@ -176,7 +177,7 @@ let failures = &Default::default();
         let head = b"POST /retained/id?q=query HTTP/1.1\r\nHost: x\r\nx-echo-marker: marker\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n";
         let mut sockets = Vec::with_capacity(MAX_CONNECTIONS);
         for _ in 0..MAX_CONNECTIONS {
-            let mut peer = retained::try_connect(bind).expect("connect");
+            let mut peer = Peer::try_open(bind, Duration::from_secs(3)).expect("connect");
             peer.socket.write_all(head).expect("write partial body");
             let (status, body) = peer.try_text().expect("HTTP response");
             assert_eq!(status, 100, "continuation was not admitted");
@@ -201,7 +202,7 @@ fn json_transfer() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
-            EchoDispatch::serve(
+            retained::EchoDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
@@ -216,7 +217,7 @@ fn json_transfer() {
             Ok::<(), Infallible>(())
         },
         |bind| {
-            let mut peer = retained::try_connect(bind).expect("connect");
+            let mut peer = Peer::try_open(bind, Duration::from_secs(3)).expect("connect");
             peer.socket
                 .write_all(&Post::new("/retained-json", br#"{"value":"owner-backed-json"}"#).wire())
                 .expect("write retained JSON request");

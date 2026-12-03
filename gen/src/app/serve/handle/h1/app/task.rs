@@ -27,7 +27,7 @@ pub(super) fn pending_type(
     let id = names.ident("__ID");
     let bound = &plan.egress_bound;
     quote!((
-        #fiber::dope::manifold::network::connection::egress::NonEmpty<
+        #fiber::dope::manifold::network::conn::egress::NonEmpty<
             #h1::server::payload::Frame<'d>, #bound
         >,
         <#mode as #core::life::sequence::Mode<
@@ -37,7 +37,6 @@ pub(super) fn pending_type(
 }
 
 fn response_arm(
-    paths: &Paths,
     context: &Context<'_, '_, '_>,
     task: Task<'_, '_>,
     source: &Fiber<'_>,
@@ -45,7 +44,6 @@ fn response_arm(
 ) -> TokenStream {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
-    let h1 = &paths.h1;
     let identity = names.ident("__ID");
     let wire = names.ident("__W");
     let mode = names.ident("__M");
@@ -87,8 +85,12 @@ fn response_arm(
     let (_, quota) = flat::quota(task.quota(), quote!(#quotas));
     let fresh = !stored;
     let streams = task.is_stream();
-    let target = flat::destination(context.plan.spec);
-    let slot = task.slot();
+    let case = flat::case(&phase, &task.phase("Task"));
+    let stream = if streams && task.route.entry.method != Method::Head {
+        quote!((#case,))
+    } else {
+        quote!(())
+    };
     let (field, pointer) = if stored {
         (
             quote!(completed),
@@ -106,10 +108,11 @@ fn response_arm(
             let #id = ::core::ptr::from_ref(&*#id);
             let #response = ::core::ptr::from_ref(&*#response);
             unsafe {
-                <Self as #h1::session::raw::Dispatch<'d, #identity, #wire, #mode>>::poll_task::<
-                    #activate, #fresh, #streams, _, #future, _, #route, #target<_, #slot>>(
+                #output.complete::<
+                    #activate, #fresh, #streams, _, #identity, #wire, #mode, Self,
+                    #future, _, #route, _, _, _, _>(
                     #member, #child, #id, #response,
-                    #target::<_, #slot>::from(#parent), #output, #quota,
+                    #parent, #case, #stream, #quota,
                     #life, #exchange,
                     #date, #ctx, #driver, #polling,
                 )
@@ -129,6 +132,7 @@ fn stream_arm(
     let phase = flat::name(spec, false);
     let project = quote::format_ident!("{}Projection", phase);
     let end = flat::end(task);
+    let end_case = flat::case(&phase, &end);
     let variant = if ended { end } else { task.phase("Body") };
     let [
         member,
@@ -168,14 +172,12 @@ fn stream_arm(
     let core = &paths.core;
     let stream = quote!(<#route as #core::manifold::Route<#state>>::Stream<'d>);
     let fresh = !task.is_stream();
-    let target = flat::destination(context.plan.spec);
-    let slot = task.slot();
     quote! {
         #project::#variant { stream: #child } => {
             let #child = ::core::ptr::NonNull::from(unsafe { #child.get_unchecked_mut() });
             unsafe {
-                #output.active.poll::<#activate, #fresh, _, #stream, _, _, _, _, _, _, #target<_, #slot>>(
-                    #member, #child, #target::<_, #slot>::from(#parent),
+                #output.active.poll::<#activate, #fresh, _, #stream, _, _, _, _, _, _, _>(
+                    #member, #child, #parent, #end_case,
                     #quota, #life, &mut #output.session, #exchange,
                     &mut #output.connection, #ctx, #driver,
                 )
@@ -199,8 +201,8 @@ pub(super) fn poll_selected(
     let mut ends = Vec::new();
     for task in context.exec.tasks().iter().copied() {
         if let Mode::Fiber { fiber, .. } = &task.route.mode {
-            arms.push(response_arm(paths, context, task, fiber, false));
-            arms.push(response_arm(paths, context, task, fiber, true));
+            arms.push(response_arm(context, task, fiber, false));
+            arms.push(response_arm(context, task, fiber, true));
         }
         if task.route.entry.method != Method::Head
             && (task.is_stream() || matches!(task.route.mode, Mode::Stream { .. }))
@@ -374,7 +376,7 @@ pub(super) fn methods(
     };
     let id = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d, #identity>);
     let ex_id = quote!(#core::life::exchange::Id<#id, u64>);
-    let response = quote!(#h1::session::Response<
+    let response = quote!(#h1::session::raw::Response<
         'd, Self::Activity, <#mode as #core::life::sequence::Mode<#id>>::Session,
     >);
     quote! {

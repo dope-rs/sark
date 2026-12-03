@@ -12,7 +12,7 @@ use dope::manifold::app::creation;
 use dope::manifold::client::attempt::queue::mailbox;
 use dope::manifold::client::conn::engine;
 use dope::manifold::client::{attempt, close, conn, port, session};
-use dope::manifold::network::connection::egress::metadata::arena;
+use dope::manifold::network::conn::egress::metadata::arena;
 use dope::manifold::network::wire;
 use dope::net::tcp;
 use dope_fiber::reply;

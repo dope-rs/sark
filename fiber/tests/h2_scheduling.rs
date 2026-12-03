@@ -5,7 +5,7 @@ use std::{array, cell::Cell, net::SocketAddr, task::Poll, time::Duration};
 
 use common::{
     h2::{
-        apps::{DUPLEX_LAYOUT, H2TaskApp, LARGE_JSON, Layout as _},
+        apps::{H2TaskApp, LARGE_JSON},
         events::{Count, Log},
         facts::{GuardProbe, Identity, ROUTE, State},
         peer::Peer,
@@ -14,8 +14,6 @@ use common::{
     route::keep::events::diagnose,
     server::Plan,
 };
-use dope::core::driver::life::creation;
-use dope::core::driver::route::KeyTag;
 use dope::core::driver::schedule;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::executor::task::PollFn;
@@ -29,7 +27,6 @@ use dope_test::{
 };
 use o3::base::cell::region::Token;
 use sark_core::{deadline, deadline::config::Config, life::mode, manifold::stream::Boundary};
-use sark_h2::server::task::timers;
 use sark_h2::{
     ClientRole,
     conn::{
@@ -155,23 +152,20 @@ fn close_cancels_once() {
                     let watch = listener::Watch::new();
                     let hash =
                         HashState::new(&session.driver(), listener::Domain::for_listener(ROUTE));
-                    let prepared = plan
+                    let (pending, prepared) = plan
                         .tasks(2)
                         .observe(Log(&facts, diagnose))
-                        .prepare_in::<wire::Identity, _, _, _, _>(wire, hash, &mut session.driver())
+                        .prepare_in(wire, hash, &mut session.driver())
                         .expect("install");
 
-                    let prepared = prepared
-                        .try_config(timers::Disabled, ())
-                        .expect("H2 protocol and retention");
-                    let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
+                    let router = H2TaskApp::try_h2(
                         brand,
                         &server.state,
                         sark_fiber::Config::new(2),
+                        pending,
                         prepared.binding(session.driver().driver_ref()),
                     )
                     .expect("H2 application");
-                    server.state.layout.set(Some(router.layout()));
                     let listener = prepared
                         .build(router, &watch, &mut session.driver())
                         .expect("observed H2 listener");
@@ -194,23 +188,20 @@ fn close_cancels_once() {
                         Peer::new(&mut socket, &mut client)
                             .try_flush()
                             .expect("H2 peer flush");
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(
-                                    app,
-                                    &Count {
-                                        facts: &facts,
-                                        event: if streamed {
-                                            "response-committed"
-                                        } else {
-                                            "task-admitted"
-                                        },
+                        fibers::TEST
+                            .try_wait(
+                                app,
+                                &Count {
+                                    facts: &facts,
+                                    event: if streamed {
+                                        "response-committed"
+                                    } else {
+                                        "task-admitted"
                                     },
-                                    2,
-                                )
-                                .expect("H2 progress"),
-                            fibers::Wait::Reached
-                        );
+                                },
+                                2,
+                            )
+                            .expect("H2 progress");
                         assert_eq!(
                             Count {
                                 facts: &facts,
@@ -221,23 +212,20 @@ fn close_cancels_once() {
                         );
                         drop(socket);
                         drop(client);
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(
-                                    app,
-                                    &Count {
-                                        facts: &facts,
-                                        event: if streamed {
-                                            "exchange-retired"
-                                        } else {
-                                            "task-cancelled"
-                                        },
+                        fibers::TEST
+                            .try_wait(
+                                app,
+                                &Count {
+                                    facts: &facts,
+                                    event: if streamed {
+                                        "exchange-retired"
+                                    } else {
+                                        "task-cancelled"
                                     },
-                                    2,
-                                )
-                                .expect("H2 progress"),
-                            fibers::Wait::Reached
-                        );
+                                },
+                                2,
+                            )
+                            .expect("H2 progress");
                         let observed = facts.take();
                         let mut cancels = observed
                             .iter()
@@ -281,7 +269,7 @@ fn close_cancels_once() {
         .as_ref()
         .map_err(|error| error.cause())
         .expect("H2 topology");
-        assert_eq!(server.state.observed(), (false, None, Some(DUPLEX_LAYOUT)));
+        assert_eq!(server.state.observed(), (false, None));
         assert!(
             reports.events().expect("H2 reclaim ownership").is_empty(),
             "retirement: {reports:?}"
@@ -308,22 +296,20 @@ fn burst_wakes_siblings() {
             {
                 let watch = listener::Watch::new();
                 let hash = HashState::new(&session.driver(), listener::Domain::for_listener(ROUTE));
-                let prepared = plan
+                let (pending, prepared) = plan
                     .tasks(TASKS)
                     .observe(Log(&facts, diagnose))
-                    .prepare_in::<wire::Identity, _, _, _, _>(wire, hash, &mut session.driver())
+                    .prepare_in(wire, hash, &mut session.driver())
                     .expect("H2 storage");
-                let prepared = prepared
-                    .try_config(timers::Disabled, ())
-                    .expect("H2 protocol and retention");
-                let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
+
+                let router = H2TaskApp::try_h2(
                     brand,
                     &server.state,
                     sark_fiber::Config::new(TASKS),
+                    pending,
                     prepared.binding(session.driver().driver_ref()),
                 )
                 .expect("H2 application");
-                server.state.layout.set(Some(router.layout()));
                 let listener = prepared
                     .build(router, &watch, &mut session.driver())
                     .expect("H2 listener");
@@ -402,7 +388,7 @@ fn burst_wakes_siblings() {
     .as_ref()
     .map_err(|error| error.cause())
     .expect("H2 topology");
-    assert_eq!(server.state.observed(), (false, None, Some(DUPLEX_LAYOUT)));
+    assert_eq!(server.state.observed(), (false, None));
     assert!(
         reports.events().expect("H2 reclaim ownership").is_empty(),
         "retirement: {reports:?}"
@@ -439,22 +425,21 @@ fn renewals_precede_tasks() {
             {
                 let watch = listener::Watch::new();
                 let hash = HashState::new(&session.driver(), listener::Domain::for_listener(ROUTE));
-                let prepared = plan
+                let (pending, prepared) = plan
                     .tasks(1)
                     .observe(Log(&facts, diagnose))
-                    .prepare_in::<wire::Identity, _, _, _, _>(wire, hash, &mut session.driver())
+                    .prepare_in(wire, hash, &mut session.driver())
                     .expect("H2 storage");
-                let prepared = prepared
-                    .try_config(timer, ())
-                    .expect("H2 protocol and retention");
-                let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
+                let due = timer;
+                let router = H2TaskApp::try_h2(
                     brand,
                     &server.state,
                     sark_fiber::Config::new(1),
+                    pending,
                     prepared.binding(session.driver().driver_ref()),
                 )
-                .expect("H2 application");
-                server.state.layout.set(Some(router.layout()));
+                .expect("H2 application")
+                .with_timer(due);
                 let listener = prepared
                     .build(router, &watch, &mut session.driver())
                     .expect("H2 listener");
@@ -607,7 +592,7 @@ fn renewals_precede_tasks() {
     .as_ref()
     .map_err(|error| error.cause())
     .expect("H2 topology");
-    assert_eq!(server.state.observed(), (false, None, Some(DUPLEX_LAYOUT)));
+    assert_eq!(server.state.observed(), (false, None));
     assert!(
         reports.events().expect("H2 reclaim ownership").is_empty(),
         "retirement: {reports:?}"
@@ -643,7 +628,7 @@ fn deferred_guard_resumes() {
                         })
                         .map(|()| server.state.guard_counts())
                 }
-                .map(|actual| assert_eq!(actual, (4, 0)))
+                .map(|actual| assert_eq!(actual, Some((4, 0))))
             },
             |address| {
                 let (mut socket, mut client) =

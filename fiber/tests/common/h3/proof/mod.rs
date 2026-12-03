@@ -1,3 +1,4 @@
+use dope::core::dope_sys::io::reactor::event::Report;
 use std::{iter, num};
 
 use dope::core::executor::task::time::sleep;
@@ -14,7 +15,7 @@ use dope::{
     core::{
         driver::result::SubmitError,
         executor::{self, session},
-        io::{Report, datagram::ReceiveError},
+        io::datagram::ReceiveError,
     },
     manifold::network::datagram::RejectCause,
 };
@@ -26,7 +27,7 @@ use dope_quic::{
 };
 use dope_test::{
     fibers,
-    harness::{observe::VecCellExt as _, signals::Progress},
+    harness::{observe::VecCellExt as _, peer, signals::Progress},
 };
 use ledger::Trace;
 
@@ -186,14 +187,11 @@ impl Failures {
             '_,
             'd,
             impl executor::raw::App<'d>,
-            impl Report,
+            impl Report<Event = crate::common::Reported>,
             impl executor::Startup,
         >,
     ) -> Result<(), fibers::Run> {
-        match fibers::TEST.try_wait(app, self, 1)? {
-            fibers::Wait::Reached => Ok(()),
-            fibers::Wait::Deadline => Err(fibers::Run::Deadline),
-        }
+        fibers::TEST.try_wait(app, self, 1)
     }
 }
 
@@ -408,6 +406,7 @@ pub enum Failure {
     Scenario(String),
     Receive(manifold::Error),
     Socket(ReceiveError),
+    Peer(peer::Error),
     Transmit(transmit::Error),
     Rejected(RejectCause),
     Submit(SubmitError),

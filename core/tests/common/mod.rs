@@ -3,6 +3,8 @@ use core::{
     mem::{ManuallyDrop, MaybeUninit},
 };
 use o3::{
+    alloc,
+    base::Either,
     buffer::{
         resident, segments,
         storage::{self, Shared},
@@ -73,30 +75,30 @@ impl<'d> BodyStorage<'d, Segmented> {
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
         source: storage::NonEmpty<Shared<resident::State<'d>>>,
-    ) -> Result<(), flow::PushError<Option<segments::raw::Data<'d, (), Infallible>>, segments::Error>>
-    {
+    ) -> Result<
+        (),
+        Either<
+            alloc::Error,
+            flow::PushError<Option<segments::raw::Data<'d, (), Infallible>>, segments::Error>,
+        >,
+    > {
         let root = segments::raw::Header::try_new(segments::Plan {
             segments: 1,
             chains: 0,
         })
-        .expect("native metadata");
-        let len = source.len().get();
-        let mut key = segments::raw::Key::EMPTY;
-        // SAFETY: the fresh key owns the sole disjoint partition; no source loan remains.
-        unsafe { key.try_insert(root.get(), source) }.expect("native input");
-        // SAFETY: the entire nonempty partition is transferred once from this same root.
-        let source = unsafe { key.try_take(root.get(), len) }.expect("native payload");
-        // SAFETY: the receiver is empty and this input was issued by the supplied root.
+        .map_err(Either::Left)?;
+        // SAFETY: the receiver is empty and this contiguous owner has no foreign metadata key.
         unsafe {
             flow::raw::Receiver::join(
                 &mut state.reborrow(),
                 ledger,
                 event,
-                source,
+                Some(source.into()),
                 root.get(),
                 LIMITS,
                 LIMITS,
             )
         }
+        .map_err(Either::Right)
     }
 }

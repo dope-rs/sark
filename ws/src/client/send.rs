@@ -3,10 +3,10 @@ use std::task;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::ready::wake;
 use dope::manifold::client::{conn, open};
-use dope::manifold::network::connection::egress;
+use dope::manifold::network::conn::egress;
 use o3::base::cell::{local, region};
 
-use crate::client::{self, channel, outbound};
+use crate::client::{self, channel, plan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Claimed;
@@ -111,14 +111,14 @@ impl<'a, 'd, ID: Identity> Sender<'a, 'd, ID> {
     }
 
     pub fn close(&mut self, close: crate::inbound::Close<'_>) -> Result<(), client::Error> {
-        self.send(outbound::Plan::close(close)?)
+        self.send(plan::Plan::one(0x8, close.payload())?)
     }
 
     pub(super) fn reply(&mut self, reply: crate::inbound::Reply<'_>) -> Result<(), client::Error> {
-        self.send(outbound::Plan::reply(reply)?)
+        self.send(plan::Plan::one(reply.opcode(), reply.payload())?)
     }
 
-    fn send(&mut self, plan: outbound::Plan<'_>) -> Result<(), client::Error> {
+    fn send(&mut self, plan: plan::Plan<'_>) -> Result<(), client::Error> {
         self.port
             .try_final(self.conn, &self.sink, self.region, plan)
     }

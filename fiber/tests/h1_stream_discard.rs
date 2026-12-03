@@ -9,7 +9,7 @@ use common::{
     route::{body::discard::*, chunked::peer::Peer},
     server::Plan,
 };
-use dope_test::harness::peer::Peer as TcpPeer;
+use dope_test::harness::peer;
 
 #[test]
 fn large_body_reuses_conn() {
@@ -30,7 +30,7 @@ fn large_body_reuses_conn() {
         },
         |bind| {
             let total: usize = 8 * 1024 * 1024;
-            let socket = TcpPeer::at(bind)
+            let socket = peer::Peer::at(bind)
                 .try_read(Duration::from_secs(5))
                 .expect("response peer");
             let mut peer = Peer::new(socket);
@@ -74,7 +74,7 @@ fn body_tail_pipelines() {
         },
         |bind| {
             let total: usize = 256 * 1024;
-            let socket = TcpPeer::at(bind)
+            let socket = peer::Peer::at(bind)
                 .try_read(Duration::from_secs(5))
                 .expect("response peer");
             let mut peer = Peer::new(socket);
@@ -120,7 +120,7 @@ fn small_body_is_inline() {
             Ok::<(), Infallible>(())
         },
         |bind| {
-            let socket = TcpPeer::at(bind)
+            let socket = peer::Peer::at(bind)
                 .try_read(Duration::from_secs(5))
                 .expect("response peer");
             let mut peer = Peer::new(socket);
@@ -166,7 +166,7 @@ fn deep_pipeline_drains() {
             const DEPTH: usize = 8;
             const BODY_LEN: usize = 1024 * 1024;
 
-            let mut peer = Peer::new(TcpPeer::at(bind).try_connect().expect("connect"));
+            let mut peer = Peer::new(peer::Peer::at(bind).try_connect().expect("connect"));
             peer.socket
                 .write_wait(Some(Duration::from_secs(5)))
                 .expect("set pipeline write deadline");
@@ -216,7 +216,7 @@ fn peer_close_stays_live() {
         },
         |bind| {
             let total: usize = 4 * 1024 * 1024;
-            let socket = TcpPeer::at(bind)
+            let socket = peer::Peer::at(bind)
                 .try_read(Duration::from_secs(5))
                 .expect("response peer");
             let mut peer = Peer::new(socket);
@@ -231,7 +231,7 @@ fn peer_close_stays_live() {
             peer.socket
                 .shutdown(Shutdown::Both)
                 .expect("close partial upload peer");
-            let socket = TcpPeer::at(bind)
+            let socket = peer::Peer::at(bind)
                 .try_read(Duration::from_secs(5))
                 .expect("response peer");
             let mut fresh = Peer::new(socket);

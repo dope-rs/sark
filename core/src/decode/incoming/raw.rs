@@ -1,6 +1,5 @@
 use crate::body::flow;
 use std::{
-    convert::Infallible,
     mem::{ManuallyDrop, MaybeUninit, align_of, size_of},
     ops::ControlFlow,
     ptr::{self, NonNull},
@@ -61,34 +60,31 @@ impl<Tag: Copy, H, B: body::Release, Prefix> body::Release for Buffered<Tag, H, 
     }
 }
 
-impl<'d, T: Copy, H, C: flow::raw::Buffer<'d>>
-    Buffered<T, H, flow::raw::Receiver<'d, C, (), Infallible>>
+impl<'d, T: Copy, H, C: flow::raw::Buffer<'d>, I: Copy, R: Copy, P>
+    Buffered<T, H, flow::raw::Receiver<'d, C, I, R>, P>
 {
     /// # Safety
     /// Input owns both complete Buffered layouts at this base; only the returned body is initialized.
-    pub unsafe fn start<'a, I, O: credit::Origin>(
-        mut input: credit::raw::Loan<&'a mut MaybeUninit<I>, O>,
+    pub unsafe fn start<'a, Root, O: credit::Origin>(
+        mut input: credit::raw::Loan<&'a mut MaybeUninit<Root>, O>,
         start: admit::Start,
     ) -> ControlFlow<
-        credit::raw::Loan<
-            slot::Occupied<'a, flow::raw::Receiver<'d, C, (), Infallible, admit::Buffered>>,
-            O,
-        >,
-        credit::raw::Loan<slot::Occupied<'a, flow::raw::Receiver<'d, C, (), Infallible>>, O>,
+        credit::raw::Loan<slot::Occupied<'a, flow::raw::Receiver<'d, C, I, R, admit::Buffered>>, O>,
+        credit::raw::Loan<slot::Occupied<'a, flow::raw::Receiver<'d, C, I, R>>, O>,
     > {
         const {
-            assert!(size_of::<I>() >= size_of::<Self>());
-            assert!(align_of::<I>() >= align_of::<Self>());
+            assert!(size_of::<Root>() >= size_of::<Self>());
+            assert!(align_of::<Root>() >= align_of::<Self>());
             assert!(
-                size_of::<I>()
+                size_of::<Root>()
                     >= size_of::<
-                        Buffered<T, H, flow::raw::Receiver<'d, C, (), Infallible, admit::Buffered>>,
+                        Buffered<T, H, flow::raw::Receiver<'d, C, I, R, admit::Buffered>, P>,
                     >()
             );
             assert!(
-                align_of::<I>()
+                align_of::<Root>()
                     >= align_of::<
-                        Buffered<T, H, flow::raw::Receiver<'d, C, (), Infallible, admit::Buffered>>,
+                        Buffered<T, H, flow::raw::Receiver<'d, C, I, R, admit::Buffered>, P>,
                     >()
             );
         }
@@ -110,14 +106,14 @@ impl<'d, T: Copy, H, C: flow::raw::Buffer<'d>>
             }
             admit::Start::Finished(track) => {
                 let layout = pointer
-                    .cast::<Buffered<T, H, flow::raw::Receiver<'d, C, (), Infallible, admit::Buffered>>>()
+                    .cast::<Buffered<T, H, flow::raw::Receiver<'d, C, I, R, admit::Buffered>, P>>()
                     .as_ptr();
                 // SAFETY: this original vacancy admits the complete Buffered layout.
                 let out = unsafe { ptr::addr_of_mut!((*layout).body) };
                 let body =
                     unsafe {
                         slot::raw::Vacant::new(&mut *out.cast::<MaybeUninit<
-                            flow::raw::Receiver<'d, C, (), Infallible, admit::Buffered>,
+                            flow::raw::Receiver<'d, C, I, R, admit::Buffered>,
                         >>())
                     }
                     .insert(track.into());
@@ -132,34 +128,34 @@ impl<'d, T: Copy, H, C: flow::raw::Buffer<'d>>
     /// # Safety
     /// Input is the original backing containing Self. All other live fields are disjoint from
     /// the successor body, and the caller retains destruction and final tag publication.
-    pub unsafe fn buffer<I, O: credit::Origin>(
-        input: &mut credit::raw::Loan<slot::raw::Vacant<'_, I>, O>,
+    pub unsafe fn buffer<Root, O: credit::Origin>(
+        input: &mut credit::raw::Loan<slot::raw::Vacant<'_, Root>, O>,
     ) -> Result<(), body::Error> {
         const {
-            assert!(size_of::<I>() >= size_of::<Self>());
-            assert!(align_of::<I>() >= align_of::<Self>());
+            assert!(size_of::<Root>() >= size_of::<Self>());
+            assert!(align_of::<Root>() >= align_of::<Self>());
             assert!(
-                size_of::<I>()
+                size_of::<Root>()
                     >= size_of::<
-                        Buffered<T, H, flow::raw::Receiver<'d, C, (), Infallible, admit::Buffered>>,
+                        Buffered<T, H, flow::raw::Receiver<'d, C, I, R, admit::Buffered>, P>,
                     >()
             );
             assert!(
-                align_of::<I>()
+                align_of::<Root>()
                     >= align_of::<
-                        Buffered<T, H, flow::raw::Receiver<'d, C, (), Infallible, admit::Buffered>>,
+                        Buffered<T, H, flow::raw::Receiver<'d, C, I, R, admit::Buffered>, P>,
                     >()
             );
             assert!(
                 std::mem::offset_of!(Self, head)
                     == std::mem::offset_of!(
-                        Buffered<T, H, flow::raw::Receiver<'d, C, (), Infallible, admit::Buffered>>, head
+                        Buffered<T, H, flow::raw::Receiver<'d, C, I, R, admit::Buffered>, P>, head
                     )
             );
             assert!(
                 std::mem::offset_of!(Self, body)
                     == std::mem::offset_of!(
-                        Buffered<T, H, flow::raw::Receiver<'d, C, (), Infallible, admit::Buffered>>, body
+                        Buffered<T, H, flow::raw::Receiver<'d, C, I, R, admit::Buffered>, P>, body
                     )
             );
         }
@@ -385,12 +381,7 @@ impl<'d, T: Copy, H, C: flow::raw::Codec<'d>, I: Copy, R: Copy>
             admit::Start::Open(track) => {
                 let pointer = root.cast::<Self>();
                 // SAFETY: the full root admits this exact Open product.
-                let body = C::start::<
-                    I,
-                    R,
-                    <C::Buffer as flow::raw::Buffer<'d>>::Credit,
-                    usize,
-                >(
+                let body = C::start::<I, R, <C::Buffer as flow::raw::Buffer<'d>>::Credit, usize>(
                     unsafe {
                         slot::raw::Vacant::new(
                             &mut *ptr::addr_of_mut!((*pointer.as_ptr()).body)

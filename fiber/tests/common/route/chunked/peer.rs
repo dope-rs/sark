@@ -20,13 +20,13 @@ impl From<peer::Error> for Error {
     }
 }
 
-pub struct Peer {
-    pub(crate) socket: Stream<'static>,
+pub struct Peer<'a> {
+    pub(crate) socket: Stream<'a>,
     pub(crate) buffered: Vec<u8>,
 }
 
-impl Peer {
-    pub fn new(socket: Stream<'static>) -> Self {
+impl<'a> Peer<'a> {
+    pub fn new(socket: Stream<'a>) -> Self {
         Self {
             socket,
             buffered: Vec::new(),
@@ -37,6 +37,12 @@ impl Peer {
         let socket = peer::Peer::at(bind).try_connect()?;
         socket.set_nodelay(true)?;
         socket.read_wait(Some(Duration::from_secs(5)))?;
+        Ok(Self::new(socket))
+    }
+
+    pub fn try_open(bind: SocketAddr, timeout: Duration) -> Result<Self, peer::Error> {
+        let socket = peer::Peer::at(bind).try_read(timeout)?;
+        socket.set_nodelay(true)?;
         Ok(Self::new(socket))
     }
 

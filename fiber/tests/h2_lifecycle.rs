@@ -353,7 +353,7 @@ fn rejects_oversized_body() {
                     });
                     result.map(|()| server.state.guard_counts())
                 }
-                .map(|actual| assert_eq!(actual, (0, 0)))
+                .map(|actual| assert_eq!(actual, Some((0, 0))))
             },
             |address| {
                 let (mut socket, mut client) =
@@ -397,7 +397,7 @@ fn rejects_finished_body() {
                     });
                     result.map(|()| server.state.guard_counts())
                 }
-                .map(|actual| assert_eq!(actual, (0, 0)))
+                .map(|actual| assert_eq!(actual, Some((0, 0))))
             },
             |address| {
                 let (mut socket, mut client) =

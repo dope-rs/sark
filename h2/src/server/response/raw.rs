@@ -2,6 +2,7 @@ use std::{
     convert::Infallible,
     marker::PhantomData,
     mem::{self, MaybeUninit},
+    ops::ControlFlow,
     ptr::{self, NonNull},
     slice,
 };
@@ -12,13 +13,16 @@ use o3::{
         storage::{self, NonEmpty, Shared},
         write,
     },
+    depot::{array::Index, queue::indexed::lanes::entry},
     mem::slot,
 };
 use sark_core::{
     body::{admit, credit, flow},
+    deadline::timeline::Transition,
+    duplex::{self, input, machine::FinishError},
     life::{self, exchange, owners, session},
     manifold::{
-        schedule,
+        schedule::{self, ControlTurn, DataTurn, Records, Runtime, Vacancy, WorkClass},
         stream::Boundary,
         task::response::{State, StreamSlot},
     },
@@ -39,9 +43,14 @@ use sark_http::{
 };
 
 use crate::{
-    conn::{self, event, machine, machine::streams, outputs::headers::Encoded},
+    ServerRole,
+    conn::{self, Error, event, machine, machine::streams, outputs::headers::Encoded},
     frame::numbers,
-    server::{response::Head, task},
+    server::{
+        self, app, payload,
+        response::Head,
+        task::{self, timers::Transitions},
+    },
     stream,
 };
 
@@ -265,6 +274,714 @@ pub struct DuplexState<Tag, I> {
     pub input: I,
 }
 
+impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::Buf<'d>> {
+    pub unsafe fn receive<'row, I, C: Copy, F, M, const DATA: usize, const FINISHED: bool>(
+        mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
+        done_tag: Tag,
+        data: [event::raw::DataPayload<'d>; DATA],
+        boundary: Boundary,
+        carrier: &mut machine::Connection<'d, ServerRole, F, Shared<resident::State<'d>>>,
+        owner: C,
+        mode: &mut M,
+    ) where
+        F: rules::Policy,
+        M: life::Mode<C, stream::Key, Observer: Transitions>,
+    {
+        const {
+            assert!(DATA <= 1);
+        }
+        let key = row.key();
+        let call = exchange::Id::new(owner, key);
+        if DATA != 0 {
+            if let Some(observer) = mode.observer() {
+                Transitions::transition(observer, call.stream(), Transition::BodyProgress);
+            }
+            if matches!(boundary, Boundary::End) {
+                mode.observe(life::Event::InputFinished(call));
+            }
+        }
+        let result = 'applied: {
+            if FINISHED {
+                for data in data {
+                    data.discard();
+                }
+                break 'applied if DATA != 0 {
+                    Err(numbers::ErrorCode::ProtocolError)
+                } else {
+                    Ok(())
+                };
+            }
+            let product = unsafe {
+                &mut *row
+                    .as_mut_ptr()
+                    .cast::<Duplex<'d, Tag, H, event::Buf<'d>>>()
+                    .as_ptr()
+            };
+            for data in data {
+                if let Err(error) = unsafe { data.try_append(&mut product.body) } {
+                    let (data, error) = error.into_parts();
+                    M::diagnostic(mode, &error);
+                    data.discard();
+                    break 'applied Err(payload::Error::Segments(error).code());
+                }
+            }
+            if matches!(boundary, Boundary::End) {
+                product.tag = done_tag;
+            }
+            Ok(())
+        };
+        match result {
+            Ok(()) => drop(row),
+            Err(code) => {
+                let mut vacant = row.into_uninit();
+                unsafe {
+                    vacant
+                        .as_mut_ptr()
+                        .cast::<Duplex<'d, Tag, H, event::Buf<'d>>>()
+                        .as_ptr()
+                        .drop_in_place()
+                };
+                retire::<_, _, _, _, true, false>(carrier, owner, key, mode, code);
+                drop(vacant);
+                call.retire(mode, life::Outcome::Rejected);
+            }
+        }
+    }
+
+    /// # Safety
+    /// head and both tags are the parser-selected Duplex schema in I.
+    pub unsafe fn start<I, F, Owner: Copy, M>(
+        requests: &mut Runtime<stream::Key, I, crate::conn::DataBlock, 9>,
+        key: stream::Key,
+        head: H,
+        length: Option<usize>,
+        boundary: Boundary,
+        tags: [Tag; 2],
+        carrier: &machine::Connection<'d, ServerRole, F, Shared<resident::State<'d>>>,
+        owner: Owner,
+        limits: &server::Config,
+        mode: &mut M,
+    ) -> Result<ControlFlow<numbers::ErrorCode>, crate::conn::Error>
+    where
+        F: rules::Policy,
+        M: life::Mode<Owner, stream::Key, Observer: Transitions>,
+    {
+        let call = exchange::Id::new(owner, key);
+        let requests: &mut Records<stream::Key, I, 9> = requests;
+        let selected = requests.try_vacant(key, ());
+        mode.observe(life::Event::HeadAdmitted(call));
+        if matches!(boundary, Boundary::End) {
+            mode.observe(life::Event::InputFinished(call));
+        }
+        let (row, ()) = match selected {
+            Ok(row) => row,
+            Err(error) => {
+                drop(head);
+                return Err(Error::Incoming(error));
+            }
+        };
+        unsafe {
+            Self::initialize::<I, F, Owner, M, false>(
+                row, head, length, boundary, tags, carrier, limits, mode,
+            );
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// # Safety
+    /// This selected pre-admission Duplex owns head/Buf and the complete Status destination.
+    pub unsafe fn reject<'row, I, F, C: Copy, M, P>(
+        mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
+        status: Code,
+        code_tag: Tag,
+        carrier: &mut machine::Connection<'d, ServerRole, F, Shared<resident::State<'d>>>,
+        owner: C,
+        mode: &mut M,
+        report: &mut P,
+    ) -> ControlTurn<crate::conn::DataBlock>
+    where
+        I: task::raw::Incoming<'d>,
+        F: rules::Policy,
+        M: life::Mode<C, stream::Key, Observer: Transitions>,
+        P: app::Response<exchange::Id<C, stream::Key>>,
+    {
+        const {
+            assert!(size_of::<I>() >= size_of::<Status<Tag>>());
+            assert!(align_of::<I>() >= align_of::<Status<Tag>>());
+        }
+        if !carrier.streams().headers().is_ready() {
+            return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
+        }
+        let product = row
+            .as_mut_ptr()
+            .cast::<Duplex<'d, Tag, H, event::Buf<'d>>>();
+        let pointer = product.cast::<Status<Tag>>();
+        unsafe {
+            product.as_ptr().drop_in_place();
+            pointer.as_ptr().write(Status {
+                tag: code_tag,
+                code: status,
+            });
+            Status::<Tag>::respond::<I, _, _, _, _, _, 9, true>(
+                row, status, carrier, owner, mode, report,
+            )
+        }
+    }
+
+    pub(in crate::server) unsafe fn initialize<I, F, Owner: Copy, M, const GUARDED: bool>(
+        mut row: Vacancy<'_, stream::Key, I, 9>,
+        head: H,
+        length: Option<usize>,
+        boundary: Boundary,
+        [open, finished]: [Tag; 2],
+        carrier: &machine::Connection<'d, ServerRole, F, Shared<resident::State<'d>>>,
+        limits: &server::Config,
+        mode: &mut M,
+    ) where
+        F: rules::Policy,
+        M: life::Mode<Owner, stream::Key, Observer: Transitions>,
+    {
+        const {
+            assert!(size_of::<I>() >= size_of::<Self>());
+            assert!(align_of::<I>() >= align_of::<Self>());
+        }
+        let key = row.key();
+        let pointer = row.as_mut_ptr().cast::<Self>().as_ptr();
+        unsafe {
+            ptr::addr_of_mut!((*pointer).head).write(head);
+            ptr::addr_of_mut!((*pointer).content_length).write(length);
+            ptr::addr_of_mut!((*pointer).body).write(event::Buf::new());
+            ptr::addr_of_mut!((*pointer).tag).write(match boundary {
+                Boundary::More => open,
+                Boundary::End => finished,
+            });
+        }
+        let mut row = unsafe { row.assume_init() };
+        let lane = if GUARDED {
+            Index::at::<8>()
+        } else if carrier.queued() >= limits.max_outbound_bytes {
+            Index::at::<4>()
+        } else {
+            Index::at::<0>()
+        };
+        row.move_to_back(lane);
+        if !GUARDED {
+            if let Some(observer) = mode.observer() {
+                Transitions::transition(observer, key, Transition::ResponseReady);
+            }
+        }
+    }
+}
+
+impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D, event::Buf<'d>>> {
+    /// # Safety
+    /// This is the selected live Duplex output and its original held stream.
+    pub unsafe fn receive<'row, I, C: Copy, F, M, const DATA: usize, const HEAD: bool>(
+        mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
+        data: [event::raw::DataPayload<'d>; DATA],
+        boundary: Boundary,
+        carrier: &mut machine::Connection<'d, ServerRole, F, Shared<resident::State<'d>>>,
+        owner: C,
+        mode: &mut M,
+    ) where
+        D: duplex::Session<'d>,
+        F: rules::Policy,
+        M: life::Mode<C, stream::Key, Observer: Transitions>,
+    {
+        use duplex::input::PushError;
+        const {
+            assert!(DATA <= 1);
+        }
+        let key = row.key();
+        let call = exchange::Id::new(owner, key);
+        if DATA != 0 {
+            if let Some(observer) = mode.observer() {
+                Transitions::transition(observer, call.stream(), Transition::BodyProgress);
+            }
+            if matches!(boundary, Boundary::End) {
+                mode.observe(life::Event::InputFinished(call));
+            }
+        }
+        let applied = 'applied: {
+            let duplex = &mut unsafe {
+                &mut *row
+                    .as_mut_ptr()
+                    .cast::<DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>>()
+                    .as_ptr()
+            }
+            .input;
+            for data in data {
+                if let Err(error) = duplex.push(data, boundary) {
+                    let code = match error {
+                        PushError::Buffer(rejected) => {
+                            let (data, error) = rejected.into_parts();
+                            data.discard();
+                            error.code()
+                        }
+                        PushError::Finished(data) => {
+                            data.discard();
+                            numbers::ErrorCode::ProtocolError
+                        }
+                        PushError::Finish { input: data, error } => {
+                            data.discard();
+                            finish(error)
+                        }
+                    };
+                    break 'applied Err(code);
+                }
+            }
+            if DATA == 0 {
+                if let Err(error) = duplex.finish() {
+                    break 'applied Err(finish(error));
+                }
+            }
+            Ok(())
+        };
+        match applied {
+            Ok(()) => {
+                if !HEAD {
+                    let lane = Index::<9>::at::<1>();
+                    if row.lane() != Some(lane) {
+                        row.move_to_back(lane);
+                    }
+                }
+            }
+            Err(code) => {
+                let mut vacant = row.into_uninit();
+                retire::<_, _, _, _, true, false>(carrier, owner, key, mode, code);
+                if HEAD {
+                    let _ = carrier.streams().headers().discard(key);
+                }
+                unsafe {
+                    vacant
+                        .as_mut_ptr()
+                        .cast::<DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>>()
+                        .as_ptr()
+                        .drop_in_place();
+                    carrier.streams().unhold(key);
+                }
+                drop(vacant);
+                call.retire(mode, life::Outcome::Rejected);
+            }
+        }
+    }
+
+    /// # Safety
+    /// This exact selected Duplex owns the connection's established duplex hold.
+    pub unsafe fn send<'row, I, F, Owner: Copy, M, P>(
+        mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
+        carrier: &mut machine::Connection<'d, ServerRole, F, Shared<resident::State<'d>>>,
+        owner: Owner,
+        mode: &mut M,
+        report: &mut P,
+    ) -> ControlTurn<crate::conn::DataBlock>
+    where
+        D: duplex::Session<'d>,
+        F: rules::Policy,
+        M: life::Mode<Owner, stream::Key, Observer: Transitions>,
+        P: app::Response<exchange::Id<Owner, stream::Key>>,
+    {
+        use sark_core::{
+            duplex::{
+                input::{Feed, Work},
+                machine,
+            },
+            manifold::schedule::{ControlTurn, DataTurn, WorkClass},
+        };
+        let key = row.key();
+        let pointer = row
+            .as_mut_ptr()
+            .cast::<DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>>();
+        let step = {
+            let duplex = unsafe { &mut (*pointer.as_ptr()).input };
+            let mut bytes = [];
+            let mut output = write::raw::Slice::new(&mut bytes);
+            let (prepared, feed) = duplex.prepare(output.stage(), &mut Vec::new());
+            let step = match prepared {
+                Ok(None) => machine::Transaction::Idle,
+                Err(error) => machine::Transaction::Violation(error),
+                Ok(Some(mut emission)) => {
+                    let end = emission.end();
+                    let output = emission.output();
+                    let parent = ptr::NonNull::from(&mut *output);
+                    match output {
+                        Some(data) => {
+                            let data = ptr::NonNull::from(data);
+                            let boundary = match end {
+                                machine::End::Open => Boundary::More,
+                                machine::End::FinishOutput | machine::End::FinishSession => {
+                                    Boundary::End
+                                }
+                            };
+                            let result = {
+                                match streams::Writer::new(carrier, key) {
+                                    Ok(mut writer) => unsafe {
+                                        writer.send_data(
+                                            data,
+                                            parent,
+                                            boundary,
+                                            &mut owners::Sink::new(mode, owner),
+                                        )
+                                    },
+                                    Err(error) => Err(error),
+                                }
+                            };
+                            match result {
+                                Ok(ControlFlow::Break(block)) => {
+                                    emission.pending(ControlFlow::Break(block))
+                                }
+                                Ok(ControlFlow::Continue(_)) => {
+                                    if emission.output().is_none() {
+                                        machine::Transaction::Committed {
+                                            receipt: ControlFlow::Continue(()),
+                                            after: emission.commit(),
+                                        }
+                                    } else {
+                                        emission.pending(ControlFlow::Continue(()))
+                                    }
+                                }
+                                Err(error) => {
+                                    let code = reported(owner, key, error, mode, report);
+                                    machine::Transaction::Rejected(emission.reject(code))
+                                }
+                            }
+                        }
+                        None => match end {
+                            machine::End::Open => machine::Transaction::Committed {
+                                receipt: ControlFlow::Continue(()),
+                                after: emission.commit(),
+                            },
+                            machine::End::FinishOutput | machine::End::FinishSession => {
+                                let result = {
+                                    match streams::Writer::new(carrier, key) {
+                                        Ok(mut writer) => writer.send_parts(
+                                            &[],
+                                            &[],
+                                            Boundary::End,
+                                            streams::Limit::QUANTUM,
+                                        ),
+                                        Err(error) => Err(error),
+                                    }
+                                };
+                                match result {
+                                    Ok(ControlFlow::Continue(_)) => {
+                                        machine::Transaction::Committed {
+                                            receipt: ControlFlow::Continue(()),
+                                            after: emission.commit(),
+                                        }
+                                    }
+                                    Ok(ControlFlow::Break(block)) => {
+                                        emission.pending(ControlFlow::Break(block))
+                                    }
+                                    Err(error) => {
+                                        let code = reported(owner, key, error, mode, report);
+                                        machine::Transaction::Rejected(emission.reject(code))
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            };
+            match feed {
+                Feed::Idle | Feed::Consumed(()) => {}
+            }
+            step
+        };
+        let code = match step {
+            machine::Transaction::Idle => {
+                return ControlTurn::from_step(DataTurn::Idle, WorkClass::Data).apply(row);
+            }
+            machine::Transaction::Pending {
+                receipt: ControlFlow::Break(block),
+            } => {
+                return ControlTurn::from_step(DataTurn::Blocked(block), WorkClass::Data)
+                    .apply(row);
+            }
+            machine::Transaction::Pending {
+                receipt: ControlFlow::Continue(()),
+            }
+            | machine::Transaction::Committed {
+                after: machine::After::Turn,
+                ..
+            } => {
+                return ControlTurn::from_step(
+                    DataTurn::Progress(WorkClass::Data),
+                    WorkClass::Data,
+                )
+                .apply(row);
+            }
+            machine::Transaction::Committed {
+                after: machine::After::Idle,
+                ..
+            } => {
+                let step = match unsafe { &(*pointer.as_ptr()).input }.work() {
+                    Work::Idle => DataTurn::Idle,
+                    Work::Ready => DataTurn::Progress(WorkClass::Data),
+                };
+                return ControlTurn::from_step(step, WorkClass::Data).apply(row);
+            }
+            machine::Transaction::Committed {
+                after: machine::After::Finished,
+                ..
+            } => {
+                unsafe { pointer.as_ptr().drop_in_place() };
+                drop(row.into_uninit());
+                unsafe { carrier.streams().unhold(key) };
+                exchange::Id::new(owner, key).retire(mode, life::Outcome::Completed);
+                return ControlTurn::from_step(DataTurn::Complete, WorkClass::Data);
+            }
+            machine::Transaction::Rejected(code) => code,
+            machine::Transaction::Violation(
+                machine::Violation::OutputAfterFinish | machine::Violation::PrefixPending,
+            ) => numbers::ErrorCode::InternalError,
+        };
+        unsafe { pointer.as_ptr().drop_in_place() };
+        drop(row.into_uninit());
+        unsafe { carrier.streams().unhold(key) };
+
+        task::raw::reject::<_, _, _, _, true>(carrier, exchange::Id::new(owner, key), code, mode);
+        ControlTurn::from_step(DataTurn::Idle, WorkClass::Data)
+    }
+
+    /// # Safety
+    /// The selected DuplexHead owns the still-live hold and pending HPACK transaction.
+    pub unsafe fn head<'row, I, F, Owner: Copy, M, P>(
+        mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
+        duo_tag: Tag,
+        carrier: &mut machine::Connection<'d, ServerRole, F, Shared<resident::State<'d>>>,
+        owner: Owner,
+        mode: &mut M,
+        report: &mut P,
+    ) -> ControlTurn<crate::conn::DataBlock>
+    where
+        D: duplex::Session<'d>,
+        F: rules::Policy,
+        M: life::Mode<Owner, stream::Key, Observer: Transitions>,
+        P: app::Response<exchange::Id<Owner, stream::Key>>,
+    {
+        let key = row.key();
+        let pointer = row
+            .as_mut_ptr()
+            .cast::<DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>>();
+        let call = exchange::Id::new(owner, key);
+        match carrier.streams().headers().try_commit(key) {
+            Ok(ControlFlow::Break(_)) => {
+                ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row)
+            }
+            Ok(ControlFlow::Continue(())) => {
+                if M::ENABLED || <M::Observer as Transitions>::ENABLED {
+                    mode.observe(life::Event::ResponseCommitted {
+                        exchange: call,
+                        body_bytes: 0,
+                        charge: hold::Charge::default(),
+                        linked: hold::Charge::default(),
+                    });
+                }
+                unsafe { (*pointer.as_ptr()).tag = duo_tag };
+                ControlTurn::from_step(DataTurn::Progress(WorkClass::Data), WorkClass::Data)
+                    .apply(row)
+            }
+            Err(error) => {
+                unsafe { pointer.as_ptr().drop_in_place() };
+                drop(row.into_uninit());
+                unsafe { carrier.streams().unhold(key) };
+                let code = reported(owner, key, error, mode, report);
+
+                task::raw::reject::<_, _, _, _, true>(carrier, call, code, mode);
+                ControlTurn::idle()
+            }
+        }
+    }
+}
+
+impl<Tag: Copy> Status<Tag> {
+    pub(in crate::server) unsafe fn install<
+        'd,
+        I,
+        C: Copy,
+        F,
+        E,
+        M,
+        const N: usize,
+        const TASK: bool,
+    >(
+        mut root: Vacancy<'_, stream::Key, I, N>,
+        tag: Tag,
+        code: Code,
+        carrier: &machine::Connection<
+            'd,
+            ServerRole,
+            F,
+            Shared<resident::State<'d>>,
+            rules::RejectPush,
+            E,
+        >,
+        limit: usize,
+        mode: &mut M,
+    ) where
+        F: rules::Policy,
+        E: event::Evidence,
+        M: life::Mode<C, stream::Key, Observer: Transitions>,
+    {
+        const {
+            assert!(mem::size_of::<I>() >= mem::size_of::<Self>());
+            assert!(mem::align_of::<I>() >= mem::align_of::<Self>());
+        }
+        let blocked = carrier.queued() >= limit;
+        let key = root.key();
+        let pointer = root.as_mut_ptr().cast::<u8>();
+        unsafe {
+            pointer
+                .byte_add(mem::offset_of!(Self, code))
+                .cast::<Code>()
+                .as_ptr()
+                .write(code);
+            pointer.cast::<Tag>().as_ptr().write(tag);
+        }
+        let mut entry = unsafe { root.assume_init() };
+        entry.move_to_back(if blocked {
+            Index::<N>::at::<4>()
+        } else {
+            Index::<N>::at::<0>()
+        });
+        if TASK {
+            if let Some(observer) = mode.observer() {
+                Transitions::transition(observer, key, Transition::ResponseReady);
+            }
+        }
+    }
+
+    pub unsafe fn queue<'d, I, C: Copy, F, E, M, const N: usize, const TASK: bool>(
+        requests: &mut Records<stream::Key, I, N>,
+        carrier: &machine::Connection<
+            'd,
+            ServerRole,
+            F,
+            Shared<resident::State<'d>>,
+            rules::RejectPush,
+            E,
+        >,
+        key: stream::Key,
+        limit: usize,
+        code: Code,
+        tag: Tag,
+        mode: &mut M,
+    ) -> Result<(), numbers::ErrorCode>
+    where
+        F: rules::Policy,
+        E: event::Evidence,
+        M: life::Mode<C, stream::Key, Observer: Transitions>,
+    {
+        let (root, ()) = requests.try_vacant(key, ()).map_err(task::raw::rejected)?;
+        unsafe { Self::install::<_, C, _, _, _, N, TASK>(root, tag, code, carrier, limit, mode) };
+        Ok(())
+    }
+
+    /// # Safety
+    /// This exact selected row contains only the Copy Status product.
+    pub unsafe fn respond<'row, 'd, I, F, E, C: Copy, M, P, const N: usize, const TASK: bool>(
+        row: entry::raw::Slot<'row, stream::Key, I, N, true>,
+        code: Code,
+        carrier: &mut machine::Connection<
+            'd,
+            ServerRole,
+            F,
+            Shared<resident::State<'d>>,
+            rules::RejectPush,
+            E,
+        >,
+        owner: C,
+        mode: &mut M,
+        report: &mut P,
+    ) -> ControlTurn<crate::conn::DataBlock>
+    where
+        I: task::raw::Incoming<'d>,
+        F: rules::Policy,
+        E: event::Evidence,
+        M: life::Mode<C, stream::Key, Observer: Transitions>,
+        P: task::raw::Diagnostics<C, M, E, TASK>,
+    {
+        if !carrier.streams().headers().is_ready() {
+            return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
+        }
+        let key = row.key();
+        let call = exchange::Id::new(owner, key);
+        let writer = match streams::Writer::new(carrier, key) {
+            Ok(writer) => writer,
+            Err(error) => {
+                drop(row.into_uninit());
+                let code = error.code();
+                let error = report.failure(mode, call, error);
+                task::raw::reject::<_, _, _, _, TASK>(carrier, call, code, mode);
+                drop(error);
+                return ControlTurn::idle();
+            }
+        };
+        let prepared = match writer.prepare(field::Response::new(code, ()), Boundary::End) {
+            Ok(prepared) => prepared,
+            Err((writer, error)) if error.is_pressure() => {
+                drop(writer);
+                return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
+            }
+            Err((writer, error)) => {
+                drop(row.into_uninit());
+                let code = error.code();
+                let error = report.failure(mode, call, error);
+                report.retired(mode, owner, writer.reset::<E>(code));
+                if TASK {
+                    call.retire(mode, life::Outcome::Rejected);
+                }
+                drop(error);
+                return ControlTurn::idle();
+            }
+        };
+        let output = unsafe { task::raw::Output::empty(row, life::Outcome::Rejected) };
+        unsafe {
+            task::raw::commit::<_, _, _, _, _, _, _, N, true, false, TASK>(
+                output,
+                prepared,
+                None,
+                owner,
+                life::Outcome::Rejected,
+                mode,
+                report,
+            )
+        }
+    }
+}
+
+pub(in crate::server) fn reported<
+    C: Copy,
+    M: life::Mode<C, stream::Key>,
+    P: app::Response<exchange::Id<C, stream::Key>>,
+>(
+    owner: C,
+    key: stream::Key,
+    error: crate::conn::Error,
+    mode: &mut M,
+    report: &mut P,
+) -> numbers::ErrorCode {
+    let code = error.code();
+    app::respond(mode, exchange::Id::new(owner, key), &error, report);
+    code
+}
+
+const fn finish(error: FinishError) -> numbers::ErrorCode {
+    match error {
+        FinishError::Finished | FinishError::Closed => numbers::ErrorCode::ProtocolError,
+    }
+}
+
+const _: () = {
+    assert!(
+        size_of::<input::State<'static, duplex::Never, event::Buf<'static>>>()
+            <= size_of::<event::Buf<'static>>()
+                + size_of::<duplex::machine::Machine<'static, duplex::Never>>()
+                + 8
+    );
+};
+
 pub(in crate::server) fn retire<'d, C: Copy, F, E, M, const LOCAL: bool, const CLOSED: bool>(
     conn: &mut machine::Connection<
         'd,
@@ -310,7 +1027,7 @@ pub(in crate::server) unsafe fn entry<
     mode: &mut M,
     code: numbers::ErrorCode,
 ) where
-    I: task::raw::Inputs<'d>,
+    I: task::raw::Incoming<'d>,
     F: rules::Policy,
     M: life::Mode<C, stream::Key>,
 {

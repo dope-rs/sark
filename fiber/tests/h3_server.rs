@@ -1,3 +1,4 @@
+use dope::core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
 use dope::core::executor::{Build as _, session::Session};
 pub mod common;
 
@@ -1355,7 +1356,7 @@ fn late_data_reclaim() {
                 demands,
             },
         },
-        io::{Reclaimed, datagram::payload::Len, event::batch::Flow},
+        io::datagram::payload::Len,
     };
     use dope_quic::{
         config,
@@ -1494,14 +1495,13 @@ fn late_data_reclaim() {
                             .bind(Client::new(seed, Rc::clone(&proof)), driver)
                             .expect("client bind");
                         Native {
-                            client_address: client.local_addr(),
-                            server_address: server.local_addr(),
+                            relay: [
+                                (forward, client.local_addr()),
+                                (reverse, server.local_addr()),
+                            ],
                             client,
                             server,
-                            forward,
-                            reverse,
-                            relay_address: relay,
-                            connect: Some((auth, params)),
+                            connect: Some((relay, auth, params)),
                             proof: Rc::clone(&proof),
                             phase: 0,
                             stop_before_fin: stop,

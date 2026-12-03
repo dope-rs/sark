@@ -2,23 +2,22 @@ use crate::{
     Code, metadata,
     protocol::{request, section},
     server::{
-        Bank, call,
+        call,
         config::{Call, Limits},
         input,
         output::{self, Phase},
         runtime::{
             run::Failure,
-            state::{self, Error, lanes},
+            state::{self, Connection, Marked},
         },
     },
 };
 use dope::core::driver::schedule::clock;
 use o3::{
     base::{cell::region, time::Positive},
-    buffer::{self, resident, segments, storage::Shared},
+    buffer,
     depot::{
         self,
-        capacity::Count,
         index::{self, set},
         queue::links,
     },
@@ -27,58 +26,35 @@ use o3::{
 use sark_core::{
     deadline::Book as _,
     life::{mode, owners},
-    manifold::{self, client::event::Reset, schedule, server::Connection as _, stream::Boundary},
+    manifold::{
+        self,
+        client::event::Reset,
+        schedule,
+        server::{Connection as _, drain},
+        stream::Boundary,
+    },
 };
 use sark_h2::{
-    ServerRole,
-    conn::{
-        self, event,
-        machine::{self, streams::Writer},
-    },
+    conn::{self, event, machine::streams::Writer},
     frame::numbers::ErrorCode,
-    server::{
-        app,
-        app::{Capacity, Spec},
-        runtime::{Drain, Read},
-    },
+    server::app,
     stream::Key,
 };
-use sark_http::field::{self, Entry, Lower, metadata::section::rules};
+use sark_http::field::{self, Entry, Lower};
 use std::{
     mem::MaybeUninit,
     ops::ControlFlow,
     ptr::{self, NonNull},
 };
 
-pub struct Store<'d, R, P: Iterator, T = ()> {
+type Row<'a, 'd, R, P, T> =
+    schedule::Occupied<'a, Key, call::raw::State<'d, R, P, Code, T>, conn::DataBlock>;
+type Ready<'a> = set::Entry<&'a Marked, Call, usize, 3>;
+
+pub(in crate::server) struct Store<'d, R, P: Iterator, T = ()> {
     pub(in crate::server) rows:
         schedule::Runtime<Key, call::raw::State<'d, R, P, Code, T>, conn::DataBlock>,
     pub(in crate::server) io: state::raw::Io<'d>,
-}
-
-impl<'d, R, P: Iterator, T> Store<'d, R, P, T> {
-    pub(in crate::server) fn try_new(limits: &Limits, cap: Capacity) -> Result<Self, Error> {
-        let input = limits.input();
-        Ok(Self {
-            rows: schedule::Runtime::try_bounded(cap.streams(), cap.streams())
-                .map_err(Error::Storage)?,
-            io: state::raw::Io {
-                input: input::Store::try_new(cap.streams(), Count::new(cap.data()), input.count())
-                    .map_err(Error::Storage)?,
-                segments: segments::raw::Header::try_new(segments::Plan {
-                    segments: input.segments(),
-                    chains: input.segments() / 2,
-                })
-                .map_err(Error::Storage)?,
-                output_messages: 0,
-                output_bytes: 0,
-                work: lanes::Schedule::default(),
-                egress_released: false,
-                deadline_capacity: cap.streams(),
-                call_deadlines: None,
-            },
-        })
-    }
 }
 
 impl<'d, Route, P: Iterator, T> Store<'d, Route, P, T>
@@ -105,13 +81,12 @@ where
             && self.deadline().is_none()
     }
 
-    pub(in crate::server) fn initial<'bank, G, E, O, D>(
+    /// # Safety
+    /// The bitmap, connection, limits and owner belong to this connection's leased store.
+    pub(in crate::server) unsafe fn initial<G, E, O, D>(
         &mut self,
-        readyset: &set::State<Call, usize, 3>,
-        native: &mut machine::Connection<
-            'd, ServerRole, <&'bank Bank as Spec<'d, G>>::Fields,
-            Shared<resident::State<'d>>, rules::RejectPush, E,
-        >,
+        readyset: &Marked,
+        native: &mut Connection<'d, E>,
         limits: &Limits,
         now: clock::Moment<'d>,
         key: Key,
@@ -162,7 +137,7 @@ where
                     Ok(_) if full => Code::ResourceExhausted,
                     Ok(_) => Code::Internal,
                 };
-                Self::fail::<G, E>(&mut self.io, entry, ready, native, code, limit);
+                Self::fail(&mut self.io, entry, ready, native, code);
                 return Ok(());
             }
             ControlFlow::Continue(vacant) => vacant,
@@ -200,24 +175,21 @@ where
         Ok(())
     }
 
-    pub(in crate::server) fn fail<'bank, G, E: event::Evidence>(
+    unsafe fn ready(readyset: &Marked, key: Key) -> Ready<'_> {
+        unsafe {
+            depot::raw::Project::project(
+                readyset,
+                index::Ordinal::new(links::Index::from(key).get()),
+            )
+        }
+    }
+
+    fn clear<E: event::Evidence>(
         io: &mut state::raw::Io<'d>,
-        mut entry: schedule::Occupied<
-            '_,
-            Key,
-            call::raw::State<'d, Route, P, Code, T>,
-            conn::DataBlock,
-        >,
-        ready: set::Entry<&set::State<Call, usize, 3>, Call, usize, 3>,
-        native: &mut machine::Connection<
-            'd, ServerRole, <&'bank Bank as Spec<'d, G>>::Fields,
-            Shared<resident::State<'d>>, rules::RejectPush, E,
-        >,
-        code: Code,
-        capacity: usize,
-    ) where
-        &'bank Bank: app::Spec<'d, G>,
-    {
+        entry: &mut Row<'_, 'd, Route, P, T>,
+        ready: Ready<'_>,
+        native: &mut Connection<'d, E>,
+    ) {
         let key = entry.key();
         io.cancel(key);
         if native.streams().headers().discard(key).is_continue() {
@@ -226,11 +198,21 @@ where
         let mut released = false;
         unsafe { io.clear_row(ready.index().raw(), entry.get_mut(), &mut released) };
         if released {
-            io.work.released(capacity);
+            io.work.released(io.capacity.get());
         }
         ready.clear(set::Id::at::<0>());
         ready.clear(set::Id::at::<1>());
         ready.clear(set::Id::at::<2>());
+    }
+
+    fn fail<E: event::Evidence>(
+        io: &mut state::raw::Io<'d>,
+        mut entry: Row<'_, 'd, Route, P, T>,
+        ready: Ready<'_>,
+        native: &mut Connection<'d, E>,
+        code: Code,
+    ) {
+        Self::clear(io, &mut entry, ready, native);
         let phase = match entry.get_mut() {
             call::raw::State::Input { .. } => Phase::Head,
             call::raw::State::Unary { phase, .. } | call::raw::State::Stream { phase, .. } => {
@@ -238,6 +220,7 @@ where
                     Phase::Head => Phase::Head,
                     Phase::Body => Phase::Body,
                     Phase::Partial(()) => {
+                        let key = entry.key();
                         entry.discard();
                         native.reset(key, Reset::Internal);
                         return;
@@ -254,60 +237,172 @@ where
         entry.activate(schedule::Activation::control(None));
     }
 
-    pub(in crate::server) fn discard<'bank, G, E: event::Evidence>(
+    /// # Safety
+    /// Supply the original occupied row, IO, bitmap and native connection.
+    pub(in crate::server) unsafe fn discard<E: event::Evidence>(
         io: &mut state::raw::Io<'d>,
-        mut entry: schedule::Occupied<
-            '_,
-            Key,
-            call::raw::State<'d, Route, P, Code, T>,
-            conn::DataBlock,
-        >,
-        ready: set::Entry<&set::State<Call, usize, 3>, Call, usize, 3>,
-        native: &mut machine::Connection<
-            'd, ServerRole, <&'bank Bank as Spec<'d, G>>::Fields,
-            Shared<resident::State<'d>>, rules::RejectPush, E,
-        >,
-        capacity: usize,
-    ) where
-        &'bank Bank: app::Spec<'d, G>,
-    {
-        io.cancel(entry.key());
-        if native
-            .streams()
-            .headers()
-            .discard(entry.key())
-            .is_continue()
-        {
-            entry.wake_egress();
-        }
-        let mut released = false;
-        unsafe { io.clear_row(ready.index().raw(), entry.get_mut(), &mut released) };
-        if released {
-            io.work.released(capacity);
-        }
-        ready.clear(set::Id::at::<0>());
-        ready.clear(set::Id::at::<1>());
-        ready.clear(set::Id::at::<2>());
+        mut entry: Row<'_, 'd, Route, P, T>,
+        readyset: &Marked,
+        native: &mut Connection<'d, E>,
+    ) {
+        let ready = unsafe { Self::ready(readyset, entry.key()) };
+        Self::clear(io, &mut entry, ready, native);
         entry.discard();
     }
-}
 
-impl<'d, R, P: Iterator, T> Store<'d, R, P, T>
-where
-    for<'value> &'value P::Item: buffer::raw::Initializer,
-    T: Default + From<metadata::Decoded>,
-{
-    pub(in crate::server) fn produce(
+    /// # Safety
+    /// Supply the selected DATA row and the bitmap, IO and limits of its connection.
+    pub(in crate::server) unsafe fn data<E: event::Evidence>(
         io: &mut state::raw::Io<'d>,
-        mut entry: schedule::Occupied<
-            '_,
-            Key,
-            call::raw::State<'d, R, P, Code, T>,
-            conn::DataBlock,
-        >,
-        ready: set::Entry<&set::State<Call, usize, 3>, Call, usize, 3>,
+        mut entry: Row<'_, 'd, Route, P, T>,
+        readyset: &Marked,
+        native: &mut Connection<'d, E>,
         limits: &Limits,
+        data: event::raw::DataPayload<'d>,
+        boundary: Boundary,
     ) {
+        let ready = unsafe { Self::ready(readyset, entry.key()) };
+        if let call::raw::State::Input { input, .. } = entry.get_mut() {
+            let limits = limits.input();
+            match unsafe {
+                io.stage(
+                    ready.index().raw(),
+                    input,
+                    data,
+                    boundary,
+                    limits.stream_wire(),
+                    limits.wire(),
+                )
+            } {
+                Ok(true) => ready.set(set::Id::at::<0>()),
+                Ok(false) => {}
+                Err(code) => Self::fail(io, entry, ready, native, code),
+            }
+        } else {
+            drop(data);
+        }
+    }
+
+    /// # Safety
+    /// The row, bitmap, IO and carrier belong to this trailer's connection.
+    pub(in crate::server) unsafe fn trailers<E: event::Evidence>(
+        io: &mut state::raw::Io<'d>,
+        mut entry: Row<'_, 'd, Route, P, T>,
+        readyset: &Marked,
+        native: &mut Connection<'d, E>,
+        raw: section::Owner,
+        boundary: Boundary,
+    ) {
+        let ready = unsafe { Self::ready(readyset, entry.key()) };
+        match request::Head::trailers(raw) {
+            Err(error) => Self::fail(io, entry, ready, native, error.code()),
+            Ok(trailers) => {
+                if let call::raw::State::Input { input, .. } = entry.get_mut()
+                    && matches!(boundary, Boundary::End)
+                {
+                    input.trailers = T::from(trailers);
+                    input.boundary = Boundary::End;
+                    ready.set(set::Id::at::<0>());
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// The connection and bitmap are this store's original owners.
+    pub(in crate::server) unsafe fn expire<E: event::Evidence>(
+        &mut self,
+        readyset: &Marked,
+        native: &mut Connection<'d, E>,
+        now: clock::Moment<'d>,
+        events: &mut drain::Events<'_, 'd>,
+    ) -> ControlFlow<()> {
+        while let Some(book) = &mut self.io.call_deadlines {
+            if !matches!(book.peek(), Some((_, item)) if item.at <= now) {
+                break;
+            }
+            let Some(_permit) = events.permit() else {
+                return ControlFlow::Break(());
+            };
+            let Some(item) = book.pop_due(now.into()) else {
+                native.fail();
+                continue;
+            };
+            if let Some(entry) = self.rows.entry(item.key) {
+                let ready = unsafe { Self::ready(readyset, entry.key()) };
+                Self::fail(&mut self.io, entry, ready, native, Code::DeadlineExceeded);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// # Safety
+    /// Use this store's original bitmap, limits and event budget.
+    pub(in crate::server) unsafe fn semantic<G, E>(
+        &mut self,
+        readyset: &Marked,
+        native: &mut Connection<'d, E>,
+        limits: &Limits,
+        events: &mut drain::Events<'_, 'd>,
+    ) -> ControlFlow<()>
+    where
+        E: event::Evidence,
+        G: call::raw::Application<'d, Call = call::raw::State<'d, Route, P, Code, T>>,
+    {
+        let Some(_permit) = events.permit() else {
+            return ControlFlow::Break(());
+        };
+        let Some(selected) = set::Entry::take_front(readyset, set::Id::at::<0>()) else {
+            native.fail();
+            return ControlFlow::Break(());
+        };
+        let ready = selected.into_entry();
+        let index = ready.index().raw();
+        let Some(mut entry) = self.rows.entry_at_mut(index) else {
+            native.fail();
+            return ControlFlow::Break(());
+        };
+        let input = unsafe { entry.get_mut().input() };
+        match unsafe { self.io.step(index, input, limits.input().messages()) } {
+            Ok(input::Turn::Idle) => {}
+            Ok(input::Turn::Pending) => ready.set(set::Id::at::<0>()),
+            Ok(input::Turn::Complete) => {
+                region::Token::scope(|token| {
+                    let call = token.bind(slot::raw::Vacant::new(unsafe {
+                        &mut *ptr::from_mut(entry.get_mut()).cast::<MaybeUninit<_>>()
+                    }));
+                    let ready = token.bind(ready);
+                    let io = token.bind(&mut self.io);
+                    unsafe { G::respond_call(call, ready, io, limits) };
+                });
+                entry.activate(schedule::Activation::control(None));
+            }
+            Err(code) => Self::fail(&mut self.io, entry, ready, native, code),
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// # Safety
+    /// Use this store's original bitmap, limits and event budget.
+    pub(in crate::server) unsafe fn produce<E: event::Evidence>(
+        &mut self,
+        readyset: &Marked,
+        native: &mut Connection<'d, E>,
+        limits: &Limits,
+        events: &mut drain::Events<'_, 'd>,
+    ) -> ControlFlow<()> {
+        let Some(_permit) = events.permit() else {
+            return ControlFlow::Break(());
+        };
+        let Some(ready) = self.io.work.output(readyset) else {
+            native.fail();
+            return ControlFlow::Break(());
+        };
+        let Some(mut entry) = self.rows.entry_at_mut(ready.index().raw()) else {
+            native.fail();
+            return ControlFlow::Break(());
+        };
+        let io = &mut self.io;
         let call::raw::Stream {
             producer,
             item,
@@ -356,7 +451,7 @@ where
                 }
                 Err(code) => break 'terminal code,
             }
-            return;
+            return ControlFlow::Continue(());
         };
         let row = NonNull::from(entry.get_mut());
         unsafe {
@@ -366,28 +461,23 @@ where
         ready.clear(set::Id::at::<1>());
         ready.clear(set::Id::at::<2>());
         entry.activate(schedule::Activation::control(None));
+        ControlFlow::Continue(())
     }
 
-    pub(in crate::server) fn egress<'a, 'work, A, G, E, O, D, H>(
-        &mut self,
-        readyset: &set::State<Call, usize, 3>,
-        read: &mut Read<'a, 'work, 'd, A, E, O, H, D, G>,
-        released: bool,
-    ) where
+    /// # Safety
+    /// Use this store’s connection, bitmap and report owner after draining its flow wakes.
+    pub(in crate::server) unsafe fn egress<
         E: event::Evidence,
         O: Copy,
-        A: app::Spec<'d, G>,
-        D: app::Diagnostic<A::Failure, O>,
-        Read<'a, 'work, 'd, A, E, O, H, D, G>: Drain<'d, App = A, Router = G, Evidence = E>,
-    {
-        use depot::raw::Project as _;
-
-        while let Some(wake) = read.poll_wake() {
-            self.rows.wake(wake);
-        }
-        let owner = read.turn.owner();
-        let native = &mut *read.connection;
-        let report = &mut *read.report;
+        D: app::Diagnostic<Failure, O>,
+    >(
+        &mut self,
+        readyset: &Marked,
+        native: &mut Connection<'d, E>,
+        owner: O,
+        report: &mut D,
+        released: bool,
+    ) {
         if released {
             self.rows.wake_egress();
         }
@@ -399,8 +489,12 @@ where
             'round: while let Some((mut entry, advance)) = round.next() {
                 let class = advance.class();
                 let key = entry.key();
-                let ready =
-                    unsafe { readyset.project(index::Ordinal::new(links::Index::from(key).get())) };
+                let ready = unsafe {
+                    depot::raw::Project::project(
+                        readyset,
+                        index::Ordinal::new(links::Index::from(key).get()),
+                    )
+                };
                 let index = ready.index().raw();
                 'terminal: {
                     let (mut writer, error) = 'write: {

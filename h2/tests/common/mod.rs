@@ -22,3 +22,8 @@ mod repeater;
 pub use repeater::Repeater;
 
 pub mod tls;
+
+use dope::core::dope_sys::table::token::host;
+use dope::core::driver::retained::flight::Arena;
+
+type Reported = <Arena as host::raw::Drain>::Reported;

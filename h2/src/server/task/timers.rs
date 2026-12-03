@@ -12,7 +12,7 @@ use sark_http::field::metadata::section::rules;
 
 use crate::{
     conn::{
-        machine,
+        event, machine,
         machine::header::{self, Stage},
     },
     stream,
@@ -104,9 +104,16 @@ pub struct Controller<'d> {
 }
 
 impl<'d> Controller<'d> {
-    pub(in crate::server) fn observe_head<F>(
+    pub(in crate::server) fn observe_head<F, E: event::Evidence>(
         &mut self,
-        conn: &machine::Connection<'d, crate::ServerRole, F, Shared<resident::State<'d>>>,
+        conn: &machine::Connection<
+            'd,
+            crate::ServerRole,
+            F,
+            Shared<resident::State<'d>>,
+            rules::RejectPush,
+            E,
+        >,
         now: clock::Moment<'d>,
     ) -> Result<Change, deadline::Error<stream::Key>>
     where
@@ -248,3 +255,15 @@ fn instant<'d>(
 }
 
 const _: () = assert!(mem::size_of::<Disabled>() == 0);
+
+impl Transitions for Infallible {
+    const ENABLED: bool = false;
+
+    fn transition(&mut self, _: stream::Key, _: timeline::Transition) {
+        match *self {}
+    }
+
+    fn cancel(&mut self, _: stream::Key) {
+        match *self {}
+    }
+}

@@ -1,8 +1,8 @@
 use std::{mem, ptr};
 
+use dope::core::driver::Seed;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::ready;
-use dope::core::random;
 use dope::manifold::client::open;
 use dope::manifold::client::{close, conn};
 
@@ -48,7 +48,7 @@ impl<'d, ID: Identity> Phase<'d, ID> {
         lifetime: conn::Lifetime<'d, ID>,
         ready: ready::Target<'d>,
         protocol: plan::Plan,
-        seed: &random::Seed,
+        seed: &Seed,
     ) -> Result<(), close::Reason> {
         if matches!(self, Self::Active { .. } | Self::Retired { .. }) {
             return Err(close::Reason::Local(close::LocalOrigin::Superseded));

@@ -6,8 +6,8 @@ use std::convert::Infallible;
 
 use dope::core::Errno;
 use dope::manifold::client::conn::Transmit;
-use dope::manifold::network::connection::event::SendFailure;
-use dope::manifold::network::connection::slot::transmit::Invalid;
+use dope::manifold::network::conn::event::SendFailure;
+use dope::manifold::network::conn::slot::transmit::Invalid;
 use dope_fiber::reply::{self, Progress, layout, recv, usage};
 
 use o3::{

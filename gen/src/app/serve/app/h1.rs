@@ -71,6 +71,9 @@ pub(super) fn extras<'source, 'spec>(
     let ns_core = &paths.core;
     let ns_http = &paths.http;
     let ns_fiber = &paths.fiber;
+    let report_b = quote!(#ns_fiber::dope::core::dope_sys::io::reactor::event::Report<Event =
+        <#ns_fiber::dope::core::driver::retained::flight::Arena as #ns_fiber::dope::core::dope_sys::table::token::host::raw::Drain>::Reported
+    >);
     let ns_h1 = &paths.h1;
     let spec = source.spec;
     let infer = spec.is_inferred();
@@ -119,9 +122,9 @@ pub(super) fn extras<'source, 'spec>(
             #v_config.capacity().min(u32::MAX as usize) as u32,
         );
         #counts
-        let #v_tasks = #ns_fiber::dope::core::executor::task::storage::fixed::Slab::try_new_with_capacity(#v_tasks)
+        let #v_tasks = #ns_fiber::dope::core::executor::task::storage::fixed::Slab::try_with(#v_tasks)
             .map_err(#ns_h1::server::listener::bind::Error::Allocation)?;
-        let #v_tasks = #ns_fiber::dope::core::executor::task::storage::scope::Scope::new(#v_tasks, #v_brand);
+        let #v_tasks = #ns_fiber::dope::core::executor::task::storage::Scope::new(#v_tasks, #v_brand);
     });
     let duplex = plan.source.duplex.state();
     let input = duplex.input_type(paths);
@@ -179,7 +182,7 @@ pub(super) fn extras<'source, 'spec>(
         }
     });
     let out_mode = (!infer).then(|| quote!(
-        EgressMode = #ns_fiber::dope::manifold::network::connection::egress::exec::Guaranteed<#egress>,
+        EgressMode = #ns_fiber::dope::manifold::network::conn::egress::exec::Guaranteed<#egress>,
     ));
     let ctor_out = quote! {
         ::core::result::Result<
@@ -566,7 +569,7 @@ pub(super) fn extras<'source, 'spec>(
                     #g_date: #ns_fiber::Identity,
                     #profile: #ns_drive::settings::Profile + #ns_fiber::dope::manifold::timing::Policy,
                     #context: #ns_exec::Build,
-                    #g_report: #ns_fiber::dope::core::io::Report,
+                    #g_report: #report_b,
                 { #body }
             }
         }
@@ -608,11 +611,11 @@ pub(super) fn extras<'source, 'spec>(
                 where #g_wire: #ns_fiber::dope::manifold::network::wire::Spec + 'd,
                     #g_id: #ns_fiber::Identity + 'd, #g_date: #ns_fiber::Identity,
                     #profile: #ns_drive::settings::Profile + #ns_fiber::dope::manifold::timing::Policy,
-                    #g_prep: #ns_fiber::dope::manifold::network::connection::pool::change::Prepare<
+                    #g_prep: #ns_fiber::dope::manifold::network::conn::pool::change::Prepare<
                         #l_wire, 'd, #g_id, #g_wire>,
                     #g_d: #ns_h1::server::deadline::policies::Policy<'d, #g_id>,
                     #g_start: #ns_exec::Startup,
-                    #g_report: #ns_fiber::dope::core::io::Report,
+                    #g_report: #report_b,
                     #state_ty: #ns_h1::server::listener::failure::Policy<#g_wire>,
                 {
                     let (#v_inst, #n_until) = #v_plan.into_install::<#g_wire, _>(#v_wire);

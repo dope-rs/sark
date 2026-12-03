@@ -424,12 +424,19 @@ impl Spec {
     pub(super) fn new(paths: &Paths, input: inputs::Input, scope: StateScope) -> syn::Result<Self> {
         let ns_core = &paths.core;
         let inputs::Input {
+            grpc,
             vis,
             name,
             mut generics,
             state_ty,
             entries,
         } = input;
+        if grpc && matches!(scope, StateScope::Router) {
+            return Err(syn::Error::new_spanned(
+                &name,
+                "grpc requires a task application",
+            ));
+        }
         if state_ty.is_none() && !generics.params.is_empty() {
             return Err(syn::Error::new_spanned(
                 &generics,

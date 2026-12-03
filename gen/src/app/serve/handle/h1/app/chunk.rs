@@ -51,7 +51,7 @@ pub(super) fn bindings(
     let http = &paths.http;
     let h1 = &paths.h1;
     let fiber = &paths.fiber;
-    let [env, brand] = names.lives(["env", "brand"]);
+    let env = names.lifetime("env");
     let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
     let [fresh, origin, in_wire, in_head] =
         names.idents(["__H1_FRESH", "__H1_ORIGIN", "__H1_INPUT", "__H1_HEAD"]);
@@ -66,11 +66,6 @@ pub(super) fn bindings(
     ]);
     let app = context.plan.spec.state.ty();
     let tag = &plan.state.tag;
-    let flat = &direct.ty;
-    let target = flat::destination(context.plan.spec);
-    let heap = quote!(#http::o3::depot::arena::slab::Heap);
-    let admit = quote!(#fiber::dope::core::executor::task::storage::fixed::direct::Admit<
-        '_, #brand, 'd, #flat, #identity, #heap>);
     let [this, pool] = names.locals(["this", "tasks"]);
     let [f_timer, f_ids, f_tasks, f_quotas, f_makers] =
         ["timer", "ids", "tasks", "quotas", "task_producers"].map(tokens::local);
@@ -80,15 +75,13 @@ pub(super) fn bindings(
     let capture = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::Response);
     let native = quote!(#http::o3::mem::slot::Occupied<
         #out,
-        #fiber::dope::manifold::network::listener::conn::write::Output<
+        #fiber::dope::manifold::network::listener::conn::write::raw::Output<
             #owner, #l_wire, 'd, #identity, #wire,
             #core::manifold::Content<'d, Self::Frame>, #tag_ty, Self::Mode,
-            #fiber::dope::manifold::network::connection::egress::reserve::Capacity<{
+            #fiber::dope::manifold::network::conn::egress::reserve::Capacity<{
                 #fiber::dope::manifold::network::listener::conn::write::HEADER_CAPACITY
             }>,
-            <Self::Mode as #fiber::dope::manifold::network::connection::egress::exec::Mode>::Bound,
-            ::core::mem::MaybeUninit<#fiber::dope::net::link::egress::Charge>,
-            false,
+            <Self::Mode as #fiber::dope::manifold::network::conn::egress::exec::Mode>::Bound,
         >,
     >);
     let impls = plan.heads().map(|(index, item)| {
@@ -113,7 +106,7 @@ pub(super) fn bindings(
                     #http::h1::head::line::Parts>)
         };
         let origin_b = quote! {
-            #origin: #h1::session::raw::Origin<
+            #origin: #h1::session::raw::ReadHead<
                 #l_input, #l_cursor, #l_fresh, #fresh,
                 Self::Schema, Self::Storage, Self::Line,
                 Wire = #in_wire, Head = #in_head>,
@@ -136,20 +129,13 @@ pub(super) fn bindings(
                         Some(Task::new(item, task)),
                     _ => None,
                 };
-                let (count, dest) = match &item.mode {
-                    Mode::Stream { task } => {
-                        let task = Task::new(item, task);
-                        let slot = task.slot();
-                        if item.entry.method == Method::Head {
-                            (0, quote!(#target<(), #slot>))
-                        } else {
-                            (usize::from(task.quota().is_some()), quote!(#target<#admit, #slot>))
-                        }
-                    }
-                    _ => (0, quote!(())),
+                let count = match task {
+                    Some(task) if item.entry.method != Method::Head =>
+                        usize::from(task.quota().is_some()),
+                    _ => 0,
                 };
                 let (polled, reserve, quota, storage, gzip) =
-                    response_storage(context, item, task);
+                    response_storage(context, direct, item, task);
                 let mutable = (!storage.is_empty()).then(|| quote!(mut));
                 let repeat = !polled && item.entry.method == Method::Get;
                 date = quote!(Option<&#stamp [u8; 29]>);
@@ -164,7 +150,7 @@ pub(super) fn bindings(
                     #storage
                     unsafe { <Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>::run::<
                         #fresh, #empty, #polled, #repeat, #count, 0, false,
-                        _, _, #dest, _,
+                        _, _, _,
                     >(origin, end, fields, params, framing, layout, response, date,
                         exchange, start, state, turn, lifecycle, id, application,
                         #gzip, #reserve, #quota, <#route>::MAX_BODY,
@@ -174,7 +160,7 @@ pub(super) fn bindings(
             }
             Mode::Fiber { task, fiber: producer } => {
                 let task = Task::new(item, task);
-                let slot = task.slot();
+                let case = flat::case(&direct.name, &task.phase("Task"));
                 let count = usize::from(task.quota().is_some());
                 let (_, quota) = flat::quota(
                     task.quota(), quote!(#this.#f_quotas));
@@ -207,11 +193,11 @@ pub(super) fn bindings(
                     let mut #pool = #this.#f_tasks.as_mut().scope();
                     unsafe { <Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>::receive_task::<
                         #fresh, #empty, #build, #count,
-                        #buffer, _, _,
-                        #target<#admit, #slot>, _, _,
+                        { ::core::primitive::u32::MAX as ::core::primitive::usize },
+                        #buffer, _, _, _, _, _,
                     >(origin, end, fields, params, framing, layout, response,
                         request_id, exchange, start, state, turn, lifecycle, id, application,
-                        &mut #pool, #quota, &#this.#f_makers.#maker, &*#this.#f_timer,
+                        &mut #pool, #case, #quota, &#this.#f_makers.#maker, &*#this.#f_timer,
                         <#route>::MAX_BODY,
                         &const { #http::h1::chunk::Limit::with_body(<#route>::MAX_BODY) },
                         0 as #tag, #fixed, #chunked, #work, #finished, native) }
@@ -245,7 +231,7 @@ pub(super) fn bindings(
                     #proof
                     unsafe { <Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>::run::<
                         #fresh, false, true, false, 0, #family, true,
-                        (), (), (), _,
+                        (), (), _,
                     >(origin, end, fields, params, framing, layout, response, (),
                         exchange, start, state, turn, lifecycle, id, application,
                         (), (), [], <#route>::MAX_BODY,
@@ -362,6 +348,7 @@ pub(super) fn bindings(
 
 fn response_storage(
     context: &Context<'_, '_, '_>,
+    direct: &Flat,
     item: &RouteSpec<'_, Mode<'_>>,
     task: Option<Task<'_, '_>>,
 ) -> (bool, TokenStream, TokenStream, TokenStream, TokenStream) {
@@ -370,10 +357,11 @@ fn response_storage(
     let [f_gzip, f_tasks, f_quotas] = ["gzip", "tasks", "quotas"].map(tokens::local);
     match task {
         Some(task) if item.entry.method != Method::Head => {
+            let case = flat::case(&direct.name, &task.phase("Task"));
             let (_, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
             (
                 true,
-                quote!(&mut #pool),
+                quote!((&mut #pool, #case)),
                 quota,
                 quote!(let mut #pool = #this.#f_tasks.as_mut().scope();),
                 quote!(&mut ()),
@@ -522,14 +510,12 @@ fn buffered_inputs(
 ) -> TokenStream {
     let h1 = &paths.h1;
     let http = &paths.http;
-    let fiber = &paths.fiber;
     let names = &context.plan.spec.state_generics;
     let root = names.local("__request_state");
     let state = &plan.state.name;
     let route = &item.entry.route;
     let tag = &plan.state.tag;
     let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
-    let brand = names.lifetime("brand");
     let [
         input,
         turn,
@@ -560,36 +546,19 @@ fn buffered_inputs(
         (
             TokenStream::new(),
             TokenStream::new(),
-            quote!(#head::connect::<
-                #family, _, _, _,
+            quote!(#head::respond::<
+                true, 0, #family, true, _, _, _, _, _,
             >(#selected, #progress, #input, #root, #turn, #life, #id,
-                *#this.#f_state, 0 as #tag, #native)),
+                *#this.#f_state, (), #clock, (), [], 0 as #tag, #native)),
         )
     } else {
-        let target = flat::destination(context.plan.spec);
-        let flat = &direct.ty;
-        let dest = match &item.mode {
-            Mode::Stream { task } => {
-                let task = Task::new(item, task);
-                let slot = task.slot();
-                if item.entry.method == Method::Head {
-                    quote!(#target<(), #slot>)
-                } else {
-                    quote!(#target<
-                        #fiber::dope::core::executor::task::storage::fixed::direct::Admit<
-                            '_, #brand, 'd, #flat, #identity,
-                            #http::o3::depot::arena::slab::Heap>, #slot>)
-                }
-            }
-            _ => quote!(()),
-        };
-        let (polled, reserve, quota, storage, gzip) = response_storage(context, item, task);
+        let (polled, reserve, quota, storage, gzip) = response_storage(context, direct, item, task);
         let mutable = (!storage.is_empty()).then(|| quote!(mut));
         (
             storage,
             quote!(#mutable),
             quote!(#head::respond::<
-                #polled, _, _, _, _, _, _, #dest,
+                #polled, _, 0, false, _, _, _, _, _,
             >(#selected, #progress, #input, #root, #turn, #life, #id,
                 *#this.#f_state, #gzip, #clock, #reserve, #quota, 0 as #tag, #native)),
         )
@@ -688,8 +657,7 @@ fn task_finish(
     let [f_tasks, f_quotas, f_makers, f_state, f_timer] =
         ["tasks", "quotas", "task_producers", "state", "timer"].map(tokens::local);
     let (count, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
-    let dest = flat::destination(context.plan.spec);
-    let slot = task.slot();
+    let case = flat::case(&flat::name(context.plan.spec, false), &task.phase("Task"));
     let maker = syn::Index::from(fiber.slot);
     let state_ty = &plan.state.ty;
     quote! {
@@ -703,9 +671,9 @@ fn task_finish(
                 }
                 <Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>::finish_task::<
                     #buffered, #count, { ::core::primitive::u32::MAX as ::core::primitive::usize },
-                    _, _, #dest<_, #slot>
+                    _, _, _, _,
                 >(
-                    #input, #root, #turn, #life, &mut #tasks, #quota,
+                    #input, #root, #turn, #life, &mut #tasks, #case, #quota,
                     &#this.#f_makers.#maker, *#this.#f_state, &*#this.#f_timer,
                     0 as #tag, #native,
                 )
@@ -757,8 +725,7 @@ fn task_input(
     let [f_tasks, f_quotas, f_makers, f_state, f_timer] =
         ["tasks", "quotas", "task_producers", "state", "timer"].map(tokens::local);
     let (count, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
-    let dest = flat::destination(context.plan.spec);
-    let slot = task.slot();
+    let case = flat::case(&flat::name(context.plan.spec, false), &task.phase("Task"));
     let maker = syn::Index::from(fiber.slot);
     let method = if discard {
         format_ident!("discard")
@@ -817,10 +784,9 @@ fn task_input(
                 drop(#selected.into_uninit());
                 <Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>::#method::<
                     #build_a #count, { ::core::primitive::u32::MAX as ::core::primitive::usize },
-                    #extent, #frame, _, _, _,
-                    #dest<_, #slot>
+                    #extent, #frame, _, _, _, _, _,
                 >(
-                    #progress, #input, #root, #turn, #life, &mut #pool, #quota,
+                    #progress, #input, #root, #turn, #life, &mut #pool, #case, #quota,
                     &#this.#f_makers.#maker, *#this.#f_state, &*#this.#f_timer,
                     0 as #tag, #work #finished #native,
                 )

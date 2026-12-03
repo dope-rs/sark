@@ -1,14 +1,19 @@
 use std::{convert::Infallible, time::Duration};
+use {dope::core::dope_sys::io::reactor::event::Report, o3::base::num::Epoch};
 
 use dope::{
-    core::driver::{
-        self, route,
-        route::{KeyTag, indices::SlotIndex},
-    },
     core::{
         client::{Bound, Context, Provider},
-        executor::{self, drive, session::Session},
-        io::Report,
+        driver::{
+            self,
+            life::Core,
+            route::{self, KeyTag, indices::SlotIndex},
+        },
+        executor::{
+            self,
+            drive::{self, clock},
+            session::Session,
+        },
         topology::lending,
     },
     manifold::{app::creation, timing::interval},
@@ -54,7 +59,7 @@ impl<'d> Tick<'d> {
         let target = driver
             .driver_ref()
             .targets::<ID>()
-            .bind(SlotIndex::ZERO, route::Epoch::INITIAL);
+            .bind(SlotIndex::ZERO, Epoch::INITIAL);
         Ok(Self {
             interval: interval::Interval::<ID>::every_second(driver)?,
             target,
@@ -64,7 +69,7 @@ impl<'d> Tick<'d> {
     pub fn serve<Q: executor::Startup>(
         self,
         app: impl executor::raw::App<'d>,
-        core: &mut driver::life::Core<'_, 'd, Q, impl Report>,
+        core: &mut Core<'_, 'd, Q, impl Report<Event = crate::common::Reported>>,
     ) -> (
         lending::Result<Infallible, Result<(), drive::Error>, Q::Error>,
         bool,
@@ -73,15 +78,16 @@ impl<'d> Tick<'d> {
         Session::lend(core, self, |core, head| {
             let guard = head.root_client();
             let matched = *guard.0 == target;
-            let completed = match Session::admit(core, head, None) {
-                Ok(session) => {
-                    session.with_quiesce::<_, Infallible, _>(app, Duration::from_secs(2), |app| {
-                        app.run(()).map(|_| ())
-                    })
-                }
+            let done = match Session::admit(core, head, None) {
+                Ok(session) => session
+                    .with_app::<clock::Bound<clock::Span>, _, Infallible, _, drive::Error>(
+                        app,
+                        Duration::from_secs(2),
+                        |app| app.run(()).map(|_| ()),
+                    ),
                 Err(failed) => failed,
             };
-            (completed, matched)
+            (done, matched)
         })
     }
 }

@@ -1,7 +1,8 @@
+use dope::core::driver::route::KeyTag;
 use dope_test::alloc::Tracker;
 use o3::alloc;
 use sark_http::uri::target::{Origin, Target};
-use sark_ws::client::{Config, Error, channel, headers};
+use sark_ws::client::{Config, Error, channel::Factory, headers};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -21,7 +22,7 @@ fn factory_uses_no_heap() {
     let config = config.expect("valid user agent");
 
     let allocs = Tracker::usage(|| {
-        channel::Port::factory(config, 1, 1).expect("valid client factory");
+        Factory::<KeyTag<0>>::new(config, 1, 1).expect("valid client factory");
     })
     .1;
 

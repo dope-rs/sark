@@ -110,12 +110,9 @@ fn close_seals_generation() {
                             messages: &messages,
                         },
                         |app| {
-                            assert!(
-                                fibers::TEST
-                                    .try_wait(app, &opened, 1)
-                                    .expect("open driver")
-                                    == fibers::Wait::Reached
-                            );
+                            fibers::TEST
+                                .try_wait(app, &opened, 1)
+                                .expect("open driver");
                             let handle = app.root_client();
                             if !direct {
                                 let mut close = pin!(Task::new(
@@ -140,12 +137,9 @@ fn close_seals_generation() {
                                 }))
                                 .expect("close driver");
                             }
-                            assert!(
-                                fibers::TEST
-                                    .try_wait(app, &closed, 1)
-                                    .expect("close driver")
-                                    == fibers::Wait::Reached
-                            );
+                            fibers::TEST
+                                .try_wait(app, &closed, 1)
+                                .expect("close driver");
                             if !direct {
                                 fibers::TEST
                                     .try_run(app, handle.wait_active())
@@ -156,12 +150,9 @@ fn close_seals_generation() {
                                 app.drive(handle.send_text("next"))
                                     .expect("next generation driver")
                                     .expect("WebSocket operation");
-                                assert!(
-                                    fibers::TEST
-                                        .try_wait(app, &closed, 2)
-                                        .expect("next close driver")
-                                        == fibers::Wait::Reached
-                                );
+                                fibers::TEST
+                                    .try_wait(app, &closed, 2)
+                                    .expect("next close driver");
                             }
                         },
                         &mut (),

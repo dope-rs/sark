@@ -38,6 +38,12 @@ impl Key {
     }
 }
 
+impl From<Key> for [u8; 0] {
+    fn from(_: Key) -> Self {
+        []
+    }
+}
+
 impl From<Key> for links::Index {
     fn from(key: Key) -> Self {
         key.slot.into()

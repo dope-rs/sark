@@ -11,8 +11,8 @@ use common::retry::aggressive;
 use dope::core::Errno;
 use dope::manifold::client::attempt;
 use dope::manifold::client::close::LocalOrigin;
-use dope::manifold::network::connection::event;
-use dope::manifold::network::connection::pool::change::opening::Exhaustion;
+use dope::manifold::network::conn::event;
+use dope::manifold::network::conn::pool::change::opening::Exhaustion;
 use dope::core::executor::task::time::budget;
 use dope_test::alloc::Tracker;
 use sark_client::{

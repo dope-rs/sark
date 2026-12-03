@@ -1,27 +1,99 @@
-use common::client::Shutdown;
-use common::client::runtime::peer;
+use dope::core::{
+    dope_sys::{io::reactor::event::Report, table::token::host},
+    driver::{retained::flight::Arena, route::KeyTag},
+    executor::{self, session, task::time::budget},
+    platform::thread,
+};
+use dope::runtime::process::STACK;
 use dope_test::harness::peer::{AcceptScript, TcpAcceptor};
 pub mod common;
 
-use std::{convert::Infallible, net::TcpListener, time::Duration};
+use std::{
+    convert::Infallible,
+    net::{SocketAddr, TcpListener},
+    time::Duration,
+};
 
 use common::client::{
+    Shutdown,
     config::FLAVORS,
-    retry::{self, AGGRESSIVE, Post},
-    runtime::{cases::Flavor, origins, pools},
+    retry::{AGGRESSIVE, Post},
+    runtime::{
+        cases::{Flavor, request::Request},
+        origins, peer, pools,
+    },
 };
 use dope::manifold::client::attempt;
-use dope::manifold::network::connection::event;
+use dope::manifold::network::conn::event;
 use sark::client::protocol::retry::Policy;
-use sark_client::{Error, RequestError, Safety, conn, connect, protocol};
+use sark_client::{Error, Failure, RequestError, Safety, Stream, conn, connect, protocol, timeout};
 use sark_client::{
-    config::Config,
+    config::{Config, report},
     process::{self, Process as _},
 };
-use sark_http::method::Method;
+use sark_http::{
+    h1::{field::syntax, head},
+    method::Method,
+};
+
+fn effect<'a>(flavor: Flavor, address: SocketAddr, config: Config) -> Request<'a> {
+    Request::new(
+        flavor,
+        address,
+        config,
+        Method::POST,
+        "/effect",
+        &[],
+        b"effect",
+    )
+}
+
+fn assert_timeout<T, E, M>(result: Result<T, Failure<E, M>>) {
+    assert!(
+        matches!(result, Err(failure)
+        if failure.safety() == Safety::PossiblyCommitted
+            && matches!(failure.cause(), Error::Timeout(error)
+                if error.phase() == timeout::Phase::Head
+                    && error.elapsed() == budget::Elapsed::Budget)),
+        "POST must time out after commitment"
+    );
+}
+
+fn assert_invalid_head<'d, B: ?Sized, E>(
+    app: &mut session::App<
+        '_,
+        '_,
+        'd,
+        impl executor::raw::App<'d>,
+        impl Report<Event = <Arena as host::raw::Drain>::Reported>,
+        impl executor::Startup,
+    >,
+    mut response: Stream<'_, 'd, B, KeyTag<0>, E>,
+) where
+    report::Never: report::Policy<E>,
+{
+    let result = loop {
+        match app.drive(&mut response) {
+            Ok(Some(Ok(_))) => {}
+            result => break result,
+        }
+    };
+    assert!(
+        matches!(
+            &result, Ok(Some(Err(failure)))
+            if failure.safety() == Safety::PossiblyCommitted
+                && matches!(failure.cause(),
+                    Error::Protocol(protocol::Error::Head(head::ParseError::Field(
+                        syntax::Error::Name { offset: 20, actual: b' ' }
+                    ))))
+        ),
+        "invalid field must fail before completion; driver error: {:?}",
+        result.as_ref().err()
+    );
+}
 
 #[test]
-fn observed_reconnect_keeps_commitment() {
+fn retains_commitment() {
     AcceptScript::with(
         |acceptor| -> Result<(), peer::Error> {
             let accepted = acceptor.accept()?;
@@ -37,9 +109,8 @@ fn observed_reconnect_keeps_commitment() {
             let mut server = Some(server);
             origins::Plan::new(config, 1, 1, 1)
                 .expect("reconnect plan")
-                .enter(
-                    (),
-                    |mut app| {
+                .enter((),
+|app| Ok::<_, Infallible>({
                         let handle = app.handle;
                         let mut observed = 0;
                         let failure = app
@@ -60,7 +131,6 @@ fn observed_reconnect_keeps_commitment() {
                                                 conn::Kind::RemoteEof
                                             ))
                                         ));
-                                        // Join before backoff so every later dial sees a closed listener.
                                         server.finish().expect("peer thread").expect("first GET");
                                     } else {
                                         assert!(matches!(failure.cause(), Error::Connect(
@@ -73,7 +143,8 @@ fn observed_reconnect_keeps_commitment() {
                                 |_, _, _| Ok::<_, process::Error<Infallible>>(()),
                             ))
                             .expect("drive reconnect")
-                            .expect_err("closed listener");
+                            .err()
+                            .expect("closed listener");
                         assert_eq!(observed, 2);
                         assert_eq!(failure.attempt(), 3);
                         assert_eq!(failure.safety(), Safety::PossiblyCommitted);
@@ -82,11 +153,9 @@ fn observed_reconnect_keeps_commitment() {
                                 event::ConnectError::Connect(errno)
                             ))
                         ) if errno.is_refused()));
-                    },
-                    &mut Shutdown,
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("client shutdown");
+                    }),
+&mut Shutdown,
+).unwrap_or_else(|cause| panic!("{}: {:?}", "client shutdown", cause.cause()));
         },
     )
     .expect("spawn committed peer");
@@ -99,25 +168,23 @@ fn post_is_not_replayed() {
             let mut acceptor =
                 TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
             let address = acceptor.local_addr().expect("peer address");
-            let (served, ()) = dope::core::platform::thread::raw::scope(
+            let (served, ()) = thread::raw::scope(
                 move || {
                     let config = Config::new(address.to_string())
                         .retry(policy)
                         .timeout(Duration::from_secs(3));
-                    retry::effect(flavor, address, config)
-                        .try_run(
-                            |result| {
-                                let failure =
-                                    result.err().expect("a response-free close must fail");
-                                assert!(failure.safety() == Safety::PossiblyCommitted);
-                                assert!(matches!(failure.cause(),
+                    effect(flavor, address, config)
+                        .try_run(|result| {
+                            let failure = result.err().expect("a response-free close must fail");
+                            assert!(failure.safety() == Safety::PossiblyCommitted);
+                            assert!(matches!(failure.cause(),
                             Error::Transport(error) if error.kind() == conn::Kind::RemoteEof));
-                            },
-                            |cause| panic!("{cause:?}"),
-                        )
-                        .expect("HTTP request execution");
+                        })
+                        .unwrap_or_else(|cause| {
+                            panic!("{}: {:?}", "HTTP request execution", cause.cause())
+                        });
                 },
-                dope::runtime::process::STACK,
+                STACK,
                 |join| {
                     let result = (|| Post::Disconnect.serve(&mut acceptor))();
                     (result, join.finish())
@@ -135,19 +202,18 @@ fn scoped_timeouts_commit() {
     for flavor in FLAVORS {
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = dope::core::platform::thread::raw::scope(
+        let (served, ()) = thread::raw::scope(
             move || {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)
                     .timeout(Duration::from_millis(50));
-                retry::effect(flavor, address, config)
-                    .try_run(
-                        |result| retry::assert_timeout(result),
-                        |cause| panic!("{cause:?}"),
-                    )
-                    .expect("timed POST execution");
+                effect(flavor, address, config)
+                    .try_run(|result| assert_timeout(result))
+                    .unwrap_or_else(|cause| {
+                        panic!("{}: {:?}", "timed POST execution", cause.cause())
+                    });
             },
-            dope::runtime::process::STACK,
+            STACK,
             |join| {
                 let result = (|| Post::Timeout.serve(&mut acceptor))();
                 (result, join.finish())
@@ -164,7 +230,7 @@ fn stream_failure_commits() {
     for flavor in FLAVORS {
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = dope::core::platform::thread::raw::scope(
+        let (served, ()) = thread::raw::scope(
             move || {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)
@@ -175,37 +241,55 @@ fn stream_failure_commits() {
                         .enter(
                             (),
                             |mut app| {
-                                app.wait().expect("fixed stream failure readiness");
-                                let response = app
-                                    .app
-                                    .drive(app.handle.stream(Method::POST, "/effect", b"effect"))
-                                    .expect("fixed stream failure driver")
-                                    .expect("fixed response stream");
-                                retry::assert_invalid_head(app.app, response);
+                                Ok::<_, Infallible>({
+                                    app.wait().expect("fixed stream failure readiness");
+                                    let response = app
+                                        .app
+                                        .drive(app.handle.stream(
+                                            Method::POST,
+                                            "/effect",
+                                            b"effect",
+                                        ))
+                                        .expect("fixed stream failure driver")
+                                        .expect("fixed response stream");
+                                    assert_invalid_head(app.app, response);
+                                })
                             },
                             &mut Shutdown,
-                            |cause| panic!("{cause:?}"),
                         )
-                        .expect("fixed stream failure shutdown"),
+                        .unwrap_or_else(|cause| {
+                            panic!("{}: {:?}", "fixed stream failure shutdown", cause.cause())
+                        }),
                     Flavor::OnDemand => origins::Plan::new(config, 1, 1, 1)
                         .expect("on-demand stream failure topology")
                         .enter(
                             (),
-                            |mut app| {
-                                let response = app
-                                    .app
-                                    .drive(app.handle.stream(Method::POST, "/effect", b"effect"))
-                                    .expect("on-demand stream failure driver")
-                                    .expect("on-demand response stream");
-                                retry::assert_invalid_head(app.app, response);
+                            |app| {
+                                Ok::<_, Infallible>({
+                                    let response = app
+                                        .app
+                                        .drive(app.handle.stream(
+                                            Method::POST,
+                                            "/effect",
+                                            b"effect",
+                                        ))
+                                        .expect("on-demand stream failure driver")
+                                        .expect("on-demand response stream");
+                                    assert_invalid_head(app.app, response);
+                                })
                             },
                             &mut Shutdown,
-                            |cause| panic!("{cause:?}"),
                         )
-                        .expect("on-demand stream failure shutdown"),
+                        .unwrap_or_else(|cause| {
+                            panic!(
+                                "{}: {:?}",
+                                "on-demand stream failure shutdown",
+                                cause.cause()
+                            )
+                        }),
                 }
             },
-            dope::runtime::process::STACK,
+            STACK,
             |join| {
                 let result = (|| {
                     Post::Reply(b"HTTP/1.1 200 OK\r\nBad Name: value\r\nContent-Length: 0\r\n\r\n")
@@ -232,26 +316,25 @@ fn redirect_failure_commits() {
         );
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = dope::core::platform::thread::raw::scope(
+        let (served, ()) = thread::raw::scope(
             move || {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)
                     .timeout(Duration::from_millis(200));
-                retry::effect(flavor, address, config)
-                    .try_run(
-                        |result| {
-                            let failure = result.err().expect("redirect follow must fail");
-                            assert!(failure.safety() == Safety::PossiblyCommitted);
-                            assert!(matches!(
-                                failure.cause(),
-                                Error::Request(RequestError::CrossOrigin)
-                            ));
-                        },
-                        |cause| panic!("{cause:?}"),
-                    )
-                    .expect("HTTP request execution");
+                effect(flavor, address, config)
+                    .try_run(|result| {
+                        let failure = result.err().expect("redirect follow must fail");
+                        assert!(failure.safety() == Safety::PossiblyCommitted);
+                        assert!(matches!(
+                            failure.cause(),
+                            Error::Request(RequestError::CrossOrigin)
+                        ));
+                    })
+                    .unwrap_or_else(|cause| {
+                        panic!("{}: {:?}", "HTTP request execution", cause.cause())
+                    });
             },
-            dope::runtime::process::STACK,
+            STACK,
             |join| {
                 let result = (|| Post::Reply(response.as_bytes()).serve(&mut acceptor))();
                 (result, join.finish())
@@ -268,27 +351,26 @@ fn scoped_capacity_commits() {
     for flavor in FLAVORS {
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = dope::core::platform::thread::raw::scope(
+        let (served, ()) = thread::raw::scope(
             move || {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)
                     .wire_limit(4)
                     .timeout(Duration::from_secs(3));
-                retry::effect(flavor, address, config)
-                    .try_run(
-                        |result| {
-                            let failure = result.err().expect("scoped request must fail");
-                            assert!(failure.safety() == Safety::PossiblyCommitted);
-                            assert!(matches!(
-                                failure.cause(),
-                                Error::Protocol(protocol::Error::BodyLimit)
-                            ));
-                        },
-                        |cause| panic!("{cause:?}"),
-                    )
-                    .expect("scoped request execution");
+                effect(flavor, address, config)
+                    .try_run(|result| {
+                        let failure = result.err().expect("scoped request must fail");
+                        assert!(failure.safety() == Safety::PossiblyCommitted);
+                        assert!(matches!(
+                            failure.cause(),
+                            Error::Protocol(protocol::Error::BodyLimit)
+                        ));
+                    })
+                    .unwrap_or_else(|cause| {
+                        panic!("{}: {:?}", "scoped request execution", cause.cause())
+                    });
             },
-            dope::runtime::process::STACK,
+            STACK,
             |join| {
                 let result = (|| {
                     Post::Reply(

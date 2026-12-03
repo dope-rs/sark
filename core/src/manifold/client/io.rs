@@ -1,4 +1,4 @@
-use dope_manifold::network::connection::egress::pair;
+use dope_manifold::network::conn::egress::pair;
 use o3::{
     base::num::bounded,
     buffer::{bytes, pool, write::consume},

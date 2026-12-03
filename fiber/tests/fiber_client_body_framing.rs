@@ -19,15 +19,12 @@ fn decodes_body() {
             Config::try_new("127.0.0.1").expect("HTTP host allocation"),
             "/chunked",
         )
-        .try_run(
-            |result| {
-                let response = result.expect("chunked response");
-                assert_eq!(response.status().as_u16(), 200);
-                assert!(response.chunks().flatten().eq(b"hello, world"));
-            },
-            |cause| panic!("{cause:?}"),
-        )
-        .expect("chunked request execution");
+        .try_run(|result| {
+            let response = result.expect("chunked response");
+            assert_eq!(response.status().as_u16(), 200);
+            assert!(response.chunks().flatten().eq(b"hello, world"));
+        })
+        .unwrap_or_else(|cause| panic!("{}: {:?}", "chunked request execution", cause.cause()));
     });
 }
 
@@ -50,20 +47,17 @@ fn preserves_segments() {
                     flavor.try_config(addr).expect("HTTP host allocation"),
                     "/scoped-chunked",
                 )
-                .try_run(
-                    |result| {
-                        let response = result.expect("scoped response");
-                        assert_eq!(response.status().as_u16(), 200);
-                        assert_eq!(response.count().into_raw(), 2);
-                        assert!(response.contiguous().is_none());
-                        for (segment, expected) in response.chunks().zip([b'a', b'b']) {
-                            assert_eq!(segment.len(), SEGMENT);
-                            assert!(segment.iter().all(|byte| *byte == expected));
-                        }
-                    },
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("client scenario");
+                .try_run(|result| {
+                    let response = result.expect("scoped response");
+                    assert_eq!(response.status().as_u16(), 200);
+                    assert_eq!(response.count().into_raw(), 2);
+                    assert!(response.contiguous().is_none());
+                    for (segment, expected) in response.chunks().zip([b'a', b'b']) {
+                        assert_eq!(segment.len(), SEGMENT);
+                        assert!(segment.iter().all(|byte| *byte == expected));
+                    }
+                })
+                .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
             }
             server
                 .stop()
@@ -92,19 +86,18 @@ fn decodes_large_body() {
                 Config::try_new("127.0.0.1").expect("HTTP host allocation"),
                 "/big-chunked",
             )
-            .try_run(
-                |result| {
-                    let response = result.expect("large chunked response");
-                    assert_eq!(response.status().as_u16(), 200);
-                    assert_eq!(response.len(), CHUNK * CHUNKS, "full chunked body");
-                    assert!(
-                        response.chunks().flatten().all(|byte| *byte == b'x'),
-                        "body intact"
-                    );
-                },
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("large chunked request execution");
+            .try_run(|result| {
+                let response = result.expect("large chunked response");
+                assert_eq!(response.status().as_u16(), 200);
+                assert_eq!(response.len(), CHUNK * CHUNKS, "full chunked body");
+                assert!(
+                    response.chunks().flatten().all(|byte| *byte == b'x'),
+                    "body intact"
+                );
+            })
+            .unwrap_or_else(|cause| {
+                panic!("{}: {:?}", "large chunked request execution", cause.cause())
+            });
             server
                 .stop()
                 .expect("peer thread")
@@ -130,15 +123,14 @@ fn frames_large_chunk() {
                 .expect("HTTP host allocation")
                 .wire_limit(BODY);
             Request::get(Flavor::Fixed, addr, config, "/single-large-chunk")
-                .try_run(
-                    |result| {
-                        let response = result.expect("single chunk response");
-                        assert_eq!(response.len(), BODY);
-                        assert!(response.chunks().flatten().all(|byte| *byte == b'z'));
-                    },
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("single chunk request execution");
+                .try_run(|result| {
+                    let response = result.expect("single chunk response");
+                    assert_eq!(response.len(), BODY);
+                    assert!(response.chunks().flatten().all(|byte| *byte == b'z'));
+                })
+                .unwrap_or_else(|cause| {
+                    panic!("{}: {:?}", "single chunk request execution", cause.cause())
+                });
             server
                 .stop()
                 .expect("peer thread")
@@ -158,25 +150,25 @@ fn decodes_trailers() {
                 flavor.try_config(addr).expect("HTTP host allocation"),
                 "/chunked-trailers",
             )
-            .try_run(
-                |result| {
-                    let response = result.expect("chunked response");
-                    assert_eq!(response.status().as_u16(), 200);
-                    assert!(response.chunks().flatten().eq(b"abcdef"));
-                    assert_eq!(
-                        response
-                            .trailers()
-                            .expect("chunked response trailers")
-                            .get("x-checksum"),
-                        Some(b"42".as_slice())
-                    );
-                },
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("trailer request execution");
+            .try_run(|result| {
+                let response = result.expect("chunked response");
+                assert_eq!(response.status().as_u16(), 200);
+                assert!(response.chunks().flatten().eq(b"abcdef"));
+                assert_eq!(
+                    response
+                        .trailers()
+                        .expect("chunked response trailers")
+                        .get("x-checksum"),
+                    Some(b"42".as_slice())
+                );
+            })
+            .unwrap_or_else(|cause| panic!("{}: {:?}", "trailer request execution", cause.cause()));
         }
 
-        let observed = events::read(addr, "/chunked-trailers", |cause| panic!("{cause:?}"));
+        let observed = events::Capture::try_read(addr, "/chunked-trailers", |result| {
+            result.expect("HTTP response")
+        })
+        .unwrap_or_else(|cause| panic!("{:?}", cause.cause()));
         assert_eq!(observed.status, 200);
         assert_eq!(observed.body, b"abcdef");
         assert_eq!(observed.trailers, 1);
@@ -193,22 +185,21 @@ fn buffered_body_until_eof() {
             Config::try_new("127.0.0.1").expect("HTTP host allocation"),
             "/eof",
         )
-        .try_run(
-            |result| {
-                let response = result.expect("EOF response");
-                assert_eq!(response.status().as_u16(), 200);
-                assert!(response.chunks().flatten().eq(b"body until EOF"));
-            },
-            |cause| panic!("{cause:?}"),
-        )
-        .expect("EOF request execution");
+        .try_run(|result| {
+            let response = result.expect("EOF response");
+            assert_eq!(response.status().as_u16(), 200);
+            assert!(response.chunks().flatten().eq(b"body until EOF"));
+        })
+        .unwrap_or_else(|cause| panic!("{}: {:?}", "EOF request execution", cause.cause()));
     });
 }
 
 #[test]
 fn streaming_body_until_eof() {
     peer::with_wire(&["/stream"], framing::STREAM_EOF, |addr| {
-        let observed = events::read(addr, "/stream", |cause| panic!("{cause:?}"));
+        let observed =
+            events::Capture::try_read(addr, "/stream", |result| result.expect("HTTP response"))
+                .unwrap_or_else(|cause| panic!("{:?}", cause.cause()));
         assert_eq!(observed.status, 200);
         assert_eq!(observed.body, b"streamed body");
         assert_eq!(observed.trailers, 0);
@@ -217,7 +208,7 @@ fn streaming_body_until_eof() {
 }
 
 #[test]
-fn framing_failures_are_exact() {
+fn exact_framing_failures() {
     use sark_client::{Error, protocol};
     use sark_http::h1::{chunk, codec::decode::chunks, head::Boundary};
 
@@ -239,39 +230,38 @@ fn framing_failures_are_exact() {
                 config
             };
             Request::get(Flavor::Fixed, addr, config, "/")
-                .try_run(
-                    |result| {
-                        let failure = result.err().expect("invalid response");
-                        assert!(
-                            matches!(
-                                (index, failure.cause()),
-                                (0, Error::Protocol(protocol::Error::IncompleteBody))
-                                    | (1, Error::Protocol(protocol::Error::IncompleteChunked))
-                                    | (2, Error::Protocol(protocol::Error::IncompleteHead))
-                                    | (3, Error::Protocol(protocol::Error::Head(_)))
-                                    | (
-                                        4,
-                                        Error::Protocol(protocol::Error::Chunk(
-                                            chunks::Error::Framing(chunk::Error::Limit {
-                                                axis: chunk::Axis::Body,
-                                                actual: 1,
-                                                maximum: 0,
-                                            })
-                                        ))
-                                    )
-                                    | (
-                                        5,
-                                        Error::Protocol(protocol::Error::HeadLimit(
-                                            Boundary::TooLarge { limit: 32, .. }
-                                        ))
-                                    )
-                            ),
-                            "{failure:?}"
-                        );
-                    },
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("invalid response execution");
+                .try_run(|result| {
+                    let failure = result.err().expect("invalid response");
+                    assert!(
+                        matches!(
+                            (index, failure.cause()),
+                            (0, Error::Protocol(protocol::Error::IncompleteBody))
+                                | (1, Error::Protocol(protocol::Error::IncompleteChunked))
+                                | (2, Error::Protocol(protocol::Error::IncompleteHead))
+                                | (3, Error::Protocol(protocol::Error::Head(_)))
+                                | (
+                                    4,
+                                    Error::Protocol(protocol::Error::Chunk(
+                                        chunks::Error::Framing(chunk::Error::Limit {
+                                            axis: chunk::Axis::Body,
+                                            actual: 1,
+                                            maximum: 0,
+                                        })
+                                    ))
+                                )
+                                | (
+                                    5,
+                                    Error::Protocol(protocol::Error::HeadLimit(
+                                        Boundary::TooLarge { limit: 32, .. }
+                                    ))
+                                )
+                        ),
+                        "{failure:?}"
+                    );
+                })
+                .unwrap_or_else(|cause| {
+                    panic!("{}: {:?}", "invalid response execution", cause.cause())
+                });
         });
     }
     peer::with_wire(
@@ -279,15 +269,14 @@ fn framing_failures_are_exact() {
         b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
         |addr| {
             Request::get(Flavor::Fixed, addr, Config::new(addr.to_string()), "/")
-                .try_run(
-                    |result| {
-                        let response = result.expect("empty response");
-                        assert_eq!(response.status().as_u16(), 205);
-                        assert_eq!(response.len(), 0);
-                    },
-                    |cause| panic!("{cause:?}"),
-                )
-                .expect("empty request execution");
+                .try_run(|result| {
+                    let response = result.expect("empty response");
+                    assert_eq!(response.status().as_u16(), 205);
+                    assert_eq!(response.len(), 0);
+                })
+                .unwrap_or_else(|cause| {
+                    panic!("{}: {:?}", "empty request execution", cause.cause())
+                });
         },
     );
 }
@@ -301,14 +290,11 @@ fn sized_body_keeps_tail() {
     body[end - 4..].copy_from_slice(b"tail");
     peer::with_body("", &body, |addr| {
         Request::get(Flavor::Fixed, addr, Config::new(addr.to_string()), "/")
-            .try_run(
-                |result| {
-                    let response = result.expect("sized response");
-                    assert_eq!(response.chunks().last(), Some(b"l".as_slice()));
-                    assert_eq!(response.suffix::<4>(), Some(*b"tail"));
-                },
-                |cause| panic!("{cause:?}"),
-            )
-            .expect("sized response execution");
+            .try_run(|result| {
+                let response = result.expect("sized response");
+                assert_eq!(response.chunks().last(), Some(b"l".as_slice()));
+                assert_eq!(response.suffix::<4>(), Some(*b"tail"));
+            })
+            .unwrap_or_else(|cause| panic!("{}: {:?}", "sized response execution", cause.cause()));
     });
 }

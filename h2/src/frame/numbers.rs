@@ -251,7 +251,7 @@ impl ErrorCode {
         }
     }
 
-    pub(crate) fn from_reason(reason: Reset) -> Self {
+    pub fn from_reason(reason: Reset) -> Self {
         match reason {
             Reset::Cancelled => Self::Cancel,
             Reset::Refused => Self::RefusedStream,

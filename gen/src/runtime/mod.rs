@@ -10,7 +10,7 @@ pub(crate) enum Requirement {
     Portable,
     Json,
     Http,
-    Fiber,
+    Fiber(bool),
 }
 
 pub(crate) enum H1 {

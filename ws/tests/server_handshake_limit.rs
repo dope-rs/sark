@@ -56,25 +56,20 @@ fn absolute_open_deadline() {
                         failures.set(failures.get() + 1);
                     },
                 };
-                let app = eof::Observed {
-                    inner: App::new(sink, "/".into(), 16 * 1024 * 1024, 16 * 1024 * 1024),
-                    timing: Some(handler::Timing::Timeout(Duration::from_millis(250))),
-                    ended: None,
-                    received: None,
-                };
-                let opening = handler::Application::<KeyTag<0>>::timing(&app.inner);
+                let app = App::new(sink, "/".into(), 16 * 1024 * 1024, 16 * 1024 * 1024);
+                let opening = <App<Echo<'_>> as handler::Application<'_, '_, KeyTag<0>>>::TIMING;
                 assert!(
                     opening > handler::Timing::Timeout(Duration::ZERO)
                         && opening < handler::Timing::Timeout(Throughput::IDLE_WINDOW.get()),
                     "opening timeout must precede established idle timeout"
                 );
-                let config = eof::config(
+                let mut plan = Plan::try_direct(
                     bound.local_addr(),
                     4,
                     option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
                 )
-                .expect("listener configuration");
-                let plan = Plan::try_from(config).expect("listener layout");
+                .expect("listener plan");
+                plan.timing = handler::Timing::Timeout(Duration::from_millis(250));
                 plan.run(
                     app,
                     bound,
@@ -201,17 +196,15 @@ fn bounds_open_retention() {
             };
             let app = eof::Observed {
                 inner: App::new(sink, "/".into(), 16 * 1024 * 1024, 16 * 1024 * 1024),
-                timing: None,
                 ended: Some(&ended),
                 received: Some(&observed),
             };
-            let config = eof::config(
+            let plan = Plan::try_direct(
                 bind,
                 2,
                 option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
             )
-            .expect("listener configuration");
-            let plan = Plan::try_from(config).expect("listener layout");
+            .expect("listener plan");
             plan.run(
                 app,
                 bound,
@@ -246,23 +239,17 @@ fn bounds_open_retention() {
                     }
                     peer::try_write(app, &socket, &request[..length - split])
                         .expect("incomplete opening prefix");
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(app, &seen.handle(), 1)
-                            .expect("prefix consumed before delimiter suffix"),
-                        fibers::Wait::Reached
-                    );
+                    fibers::TEST
+                        .try_wait(app, &seen.handle(), 1)
+                        .expect("prefix consumed before delimiter suffix");
                     peer::try_write(app, &socket, &request[length - split..])
                         .expect("delimiter suffix and coalesced frame");
                     let end = socket.shutdown(Shutdown::Write);
                     if accepted {
                         end.expect("opening EOF");
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(app, &settled.handle(), 1)
-                                .expect("input settled while output remains blocked"),
-                            fibers::Wait::Reached
-                        );
+                        fibers::TEST
+                            .try_wait(app, &settled.handle(), 1)
+                            .expect("input settled while output remains blocked");
                     } else {
                         assert_eq!(
                             peer::try_poll(app, &mut || {

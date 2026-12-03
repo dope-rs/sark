@@ -22,9 +22,6 @@ name = "pg"
 [[example]]
 name = "redis"
 
-[[example]]
-name = "smoke"
-
 [dependencies]
 sark-core.workspace = true
 sark-gen.workspace = true

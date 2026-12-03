@@ -22,7 +22,7 @@ fn retains_tail_and_output() {
         size_of::<sark_ws::server::ConnState>(),
         size_of::<sark_ws::server::ConnState<()>>()
             + size_of::<
-                Option<dope::manifold::network::connection::egress::NonEmpty<storage::Shared>>,
+                Option<dope::manifold::network::conn::egress::NonEmpty<storage::Shared>>,
             >()
     );
     for eof in [false, true] {

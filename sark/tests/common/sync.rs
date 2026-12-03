@@ -7,15 +7,15 @@ pub struct Fixed<'d> {
 }
 
 #[sark::handler]
-pub fn static_only() -> Fixed<'d> {
+fn static_only() -> Fixed<'d> {
     Fixed {
         status: Code::OK,
         body: fixed::Body::new(b"static-only"),
     }
 }
 
-sark::define_router! {
-    pub StaticRouter => {
+sark::define_task_route! {
+    pub StaticRouter: sark::EmptyState => {
         GET "/static" => static_only,
     }
 }

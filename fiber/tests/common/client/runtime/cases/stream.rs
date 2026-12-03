@@ -1,17 +1,16 @@
+use dope::core::dope_sys::io::reactor::event::Report;
 use std::{convert::Infallible, net::SocketAddr, num::NonZero, time::Duration};
 
-use dope::core::executor::task::time::sleep;
-use dope::{core::executor::drive, core::io::Report, manifold::client::attempt::queue::mailbox};
+use dope::core::{driver::schedule::clock, executor::task::time::sleep};
+use dope::{core::executor::drive, manifold::client::attempt::queue::mailbox};
 use dope_test::alloc::Tracker;
 use sark_client::config::Config;
 use sark_client::{Failure, protocol::response};
 use sark_http::method::Method;
 
 use crate::common::client::runtime::{
-    cases::{
-        Flavor,
-        request::{Error, Step},
-    },
+    self, Error, WaitError,
+    cases::{Flavor, request::Step},
     origins, pools,
 };
 
@@ -20,8 +19,22 @@ pub enum Exchange<'d> {
     Response(Failure<Infallible, mailbox::Error<'d>>),
     Drive(drive::Error),
     Timer(sleep::Error),
+    Clock(clock::Range),
+    Wait(WaitError),
     Head(Option<response::Event<'d>>),
     Allocation { allocs: usize, frees: usize },
+}
+
+impl<'d> From<Failure> for Exchange<'d> {
+    fn from(error: Failure) -> Self {
+        Self::Response(error.widen())
+    }
+}
+
+impl<'d> From<Failure<Infallible, mailbox::Error<'d>>> for Exchange<'d> {
+    fn from(error: Failure<Infallible, mailbox::Error<'d>>) -> Self {
+        Self::Response(error)
+    }
 }
 
 pub enum Scenario<'a> {
@@ -66,9 +79,8 @@ impl<'a> Stream<'a> {
     pub fn try_run<R, C>(
         self,
         check: C,
-        report: &mut impl Report,
-        terminal: fn(&dyn std::fmt::Debug) -> !,
-    ) -> Result<R, Error>
+        report: &mut impl Report<Event = crate::common::Reported>,
+    ) -> Result<R, Error<R, Step>>
     where
         C: for<'d> FnOnce(Result<u16, Exchange<'d>>) -> R,
     {
@@ -79,8 +91,8 @@ impl<'a> Stream<'a> {
             capacity,
             scenario,
         } = self;
-        let output = match flavor {
-            Flavor::Fixed => pools::Plan::new(addr, config, capacity.get(), 2).map_err(Error::FixedPlan)?
+        match flavor {
+            Flavor::Fixed => pools::Plan::new(addr, config, capacity.get(), 2).map_err(|error| Error::build(runtime::Failure::Plan(error)))?
                 .enter((), move |mut app| -> Result<_, Step> {
                     let client = app.handle;
                     app.wait().map_err(Step::Wait)?;
@@ -113,9 +125,8 @@ impl<'a> Stream<'a> {
                     })();
                     Ok::<R, Step>(check(outcome))
                 }, report,
-                    terminal,
-                ).map_err(Error::Fixed)?.map_err(Error::Step)?,
-            Flavor::OnDemand => origins::Plan::new(config, capacity.get(), 2, 1).map_err(Error::DynamicPlan)?
+                ),
+            Flavor::OnDemand => origins::Plan::new(config, capacity.get(), 2, 1).map_err(|error| Error::build(runtime::Failure::DynamicPort(error)))?
                 .enter((), move |app| -> Result<_, Step> {
                     let client = app.handle;
                     let outcome = (|| match scenario {
@@ -147,9 +158,7 @@ impl<'a> Stream<'a> {
                     })();
                     Ok::<R, Step>(check(outcome))
                 }, report,
-                    terminal,
-                ).map_err(Error::Dynamic)?.map_err(Error::Step)?,
-        };
-        Ok(output)
+                ),
+        }
     }
 }

@@ -586,7 +586,7 @@ where
         consumed: usize,
     ) -> Result<(storage::Shared, Option<segments::raw::Data<'d>>), Failure> {
         use o3::buffer::{raw::Segment, resident, segments};
-        let hold = input.try_retain_prefix(consumed).map_err(Failure::Input)?;
+        let hold = input.try_prefix(consumed).map_err(Failure::Input)?;
         let (head, tail) = Segment::try_split(hold, start)
             .map_err(|(error, _)| Failure::Bind(request::BindError::Retain(error)))?;
         let body = match tail {

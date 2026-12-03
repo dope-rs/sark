@@ -1,11 +1,16 @@
 use std::num::NonZero;
 
 use dope::core::driver::settings;
+use dope::manifold::app::receive::limits::Budget;
 use sark_core::body::{self, credit::Limits};
+use sark_http::field::metadata::block;
 #[doc(hidden)]
 pub use target::Target;
 
-use crate::{conn::{config, outputs::limits}, frame};
+use crate::{
+    conn::{config, outputs::limits},
+    frame,
+};
 
 pub mod app;
 pub mod payload;
@@ -14,7 +19,7 @@ pub mod response;
 #[doc(hidden)]
 pub mod runtime;
 pub mod service;
-pub(crate) mod state;
+pub mod state;
 mod target;
 pub mod task;
 
@@ -131,6 +136,35 @@ impl Plan {
             },
         )?;
         Ok(machine)
+    }
+
+    pub fn admit(self, bytes: usize) -> Result<Plan<Budget>, config::Error> {
+        let protocol = self.build()?;
+        let per = crate::INGRESS_RETENTION
+            .try_limit(bytes)
+            .map_err(config::Error::IngressBudgetOverflow)?;
+        Ok(Plan {
+            config: self.config,
+            receive: Budget::new(per, self.resident_len()),
+            protocol,
+        })
+    }
+}
+
+impl Plan<Budget> {
+    pub fn try_connect<const CONNECT: bool>(
+        mut self,
+    ) -> Result<Plan<Budget, Config, config::Validated<crate::ServerRole>>, config::Error> {
+        self.protocol.local_settings.enable_connect_protocol = if CONNECT {
+            block::Connect::Enabled
+        } else {
+            block::Connect::Disabled
+        };
+        Ok(Plan {
+            config: self.config,
+            receive: self.receive,
+            protocol: config::Validated::new(self.protocol)?,
+        })
     }
 }
 

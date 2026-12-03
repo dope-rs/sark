@@ -4,7 +4,7 @@ pub mod common;
 use std::{cell::Cell, fmt, net::SocketAddr, time::Duration};
 
 use common::h2::{
-    apps::{DUPLEX_LAYOUT, H2TaskApp, Layout as _},
+    apps::H2TaskApp,
     events::{Count, Log},
     facts::{Ingress, ROUTE, State},
     peer::Peer,
@@ -20,7 +20,6 @@ use dope::runtime::random::HashState;
 use dope_test::{fibers, reclaim::Reports};
 use o3::base::cell::region::Token;
 use sark_core::manifold::stream::Boundary;
-use sark_h2::server::task::timers;
 
 #[test]
 fn ingress_yields() {
@@ -51,24 +50,22 @@ fn ingress_yields() {
             {
                 let watch = listener::Watch::new();
                 let hash = HashState::new(&session.driver(), listener::Domain::for_listener(ROUTE));
-                let prepared = plan
+                let (pending, prepared) = plan
                     .tasks(8)
                     .observe(Log(&facts, |cause: &dyn fmt::Debug| {
                         eprintln!("lifecycle diagnostic: {cause:?}");
                     }))
                     .prepare_in(wire, hash, &mut session.driver())
                     .expect("H2 storage");
-                let prepared = prepared
-                    .try_config(timers::Disabled, ())
-                    .expect("H2 protocol and retention");
-                let router = H2TaskApp::try_h2::<wire::Identity, KeyTag<ROUTE>>(
+
+                let router = H2TaskApp::try_h2(
                     brand,
                     &server.state,
                     sark_fiber::Config::new(8),
+                    pending,
                     prepared.binding(session.driver().driver_ref()),
                 )
                 .expect("H2 application");
-                server.state.layout.set(Some(router.layout()));
                 let listener = prepared
                     .build(router, &watch, &mut session.driver())
                     .expect("H2 listener");
@@ -101,33 +98,27 @@ fn ingress_yields() {
                     Peer::new(&mut probe_io, &mut probe)
                         .try_flush()
                         .expect("H2 peer flush");
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(
-                                app,
-                                &Count {
-                                    facts: &facts,
-                                    event: "response-committed"
-                                },
-                                (BURST + 1) as u32,
-                            )
-                            .expect("H2 ingress progress"),
-                        fibers::Wait::Reached
-                    );
+                    fibers::TEST
+                        .try_wait(
+                            app,
+                            &Count {
+                                facts: &facts,
+                                event: "response-committed",
+                            },
+                            (BURST + 1) as u32,
+                        )
+                        .expect("H2 ingress progress");
                     drop((flood_io, probe_io));
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(
-                                app,
-                                &Count {
-                                    facts: &facts,
-                                    event: "session-closed"
-                                },
-                                2,
-                            )
-                            .expect("H2 retirement"),
-                        fibers::Wait::Reached
-                    );
+                    fibers::TEST
+                        .try_wait(
+                            app,
+                            &Count {
+                                facts: &facts,
+                                event: "session-closed",
+                            },
+                            2,
+                        )
+                        .expect("H2 retirement");
                     let ingress = server.state.ingress.as_ref().expect("ingress fixture");
                     assert!(ingress.probe_seen_at.get() < BURST);
                     assert_eq!(ingress.flood_started.get(), BURST);
@@ -139,7 +130,7 @@ fn ingress_yields() {
     .as_ref()
     .map_err(|error| error.cause())
     .expect("H2 topology");
-    assert_eq!(server.state.observed(), (false, None, Some(DUPLEX_LAYOUT)));
+    assert_eq!(server.state.observed(), (false, None));
     assert!(
         reports.events().expect("H2 reclaim ownership").is_empty(),
         "retirement: {reports:?}"

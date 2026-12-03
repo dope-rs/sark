@@ -3,8 +3,8 @@ use std::{convert::Infallible, mem, num::NonZero, ops};
 use dope::core::Errno;
 use dope::manifold::app::receive;
 use dope::manifold::client::{close, conn, deadline};
-use dope::manifold::network::connection::egress::reserve::exact;
-use dope::manifold::network::connection::event;
+use dope::manifold::network::conn::egress::reserve::exact;
+use dope::manifold::network::conn::event;
 use o3::{
     depot::{arena::pool, queue::indexed::lanes::entry},
     mem::{raw::Owner, rc},

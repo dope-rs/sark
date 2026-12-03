@@ -37,3 +37,8 @@ pub use sark_gen::{
     define_cleartext_route, define_route, define_router, define_task_route, duplex, fiber, handler,
     header_name, request, response, serve, static_response,
 };
+
+use dope::core::dope_sys::table::token::host;
+use dope::core::driver::retained::flight::Arena;
+
+type Reported = <Arena as host::raw::Drain>::Reported;

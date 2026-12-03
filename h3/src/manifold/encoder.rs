@@ -451,7 +451,7 @@ where
         status: Code,
     ) -> Result<slot::Occupied<'out, Pending<'d, O::Retention>>, conn::Error> {
         self.content(status)?;
-        let (reply, ()) = self.empty::<dispatch::Never, _>(status, ())?;
+        let (reply, _) = self.empty::<dispatch::Never, _>(status, ())?;
         Ok(reply)
     }
 
@@ -521,10 +521,9 @@ where
             mode: PhantomData::<(O, C)>,
         };
         let result = {
-            let view =
-                <<R::Request as Schema>::Head as request::Projection<R::Request>>::borrow::<
-                    Bytes,
-                >(&head);
+            let view = <<R::Request as Schema>::Head as request::Projection<R::Request>>::borrow::<
+                Bytes,
+            >(&head);
             let request =
                 match <R::Request as Project<'d, B, Infallible>>::try_view::<&[u8]>(&view, body) {
                     Ok(request) => request,
@@ -580,7 +579,7 @@ where
             return ControlFlow::Continue(raw);
         };
         drop(raw);
-        ControlFlow::Break(result.map(|(reply, ())| reply).map_err(Err))
+        ControlFlow::Break(result.map(|(reply, _)| reply).map_err(Err))
     }
 }
 

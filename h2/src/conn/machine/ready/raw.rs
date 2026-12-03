@@ -82,13 +82,13 @@ where
     }
 }
 
-impl<'d, F, C, E> Incoming<'_, 'd, ServerRole, F, C, rules::RejectPush, E>
+impl<'a, 'd, F, C, E> Incoming<'a, 'd, ServerRole, F, C, rules::RejectPush, E>
 where
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     E: event::Evidence,
 {
-    pub(crate) fn rejection(&self) -> Option<&event::Rejected> {
+    pub fn rejection(&self) -> Option<&event::Rejected> {
         let queue = &self.conn.ingress.events.queue;
         match unsafe { queue.as_slices().0.get_unchecked(0) } {
             event::Event::StreamReset {
@@ -98,7 +98,7 @@ where
         }
     }
 
-    pub(crate) fn data_stream(
+    pub fn data_stream(
         &mut self,
     ) -> Option<(stream::Key, NonNull<event::raw::DataPayload<'d>>, Boundary)> {
         let mut front =
@@ -114,16 +114,14 @@ where
     }
 
     /// # Safety
-    /// These DATA fields came from this unchanged loan and all field borrows have ended.
-    pub(crate) unsafe fn take_data(
+    /// The key and boundary came from this loan. Its DATA was moved out exactly once.
+    pub unsafe fn finish_data(
         self,
         key: stream::Key,
-        data: NonNull<event::raw::DataPayload<'d>>,
         boundary: Boundary,
-    ) -> event::raw::DataPayload<'d> {
+    ) -> &'a mut machine::Connection<'d, ServerRole, F, C, rules::RejectPush, E> {
         let conn = self.conn;
         let front = unsafe { depot::raw::RingEdit::front_raw(&mut conn.ingress.events.queue) };
-        let data = unsafe { data.as_ptr().read() };
         drop(front.into_uninit());
         if conn.state.lifecycle.is_queued() && matches!(boundary, Boundary::End) {
             conn.state
@@ -131,7 +129,7 @@ where
                 .store
                 .release(key, registry::raw::Notice::End);
         }
-        data
+        conn
     }
 }
 

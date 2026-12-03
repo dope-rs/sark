@@ -143,12 +143,9 @@ fn outbound_retains_layout() {
                                 .expect("send driver")
                                 .expect("WebSocket operation");
                         }
-                        assert!(
-                            fibers::TEST
-                                .try_wait(app, &closed, 1)
-                                .expect("close driver")
-                                == fibers::Wait::Reached
-                        );
+                        fibers::TEST
+                            .try_wait(app, &closed, 1)
+                            .expect("close driver");
                     },
                     &mut (),
                     |native| native.expect("native WebSocket runtime")
@@ -254,16 +251,8 @@ fn controls_wait_capacity() {
                                 },
                             },
                             |app| {
-                                assert!(
-                                    fibers::TEST.try_wait(app, &ping, 1).expect("signal driver")
-                                        == fibers::Wait::Reached,
-                                    "WebSocket ping reply deadline"
-                                );
-                                assert!(
-                                    fibers::TEST.try_wait(app, &close, 1).expect("signal driver")
-                                        == fibers::Wait::Reached,
-                                    "WebSocket close reply deadline"
-                                );
+                                fibers::TEST.try_wait(app, &ping, 1).expect("WebSocket ping reply deadline");
+                                fibers::TEST.try_wait(app, &close, 1).expect("WebSocket close reply deadline");
                                 assert_eq!(ping.hits(), 1);
                                 assert_eq!(close.hits(), 1);
                             },
@@ -345,10 +334,7 @@ fn borrowed_handler_retires() {
                             },
                         },
                         |app| {
-                            assert!(
-                                fibers::TEST.try_wait(app, &closed, 1).expect("borrowed close driver")
-                                    == fibers::Wait::Reached
-                            );
+                            fibers::TEST.try_wait(app, &closed, 1).expect("borrowed close driver");
                         },
                 &mut retired,
                 |native| native.expect("native WebSocket runtime")

@@ -6,8 +6,7 @@ use dope_test::alloc::Tracker;
 use o3::buffer::write::consume::Consume as _;
 use sark_core::request::Wire;
 use sark_h1::{
-    Input,
-    session,
+    Cursor, session,
     wire::{self, recv::Buffer},
 };
 use sark_http::{
@@ -47,9 +46,9 @@ fn retention_follows_window() {
         };
         let (retained, count) = {
             let mut cursor = if buffered {
-                Input::Buffered(&mut owner)
+                Cursor::Buffered(&mut owner)
             } else {
-                Input::Borrowed((&mut owner, &input[offset..end]))
+                Cursor::Borrowed((&mut owner, &input[offset..end]))
             };
             let origin = line::Request::parse_with(&mut cursor, u8::MAX)
                 .expect("valid request line")
@@ -60,7 +59,7 @@ fn retention_follows_window() {
                 None,
             );
             Tracker::count(|| unsafe {
-                session::raw::Origin::<true, Request, Wire, line::Parts>::retained(
+                session::raw::ReadHead::<true, Request, Wire, line::Parts>::retained(
                     &origin,
                     NonZero::new(HEAD.len() as u32).expect("nonempty head"),
                     layout,
@@ -104,10 +103,10 @@ fn retains_fragmented_head() {
         None,
     );
     let mut input = Buffer::default();
-    let mut cursor = Input::Buffered(&mut input);
+    let mut cursor = Cursor::Buffered(&mut input);
     let origin = (source, &mut cursor);
     let (retained, count) = Tracker::count(|| unsafe {
-        session::raw::Origin::<false, Request, Wire, line::Parts>::retained(
+        session::raw::ReadHead::<false, Request, Wire, line::Parts>::retained(
             &origin,
             NonZero::new(HEAD.len() as u32).expect("nonempty head"),
             layout,

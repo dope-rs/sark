@@ -1,14 +1,15 @@
+use dope::core::dope_sys::io::reactor::event;
 use std::convert::Infallible;
 
 use dope::core::BranchError;
 use dope::core::client::provider;
 use dope::core::driver::{life, route::Identity, settings, settings::errors, storage};
 use dope::core::executor::{self, Requested};
-use dope::core::io;
+
 use dope::core::topology::lending;
 use dope::manifold;
 use dope::manifold::app::receive;
-use dope::manifold::network::connection::pool::change;
+use dope::manifold::network::conn::pool::change;
 use dope::manifold::network::listener;
 use dope::manifold::network::wire::{self, domain};
 use dope::manifold::timing;
@@ -50,7 +51,7 @@ pub trait Serve<S>: Sized {
         Wire: change::Prepare<'w, 'd, ID, W>,
         D: policies::Policy<'d, ID>,
         Q: executor::Startup,
-        Report: io::Report,
+        Report: event::Report<Event = crate::Reported>,
         S: failure::Policy<W>;
 
     fn serve<ID, Date, P, C, Report>(
@@ -81,7 +82,7 @@ pub trait Serve<S>: Sized {
         Date: Identity,
         P: settings::Profile + timing::Policy,
         C: executor::Build,
-        Report: io::Report,
+        Report: event::Report<Event = crate::Reported>,
     {
         let (plan, clock, layout) = Self::plan(plan)
             .prepare()
@@ -139,7 +140,7 @@ pub trait Serve<S>: Sized {
         Date: Identity,
         P: settings::Profile + timing::Policy,
         C: executor::Build,
-        Report: io::Report,
+        Report: event::Report<Event = crate::Reported>,
         S: failure::Policy<W>,
     {
         let plan = Self::plan(plan);

@@ -70,7 +70,6 @@ pub(super) fn build(
     };
     let never = quote!(::core::convert::Infallible);
     let work = &tasks.task_work_body;
-    let probe = &tasks.try_wake_body;
     let fibers = ctx.exec.queued().next().is_some();
     let failure = if fibers {
         quote!(#ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::Error<#g_target>)
@@ -179,19 +178,8 @@ pub(super) fn build(
             }
 
     };
-    let wake = quote! {
-            fn wake(
-                self: ::core::pin::Pin<&mut Self>,
-                #sarg: #ns_fiber::dope::core::driver::schedule::ready::task::owner::Scope<
-                    Self::Target,
-                >,
-            ) -> #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake {
-                #probe
-            }
-
-    };
     let native = native(
-        paths, ctx, disp, parser, tasks, body, &controls, &wake, h2_queue, h3_queue,
+        paths, ctx, disp, parser, tasks, body, &controls, h2_queue, h3_queue,
     )?;
     Ok(quote! {
         #bdef
@@ -233,7 +221,6 @@ fn native(
     tasks: &tasks::Tasks,
     body: &Body,
     controls: &proc_macro2::TokenStream,
-    wake: &proc_macro2::TokenStream,
     h2_queue: &flat::Flat,
     h3_queue: &flat::Flat,
 ) -> syn::Result<proc_macro2::TokenStream> {
@@ -319,16 +306,16 @@ fn native(
                 &wire,
                 &h2_queue.ty,
             );
-            let request = quote!(#name<#core_id #call_a, #core::life::mode::Disabled, ()>);
+            let ctor = quote!(#name<#core_id #call_a, #core::life::mode::Disabled, ()>);
+            let request = quote!(#core_id #call_a);
             let queue_t = if context.exec.queued().next().is_some() {
                 h2_queue.ty.clone()
             } else {
                 quote!(::core::convert::Infallible)
             };
             let actual_b = quote!(#bounds #task_b #prod_b #invoke_b);
-            let places = flat::placements(paths, context, h2_queue, &params, &request, &actual_b);
             let selected = if context.exec.queued().next().is_some() {
-                let methods = tasks::h2(paths, context, h2_queue, &request);
+                let methods = tasks::h2(paths, context, h2_queue, incoming);
                 quote! {
                     unsafe impl #params #h2::server::task::raw::Queued<'d, #id, #request>
                         for #queue_t
@@ -342,8 +329,34 @@ fn native(
             let task = names.local("__task");
             let [call, observe] = names.locals(["__call", "__observe"]);
             let this = names.local("this");
-            let [f_core, f_tasks, f_quotas] = ["core", "tasks", "quotas"].map(local);
+            let [f_tasks, f_quotas] = ["tasks", "quotas"].map(local);
             let active = context.exec.queued().next().is_some();
+            let carrier = names.local("__connection");
+            let [capacity, stream, owner, cause] =
+                names.locals(["__capacity", "__stream", "__owner", "__cause"]);
+            let removed = names.lifetime("__removed");
+            let (idx_type, reg_type, new_idx, new_reg, count, take, close) =
+                if active {
+                    (
+                        quote!(#core::o3::depot::map::direct::Table<#h2::stream::Key, #full<#brand, 'd, #id>>),
+                        quote!(#h2::server::task::registry::Table),
+                        quote!(#core::o3::depot::map::direct::Table::try_new(#capacity)),
+                        quote!(#h2::server::task::registry::Table::new(#capacity)),
+                        quote!(#index.len()),
+                        quote!(#registry.take_stream(#index, #stream)),
+                        quote!(#registry.close(self.as_mut(), #index, #requests, #owner, #observe);),
+                    )
+                } else {
+                    (
+                        quote!(()),
+                        quote!(()),
+                        quote!(::core::result::Result::Ok(())),
+                        quote!(()),
+                        quote!(0),
+                        quote!(::core::option::Option::None),
+                        proc_macro2::TokenStream::new(),
+                    )
+                };
             let quotas = if context.exec.queued().any(|task| task.capacity().is_some()) {
                 quote!(#this.#f_quotas)
             } else {
@@ -352,50 +365,138 @@ fn native(
             let (drive, cancel) = if active {
                 (
                     quote! {
-                        let #this = self.project().#f_core.project();
-                        #native.drive::<#queue_t>(
-                            #this.#f_tasks, #quotas, #requests, #registry, #index, #limits,
-                            #work, #driver,
+                        let #this = self.project();
+                        #native.drive::<Self, #fields, #queue_t>(
+                            #this.#f_tasks, #quotas, #requests, #registry, #index,
+                            #driver, #carrier, #limits,
                         )
                     },
                     quote! {
-                        let #this = self.project().#f_core.project();
+                        let #this = self.project();
                         unsafe {
                             #task.cancel(#this.#f_tasks, #quotas, #call, #observe)
                         }
                     },
                 )
             } else {
-                let never = names.local("__never");
                 (
                     quote!((#core::manifold::server::drain::Progress::default(), false)),
-                    quote! { match #task.task() {
-                        #full::__Never(#never, _) => match *#never {},
-                    } },
+                    quote! { match *#task.task() {} },
                 )
             };
-            let life_op = h2::task(
-                paths,
-                context,
-                parser,
-                h2,
-                &params,
-                &request,
-                &actual_b,
-                &h2_queue.ty,
-            )?;
-            Ok(quote! {
-                #places
-                impl #params #h2::server::task::RequestTypes<'d> for #request
-                where #actual_b {
-                    type Incoming = #incoming;
+            let plan = &parser.names.head_plan;
+            let egress = decode::egress(
+                paths, context.plan.spec, &context.plan.entries,
+                &syn::Lifetime::new("'d", proc_macro2::Span::call_site()),
+            );
+            let target = quote!(#h2::server::Target<'d, #id>);
+            let scope = names.local("__scope");
+            let error = names.local("__error");
+            let task_t = if active {
+                quote!(#full<#brand, 'd, #id>)
+            } else {
+                quote!(::core::convert::Infallible)
+            };
+            let (own, ret) = if active {
+                (
+                    quote!(#fiber::dope::core::executor::task::storage::fixed::schedule::queue::OwnerCause),
+                    quote!(#fiber::dope::core::executor::task::storage::fixed::schedule::queue::RetireCause),
+                )
+            } else {
+                (quote!(::core::convert::Infallible), quote!(::core::convert::Infallible))
+            };
+            let [register, retire] = [quote!(register), quote!(try_retire)].map(|method| {
+                if active {
+                    quote!(self.project_ref().#f_tasks.as_pin_ref().owners().#method(#owner).map_err(|#error| #error.cause()))
+                } else {
+                    quote!(::core::result::Result::Ok(()))
                 }
-                impl #params #h2::server::task::Worker<'d, #id> for #request
+            });
+            let (has, awake) = if active {
+                (
+                    quote!(match self.project_ref().#f_tasks.as_pin_ref().owners().readiness(#scope) {
+                        #fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Idle => false,
+                        #fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Ready
+                        | #fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Pending => true,
+                    }),
+                    quote!(self.project().#f_tasks.as_mut().scope().as_mut().try_wake(#scope)),
+                )
+            } else {
+                (
+                    quote!(false),
+                    quote!(#fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Idle),
+                )
+            };
+            let oarg = if active { quote!(#owner) } else { quote!(_) };
+            let sarg = if active { quote!(#scope) } else { quote!(_) };
+            let effects = quote! {
+                fn register(self: ::core::pin::Pin<&Self>, #oarg: #fiber::dope::core::driver::schedule::ready::task::owner::Owner<#target>) -> Result<(), Self::OwnerCause> { #register }
+                fn try_retire(self: ::core::pin::Pin<&Self>, #oarg: #fiber::dope::core::driver::schedule::ready::task::owner::Owner<#target>) -> Result<(), Self::RetireCause> { #retire }
+                fn has_work(self: ::core::pin::Pin<&Self>, #sarg: #fiber::dope::core::driver::schedule::ready::task::owner::Scope<#target>) -> bool { #has }
+                fn wake(self: ::core::pin::Pin<&mut Self>, #sarg: #fiber::dope::core::driver::schedule::ready::task::owner::Scope<#target>) -> #fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake { #awake }
+            };
+            let (life_op, rows) = h2::task(paths, context, parser, h2, &h2_queue.ty, &ctor)?;
+            let app = h2::application(paths, context, h2);
+            Ok(quote! {
+                #app
+                impl #params #h2::server::task::raw::Worker<'d, #id> for #request
                 where #actual_b {
-                    type Task = #full<#brand, 'd, #id>;
+                    type Task = #task_t;
+                    type Plan = #plan;
+                    type Egress = #egress;
+                    type OwnerCause = #own;
+                    type RetireCause = #ret;
                     type Work = #graph;
-                    #controls
-                    #wake
+
+                    fn index(
+                        #capacity: #core::o3::depot::capacity::Count,
+                    ) -> ::core::result::Result<Self::Index, #core::o3::alloc::Error> {
+                        #new_idx
+                    }
+
+                    fn registry(
+                        #capacity: ::core::num::NonZero<u32>,
+                    ) -> Self::Registry {
+                        #new_reg
+                    }
+
+                    fn task_count(#index: &Self::Index) -> usize {
+                        #count
+                    }
+
+                    fn take_task<#removed>(
+                        #registry: &#removed mut Self::Registry,
+                        #index: &mut Self::Index,
+                        #stream: #h2::stream::Key,
+                    ) -> ::core::option::Option<#h2::server::task::raw::Removed<#removed, Self::Task>> {
+                        #take
+                    }
+
+                    fn close_tasks<#mode>(
+                        #mutable self: ::core::pin::Pin<&mut Self>,
+                        #registry: &mut Self::Registry,
+                        #index: &mut Self::Index,
+                        #requests: &mut #h2::server::task::raw::Requests<Self::Incoming, 9>,
+                        #owner: #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
+                        #observe: &mut #mode,
+                    )
+                    where
+                        #mode: #core::life::Mode<
+                            #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
+                            #h2::stream::Key,
+                        >,
+                    {
+                        #close
+                        if let ::core::result::Result::Err(#cause) =
+                            <Self as #h2::server::task::raw::Worker<'d, #id>>::try_retire(
+                                self.as_ref(),
+                                #fiber::dope::core::driver::schedule::ready::task::owner::Owner::from(#owner),
+                            )
+                        {
+                            #core::life::Mode::diagnostic(#observe, &#cause);
+                        }
+                    }
+                    #effects
                     fn cancel<#mode>(
                         self: ::core::pin::Pin<&mut Self>,
                         #task: #h2::server::task::raw::Removed<'_, Self::Task>,
@@ -411,14 +512,19 @@ fn native(
                     > { #cancel }
                     fn drive_tasks<#turn, #mode, #report, #fields>(
                         self: ::core::pin::Pin<&mut Self>,
-                        #native: &mut #h2::server::task::raw::Completion<
-                            '_, 'd, #id, Self, #mode, #report, #fields,
+                        #native: &mut #h2::server::task::raw::Turn<
+                            '_, #turn, 'd,
+                            #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
+                            #mode, #report,
                         >,
-                        #requests: &mut #h2::server::task::raw::Requests<'d, Self, 9>,
-                        #registry: &mut #h2::server::task::registry::Table,
-                        #index: &mut #core::o3::depot::map::direct::Table<#h2::stream::Key, Self::Task>,
+                        #carrier: &mut #h2::conn::machine::Connection<
+                            'd, #h2::ServerRole, #fields,
+                            #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                        >,
+                        #requests: &mut #h2::server::task::raw::Requests<Self::Incoming, 9>,
+                        #registry: &mut Self::Registry,
+                        #index: &mut Self::Index,
                         #limits: &#h2::server::Config,
-                        #work: #fiber::dope::core::driver::schedule::app::Work<#turn, 'd>,
                         #driver: &mut #fiber::dope::core::driver::Local<'d>,
                     ) -> (#core::manifold::server::drain::Progress, bool)
                     where
@@ -429,9 +535,18 @@ fn native(
                         >>,
                         #fields: #http::field::metadata::section::rules::Policy,
                     { #drive }
+                    #life_op
+                }
+                unsafe impl #params #h2::server::task::raw::RowSelect<'d, #id, 9>
+                    for #request
+                where #actual_b {
+                    type Incoming = #incoming;
+                    type Evidence = #h2::conn::event::Retirement;
+                    type Index = #idx_type;
+                    type Registry = #reg_type;
+                    #rows
                 }
                 #selected
-                #life_op
             })
         })
         .transpose()?;
@@ -473,14 +588,6 @@ fn native(
         );
         let request = quote!(#name<#core_id #call_a, #core::life::mode::Disabled, ()>);
         let actual_b = quote!(#bounds #task_b #prod_b #invoke_b);
-        let places = flat::placements(
-            paths,
-            context,
-            h3_queue,
-            &params,
-            &request,
-            &actual_b,
-        );
         let drive = &tasks.h3_drive_body;
         let selected = &tasks.h3_selected;
         let resume = &tasks.resume_body;
@@ -492,8 +599,7 @@ fn native(
         let finish = route::h3_finish(paths, context, h3);
         let conn = quote!(#h3::quic::conn::id::Handle<#h3::quic::conn::id::Driver<'d>, #id>);
         quote! {
-            #places
-            impl #params #h3::manifold::server::task::ingress::head::Application<'d, #id> for #request
+            impl #params #h3::manifold::server::raw::Application<'d, #id> for #request
             where #actual_b {
                 type Task = #full<#brand, 'd, #fiber::dope::core::driver::route::KeyTag<#id>>;
                 type Incoming = #incoming;

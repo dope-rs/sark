@@ -13,7 +13,7 @@ use dope::{
             route::{FrameworkTag, Tag, kind},
         },
         executor::{drive, session},
-        io::{Reclaimed, socket::Backlog},
+        io::{socket::Backlog},
     },
     manifold::{
         app::{creation, env::quota},
@@ -39,7 +39,7 @@ pub enum Failure {
     Activity(Activity),
     Handler(Error),
     Reclaim(reclaim::Error),
-    Retired(Vec<Reclaimed>),
+    Retired(Vec<crate::common::Reported>),
     Calls { expected: usize, actual: usize },
 }
 
@@ -72,7 +72,10 @@ impl<'a> Echo<'a> {
             Result<
                 Result<
                     (
-                        session::Result<Result<(), drive::Error>, Fault>,
+                        Result<
+                            Result<(), drive::Error>,
+                            session::Error<Result<(), drive::Error>, Fault>,
+                        >,
                         Option<listener::AcceptError>,
                     ),
                     creation::Error,

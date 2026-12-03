@@ -70,7 +70,7 @@ use sark_h2::{
         numbers::{ErrorCode, Type},
         payload,
     },
-    server::{runtime, task::timers},
+    server::runtime,
     stream::Id,
 };
 use sark_http::field::{self, Entry, Lower, Value};
@@ -173,7 +173,7 @@ fn shared_driver_tls() {
                                             &session.driver(),
                                             listener::Domain::for_listener(2),
                                         );
-                                        let h2 = tasks.observe(Log(&facts, |cause: &dyn Debug| {
+                                        let (pending, prepared) = tasks.observe(Log(&facts, |cause: &dyn Debug| {
         assert_eq!(phase, Some(deadline::Phase::Handler));
         assert_eq!(format!("{cause:?}"), "CriticalDeadline");
         let facts = facts.take();
@@ -214,17 +214,16 @@ fn shared_driver_tls() {
                                                         Duration::from_secs(2),
                                                     )
                                                     .expect("partial HTTP head deadline");
-                                            let prepared = h2
-                                                .try_config(timer, ())
-                                                .expect("H2 protocol and retention");
+                                            let due = timer;
                                             let h2_app =
-                                                Shared::try_h2::<Tls<roles::Server>, KeyTag<2>>(
+                                                Shared::try_h2(
                                                     h2_brand,
                                                     state,
                                                     sark_fiber::Config::new(1),
+                                                    pending,
                                                     prepared.binding(session.driver().driver_ref()),
                                                 )
-                                                .expect("H2 application");
+                                                .expect("H2 application").with_timer(due);
                                             let listener = prepared
                                                 .build(h2_app, &watch, &mut session.driver())
                                                 .expect("timed TLS listener");
@@ -254,14 +253,13 @@ fn shared_driver_tls() {
                                                 .as_ref()
                                                 .expect("H1 native completion");
                                         } else {
-                                            let prepared = h2
-                                                .try_config(timers::Disabled, ())
-                                                .expect("H2 protocol and retention");
+
                                             let h2_app =
-                                                Shared::try_h2::<Tls<roles::Server>, KeyTag<2>>(
+                                                Shared::try_h2(
                                                     h2_brand,
                                                     state,
                                                     sark_fiber::Config::new(1),
+                                                    pending,
                                                     prepared.binding(session.driver().driver_ref()),
                                                 )
                                                 .expect("H2 application");
@@ -658,7 +656,7 @@ fn tls_mixed_lifecycle() {
                 let owner = Owner::<Tls<roles::Server>, KeyTag<2>>::try_new(
                     plan.connections(),
                 ).expect("mixed TLS owner");
-                let bank = Bank::try_new(
+                let bank = Bank::<tls::Rpc>::try_new(
                     plan.connections().count(),
                     Limits::default().try_calls(2).expect("two calls").with_output(
                         Output::try_new(1, message::HEADER_LEN)
@@ -686,21 +684,26 @@ fn tls_mixed_lifecycle() {
                         let mut watch = listener::Watch::new();
                         let hash = HashState::new(&session.driver(),
                             listener::Domain::for_listener(2));
-                        let prepared = plan.tasks(1).report(
+                        Token::scope(|brand| {
+                        let (pending, prepared) = plan.tasks(1).report(
                         tls::MixedFaults { terminal: &terminal, pressure },
                     ).prepare_in(wire, hash, &mut session.driver()).expect("mixed TLS preparation");
 
                             let state = pin::pin!(State(Cell::new(0), false));
                             let state = state.as_ref().get_ref();
-                            Token::scope(|brand| {
-                                               let prepared = prepared.try_config::<tls::Rpc, _, _>(tls::Deadlines(Config::try_new(
+                                               let due = tls::Deadlines(Config::try_new(
                                     deadline::Phase::Handler, Duration::from_secs(2),
                                 ).expect("HTTP handler deadline").try_with(
                                     deadline::Phase::Head, Duration::from_secs(2),
-                                ).expect("partial HTTP head deadline"), reject), bank)
-                                                   .expect("H2 protocol and retention");
-                                               let factory = Shared::try_h2::<Tls<roles::Server>, KeyTag<2>>(
-                                brand, state, sark_fiber::Config::new(1), prepared.binding(session.driver().driver_ref())).expect("H2 application");
+                                ).expect("partial HTTP head deadline"), reject);
+                                               let factory = Shared::try_h2_grpc(
+                                                   brand,
+                                                   state,
+                                                   sark_fiber::Config::new(1),
+                                                   pending,
+                                                   prepared.binding(session.driver().driver_ref()),
+                                                   bank,
+                                               ).expect("H2 application").with_timer(due);
                                 let outcome = {
                                     let (watch, wait) = watch.split();
                                     let listener = prepared.build(factory, watch, &mut session.driver()).expect("mixed TLS listener");
@@ -710,8 +713,8 @@ fn tls_mixed_lifecycle() {
                                 };
                                 watch.finish(outcome)
                                     .as_ref().map_err(|cause| cause.cause()).expect("mixed session").as_ref().expect("mixed drive");
-                            });
                             assert_eq!(state.0.get(), if reject || pressure { 0 } else { 5 }, "HTTP siblings and follow-up");
+                            });
 
                     };
                 },
@@ -776,7 +779,7 @@ fn tls_mixed_lifecycle() {
                         client.ingress().ingest(&input[..read]).expect("resumed ingress");
                         while let Some(event) = client.ingress().poll_event() {
                             match event {
-                                Event::Head { stream_id: id, head, boundary: Boundary::End, .. } => {
+                                Event::Trailers { stream_id: id, head, boundary: Boundary::End, .. } => {
                                     assert_eq!(id.id(), rpc);
                                     assert_eq!(Status::from_fields(head.fields()).expect("resumed status").code(),
                                         Code::Unimplemented);

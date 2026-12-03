@@ -149,14 +149,33 @@ impl State {
                         >,
                     }
                 });
+                let finished = (!item.is_bodyless()
+                    && !matches!(item.mode, serve::Mode::Fiber { .. }))
+                .then(|| {
+                    quote! {
+                        <#project as #core::request::Projection<#request>>::Data<
+                            #core::o3::buffer::storage::Shared
+                        >: #h1::session::raw::Origin<
+                            #request, #project, #core::o3::buffer::storage::Shared
+                        >,
+                    }
+                });
                 bounds.push(quote! {
                     #project: #h1::wire::raw::Storage<#request, #line>,
+                    #finished
                     for<#query_i, #query_c, #query_f>
                         #http::h1::head::line::Request<&#query_i mut #h1::Cursor<#query_c, #query_f>>:
-                        #h1::session::raw::Origin<#query_i, #query_c, #query_f, true, #request, #project, #line>,
+                        #h1::session::raw::ReadHead<
+                            #query_i, #query_c, #query_f, true, #request, #project, #line,
+                            Wire = &#query_i mut #h1::Cursor<#query_c, #query_f>,
+                            Head = #http::h1::head::line::Request<&#query_i mut #h1::Cursor<#query_c, #query_f>>,
+                        >,
                     for<#query_i, #query_c, #query_f>
                         (#storage::Source, &#query_i mut #h1::Cursor<#query_c, #query_f>):
-                        #h1::session::raw::Origin<#query_i, #query_c, #query_f, false, #request, #project, #line>,
+                        #h1::session::raw::ReadHead<
+                            #query_i, #query_c, #query_f, false, #request, #project, #line,
+                            Wire = #h1::wire::recv::Buffer, Head = #storage::Source,
+                        >,
                     #check
                 });
             }
@@ -417,7 +436,7 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
                 recv: ::core::default::Default::default(),
                 receive: ::core::default::Default::default(),
                 state: #state,
-                response: #h1::session::Response {
+                response: #h1::session::raw::Response {
                     active: #active,
                     session: ::core::default::Default::default(),
                     reason: ::core::option::Option::None,

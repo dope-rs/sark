@@ -204,7 +204,7 @@ where
                 ));
             };
             this.client
-                .select_application(clock.now(), handle)
+                .select(clock.now(), handle)
                 .map_err(Failure::Access)?
                 .run(|link, mut net| {
                     if let Err(error) = link.try_send(proof, &mut net, dispatch) {

@@ -1,3 +1,4 @@
+use dope::core::dope_sys::io::reactor::event::{self, Reclaimed};
 use std::{net, num::NonZero, pin, time};
 
 use dope::core::driver::life::creation::Cause;
@@ -9,17 +10,17 @@ use dope::core::executor::{
     Build as _,
     session::{self, Session},
 };
-use dope::core::io::{self, socket};
+use dope::core::io::socket;
 use dope::core::topology::lending;
 use dope::manifold::app::{creation, env, receive};
+use dope::manifold::client::conn::engine::Machine;
 use dope::manifold::client::session::codec::staging;
-use dope::manifold::network::client::Pool;
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::listener::topology::Layout;
 use dope::manifold::network::wire::open;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::service::bindings::failures;
-use dope::manifold::service::sync;
+use dope::manifold::service::{discover, sync};
 use dope::manifold::{service, timing};
 use dope::net::tcp;
 use dope::runtime::random::HashState;
@@ -35,24 +36,32 @@ const MAX_CONNECTIONS: usize = u32::MAX as usize;
 type Network = env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>;
 type Setup = plan::Plan<KeyTag<0>, MAX_CONNECTIONS, plan::Standard, plan::Local<staging::Direct>>;
 type Provider<'life, 'd> = &'life channel::Port<'d>;
-type Owner<'life, 'd> = Pool<
+type Owner<'life, 'd> = Machine<
     'life,
     'd,
     KeyTag<0>,
-    MAX_CONNECTIONS,
     Driver<'life, 'd, KeyTag<0>>,
-    sync::Preserve,
-    net::SocketAddr,
+    service::Pool<
+        'd,
+        KeyTag<0>,
+        tcp::Tcp,
+        sync::Preserve,
+        net::SocketAddr,
+        16,
+        discover::Silent<MAX_CONNECTIONS>,
+    >,
     Network,
 >;
 type Peer<'watch, 'port, 'w, 'd, F> =
     server::Listener<'watch, 'port, 'w, 'd, KeyTag<1>, tcp::Tcp, wire::Identity, F>;
 
-pub struct Shutdown(pub Option<io::Reclaimed>);
+pub struct Shutdown(pub Option<crate::common::Reported>);
 
-impl io::Report for Shutdown {
-    fn report(&mut self, event: io::Reclaimed) {
-        if !matches!(event, io::Reclaimed::Shutdown) && self.0.is_none() {
+impl event::Report for Shutdown {
+    type Event = crate::common::Reported;
+
+    fn report(&mut self, event: crate::common::Reported) {
+        if !matches!(event, Reclaimed::Shutdown) && self.0.is_none() {
             self.0 = Some(event);
         }
     }
@@ -128,7 +137,7 @@ impl Plan {
         })
     }
 
-    pub fn enter<R, Report: io::Report>(
+    pub fn enter<R, Report: event::Report<Event = crate::common::Reported>>(
         self,
         run: impl for<'app, 'client, 'env, 'life, 'd> FnOnce(
             &mut session::App<'app, 'env, 'd, Owner<'life, 'd>, Report>,
@@ -136,8 +145,11 @@ impl Plan {
         ) -> R,
         policy: &mut Report,
         finish: impl for<'e> FnOnce(
-            Result<Result<session::Result<R>, creation::Error>, Cause<'e, &'e settings::Error>>,
-        ) -> Result<session::Result<R>, creation::Error>,
+            Result<
+                Result<Result<R, session::Error<R>>, creation::Error>,
+                Cause<'e, &'e settings::Error>,
+            >,
+        ) -> Result<Result<R, session::Error<R>>, creation::Error>,
     ) -> Result<R, Failure<R>> {
         let Self {
             storage,
@@ -171,7 +183,7 @@ impl Plan {
         result.map_err(Failure::Build)?.map_err(Failure::Session)
     }
 
-    pub fn enter_peer<R, Report: io::Report, F>(
+    pub fn enter_peer<R, Report: event::Report<Event = crate::common::Reported>, F>(
         self,
         bound: socket::Listener,
         failed: F,
@@ -188,8 +200,11 @@ impl Plan {
         ) -> R,
         policy: &mut Report,
         finish: impl for<'e> FnOnce(
-            Result<Result<session::Result<R>, creation::Error>, Cause<'e, &'e settings::Error>>,
-        ) -> Result<session::Result<R>, creation::Error>,
+            Result<
+                Result<Result<R, session::Error<R>>, creation::Error>,
+                Cause<'e, &'e settings::Error>,
+            >,
+        ) -> Result<Result<R, session::Error<R>>, creation::Error>,
     ) -> Result<R, Failure<R>>
     where
         F: for<'a> FnMut(open::Error<'a, wire::Identity>),

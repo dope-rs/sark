@@ -3,6 +3,7 @@ use syn::{parse, token};
 use crate::macros::tokens::Word;
 
 pub(crate) struct Input {
+    pub(super) grpc: bool,
     pub(super) vis: syn::Visibility,
     pub(super) name: syn::Ident,
     pub(super) generics: syn::Generics,
@@ -116,8 +117,20 @@ impl Body {
     }
 }
 
+impl Input {
+    pub(crate) fn requirement(&self) -> crate::runtime::Requirement {
+        crate::runtime::Requirement::Fiber(self.grpc)
+    }
+}
+
 impl parse::Parse for Input {
     fn parse(input: parse::ParseStream<'_>) -> syn::Result<Self> {
+        let attrs = input.call(syn::Attribute::parse_outer)?;
+        let grpc = match attrs.as_slice() {
+            [] => false,
+            [attr] if matches!(&attr.meta, syn::Meta::Path(path) if path.is_ident("grpc")) => true,
+            [attr, ..] => return Err(syn::Error::new_spanned(attr, "expected one #[grpc]")),
+        };
         let vis = input.parse::<syn::Visibility>()?;
         let name = input.parse::<syn::Ident>()?;
         let mut generics = input.parse::<syn::Generics>()?;
@@ -133,6 +146,7 @@ impl parse::Parse for Input {
         syn::braced!(body in input);
         let entries = parse_entries(&body)?;
         Ok(Self {
+            grpc,
             vis,
             name,
             generics,

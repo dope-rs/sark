@@ -191,7 +191,7 @@ impl OwnedRpc {
             .prepare()
             .map_err(|cause| Error::build(Setup::Prepare(cause)))?;
         let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let bank = Bank::try_new(NonZero::<u32>::MIN, Limits::default())
+        let bank = Bank::<OwnedRpc>::try_new(NonZero::<u32>::MIN, Limits::default())
             .map_err(|cause| Error::build(Setup::Bank(cause)))?;
         let counters = Duplex::default();
         let state = State {
@@ -212,12 +212,8 @@ impl OwnedRpc {
                     let protocol =
                         server::Plan::new(CONFIG, settings::Receive::fixed::<64, { 32 << 10 }>())
                             .map_err(|cause| Build(Setup::Limits(cause)))?;
-                    let h2 = App::<KeyTag<0>, _, wire::Identity, _, _, (), OwnedRpc>::new(
-                        &bank,
-                        protocol,
-                        Construction(&failed),
-                    )
-                    .map_err(|cause| Build(Setup::Protocol(cause)))?;
+                    let h2 = App::plain(&bank, protocol, Construction(&failed))
+                        .map_err(|cause| Build(Setup::Protocol(cause)))?;
                     let (prepared, deadline) = plan
                         .prepare_in(wire::Identity, &clock, &mut session.driver())
                         .map_err(|cause| Build(Setup::Listener(cause)))?;
@@ -273,7 +269,7 @@ impl OwnedRpc {
             .prepare()
             .map_err(|cause| Error::build(Setup::Prepare(cause)))?;
         let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let bank = Bank::try_new(NonZero::<u32>::MIN, Limits::default())
+        let bank = Bank::<OwnedRpc>::try_new(NonZero::<u32>::MIN, Limits::default())
             .map_err(|cause| Error::build(Setup::Bank(cause)))?;
         let native = context.try_build(layout).map_err(|cause| Error::Create {
             operation: (),
@@ -286,10 +282,8 @@ impl OwnedRpc {
                 let protocol =
                     server::Plan::new(CONFIG, settings::Receive::fixed::<64, { 32 << 10 }>())
                         .map_err(|cause| Build(Setup::Limits(cause)))?;
-                let h2 = App::<KeyTag<0>, _, wire::Identity, _, _, (), OwnedRpc>::new(
-                    &bank, protocol, Close,
-                )
-                .map_err(|cause| Build(Setup::Protocol(cause)))?;
+                let h2 = App::plain(&bank, protocol, Close)
+                    .map_err(|cause| Build(Setup::Protocol(cause)))?;
                 let (prepared, deadline) = plan
                     .prepare_in(wire::Identity, &clock, &mut session.driver())
                     .map_err(|cause| Build(Setup::Listener(cause)))?;

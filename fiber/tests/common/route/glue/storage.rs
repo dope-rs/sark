@@ -1,11 +1,9 @@
 use core::array;
 use std::time::Duration;
 
-use dope::core::driver::{
-    route::{Epoch, indices::SlotIndex},
-    schedule::ready::task::owner,
-};
+use dope::core::driver::{route::indices::SlotIndex, schedule::ready::task::owner};
 use dope_test::harness::observe::VecCellExt as _;
+use o3::base::num::Epoch;
 use sark::http::payload::response::dispatch::{Stream, chunk::Chunk};
 use sark_fiber::fiber::{IntoStream, IterStream};
 use sark_http::payload::{fixed, response::status};

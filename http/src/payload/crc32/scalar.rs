@@ -1,13 +1,15 @@
 //! No CPU on this target admits an accelerated backend.
 
-use crate::payload::crc32::Backend;
-
 /// Uninhabited: no admitted backend exists, so folding uses the table default.
 #[derive(Clone, Debug)]
-pub(super) enum Scalar {}
+pub(super) enum Enabled {}
 
-impl Backend for Scalar {
-    fn admit() -> Option<Self> {
+impl Enabled {
+    pub(super) fn admit() -> Option<Self> {
         None
+    }
+
+    pub(super) fn update(&self, _value: u32, _bytes: &[u8]) -> u32 {
+        match *self {}
     }
 }

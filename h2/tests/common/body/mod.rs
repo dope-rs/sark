@@ -15,7 +15,7 @@ use dope::{
             settings,
             settings::errors,
         },
-        io::{Reclaimed, socket, socket::option::Switch},
+        io::{socket, socket::option::Switch},
         topology::lending,
     },
     manifold::{
@@ -169,7 +169,7 @@ pub enum ReadError {
     Plan(server::ConfigError),
     Claim(errors::Claim),
     Reclaim(reclaim::Error),
-    Retired(Vec<Reclaimed>),
+    Retired(Vec<crate::common::Reported>),
     Io(io::Error),
     Protocol(Error),
     Closed,

@@ -2,11 +2,11 @@ use std::{mem, task};
 
 use dope::{
     core::{
+        driver::Seed,
         driver::{
             route::{Identity, KeyTag},
             schedule::ready,
         },
-        random,
     },
     manifold::client::conn,
 };
@@ -30,7 +30,7 @@ impl<'d, ID: Identity> Active<'d, ID> {
         lifetime: conn::Lifetime<'d, ID>,
         ready: ready::Target<'d>,
         protocol: plan::Plan,
-        seed: &random::Seed,
+        seed: &Seed,
     ) -> Result<Self, session::Create> {
         let carrier = protocol
             .carrier

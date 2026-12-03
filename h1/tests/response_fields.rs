@@ -7,10 +7,7 @@ use common::fields::{
     RESPONSE,
 };
 use o3::buffer::write;
-use sark_h1::wire::{
-    output::{Headers, head},
-    response::Writer,
-};
+use sark_h1::wire::{output::Headers, response::Writer};
 use sark_http::{
     field,
     h1::head::response::Server,
@@ -25,21 +22,14 @@ const HEADERS: Headers<'static> = Headers {
 
 #[test]
 fn head_emits_once() {
-    let emissions = Cell::new(0);
-    let fields = Counted {
-        emissions: &emissions,
-    };
+    let count = Cell::new(0);
+    let fields = Counted { emissions: &count };
     let mut bytes = [0; 512];
     let mut out = write::raw::Slice::new(&mut bytes);
-    head::emit_head::<_, ()>(
-        &mut Writer::exact(out.reborrow()),
-        HEADERS,
-        Code::OK,
-        &fields,
-        4,
-    )
-    .expect("response head");
-    assert_eq!(emissions.get(), 1);
+    HEADERS
+        .head::<Code, _, ()>(&mut Writer::exact(out.reborrow()), Code::OK, &fields, 4)
+        .expect("response head");
+    assert_eq!(count.get(), 1);
     assert!(
         out.into_mut()
             .windows(b"x-actual: present\r\n".len())
@@ -51,35 +41,20 @@ fn head_emits_once() {
 fn grouped_capacity() {
     let mut expected = [0xa5; 256];
     let mut out = write::raw::Slice::new(&mut expected);
-    head::emit_head::<_, ()>(
-        &mut Writer::exact(out.reborrow()),
-        HEADERS,
-        Code::OK,
-        &ENTRIES,
-        4,
-    )
-    .expect("complete scalar head");
+    HEADERS
+        .head::<Code, _, ()>(&mut Writer::exact(out.reborrow()), Code::OK, &ENTRIES, 4)
+        .expect("complete scalar head");
     let length = out.len();
 
     for capacity in 0..=length {
         let mut scalar = [0xa5; 256];
         let mut grouped = scalar;
-        let mut scalar_out = write::raw::Slice::new(&mut scalar[..capacity]);
-        let mut grouped_out = write::raw::Slice::new(&mut grouped[..capacity]);
-        let first = head::emit_head::<_, ()>(
-            &mut Writer::exact(scalar_out.reborrow()),
-            HEADERS,
-            Code::OK,
-            &ENTRIES,
-            4,
-        );
-        let second = head::emit_head::<_, ()>(
-            &mut Writer::exact(grouped_out.reborrow()),
-            HEADERS,
-            Code::OK,
-            &GROUP,
-            4,
-        );
+        let mut left = write::raw::Slice::new(&mut scalar[..capacity]);
+        let mut right = write::raw::Slice::new(&mut grouped[..capacity]);
+        let first =
+            HEADERS.head::<Code, _, ()>(&mut Writer::exact(left.reborrow()), Code::OK, &ENTRIES, 4);
+        let second =
+            HEADERS.head::<Code, _, ()>(&mut Writer::exact(right.reborrow()), Code::OK, &GROUP, 4);
         assert_eq!(second, first, "capacity {capacity}");
         assert_eq!(second.is_ok(), capacity == length);
         assert_eq!(grouped, scalar, "capacity {capacity}");
@@ -87,7 +62,7 @@ fn grouped_capacity() {
 }
 
 #[test]
-fn recognizes_existing_encoding() {
+fn encoding() {
     recognize([IDENTITY]);
     recognize(GROUP_ENCODING);
     recognize(GENERATED_IDENTITY);
@@ -96,14 +71,14 @@ fn recognizes_existing_encoding() {
 fn recognize(fields: impl field::Source<headers::Application>) {
     let mut bytes = [0; 512];
     let mut out = write::raw::Slice::new(&mut bytes);
-    let encoded = head::emit_head::<_, bool>(
-        &mut Writer::exact(out.reborrow()),
-        HEADERS,
-        Code::OK,
-        &fields,
-        ENCODED_BODY.len(),
-    )
-    .expect("encoded head");
+    let encoded = HEADERS
+        .head::<Code, _, bool>(
+            &mut Writer::exact(out.reborrow()),
+            Code::OK,
+            &fields,
+            ENCODED_BODY.len(),
+        )
+        .expect("encoded head");
     assert!(encoded);
     assert!(
         out.into_mut()

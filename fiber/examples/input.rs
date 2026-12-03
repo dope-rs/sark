@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, num::NonZero, time::Duration};
+use std::net::SocketAddr;
 
 use clap::{
     Arg, ArgMatches, Command, Error,
@@ -22,65 +22,6 @@ impl Download {
 pub struct Redis {
     pub bind: SocketAddr,
     pub upstream: SocketAddr,
-}
-
-pub struct Smoke {
-    pub bind: SocketAddr,
-    pub connections: NonZero<u16>,
-    pub duration: Duration,
-    pub deadline: Duration,
-}
-
-impl Smoke {
-    pub fn try_parse(capacity: usize) -> Result<Self, Error> {
-        let mut args = Command::new("smoke")
-            .arg(address("bind", "SARK_SMOKE_ADDR", "127.0.0.1:0"))
-            .arg(
-                argument("connections", "SARK_SMOKE_CONNS", "4")
-                    .value_parser(str::parse::<NonZero<u16>>),
-            )
-            .arg(
-                argument("seconds", "SARK_SMOKE_DURATION_SECS", "2")
-                    .value_parser(str::parse::<NonZero<u64>>),
-            )
-            .arg(
-                Arg::new("deadline")
-                    .long("deadline")
-                    .env("SARK_SMOKE_DEADLINE_SECS")
-                    .value_parser(str::parse::<NonZero<u64>>),
-            )
-            .try_get_matches()?;
-        let bind = socket(&mut args, "bind")?;
-        let count: NonZero<u16> = value("connections", args.try_remove_one("connections"))?;
-        if usize::from(count.get()) > capacity {
-            return Err(Error::raw(
-                ErrorKind::InvalidValue,
-                format_args!("--connections exceeds listener capacity {capacity}"),
-            ));
-        }
-        let duration = value("seconds", args.try_remove_one::<NonZero<u64>>("seconds"))?.get();
-        let deadline = match args
-            .try_remove_one::<NonZero<u64>>("deadline")
-            .map_err(|error| Error::raw(ErrorKind::InvalidValue, error))?
-        {
-            Some(value) => value.get(),
-            None => duration
-                .checked_add(5)
-                .ok_or_else(|| Error::raw(ErrorKind::InvalidValue, "deadline overflows"))?,
-        };
-        if deadline <= duration || deadline <= 2 {
-            return Err(Error::raw(
-                ErrorKind::InvalidValue,
-                "--deadline must exceed --seconds and the two-second startup timeout",
-            ));
-        }
-        Ok(Self {
-            bind,
-            connections: count,
-            duration: Duration::from_secs(duration),
-            deadline: Duration::from_secs(deadline),
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug)]

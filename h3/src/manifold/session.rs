@@ -1,4 +1,4 @@
-use dope::core::random;
+use dope::core::driver::Seed;
 use dope_quic::{
     conn::{
         scope,
@@ -34,7 +34,7 @@ impl<H: sark_http::field::metadata::block::Initial> Session<'_, rules::RetainRaw
 
 impl<'d, P: rules::Policy, H: sark_http::field::metadata::block::Initial> Session<'d, P, H> {
     pub fn from_plan(config: plan::Config) -> Result<Self, options::Error> {
-        let seed = random::Seed::acquire().map_err(options::Error::Entropy)?;
+        let seed = Seed::acquire().map_err(options::Error::Entropy)?;
         Self::from_seed(config, hash::Seed::new(&seed))
     }
 

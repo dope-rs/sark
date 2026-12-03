@@ -10,9 +10,10 @@ use dope::core::executor::task::{
 };
 use dope::manifold::app::receive;
 use dope::manifold::client::{close, conn, deadline, open};
-use dope::manifold::network::connection::egress::metadata::batch;
-use dope::manifold::network::connection::egress::reserve::exact;
-use dope::manifold::network::connection::event;
+use dope::manifold::network::conn::egress::metadata::batch;
+use dope::manifold::network::conn::egress::reserve::exact;
+use dope::manifold::network::conn::event;
+use dope::net::link::egress::{self, lane, load};
 use o3::{
     alloc,
     base::cell::{local, region},
@@ -25,14 +26,12 @@ use o3::{
 use sark_http::{field, h1::codec::decode::response, uri::target};
 
 pub mod channel;
+#[doc(hidden)]
+pub mod codec;
 mod config;
 pub mod headers;
-#[doc(hidden)]
-pub mod protocol;
-#[doc(hidden)]
-pub use protocol::Logic;
 pub mod mode;
-mod outbound;
+mod plan;
 pub mod send;
 
 pub use config::Config;
@@ -58,10 +57,10 @@ pub enum Error {
     NotConnected,
     Exhausted(open::Exhaustion),
     Closing,
-    Admission(dope::net::link::egress::Admission),
+    Admission(egress::Admission),
     Inactive,
-    Incomplete(dope::net::link::egress::Credit),
-    Load(dope::net::link::egress::load::Error),
+    Incomplete(egress::Credit),
+    Load(load::Error),
     Rejected(batch::Rejected<storage::Shared>),
     Header(headers::Error),
     Agent(field::Error),
@@ -70,12 +69,12 @@ pub enum Error {
     Target(target::Error),
     Layout(Layout),
     Staging(staging::Error),
-    Lanes(dope::net::link::egress::lane::Count),
+    Lanes(lane::Count),
     Entries {
         actual: usize,
         cause: num::TryFromIntError,
     },
-    Retention(dope::net::link::egress::ResidentOut),
+    Retention(egress::ResidentOut),
     Entropy(Errno),
     Plan(crate::frame::PlanError),
     Batch(batch::Empty),
@@ -138,7 +137,7 @@ pub enum CloseReason {
     Protocol,
     Io(Errno),
     Transport,
-    Egress(dope::net::link::egress::Rejection),
+    Egress(egress::Rejection),
     Reserve(exact::Failure),
     Capacity(close::Capacity),
     EndpointRetired,

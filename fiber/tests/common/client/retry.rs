@@ -1,32 +1,11 @@
-use std::{net::SocketAddr, num::NonZero};
-
-use dope::core::driver::route::KeyTag;
-use dope::core::executor::task::time::budget;
-use dope_test::harness::{GUARD, peer::TcpAcceptor};
+use dope_test::harness::{
+    GUARD,
+    peer::{Error, TcpAcceptor},
+};
 use sark::client::protocol::retry::Policy;
-use sark_client::{Error, Failure, Safety, conn, protocol, timeout};
-use sark_client::{Stream, config::Config};
-use sark_http::{
-    h1::{field::syntax, head},
-    method::Method,
-};
+use std::num::NonZero;
 
-use crate::common::client::runtime::{
-    cases::{Flavor, request::Request},
-    peer,
-};
-
-pub fn effect(flavor: Flavor, address: SocketAddr, config: Config) -> Request<'static> {
-    Request::new(
-        flavor,
-        address,
-        config,
-        Method::POST,
-        "/effect",
-        &[],
-        b"effect",
-    )
-}
+use crate::common::client::runtime::peer;
 
 pub enum Post<'a> {
     Disconnect,
@@ -36,9 +15,7 @@ pub enum Post<'a> {
 
 impl Post<'_> {
     pub fn serve(self, acceptor: &mut TcpAcceptor<'_>) -> Result<(), peer::Error> {
-        let accepted = acceptor
-            .accept_for(GUARD)?
-            .ok_or(dope_test::harness::peer::Error::TimedOut)?;
+        let accepted = acceptor.accept_for(GUARD)?.ok_or(Error::TimedOut)?;
         accepted.read_wait(Some(GUARD))?;
         accepted.write_wait(Some(GUARD))?;
         accepted.set_nodelay(true)?;
@@ -57,60 +34,6 @@ impl Post<'_> {
             Self::Reply(wire) => conn.write_all(wire)?,
         }
         peer::closed(&mut conn)
-    }
-}
-
-pub fn assert_timeout<T, E, M>(result: Result<T, Failure<E, M>>) {
-    let failure = result.err().expect("POST must time out");
-    assert!(failure.safety() == Safety::PossiblyCommitted);
-    assert!(matches!(failure.cause(), Error::Timeout(error)
-        if error.phase() == timeout::Phase::Head && error.elapsed() == budget::Elapsed::Budget));
-}
-
-pub fn assert_invalid_head<'d, B: ?Sized>(
-    app: &mut dope::core::executor::session::App<
-        '_,
-        '_,
-        'd,
-        impl dope::core::executor::raw::App<'d>,
-        impl dope::core::io::Report,
-        impl dope::core::executor::Startup,
-    >,
-    mut response: Stream<'_, 'd, B, KeyTag<0>>,
-) {
-    let failure = loop {
-        if let Err(failure) = app
-            .drive(&mut response)
-            .expect("drive response event")
-            .expect("invalid field must fail before completion")
-        {
-            break failure;
-        }
-    };
-    assert!(failure.safety() == Safety::PossiblyCommitted);
-    assert!(matches!(
-        failure.cause(),
-        Error::Protocol(protocol::Error::Head(head::ParseError::Field(
-            syntax::Error::Name {
-                offset: 20,
-                actual: b' '
-            }
-        )))
-    ));
-}
-
-pub fn observe<E, M>(attempts: &mut [(u8, Safety, bool); 2]) -> impl FnMut(&Failure<E, M>) + '_ {
-    let mut index = 0;
-    move |failure| {
-        attempts[index] = (
-            failure.attempt(),
-            failure.safety(),
-            matches!(
-                failure.cause(),
-                Error::Transport(conn::Error::Classified(conn::Kind::RemoteEof))
-            ),
-        );
-        index += 1;
     }
 }
 
