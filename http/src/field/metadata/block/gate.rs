@@ -1,3 +1,5 @@
+mod finish;
+
 use core::{marker::PhantomData, num::NonZero};
 
 use crate::{
@@ -272,12 +274,8 @@ impl<C: Initial> Gate<C> {
                 ) => self.reject_with(block::Validation::Malformed),
             },
             head::Name::Path => {
-                if value.is_equal(b"*") {
-                    self.word |= PATH_ASTERISK;
-                } else if value.get(0) != Some(b'/') || path::complete_span(value).is_err() {
-                    return self.reject_with(block::Validation::Malformed);
-                }
-                block::Validation::Valid
+                self.accept_path(value);
+                self.validation()
             }
             head::Name::Authority | head::Name::Host => match uri::Parsed::parse(value) {
                 Ok(parsed) => {
@@ -318,6 +316,23 @@ impl<C: Initial> Gate<C> {
             | head::Name::Upgrade
             | head::Name::Regular => block::Validation::Valid,
         }
+    }
+
+    pub(in crate::field::metadata) fn accept_path(
+        &mut self,
+        value: record::Span<'_>,
+    ) -> Option<usize> {
+        if value.is_equal(b"*") {
+            self.word |= PATH_ASTERISK;
+            return Some(1);
+        }
+        if value.get(0) == Some(b'/')
+            && let Ok(plan) = path::complete_span(value)
+        {
+            return Some(plan.path_end());
+        }
+        self.reject();
+        None
     }
 
     fn finish_validation(&self) -> block::Validation {
@@ -427,120 +442,6 @@ impl<C: Initial> Gate<C> {
         };
         self.word = (self.word & !METHOD_MASK) | ((method as u32) << METHOD_SHIFT);
         block::Validation::Valid
-    }
-}
-
-impl Gate<block::Plan> {
-    fn plan_request(&self) -> block::Outcome<block::Plan> {
-        if self.word & METHOD == 0 {
-            return block::Outcome::Rejected(block::Validation::Malformed);
-        }
-        let has = |bit| self.word & bit != 0;
-        let scheme = self.scheme();
-        let method = self.method();
-        let source = if has(AUTHORITY) {
-            block::Authority::Pseudo
-        } else if has(HOST) {
-            block::Authority::Host
-        } else {
-            block::Authority::None
-        };
-        let allowed = |source| {
-            self.word & REQUIRE_SCHEME_AUTHORITY == 0
-                || !matches!(scheme, uri::Scheme::Http | uri::Scheme::Https)
-                || source != block::Authority::None
-        };
-
-        if method == Method::Connect && !has(PROTOCOL) {
-            if has(SCHEME) || has(PATH) || !has(AUTHORITY) || !has(AUTHORITY_PORT) {
-                return block::Outcome::Rejected(block::Validation::Malformed);
-            }
-            return block::Outcome::Initial(block::Plan::new(
-                block::Form::Connect,
-                uri::Scheme::None,
-                block::Authority::Target,
-                method.response(),
-                has(CONTENT_LENGTH).then_some(self.length),
-            ));
-        }
-
-        if method == Method::Connect {
-            if self.word & EXTENDED_ENABLED == 0 || !has(SCHEME) || !has(PATH) || !allowed(source) {
-                return block::Outcome::Rejected(block::Validation::Malformed);
-            }
-            return block::Outcome::Initial(block::Plan::new(
-                block::Form::ExtendedConnect,
-                scheme,
-                source,
-                method.response(),
-                has(CONTENT_LENGTH).then_some(self.length),
-            ));
-        }
-
-        if has(PROTOCOL) || !has(SCHEME) || !has(PATH) || !allowed(source) {
-            return block::Outcome::Rejected(block::Validation::Malformed);
-        }
-        let form = if self.word & PATH_ASTERISK == 0 {
-            block::Form::Path
-        } else {
-            block::Form::Asterisk
-        };
-        block::Outcome::Initial(block::Plan::new(
-            form,
-            scheme,
-            source,
-            method.response(),
-            has(CONTENT_LENGTH).then_some(self.length),
-        ))
-    }
-}
-
-impl Initial for block::Plan {
-    const REQUEST: bool = true;
-
-    fn finish(gate: Gate<Self>) -> block::Outcome<Self> {
-        let validation = gate.finish_validation();
-        if validation != block::Validation::Valid {
-            return block::Outcome::Rejected(validation);
-        }
-        match gate.kind {
-            block::Kind::Initial => gate.plan_request(),
-            block::Kind::Trailers => block::Outcome::Other,
-            block::Kind::PushPromise => gate.finish_promise(),
-        }
-    }
-
-    fn connect(&self) -> bool {
-        self.form() == block::Form::Connect
-    }
-}
-
-impl Initial for block::Response {
-    const REQUEST: bool = false;
-
-    fn finish(gate: Gate<Self>) -> block::Outcome<Self> {
-        let validation = gate.finish_validation();
-        if validation != block::Validation::Valid {
-            return block::Outcome::Rejected(validation);
-        }
-        match gate.kind {
-            block::Kind::Initial if gate.word & STATUS == 0 => {
-                block::Outcome::Rejected(block::Validation::Malformed)
-            }
-            block::Kind::Initial => match Dibit::read(gate.word, RESPONSE_SHIFT) {
-                Dibit::One => block::Outcome::Initial(Self::Informational),
-                Dibit::Two => block::Outcome::Initial(Self::Final),
-                Dibit::Zero | Dibit::Three => {
-                    block::Outcome::Rejected(block::Validation::Malformed)
-                }
-            },
-            block::Kind::Trailers => block::Outcome::Other,
-            block::Kind::PushPromise => gate.finish_promise(),
-        }
-    }
-
-    fn informational(&self) -> bool {
-        *self == Self::Informational
     }
 }
 

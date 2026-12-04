@@ -1,3 +1,5 @@
+use std::marker::PhantomData;
+
 use o3::{base::Either, buffer::resident::bound};
 
 use crate::{
@@ -100,18 +102,12 @@ pub trait Response<'req, 'd, D = (), Ranges: Copy + 'd = ()>: Sized {
     ) -> W::Done;
 }
 
-pub trait Success {
+pub trait Success: headers::Fields {
     const STATUS: Code;
-    const FIELDS: headers::Group<'static>;
 }
 
-impl<S: Success> status::Source for S {
-    type Value = ();
-
-    #[inline]
-    fn code((): ()) -> Code {
-        S::STATUS
-    }
+impl<S: Success> status::Constant for S {
+    const CODE: Code = S::STATUS;
 }
 
 impl<'req, 'd, Ranges: Copy + 'd, D: Success, B: response::Body<'d, Ranges>>
@@ -124,7 +120,7 @@ impl<'req, 'd, Ranges: Copy + 'd, D: Success, B: response::Body<'d, Ranges>>
     const BODY: payload::Kind = payload::Kind::Inline;
 
     fn consume<W: Transaction<'req, 'd, Never, Ranges>>(self, writer: W) -> W::Done {
-        writer.fixed::<D, _, _>((), D::FIELDS, self)
+        writer.fixed::<D, _, _>((), PhantomData::<D>, self)
     }
 }
 
@@ -136,7 +132,7 @@ impl<'req, 'd, Ranges: Copy + 'd, D: Success> Response<'req, 'd, D, Ranges> for 
     const BODY: payload::Kind = payload::Kind::Inline;
 
     fn consume<W: Transaction<'req, 'd, Never, Ranges>>(self, writer: W) -> W::Done {
-        writer.statics::<D, _>((), D::FIELDS, Body::new(b""))
+        writer.statics::<D, _>((), PhantomData::<D>, Body::new(b""))
     }
 }
 

@@ -43,7 +43,7 @@ fn rejects_early_followup() {
             .get(Id::new(2).expect("fixture domain"))
             .is_some()
     );
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }
 
 #[test]
@@ -53,7 +53,8 @@ fn rejects_nested_push() {
         .try_start()
         .expect("protocol scenario precondition");
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(
                 1,
@@ -64,13 +65,17 @@ fn rejects_nested_push() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
     let response = Fields::new(&[Entry::new(b":status", b"200")])
         .try_encode()
         .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(2, &response)
                 .try_headers(Boundary::More, frame::Block::End)
@@ -78,7 +83,10 @@ fn rejects_nested_push() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
     assert!(
@@ -115,7 +123,8 @@ fn rejects_after_remote() {
     let response = Fields::new(&[Entry::new(b":status", b"200")])
         .try_encode()
         .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &response)
                 .try_headers(Boundary::End, frame::Block::End)
@@ -123,7 +132,10 @@ fn rejects_after_remote() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
     assert!(
@@ -161,7 +173,8 @@ fn accepts_push_after_close() {
     let response = Fields::new(&[Entry::new(b":status", b"200")])
         .try_encode()
         .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &response)
                 .try_headers(Boundary::End, frame::Block::End)
@@ -169,7 +182,10 @@ fn accepts_push_after_close() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
     assert!(
@@ -180,7 +196,8 @@ fn accepts_push_after_close() {
             .is_some()
     );
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(
                 1,
@@ -191,7 +208,7 @@ fn accepts_push_after_close() {
         )
         .expect("closed parent admits a new promised stream");
     assert!(
-        matches!(conn.ingress().poll_event(), Some(Event::PushPromise {
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::PushPromise {
             stream_id,
             promised_stream_id,
             ..
@@ -234,12 +251,13 @@ fn push_after_resets() {
     )
     .try_push(2, frame::Block::End)
     .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&push)
         .expect("old closed parent admits a new promised stream");
 
     assert!(
-        matches!(conn.ingress().poll_event(), Some(Event::PushPromise {
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::PushPromise {
             stream_id,
             promised_stream_id,
             ..
@@ -278,14 +296,15 @@ fn rejects_reused_promise() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &invalid)
                 .try_push(2, frame::Block::End)
                 .expect("protocol fixture"),
         )
         .expect("protocol scenario precondition");
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
     assert!(
         (Wire::new(conn.output().0)
             .try_reset()
@@ -313,7 +332,7 @@ fn rejects_reused_promise() {
             .get(Id::new(2).expect("fixture domain"))
             .is_some()
     );
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }
 
 #[test]
@@ -331,7 +350,8 @@ fn refused_push_drains_head() {
     Session::new(&mut conn)
         .try_start()
         .expect("protocol scenario precondition");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(
                 1,
@@ -355,7 +375,8 @@ fn refused_push_drains_head() {
         .try_encode()
         .expect("protocol fixture");
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(2, &response)
                 .try_headers(Boundary::More, frame::Block::End)
@@ -363,7 +384,7 @@ fn refused_push_drains_head() {
         )
         .expect("protocol scenario precondition");
 
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
     assert!(
         (Wire::new(conn.output().0)
             .try_reset()

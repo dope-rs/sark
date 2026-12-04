@@ -73,10 +73,10 @@ pub(crate) fn build(
         }
     }
     let symbols = types::Generics::new(st.generics.clone());
-    let [v_response, v_status, v_headers, v_body, v_sink] =
+    let [response, v_status, v_fields, v_body, v_sink] =
         symbols.locals(["response", "status", "headers", "body", "sink"]);
     let status = match (status, &declared) {
-        (Some(field), None) => quote::quote!(#v_response.#field),
+        (Some(field), None) => quote::quote!(#response.#field),
         (None, Some(_)) => quote::quote!(()),
         (Some(field), Some(_)) => {
             return Err(syn::Error::new_spanned(
@@ -98,13 +98,13 @@ pub(crate) fn build(
         )
     })?;
     let g_sink = symbols.ident("__TRANSACTION");
-    let declaration = symbols.ident("__DECLARATION");
+    let decl = symbols.ident("__DECLARATION");
     let ranges = symbols.ident("__RANGES");
-    shape.params.push(syn::parse2(quote::quote!(#declaration))?);
+    shape.params.push(syn::parse2(quote::quote!(#decl))?);
     shape.params.push(syn::parse2(
         quote::quote!(#ranges: ::core::marker::Copy + 'd),
     )?);
-    let head = headers::build(paths, &name, &vars, &fixed, &v_response, &symbols);
+    let head = headers::build(paths, &name, &vars, &fixed, &response, &symbols);
     st.attrs.retain(|attr| {
         let path = attr.path();
         !path.is_ident("status") && !path.is_ident("header") && !path.is_ident("header_static")
@@ -112,23 +112,19 @@ pub(crate) fn build(
     for field in fields.iter_mut() {
         field.attrs.retain(|attr| !attr.path().is_ident("header"));
     }
-    let (source_impl, ty_args, source_where) = st.generics.split_for_impl();
+    let (src_impl, ty_args, bounds) = st.generics.split_for_impl();
     let view = types::View::new(&body_ty);
     let bound = quote::quote!(#ns_http::o3::buffer::resident::bound);
     let code = declared.as_ref().map_or_else(
         || quote::quote!(#ns_http::payload::response::status::Code),
         |_| quote::quote!(Self),
     );
-    let status_source = declared.map(|value| {
+    let constant = declared.map(|value| {
         quote::quote! {
-            impl #source_impl #ns_http::payload::response::status::Source
-                for #name #ty_args #source_where
+            impl #src_impl #ns_http::payload::response::status::Constant
+                for #name #ty_args #bounds
             {
-                type Value = ();
-
-                fn code((): ()) -> #ns_http::payload::response::status::Code {
-                    const { #value }
-                }
+                const CODE: #ns_http::payload::response::status::Code = #value;
             }
         }
     });
@@ -160,12 +156,12 @@ pub(crate) fn build(
             quote::quote!(Inline),
         ),
     };
-    let value = quote::quote!(#v_response.#body);
+    let value = quote::quote!(#response.#body);
     let init = match (mode, &body_ty) {
         (Mode::Json, _) => quote::quote!(#ns_json::writing::Body::new(#value)),
-        (Mode::Raw, Type::Reference(reference))
+        (Mode::Raw, Type::Reference(referent))
             if view.is_slice()
-                && reference
+                && referent
                     .lifetime
                     .as_ref()
                     .is_some_and(|lt| lt.ident == "static") =>
@@ -179,7 +175,7 @@ pub(crate) fn build(
     let target = quote::quote!(#name #ty_args);
     let impls = quote::quote! {
         impl #sh_impl
-            #dispatch::Response<'req, 'd, #declaration, #ranges> for #target
+            #dispatch::Response<'req, 'd, #decl, #ranges> for #target
             #sh_where
         {
             type Kind = #dispatch::Sync;
@@ -192,15 +188,15 @@ pub(crate) fn build(
                 #g_sink: #dispatch::Transaction<'req, 'd, #dispatch::Never, #ranges>,
             {
                 let #v_status;
-                let #v_headers;
+                let #v_fields;
                 let #v_body;
                 {
-                    let #v_response = self;
+                    let #response = self;
                     #v_status = #status;
-                    #v_headers = #head;
+                    #v_fields = #head;
                     #v_body = #init;
                 }
-                #v_sink.#method(#v_status, #v_headers, #v_body)
+                #v_sink.#method(#v_status, #v_fields, #v_body)
             }
         }
     };
@@ -208,7 +204,7 @@ pub(crate) fn build(
     Ok(quote::quote! {
         #st
 
-        #status_source
+        #constant
         #impls
     })
 }

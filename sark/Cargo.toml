@@ -16,6 +16,7 @@ sark-client.workspace = true
 sark-http.workspace = true
 
 [dev-dependencies]
+pin-project.workspace = true
 sark-fiber.workspace = true
 sark-h1.workspace = true
 sark-h2.workspace = true

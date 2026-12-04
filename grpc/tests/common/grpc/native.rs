@@ -2,17 +2,16 @@ use std::{cell::Cell, task::Poll};
 
 use dope::core::driver::route::KeyTag;
 use dope::core::executor::task::context::wake::RootWaker;
-use dope::core::executor::task::{self as abi, context};
+use dope::core::executor::task::{self, context};
 use dope::core::io::transfer::Length as _;
 use dope::manifold::network::conn::pool::send;
 use dope::manifold::network::listener::conn;
 use dope::manifold::network::wire::{Identity, terminal};
-use dope_fiber::net::server;
+use dope_fiber::net::{self, server};
 use o3::buffer::write::consume::Consume as _;
-use sark_h2::{
-    conn::CLIENT_PREFACE,
-    frame::{Ack, controls::Settings, numbers::ParseError, payload::Payload},
-};
+use sark_grpc::client::manifold;
+use sark_h2::frame::{Ack, controls::Settings, numbers::ParseError, payload::Payload};
+use sark_http::preface::CLIENT_PREFACE;
 
 pub const ZERO_WINDOW: &[u8] = &[
     0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0,
@@ -30,7 +29,7 @@ pub const CANCELLATION_RESPONSES: &[u8] = b"\
 \0\0\x0f\x01\x05\0\0\0\x05\0\x0bgrpc-status\x010\
 \0\0\x08\x06\0\0\0\0\0cancels!";
 
-// Stream 3 ends with a valid trailers-only gRPC error; its request half stays open.
+/// stream 3 trailers-only error with request half open
 pub const UNIMPLEMENTED_RESPONSE: &[u8] = b"\
 \0\0\x24\x01\x05\0\0\0\x03\x88\x0f\x10\x10application/grpc\
 \0\x0bgrpc-status\x02\x31\x32";
@@ -43,7 +42,7 @@ pub const SPLIT_REUSED_RESPONSE: &[u8] = b"\
 \0\0\x23\x01\x05\0\0\0\x05\x88\x0f\x10\x10application/grpc\
 \0\x0bgrpc-status\x010";
 
-type Io<'scope, 'w, 'd> = dope_fiber::net::Io<'scope, 'w, 'd, Identity, conn::Id<'d, KeyTag<1>>>;
+type Io<'scope, 'w, 'd> = net::Io<'scope, 'w, 'd, Identity, conn::Id<'d, KeyTag<1>>>;
 
 pub struct Peer<'scope, 'w: 'scope, 'd: 'w> {
     io: Io<'scope, 'w, 'd>,
@@ -54,7 +53,7 @@ impl<'scope, 'w: 'scope, 'd: 'w> Peer<'scope, 'w, 'd> {
     pub fn accept(
         listener: server::Handle<'scope, 'w, 'd, Identity, KeyTag<1>>,
         settings: &'d [u8],
-    ) -> impl abi::Fiber<'d, Output = Self> + 'scope {
+    ) -> impl task::Fiber<'d, Output = Self> + 'scope {
         dope_fiber::fiber!('_ => async move {
             let io = listener.accept().await.unwrap_or_else(|error| match error {
                 server::accept::Error::Wait(cause) => panic!("native accept waiter: {:?}", cause.cause()),
@@ -66,10 +65,10 @@ impl<'scope, 'w: 'scope, 'd: 'w> Peer<'scope, 'w, 'd> {
             }
             assert_eq!(&peer.input[..CLIENT_PREFACE.len()], CLIENT_PREFACE);
             peer.input.drain(..CLIENT_PREFACE.len());
-            let ack = Settings::new(Ack::Complete, &[]).expect("empty acknowledgment");
+            let ack = Settings::new(Ack::Complete, &[]);
             loop {
                 match peer.next(|frame| match frame {
-                    Payload::Settings(settings) => Some(settings == ack),
+                    Payload::Settings(settings) => Some(Some(settings) == ack),
                     _ => None,
                 }).await {
                     Some(true) => break,
@@ -81,7 +80,7 @@ impl<'scope, 'w: 'scope, 'd: 'w> Peer<'scope, 'w, 'd> {
         })
     }
 
-    pub fn write(&mut self, bytes: &'d [u8]) -> impl abi::Fiber<'d, Output = ()> + '_ {
+    pub fn write(&mut self, bytes: &'d [u8]) -> impl task::Fiber<'d, Output = ()> + '_ {
         use dope_fiber::net::error::Write;
 
         dope_fiber::fiber!('_ => async move {
@@ -101,7 +100,7 @@ impl<'scope, 'w: 'scope, 'd: 'w> Peer<'scope, 'w, 'd> {
     pub fn next<'a, T: 'a>(
         &'a mut self,
         consume: impl for<'frame> FnOnce(Payload<'frame>) -> T + 'a,
-    ) -> impl abi::Fiber<'d, Output = T> + 'a {
+    ) -> impl task::Fiber<'d, Output = T> + 'a {
         dope_fiber::fiber!('_ => async move {
             loop {
                 match Payload::parse(&self.input) {
@@ -117,7 +116,7 @@ impl<'scope, 'w: 'scope, 'd: 'w> Peer<'scope, 'w, 'd> {
         })
     }
 
-    fn read(&mut self) -> impl abi::Fiber<'d, Output = ()> + '_ {
+    fn read(&mut self) -> impl task::Fiber<'d, Output = ()> + '_ {
         dope_fiber::fiber!('_ => async move {
             let mut input = self.io.read().await.unwrap_or_else(|error| {
                 panic!("client read: {:?}", error.map_ref(terminal::Error::causes))
@@ -126,7 +125,7 @@ impl<'scope, 'w: 'scope, 'd: 'w> Peer<'scope, 'w, 'd> {
                 let bytes = input.as_ref();
                 self.input.extend_from_slice(bytes);
                 let length = bytes.len();
-                input.try_consume(length).expect("client input credit");
+                input.consume_max(length);
             }
         })
     }
@@ -142,7 +141,7 @@ pub enum Sender {
 #[pin_project::pin_project]
 pub struct CancelSender<'a, 'd, F> {
     #[pin]
-    wait: Option<abi::Task<F>>,
+    wait: Option<task::Task<F>>,
     cancel: bool,
     start: Option<(&'a Cell<usize>, RootWaker<'d>)>,
 }
@@ -150,16 +149,16 @@ pub struct CancelSender<'a, 'd, F> {
 impl<'a, 'd, F> CancelSender<'a, 'd, F> {
     pub fn new(wait: F, cancel: bool, count: &'a Cell<usize>, root: RootWaker<'d>) -> Self {
         Self {
-            wait: Some(abi::Task::new(wait)),
+            wait: Some(task::Task::new(wait)),
             cancel,
             start: Some((count, root)),
         }
     }
 }
 
-impl<'d, F, T> abi::Fiber<'d> for CancelSender<'_, 'd, F>
+impl<'d, F, T> task::Fiber<'d> for CancelSender<'_, 'd, F>
 where
-    F: abi::Fiber<'d, Output = Result<T, sark_grpc::client::manifold::Error>>,
+    F: task::Fiber<'d, Output = Result<T, manifold::Error>>,
 {
     type Output = Option<F::Output>;
 

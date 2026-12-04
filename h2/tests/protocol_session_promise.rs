@@ -46,7 +46,8 @@ fn push_registers_stream() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(id.into_u32(), &block)
                 .try_push(2, frame::Block::End)
@@ -54,9 +55,9 @@ fn push_registers_stream() {
         )
         .expect("protocol scenario precondition");
 
-    let ev = conn
-        .ingress()
-        .poll_event()
+    let ev = Session::new(&mut conn)
+        .try_event()
+        .expect("decode input")
         .expect("scenario emits the expected event");
     let (parent, pushed) = match ev {
         Event::PushPromise {
@@ -110,7 +111,8 @@ fn rejects_push_on_tunnel() {
                 let response = Fields::new(&[Entry::new(b":status", status)])
                     .try_encode()
                     .expect("response fixture");
-                conn.ingress()
+                let _ = conn
+                    .ingress()
                     .ingest(
                         &Frame::new(id.into_u32(), &response)
                             .try_headers(Boundary::More, frame::Block::End)
@@ -118,7 +120,7 @@ fn rejects_push_on_tunnel() {
                     )
                     .expect("CONNECT response");
                 assert!(matches!(
-                    conn.ingress().poll_event(),
+                    Session::new(&mut conn).try_event().expect("decode input"),
                     Some(Event::Head { .. })
                 ));
             }
@@ -147,9 +149,10 @@ fn rejects_push_on_tunnel() {
                     ))))
                 );
             } else {
-                result.expect("unconnected stream accepts push");
+                let _ = result.expect("unconnected stream accepts push");
                 if partial {
-                    conn.ingress()
+                    let _ = conn
+                        .ingress()
                         .ingest(
                             &Frame::new(id.into_u32(), &block[split..])
                                 .try_continue(frame::Block::End)
@@ -158,7 +161,7 @@ fn rejects_push_on_tunnel() {
                         .expect("complete push");
                 }
                 assert!(matches!(
-                    conn.ingress().poll_event(),
+                    Session::new(&mut conn).try_event().expect("decode input"),
                     Some(Event::PushPromise { .. })
                 ));
             }
@@ -168,12 +171,10 @@ fn rejects_push_on_tunnel() {
 
 #[test]
 fn push_resumes_event() {
-    let mut conn =
-        Connection::<ClientRole, rules::RetainRaw, Shared, Authority>::with_config(Config {
-            event_capacity: 2,
-            ..Config::default()
-        })
-        .expect("protocol scenario precondition");
+    let mut conn = Connection::<ClientRole, rules::RetainRaw, Shared, Authority>::with_config(
+        Config::default(),
+    )
+    .expect("protocol scenario precondition");
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
@@ -209,22 +210,22 @@ fn push_resumes_event() {
             .expect("protocol fixture"),
     );
 
-    assert!(conn.ingress().ingest(&wire) == Err(Error::EventFull { used: 2, limit: 2 }));
+    let _ = conn
+        .ingress()
+        .ingest(&wire)
+        .expect("buffer ping and promise");
     assert!(
-        matches!(conn.ingress().poll_event(), Some(Event::Ping { opaque, .. }) if opaque == [1; 8])
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Ping { opaque, .. }) if opaque == [1; 8])
     );
     assert!(
-        matches!(conn.ingress().poll_event(), Some(Event::Ping { opaque, .. }) if opaque == [2; 8])
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Ping { opaque, .. }) if opaque == [2; 8])
     );
-    conn.ingress()
-        .resume()
-        .expect("protocol scenario precondition");
     assert!(
-        matches!(conn.ingress().poll_event(), Some(Event::PushPromise {
-            stream_id,
-            promised_stream_id,
-            ..
-        }) if stream_id == Id::new(1).expect("fixture domain") && promised_stream_id == Id::new(2).expect("fixture domain"))
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::PushPromise {
+        stream_id,
+        promised_stream_id,
+        ..
+    }) if stream_id == Id::new(1).expect("fixture domain") && promised_stream_id == Id::new(2).expect("fixture domain"))
     );
 }
 
@@ -245,7 +246,8 @@ fn accepts_push_on_open() {
             == (Some(stream::State::Open))
     );
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(
                 1,
@@ -257,7 +259,7 @@ fn accepts_push_on_open() {
         .expect("protocol scenario precondition");
 
     assert!(
-        matches!(conn.ingress().poll_event(), Some(Event::PushPromise {
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::PushPromise {
             stream_id,
             promised_stream_id,
             ..
@@ -290,15 +292,17 @@ fn rejects_content_push() {
     .expect("protocol fixture");
     let split = block.len() / 2;
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block[..split])
                 .try_push(2, frame::Block::More)
                 .expect("protocol fixture"),
         )
         .expect("protocol scenario precondition");
-    assert!(conn.ingress().poll_event().is_none());
-    conn.ingress()
+    assert!(conn.next().is_none());
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block[split..])
                 .try_continue(frame::Block::End)
@@ -306,7 +310,7 @@ fn rejects_content_push() {
         )
         .expect("protocol scenario precondition");
 
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
     assert!(
         (Wire::new(conn.output().0)
             .try_reset()
@@ -341,7 +345,8 @@ fn accepts_empty_head_push() {
     .try_encode()
     .expect("protocol fixture");
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_push(2, frame::Block::End)
@@ -350,7 +355,7 @@ fn accepts_empty_head_push() {
         .expect("protocol scenario precondition");
 
     assert!(
-        matches!(conn.ingress().poll_event(), Some(Event::PushPromise {
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::PushPromise {
             promised_stream_id,
             ..
         }) if promised_stream_id == Id::new(2).expect("fixture domain"))
@@ -369,7 +374,8 @@ fn accepts_empty_head_push() {
     ])
     .try_encode()
     .expect("HEAD response block");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(2, &response)
                 .try_headers(Boundary::End, frame::Block::End)
@@ -377,7 +383,7 @@ fn accepts_empty_head_push() {
         )
         .expect("HEAD response ingress");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::Head { stream_id, boundary: Boundary::End, .. })
             if stream_id == Id::new(2).expect("fixture domain")
     ));
@@ -393,7 +399,8 @@ fn post_goaway_refuses_push() {
             .try_start()
             .expect("request fixture");
         if split != 0 {
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest(
                     &Frame::new(1, &block[..split])
                         .try_push(2, frame::Block::More)
@@ -411,9 +418,9 @@ fn post_goaway_refuses_push() {
             frame.try_continue(frame::Block::End)
         }
         .expect("protocol fixture");
-        conn.ingress().ingest(&wire).expect("refused push");
+        let _ = conn.ingress().ingest(&wire).expect("refused push");
         assert!(!conn.status().streams().get(promised).is_some());
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
         assert_eq!(
             Wire::new(conn.output().0)
                 .try_reset()
@@ -434,6 +441,6 @@ fn post_goaway_refuses_push() {
                 endpoint: Endpoint::Client,
             })) if actual == promised && last == promised
         ));
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
     }
 }

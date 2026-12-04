@@ -71,7 +71,10 @@ impl<'d> Tick<'d> {
         app: impl executor::raw::App<'d>,
         core: &mut Core<'_, 'd, Q, impl Report<Event = crate::common::Reported>>,
     ) -> (
-        lending::Result<Infallible, Result<(), drive::Error>, Q::Error>,
+        Result<
+            Result<(), drive::Error>,
+            lending::Error<Infallible, Result<(), drive::Error>, Q::Error>,
+        >,
         bool,
     ) {
         let target = self.target;

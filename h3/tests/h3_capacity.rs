@@ -4,7 +4,11 @@ use sark_http::field::literal;
 use sark_http::field::metadata::block;
 
 use crate::common::{
-    conn::{Connection as _, next_event},
+    conn::{
+        Connection as _,
+        build::{self, Fields as _},
+        next_event,
+    },
     field::entry,
     message::{
         capacity::{Capacity as _, Request},
@@ -17,7 +21,7 @@ pub mod common;
 use std::num::NonZero;
 
 use dope_quic::wire::stream::Id;
-use sark_core::{manifold, manifold::stream::Boundary};
+use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection, Error,
@@ -26,13 +30,11 @@ use sark_h3::{
         io::{Receive, Send},
         options::{Config, Ingress, Streams, plan},
     },
-    frame::{
-        Payload, STREAM_TYPE_CONTROL, STREAM_TYPE_PUSH, TYPE_DATA, TYPE_HEADERS, TYPE_SETTINGS,
-    },
+    frame::{Payload, STREAM_TYPE_CONTROL, TYPE_DATA, TYPE_HEADERS, TYPE_SETTINGS},
     qpack::encoder::Encoder,
     stream::UniType,
 };
-use sark_http::{field::metadata::section::rules::RetainRaw, payload::response::Body as _};
+use sark_http::field::metadata::section::rules::{RejectPush, RetainRaw};
 
 #[test]
 fn reuses_bounded_queues() {
@@ -40,17 +42,12 @@ fn reuses_bounded_queues() {
     let result =
         Receive::new(&mut events).stop(Id::new(0).expect("stream ID"), None, Code::from_u16(1));
     assert!(result.is_ok(), "first stop must fit the event queue");
-    let (error, charge) = Receive::new(&mut events)
-        .stop(Id::new(4).expect("stream ID"), None, Code::from_u16(1))
-        .expect_err("full event queue rejects the stop");
+    let stop =
+        Receive::new(&mut events).stop(Id::new(4).expect("stream ID"), None, Code::from_u16(1));
     assert!(
-        error
-            == Error::EventCapacity {
-                len: 1,
-                capacity: 1
-            }
+        matches!(stop, Err((Error::EventCapacity { len: 1, capacity: 1 }, charge)) if charge.is_empty()),
+        "full event queue rejects the stop"
     );
-    assert!(charge.is_empty());
     assert!(next_event(&mut events).expect("capacity event").is_some());
     let result =
         Receive::new(&mut events).stop(Id::new(4).expect("stream ID"), None, Code::from_u16(1));
@@ -66,7 +63,7 @@ fn reuses_bounded_queues() {
         Send::new(&mut writes).data(
             Id::new(0).expect("stream ID"),
             b"b",
-            manifold::stream::Boundary::More
+            Boundary::More
         ) == Err(Error::QueueRegular {
             queued: 1,
             additional: 1,
@@ -168,9 +165,7 @@ fn step_yields_before_event() {
 
 #[test]
 fn step_yields_before_idle() {
-    let mut wire = Vec::new();
-    STREAM_TYPE_CONTROL.encode(&mut wire).expect("varint");
-    Payload::encode(TYPE_SETTINGS, &[], &mut wire).expect("capacity frame");
+    let mut wire = build::try_settings(&[]).expect("control stream settings");
     Payload::encode(VarInt::from_u8(0x21), &[], &mut wire).expect("capacity frame");
 
     let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
@@ -237,12 +232,7 @@ fn ready_streams_rotate() {
 #[test]
 fn segmentation_matches() {
     fn drain(
-        conn: &mut Connection<
-            'static,
-            sark_http::field::metadata::section::rules::RetainRaw,
-            sark_http::field::metadata::section::rules::RejectPush,
-            block::Plan,
-        >,
+        conn: &mut Connection<'static, RetainRaw, RejectPush, block::Plan>,
     ) -> Vec<(u8, Boundary, Vec<u8>)> {
         let mut events = Vec::new();
         while let Some(event) = next_event(conn).expect("capacity event") {
@@ -254,7 +244,11 @@ fn segmentation_matches() {
                     events.push((
                         1,
                         message.boundary(),
-                        data.iter().flat_map(IntoIterator::into_iter).flatten().copied().collect::<Vec<_>>(),
+                        data.iter()
+                            .flat_map(IntoIterator::into_iter)
+                            .flatten()
+                            .copied()
+                            .collect::<Vec<_>>(),
                     ));
                 }
                 other => assert!(matches!(other, Event::Headers { .. } | Event::Data { .. })),
@@ -308,15 +302,13 @@ fn push_is_atomic() {
     let mut encoder = Encoder::new();
     (encoder.encode(3, [literal!(entry(b":status", b"200"))], &mut block))
         .expect("capacity fixture satisfies its declared invariants");
-    let mut wire = Vec::new();
-    STREAM_TYPE_PUSH.encode(&mut wire).expect("varint");
-    VarInt::ZERO.encode(&mut wire).expect("varint");
+    let mut wire = VarInt::ZERO.try_stream(&[]).expect("push stream prefix");
     Payload::encode(TYPE_HEADERS, &block, &mut wire).expect("capacity frame");
     Payload::encode(TYPE_DATA, b"push-body", &mut wire).expect("capacity frame");
 
     let mut conn = plan::Config::new(Config::single())
         .expect("capacity configuration")
-        .build::<RetainRaw, Authority>(Role::Client)
+        .build::<RetainRaw, Authority, block::Response>()
         .expect("capacity fixture satisfies its declared invariants");
     conn.allow_push(Role::Client, 0).expect("push grant");
     Send::new(&mut conn)
@@ -332,7 +324,7 @@ fn push_is_atomic() {
     Payload::encode(TYPE_HEADERS, &block, &mut origin).expect("origin response");
     origin.extend(
         VarInt::ZERO
-            .try_promise(&Authority.try_request().expect("promised GET"))
+            .try_promise(&Authority.try_block().expect("promised GET"))
             .expect("push promise"),
     );
     Receive::new(&mut conn)
@@ -432,32 +424,34 @@ fn stream_slots_are_reused() {
 #[test]
 fn critical_is_singleton() {
     let mut conn = Connection::<_, _, block::Plan>::try_bounded().expect("capacity connection");
-    let mut kind = Vec::new();
-    STREAM_TYPE_CONTROL.encode(&mut kind).expect("varint");
-    (Receive::new(&mut conn).borrowed(Id::new(2).expect("stream ID"), &kind, Boundary::More))
-        .expect("capacity fixture satisfies its declared invariants");
-    let (error, charge) = Receive::new(&mut conn)
-        .reset(Id::new(2).expect("stream ID"), None, Code::from_u16(0))
-        .expect_err("critical stream cannot reset");
-    assert!(error == Error::ClosedCriticalStream(2));
-    assert!(charge.is_empty());
+    let kind = STREAM_TYPE_CONTROL.pack();
+    (Receive::new(&mut conn).borrowed(
+        Id::new(2).expect("stream ID"),
+        kind.as_ref(),
+        Boundary::More,
+    ))
+    .expect("capacity fixture satisfies its declared invariants");
+    let reset =
+        Receive::new(&mut conn).reset(Id::new(2).expect("stream ID"), None, Code::from_u16(0));
     assert!(
-        Receive::new(&mut conn).borrowed(Id::new(6).expect("stream ID"), &kind, Boundary::More)
-            == Err(Error::CriticalExists {
-                kind: UniType::Control,
-                existing: 2,
-                attempted: 6,
-            })
+        matches!(reset, Err((Error::ClosedCriticalStream(2), charge)) if charge.is_empty()),
+        "critical stream cannot reset"
+    );
+    assert!(
+        Receive::new(&mut conn).borrowed(
+            Id::new(6).expect("stream ID"),
+            kind.as_ref(),
+            Boundary::More
+        ) == Err(Error::CriticalExists {
+            kind: UniType::Control,
+            existing: 2,
+            attempted: 6,
+        })
     );
 }
 
 fn headers(
-    conn: &mut Connection<
-        '_,
-        sark_http::field::metadata::section::rules::RetainRaw,
-        sark_http::field::metadata::section::rules::RejectPush,
-        block::Plan,
-    >,
+    conn: &mut Connection<'_, RetainRaw, RejectPush, block::Plan>,
     stream: Id,
     boundary: Boundary,
 ) {

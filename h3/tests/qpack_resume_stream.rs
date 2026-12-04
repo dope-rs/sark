@@ -4,25 +4,26 @@ pub mod common;
 use std::time::{Duration, Instant};
 
 use common::{
-    conn::bridge::{Pair, try_receive, try_send},
+    conn::bridge::Pair,
     field::entry,
-    ledger::Section as _,
+    ledger::{Encoder as _, Section as _},
+    message::{Frame as _, capacity::Capacity as _},
 };
 use dope_quic::wire::stream::Id;
+use o3::buffer::write::Sink as _;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{event::Event, io::Step, options},
-    frame::{Payload, STREAM_TYPE_QPACK_ENCODER, TYPE_DATA, TYPE_HEADERS},
+    frame::{STREAM_TYPE_QPACK_ENCODER, TYPE_DATA, TYPE_HEADERS},
     manifold::Session,
     qpack::encoder::Encoder,
 };
-use sark_http::{field::literal, payload::response::Body as _};
+use sark_http::field::literal;
 
 #[test]
 fn encoder_resumes_request() {
     let dynamic = literal!(entry(b"x-resume", b"retained"));
-    let mut encoder = Encoder::try_bounded(256, 8).expect("encoder");
-    encoder.set_blocked(1);
+    let mut encoder = Encoder::try_dynamic(256, 8, 1).expect("encoder");
     encoder.encode_for(8, [dynamic]).expect("dynamic entry");
     let setup = encoder.take_wire();
     let section = encoder
@@ -37,65 +38,54 @@ fn encoder_resumes_request() {
             ],
         )
         .expect("blocked request");
-    let mut head = Vec::new();
-    Payload::encode(TYPE_HEADERS, &section.into_wire(), &mut head).expect("HEADERS frame");
-    let mut data = Vec::new();
-    Payload::encode(TYPE_DATA, b"ready", &mut data).expect("DATA frame");
+    let head = section
+        .into_wire()
+        .try_frame(TYPE_HEADERS)
+        .expect("HEADERS frame");
+    let data = b"ready".try_frame(TYPE_DATA).expect("DATA frame");
     let mut input = Vec::new();
-    STREAM_TYPE_QPACK_ENCODER
-        .encode(&mut input)
-        .expect("encoder stream type");
-    input.extend_from_slice(&setup);
+    input
+        .write_slices([STREAM_TYPE_QPACK_ENCODER.pack().as_ref(), &setup])
+        .expect("encoder input");
 
     let Pair {
         mut server,
         mut client,
         mut space,
-    } = Pair::try_new(|_| {}).expect("QUIC pair");
-    let mut config = options::Config::default();
+    } = Pair::try_new().expect("QUIC pair");
+    let mut config = options::Config::qpack();
     config.streams.capacity = 1;
-    config.qpack.decoder.table_bytes = 256;
-    config.qpack.decoder.blocked_streams = 1;
     let mut h3 = Session::<_, block::Plan>::with_config(config).expect("H3 server");
-    let id = client.with_scope(|mut scope| {
-        scope
-            .streams()
-            .send()
-            .open_bidi()
-            .expect("request stream")
-            .id()
-    });
+    let id = client.access(|mut scope| scope.sender().open_bidi().expect("request stream").id());
     assert_eq!(id, Id::ZERO);
     let mut now = Instant::now();
     for (bytes, finish) in [(&head, false), (&data, true)] {
-        client.with_scope(|mut scope| {
-            let mut streams = scope.streams();
-            let send = streams.view().resolve_send(id).expect("request stream");
-            streams.send().send(send, bytes).expect("request bytes");
+        client.access(|mut scope| {
+            let send = scope.registry().resolve_send(id).expect("request stream");
+            scope.sender().send(send, bytes).expect("request bytes");
             if finish {
-                streams.send().finish(send).expect("request FIN");
+                scope.sender().finish(send).expect("request FIN");
             }
         });
         now = client.view().send_at(now + Duration::from_millis(1));
-        try_send(&mut space, &mut client, &mut server, now, |_| {}).expect("request transfer");
-        try_receive(&mut h3, &mut server).expect("blocked ingress");
-        server.with_scope(|mut scope| {
+        Pair::try_send(&mut space, &mut client, &mut server, now).expect("request transfer");
+        Pair::try_receive(&mut h3, &mut server).expect("blocked ingress");
+        server.access(|mut scope| {
             assert!(matches!(
                 h3.ingress().consume(&mut scope, |_| ()),
                 Ok(Step::Idle)
             ));
         });
     }
-    client.with_scope(|mut scope| {
-        let mut streams = scope.streams();
-        let send = streams.send().open_uni().expect("encoder stream");
+    client.access(|mut scope| {
+        let send = scope.sender().open_uni().expect("encoder stream");
         assert_eq!(send.id().get(), 2);
-        streams.send().send(send, &input).expect("encoder bytes");
+        scope.sender().send(send, &input).expect("encoder bytes");
     });
     now = client.view().send_at(now + Duration::from_millis(1));
-    try_send(&mut space, &mut client, &mut server, now, |_| {}).expect("encoder transfer");
-    try_receive(&mut h3, &mut server).expect("encoder ingress");
-    server.with_scope(|mut scope| {
+    Pair::try_send(&mut space, &mut client, &mut server, now).expect("encoder transfer");
+    Pair::try_receive(&mut h3, &mut server).expect("encoder ingress");
+    server.access(|mut scope| {
         let head = h3
             .ingress()
             .consume(&mut scope, |event| {
@@ -107,9 +97,9 @@ fn encoder_resumes_request() {
         let data = h3
             .ingress()
             .consume(&mut scope, |event| {
-                matches!(event, Event::Data { message, data }
+                matches!(event, Event::Data { message, data: Some(data) }
                     if message.stream_id() == id && message.boundary() == Boundary::End
-                        && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"ready".iter().copied()))
+                        && data.into_iter().flatten().eq(b"ready"))
             })
             .expect("consume resumed DATA");
         assert!(matches!(data, Step::Item(true)));

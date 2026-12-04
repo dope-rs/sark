@@ -1,4 +1,4 @@
-use std::{iter, ops::ControlFlow};
+use std::ops::ControlFlow;
 
 use o3::buffer::{pool, segments};
 use sark_h2::{
@@ -24,7 +24,10 @@ use sark_h2::{
     stream::Id,
 };
 
-use crate::common::capacity::{POST, Upload};
+use crate::common::{
+    capacity::{POST, Upload},
+    protocol::Session,
+};
 
 #[test]
 fn large_block_grows_output() {
@@ -153,11 +156,11 @@ fn continuation_retries() {
             assert_eq!(offset, body.len().get());
         }
 
-        server
+        let _ = server
             .ingress()
             .ingest(&prefix[..len])
             .expect("peer preface");
-        server
+        let _ = server
             .ingress()
             .ingest_owned(
                 body.into_storage()
@@ -165,20 +168,24 @@ fn continuation_retries() {
                     .expect("independent header owner"),
             )
             .expect("decode retained headers");
-        let (stream, boundary, fields) = iter::from_fn(|| server.ingress().poll_event())
-            .find_map(|event| match event {
-                Event::Head {
-                    stream_id: stream,
-                    head,
-                    boundary,
-                    ..
-                } => Some((stream, boundary, head.into_parts().0)),
-                _ => None,
-            })
-            .expect("decoded request");
-        assert_eq!(stream.id(), id);
-        assert!(matches!(boundary, Boundary::End));
-        assert_eq!(fields.get(b"x-span"), Some(value.as_slice()));
+        let mut found = false;
+        while let Some(event) = Session::new(&mut server)
+            .try_event()
+            .expect("decode request")
+        {
+            if let Event::Head {
+                stream_id: sid,
+                boundary,
+                head,
+            } = &event
+            {
+                assert_eq!(sid.id(), id);
+                assert_eq!(*boundary, Boundary::End);
+                assert_eq!(head.fields().get(b"x-span"), Some(value.as_slice()));
+                found = true;
+            }
+        }
+        assert!(found);
     }
 }
 
@@ -260,15 +267,18 @@ fn headers_ignore_headroom() {
         .headers()
         .request(POST, Boundary::More)
         .expect("capacity fixture");
-    server
+    let _ = server
         .ingress()
         .ingest(client.output().0)
         .expect("ingest headers without consuming egress headroom");
     assert_eq!(server.queued(), out_len);
-    assert!(matches!(server.ingress().poll_event(), Some(Event::Head {
-            stream_id: received,
-            ..
-        }) if received == id));
+    assert!(matches!(
+        Session::new(&mut server).try_event().expect("decode input"),
+        Some(Event::Head {
+        stream_id: received,
+        ..
+    }) if received == id
+    ));
 }
 
 #[test]
@@ -287,11 +297,11 @@ fn peer_limit_is_atomic() {
         .request(POST, Boundary::More)
         .expect("capacity fixture");
     let mut server = Connection::<ServerRole>::try_new().expect("construct the response server");
-    server
+    let _ = server
         .ingress()
         .ingest(client.output().0)
         .expect("ingest the limited peer request");
-    while server.ingress().poll_event().is_some() {}
+    Session::new(&mut server).try_drain().expect("drain input");
     server.transfer().drain(usize::MAX);
     let state = server
         .status()
@@ -362,11 +372,11 @@ fn local_limit_is_atomic() {
         ..Config::default()
     })
     .expect("construct the locally bounded response server");
-    server
+    let _ = server
         .ingress()
         .ingest(client.output().0)
         .expect("ingest the response request");
-    while server.ingress().poll_event().is_some() {}
+    Session::new(&mut server).try_drain().expect("drain input");
     server.transfer().drain(usize::MAX);
     let active = server.status().streams().get(id);
     let state = active.map(|(_, value)| value.state());

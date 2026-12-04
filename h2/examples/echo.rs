@@ -104,7 +104,7 @@ fn serve<'run>(
                 no_delay: Some(option::Switch::On),
                 ..Default::default()
             },
-            transport: tcp::Config::for_tcp(Some(socket::Reuse::Port), None),
+            transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
             egress: Default::default(),
         },
         settings::Receive::fixed::<1024, { 64 << 10 }>(),

@@ -47,9 +47,12 @@ fn rapid_reset_is_distinct() {
                 .try_reset(ErrorCode::Cancel)
                 .expect("protocol fixture"),
         );
-        match conn.ingress().ingest(&bytes) {
+        match conn
+            .ingress()
+            .ingest(&bytes)
+            .and_then(|_| Session::new(&mut conn).try_drain())
+        {
             Ok(()) => {
-                while conn.ingress().poll_event().is_some() {}
                 conn.transfer().drain(usize::MAX);
             }
             Err(e) => {
@@ -77,8 +80,12 @@ fn ping_flood_is_bounded() {
         .expect("ping fixture");
     let mut hit = false;
     for _ in 0..400_000 {
-        match conn.ingress().ingest(&ping) {
-            Ok(()) => while conn.ingress().poll_event().is_some() {},
+        match conn
+            .ingress()
+            .ingest(&ping)
+            .and_then(|_| Session::new(&mut conn).try_drain())
+        {
+            Ok(()) => {}
             Err(e) => {
                 assert!(
                     matches!(e, Error::OutputAppend(cause)
@@ -107,14 +114,15 @@ fn completions_stay_bounded() {
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     let mut id = 1u32;
     for _ in 0..1000 {
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(id, &block)
                     .try_headers(Boundary::End, frame::Block::End)
                     .expect("protocol fixture"),
             )
             .expect("complete request HEADERS fit ingress");
-        while conn.ingress().poll_event().is_some() {}
+        Session::new(&mut conn).try_drain().expect("drain input");
         conn.streams()
             .headers()
             .respond(
@@ -134,14 +142,15 @@ fn late_reset_frames() {
     let mut conn = Session::<ServerRole>::try_connect().expect("primed server");
     let block = Fields::new(&GET).encode_never();
     for id in (1..=513).step_by(2) {
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(id, &block)
                     .try_headers(Boundary::More, frame::Block::End)
                     .expect("request frame"),
             )
             .expect("admitted request");
-        let key = match conn.ingress().poll_event() {
+        let key = match Session::new(&mut conn).try_event().expect("decode input") {
             Some(Event::Head { stream_id: key, .. }) => key,
             _ => panic!("expected request HEADERS"),
         };
@@ -153,7 +162,8 @@ fn late_reset_frames() {
     assert_eq!(conn.status().streams().active_len(), 0);
 
     let window = conn.status().flow().recv_window().value();
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, b"x")
                 .try_padded(Boundary::More, 7)
@@ -167,21 +177,23 @@ fn late_reset_frames() {
     );
     conn.transfer().drain(usize::MAX);
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &INDEXED_AUTHORITY[..2])
                 .try_headers(Boundary::End, frame::Block::More)
                 .expect("late HEADERS"),
         )
         .expect("closed HEADERS keep HPACK state");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &INDEXED_AUTHORITY[2..])
                 .try_continue(frame::Block::End)
                 .expect("late CONTINUATION"),
         )
         .expect("closed CONTINUATION updates HPACK table");
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
     assert_eq!(
         Wire::new(conn.output().0).try_reset().expect("reset frame"),
         Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed))
@@ -191,14 +203,15 @@ fn late_reset_frames() {
         .try_encode()
         .expect("request pseudo headers");
     block.extend_from_slice(FIRST_DYNAMIC);
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(515, &block)
                 .try_headers(Boundary::End, frame::Block::End)
                 .expect("indexed request frame"),
         )
         .expect("later request uses the closed stream's HPACK update");
-    let head = match conn.ingress().poll_event() {
+    let head = match Session::new(&mut conn).try_event().expect("decode input") {
         Some(Event::Head { head, .. }) => head.into_parts().0,
         _ => panic!("expected request HEADERS"),
     };
@@ -251,7 +264,8 @@ fn rejects_unknown_size() {
 fn rejects_empty_followup() {
     let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_headers(Boundary::More, frame::Block::More)
@@ -268,7 +282,8 @@ fn rejects_empty_followup() {
 #[test]
 fn caps_continuations() {
     let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &[])
                 .try_headers(Boundary::More, frame::Block::More)
@@ -279,7 +294,8 @@ fn caps_continuations() {
         .try_continue(frame::Block::More)
         .expect("protocol fixture");
     for _ in 0..64 {
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(&frame)
             .expect("continuation within limit");
     }
@@ -302,19 +318,21 @@ fn default_caps_streams() {
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     let mut id = 1u32;
     for _ in 0..256 {
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(id, &block)
                     .try_headers(Boundary::More, frame::Block::End)
                     .expect("protocol fixture"),
             )
             .expect("admitted stream HEADERS fit ingress");
-        while conn.ingress().poll_event().is_some() {}
+        Session::new(&mut conn).try_drain().expect("drain input");
         id += 2;
     }
     assert_eq!(conn.status().streams().active_len(), 256);
     conn.transfer().drain(usize::MAX);
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(id, &block)
                 .try_headers(Boundary::More, frame::Block::End)

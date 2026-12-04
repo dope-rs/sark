@@ -1,16 +1,9 @@
 use dope_quic::wire::varint::VarInt;
 use o3::{alloc, buffer::write::Sink};
-use sark_h3::{
-    frame,
-    frame::{
-        Payload, STREAM_TYPE_CONTROL, STREAM_TYPE_PUSH, TYPE_CANCEL_PUSH, TYPE_PUSH_PROMISE,
-        TYPE_SETTINGS,
-    },
-    qpack::encoder,
-};
+use sark_h3::frame::{self, STREAM_TYPE_PUSH, TYPE_CANCEL_PUSH, TYPE_PUSH_PROMISE};
 use sark_http::field::{self, literal, metadata::section::rules};
 
-use crate::common::{conn::build::Fields as _, field::entry, message::Frame as _};
+use crate::common::{conn::build, field::entry, message::Frame as _};
 
 #[derive(Clone, Copy)]
 pub struct Authority;
@@ -18,12 +11,6 @@ pub struct Authority;
 impl rules::Push for Authority {
     const SCHEMES: Option<&[&[u8]]> = Some(&[b"https"]);
     const AUTHORITIES: Option<&[&[u8]]> = Some(&[b"example.test"]);
-}
-
-impl Authority {
-    pub fn try_request(self) -> Result<Vec<u8>, encoder::Error> {
-        self.try_block()
-    }
 }
 
 impl field::Source for Authority {
@@ -73,14 +60,7 @@ impl Push for VarInt {
         self.pack().as_ref().try_frame(TYPE_CANCEL_PUSH)
     }
     fn try_control(self) -> Result<Vec<u8>, frame::EncodeError> {
-        let mut wire = Vec::new();
-        STREAM_TYPE_CONTROL
-            .encode(&mut wire)
-            .map_err(|error| frame::EncodeError::Reserve {
-                required: usize::from(STREAM_TYPE_CONTROL.encoded_len()),
-                error,
-            })?;
-        Payload::encode(TYPE_SETTINGS, &[], &mut wire)?;
+        let mut wire = build::try_settings(&[])?;
         let cancel = self.try_cancel()?;
         wire.write_slice(&cancel)
             .map_err(|error| frame::EncodeError::Reserve {

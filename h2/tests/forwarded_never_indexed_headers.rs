@@ -22,18 +22,16 @@ fn forwards_never_indexed() {
     let wire = Frame::new(1, &block)
         .try_headers(Boundary::End, Block::End)
         .expect("request frame");
-    source
+    let _ = source
         .ingress()
         .ingest(&wire)
         .expect("decode never-indexed fields");
-    let held = source
-        .ingress()
-        .poll_event()
-        .and_then(|event| match event {
-            Event::Head { head, .. } => Some(head),
-            _ => None,
-        })
-        .expect("retained request fields");
+    let Some(Event::Head { head: held, .. }) = Session::new(&mut source)
+        .try_event()
+        .expect("decode request")
+    else {
+        panic!("retained request fields");
+    };
     drop(source);
 
     let mut forward = Connection::<ClientRole>::try_new().expect("forwarding connection");
@@ -49,18 +47,16 @@ fn forwards_never_indexed() {
     Session::new(&mut target)
         .try_prime()
         .expect("target preface");
-    target
+    let _ = target
         .ingress()
         .ingest(forward.output().0)
         .expect("decode forwarded fields");
-    let fields = target
-        .ingress()
-        .poll_event()
-        .and_then(|event| match event {
-            Event::Head { head, .. } => Some(head),
-            _ => None,
-        })
-        .expect("forwarded request fields");
+    let Some(Event::Head { head: fields, .. }) = Session::new(&mut target)
+        .try_event()
+        .expect("decode forwarded request")
+    else {
+        panic!("forwarded request fields");
+    };
     assert!(
         fields
             .fields()

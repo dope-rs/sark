@@ -10,7 +10,7 @@ use common::{
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole,
-    conn::{Error, config::Config, event::Event, machine::Connection},
+    conn::{event::Event, machine::Connection},
     frame::{Ack, Block, numbers::ErrorCode},
     hpack::encode::Encoder,
 };
@@ -19,12 +19,11 @@ use sark_http::field::metadata::map::record::Entry;
 #[test]
 fn keeps_initial_phase() {
     for chunk in [NonZero::<usize>::MAX, NonZero::<usize>::MIN] {
-        let mut conn = Connection::<ClientRole>::with_config(Config {
-            event_capacity: 1,
-            ..Config::default()
-        })
-        .expect("single-event client");
-        conn.ingress().poll_event().expect("initial preface event");
+        let mut conn = Connection::<ClientRole>::try_new().expect("client");
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .expect("initial preface event");
         Session::new(&mut conn).try_prime().expect("peer preface");
         let stream = Session::new(&mut conn).try_open().expect("request");
         let mut encoder = Encoder::try_new(4096).expect("peer encoder");
@@ -38,7 +37,7 @@ fn keeps_initial_phase() {
             .try_split(chunk)
             .expect("informational frames")
         {
-            conn.ingress().ingest(&wire).expect("informational ingress");
+            let _ = conn.ingress().ingest(&wire).expect("informational ingress");
         }
         let block = Fields::new(&[
             Entry::new(b":status", b"200"),
@@ -50,51 +49,40 @@ fn keeps_initial_phase() {
         let frames = Fragments::new(stream, Boundary::More, &block)
             .try_split(chunk)
             .expect("final frames");
-        for (index, wire) in frames.iter().enumerate() {
-            let result = conn.ingress().ingest(wire);
-            if index + 1 == frames.len() {
-                assert!(matches!(
-                    result,
-                    Err(Error::EventFull { used: 1, limit: 1 })
-                ));
-            } else {
-                result.expect("non-final fragment needs no event slot");
-            }
+        for wire in frames {
+            let _ = conn.ingress().ingest(&wire).expect("buffer final response");
         }
-        assert!(matches!(
-            conn.ingress().poll_event(),
-            Some(Event::Head {
+        assert!(
+            matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Head {
                 stream_id,
-                head,
+                ref head,
                 boundary: Boundary::More,
-            }) if stream_id == stream && head.fields().get(b":status") == Some(b"103".as_slice())
-        ));
-        conn.ingress().resume().expect("resume final response once");
-        assert!(matches!(
-            conn.ingress().poll_event(),
-            Some(Event::Head {
+            }) if stream_id == stream && head.fields().get(b":status") == Some(b"103".as_slice()))
+        );
+        assert!(
+            matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Head {
                 stream_id,
-                head,
+                ref head,
                 boundary: Boundary::More,
             }) if stream_id == stream
                 && head.fields().get(b":status") == Some(b"200".as_slice())
-                && head.fields().get(b"x-phase") == Some(b"retained".as_slice())
-        ));
+                && head.fields().get(b"x-phase") == Some(b"retained".as_slice()))
+        );
         let data = Frame::new(stream.into_u32(), b"body")
             .try_data(Boundary::End)
             .expect("final DATA");
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(&data)
             .expect("DATA follows final response");
-        assert!(matches!(
-            conn.ingress().poll_event(),
-            Some(Event::Data {
-                data,
+        assert!(
+            matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Data {
+                ref data,
                 boundary: Boundary::End,
                 ..
-            }) if data.contiguous() == Some(b"body".as_slice())
-        ));
-        assert!(conn.ingress().poll_event().is_none());
+            }) if data.contiguous() == Some(b"body".as_slice()))
+        );
+        assert!(conn.next().is_none());
     }
 }
 
@@ -116,9 +104,12 @@ fn informational_cannot_end() {
                 .try_split(chunk)
                 .expect("response frames")
             {
-                conn.ingress().ingest(&wire).expect("response ingress");
+                let _ = conn.ingress().ingest(&wire).expect("response ingress");
             }
-            let event = conn.ingress().poll_event().expect("response disposition");
+            let event = Session::new(&mut conn)
+                .try_event()
+                .expect("decode input")
+                .expect("response disposition");
             if status == b"103" {
                 assert!(matches!(
                     event,
@@ -147,12 +138,11 @@ fn informational_cannot_end() {
 #[test]
 fn data_needs_final() {
     for interim in [false, true] {
-        let mut conn = Connection::<ClientRole>::with_config(Config {
-            event_capacity: 1,
-            ..Config::default()
-        })
-        .expect("single-event client");
-        conn.ingress().poll_event().expect("initial preface event");
+        let mut conn = Connection::<ClientRole>::try_new().expect("client");
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .expect("initial preface event");
         Session::new(&mut conn).try_prime().expect("peer preface");
         let stream = Session::new(&mut conn).try_open().expect("request");
         if interim {
@@ -162,38 +152,37 @@ fn data_needs_final() {
             let wire = Frame::new(stream.into_u32(), &block)
                 .try_headers(Boundary::More, Block::End)
                 .expect("informational frame");
-            conn.ingress().ingest(&wire).expect("informational ingress");
-            conn.ingress().poll_event().expect("informational event");
+            let _ = conn.ingress().ingest(&wire).expect("informational ingress");
+            Session::new(&mut conn)
+                .try_event()
+                .expect("decode input")
+                .expect("informational event");
         }
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(&Controls::new(Ack::Complete).try_ping([7; 8]).expect("ping"))
             .expect("occupy the event slot");
         let before = conn.status().flow().recv_window().value();
         let data = Frame::new(stream.into_u32(), b"bad")
             .try_padded(Boundary::End, 2)
             .expect("premature padded DATA");
-        assert!(matches!(
-            conn.ingress().ingest(&data),
-            Err(Error::EventFull { used: 1, limit: 1 })
-        ));
+        let _ = conn.ingress().ingest(&data).expect("buffer deferred DATA");
         assert_eq!(conn.status().flow().recv_window().value(), before);
         assert!(conn.status().streams().get(stream).is_some());
         assert!(matches!(
-            conn.ingress().poll_event(),
+            Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::Ping { .. })
         ));
-        conn.ingress().resume().expect("commit the deferred reset");
-        assert!(matches!(
-            conn.ingress().poll_event(),
-            Some(Event::StreamReset {
-                stream_id,
-                error: ErrorCode::ProtocolError,
-                validation: None,
-                ..
-            }) if stream_id == stream
-        ));
+        assert!(
+            matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::StreamReset {
+            stream_id,
+            error: ErrorCode::ProtocolError,
+            validation: None,
+            ..
+        }) if stream_id == stream)
+        );
         assert_eq!(conn.status().flow().recv_window().value(), before - 6);
         assert!(!conn.status().streams().get(stream).is_some());
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
     }
 }

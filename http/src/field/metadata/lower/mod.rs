@@ -117,30 +117,27 @@ impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
                     .prefix_with(len, indexing)
                     .ok_or(Error::Prefix(tag, len))?;
                 let start = lease.len();
-                start
+                let end = start
                     .checked_add(storage::Tag::PREFIX_LEN)
                     .and_then(|offset| offset.checked_add(len))
                     .ok_or(Error::Layout([start, name.len(), len]))?;
+                let value_at = start + storage::Tag::PREFIX_LEN;
                 let (first, second) = value.parts();
                 let append = pool::Append::try_prefixed(lease, prefix, [first, second])
                     .map_err(Error::Write)?;
-                let value_at = start + storage::Tag::PREFIX_LEN;
-                append.commit();
-                let end = lease.len();
-                let keep = self.retain::<A>(
-                    known,
-                    record::View::new(name, record::Span::new(first, second)).with_index(indexing),
-                    lease.as_slice(),
-                    scratch.authority(),
-                );
-                match keep {
-                    rules::Retention::Discard => lease.truncate(start),
-                    rules::Retention::Retain => self.store(
+                let keep = if known == head::Name::Path && tag == storage::Tag::PATH {
+                    self.path(value, value_at)
+                } else {
+                    self.retain::<A>(known, field, append.as_slice(), scratch.authority())
+                };
+                if keep == rules::Retention::Retain {
+                    append.commit();
+                    self.store(
                         known,
                         rules::Store::Tagged(tag),
                         value_at..end,
                         lease.as_slice(),
-                    ),
+                    );
                 }
             }
         }

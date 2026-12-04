@@ -34,14 +34,10 @@ use dope::core::executor::task::{Fiber, Stream, context};
 use dope::{
     core::driver::{self, route::Identity},
     manifold::network::{
-        conn::egress::{self, exec, reserve},
+        conn::egress::{self, Failure, exec, reserve},
         listener::conn::{
             self,
-            write::{
-                self, HEADER_CAPACITY,
-                body::{Error, Failure},
-                error,
-            },
+            write::{self, HEADER_CAPACITY, body::Error, error},
         },
         wire::Spec,
     },
@@ -6886,7 +6882,11 @@ where
                 write::raw::Output::finish(native, (*connect).into());
             } else {
                 let native = write::raw::Output::stage(native, body);
-                write::raw::Output::try_publish(native, L::TransportTag::default(), (*connect).into())?;
+                write::raw::Output::try_publish(
+                    native,
+                    L::TransportTag::default(),
+                    (*connect).into(),
+                )?;
             }
             task_ready::<_, _, FRESH, 0>(life, exchange);
             exchange.retire(life, life::Outcome::Rejected);
@@ -7075,7 +7075,6 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
         L: sequence::Mode<conn::Id<'d, ID>, TransportTag = Tag>,
         Tag: 'd,
     {
-        use write::body;
         let (live_tag, pending) = unsafe { self.pending() };
         let value = if *live_tag == 2 {
             *live_tag = 1;
@@ -7085,7 +7084,7 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
             let charge = value.retention();
             let tag = life.tag(exchange, charge);
             life.stage(session, exchange, charge);
-            let value = match body::prepare::<_, M::Bound>(value) {
+            let value = match egress::NonEmpty::<_, M::Bound>::try_bound(value) {
                 Ok(value) => value,
                 Err(error) => {
                     return frame_rejected::<_, _, _, _, _, _, FRESH, false, Q>(
@@ -7157,7 +7156,6 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
         End: Copy,
         S::Item: TryInto<Chunk<'d>, Error: Debug>,
     {
-        use write::body;
         const {
             assert!(Q <= 1);
         }
@@ -7188,7 +7186,7 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
                     context::Continue::Permit(permit) => {
                         let admit = cx.admitted(permit);
                         let pinned = unsafe { Pin::new_unchecked(&mut *child.as_ptr()) };
-                        let polled = unsafe { context::raw::poll_next(pinned, admit) };
+                        let polled = unsafe { admit.advance(pinned) };
                         match polled {
                             Poll::Pending => Poll::Pending,
                             Poll::Ready(Some(item)) => Poll::Ready(Some(item.try_into())),
@@ -7234,7 +7232,7 @@ impl<'d, Key, B: Bound, Tag: Copy> Active<Key, (egress::NonEmpty<payload::Frame<
                     let tag = life.tag(exchange, charge);
                     life.stage(session, exchange, charge);
                     let (live_tag, pending) = unsafe { self.pending() };
-                    let value = match body::prepare::<_, M::Bound>(value) {
+                    let value = match egress::NonEmpty::<_, M::Bound>::try_bound(value) {
                         Ok(value) => value,
                         Err(error) => {
                             return frame_rejected::<_, _, _, _, _, _, FRESH, true, Q>(
@@ -7704,7 +7702,7 @@ impl<'d, A, S> Response<'d, A, S> {
             if reason.is_empty() {
                 break 'write None;
             }
-            let value = match body::prepare::<_, M::Bound>(reason.as_slice()) {
+            let value = match egress::NonEmpty::<_, M::Bound>::try_bound(reason.as_slice()) {
                 Ok(value) => value,
                 Err(error) => {
                     let (_, cause) = error.into_parts();
@@ -7721,8 +7719,8 @@ impl<'d, A, S> Response<'d, A, S> {
                     match cause {
                         body::Error::Deferred(_) => return ControlFlow::Break(()),
                         body::Error::Closed => None,
-                        body::Error::Rejected(cause) => Some(body::Failure::Capacity(cause)),
-                        body::Error::Unavailable(cause) => Some(body::Failure::Reserve(cause)),
+                        body::Error::Rejected(cause) => Some(egress::Failure::Capacity(cause)),
+                        body::Error::Unavailable(cause) => Some(egress::Failure::Reserve(cause)),
                     }
                 }
             }
@@ -7923,7 +7921,7 @@ impl<'d, A, S> Response<'d, A, S> {
             let polled = {
                 let mut cx = context::Context::new(ctx.control().wake_target(), ctx.work(), driver);
                 let future = unsafe { Pin::new_unchecked(&mut *selected) };
-                unsafe { context::raw::poll_budgeted(future, &mut cx) }
+                unsafe { context::raw::Admission::budgeted(future, &mut cx) }
             };
             let Poll::Ready(value) = polled else {
                 life.observe(life::Event::TaskPollPending(exchange));

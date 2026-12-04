@@ -1,4 +1,4 @@
-use crate::common::conn::bridge::{Pair, certificate};
+use crate::common::conn::bridge::Pair;
 use sark_http::field::metadata::block;
 pub mod common;
 
@@ -6,12 +6,9 @@ use dope::core::driver::schedule::clock;
 use dope_quic::wire::stream::Id;
 use o3::base::time::Positive;
 use sark_core::life::session::Config;
-use sark_h3::{
-    conn::event::Role,
-    manifold::{
-        Session,
-        server::rotation::{Drain, Expired, Failure, State},
-    },
+use sark_h3::manifold::{
+    Session,
+    server::rotation::{Drain, Expired, Failure, State},
 };
 
 #[test]
@@ -32,8 +29,9 @@ fn closes_once() {
 
         let Pair {
             server: mut quic, ..
-        } = Pair::try_new(certificate).expect("QUIC pair");
-        h3.egress().start(&mut quic).expect("control stream");
+        } = Pair::try_new().expect("QUIC pair");
+        quic.access(|mut scope| h3.egress().start_scope(&mut scope))
+            .expect("control stream");
         assert_eq!(
             rotation.expire(&policy, &mut h3, age_due).expect("drain"),
             Some(Expired::Draining)

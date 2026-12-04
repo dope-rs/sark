@@ -5,6 +5,7 @@ use std::{num::NonZero, ops::ControlFlow};
 use common::{
     capacity::{Fragments, RESPONSE_OK, RETAINED_BODY, Upload},
     hpack::{Fields, GET},
+    protocol::Session,
 };
 use o3::buffer::storage::Shared;
 use sark_core::manifold::stream::Boundary;
@@ -31,7 +32,7 @@ fn retires_before_pressure() {
             .try_split(NonZero::new(chunk).expect("fragment"))
             .expect("header frames");
         for frame in &frames[..frames.len() - 1] {
-            server.ingress().ingest(frame).expect("continuation prefix");
+            let _ = server.ingress().ingest(frame).expect("continuation prefix");
         }
         let last = frames.last().expect("last header frame");
         let result = if split {
@@ -45,14 +46,15 @@ fn retires_before_pressure() {
         assert!(result.is_err_and(|error| error.is_pressure()));
         assert!(server.is_blocked());
         assert!(!server.status().streams().get(id).is_some());
-        assert!(
-            matches!(server.ingress().poll_event(), Some(Event::StreamReset {
-            stream_id: stream, error: ErrorCode::ProtocolError, ..
-        }) if stream.id() == id)
-        );
+        assert!(matches!(
+            Session::new(&mut server).try_event().expect("decode input"),
+            Some(Event::StreamReset {
+        stream_id: stream, error: ErrorCode::ProtocolError, ..
+        }) if stream.id() == id
+        ));
         server.transfer().drain(usize::MAX);
-        server.ingress().resume().expect("resume after reset");
-        assert!(server.ingress().poll_event().is_none());
+        let _ = server.ingress().resume().expect("resume after reset");
+        assert!(server.next().is_none());
     }
 }
 
@@ -88,18 +90,19 @@ fn retires_output_once() {
             .try_split(NonZero::new(chunk).expect("fragment"))
             .expect("header frames");
         for frame in frames {
-            server.ingress().ingest(&frame).expect("reject trailers");
+            let _ = server.ingress().ingest(&frame).expect("reject trailers");
         }
-        let retired = server
-            .ingress()
-            .poll_event()
-            .and_then(|event| match event {
-                Event::StreamReset { retired, .. } => retired,
-                _ => None,
-            })
-            .expect("retained output retirement");
+        let event = Session::new(&mut server)
+            .try_event()
+            .expect("decode reset")
+            .expect("reset event");
+        let retired = match event {
+            Event::StreamReset { retired, .. } => retired,
+            _ => None,
+        }
+        .expect("retained output retirement");
         assert_eq!(retired.charge.logical_bytes, RETAINED_BODY.len());
         assert!(server.status().flow().send_window() == credit);
-        assert!(server.ingress().poll_event().is_none());
+        assert!(server.next().is_none());
     }
 }

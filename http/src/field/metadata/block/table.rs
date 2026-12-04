@@ -1,4 +1,10 @@
-use crate::field::metadata::{block, map::record::Span};
+use crate::field::{
+    Origin,
+    metadata::{
+        block,
+        map::record::{Match, Span},
+    },
+};
 
 /// Immutable entries with admitted values and cached name classes.
 pub struct Table<'a, const N: usize> {
@@ -51,6 +57,37 @@ impl<'a, const N: usize> Table<'a, N> {
         &self.entries
     }
 
+    pub const fn declared<F: Origin, const ONE_BASED: bool>(
+        &self,
+    ) -> Option<Option<Match<usize, usize>>> {
+        let Some(field) = F::FIELD else { return None };
+        let field = field.as_record();
+        let mut found = None;
+        let mut row = 0;
+        while row < N {
+            let (name, value) = self.entries[row];
+            if equal(name, field.name) {
+                let index = row + ONE_BASED as usize;
+                let first = match found {
+                    Some(Match { name, .. }) => name,
+                    None => index,
+                };
+                if equal(value, field.value) {
+                    return Some(Some(Match {
+                        name: first,
+                        exact: Some(index),
+                    }));
+                }
+                found = Some(Match {
+                    name: first,
+                    exact: None,
+                });
+            }
+            row += 1;
+        }
+        Some(found)
+    }
+
     pub fn get(&self, index: usize) -> Option<Entry<'_, 'a>> {
         let bytes = self.entries.get(index)?;
         Some(Entry {
@@ -58,6 +95,20 @@ impl<'a, const N: usize> Table<'a, N> {
             proof: self.names[index],
         })
     }
+}
+
+const fn equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 impl<'a> Entry<'_, 'a> {

@@ -8,7 +8,7 @@ use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, errors};
 use dope::manifold::app::creation;
-use dope::manifold::client::open as opening;
+use dope::manifold::client::conn::open as opening;
 use dope::manifold::client::{conn, port, session};
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::conn::egress::metadata::arena;
@@ -265,8 +265,8 @@ impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
         let egress = arena::Store::try_lanes(staging.retained(), staging.capacity())
             .map_err(creation::Error::Allocation)?;
         let reports = F::try_pool(net.reports()).map_err(creation::Error::Allocation)?;
-        let replies = reply::Storage::try_new(net.arena(), driver.regions().0.proof())
-            .and_then(reply::Storage::try_arena)
+        let replies = reply::raw::Storage::try_new(net.arena(), driver.regions().0.proof())
+            .and_then(reply::raw::Storage::try_arena)
             .map_err(creation::Error::Allocation)?;
         let builder = &mut driver.storage();
         let ingress = ingress::Plan::local(ingress::Bytes::new(resident), parts);

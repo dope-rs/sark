@@ -1,4 +1,4 @@
-use std::{iter, num::NonZero, ops::ControlFlow, pin::Pin};
+use std::{num::NonZero, ops::ControlFlow, pin::Pin, ptr};
 
 use o3::{
     base::cell::region,
@@ -21,6 +21,7 @@ pub mod common;
 
 use common::{
     capacity::{POST, Upload},
+    protocol::Session,
     retain::{self, Frames, GOAWAY, Ingress, fragments},
 };
 
@@ -38,22 +39,25 @@ fn slices_owner() {
     let expected = pooled.as_ref().as_ptr() as usize + 9;
     let retained = pooled.into_shared();
     let mut server = Connection::<ServerRole>::try_new().expect("server allocation");
-    server
+    let _ = server
         .ingress()
         .ingest(&wire[..start])
         .expect("request head");
 
-    server
+    let _ = server
         .ingress()
         .ingest_owned(retained)
         .expect("retained ingress");
 
-    let data = iter::from_fn(|| server.ingress().poll_event())
-        .find_map(|event| match event {
-            Event::Data { data, .. } => Some(data),
-            _ => None,
-        })
-        .expect("data event");
+    let data = loop {
+        let event = Session::new(&mut server)
+            .try_event()
+            .expect("decode retained input")
+            .expect("data event");
+        if let Event::Data { data, .. } = event {
+            break data;
+        }
+    };
     assert_eq!(
         data.contiguous().expect("contiguous payload").as_ptr() as usize,
         expected
@@ -84,16 +88,16 @@ fn reuses_retained_owners() {
         let mut server: Connection<ServerRole, rules::RetainRaw, Shared<resident::State<'_>>> =
             plan.open().expect("server");
         server.ingress().try_bind(budget).expect("bind authority");
-        server
+        let _ = server
             .ingress()
             .ingest(client.output().0)
             .expect("request head");
-        while server.ingress().poll_event().is_some() {}
-        client
+        Session::new(&mut server).try_drain().expect("drain input");
+        let _ = client
             .ingress()
             .ingest(server.output().0)
             .expect("peer settings");
-        while client.ingress().poll_event().is_some() {}
+        Session::new(&mut client).try_drain().expect("drain input");
         client.transfer().drain(usize::MAX);
         server.transfer().drain(usize::MAX);
 
@@ -104,44 +108,63 @@ fn reuses_retained_owners() {
             let record = stream.record((index == 64).then_some(opaque));
             let mut lease = pool.acquire().expect("previous record owner was released");
             lease.try_append(&record).expect("record fits").commit();
-            server
+            let _ = server
                 .ingress()
                 .ingest_owned(Shared::<resident::State<'_>>::from(
                     lease.freeze().into_shared(),
                 ))
                 .expect("record ingress");
-            while let Some(event) = server.ingress().poll_event() {
-                if let Event::Data { data, boundary, .. } = event {
-                    assert_eq!(boundary, Boundary::More);
+            while let Some(mut event) = Session::new(&mut server).try_next().expect("record frames")
+            {
+                if let Event::Data {
+                    data,
+                    boundary: Boundary::More,
+                    ..
+                } = unsafe { event.get_mut() }
+                {
+                    let data = unsafe { ptr::read(data) };
+                    unsafe {
+                        event.finish::<false>(None);
+                    }
                     assert_eq!(data.contiguous(), Some([b'x'; 512].as_slice()));
                     bodies.push(data);
+                } else {
+                    event.discard();
                 }
             }
         }
         assert_eq!(bodies.len(), 65);
         assert_eq!(budget.resident(), 65 * 512);
         assert_eq!(pool.available(), 65);
-        client
+        let _ = client
             .ingress()
             .ingest(server.output().0)
             .expect("PING reply");
-        assert!(iter::from_fn(|| client.ingress().poll_event()).any(|event| {
-            matches!(event, Event::Ping { ack: Ack::Complete, opaque: actual } if actual == opaque)
-        }));
+        let mut acked = false;
+        while let Some(event) = Session::new(&mut client).try_event().expect("PING reply") {
+            acked |= matches!(event,
+                Event::Ping { ack: Ack::Complete, opaque: actual } if actual == opaque);
+        }
+        assert!(acked);
 
         let mut end = [0, 0, 0, 0, 1, 0, 0, 0, 0];
         end[5..].copy_from_slice(&stream.into_u32().to_be_bytes());
         let mut lease = pool.acquire().expect("END_STREAM owner");
         lease.try_append(&end).expect("frame fits").commit();
-        server
+        let _ = server
             .ingress()
             .ingest_owned(Shared::<resident::State<'_>>::from(
                 lease.freeze().into_shared(),
             ))
             .expect("END_STREAM ingress");
+        let ready = Session::new(&mut server)
+            .try_next()
+            .expect("decode input")
+            .expect("pending result");
         assert!(
-            matches!(server.ingress().poll_event(), Some(Event::Data { data, boundary: Boundary::End, .. }) if data.is_empty())
+            matches!(*ready.get(), Event::Data { ref data, boundary: Boundary::End, .. } if data.is_empty())
         );
+        ready.discard();
         assert_eq!(pool.available(), 65);
         drop(bodies);
         assert_eq!(budget.resident(), 0);
@@ -161,15 +184,19 @@ fn compacts_goaway_owner() {
         .commit();
     let shared = lease.freeze().into_shared();
     let original = shared.as_ref().as_ptr() as usize + 17;
-    server
+    let _ = server
         .ingress()
         .ingest_owned(shared)
         .expect("GOAWAY ingress");
-    let debug = match server.ingress().poll_event() {
-        Some(Event::GoAway { debug, .. }) => Some(debug),
-        _ => None,
-    }
-    .expect("GOAWAY event");
+    let Some(Event::GoAway { debug, .. }) = Session::new(&mut server)
+        .try_event()
+        .expect("decode GOAWAY")
+    else {
+        panic!("GOAWAY event");
+    };
+    Session::new(&mut server)
+        .try_drain()
+        .expect("discard record extension");
     let bytes = debug.contiguous().expect("contiguous debug");
     assert_eq!(bytes, b"bye!");
     assert_ne!(bytes.as_ptr() as usize, original);
@@ -184,21 +211,24 @@ fn preserves_owners() {
     let second = Shared::try_copy(&wire[split..]).expect("second retained owner");
     let mut server = Connection::<ServerRole>::try_new().expect("server allocation");
 
-    server
+    let _ = server
         .ingress()
         .ingest_owned(first)
         .expect("first retained ingress");
-    server
+    let _ = server
         .ingress()
         .ingest_owned(second)
         .expect("second retained ingress");
 
-    let data = iter::from_fn(|| server.ingress().poll_event())
-        .find_map(|event| match event {
-            Event::Data { data, .. } => Some(data),
-            _ => None,
-        })
-        .expect("fragmented data event");
+    let data = loop {
+        let event = Session::new(&mut server)
+            .try_event()
+            .expect("decode retained input")
+            .expect("fragmented data event");
+        if let Event::Data { data, .. } = event {
+            break data;
+        }
+    };
     assert_eq!(data.contiguous(), None);
     assert!((data.count()) == (segments::Count::TWO));
     let mut joined = Vec::new();
@@ -218,29 +248,42 @@ fn retains_live_events() {
     let wire = stream.data(3);
     let (frames, tail) = wire.as_chunks::<14>();
     assert!(tail.is_empty(), "complete DATA frames");
-    let mut frames = frames.iter();
-    server
-        .try_chunks(frames.next().expect("first frame"))
-        .expect("fragmented input");
-    for frame in frames {
-        server.try_owned(frame).expect("retained input");
+    let mut held = Vec::new();
+    for (index, frame) in frames.iter().enumerate() {
+        if index == 0 {
+            server.try_chunks(frame).expect("fragmented input");
+        } else {
+            server.try_owned(frame).expect("retained input");
+        }
+        let data = loop {
+            let mut event = Session::new(&mut server)
+                .try_next()
+                .expect("decode retained input")
+                .expect("retained DATA");
+            if let Event::Data {
+                stream_id: sid,
+                data,
+                boundary,
+            } = unsafe { event.get_mut() }
+            {
+                let key = matches!(boundary, Boundary::End).then_some(*sid);
+                let data = unsafe { ptr::read(data) };
+                unsafe {
+                    event.finish::<false>(key);
+                }
+                break data;
+            }
+            event.discard();
+        };
+        held.push(data);
     }
-
-    for count in [
+    assert_eq!(held.len(), 3);
+    for (data, count) in held.into_iter().zip([
         segments::Count::new(5),
         segments::Count::ONE,
         segments::Count::ONE,
-    ] {
-        let data = match server
-            .ingress()
-            .poll_event()
-            .expect("retained event must be DATA")
-        {
-            Event::Data { data, .. } => Some(data),
-            _ => None,
-        }
-        .expect("retained event must be DATA");
-        assert!((data.count()) == (count));
+    ]) {
+        assert_eq!(data.count(), count);
         assert!(data.chunks().flatten().eq(b"abcde".iter()));
     }
 }
@@ -258,6 +301,27 @@ fn resumes_frame() {
     server
         .try_chunks(frames.next().expect("first frame"))
         .expect("fragmented input");
+    let data = loop {
+        let mut event = Session::new(&mut server)
+            .try_next()
+            .expect("decode retained input")
+            .expect("first DATA");
+        if let Event::Data {
+            stream_id: sid,
+            data,
+            boundary,
+        } = unsafe { event.get_mut() }
+        {
+            let key = matches!(boundary, Boundary::End).then_some(*sid);
+            let data = unsafe { ptr::read(data) };
+            unsafe {
+                event.finish::<false>(key);
+            }
+            break data;
+        }
+        event.discard();
+    };
+    let first = data;
     let second = fragments(frames.next().expect("second frame"));
     for chunk in &second[..4] {
         server.try_owned(chunk).expect("retained input");
@@ -274,30 +338,31 @@ fn resumes_frame() {
             )))
     );
 
-    {
-        let data = match server
-            .ingress()
-            .poll_event()
-            .expect("first event must be DATA")
-        {
-            Event::Data { data, .. } => Some(data),
-            _ => None,
-        }
-        .expect("first event must be DATA");
-        assert!((data.count()) == (segments::Count::new(5)));
-        assert!(data.chunks().flatten().eq(b"abcde".iter()));
-    }
+    assert_eq!(first.count(), segments::Count::new(5));
+    assert!(first.chunks().flatten().eq(b"abcde".iter()));
+    drop(first);
 
-    server.ingress().resume().expect("resume ingress");
-    let data = match server
-        .ingress()
-        .poll_event()
-        .expect("resumed event must be DATA")
-    {
-        Event::Data { data, .. } => Some(data),
-        _ => None,
-    }
-    .expect("resumed event must be DATA");
+    let _ = server.ingress().resume().expect("resume ingress");
+    let data = loop {
+        let mut event = Session::new(&mut server)
+            .try_next()
+            .expect("decode retained input")
+            .expect("resumed DATA");
+        if let Event::Data {
+            stream_id: sid,
+            data,
+            boundary,
+        } = unsafe { event.get_mut() }
+        {
+            let key = matches!(boundary, Boundary::End).then_some(*sid);
+            let data = unsafe { ptr::read(data) };
+            unsafe {
+                event.finish::<false>(key);
+            }
+            break data;
+        }
+        event.discard();
+    };
     assert!((data.count()) == (segments::Count::new(5)));
     assert!(data.chunks().flatten().eq(b"abcde".iter()));
 }
@@ -313,21 +378,34 @@ fn retains_fragments() {
         .expect("server fixture");
     let wire = stream.data(3);
     assert_eq!(wire.len(), 3 * 14);
+    let mut held = Vec::new();
     for frame in wire.as_chunks::<14>().0 {
         server.try_chunks(frame).expect("fragmented input");
+        let data = loop {
+            let mut event = Session::new(&mut server)
+                .try_next()
+                .expect("decode retained input")
+                .expect("retained fragment DATA");
+            if let Event::Data {
+                stream_id: sid,
+                data,
+                boundary,
+            } = unsafe { event.get_mut() }
+            {
+                let key = matches!(boundary, Boundary::End).then_some(*sid);
+                let data = unsafe { ptr::read(data) };
+                unsafe {
+                    event.finish::<false>(key);
+                }
+                break data;
+            }
+            event.discard();
+        };
+        held.push(data);
     }
-
-    for _ in 0..3 {
-        let data = match server
-            .ingress()
-            .poll_event()
-            .expect("retained fragment event must be DATA")
-        {
-            Event::Data { data, .. } => Some(data),
-            _ => None,
-        }
-        .expect("retained fragment event must be DATA");
-        assert!((data.count()) == (segments::Count::new(5)));
+    assert_eq!(held.len(), 3);
+    for data in held {
+        assert_eq!(data.count(), segments::Count::new(5));
         assert!(data.chunks().flatten().eq(b"abcde".iter()));
     }
 }

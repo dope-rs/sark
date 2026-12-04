@@ -18,7 +18,7 @@ pub struct Reply<'d> {
 }
 
 #[sark_fiber::handler]
-pub fn minimal() -> Reply<'d> {
+pub(crate) fn minimal() -> Reply<'d> {
     Reply {
         status: status::Code::OK,
         body: fixed::Body::new(b"minimal"),
@@ -26,7 +26,7 @@ pub fn minimal() -> Reply<'d> {
 }
 
 #[sark_fiber::handler(request = FullReq)]
-pub fn full() -> Reply<'d> {
+pub(crate) fn full() -> Reply<'d> {
     Reply {
         status: status::Code::OK,
         body: fixed::Body::new(b"full"),
@@ -34,7 +34,7 @@ pub fn full() -> Reply<'d> {
 }
 
 #[sark_fiber::handler]
-pub fn routed(req: RoutedReq) -> Reply<'d> {
+pub(crate) fn routed(req: RoutedReq) -> Reply<'d> {
     Reply {
         status: if req.id == b"42" && req.tag == b"rust" {
             status::Code::IM_A_TEAPOT
@@ -46,14 +46,10 @@ pub fn routed(req: RoutedReq) -> Reply<'d> {
 }
 
 sark_fiber::define_route! {
-    pub SelectiveDispatch: () => {
-        GET "/minimal" => minimal,
-        GET "/full" => full,
-        GET "/items/:id" => request(path, query) routed,
+    pub(crate) SelectiveDispatch: () => {
+        GET "/minimal" | "/items/new" | "/items/42suffix" => minimal,
+        GET "/full" | "/items/42suffix.gz" => full,
+        GET "/items/:id" | "/public/items/:id" => request(path, query) routed,
         GET "/number/:req" => request(path) crate::common::h1::show,
-        GET "/items/new" => minimal,
-        GET "/items/42suffix" => minimal,
-        GET "/items/42suffix.gz" => full,
-        GET "/public/items/:id" => request(path, query) routed,
     }
 }

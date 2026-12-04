@@ -6,6 +6,7 @@ use sark_http::{
     self,
     field::{
         self,
+        Origin,
         metadata::{
             block::Connect,
             hpack::statics,
@@ -181,21 +182,22 @@ impl Encoder {
         self.buffer.clear();
     }
 
-    pub(in crate::hpack::encode) fn encode_field<W, T: delta::raw::Source>(
+    pub(in crate::hpack::encode) fn encode_field<W, T: delta::raw::Source, F: Origin>(
         draft: &mut delta::Draft<T>,
-        header: Entry<'_>,
+        source: F,
         out: &mut W,
         mode: Mode,
     ) -> Result<(), Error<W::Error>>
     where
         W: write::Sink,
     {
+        let header = source.record();
         if header.indexing == field::Indexing::Never {
-            Self::encode_name(draft, header.name, header.indexing, out, mode)
+            Self::encode_name::<_, _, F>(draft, header.name, header.indexing, out, mode)
                 .map_err(Error::Write)?;
             return literal::encode(header.value, mode, out).map_err(Error::Write);
         }
-        let fixed = statics::TABLE.lookup(header.name, header.value);
+        let fixed = statics::field::<F>(header.name, header.value);
         if let Some(index) = fixed.as_ref().and_then(|found| found.exact) {
             integer::PrefixedInt::<7>::new(index as u64)
                 .try_encode(0x80, out)
@@ -256,7 +258,7 @@ impl Encoder {
         literal::encode(header.value, mode, out).map_err(Error::Write)
     }
 
-    pub(in crate::hpack::encode) fn encode_name<W, T: delta::raw::Source>(
+    pub(in crate::hpack::encode) fn encode_name<W, T: delta::raw::Source, F: Origin>(
         draft: &delta::Draft<T>,
         name: &[u8],
         indexing: field::Indexing,
@@ -266,7 +268,7 @@ impl Encoder {
     where
         W: write::Sink,
     {
-        let name_id = match statics::TABLE.lookup(name, &[]) {
+        let name_id = match statics::field::<F>(name, &[]) {
             Some(found) => Some(found.name),
             None if draft.max_size() == 0 => None,
             None => draft

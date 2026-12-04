@@ -48,15 +48,15 @@ impl Keys {
     }
 
     pub fn try_plan(&self) -> Result<Plan, dope_tls::Error> {
-        Ok(Plan::new(self.try_client([])?, Ipv4Addr::LOCALHOST.into()))
+        Ok(Plan::from((self.try_client([])?, Ipv4Addr::LOCALHOST)))
     }
 
     pub fn try_client<const N: usize>(
         &self,
         alpn: [&[u8]; N],
     ) -> Result<Arc<rustls::ClientConfig>, dope_tls::Error> {
-        let key = config::raw::Identity::try_public_key_from_seed(&self.0)?;
-        let mut config = config::raw::Identity::client(key)?;
+        let key = config::keys::Identity::try_public(&self.0)?;
+        let mut config = config::keys::Identity::client(key)?;
         for name in alpn {
             config.alpn_protocols.push(name.to_vec());
         }
@@ -68,7 +68,7 @@ impl Keys {
         alpn: [&[u8]; N],
         fragment: Option<usize>,
     ) -> Result<Arc<rustls::ServerConfig>, dope_tls::Error> {
-        let mut config = config::raw::Identity::from_seed(&self.0)?.server()?;
+        let mut config = config::keys::Identity::from_seed(&self.0)?.server()?;
         for name in alpn {
             config.alpn_protocols.push(name.to_vec());
         }

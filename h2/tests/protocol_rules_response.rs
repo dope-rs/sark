@@ -27,10 +27,14 @@ fn accepts_status() {
     let frame = Frame::new(id.into_u32(), &block)
         .try_headers(Boundary::End, Block::End)
         .expect("protocol wire fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&frame)
         .expect("response HEADERS frame fits ingress");
-    let ev = conn.ingress().poll_event().expect("Headers event");
+    let ev = Session::new(&mut conn)
+        .try_event()
+        .expect("decode input")
+        .expect("Headers event");
     assert!(matches!(ev, Event::Head { .. }));
     assert!(
         Wire::new(conn.output().0)
@@ -54,11 +58,12 @@ fn rejects_header_limit() {
     let frame = Frame::new(id.into_u32(), &block)
         .try_headers(Boundary::End, Block::End)
         .expect("protocol wire fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&frame)
         .expect("response HEADERS frame fits ingress");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::StreamReset {
             stream_id, error: ErrorCode::ProtocolError, ..
         }) if stream_id == id
@@ -89,11 +94,12 @@ fn rejects_missing_status() {
         let frame = Frame::new(id.into_u32(), &block)
             .try_headers(Boundary::End, Block::End)
             .expect("protocol wire fixture");
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(&frame)
             .expect("response HEADERS frame fits ingress");
         assert!(matches!(
-            conn.ingress().poll_event(),
+            Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::StreamReset {
                 stream_id, error: ErrorCode::ProtocolError, ..
             }) if stream_id == id

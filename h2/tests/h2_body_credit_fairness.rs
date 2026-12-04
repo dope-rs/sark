@@ -81,7 +81,7 @@ fn yields_and_retains_owner() {
                 &mut reports,
                 |(), _, session| {
                     let (install, protocol) = plan.into_install(wire::Identity);
-                    let app = App::<_, _, wire::Identity>::try_sync(
+                    let app = App::try_sync(
                         service::Route::<_, bound::Unbounded>::new(handler),
                         protocol,
                         Close,
@@ -158,10 +158,10 @@ fn yields_and_retains_owner() {
                     .try_event(&mut bulk_io, &mut input)
                     .expect("H2 flood responses");
                 assert!(
-                    !matches!(&event, Event::StreamReset { .. }),
+                    !matches!(event.get(), Event::StreamReset { .. }),
                     "flood stream reset"
                 );
-                let (key, edge, data) = match event {
+                let (key, edge, data) = match *event.get() {
                     Event::Head {
                         stream_id: key,
                         boundary,
@@ -174,10 +174,13 @@ fn yields_and_retains_owner() {
                     } => (key, boundary, None),
                     Event::Data {
                         stream_id: key,
-                        data,
+                        ref data,
                         boundary,
                     } => (key, boundary, Some(data)),
-                    _ => continue,
+                    _ => {
+                        event.discard();
+                        continue;
+                    }
                 };
                 let index = streams
                     .iter()
@@ -192,6 +195,7 @@ fn yields_and_retains_owner() {
                     assert!(!ended[index], "flood response ended twice");
                     ended[index] = true;
                 }
+                event.discard();
                 if ended.iter().all(|done| *done) {
                     break;
                 }

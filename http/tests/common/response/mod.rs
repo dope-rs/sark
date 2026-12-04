@@ -21,7 +21,7 @@ use sark_http::{
     payload::{
         fixed,
         response::{
-            Body, dispatch, encoded, exact,
+            self, Body, dispatch, encoded, exact,
             headers::{Application, Entry, Group, Name},
             status::{Code, Source},
         },
@@ -43,6 +43,9 @@ pub struct Success;
 
 impl dispatch::Success for Success {
     const STATUS: Code = Code::CREATED;
+}
+
+impl response::headers::Fields for Success {
     const FIELDS: Group<'static> = field::literal!(Group::try_new(
         headers::STATIC,
         b"content-type: text/plain\r\nx-static:  yes\r\n",

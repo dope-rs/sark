@@ -3,7 +3,10 @@ use sark_http::field::literal;
 use sark_http::field::metadata::block;
 
 use crate::common::{
-    conn::{build::Fields as _, next_event},
+    conn::{
+        build::{self, Fields as _},
+        next_event,
+    },
     field::entry,
     message::{
         Frame as _,
@@ -18,12 +21,14 @@ use dope_quic::{
     errors::Code,
     wire::{stream::Id, varint::VarInt},
 };
+use o3::buffer::write::Sink as _;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection, Error,
         event::{Event, Frame, Phase, Role, Site, Violation},
         io::Receive,
+        output::Content,
     },
     frame::{
         Payload, STREAM_TYPE_CONTROL, TYPE_CANCEL_PUSH, TYPE_HEADERS, TYPE_PUSH_PROMISE,
@@ -31,11 +36,13 @@ use sark_h3::{
     },
 };
 
+const CANCEL_PUSH_17: [u8; 3] = [0x03, 1, 17];
+
 #[test]
 fn promise_requires_request() {
     let promise = VarInt::new(17)
         .expect("push id")
-        .try_promise(&Authority.try_request().expect("message fixture"))
+        .try_promise(&Authority.try_block().expect("message fixture"))
         .expect("push fixture");
     let invalid = VarInt::new(9)
         .expect("push id")
@@ -69,7 +76,7 @@ fn promise_requires_request() {
             Id::ZERO,
             VarInt::new(9)
                 .expect("push id")
-                .try_promise(&Authority.try_request().expect("message fixture"))
+                .try_promise(&Authority.try_block().expect("message fixture"))
                 .expect("push fixture"),
             Boundary::More,
         )
@@ -99,7 +106,7 @@ fn final_promise_owns_fin() {
     wire.extend(
         VarInt::new(17)
             .expect("push id")
-            .try_promise(&Authority.try_request().expect("message fixture"))
+            .try_promise(&Authority.try_block().expect("message fixture"))
             .expect("push fixture"),
     );
     let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
@@ -141,7 +148,7 @@ fn reset_keeps_promise() {
         .expect("response headers");
     let push = VarInt::ZERO;
     let promise = push
-        .try_promise(&Authority.try_request().expect("promised request"))
+        .try_promise(&Authority.try_block().expect("promised request"))
         .expect("promise frame");
     for boundary in [Boundary::More, Boundary::End] {
         let mut conn =
@@ -211,7 +218,7 @@ fn missing_policy_cancels() {
             Id::new(0).expect("stream id"),
             VarInt::new(17)
                 .expect("push id")
-                .try_promise(&Authority.try_request().expect("message fixture"))
+                .try_promise(&Authority.try_block().expect("message fixture"))
                 .expect("push fixture"),
             Boundary::More,
         )
@@ -228,12 +235,9 @@ fn missing_policy_cancels() {
         .expect("cancel-push write must poll")
         .expect("cancel-push write must be queued");
     assert!(write.stream_id() == Id::new(2).expect("stream id"));
-    assert_eq!(
-        &*write.prefix,
-        &*VarInt::new(17)
-            .expect("push id")
-            .try_cancel()
-            .expect("push fixture")
+    assert!(
+        matches!(&write.content, Content::Wire { prefix, payload: None }
+        if **prefix == CANCEL_PUSH_17)
     );
 }
 
@@ -286,12 +290,9 @@ fn invalid_origin_cancels() {
             .expect("cancel-push write must poll")
             .expect("cancel-push write must be queued");
         assert!(write.stream_id() == Id::new(2).expect("stream id"));
-        assert_eq!(
-            &*write.prefix,
-            &*VarInt::new(17)
-                .expect("push id")
-                .try_cancel()
-                .expect("push fixture")
+        assert!(
+            matches!(&write.content, Content::Wire { prefix, payload: None }
+            if **prefix == CANCEL_PUSH_17)
         );
     }
 }
@@ -347,27 +348,18 @@ fn unsafe_promise_cancels() {
             .expect("cancel-push write must poll")
             .expect("cancel-push write must be queued");
         assert!(write.stream_id() == Id::new(2).expect("stream id"));
-        assert_eq!(
-            &*write.prefix,
-            &*VarInt::new(17)
-                .expect("push id")
-                .try_cancel()
-                .expect("push fixture")
+        assert!(
+            matches!(&write.content, Content::Wire { prefix, payload: None }
+            if **prefix == CANCEL_PUSH_17)
         );
-        assert!(write.payload.is_none());
     }
 }
 
 #[test]
 fn settings_lead_control() {
     let mut wire = Vec::new();
-    STREAM_TYPE_CONTROL.encode(&mut wire).expect("varint");
-    wire.extend(
-        VarInt::new(17)
-            .expect("push id")
-            .try_cancel()
-            .expect("push fixture"),
-    );
+    wire.write_slices([STREAM_TYPE_CONTROL.pack().as_ref(), &CANCEL_PUSH_17])
+        .expect("control stream with CANCEL_PUSH");
     let mut conn = Connection::<_, _, block::Plan>::new()
         .expect("default H3 server configuration must be valid");
 
@@ -384,9 +376,7 @@ fn settings_lead_control() {
 
 #[test]
 fn settings_are_unique() {
-    let mut wire = Vec::new();
-    STREAM_TYPE_CONTROL.encode(&mut wire).expect("varint");
-    Payload::encode(TYPE_SETTINGS, &[], &mut wire).expect("first settings frame must encode");
+    let mut wire = build::try_settings(&[]).expect("first settings frame must encode");
     Payload::encode(TYPE_SETTINGS, &[], &mut wire).expect("second settings frame must encode");
     let mut conn = Connection::<_, _, block::Plan>::new()
         .expect("default H3 server configuration must be valid");

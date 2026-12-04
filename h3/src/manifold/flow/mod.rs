@@ -33,8 +33,8 @@ use crate::{
     manifold::{self, credits, owners},
 };
 
-pub struct Transport<'d, 'a, 'scope, const ID: u8, B: stream::Recv = Vec<u8>> {
-    pub(super) scope: &'a mut scope::Access<'scope, 'd, ID, B>,
+pub struct Transport<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize> {
+    pub(super) scope: &'a mut scope::Access<'scope, 'd, ID, B, TRACKED>,
     credits: &'a mut credits::Ledger,
     owner: Owner<'scope>,
     receive_handle: Option<Handle<'scope>>,
@@ -45,9 +45,11 @@ pub struct Credit<'scope> {
     inner: credit::Credit<'scope>,
 }
 
-impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv> Transport<'d, 'a, 'scope, ID, B> {
+impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize>
+    Transport<'d, 'a, 'scope, ID, B, TRACKED>
+{
     pub(super) fn new(
-        scope: &'a mut scope::Access<'scope, 'd, ID, B>,
+        scope: &'a mut scope::Access<'scope, 'd, ID, B, TRACKED>,
         ledger: &'a mut credits::Ledger,
         owner: Owner<'scope>,
         recv: Option<Handle<'scope>>,
@@ -183,20 +185,21 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv> Transport<'d, 'a, 'scope, ID
         &'loan mut self,
         target: crate::stream::Target,
         source: W,
-    ) -> Result<admit::Outcome<'loan, 'd, W, resident::Error, 1>, manifold::Error> {
+    ) -> Result<admit::Outcome<'loan, 'd, W, resident::Error, TRACKED>, manifold::Error> {
         let id = target.stream_id();
         if let Some(key) = target.key() {
             let handle = self
-                .scope
-                .bind_resident(self.owner, Local::new(id, key))
+                .owner
+                .bind(self.scope, Local::new(id, key))
                 .map_err(resident::Error::Stale)?;
-            return Ok(self.scope.try_write(handle, source));
+            return Ok(self.scope.sender().try_write(handle, source));
         }
         let id = self
             .scope
+            .registry()
             .resolve_send(id)
             .map_err(resident::Error::Stream)?;
-        Ok(match self.scope.try_admit(id, source) {
+        Ok(match self.scope.sender().try_admit(id, source) {
             admit::Outcome::Admitted(admitted) => admit::Outcome::Admitted(admitted),
             admit::Outcome::Discarded(gone) => admit::Outcome::Discarded(gone),
             admit::Outcome::Blocked { owner } => admit::Outcome::Blocked { owner },
@@ -208,7 +211,8 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv> Transport<'d, 'a, 'scope, ID
     }
 }
 
-impl<'d, 'a, 'scope, const ID: u8, B> link::Recv<'d> for Transport<'d, 'a, 'scope, ID, B>
+impl<'d, 'a, 'scope, const ID: u8, B, const TRACKED: usize> link::Recv<'d>
+    for Transport<'d, 'a, 'scope, ID, B, TRACKED>
 where
     B: stream::Retain<'d>,
 {
@@ -218,10 +222,10 @@ where
     fn recv_stream(&mut self, id: Id) -> Result<Receive<'d, Self::Credit>, Self::Error> {
         let (held, fin) =
             if let Some(handle) = self.receive_handle.filter(|handle| handle.id() == id) {
-                self.scope.try_hold_eof(handle)?
+                self.scope.receiver().try_hold_eof(handle)?
             } else {
-                let recv = self.scope.resolve_recv(id)?;
-                self.scope.hold_eof(recv)
+                let recv = self.scope.registry().resolve_recv(id)?;
+                self.scope.receiver().hold_eof(recv)
             };
         let Some(held) = held else {
             return Ok(if fin {

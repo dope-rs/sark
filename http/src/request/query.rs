@@ -1,9 +1,13 @@
 use std::{borrow::Borrow, ops};
 
-use o3::buffer::pool::{self, owners};
+use o3::buffer::{
+    self,
+    pool::{self, owners},
+};
 
 use crate::{
     field::scan::Match,
+    h1::head::line,
     request::{RangeError, span},
 };
 
@@ -20,7 +24,6 @@ impl<'a> Entries<'a> {
 }
 
 impl<'a, const WIRE: bool> Entries<'a, WIRE> {
-    // All token slices, including empty values, remain subslices of this source.
     fn from_source(source: &[u8], rest: &'a [u8]) -> Self {
         Self {
             rest,
@@ -30,8 +33,12 @@ impl<'a, const WIRE: bool> Entries<'a, WIRE> {
 }
 
 impl<'a> Entries<'a, true> {
-    pub(crate) fn line<S: o3::buffer::raw::Source, P: Borrow<crate::h1::head::line::Parts>>(
-        request: &'a crate::h1::head::line::Request<S, P>,
+    pub(crate) fn decoded(bytes: &'a [u8], offset: usize) -> Self {
+        Self { rest: bytes, origin: bytes.as_ptr().addr().wrapping_sub(offset) }
+    }
+
+    pub(crate) fn line<S: buffer::raw::Source, P: Borrow<line::Parts>>(
+        request: &'a line::Request<S, P>,
     ) -> Option<Self> {
         let span = request.plan().query_span()?;
         let source = request.source();
@@ -52,6 +59,11 @@ impl<'a> Entries<'a, true> {
         self.rest
     }
 
+    pub fn range(&self) -> ops::Range<usize> {
+        let start = self.rest.as_ptr().addr().wrapping_sub(self.origin);
+        start..start + self.rest.len()
+    }
+
     /// The suffix following the byte at the given target offset.
     pub fn after(&self, offset: usize) -> Option<Self> {
         let (_, rest) = self.rest.get(offset..)?.split_first()?;
@@ -59,72 +71,74 @@ impl<'a> Entries<'a, true> {
     }
 }
 
-/// Exact name and value slices retaining their original request offsets.
+/// A borrowed part of the query at its original request offset.
 pub struct Entry<'a, const WIRE: bool = false> {
-    name: &'a [u8],
-    value: &'a [u8],
+    bytes: &'a [u8],
     origin: usize,
 }
 
 impl<'a, const WIRE: bool> Entry<'a, WIRE> {
-    pub const fn name(&self) -> &'a [u8] {
-        self.name
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
     }
 
-    pub fn name_range(&self) -> ops::Range<usize> {
-        let start = self.name.as_ptr().addr() - self.origin;
-        start..start + self.name.len()
+    pub fn start(&self) -> usize {
+        self.bytes.as_ptr().addr().wrapping_sub(self.origin)
+    }
+
+    pub fn range(&self) -> ops::Range<usize> {
+        let start = self.start();
+        start..start + self.bytes.len()
+    }
+
+    pub fn split(self) -> (Self, Self) {
+        let (name, value) = split(self.bytes, b'=');
+        (
+            Self {
+                bytes: name,
+                ..self
+            },
+            Self {
+                bytes: value,
+                ..self
+            },
+        )
+    }
+
+    pub fn skip(self, len: usize) -> Self {
+        let (_, bytes) = self.bytes.split_at(len.min(self.bytes.len()));
+        Self { bytes, ..self }
     }
 
     pub fn try_span(&self) -> Result<span::Span, span::Error> {
-        let (value, start) = self.value();
+        let start = self.start();
         if WIRE && start < u32::MAX as usize {
-            return Ok(span::Span::pack(start, value.len()));
+            return Ok(span::Span::pack(start, self.bytes.len()));
         }
-        span::Span::checked(start, value.len())
+        span::Span::checked(start, self.bytes.len())
     }
+}
 
-    pub fn value(&self) -> (&'a [u8], usize) {
-        (self.value, self.value.as_ptr().addr() - self.origin)
-    }
+fn split(bytes: &[u8], sep: u8) -> (&[u8], &[u8]) {
+    Match::find(sep, bytes).map_or_else(
+        || bytes.split_at(bytes.len()),
+        |found| (found.prefix(), found.suffix()),
+    )
 }
 
 impl<'a, const WIRE: bool> Iterator for Entries<'a, WIRE> {
     type Item = Entry<'a, WIRE>;
 
-    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         while !self.rest.is_empty() {
-            let (name, value, rest) = match Match::find2(b'=', b'&', self.rest) {
-                Some(found) if found.byte() == b'=' => {
-                    let tail = found.suffix();
-                    let (value, rest) = Match::find(b'&', tail).map_or_else(
-                        || tail.split_at(tail.len()),
-                        |end| (end.prefix(), end.suffix()),
-                    );
-                    (found.prefix(), value, rest)
-                }
-                Some(found) => {
-                    let name = found.prefix();
-                    let rest = found.suffix();
-                    if name.is_empty() {
-                        self.rest = rest;
-                        continue;
-                    }
-                    let (_, value) = name.split_at(name.len());
-                    (name, value, rest)
-                }
-                None => {
-                    let (name, value) = self.rest.split_at(self.rest.len());
-                    (name, value, value)
-                }
-            };
+            let (bytes, rest) = split(self.rest, b'&');
             self.rest = rest;
-            return Some(Entry {
-                name,
-                value,
-                origin: self.origin,
-            });
+            if !bytes.is_empty() {
+                return Some(Entry {
+                    bytes,
+                    origin: self.origin,
+                });
+            }
         }
         None
     }

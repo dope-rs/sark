@@ -1,4 +1,6 @@
-use core::{marker, mem};
+use core::{marker, mem::replace};
+
+use o3::mem;
 
 use sark_core::{
     life::session,
@@ -70,7 +72,6 @@ impl<R: crate::Role> State<R> {
             lifecycle: Lifecycle {
                 role: marker::PhantomData,
                 phase: Phase::Open,
-                queued: false,
                 acked: false,
                 goaway_received: None,
                 peer_reset_count: Reset::ZERO,
@@ -151,7 +152,7 @@ impl<R: crate::Role> State<R> {
     ) -> Option<E::Retired> {
         let retired = self.retire_write::<E>(egress, key.id());
         self.active_streams
-            .remove_key(key, self.lifecycle.is_queued());
+            .remove_key(key, matches!(Endpoint::of::<R>(), Endpoint::Server));
         retired
     }
 
@@ -202,11 +203,11 @@ impl<R: crate::Role> State<R> {
         outbound.set_barrier(outputs::Barrier::Open);
     }
 
-    pub(in crate::conn::machine) fn receive<'d, C, S, B, E, I>(
+    pub(in crate::conn::machine) fn receive<'a, 'd, C, S, B, E, I>(
         &mut self,
         header: layout::Header,
-        input: &mut I,
-        events: &mut events::Events<'d, R, S, B, E>,
+        input: &'a mut I,
+        event: mem::raw::Vacant<'a, event::Event<'d, R, S, B, E>>,
         egress: &mut outputs::Egress<'d>,
     ) -> Result<(), conn::Error>
     where
@@ -236,7 +237,6 @@ impl<R: crate::Role> State<R> {
             },
             active_streams: active,
             stream_history: history,
-            lifecycle: life,
             ..
         } = &mut *self;
 
@@ -296,7 +296,6 @@ impl<R: crate::Role> State<R> {
                         return input.prepare(total)?.reject(conn::Error::from(error));
                     }
                 };
-                let reset = events.vacant()?;
                 let frame = input.prepare(total)?;
                 egress
                     .outbound
@@ -304,7 +303,7 @@ impl<R: crate::Role> State<R> {
                 receive.commit();
                 frame.commit();
                 let retired = self.retire::<E>(egress, key);
-                events::Reset::new(reset, None).commit(key, error, retired);
+                events::Reset::new(event, None).commit(key, error, retired);
                 return Ok(());
             }
         };
@@ -323,7 +322,6 @@ impl<R: crate::Role> State<R> {
         ) {
             Ok(stream) => stream,
             Err(cause) => {
-                let reset = events.vacant()?;
                 let frame = input.prepare(total)?;
                 let error = conn::Error::Receive(cause).code();
                 egress
@@ -332,11 +330,11 @@ impl<R: crate::Role> State<R> {
                 conn.commit();
                 frame.commit();
                 let retired = self.retire::<E>(egress, key);
-                events::Reset::new(reset, None).commit(key, error, retired);
+                events::Reset::new(event, None).commit(key, error, retired);
                 return Ok(());
             }
         };
-        let data = input.prepare_data(events, content.start, content.len(), total)?;
+        let data = input.prepare_data(event, content.start, content.len(), total)?;
         let conn_up = conn.bump();
         let peer_up = stream.bump();
         if conn_up.is_some() || peer_up.is_some() {
@@ -348,11 +346,11 @@ impl<R: crate::Role> State<R> {
         stream.commit();
         record.state = next;
         record.remaining = left;
-        if matches!(boundary, Boundary::End) && life.is_queued() {
+        if matches!(boundary, Boundary::End) && matches!(Endpoint::of::<R>(), Endpoint::Server) {
             unsafe { record.queue_end() };
         }
         data.frame.commit();
-        data.event.push_back(event::Event::Data {
+        data.event.insert(event::Event::Data {
             stream_id: key,
             data: data.payload,
             boundary,
@@ -394,14 +392,13 @@ impl Flow {
     }
 
     fn take_wake(&mut self) -> ops::Opened {
-        mem::replace(&mut self.opened, ops::Opened::Idle)
+        replace(&mut self.opened, ops::Opened::Idle)
     }
 }
 
 pub struct Lifecycle<R: crate::Role> {
     role: marker::PhantomData<R>,
     phase: Phase,
-    queued: bool,
     acked: bool,
     pub(in crate::conn::machine) goaway_received: Option<numbers::ErrorCode>,
     pub(in crate::conn::machine) peer_reset_count: Reset,
@@ -433,19 +430,9 @@ impl Reset {
     }
 }
 
-impl Lifecycle<crate::ServerRole> {
-    pub(in crate::conn::machine) fn queue_events(&mut self) {
-        self.queued = true;
-    }
-}
-
 impl<R: crate::Role> Lifecycle<R> {
     pub fn goaway(&self) -> Option<numbers::ErrorCode> {
         self.goaway_received
-    }
-
-    pub(in crate::conn::machine) fn is_queued(&self) -> bool {
-        matches!(crate::Endpoint::of::<R>(), Endpoint::Server) && self.queued
     }
 
     pub fn is_goaway(&self) -> bool {
@@ -485,6 +472,6 @@ impl<R: crate::Role> Lifecycle<R> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Phase>() == mem::size_of::<bool>());
-    assert!(mem::size_of::<Lifecycle<crate::ServerRole>>() == 3 * mem::size_of::<u32>());
+    assert!(size_of::<Phase>() == size_of::<bool>());
+    assert!(size_of::<Lifecycle<crate::ServerRole>>() == 3 * size_of::<u32>());
 };

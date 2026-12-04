@@ -1,23 +1,27 @@
-use core::iter;
+use core::{iter, ptr};
 
 use o3::buffer::{resident, storage::Shared};
 use sark_core::{life::session::Storage, manifold::stream::Boundary};
 use sark_h2::{
     ClientRole, Endpoint, Role, ServerRole,
     conn::{
-        Build, CLIENT_PREFACE, Error,
-        config::{self, Config, Validated},
-        event::Event,
-        machine::Connection,
+        Build, Error,
+        config::{self, Config, Validated, capacity::Payload},
+        event::{self, Event},
+        machine::{Connection, ready},
     },
     stream::{Id, Key},
 };
 use sark_http::{
     field::{
         self,
-        metadata::section::rules::{Policy, Push, RejectPush, RetainRaw},
+        metadata::section::{
+            rules::{Policy, Push, RejectPush, RetainRaw},
+            state::Selected,
+        },
     },
     payload::response::status::Code,
+    preface::CLIENT_PREFACE,
 };
 
 use crate::common::{INITIAL_SETTINGS, headers::entry};
@@ -43,14 +47,69 @@ where
         Self { conn }
     }
 
+    pub fn try_next(
+        self,
+    ) -> Result<Option<ready::raw::Incoming<'a, 'd, R, P, C, A, event::Retirement>>, Error> {
+        while !self.conn.has_event() {
+            if self.conn.ingress().resume()?.is_pending() {
+                return Ok(None);
+            }
+        }
+        Ok(self.conn.next())
+    }
+
+    pub fn try_event(self) -> Result<Option<Event<'d, R, Selected<P>, P::Block>>, Error> {
+        let Some(mut incoming) = self.try_next()? else {
+            return Ok(None);
+        };
+        // SAFETY: move the initialized event once; finish only clears its old cell.
+        let value = unsafe { ptr::read(incoming.get_mut()) };
+        match (Endpoint::of::<R>(), &value) {
+            (Endpoint::Server, Event::StreamReset { stream_id: sid, .. }) => {
+                unsafe { incoming.finish::<true>(Some(*sid)) };
+            }
+            (
+                Endpoint::Server,
+                Event::Head {
+                    stream_id: sid,
+                    boundary: Boundary::End,
+                    ..
+                }
+                | Event::Trailers {
+                    stream_id: sid,
+                    boundary: Boundary::End,
+                    ..
+                }
+                | Event::Data {
+                    stream_id: sid,
+                    boundary: Boundary::End,
+                    ..
+                },
+            ) => {
+                unsafe { incoming.finish::<false>(Some(*sid)) };
+            }
+            _ => {
+                unsafe { incoming.finish::<false>(None) };
+            }
+        }
+        Ok(Some(value))
+    }
+
+    pub fn try_drain(self) -> Result<(), Error> {
+        while let Some(event) = Session::new(&mut *self.conn).try_next()? {
+            event.discard();
+        }
+        Ok(())
+    }
+
     pub fn try_prime(self) -> Result<(), Error> {
         let conn = self.conn;
         conn.transfer().drain(usize::MAX);
         if matches!(Endpoint::of::<R>(), Endpoint::Server) {
-            conn.ingress().ingest(CLIENT_PREFACE)?;
+            let _ = conn.ingress().ingest(CLIENT_PREFACE)?;
         }
-        conn.ingress().ingest(INITIAL_SETTINGS)?;
-        while conn.ingress().poll_event().is_some() {}
+        let _ = conn.ingress().ingest(INITIAL_SETTINGS)?;
+        Session::new(&mut *conn).try_drain()?;
         conn.transfer().drain(usize::MAX);
         Ok(())
     }
@@ -76,6 +135,16 @@ pub mod rules;
 pub mod session;
 
 pub mod trailers;
+
+impl<'d> Session<'_, 'd, ServerRole> {
+    pub fn try_trailers() -> Result<Connection<'d, ServerRole>, config::Error> {
+        Connection::with_config(Config {
+            stream_capacity: 4,
+            payload_capacity: Payload::new(1, 1).map_err(config::Error::PayloadCapacity)?,
+            ..Config::default()
+        })
+    }
+}
 
 #[derive(Debug)]
 pub enum OpenError {
@@ -162,28 +231,36 @@ impl<'d> Session<'_, 'd, ServerRole, RejectPush, RetainRaw, Shared<resident::Sta
             .try_bind(budget)
             .map_err(ReplyError::Protocol)?;
         for bytes in input {
-            server
+            let _ = server
                 .ingress()
                 .ingest(bytes)
                 .map_err(ReplyError::Protocol)?;
         }
-        let stream = iter::from_fn(|| server.ingress().poll_event())
-            .find_map(|event| match event {
-                Event::Head { stream_id: id, .. } => Some(id),
-                _ => None,
-            })
-            .ok_or(ReplyError::MissingHeaders)?;
+        let stream = loop {
+            let event = Session::new(&mut server)
+                .try_event()
+                .map_err(ReplyError::Protocol)?
+                .ok_or(ReplyError::MissingHeaders)?;
+            if let Event::Head { stream_id: sid, .. } = event {
+                break sid;
+            }
+        };
         server.transfer().drain(usize::MAX);
         Ok((server, stream))
     }
 }
 
-impl<'d, P: Policy> Session<'_, 'd, ServerRole, RejectPush, P, Shared<resident::State<'d>>> {
+impl<'d, P: Policy, C: Storage> Session<'_, 'd, ServerRole, RejectPush, P, C>
+where
+    C: Into<Shared<resident::State<'d>>>,
+{
     pub fn try_finish(self) -> Result<(), ReplyError> {
         let conn = self.conn;
-        let id = match conn.ingress().poll_event() {
-            Some(Event::Head { stream_id: id, .. }) => id,
-            _ => return Err(ReplyError::MissingHeaders),
+        let Some(Event::Head { stream_id: id, .. }) = Session::new(&mut *conn)
+            .try_event()
+            .map_err(ReplyError::Protocol)?
+        else {
+            return Err(ReplyError::MissingHeaders);
         };
         conn.streams()
             .headers()

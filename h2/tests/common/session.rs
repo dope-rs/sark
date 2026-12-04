@@ -9,19 +9,16 @@ use dope::core::executor::{self, session::Session};
 use dope::core::io::socket::Listener;
 use dope::core::topology::lending;
 use dope::manifold;
-use dope::manifold::app::receive;
-use dope::manifold::network::listener::handler::{self, failures};
+use dope::manifold::network::listener::handler::failures;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::timing;
 use dope::runtime::random::HashState;
 use dope_test::reclaim;
 use sark_h2::conn::config;
 use sark_h2::server::{
-    runtime::{
-        self,
-        app::{App, Route},
-    },
-    task,
+    self,
+    app::raw::Spec,
+    runtime::{self, app::App},
 };
 
 pub trait Serve<R, C: executor::Build> {
@@ -35,10 +32,13 @@ pub trait Serve<R, C: executor::Build> {
     where
         F: for<'e> FnOnce(
             Result<
-                lending::Result<
-                    manifold::BuildError<config::Error>,
+                Result<
                     Result<(), listener::ExecutionError>,
-                    <C::Shutdown as executor::Startup>::Error,
+                    lending::Error<
+                        manifold::BuildError<config::Error>,
+                        Result<(), listener::ExecutionError>,
+                        <C::Shutdown as executor::Startup>::Error,
+                    >,
                 >,
                 Cause<'e, &'e Infallible>,
             >,
@@ -47,15 +47,9 @@ pub trait Serve<R, C: executor::Build> {
 
 impl<R, C, const ROUTE: u8> Serve<R, C> for runtime::Plan<KeyTag<ROUTE>>
 where
-    R: for<'d> task::raw::SyncCases<'d>,
+    R: for<'d> Spec<'d, KeyTag<ROUTE>, Config = server::Config>,
     C: executor::Build<Shutdown: executor::Startup<Error: fmt::Debug>>,
-    for<'d> App<'d, KeyTag<ROUTE>, Route<R>>: handler::Application<
-            'd,
-            'd,
-            KeyTag<ROUTE>,
-            Wire = wire::Identity,
-            Input = receive::Scoped<true>,
-        >,
+    for<'d> <R as Spec<'d, KeyTag<ROUTE>>>::Build: fmt::Debug,
 {
     fn try_serve<F>(
         self,
@@ -67,10 +61,13 @@ where
     where
         F: for<'e> FnOnce(
             Result<
-                lending::Result<
-                    manifold::BuildError<config::Error>,
+                Result<
                     Result<(), listener::ExecutionError>,
-                    <C::Shutdown as executor::Startup>::Error,
+                    lending::Error<
+                        manifold::BuildError<config::Error>,
+                        Result<(), listener::ExecutionError>,
+                        <C::Shutdown as executor::Startup>::Error,
+                    >,
                 >,
                 Cause<'e, &'e Infallible>,
             >,
@@ -88,13 +85,9 @@ where
             &mut reports,
             |(plan, route), _, session| {
                 let (install, protocol) = plan.into_install(wire::Identity);
-                let app = App::<KeyTag<ROUTE>, _, wire::Identity>::try_sync(
-                    route,
-                    protocol,
-                    failures::Close,
-                )
-                .map_err(manifold::BuildError::Factory)
-                .map_err(lending::Error::Build)?;
+                let app = App::try_sync(route, protocol, failures::Close)
+                    .map_err(manifold::BuildError::Factory)
+                    .map_err(lending::Error::Build)?;
                 let hash = HashState::new(&session.driver(), listener::Domain::for_listener(ROUTE));
                 let prepared = install
                     .prepare(hash, &mut session.driver())

@@ -23,7 +23,7 @@ pub(super) enum Entry {
 pub(super) struct Service {
     pub(super) method: syn::Ident,
     pub(super) protocol: Option<syn::LitStr>,
-    pub(super) path: syn::LitStr,
+    pub(super) paths: (syn::LitStr, Vec<syn::LitStr>),
     pub(super) request: Request,
     pub(super) route: Route,
 }
@@ -222,13 +222,18 @@ fn parse_entry(input: parse::ParseStream<'_>) -> syn::Result<Entry> {
 fn parse_service(input: parse::ParseStream<'_>) -> syn::Result<Entry> {
     let (method, protocol) = parse_method(input)?;
     let path = input.parse::<syn::LitStr>()?;
+    let mut aliases = Vec::new();
+    while input.peek(syn::Token![|]) {
+        input.parse::<syn::Token![|]>()?;
+        aliases.push(input.parse()?);
+    }
     input.parse::<syn::Token![=>]>()?;
     let request = parse_request(input)?;
     let route = input.parse()?;
     Ok(Entry::Service(Box::new(Service {
         method,
         protocol,
-        path,
+        paths: (path, aliases),
         request,
         route,
     })))

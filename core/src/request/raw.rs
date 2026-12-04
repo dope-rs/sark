@@ -1,16 +1,49 @@
-use std::ops;
+use std::{convert::Infallible, ops};
 
 use o3::{buffer::storage, mem::Rejected};
 use sark_http::{
-    field::metadata::section::storage::Bytes,
+    field::{
+        head::Name,
+        metadata::{
+            block::Form,
+            map::record,
+            section::storage::{Bytes, Iter, Tag},
+        },
+    },
     request,
-    request::{Id, Layout, Source},
+    request::{Error, Fields, Id, Layout, Slot, Source, Target, query::Entries, span::Span},
 };
 
 use crate::{
-    request::{BindError, Head, Parts, frame::proof},
-    route,
+    decode::FieldError,
+    request::{BindError, Head, Parts, Projection, Values, Wire, frame::proof},
+    route::{self, Schema, field::query},
 };
+
+fn assign<R: Fields>(
+    headers: &mut R::RawHeaders,
+    slot: R::Header,
+    start: usize,
+    value: &[u8],
+) -> Result<(), FieldError<R::Error>> {
+    let span = Span::checked(start, value.len()).map_err(|_| FieldError::BadRequest)?;
+    R::set(headers, slot, value, span).map_err(FieldError::Schema)
+}
+
+fn query<R: Schema, const QUERY: bool>(
+    headers: &mut R::RawHeaders,
+    form: Form,
+    target: &Entries<'_, true>,
+    path_end: usize,
+) -> Result<(), R::Error> {
+    if QUERY
+        && matches!(form, Form::Path | Form::ExtendedConnect)
+        && let Some(entries) = target.after(path_end)
+    {
+        return <R::Query as query::Fields<R>>::parse(headers, entries);
+    }
+    Ok(())
+}
 
 pub trait Bind: request::raw::Bind {
     /// # Safety
@@ -31,6 +64,101 @@ pub trait Bind: request::raw::Bind {
 }
 
 impl<H: request::raw::Bind> Bind for H {}
+
+pub trait Compressed<R: route::Schema>: Projection<R> {
+    type Query;
+    fn start() -> Option<Self::Query> {
+        None
+    }
+    fn query<const QUERY: bool>(input: &mut Self::Query, target: &Entries<'_, true>, end: usize);
+    fn from_query(input: Self::Query) -> Result<Self::Data<Bytes>, R::Error>;
+
+    /// # Safety
+    /// The native head admitted these field ranges, route captures and schema values.
+    unsafe fn compressed<H: Bind>(
+        head: H,
+        path: Option<ops::Range<usize>>,
+        path_len: usize,
+        pseudo: Option<ops::Range<usize>>,
+        host: Option<ops::Range<usize>>,
+        params: R::RawParams,
+        headers: R::RawHeaders,
+    ) -> Result<Self::Data<Bytes>, BindError>
+    where
+        Head<H::Owner, R::Frame>: Into<Head<Bytes, R::Frame>>;
+}
+
+impl<R: route::Schema> Compressed<R> for Wire {
+    type Query = Infallible;
+
+    fn query<const QUERY: bool>(input: &mut Infallible, _: &Entries<'_, true>, _: usize) {
+        match *input {}
+    }
+
+    fn from_query(input: Self::Query) -> Result<Self::Data<Bytes>, R::Error> {
+        match input {}
+    }
+
+    unsafe fn compressed<H: Bind>(
+        head: H,
+        path: Option<ops::Range<usize>>,
+        path_len: usize,
+        pseudo: Option<ops::Range<usize>>,
+        host: Option<ops::Range<usize>>,
+        params: R::RawParams,
+        headers: R::RawHeaders,
+    ) -> Result<Self::Data<Bytes>, BindError>
+    where
+        Head<H::Owner, R::Frame>: Into<Head<Bytes, R::Frame>>,
+    {
+        // SAFETY: these ranges and fields were selected from this exact native head.
+        let head = unsafe { head.try_head(path, Some(path_len), pseudo, host) }?;
+        Ok(unsafe { Parsed::new(head.into(), params, headers) })
+    }
+}
+
+impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeaders> + Copy>
+    Compressed<R> for Values<T>
+{
+    type Query = Result<R::RawHeaders, R::Error>;
+
+    fn start() -> Option<Self::Query> {
+        Some(Ok(Default::default()))
+    }
+
+    fn query<const QUERY: bool>(input: &mut Self::Query, target: &Entries<'_, true>, end: usize) {
+        if let Ok(headers) = input
+            && let Err(cause) = query::<R, QUERY>(headers, Form::Path, target, end)
+        {
+            *input = Err(cause);
+        }
+    }
+
+    fn from_query(input: Self::Query) -> Result<T, R::Error> {
+        input.map(T::from)
+    }
+
+    unsafe fn compressed<H: Bind>(
+        head: H,
+        path: Option<ops::Range<usize>>,
+        _: usize,
+        pseudo: Option<ops::Range<usize>>,
+        _: Option<ops::Range<usize>>,
+        (): (),
+        headers: R::RawHeaders,
+    ) -> Result<T, BindError>
+    where
+        Head<H::Owner, proof::Maybe>: Into<Head<Bytes, proof::Maybe>>,
+    {
+        let target = path
+            .or(pseudo)
+            .ok_or(BindError::Layout(Error::InvalidRange))?;
+        Target::check_start(target.start).map_err(BindError::Layout)?;
+        let values = T::from(headers);
+        drop(head);
+        Ok(values)
+    }
+}
 
 /// A parsed schema bound to the immutable request that produced its fields.
 pub struct Parsed<H, R: route::Schema> {
@@ -97,6 +225,50 @@ impl<H, R: route::Schema> Parsed<H, R> {
 }
 
 impl<F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Head<Bytes, F>, R> {
+    pub fn tagged<const QUERY: bool>(
+        headers: &mut R::RawHeaders,
+        fields: Iter<'_>,
+        form: Form,
+        target: &Entries<'_, true>,
+        path_end: usize,
+    ) -> Result<(), FieldError<R::Error>> {
+        for field in fields {
+            let (tag, range, value) = field.map_err(FieldError::Storage)?;
+            let slot = match tag {
+                Tag::CONTENT_LENGTH => R::slice(Name::ContentLength.wire()),
+                Tag::AUTHORITY | Tag::PROTOCOL => continue,
+                Tag::HOST => R::slice(Name::Host.wire()),
+                other => {
+                    let slot = other.user_slot().ok_or(FieldError::BadRequest)?;
+                    Some(R::Header::from_tag(slot).map_err(FieldError::Slot)?)
+                }
+            };
+            if let Some(slot) = slot {
+                assign::<R>(headers, slot, range.start, value)?;
+            }
+        }
+        query::<R, QUERY>(headers, form, target, path_end).map_err(FieldError::Schema)
+    }
+
+    pub fn named<'a, const QUERY: bool>(
+        headers: &mut R::RawHeaders,
+        fields: impl Iterator<Item = (record::Entry<'a>, ops::Range<usize>)>,
+        host: &mut Option<ops::Range<usize>>,
+        form: Form,
+        target: &Entries<'_, true>,
+        path_end: usize,
+    ) -> Result<(), FieldError<R::Error>> {
+        for (field, range) in fields {
+            if field.name == Name::Host.wire() {
+                *host = Some(range.clone());
+            }
+            if let Some(slot) = R::slice(field.name) {
+                assign::<R>(headers, slot, range.start, field.value)?;
+            }
+        }
+        query::<R, QUERY>(headers, form, target, path_end).map_err(FieldError::Schema)
+    }
+
     pub fn retain(self) -> Parsed<Head<storage::Shared, F>, R> {
         Parsed {
             owner: self.owner.retain(),

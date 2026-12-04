@@ -1,3 +1,4 @@
+use dope::manifold::client::app::Stop;
 use std::marker;
 
 use crate::capacity;
@@ -18,10 +19,10 @@ pub(crate) struct Waiters<'d, ID: Identity, Tag: net::PoolTag<'d, ID>> {
 }
 
 impl<'d, ID: Identity, Tag: net::PoolTag<'d, ID>> Waiters<'d, ID, Tag> {
-    pub(crate) fn new(active: queue::Queue<'d, Tag::Lanes>, connection: Tag::Connections) -> Self {
+    pub(crate) fn new(active: queue::Queue<'d, Tag::Lanes>, conns: Tag::Connections) -> Self {
         Self {
             active,
-            connection,
+            connection: conns,
             tag: marker::PhantomData,
         }
     }
@@ -100,6 +101,12 @@ impl<'d, ID: Identity> Waiters<'d, ID, ()> {
     ) -> Result<(), resident::Reject> {
         let [conn] = &self.connection;
         let wake = context.completion();
-        conn.try_register::<0>(entry, &wake)
+        entry.try_register::<0>(conn, &wake)
+    }
+}
+
+impl<'d, ID: Identity, Tag: net::PoolTag<'d, ID>> Stop for &Waiters<'d, ID, Tag> {
+    fn stop(self) {
+        self.begin_drain();
     }
 }

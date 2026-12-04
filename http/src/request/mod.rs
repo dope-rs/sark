@@ -211,10 +211,18 @@ impl Target {
         tail.iter().all(|&byte| byte > 0x20 && byte != 0x7f)
     }
 
+    pub const fn check_start(start: usize) -> Result<(), Error> {
+        if start >= (1usize << (u32::BITS - Self::FORM_BITS)) {
+            Err(Error::OutOfBounds)
+        } else {
+            Ok(())
+        }
+    }
+
     pub const fn from_span(form: Form, span: Span) -> Result<Self, Error> {
         let start = span.start();
-        if start >= (1usize << (u32::BITS - Self::FORM_BITS)) {
-            return Err(Error::OutOfBounds);
+        if let Err(error) = Self::check_start(start) {
+            return Err(error);
         }
         let packed = ((start as u32) << Self::FORM_BITS) | form as u32;
         let packed = NonZero::<u32>::MIN.saturating_add(packed);

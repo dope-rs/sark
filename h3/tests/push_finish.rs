@@ -37,7 +37,7 @@ fn push_fin_after_headers() {
         .owned(
             Id::ZERO,
             VarInt::ZERO
-                .try_promise(&Authority.try_request().expect("promised request"))
+                .try_promise(&Authority.try_block().expect("promised request"))
                 .expect("promise"),
             Boundary::More,
         )

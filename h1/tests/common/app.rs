@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, pin::Pin, ptr};
 
 use dope::{
@@ -9,14 +10,13 @@ use dope::{
         app::receive,
         network::{
             conn::{
-                egress::{NonEmpty, exec},
+                egress::{self, NonEmpty, exec},
                 slot::types::CloseGate,
             },
             listener::{
                 conn,
                 conn::write::{self, End, body, error},
-                handler,
-                handler::failures,
+                handler::{self, events, failures},
             },
             wire::Identity,
         },
@@ -73,14 +73,14 @@ pub enum Error {
     Storage(storage::AllocError),
     Empty(storage::Zero),
     Header(consume::Error),
-    Prepare(body::Failure),
+    Prepare(egress::Failure),
     Admit(body::Error),
     Content,
     Closing,
     Pending,
     Charge,
     Bytes,
-    Bound(Option<body::Failure>),
+    Bound(Option<egress::Failure>),
     Overflow(Option<wire::Failure>),
     Suffix(Result<(), pump::Reject>),
     Retired,
@@ -192,8 +192,8 @@ impl<'a> App<'a> {
             return Err(Error::Content);
         }
         let mut storage = MaybeUninit::uninit();
-        let mut output =
-            write::raw::Output::try_new(&mut native, driver, &mut storage).map_err(Error::Output)?;
+        let mut output = write::raw::Output::try_new(&mut native, driver, &mut storage)
+            .map_err(Error::Output)?;
         self.facts.routed.set(self.facts.routed.get() + 1);
         if input == b"C" {
             let body = storage::NonEmpty::try_new(
@@ -211,7 +211,7 @@ impl<'a> App<'a> {
                 Ok(()) => return Err(Error::Bound(None)),
                 Err(cause) => cause,
             };
-            if !matches!(cause, body::Failure::Bound { maximum: 0, .. }) {
+            if !matches!(cause, egress::Failure::Bound { maximum: 0, .. }) {
                 return Err(Error::Bound(Some(cause)));
             }
             self.facts.checks[5].set(self.facts.checks[5].get() + 1);
@@ -293,9 +293,11 @@ impl<'a> App<'a> {
         state.input.clear();
         self.facts.rejected.set(self.facts.rejected.get() + 1);
         state.pending = Some(
-            body::prepare::<_, bound::AtMost<0>>(Content::Fixed(fixed::Body::new(self.reason)))
-                .map_err(Rejected::discard)
-                .map_err(Error::Prepare)?,
+            NonEmpty::<_, bound::AtMost<0>>::try_bound(Content::Fixed(fixed::Body::new(
+                self.reason,
+            )))
+            .map_err(Rejected::discard)
+            .map_err(Error::Prepare)?,
         );
         while native.work().permit().is_some() {
             self.facts.permits.set(self.facts.permits.get() + 1);
@@ -313,35 +315,20 @@ impl<'w, 'a: 'd, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> f
     type Build = Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = Content<'d>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Coupled;
     const NOTIFY: bool = true;
 
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(Connection::default())
-    }
-
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn activate(
-        self: Pin<&mut Self>,
-        state: &mut Self::Conn,
-        mut native: Native<'_, 'w, 'd, ID>,
-        driver: &mut driver::Local<'d>,
-    ) {
-        self.get_mut().finish(state, &mut native, driver);
-    }
-
-    fn close(self: Pin<&mut Self>, state: &mut Self::Conn, _: conn::Id<'d, ID>) {
-        if state.pending.is_some() {
-            self.facts.record(Error::Pending);
-        }
-        self.facts.checks[2].set(self.facts.checks[2].get() + 1);
-        self.facts.closed.hit();
     }
 
     fn close_gate(
@@ -375,37 +362,60 @@ impl<'w, 'a: 'd, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> f
             }
         }
     }
+}
 
-    fn send(
-        self: Pin<&mut Self>,
-        state: &mut Self::Conn,
-        mut native: Native<'_, 'w, 'd, ID>,
-        driver: &mut driver::Local<'d>,
-    ) {
-        self.get_mut().finish(state, &mut native, driver);
-    }
-
-    fn retired(
+impl<'w, 'a: 'd, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for App<'a> {
+    fn wake(
         self: Pin<&mut Self>,
         state: &mut Connection<'d>,
-        native: conn::Retired<'_, 'd, ID>,
+        mut native: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Identity,
+            Content<'d>,
+            (),
+            exec::Guaranteed<bound::AtMost<0>>,
+        >,
+        driver: &mut driver::Local<'d>,
+        reason: events::Wake,
     ) {
-        if state.pending.is_some() {
-            self.facts.record(Error::Pending);
+        if let events::Wake::Activate | events::Wake::Sent = reason {
+            self.get_mut().finish(state, &mut native, driver);
         }
-        let matches = match self.facts.failure.get() {
-            None => native.failure().is_none(),
-            Some(expected) => {
-                matches!(native.failure(), Some(conn::Failure::Write(
-                    body::Failure::Bound { charge, maximum }
-                )) if charge.bytes().get() == expected.logical_bytes
-                    && charge.resident().get() == expected.resident_bytes && *maximum == 0)
-                    && self.facts.rejected.get() == 1
+    }
+}
+
+impl<'w, 'a: 'd, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for App<'a> {
+    fn closing(self: Pin<&mut Self>, state: &mut Connection<'d>, end: events::End<'_, 'd, ID>) {
+        match end {
+            events::End::Closing(_) => {
+                if state.pending.is_some() {
+                    self.facts.record(Error::Pending);
+                }
+                self.facts.checks[2].set(self.facts.checks[2].get() + 1);
+                self.facts.closed.hit();
             }
-        };
-        if !matches {
-            self.facts.record(Error::Retired);
+            events::End::Retired(native) => {
+                if state.pending.is_some() {
+                    self.facts.record(Error::Pending);
+                }
+                let matches = match self.facts.failure.get() {
+                    None => native.failure().is_none(),
+                    Some(expected) => {
+                        matches!(native.failure(), Some(conn::Failure::Write(
+                            egress::Failure::Bound { charge, maximum }
+                        )) if charge.bytes().get() == expected.logical_bytes
+                            && charge.resident().get() == expected.resident_bytes && *maximum == 0)
+                            && self.facts.rejected.get() == 1
+                    }
+                };
+                if !matches {
+                    self.facts.record(Error::Retired);
+                }
+                self.facts.checks[6].set(self.facts.checks[6].get() + 1);
+            }
         }
-        self.facts.checks[6].set(self.facts.checks[6].get() + 1);
     }
 }

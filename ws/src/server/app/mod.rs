@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::{convert, mem, pin, ptr};
 
 use conn::write::{self, body, error};
@@ -9,7 +10,10 @@ use dope::manifold::{
             egress::{self, exec},
             slot::types::CloseGate,
         },
-        listener::{conn, handler},
+        listener::{
+            conn,
+            handler::{self, events},
+        },
         wire,
     },
     timing,
@@ -53,21 +57,22 @@ impl<'w, 'd: 'w, ID: Identity, H: Sink> handler::Application<'w, 'd, ID> for App
     type Build = convert::Infallible;
     type Wire = wire::Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = ();
     type Egress = storage::Shared;
     type EgressTag = ();
     type EgressMode = exec::Fallible;
     type Input = receive::Coupled;
     const NOTIFY: bool = true;
-    const TIMING: handler::Timing = handler::Timing::Timeout(
-        <timing::Throughput as timing::Policy>::CONNECT_DEADLINE.get(),
-    );
+    const TIMING: handler::Timing =
+        handler::Timing::Timeout(<timing::Throughput as timing::Policy>::CONNECT_DEADLINE.get());
 
-    fn connection(self: pin::Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: pin::Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(ConnState::new(self.max_message_size))
-    }
-
-    fn build_failed(self: pin::Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
     }
 
     fn accept(
@@ -129,26 +134,6 @@ impl<'w, 'd: 'w, ID: Identity, H: Sink> handler::Application<'w, 'd, ID> for App
         }
     }
 
-    fn eof(
-        self: pin::Pin<&mut Self>,
-        state: &mut Self::Conn,
-        mut conn: Ctx<'_, 'w, 'd, ID>,
-        _: receive::End,
-        driver: &mut driver::Local<'d>,
-    ) {
-        state.eof = true;
-        self.get_mut().pump(state, &mut conn, driver);
-    }
-
-    fn activate(
-        self: pin::Pin<&mut Self>,
-        state: &mut Self::Conn,
-        mut conn: Ctx<'_, 'w, 'd, ID>,
-        driver: &mut driver::Local<'d>,
-    ) {
-        self.get_mut().pump(state, &mut conn, driver);
-    }
-
     fn receive<'call, R: bytes::TryRetain>(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
@@ -161,14 +146,26 @@ impl<'w, 'd: 'w, ID: Identity, H: Sink> handler::Application<'w, 'd, ID> for App
     {
         self.get_mut().chunk(state, conn, chunk, driver)
     }
+}
 
-    fn send(
+impl<'w, 'd: 'w, ID: Identity, H: Sink> events::Activity<'w, 'd, ID, Self> for App<H> {
+    fn wake(
         self: pin::Pin<&mut Self>,
-        state: &mut Self::Conn,
+        state: &mut ConnState,
         mut conn: Ctx<'_, 'w, 'd, ID>,
         driver: &mut driver::Local<'d>,
+        reason: events::Wake,
     ) {
-        self.get_mut().pump(state, &mut conn, driver);
+        match reason {
+            events::Wake::Activate | events::Wake::Sent => {
+                self.get_mut().pump(state, &mut conn, driver);
+            }
+            events::Wake::Eof(_) => {
+                state.eof = true;
+                self.get_mut().pump(state, &mut conn, driver);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -413,7 +410,7 @@ impl<H: Sink> App<H> {
             }
             error::Admission::Rejected(cause) => {
                 state.phase = Phase::Closed;
-                conn.reject(conn::Failure::Write(body::Failure::Capacity(cause)));
+                conn.reject(conn::Failure::Write(egress::Failure::Capacity(cause)));
                 Commit::Closed
             }
         }
@@ -457,8 +454,8 @@ impl<H: Sink> App<H> {
                             Self::close(state, conn);
                             return Commit::Closed;
                         }
-                        body::Error::Rejected(cause) => body::Failure::Capacity(cause),
-                        body::Error::Unavailable(cause) => body::Failure::Reserve(cause),
+                        body::Error::Rejected(cause) => egress::Failure::Capacity(cause),
+                        body::Error::Unavailable(cause) => egress::Failure::Reserve(cause),
                     };
                     drop(value);
                     // SAFETY: the exact field was dropped; retire its old tag.

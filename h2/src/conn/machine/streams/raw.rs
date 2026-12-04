@@ -189,7 +189,18 @@ where
         key: stream::Key,
         error: numbers::ErrorCode,
     ) -> Option<event::Retirement> {
-        self.conn.ingress.events.cancel(key);
+        if let Some(event) = self.conn.ingress.event.occupied()
+            && matches!(
+                event.get(),
+                event::Event::Head { stream_id: id, .. }
+                    | event::Event::Trailers { stream_id: id, .. }
+                    | event::Event::Data { stream_id: id, .. }
+                    | event::Event::StreamReset { stream_id: id, .. }
+                    if *id == key
+            )
+        {
+            event.clear();
+        }
         self.conn
             .state
             .active_streams

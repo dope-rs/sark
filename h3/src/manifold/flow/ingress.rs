@@ -10,7 +10,6 @@ use dope_quic::{
     wire::stream::{Direction, Id, Kind},
 };
 use io::ingress::schedule::{Credit, Status};
-use o3::buffer::hold;
 use sark_core::life::{self, mode};
 use sark_http::{
     self,
@@ -18,13 +17,13 @@ use sark_http::{
         block,
         section::{rules, state::Selected},
     },
-    owner::{self, cause},
+    owner::cause,
 };
 
 use crate::{
-    conn::{event, io, io::write::Gate},
+    conn::{event, io},
     frame::ErrorCode,
-    manifold::{self, flow::report, owners},
+    manifold::{self, owners},
 };
 
 /// Exclusive ingress authority borrowed from one HTTP/3 session.
@@ -39,132 +38,36 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
     }
 
     /// Ingests one transport event within its original QUIC scope.
-    pub fn ingest<'scope, const ID: u8, B>(
+    pub fn ingest<'scope, const ID: u8, B, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'scope, 'd, ID, B>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
         event: manifold::Notification<'scope>,
     ) -> Result<(), manifold::Error>
     where
         B: stream::Retain<'d>,
     {
         let event = event.bind(self.session, quic)?;
-        self.drive::<ID, B, (), mode::Disabled>(quic, event, &mut mode::Disabled, ())?;
+        event.drive(self.session, quic, &mut mode::Disabled, ())?;
         self.session.egress().settle_scope(quic)?;
         Ok(())
     }
 
-    pub(in crate::manifold) fn drive<'scope, const ID: u8, B, C: Copy, O: life::Mode<C, Id>>(
-        &mut self,
-        quic: &mut scope::Access<'scope, 'd, ID, B>,
-        note: manifold::BoundNote<'scope>,
-        life: &mut O,
-        handle: C,
-    ) -> Result<Option<report::Report>, manifold::Error>
-    where
-        B: stream::Retain<'d>,
-    {
-        let manifold::BoundNote {
-            event,
-            owner,
-            handle: bound,
-        } = note;
-        let key = bound.map(|handle| handle.local().key());
-        let (id, result, cause) = match event {
-            manifold::Event::Writable => {
-                self.session.h3.session.set_gate(Gate::Open)?;
-                return Ok(None);
-            }
-            manifold::Event::Readable { stream_id: id } => {
-                if let Some(handle) = bound {
-                    match quic.try_attach(handle)? {
-                        resident::Attach::Added => {
-                            if id.kind() == Kind::ClientBidi && H::REQUEST {
-                                quic.try_prepare(handle)?;
-                            }
-                        }
-                        resident::Attach::Present => {}
-                    }
-                }
-                let mut net =
-                    super::Transport::new(quic, &mut self.session.receive_credits, owner, bound);
-                if let Some(key) = key {
-                    crate::link::Pump::new(&mut net, &mut self.session.h3)
-                        .token(id, key.raw().get())?;
-                } else {
-                    crate::link::Pump::new(&mut net, &mut self.session.h3).event(id)?;
-                }
-                if id.direction() == Direction::Uni
-                    && let Some(handle) = bound
-                    && !Status::new(&self.session.h3).retains(handle.local())
-                {
-                    quic.try_release(handle)?;
-                }
-                if self.session.h3.control().has_encoder() {
-                    return Ok(None);
-                }
-                let cap = self.session.h3.qpack.qpack_encoder.maximum();
-                if cap == 0 {
-                    return Ok(None);
-                }
-                let mut opened = self
-                    .session
-                    .egress()
-                    .settle_as::<ID, B, C, O>(quic, life, handle)?;
-                let bound = quic.open_handle(Direction::Uni)?;
-                self.session
-                    .h3
-                    .control()
-                    .open_encoder(manifold::resident_target(bound))?;
-                let next = self
-                    .session
-                    .egress()
-                    .settle_as::<ID, B, C, O>(quic, life, handle)?;
-                opened = opened.merged(next);
-                self.session.h3.control().set_capacity(cap)?;
-                return Ok(Some(opened));
-            }
-            manifold::Event::Reset {
-                stream_id: id,
-                error_code: code,
-            } => (
-                id,
-                io::Receive::new(&mut self.session.h3).reset(
-                    id,
-                    manifold::resident_token(key)?,
-                    code,
-                ),
-                cause::Staging::Reset,
-            ),
-            manifold::Event::Stopped {
-                stream_id: id,
-                error_code: code,
-            } => (
-                id,
-                io::Receive::new(&mut self.session.h3).stop(
-                    id,
-                    manifold::resident_token(key)?,
-                    code,
-                ),
-                cause::Staging::PeerRetired,
-            ),
-        };
-        let charge = result.map_err(|(error, retired)| {
-            Self::unstage(life, handle, id, retired, cause);
-            error
-        })?;
-        Self::unstage(life, handle, id, charge, cause);
-        if let Some(handle) = bound {
-            quic.try_attach(handle)?;
-        }
-        Ok(None)
+    fn message<'scope, const ID: u8, B: stream::Recv, const TRACKED: usize>(
+        quic: &scope::Access<'scope, 'd, ID, B, TRACKED>,
+        handle: &mut Option<resident::Handle<'scope>>,
+        message: event::Message<event::Token>,
+    ) -> Result<event::Message<Id>, manifold::Error> {
+        let selected = Self::identity(quic, message.stream_id())?;
+        *handle = Some(selected);
+        Ok(event::Message::new(selected.id(), message.boundary()))
     }
 
     /// Consumes one event synchronously within its original QUIC scope.
     /// The callback borrows the event; its payload and held credit return afterward.
     /// Terminal bindings retire through the same resident proof as server ingress.
-    pub fn consume<'scope, const ID: u8, B, R>(
+    pub fn consume<'scope, const ID: u8, B, R, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'scope, 'd, ID, B>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
         consume: impl FnOnce(&event::Event<'d, Selected<P>, P::Block, Id, Infallible, H>) -> R,
     ) -> Result<io::Step<R>, manifold::Error>
     where
@@ -190,36 +93,15 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
             }
             event::Event::Settings(settings) => event::Event::Settings(settings),
             event::Event::Headers { message, head } => event::Event::Headers {
-                message: event::Message::new(
-                    {
-                        let selected = Self::identity(quic, message.stream_id())?;
-                        handle = Some(selected);
-                        selected.id()
-                    },
-                    message.boundary(),
-                ),
+                message: Self::message(quic, &mut handle, message)?,
                 head,
             },
             event::Event::Trailers { message, head } => event::Event::Trailers {
-                message: event::Message::new(
-                    {
-                        let selected = Self::identity(quic, message.stream_id())?;
-                        handle = Some(selected);
-                        selected.id()
-                    },
-                    message.boundary(),
-                ),
+                message: Self::message(quic, &mut handle, message)?,
                 head,
             },
             event::Event::Data { message, data } => event::Event::Data {
-                message: event::Message::new(
-                    {
-                        let selected = Self::identity(quic, message.stream_id())?;
-                        handle = Some(selected);
-                        selected.id()
-                    },
-                    message.boundary(),
-                ),
+                message: Self::message(quic, &mut handle, message)?,
                 data,
             },
             event::Event::PushPromise {
@@ -227,24 +109,13 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
                 push_id,
                 head,
             } => event::Event::PushPromise {
-                message: event::Message::new(
-                    {
-                        let selected = Self::identity(quic, message.stream_id())?;
-                        handle = Some(selected);
-                        selected.id()
-                    },
-                    message.boundary(),
-                ),
+                message: Self::message(quic, &mut handle, message)?,
                 push_id,
                 head,
             },
             event::Event::CancelPush { push_id } => event::Event::CancelPush { push_id },
             event::Event::Finished { stream_id: id } => event::Event::Finished {
-                stream_id: {
-                    let selected = Self::identity(quic, id)?;
-                    handle = Some(selected);
-                    selected.id()
-                },
+                stream_id: handle.insert(Self::identity(quic, id)?).id(),
             },
             event::Event::Reset {
                 stream_id: id,
@@ -255,11 +126,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
                 stream_id: match origin {
                     event::Origin::Wire => Id::new(id.raw())
                         .ok_or_else(|| crate::conn::Error::Identity { raw: id.raw() })?,
-                    event::Origin::Transport => {
-                        let selected = Self::identity(quic, id)?;
-                        handle = Some(selected);
-                        selected.id()
-                    }
+                    event::Origin::Transport => handle.insert(Self::identity(quic, id)?).id(),
                 },
                 error_code: code,
                 origin,
@@ -269,11 +136,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
                 stream_id: id,
                 error,
             } => event::Event::Rejected {
-                stream_id: {
-                    let selected = Self::identity(quic, id)?;
-                    handle = Some(selected);
-                    selected.id()
-                },
+                stream_id: handle.insert(Self::identity(quic, id)?).id(),
                 error,
             },
             event::Event::Stopped {
@@ -284,11 +147,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
                 stream_id: match origin {
                     event::Origin::Wire => Id::new(id.raw())
                         .ok_or_else(|| crate::conn::Error::Identity { raw: id.raw() })?,
-                    event::Origin::Transport => {
-                        let selected = Self::identity(quic, id)?;
-                        handle = Some(selected);
-                        selected.id()
-                    }
+                    event::Origin::Transport => handle.insert(Self::identity(quic, id)?).id(),
                 },
                 error_code: code,
                 origin,
@@ -298,14 +157,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
                 push_id,
                 head,
             } => event::Event::PushHeaders {
-                message: event::Message::new(
-                    {
-                        let selected = Self::identity(quic, message.stream_id())?;
-                        handle = Some(selected);
-                        selected.id()
-                    },
-                    message.boundary(),
-                ),
+                message: Self::message(quic, &mut handle, message)?,
                 push_id,
                 head,
             },
@@ -314,14 +166,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
                 push_id,
                 head,
             } => event::Event::PushTrailers {
-                message: event::Message::new(
-                    {
-                        let selected = Self::identity(quic, message.stream_id())?;
-                        handle = Some(selected);
-                        selected.id()
-                    },
-                    message.boundary(),
-                ),
+                message: Self::message(quic, &mut handle, message)?,
                 push_id,
                 head,
             },
@@ -330,14 +175,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
                 push_id,
                 data,
             } => event::Event::PushData {
-                message: event::Message::new(
-                    {
-                        let selected = Self::identity(quic, message.stream_id())?;
-                        handle = Some(selected);
-                        selected.id()
-                    },
-                    message.boundary(),
-                ),
+                message: Self::message(quic, &mut handle, message)?,
                 push_id,
                 data,
             },
@@ -351,7 +189,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
                 event::Completion::More | event::Completion::Stopped { .. }
             )
         {
-            quic.try_slot(handle)?;
+            handle.try_slot(quic)?;
         }
         if let event::Event::Reset { released, .. } = &event
             && let Some(handle) = handle
@@ -368,16 +206,16 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
                 .discard(*id)
                 .map_err(|(error, _retired)| error)?;
             let code = Code::from_u16(ErrorCode::Message.wire_code());
-            quic.try_stop(handle, code)?;
+            quic.sender().try_stop(handle, code)?;
             if matches!(id.direction(), Direction::Bidi) {
-                quic.try_reset(
+                quic.sender().try_reset(
                     handle,
                     code,
                     &mut owners::Projection::new(&mut mode::Disabled, ()),
                 )?;
             }
             if !Status::new(&self.session.h3).rejected(*id) {
-                quic.try_release(handle)?;
+                handle.try_release(quic)?;
             }
         }
         let output = consume(&event);
@@ -400,21 +238,22 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
             let release = match done {
                 event::Completion::End(_) | event::Completion::Reset { .. } => true,
                 event::Completion::Stopped { .. } => {
-                    (handle.id().direction() == Direction::Uni || quic.try_recv_eof(handle)?)
+                    (handle.id().direction() == Direction::Uni
+                        || quic.registry().try_recv_eof(handle)?)
                         && !Status::new(&self.session.h3).retains(handle.local())
                 }
                 event::Completion::More => false,
             };
             if release {
-                quic.try_release(handle)?;
+                handle.try_release(quic)?;
             }
         }
         Ok(io::Step::Item(output))
     }
 
-    pub(in crate::manifold) fn poll<'scope, const ID: u8, B>(
+    pub(in crate::manifold) fn poll<'scope, const ID: u8, B, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'scope, 'd, ID, B>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
     ) -> Result<
         io::Step<event::Event<'d, Selected<P>, P::Block, event::Token, Id, H>>,
         manifold::Error,
@@ -428,12 +267,18 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         self.session.h3.events().poll_token().map_err(Into::into)
     }
 
-    pub(in crate::manifold) fn identity<'scope, const ID: u8, B: stream::Recv>(
-        quic: &mut scope::Access<'scope, 'd, ID, B>,
+    pub(in crate::manifold) fn identity<
+        'scope,
+        const ID: u8,
+        B: stream::Recv,
+        const TRACKED: usize,
+    >(
+        quic: &scope::Access<'scope, 'd, ID, B, TRACKED>,
         token: event::Token,
     ) -> Result<resident::Handle<'scope>, manifold::Error> {
         let key = manifold::resident_key(token)?;
-        quic.resident_handle_key(key)
+        quic.registry()
+            .handle_key(key)
             .ok_or(Error::InvalidStream.into())
     }
 
@@ -461,9 +306,9 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         Ok(true)
     }
 
-    pub(in crate::manifold) fn cancel<'scope, const ID: u8, B, C: Copy, O>(
+    pub(in crate::manifold) fn cancel<'scope, const ID: u8, B, C: Copy, O, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'scope, 'd, ID, B>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
         id: Id,
         life: &mut O,
         handle: C,
@@ -473,12 +318,13 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         O: life::Mode<C, Id>,
         O::Retention: release::Mode,
     {
-        if id.kind() != Kind::ClientBidi || !H::REQUEST && quic.resident_handle(id).is_none() {
+        if id.kind() != Kind::ClientBidi || !H::REQUEST && quic.registry().handle(id).is_none() {
             return Ok(None);
         }
-        let send = quic.resolve_send(id)?;
+        let send = quic.registry().resolve_send(id)?;
         let code = Code::from_u16(ErrorCode::RequestCancelled.wire_code());
-        quic.abandon_with(send, code, &mut owners::Projection::new(life, handle))?;
+        quic.sender()
+            .abandon_with(send, code, &mut owners::Projection::new(life, handle))?;
         let cause = cause::Staging::PeerRetired;
         let charge = self
             .session
@@ -486,20 +332,24 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
             .queues
             .discard(id)
             .map_err(|(error, retired)| {
-                Self::unstage(life, handle, id, retired, cause);
+                owners::Projection::new(life, handle).retired(id, retired, cause);
                 error
             })?;
-        Self::unstage(life, handle, id, charge, cause);
-        let bound = quic.resident_handle(id);
+        owners::Projection::new(life, handle).retired(id, charge, cause);
+        let bound = quic.registry().handle(id);
         if let Some(bound) = bound {
-            quic.try_attach(bound)?;
+            bound.try_attach(quic)?;
         }
         Ok(bound)
     }
 
-    pub(in crate::manifold) fn consumed<const ID: u8, B: stream::Retain<'d>>(
+    pub(in crate::manifold) fn consumed<
+        const ID: u8,
+        B: stream::Retain<'d>,
+        const TRACKED: usize,
+    >(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
         id: Id,
         bytes: usize,
     ) -> Result<(), manifold::Error> {
@@ -507,9 +357,9 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         self.resume(quic, id)
     }
 
-    pub(in crate::manifold) fn release<const ID: u8, B: stream::Recv>(
+    pub(in crate::manifold) fn release<const ID: u8, B: stream::Recv, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
         id: Id,
         bytes: usize,
     ) -> Result<(), manifold::Error> {
@@ -524,9 +374,9 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         Ok(())
     }
 
-    pub(in crate::manifold) fn resume<const ID: u8, B: stream::Retain<'d>>(
+    pub(in crate::manifold) fn resume<const ID: u8, B: stream::Retain<'d>, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
         id: Id,
     ) -> Result<(), manifold::Error> {
         Credit::new(&mut self.session.h3).resume(id)?;
@@ -543,30 +393,30 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         self.clear(quic, id, false)
     }
 
-    pub(in crate::manifold) fn reject<const ID: u8, B: stream::Recv>(
+    pub(in crate::manifold) fn reject<const ID: u8, B: stream::Recv, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
         id: Id,
     ) -> Result<(), manifold::Error> {
         self.clear(quic, id, true)
     }
 
-    fn clear<const ID: u8, B: stream::Recv>(
+    fn clear<const ID: u8, B: stream::Recv, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
         id: Id,
         retain: bool,
     ) -> Result<(), manifold::Error> {
         let credit = Credit::new(&mut self.session.h3);
         let retired = if retain {
-            let open = match quic.resident_handle(id) {
-                Some(handle) if !quic.try_recv_eof(handle)? => Some(handle),
+            let open = match quic.registry().handle(id) {
+                Some(handle) if !quic.registry().try_recv_eof(handle)? => Some(handle),
                 _ => None,
             };
             let token = manifold::resident_token(open.map(|handle| handle.local().key()))?;
             let retired = credit.reject(id, token)?;
             if let Some(handle) = open {
-                quic.try_attach(handle)?;
+                handle.try_attach(quic)?;
             }
             retired
         } else {
@@ -576,7 +426,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         let token = match stored {
             Some(token) => Some(token),
             None => {
-                let key = quic.resident_key(id);
+                let key = quic.registry().resident_key(id);
                 manifold::resident_token(key)?
             }
         };
@@ -587,9 +437,9 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         self.reconcile(quic, id, bytes, queued)
     }
 
-    pub(in crate::manifold) fn reconcile<const ID: u8, B: stream::Recv>(
+    pub(in crate::manifold) fn reconcile<const ID: u8, B: stream::Recv, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
         id: Id,
         bytes: usize,
         queued: usize,
@@ -624,22 +474,5 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         }
         credit.release(quic)?;
         Ok(())
-    }
-
-    fn unstage<C: Copy, O: life::Mode<C, Id>>(
-        life: &mut O,
-        handle: C,
-        id: Id,
-        charge: hold::Charge,
-        cause: cause::Staging,
-    ) {
-        if !O::ENABLED || charge.is_empty() {
-            return;
-        }
-        owners::Projection::new(life, handle).unstage(owner::Effect::new(
-            id,
-            charge,
-            owner::Change::StagingReleased(cause),
-        ));
     }
 }

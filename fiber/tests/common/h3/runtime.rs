@@ -4,7 +4,7 @@ use std::{num::NonZero, rc::Rc};
 use dope::{
     core::driver::{
         schedule::clock,
-        settings::{self, claim, claim::Claim, demands, demands::slots, errors},
+        settings::{self, claim, claim::Claim, demands::slots, errors},
     },
     core::{control, executor},
 };
@@ -124,8 +124,8 @@ where
                     "cancellation target connection identity changed".to_owned(),
                 ));
             }
-            this.client.with_conn(clock.now(), handle, |conn| {
-                let mut conn = conn.map_err(Failure::Access)?;
+            this.client.connections(clock.now()).run(handle, |conn| {
+                let (_, mut conn) = conn.map_err(Failure::Access)?;
                 let result = match action {
                     CancelAction::RequestCancelled => {
                         cancel_stream(&mut conn, stream, frame::ErrorCode::RequestCancelled)
@@ -140,7 +140,7 @@ where
 
                         let mut wire = Vec::new();
                         let decoder = if dec_open {
-                            conn.resolve_send(
+                            conn.registry().resolve_send(
                                 Id::new(6)
                                     .ok_or(stream::Error::InvalidStream)
                                     .map_err(Failure::Stream)?,
@@ -148,7 +148,7 @@ where
                             .map_err(Failure::Stream)?
                         } else {
                             wire.push(frame::STREAM_TYPE_QPACK_DECODER.get() as u8);
-                            conn.open_uni().map_err(Failure::Stream)?
+                            conn.sender().open_uni().map_err(Failure::Stream)?
                         };
                         let inst = match action {
                             CancelAction::QpackAcknowledgment => {
@@ -164,7 +164,7 @@ where
                             },
                         };
                         inst.try_encode(&mut wire).map_err(Failure::Allocation)?;
-                        conn.send(decoder, &wire)
+                        conn.sender().send(decoder, &wire)
                     }
                     CancelAction::KeyClose => {
                         conn.close(Code::ZERO, b"public H3 cancellation proof".to_vec());
@@ -204,18 +204,19 @@ where
                 ));
             };
             this.client
-                .select(clock.now(), handle)
-                .map_err(Failure::Access)?
-                .run(|link, mut net| {
+                .connections(clock.now())
+                .run(handle, |connection| {
+                    let (link, mut net) = connection.map_err(Failure::Access)?;
                     if let Err(error) = link.try_send(proof, &mut net, dispatch) {
                         proof.fail(error);
-                        return;
+                        return Ok(());
                     }
                     match proof.write() {
                         Ok(mut proof) => proof.cancel.followup = true,
                         Err(error) => proof.fail(error),
                     }
-                });
+                    Ok::<(), Failure>(())
+                })?;
         }
         let pending = {
             let mut proof = proof.write()?;
@@ -246,7 +247,7 @@ impl<Q: routing::LocalRoute, P> settings::Resource for RunPlan<'_, '_, Q, P> {
         let needs = self.plan.include_in(needs)?;
         let needs = self.client.as_ref().include_in(needs)?;
         needs.include(
-            Claim::new(settings::Routes::EMPTY).schedule(demands::Schedule::new(
+            Claim::new(settings::Routes::EMPTY).schedule(settings::Schedule::new(
                 self.task_capacity,
                 self.task_capacity,
             )),

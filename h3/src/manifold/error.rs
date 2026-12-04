@@ -26,9 +26,9 @@ pub enum Error {
     Credit(Credit),
     Budget {
         error: conn::Error,
-        credit: credit::Detached<credit::Local>,
+        credit: credit::Detached<false>,
     },
-    Release(hold::ReleaseError<credit::Detached<credit::Local>>),
+    Release(hold::ReleaseError<credit::Detached<false>>),
     H3(conn::Error),
 }
 
@@ -105,8 +105,8 @@ impl From<Credit> for Error {
     }
 }
 
-impl From<hold::ReleaseError<credit::Detached<credit::Local>>> for Error {
-    fn from(error: hold::ReleaseError<credit::Detached<credit::Local>>) -> Self {
+impl From<hold::ReleaseError<credit::Detached<false>>> for Error {
+    fn from(error: hold::ReleaseError<credit::Detached<false>>) -> Self {
         Self::Release(error)
     }
 }

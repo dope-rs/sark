@@ -1,18 +1,12 @@
 use core::marker;
 
-use conn::{Message, config, event, ingress, outputs};
+use conn::{config, event, ingress, outputs};
 use o3::buffer::{resident, segments, storage};
-use sark_core::{
-    life::session,
-    manifold::{client::event::Reset, schedule, server},
-};
-use sark_http::{
-    field::metadata::section::{rules, state::Selected},
-    payload::compress::dynamic::hash,
-};
+use sark_core::{life::session, manifold::schedule};
+use sark_http::field::metadata::section::rules;
 
 use crate::{
-    ClientRole, ServerRole, conn,
+    ClientRole, conn,
     frame::{self, numbers},
     hpack::encode,
     stream,
@@ -66,8 +60,8 @@ where
             .map_err(config::Error::Build)
     }
 
-    pub fn ingress(&mut self) -> decoder::Ingress<'_, 'd, R, F, C, A, E> {
-        decoder::Ingress { conn: self }
+    pub fn ingress(&mut self) -> decoder::raw::Ingress<'_, 'd, R, F, C, A, E> {
+        decoder::raw::Ingress { conn: self }
     }
 
     pub fn control(&mut self) -> ops::Control<'_, 'd, R, F, C, A, E> {
@@ -111,8 +105,12 @@ where
         self.egress.headers.hpack()
     }
 
+    pub fn next(&mut self) -> Option<ready::raw::Incoming<'_, 'd, R, F, C, A, E>> {
+        ready::raw::Incoming::new(self)
+    }
+
     pub fn has_event(&self) -> bool {
-        !self.ingress.events.is_empty()
+        self.ingress.event.get().is_some()
     }
 
     pub fn status(&self) -> &state::State<R> {
@@ -124,23 +122,6 @@ where
     }
 }
 
-impl<'d, F, C, E> Connection<'d, ServerRole, F, C, rules::RejectPush, E>
-where
-    F: rules::Policy,
-    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
-    E: event::Evidence,
-{
-    pub(crate) fn from_runtime(
-        config: &config::Validated<ServerRole>,
-        seed: hash::Seed,
-        preface: ingress::PrefacePhase,
-    ) -> Result<Self, conn::Build> {
-        let mut conn: Self = config.build(seed, preface)?;
-        conn.state.lifecycle.queue_events();
-        Ok(conn)
-    }
-}
-
 impl<'d, F, C> Connection<'d, ClientRole, F, C>
 where
     F: rules::Policy,
@@ -148,39 +129,17 @@ where
 {
     pub fn cancel(&mut self, stream: stream::Key, reason: numbers::ErrorCode) {
         self.streams().cancel(stream, reason);
-        self.ingress.events.cancel(stream);
-    }
-}
-
-impl<'d, F, C, E> server::Connection<'d> for Connection<'d, ServerRole, F, C, rules::RejectPush, E>
-where
-    F: rules::Policy,
-    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
-    E: event::Evidence,
-{
-    type Owner = C;
-    type Key = stream::Key;
-    type Block = conn::DataBlock;
-    type Message = Message;
-    type Fields = F::Block;
-    type Selection = Selected<F>;
-    type Data = event::raw::DataPayload<'d>;
-    type Retired = E::Retired;
-    type Ready<'a>
-        = ready::raw::Incoming<'a, 'd, ServerRole, F, C, rules::RejectPush, E>
-    where
-        Self: 'a;
-
-    fn ready(&mut self) -> Option<Self::Ready<'_>> {
-        ready::raw::Incoming::new(self)
-    }
-
-    fn reset(&mut self, stream: Self::Key, reason: Reset) {
-        self.streams()
-            .cancel(stream, numbers::ErrorCode::from_reason(reason))
-    }
-
-    fn fail(&mut self) {
-        self.control().goaway(numbers::ErrorCode::InternalError)
+        if let Some(pending) = self.ingress.event.occupied() {
+            if matches!(
+                pending.get(),
+                event::Event::Head { stream_id, .. }
+                    | event::Event::Trailers { stream_id, .. }
+                    | event::Event::Data { stream_id, .. }
+                    | event::Event::StreamReset { stream_id, .. }
+                    if *stream_id == stream
+            ) {
+                pending.clear();
+            }
+        }
     }
 }

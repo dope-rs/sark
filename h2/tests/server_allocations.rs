@@ -1,16 +1,16 @@
 pub mod common;
 
-use std::pin::Pin;
+use std::{pin::Pin, ptr};
 
 use common::{
     capacity::POST,
-    protocol::{conn::Controls, session::Frame},
+    protocol::{Session, conn::Controls, session::Frame},
     retain::Frames,
 };
 use dope_test::alloc::Tracker;
 use o3::{
     base::cell::region,
-    buffer::{pool::Pool, resident, storage},
+    buffer::{pool::Pool, resident, storage, write::consume::Consume as _},
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
@@ -52,13 +52,13 @@ fn scoped_retains_payload() {
                 rules::RetainRaw,
                 storage::Shared<resident::State<'_>>,
             > = plan.open().expect("server");
-            server
+            let _ = server
                 .ingress()
                 .ingest_owned(storage::Shared::<resident::State<'_>>::from(
                     storage::Shared::try_copy(client.output().0).expect("request owner"),
                 ))
                 .expect("request head");
-            while server.ingress().poll_event().is_some() {}
+            Session::new(&mut server).try_drain().expect("drain input");
             server.transfer().drain(usize::MAX);
 
             let record = stream.record(None);
@@ -97,40 +97,55 @@ fn scoped_retains_payload() {
                     .expect("stream window")
                     .value(),
             );
-            let mut consumed = 0;
-            let (result, allocs) = Tracker::count(|| {
-                server
-                    .ingress()
-                    .borrow_scope(&owner, &budget, &mut consumed)
+            let mut input = owner.try_clone().expect("same receive scope");
+            let (data, allocs) = Tracker::count(|| {
+                let mut data = None;
+                for index in 0..if controls { 4 } else { 2 } {
+                    let mut consumed = 0;
+                    assert!(
+                        server
+                            .ingress()
+                            .borrow_scope(&input, &budget, &mut consumed)
+                            .expect("retain the final DATA range within budget")
+                            .is_ready()
+                    );
+                    assert!(consumed > 0);
+                    let mut event = server.next().expect("scoped frame");
+                    match unsafe { event.get_mut() } {
+                        Event::SettingsAck => {
+                            assert_eq!(index, 0);
+                            event.discard();
+                        }
+                        Event::Ping {
+                            ack: Ack::Complete, ..
+                        } => {
+                            assert!(controls && (index == 1 || index == 3));
+                            event.discard();
+                        }
+                        Event::Data {
+                            data: body,
+                            boundary: Boundary::More,
+                            ..
+                        } => {
+                            assert_eq!(index, if controls { 2 } else { 1 });
+                            data = Some(unsafe { ptr::read(body) });
+                            unsafe {
+                                event.finish::<false>(None);
+                            }
+                        }
+                        _ => panic!("scoped settings, ping, or DATA"),
+                    }
+                    input.try_consume(consumed).expect("commit scoped prefix");
+                }
+                assert!(input.as_ref().is_empty());
+                data.expect("one retained DATA event")
             });
-            result.expect("retain the final DATA range within budget");
-            assert_eq!(consumed, wire.len());
-            assert!(matches!(
-                server.ingress().poll_event(),
-                Some(Event::SettingsAck)
-            ));
             let shared = len == 8192;
             if controls {
                 assert!(allocs <= 3, "two controls and one DATA copy");
-                assert!(matches!(
-                    server.ingress().poll_event(),
-                    Some(Event::Ping {
-                        ack: Ack::Complete,
-                        ..
-                    })
-                ));
             } else {
                 assert_eq!(allocs, usize::from(!shared));
             }
-            let data = match server.ingress().poll_event() {
-                Some(Event::Data {
-                    data,
-                    boundary: Boundary::More,
-                    ..
-                }) => Some(data),
-                _ => None,
-            }
-            .expect("one retained DATA event");
             assert_eq!(data.contiguous(), Some(payload));
             assert_eq!(
                 data.contiguous().expect("contiguous DATA").as_ptr() == pointer,
@@ -151,16 +166,8 @@ fn scoped_retains_payload() {
                 ),
                 (before.0 - debit, before.1 - debit)
             );
-            if controls {
-                assert!(matches!(
-                    server.ingress().poll_event(),
-                    Some(Event::Ping {
-                        ack: Ack::Complete,
-                        ..
-                    })
-                ));
-            }
-            assert!(server.ingress().poll_event().is_none());
+            assert!(server.next().is_none());
+            drop(input);
             drop(owner);
             assert_eq!(pool.available(), usize::from(!shared));
             drop(data);

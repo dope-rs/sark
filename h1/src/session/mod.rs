@@ -13,13 +13,13 @@ use dope::{
         app::receive::Outcome,
         network::{
             conn::{
-                egress::{Pending, exec, reserve},
+                egress::{self, Pending, exec, reserve},
                 slot::types::CloseGate,
             },
             listener::{
                 conn::{
                     self,
-                    write::{self, HEADER_CAPACITY, body, error},
+                    write::{self, HEADER_CAPACITY, error},
                 },
                 handler::Drain,
             },
@@ -105,7 +105,7 @@ pub enum Flow {
     Closed,
 }
 
-type Completion = Result<Result<Flow, body::Failure>, pump::Reject>;
+type Completion = Result<Result<Flow, egress::Failure>, pump::Reject>;
 
 pub trait Request {
     fn has_input(&self) -> bool;
@@ -277,13 +277,26 @@ fn commit_fixed<C: Copy, L: sequence::Mode<C>>(
 fn publish<'a, 'w, 'd: 'a + 'w, ID, W, B, K, M, G, const MEASURED: bool, L>(
     native: slot::Occupied<
         '_,
-        write::raw::Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, true, MEASURED>,
+        write::raw::Output<
+            'a,
+            'w,
+            'd,
+            ID,
+            W,
+            B,
+            K,
+            M,
+            reserve::Capacity<HEADER_CAPACITY>,
+            G,
+            true,
+            MEASURED,
+        >,
     >,
     life: &mut L,
     session: &mut L::Session,
     id: conn::Id<'d, ID>,
     connect: Connection,
-) -> Result<(), body::Failure>
+) -> Result<(), egress::Failure>
 where
     ID: Identity,
     W: wire::Spec + 'w + 'd,
@@ -452,7 +465,7 @@ where
             }
         };
     };
-    ctx.reject(conn::Failure::Write(body::Failure::Capacity(cause)));
+    ctx.reject(conn::Failure::Write(egress::Failure::Capacity(cause)));
     Outcome::CloseAfter
 }
 
@@ -1215,7 +1228,7 @@ where
             }
             error::Admission::Closed => return (Flow::Closed, Progress::default()),
             error::Admission::Rejected(cause) => {
-                ctx.reject(conn::Failure::Write(body::Failure::Capacity(cause)));
+                ctx.reject(conn::Failure::Write(egress::Failure::Capacity(cause)));
                 return (Flow::Closed, Progress::default());
             }
         }

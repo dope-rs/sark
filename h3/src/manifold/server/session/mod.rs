@@ -13,7 +13,10 @@ use std::pin;
 
 use dope::core::driver::schedule::clock;
 use dope_quic::{
-    conn::{id, scope, stream::resident::Handle},
+    conn::{
+        id, scope,
+        stream::resident::{Handle, Owner},
+    },
     errors,
     stream::{self, release, send::admit::Cause},
     wire::stream::Id,
@@ -127,14 +130,14 @@ impl<
         let Some(origin) = self.h3.h3().origin() else {
             return Ok(Phase::Missing);
         };
-        quic.resident_owner(origin)?;
-        let Some(handle) = quic.resident_handle(id) else {
+        Owner::try_new(quic, origin)?;
+        let Some(handle) = quic.registry().handle(id) else {
             return Ok(Phase::Missing);
         };
         let Some(owner) = requests::Identity::new(handle.local()) else {
             return Ok(Phase::Missing);
         };
-        let Some(index) = quic.try_slot(handle)? else {
+        let Some(index) = handle.try_slot(quic)? else {
             return Ok(Phase::Missing);
         };
         Ok(self.requests.entries.phase(owner, index))
@@ -177,7 +180,7 @@ impl<
             .map_err(deadline::Expire::Credit)?;
         let code = frame::ErrorCode::RequestCancelled;
         let reason = errors::Code::from_u16(code.wire_code());
-        conn.try_stop(resident, reason)
+        conn.sender().try_stop(resident, reason)
             .map_err(|error| deadline::Expire::Stop(error.into()))?;
         Projection::new(life, handle).reset_bound(conn, resident, code);
         match held {
@@ -348,7 +351,7 @@ impl<
                 break 'reject Err(error);
             }
             let app = errors::Code::from_u16(code.wire_code());
-            if let Err(error) = quic.try_stop(resident, app) {
+            if let Err(error) = quic.sender().try_stop(resident, app) {
                 break 'reject Err(error.into());
             }
             Projection::new(life, handle).reset_bound(quic, resident, code);

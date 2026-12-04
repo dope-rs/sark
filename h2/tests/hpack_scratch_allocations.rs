@@ -67,8 +67,8 @@ fn huffman_allocation_error() {
     let first = Frame::new(1, &[])
         .try_headers(Boundary::End, Block::More)
         .expect("HEADERS");
-    conn.ingress().ingest(&first).expect("header storage");
-    assert!(conn.ingress().poll_event().is_none());
+    let _ = conn.ingress().ingest(&first).expect("header storage");
+    assert!(conn.next().is_none());
     let last = Frame::new(1, &wire)
         .try_continue(Block::End)
         .expect("CONTINUATION");
@@ -90,8 +90,8 @@ fn fragment_alloc_error() {
     let first = Frame::new(1, &[])
         .try_headers(Boundary::End, Block::More)
         .expect("HEADERS");
-    conn.ingress().ingest(&first).expect("header storage");
-    assert!(conn.ingress().poll_event().is_none());
+    let _ = conn.ingress().ingest(&first).expect("header storage");
+    assert!(conn.next().is_none());
     let part = Frame::new(1, &wire[..3])
         .try_continue(Block::More)
         .expect("CONTINUATION");
@@ -119,10 +119,11 @@ fn index_alloc_error() {
             let first = Frame::new(1, &update)
                 .try_headers(Boundary::End, Block::More)
                 .expect("HEADERS");
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest(&first)
                 .expect("header storage and table limit");
-            assert!(conn.ingress().poll_event().is_none());
+            assert!(conn.next().is_none());
             let chain = if chunk == INDEXED_AUTHORITY.len() {
                 Block::End
             } else {
@@ -150,7 +151,7 @@ fn rejects_missing_name() {
         let first = Frame::new(1, &[])
             .try_headers(Boundary::End, Block::More)
             .expect("HEADERS");
-        conn.ingress().ingest(&first).expect("header storage");
+        let _ = conn.ingress().ingest(&first).expect("header storage");
         let chain = if chunk == MISSING_INDEXED_NAME.len() {
             Block::End
         } else {

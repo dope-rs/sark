@@ -3,7 +3,7 @@ use dope::core::dope_sys::io::reactor::event;
 use std::{cell, net, task::Poll};
 
 use dope::core::driver::life::creation;
-use dope::core::executor::task::{self, PollFn, wait};
+use dope::core::executor::task::{PollFn, wait};
 use dope::core::executor::{drive, session};
 
 use dope_test::fibers;

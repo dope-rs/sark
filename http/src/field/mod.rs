@@ -33,7 +33,13 @@ use metadata::map::record;
 use storage::encoded;
 
 pub use crate::field_literal as literal;
-use crate::payload::response::{headers::Application, status};
+use crate::payload::{
+    compress::dynamic,
+    response::{
+        headers::{self, Application, Group},
+        status,
+    },
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -72,11 +78,53 @@ pub trait Encode: encoded::Encoded {
     fn try_write<W: write::Sink>(self, out: &mut W) -> Result<(), W::Error>;
 }
 
+pub trait Constant<Scope: Copy = ()> {
+    const ENTRY: Entry<'static, Scope>;
+}
+
+pub trait Origin: Copy {
+    const FIELD: Option<Entry<'static>>;
+    fn record(&self) -> record::Entry<'_>;
+}
+
+impl Origin for record::Entry<'_> {
+    const FIELD: Option<Entry<'static>> = None;
+    fn record(&self) -> record::Entry<'_> {
+        *self
+    }
+}
+
+impl<C: Constant> Origin for PhantomData<C> {
+    const FIELD: Option<Entry<'static>> = Some(C::ENTRY);
+    fn record(&self) -> record::Entry<'_> {
+        C::ENTRY.as_record()
+    }
+}
+
+struct Wire<C>(PhantomData<fn() -> C>);
+
+impl<C: Constant<Application>> Constant for Wire<C> {
+    const ENTRY: Entry<'static> = Entry::from_record(C::ENTRY.as_record());
+}
+
 /// Receives one synchronous semantic field plan without staging storage.
 pub trait Sink<'field, Scope: Copy = ()>: Sized {
     type Error;
 
     fn entry(self, field: Entry<'field, Scope>) -> Result<Self, Self::Error>;
+
+    fn constant<C: Constant<Scope>>(self) -> Result<Self, Self::Error> {
+        self.entry(C::ENTRY)
+    }
+
+    fn declared<D: headers::Fields>(
+        self,
+    ) -> Result<Self, <Self as Sink<'field, Application>>::Error>
+    where
+        Self: Sink<'field, Application>,
+    {
+        <Self as Sink<'field, Application>>::group(self, &D::FIELDS)
+    }
 
     /// Emits a preencoded group while retaining each field's indexing policy.
     fn group<'group: 'field, G: Borrow<Group<'group, Scope>> + ?Sized>(
@@ -120,7 +168,60 @@ pub trait Sink<'field, Scope: Copy = ()>: Sized {
 
 /// Borrows and synchronously emits one semantic field plan.
 pub trait Source<Scope: Copy = ()> {
+    const SECTION_SIZE: Option<usize> = None;
+
     fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error>;
+}
+
+/// HTTP/2 and HTTP/3 fields prefixed by the selected status.
+pub struct Response<F, S = [u8; 3]> {
+    status: S,
+    fields: F,
+}
+
+impl<F> Response<F> {
+    pub const fn new(status: status::Code, fields: F) -> Self {
+        Self {
+            status: status.as_bytes(),
+            fields,
+        }
+    }
+
+    pub(crate) fn declared<S: status::Constant>(fields: F) -> Response<F, PhantomData<fn() -> S>> {
+        Response {
+            status: PhantomData,
+            fields,
+        }
+    }
+}
+
+impl<F: Source<Application>, S> Response<F, S> {
+    const SIZE: Option<usize> = match F::SECTION_SIZE {
+        Some(fields) => fields.checked_add(b":status".len() + 3 + dynamic::ENTRY_OVERHEAD),
+        None => None,
+    };
+}
+
+impl<F: Source<Application>> Source for Response<F> {
+    const SECTION_SIZE: Option<usize> = Self::SIZE;
+
+    fn emit<'field, Out: Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        self.fields
+            .emit(sink.entry(Entry::pseudo(Pseudo::Status, Value(&self.status)))?)
+    }
+}
+
+impl<F, S: status::Constant> Constant for Response<F, PhantomData<fn() -> S>> {
+    const ENTRY: Entry<'static> =
+        Entry::pseudo(Pseudo::Status, Value(&const { S::CODE.as_bytes() }));
+}
+
+impl<F: Source<Application>, S: status::Constant> Source for Response<F, PhantomData<fn() -> S>> {
+    const SECTION_SIZE: Option<usize> = Self::SIZE;
+
+    fn emit<'field, Out: Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        self.fields.emit(sink.constant::<Self>()?)
+    }
 }
 
 /// Borrows the exact bytes of a typed outgoing field value.
@@ -146,6 +247,8 @@ impl<T: storage::Bytes> Encode for Value<T> {
 }
 
 impl<Scope: Copy, S: Source<Scope> + ?Sized> Source<Scope> for &S {
+    const SECTION_SIZE: Option<usize> = S::SECTION_SIZE;
+
     fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
         (**self).emit(sink)
     }
@@ -220,6 +323,8 @@ where
 }
 
 impl Source<Application> for () {
+    const SECTION_SIZE: Option<usize> = Some(0);
+
     fn emit<'field, Out: Sink<'field, Application>>(
         &'field self,
         sink: Out,
@@ -284,28 +389,6 @@ impl Error {
 
     pub const fn is_text(byte: u8) -> bool {
         ((byte >= 0x20) & (byte != 0x7f)) | (byte == b'\t')
-    }
-}
-
-/// HTTP/2 and HTTP/3 response fields prefixed by `:status`.
-pub struct Response<F> {
-    value: Value<[u8; 3]>,
-    fields: F,
-}
-
-impl<F> Response<F> {
-    pub const fn new(status: status::Code, fields: F) -> Self {
-        Self {
-            value: Value(status.as_bytes()),
-            fields,
-        }
-    }
-}
-
-impl<F: Source<Application>> Source for Response<F> {
-    fn emit<'field, Out: Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
-        let sink = sink.entry(Entry::pseudo(Pseudo::Status, self.value.borrow()))?;
-        self.fields.emit(sink)
     }
 }
 
@@ -387,72 +470,16 @@ impl<'a, Scope> Entry<'a, Scope> {
     }
 }
 
-/// Immutable fields paired with their exact name/value line encoding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Group<'a, Scope = ()> {
-    entries: &'a [Entry<'a, Scope>],
-    wire: &'a [u8],
-}
-
-/// The first byte where a field sequence and its wire encoding differ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Mismatch {
-    pub offset: usize,
-    pub expected: Option<u8>,
-    pub actual: Option<u8>,
-}
-
-struct Cursor<'a> {
-    wire: &'a [u8],
-    offset: usize,
-}
-
-impl<'a, Scope: Copy> Group<'a, Scope> {
-    pub const fn try_new(
-        entries: &'a [Entry<'a, Scope>],
-        wire: &'a [u8],
-    ) -> Result<Self, Mismatch> {
-        let mut cursor = Cursor { wire, offset: 0 };
-        let mut index = 0;
-        while index < entries.len() {
-            let entry = entries[index];
-            let parts = [entry.name(), b": ", entry.value().get(), b"\r\n"];
-            let mut part = 0;
-            while part < parts.len() {
-                if let Err(error) = cursor.check(parts[part]) {
-                    return Err(error);
-                }
-                part += 1;
-            }
-            index += 1;
-        }
-        if let Some((&actual, _)) = cursor.wire.split_first() {
-            return Err(Mismatch {
-                offset: cursor.offset,
-                expected: None,
-                actual: Some(actual),
-            });
-        }
-        Ok(Self { entries, wire })
-    }
-
-    pub const fn entries(&self) -> &'a [Entry<'a, Scope>] {
-        self.entries
-    }
-
-    pub const fn wire(&self) -> &'a [u8] {
-        self.wire
-    }
-}
-
-impl<Scope: Copy> Source<Scope> for Group<'_, Scope> {
-    fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
-        sink.group(self)
-    }
-}
-
 impl<'field, S: Sink<'field>> Sink<'field, Application> for S {
     type Error = <S as Sink<'field>>::Error;
+
+    fn constant<C: Constant<Application>>(self) -> Result<Self, <S as Sink<'field>>::Error> {
+        <S as Sink<'field>>::constant::<Wire<C>>(self)
+    }
+
+    fn declared<D: headers::Fields>(self) -> Result<Self, <S as Sink<'field, Application>>::Error> {
+        D::emit(self)
+    }
 
     fn entry(self, entry: Entry<'field, Application>) -> Result<Self, <S as Sink<'field>>::Error> {
         Sink::entry(self, Entry::from_record(entry.0))
@@ -465,29 +492,5 @@ impl<'field, S: Sink<'field>> Sink<'field, Application> for S {
         indexing: Indexing,
     ) -> Result<Self, <S as Sink<'field>>::Error> {
         Sink::encoded_with(self, name.into_inner(), value, indexing)
-    }
-}
-
-impl Cursor<'_> {
-    const fn check(&mut self, expected: &[u8]) -> Result<(), Mismatch> {
-        let mut index = 0;
-        while index < expected.len() {
-            let byte = expected[index];
-            let (actual, rest) = match self.wire.split_first() {
-                Some((&actual, rest)) => (Some(actual), rest),
-                None => (None, self.wire),
-            };
-            if !matches!(actual, Some(actual) if actual == byte) {
-                return Err(Mismatch {
-                    offset: self.offset,
-                    expected: Some(byte),
-                    actual,
-                });
-            }
-            self.wire = rest;
-            self.offset += 1;
-            index += 1;
-        }
-        Ok(())
     }
 }

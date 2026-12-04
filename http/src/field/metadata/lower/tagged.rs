@@ -112,7 +112,12 @@ impl Tagged {
         )
         .with_index(self.indexing);
         rules::Validate::value(state, self.scan.finish());
-        match state.retain::<A>(self.known, field, bytes, scratch.authority()) {
+        let keep = if self.known == head::Name::Path && self.tag == storage::Tag::PATH {
+            state.path(field.value, range.start)
+        } else {
+            state.retain::<A>(self.known, field, bytes, scratch.authority())
+        };
+        match keep {
             rules::Retention::Discard => self.rollback(lease),
             rules::Retention::Retain => {
                 state.store(self.known, rules::Store::Tagged(self.tag), range, bytes)

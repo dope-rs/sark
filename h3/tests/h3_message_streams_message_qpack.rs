@@ -7,7 +7,11 @@ use sark_h3::frame::Header;
 use sark_http::field::literal;
 
 use crate::common::{
-    conn::{Connection as _, build::Settings as _, next_event},
+    conn::{
+        Connection as _,
+        build::{Fields as _, Settings as _},
+        next_event,
+    },
     field::entry,
     message::{
         Frame as _,
@@ -30,6 +34,7 @@ use sark_h3::{
         event::{Event, Role},
         io::{Receive, Send},
         options::{Config, Decode, Egress, Ingress, Qpack, plan},
+        output::Content,
     },
     frame::{Settings, TYPE_HEADERS},
     qpack::{decoder, dynamics, encoder},
@@ -37,7 +42,7 @@ use sark_h3::{
 use sark_http::field::metadata::{block::Connect, integer, section::rules::RetainRaw};
 
 #[test]
-fn waiting_section_preserves_required_count() {
+fn keeps_required_count() {
     use common::qpack::Instruction;
 
     let mut wire = vec![2];
@@ -153,7 +158,7 @@ fn blocked_streams_resume() {
         .expect("message fixture");
     let mut conn = plan::Config::new(Config::qpack())
         .expect("QPACK configuration")
-        .build::<RetainRaw, Authority>(Role::Client)
+        .build::<RetainRaw, Authority, block::Response>()
         .expect("client push authority");
     conn.allow_push(Role::Client, 11).expect("push grant");
     Send::new(&mut conn)
@@ -170,7 +175,7 @@ fn blocked_streams_resume() {
             Id::ZERO,
             VarInt::new(11)
                 .expect("push id")
-                .try_promise(&Authority.try_request().expect("promised GET"))
+                .try_promise(&Authority.try_block().expect("promised GET"))
                 .expect("push promise"),
             Boundary::More,
         )
@@ -389,10 +394,14 @@ fn capacity_change_atomic() {
         .expect("static fallback must poll")
         .expect("static fallback write must be queued");
     assert!(headers.stream_id() == Id::new(0).expect("stream id"));
-    let head = Header::parse(&headers.prefix)
-        .expect("queued headers must contain a complete frame header");
+    let prefix = match &headers.content {
+        Content::Wire { prefix, .. } => Some(&**prefix),
+        Content::Data { .. } => None,
+    }
+    .expect("HEADERS wire prefix");
+    let head = Header::parse(prefix).expect("queued headers must contain a complete frame header");
     assert!(head.kind == TYPE_HEADERS);
-    let (count, _) = integer::PrefixedInt::<8>::decode(&headers.prefix[head.header_len..])
+    let (count, _) = integer::PrefixedInt::<8>::decode(&prefix[head.header_len..])
         .expect("queued headers must contain a required insert count");
     assert_eq!(count.get(), 0);
 
@@ -405,7 +414,14 @@ fn capacity_change_atomic() {
         .expect("capacity instruction must poll")
         .expect("capacity instruction must be queued");
     assert!(write.stream_id() == Id::new(3).expect("stream id"));
-    let bytes = &*write.prefix;
+    let bytes = match &write.content {
+        Content::Wire {
+            prefix,
+            payload: None,
+        } => Some(&**prefix),
+        _ => None,
+    }
+    .expect("capacity instruction in the wire prefix");
     assert_eq!(bytes.first().map(|first| first & 0xe0), Some(0x20));
     let (size, used) = integer::PrefixedInt::<5>::decode(bytes)
         .expect("capacity instruction must contain a complete integer");

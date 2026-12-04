@@ -50,7 +50,7 @@ pub(crate) use tagged::Tagged;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Open {
     Transport(error::Open),
-    Reply(reply::Error),
+    Reply(reply::raw::Error),
 }
 
 impl Open {
@@ -223,7 +223,7 @@ where
         waiters: usize,
         reports: F::Pool,
         context: &storage::Context<'_, 'd>,
-        replies: reply::Arena<
+        replies: reply::raw::Arena<
             'd,
             Outcome<'d, F::Stored>,
             reply::usage::Usage,

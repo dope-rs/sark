@@ -1,11 +1,11 @@
-use dope::core::platform::thread;
-use dope::runtime::process;
-use dope_test::fibers;
-use dope_test::reclaim;
 use common::client::Failure;
 use common::client::Goal;
 use common::client::Probe;
 use common::protocol;
+use dope::core::platform::thread;
+use dope::runtime::process;
+use dope_test::fibers;
+use dope_test::reclaim;
 use std::io;
 pub mod common;
 use std::{io::Write, net::TcpListener, rc::Rc, str, time::Duration};
@@ -18,7 +18,7 @@ use common::{
     client::topology,
     peer::Peer as _,
 };
-use dope::core::{driver::settings, io::Reclaimed};
+use dope::core::{driver::settings, dope_sys::io::reactor::event::Reclaimed};
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress as _},
@@ -40,16 +40,18 @@ fn retains_terminal_cause() -> Result<(), Failure> {
             stream.write_all(wire).expect("malformed frame");
             io::copy(&mut stream, &mut io::sink()).expect("client terminates");
         };
-        thread::raw::scope(peer, process::STACK, |join| {
+        thread::Join::scope(peer, process::STACK, |join| {
             let result = (|| {
+                let mut retired = reclaim::Events(Vec::new());
                 let seen = Probe::new(
                     address,
                     client::Config::new("localhost", "/").expect("configuration"),
                 )
-                .run(Goal::Close, &mut (), |native| {
-                    native.expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause()))
+                .run(Goal::Close, &mut retired, |native| {
+                    native
+                        .expect("native WebSocket runtime")
+                        .expect("WebSocket connector")
+                        .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause()))
                 })?;
                 assert!(seen.is_open());
                 assert!(matches!(
@@ -57,6 +59,7 @@ fn retains_terminal_cause() -> Result<(), Failure> {
                     Some(client::CloseReason::Decode(client::Fault::Frame(actual)))
                         if *actual == expected
                 ));
+                assert!(retired.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)));
                 Ok::<_, Failure>(())
             })();
             (result, join.finish())
@@ -100,11 +103,12 @@ fn outbound_retains_layout() {
             (true, 8, Vec::new())
         );
     };
-    thread::raw::scope(peer, process::STACK, |join| {
+    thread::Join::scope(peer, process::STACK, |join| {
         let result = (|| {
             let opened = Gate::new();
             let closed = Gate::new();
             let messages = Gate::new();
+            let mut retired = reclaim::Events(Vec::new());
             let config = client::Config::new("localhost", "/");
             let config = config.expect("WebSocket configuration");
             let config = config.message(FRAGMENTS.len() * 2).outbound(126);
@@ -147,13 +151,19 @@ fn outbound_retains_layout() {
                             .try_wait(app, &closed, 1)
                             .expect("close driver");
                     },
-                    &mut (),
-                    |native| native.expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
+                    &mut retired,
+                    |native| {
+                        native
+                            .expect("native WebSocket runtime")
+                            .expect("WebSocket connector")
+                            .unwrap_or_else(|error| {
+                                panic!("WebSocket session: {:?}", error.cause())
+                            })
+                    },
                 )
                 .expect("WebSocket operation");
             assert_eq!(messages.hits(), 0);
+            assert!(retired.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)));
         })();
         (result, join.finish())
     })
@@ -223,7 +233,7 @@ fn controls_wait_capacity() {
             );
         };
 
-        thread::raw::scope(peer, process::STACK, |join| {
+        thread::Join::scope(peer, process::STACK, |join| {
             let result = (|| {
             let ping = Gate::new();
             let close = Gate::new();
@@ -315,7 +325,7 @@ fn borrowed_handler_retires() {
         io::copy(&mut stream, &mut io::sink()).expect("borrowed client terminates");
     };
 
-    thread::raw::scope(peer, process::STACK, |join| {
+    thread::Join::scope(peer, process::STACK, |join| {
         let result = (|| {
         let events = Trace::new();
         let closed = Gate::new();

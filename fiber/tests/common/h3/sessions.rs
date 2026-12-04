@@ -1,5 +1,7 @@
-use dope::core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
+use sark_h3::frame::{self, ErrorCode, Payload};
+use std::num::NonZero;
 use std::{
+    cell::Cell,
     convert::Infallible,
     fmt, io, mem,
     net::{SocketAddr, UdpSocket},
@@ -9,8 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dope::core::Errno;
-use dope::core::driver::route::{KeyTag, Tag};
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::{demands, errors};
 use dope::core::driver::{life::domain, settings};
@@ -20,13 +20,15 @@ use dope::core::executor::{
     task::storage::fixed::schedule::queue,
 };
 
+use crate::common::Reported;
 use dope::core::io::datagram;
 use dope::manifold::timing;
+use dope_quic::config::keys::Identity;
 use dope_quic::{
     conn::{
         id,
         life::{
-            options::{Options, builder},
+            options::{Invalid, Options},
             tls::clients::Authority,
         },
     },
@@ -42,23 +44,30 @@ use dope_quic::{
     rustls::ServerConfig,
     wire::stream::Id,
 };
-use dope_test::{fibers, harness::GUARD, reclaim};
+use dope_test::{
+    fibers,
+    harness::{GUARD, observe::VecCellExt as _},
+    reclaim,
+};
 use o3::base::cell::region;
-use sark_core::life;
+use sark_core::{
+    life,
+    life::{mode::Observed, session::Disabled},
+};
 use sark_h3::{
     conn::options,
-    frame,
     manifold::server::{self, deadline, failure, rotation, startup},
 };
 use sark_http::payload::compress::dynamic::hash;
+use std::iter::repeat_n;
 
 use crate::common::h3::{
     Client,
     apps::{SrvApp, StoragePlan},
     probe::Probe,
     proof::{
-        Cancellation, Connect, DIALER, Dispatch, Failure, LISTENER, Metric, Proof, Shared,
-        ledger::Verification, request::Spec,
+        CancelAction, Cancellation, Connect, DIALER, Dispatch, Endpoint, Failure, LISTENER, Metric,
+        Network, Proof, Readiness, Shared, ledger::Verification, request::Spec,
     },
     runtime::{AsyncRuntime, RunPlan},
 };
@@ -89,7 +98,7 @@ pub enum Error<'a> {
         output: Option<&'a Result<'a, ()>>,
     },
     Reclaim(&'a reclaim::Error),
-    Reclaimed(&'a [crate::common::Reported]),
+    Reclaimed(&'a [Reported]),
     Proof(Failure),
     Fixture(Vec<Failure>),
     Verification(Verification),
@@ -103,7 +112,6 @@ pub enum Error<'a> {
 pub struct Scenario<'a> {
     pub name: &'a str,
     pub requests: Vec<Spec<'a>>,
-    pub expected_bodies: Vec<Option<&'a [u8]>>,
     pub task_capacity: usize,
     pub cancellation: Option<Cancellation>,
     pub must_finish_before_last: Option<usize>,
@@ -111,21 +119,447 @@ pub struct Scenario<'a> {
 }
 
 impl<'a> Scenario<'a> {
-    pub fn plain<'g>(
-        (address, port): (SocketAddr, UdpSocket),
-        tls: ServerConfig,
-        options: Options,
-        endpoint: Config,
-    ) -> Planned<'g, routing::Plain, UdpSocket> {
-        let plan = Plan::new(address, tls, options, endpoint).map_err(Error::Endpoint)?;
-        Ok((plan, port))
+    pub fn run(self) -> result::Result<Proof<'a>, String> {
+        self.policies(Disabled, deadline::Disabled)
     }
 
-    pub fn new(name: &'a str, requests: Vec<Spec<'a>>, bodies: Vec<Option<&'a [u8]>>) -> Self {
+    pub fn policies(
+        self,
+        lifetime: impl for<'d> rotation::Policy<'d>,
+        policy: impl for<'d> deadline::Policy<'d>,
+    ) -> result::Result<Proof<'a>, String> {
+        self.observed(Default::default(), lifetime, policy, |cause| {
+            eprintln!("lifecycle diagnostic: {cause:?}")
+        })
+    }
+
+    pub fn observed(
+        self,
+        protocol: options::Config,
+        lifetime: impl for<'d> rotation::Policy<'d>,
+        policy: impl for<'d> deadline::Policy<'d>,
+        diagnose: impl Fn(&dyn fmt::Debug),
+    ) -> result::Result<Proof<'a>, String> {
+        let name = self.name;
+        self.try_run_with(
+            Network::plain,
+            protocol,
+            None,
+            lifetime,
+            policy,
+            diagnose,
+            |probe| Ok(Observed::new(probe)),
+            |outcome| outcome.map_err(|cause| format!("{name}: {cause:?}")),
+        )
+    }
+
+    pub fn diagnostics(
+        self,
+        protocol: options::Config,
+    ) -> result::Result<(Proof<'a>, Vec<String>), String> {
+        let errors = Cell::new(Vec::new());
+        let proof = self.observed(protocol, Disabled, deadline::Disabled, |cause| {
+            errors.push(format!("{cause:?}"))
+        });
+        Ok((proof?, errors.take()))
+    }
+
+    pub fn cancel(mut self, action: CancelAction, ready: Readiness, followup: bool) -> Self {
+        self.cancellation = Some(Cancellation {
+            action,
+            readiness: ready,
+        });
+        if followup {
+            self.requests.push(Spec::quick(Dispatch::AfterCancellation));
+        }
+        self
+    }
+
+    pub fn linked(mut self, count: usize) -> Self {
+        self.linked = count;
+        self
+    }
+
+    pub fn tasks(mut self, count: usize) -> Self {
+        self.task_capacity = count;
+        self
+    }
+
+    pub fn throttle(
+        self,
+        slots: usize,
+        wire: usize,
+        resident: usize,
+    ) -> result::Result<(Proof<'a>, Vec<String>), String> {
+        use sark_h3::conn::options::plan::Config;
+        use sark_http::field::metadata::block::Connect;
+        let protocol = options::Config {
+            protocol: options::Protocol {
+                extended_connect: Connect::Enabled,
+                ..Default::default()
+            },
+            egress: options::Egress {
+                write_capacity: slots,
+                wire_bytes: wire,
+                resident_bytes: resident,
+            },
+            ..Default::default()
+        };
+        let plan = Config::new(protocol.clone())
+            .map_err(|error| format!("H3 configuration: {error:?}"))?;
+        let mut settings = Vec::new();
+        plan.settings()
+            .encode(&mut settings)
+            .map_err(|error| format!("SETTINGS payload: {error:?}"))?;
+        let mut control = frame::STREAM_TYPE_CONTROL.pack().as_ref().to_vec();
+        Payload::encode(frame::TYPE_SETTINGS, &settings, &mut control)
+            .map_err(|error| format!("control frame: {error:?}"))?;
+
+        let send = NonZero::new(control.len()).ok_or("empty control stream")?;
+        let errors = Cell::new(Vec::new());
+        let name = self.name;
+        let proof = self.try_run_with(
+            Network::plain,
+            protocol,
+            Some(send),
+            Disabled,
+            deadline::Disabled,
+            |cause| errors.push(format!("{cause:?}")),
+            Probe::block_uni,
+            |outcome| outcome.map_err(|cause| format!("{name}: {cause:?}")),
+        );
+        Ok((proof?, errors.take()))
+    }
+
+    pub fn pending_head(
+        action: Option<CancelAction>,
+        fixed: bool,
+        slots: usize,
+        wire: usize,
+        resident: usize,
+    ) -> result::Result<(Proof<'a>, Vec<String>), String> {
+        use o3::base::time::Positive;
+        use sark_core::deadline::{Phase, config::Config};
+        let head = action != Some(CancelAction::StopSending);
+        let mut blocker = Spec::new(b"/async/stream/two_park", b"");
+        blocker.read_response = false;
+        let pending = Spec::new(
+            if fixed {
+                b"/async/qpack/fixed"
+            } else {
+                b"/async/qpack"
+            },
+            b"q",
+        );
+        let mut requests = if head {
+            vec![pending, blocker]
+        } else {
+            vec![blocker, pending.serves(b"q")]
+        };
+        let mut timers = Config::new(Phase::Total, Positive::from_secs::<1>());
+        match action {
+            None => {
+                timers = timers.with(Phase::ResponseAdmission, Positive::from_millis::<250>());
+                for request in &mut requests {
+                    request.expect.error = Some(ErrorCode::RequestCancelled);
+                }
+            }
+            Some(CancelAction::QpackAcknowledgment | CancelAction::QpackIncrement) => {
+                for request in &mut requests {
+                    request.expect.connection_closed = true;
+                }
+            }
+            Some(_) if head => {
+                requests[1].expect.error = Some(ErrorCode::RequestCancelled);
+                requests.push(
+                    Spec::new(b"/async/qpack", b"q")
+                        .serves(b"q")
+                        .after(Dispatch::AfterCancellation),
+                );
+            }
+            Some(_) => {}
+        }
+        let mut scenario = Scenario::new("pending-response-head", requests)
+            .tasks(2)
+            .linked(usize::from(fixed));
+        scenario.cancellation = action.map(|action| Cancellation {
+            action,
+            readiness: Readiness::TaskPollReady(usize::from(!head)),
+        });
+        let errors = Cell::new(Vec::new());
+        let proof = scenario.try_run_with(
+            Network::plain,
+            options::Config {
+                egress: options::Egress {
+                    write_capacity: slots,
+                    wire_bytes: wire,
+                    resident_bytes: resident,
+                },
+                ..Default::default()
+            },
+            NonZero::new(700),
+            Disabled,
+            timers,
+            |cause| errors.push(format!("{cause:?}")),
+            Probe::qpack,
+            |outcome| outcome.map_err(|cause| format!("pending response head: {cause:?}")),
+        );
+        Ok((proof?, errors.take()))
+    }
+
+    pub fn quiet(
+        self,
+        streams: u64,
+        age: Duration,
+        drain: Duration,
+        send: Option<num::NonZero<usize>>,
+    ) -> result::Result<Vec<String>, String> {
+        use sark_core::life::session::Config;
+        let name = self.name;
+        let errors = Cell::new(Vec::new());
+        let policy = Config::try_new(age, drain).map_err(|error| format!("lifetime: {error:?}"))?;
+        self.try_run_with(
+            Network::plain,
+            Default::default(),
+            send,
+            policy,
+            deadline::Disabled,
+            |cause| errors.push(format!("{cause:?}")),
+            |probe| probe.limit_uni(streams),
+            |outcome| match outcome {
+                Err(Error::Fixture(causes))
+                    if matches!(
+                        causes.as_slice(),
+                        [Failure::Scenario(cause)] if cause.starts_with("E2E H3 connection: ")
+                    ) =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(format!("{name}: {error:?}")),
+                Ok(_) => Err(format!("{name}: missing connection failure")),
+            },
+        )?;
+        Ok(errors.take())
+    }
+
+    pub fn late_data(
+        mut self,
+        body_max: usize,
+        stop: bool,
+    ) -> result::Result<Proof<'a>, String> {
+        use crate::common::h3::native::Native;
+        use dope::core::driver::settings::claim::Claim;
+        use dope::core::driver::settings::{Buffers, Datagram, Routes, Schedule};
+        use dope::core::io::datagram::payload::Len;
+        use dope_test::harness::peer::udp::Socket;
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let identity =
+            Identity::from_seed(&[0x71; 32]).map_err(|error| format!("identity: {error:?}"))?;
+        let mut tls_cli = Identity::client(identity.public_key())
+            .map_err(|error| format!("client TLS: {error:?}"))?;
+        let mut tls = identity
+            .server()
+            .map_err(|error| format!("server TLS: {error:?}"))?;
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        tls_cli.alpn_protocols = vec![b"h3".to_vec()];
+        let auth = Authority::try_new((tls_cli, bind.ip()))
+            .map_err(|error| format!("authority: {error:?}"))?;
+        let endpoint = config::Config {
+            max_conns: 1,
+            outgoing_capacity: 8,
+            outgoing_bytes_capacity: 16_384,
+            packet_buffer_slots: 8,
+            packet_buffer_bytes: 2048,
+            cid_rotation: cid::Rotation::disabled(),
+            opening_lifetime: None,
+        };
+        let options =
+            Network::limits(2, None).map_err(|error| format!("stream limits: {error:?}"))?;
+        let params = options.params().clone();
+        let client = client::Plan::<DIALER>::new(bind, endpoint)
+            .map_err(|error| format!("client plan: {error:?}"))?;
+        let mut config = server::Config {
+            max_request_body_bytes: body_max,
+            ..server::Config::default()
+        };
+        config.protocol.streams.capacity = 1;
+        let server = startup::Plan::<LISTENER>::try_new(bind, tls, options, endpoint, config)
+            .map_err(|error| format!("server plan: {error:?}"))?;
+        let forward = Socket::bind(bind).map_err(|error| format!("forward socket: {error:?}"))?;
+        forward.nonblock(true);
+        let reverse = Socket::bind(bind).map_err(|error| format!("reverse socket: {error:?}"))?;
+        reverse.nonblock(true);
+        let relay = forward
+            .local_addr()
+            .map_err(|error| format!("forward address: {error:?}"))?;
+        let config = Needs::from_tree(&(client.as_ref(), &server))
+            .map_err(|error| format!("claims: {error:?}"))?
+            .include(Claim::new(Routes::EMPTY).schedule(Schedule::fixed::<1, 1>()))
+            .map_err(|error| format!("task claims: {error:?}"))?
+            .apply_to(config::Config::driver(Datagram::new(
+                Buffers::try_from(128_u32)
+                    .map_err(|error| format!("receive buffers: {error:?}"))?,
+                Len::fixed::<2048>(),
+            )))
+            .map_err(|error| format!("driver config: {error:?}"))?;
+        let proof = Proof::new(
+            mem::take(&mut self.requests),
+            Instant::now() + Duration::from_secs(5),
+            None,
+        );
+        let storage = proof.storage();
+        let proof = Rc::new(Shared::new(proof));
+        let mut reclaim = reclaim::Reports::new(config, Endpoint::ROUTES);
+        ().run(
+            config,
+            storage,
+            (),
+            &mut reclaim,
+            |(), storage, core| {
+                region::Token::scope(|token| {
+                    let runtime = {
+                        let driver = core.driver();
+                        let seed = hash::Seed::new(driver.driver_ref().random_seed());
+                        let observer =
+                            Observed::new(Probe(Rc::clone(&proof), |cause: &dyn fmt::Debug| {
+                                proof.fail(Failure::Scenario(format!("H3: {cause:?}")))
+                            }));
+                        let startup::Plan { endpoint, config } = server;
+                        let binding = endpoint.binding(driver.driver_ref());
+                        let socket = endpoint
+                            .prepare::<server::Handler<'_, _, _>>(driver)
+                            .map_err(startup::BindError::Endpoint)
+                            .map_err(Error::Bind)?;
+                        let router = SrvApp::try_h3::<LISTENER>(
+                            token,
+                            storage.pinned().get_ref(),
+                            sark_fiber::Config::new(1),
+                            binding,
+                        )
+                        .map_err(startup::BindError::Application)
+                        .map_err(Error::Bind)?;
+                        let handler = server::Handler::new(
+                            router,
+                            config,
+                            observer,
+                            Disabled,
+                            deadline::Disabled,
+                            seed.clone(),
+                        );
+                        let server = endpoint::Endpoint::new(
+                            socket,
+                            handler,
+                            endpoint::Run::new(server::Tasks::new()),
+                        );
+                        let client = client
+                            .bind(Client::new(seed, Rc::clone(&proof)), driver)
+                            .map_err(Error::Dialer)?;
+                        Native {
+                            relay: [
+                                (forward, client.local_addr()),
+                                (reverse, server.local_addr()),
+                            ],
+                            client,
+                            server,
+                            connect: Some((relay, auth, params)),
+                            proof: Rc::clone(&proof),
+                            phase: 0,
+                            stop_before_fin: stop,
+                            delivered: false,
+                        }
+                    };
+                    Session::run_for(core, runtime, GUARD, |app| {
+                        let result = proof.failures.try_wait(app);
+                        assert!(
+                            app.inspect().get_ref().delivered,
+                            "late DATA queued before STOP and input termination consumed",
+                        );
+                        result
+                    })
+                    .map_err(Error::Session)?
+                    .map_err(Error::Run)
+                })
+            },
+            |native| {
+                native
+                    .map_err(|error| format!("native lifecycle: {error:?}"))?
+                    .map_err(|error| format!("native application: {error:?}"))
+            },
+        )?;
+        Endpoint::reclaimed(
+            reclaim
+                .events()
+                .map_err(|error| format!("native reclaim: {error:?}"))?,
+        )
+        .map_err(|error| format!("endpoint retirement: {error:?}"))?;
+        let proof = Rc::into_inner(proof)
+            .ok_or("released fixture still borrowed")?
+            .into_inner();
+        proof
+            .responses()
+            .map_err(|error| format!("status, body and input completion: {error:?}"))?;
+        Ok(proof)
+    }
+
+    pub fn routed(self) -> result::Result<Option<datagram::Error>, String> {
+        let mut group = None;
+        self.try_run_with(
+            |(address, port), tls, options, endpoint| {
+                drop(port);
+                let binding = group
+                    .insert(
+                        routing::Group::bind(address, routing::Count::MIN).map_err(Error::Group)?,
+                    )
+                    .split()
+                    .next()
+                    .ok_or(Error::Verification(Verification::NoBinding))?;
+                let plan =
+                    Plan::routed(binding, tls, options, endpoint).map_err(Error::Endpoint)?;
+                Ok((plan, ()))
+            },
+            Default::default(),
+            None,
+            Disabled,
+            deadline::Disabled,
+            |_| {},
+            |probe| Ok(Observed::new(probe)),
+            |outcome| match outcome {
+                Err(Error::Group(error @ datagram::Error::Unsupported { .. })) => Ok(Some(error)),
+                outcome => outcome
+                    .map(|_| None)
+                    .map_err(|error| format!("routed native result: {error:?}")),
+            },
+        )
+    }
+    pub fn echoes(
+        name: &'a str,
+        bulk: &'a [u8],
+        copies: usize,
+        chunk: Option<num::NonZero<usize>>,
+    ) -> Self {
+        let mut first = Spec::echo(b"abc");
+        first.data.split = chunk.is_none().then_some(1);
+        first.data.chunk_size = chunk;
+        let count = copies + 2 + usize::from(!bulk.is_empty());
+        let mut requests = Vec::with_capacity(count);
+        requests.push(first);
+        requests.extend(repeat_n(Spec::echo(b"dq"), copies));
+        if !bulk.is_empty() {
+            requests.push(Spec::echo(bulk));
+        }
+        let tail = if chunk.is_some() {
+            &b"follow-up"[..]
+        } else {
+            &b"tail"[..]
+        };
+        requests.push(Spec::echo(tail));
+
+        Self::new(name, requests).tasks(count).linked(count)
+    }
+    pub fn new(name: &'a str, requests: impl Into<Vec<Spec<'a>>>) -> Self {
         Self {
             name,
-            requests,
-            expected_bodies: bodies,
+            requests: requests.into(),
             task_capacity: 1,
             cancellation: None,
             must_finish_before_last: None,
@@ -147,24 +581,15 @@ impl<'a> Scenario<'a> {
             Rc<Shared<'a>>,
         ),
     > {
-        use dope_quic::config;
-
         if self.requests.is_empty() {
             return Err(Error::Verification(Verification::NoRequests));
-        }
-        if self.requests.len() != self.expected_bodies.len() {
-            return Err(Error::Verification(Verification::Count {
-                property: Metric::Oracles,
-                actual: self.requests.len(),
-                expected: self.expected_bodies.len(),
-            }));
         }
         let limit = self
             .requests
             .iter()
             .filter(|request| matches!(request.dispatch, Dispatch::Established | Dispatch::Initial))
             .find_map(|request| {
-                (request.expect.error == Some(frame::ErrorCode::ExcessiveLoad))
+                (request.expect.error == Some(ErrorCode::ExcessiveLoad))
                     .then_some(request.data.bytes.len())
             });
         let slots = self
@@ -192,14 +617,13 @@ impl<'a> Scenario<'a> {
         let bind = SocketAddr::from(([127, 0, 0, 1], 0));
         let port = UdpSocket::bind(bind).map_err(Error::Reserve)?;
         let address = port.local_addr().map_err(Error::Reserve)?;
-        let identity = config::raw::Identity::from_seed(&[0x71; 32]).map_err(Error::Tls)?;
-        let mut client =
-            config::raw::Identity::client(identity.public_key()).map_err(Error::Tls)?;
+        let identity = Identity::from_seed(&[0x71; 32]).map_err(Error::Tls)?;
+        let mut client = Identity::client(identity.public_key()).map_err(Error::Tls)?;
         client.alpn_protocols = vec![b"h3".to_vec()];
-        let policy = Authority::try_new(client, address.ip().into())
-            .map_err(|error| Error::Tls(error.into()))?;
+        let policy =
+            Authority::try_new((client, address.ip())).map_err(|error| Error::Tls(error.into()))?;
         let streams = u64::try_from(self.requests.len()).map_err(Error::Index)?;
-        let options = config_with_streams(streams, send).map_err(Error::Config)?;
+        let options = Network::limits(streams, send).map_err(Error::Config)?;
         let params = options.params().clone();
         let mut proof = Proof::new(
             mem::take(&mut self.requests),
@@ -213,9 +637,7 @@ impl<'a> Scenario<'a> {
             params,
             initial_dcid: vec![0xb7; 8],
         });
-        let drops = Rc::clone(&proof.cancel.dropped);
-        let errors = Rc::clone(&proof.network.failures);
-        let stream = Rc::clone(&proof.stream);
+        let storage = proof.storage();
         let proof = Rc::new(Shared::new(proof));
         let mut config = server::Config {
             protocol,
@@ -236,11 +658,6 @@ impl<'a> Scenario<'a> {
             client,
             reservation: port,
             task_capacity: self.task_capacity.try_into().map_err(Error::Capacity)?,
-        };
-        let storage = StoragePlan {
-            cancel_dropped: drops,
-            errors,
-            stream,
         };
         let layout = Needs::from_tree(&topology)
             .and_then(|needs| needs.resolve::<timing::Balanced>())
@@ -269,11 +686,7 @@ impl<'a> Scenario<'a> {
             Ok(prepared) => prepared,
             Err(error) => return done(Err(error)),
         };
-        let routes = [
-            <KeyTag<LISTENER> as Tag>::ROUTE,
-            <KeyTag<DIALER> as Tag>::ROUTE,
-        ];
-        let mut reclaim = reclaim::Reports::<_>::new(layout, routes);
+        let mut reclaim = reclaim::Reports::<_>::new(layout, Endpoint::ROUTES);
         let run = match ().try_build(layout) {
             Ok(run) => run,
             Err(error) => return done(Err(Error::Create(error.kind()))),
@@ -361,138 +774,22 @@ impl<'a> Scenario<'a> {
             Ok(events) => events,
             Err(error) => return done(Err(Error::Reclaim(error))),
         };
-        if events
-            .iter()
-            .filter(|event| {
-                !matches!(event,
-                    Reclaimed::RecvRoute { target, result: Ok(_), flow: Flow::More }
-                    if routes.contains(&target.route())
-                )
-            })
-            .count()
-            != routes.len()
-            || routes.iter().any(|route| {
-                events
-                    .iter()
-                    .filter(|event| {
-                        matches!(event,
-                Reclaimed::RecvRoute { target, result: Err(Errno::CANCELED), flow: Flow::Last }
-                if target.route() == *route)
-                    })
-                    .count()
-                    != 1
-            })
-        {
-            return done(Err(Error::Reclaimed(events)));
+        if let Err(error) = Endpoint::reclaimed(events) {
+            return done(Err(error));
         }
         let Some(proof) = Rc::into_inner(proof) else {
             return done(Err(Error::Verification(Verification::RetainedScenario)));
         };
         let proof = proof.into_inner();
-        match self.verify(&proof, observed) {
+        match proof.verify(self.linked, self.must_finish_before_last, observed) {
             Ok(()) => done(Ok(proof)),
             Err(error) => done(Err(error)),
         }
-    }
-
-    fn verify<'e>(&'e self, proof: &'e Proof<'a>, observed: bool) -> Result<'e, ()> {
-        let errors = proof.network.failures.values.take();
-        if !errors.is_empty() {
-            return Err(Error::Fixture(errors));
-        }
-        if proof.network.rejected != 0 {
-            return Err(Error::Verification(Verification::Count {
-                property: Metric::RejectedPeers,
-                actual: proof.network.rejected,
-                expected: 0,
-            }));
-        }
-        for (slot, expected) in self.expected_bodies.iter().enumerate() {
-            match expected {
-                Some(body) => {
-                    if !proof.replies.status_ok[slot]
-                        || !proof.replies.finished[slot]
-                        || &proof.replies.bodies[slot] != body
-                    {
-                        return Err(Error::Response {
-                            slot,
-                            actual: &proof.replies.bodies[slot],
-                            expected: body,
-                        });
-                    }
-                }
-                None if proof.requests[slot].expect.error.is_some()
-                    || proof.requests[slot].expect.connection_closed =>
-                {
-                    if !proof.replies.error_ok[slot] || !proof.replies.finished[slot] {
-                        return Err(Error::Verification(Verification::ResponseError));
-                    }
-                }
-                None if self.cancellation.is_none() => {
-                    return Err(Error::Verification(Verification::MissingOracle));
-                }
-                None => {}
-            }
-        }
-        if let Some(slot) = self.must_finish_before_last {
-            let order = &proof.replies.completion_order;
-            if !order
-                .iter()
-                .position(|item| *item == slot)
-                .is_some_and(|position| position + 1 < order.len())
-            {
-                return Err(Error::Verification(Verification::Fairness));
-            }
-        }
-        if !observed {
-            return if proof.trace.events.is_empty() && proof.trace.audits.is_empty() {
-                Ok(())
-            } else {
-                Err(Error::Proof(Failure::Scenario(
-                    "quiet lifecycle events".to_owned(),
-                )))
-            };
-        }
-        proof
-            .trace
-            .verify(
-                &proof.network.endpoint,
-                self.linked,
-                proof
-                    .requests
-                    .iter()
-                    .zip(&proof.replies.streams)
-                    .map(|(request, stream)| (*stream, request.expect.input_finished)),
-            )
-            .map_err(Error::Verification)?;
-        Ok(())
     }
 }
 
 #[derive(Debug)]
 pub enum ConfigError {
     Params(param::Error),
-    Options(builder::Invalid),
-}
-
-pub(crate) fn config_with_streams(
-    streams: u64,
-    send: Option<num::NonZero<usize>>,
-) -> result::Result<Options, ConfigError> {
-    let params = param::Set::builder()
-        .idle_ms(30_000)
-        .initial_data(1 << 20)
-        .local_bidi(1 << 20)
-        .remote_bidi(1 << 20)
-        .stream_uni(1 << 20)
-        .bidi_count(streams)
-        .uni_count(8)
-        .try_build()
-        .map_err(ConfigError::Params)?;
-    let options = Options::builder().params(params);
-    let options = match send {
-        Some(limit) => options.send_bytes(limit.get()),
-        None => options,
-    };
-    options.try_build().map_err(ConfigError::Options)
+    Options(Invalid),
 }

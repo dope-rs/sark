@@ -10,7 +10,7 @@ use dope::core::{
     driver::route::indices::SlotIndex,
     executor::task::{
         Task,
-        context::{Context, raw},
+        context::{self, Context},
         storage::{
             Scope,
             fixed::schedule::{Pool, result},
@@ -249,14 +249,16 @@ fn first_poll_drops_request() {
                             let admit = context.admitted(permit);
                             // SAFETY: Ready discards this same selected slot before output use.
                             let (output, context) =
-                                unsafe { raw::poll(state.parts_mut().0.value(), admit) };
+                                unsafe { admit.invoke(state.parts_mut().0.value()) };
                             let requeue = context.take_requeue();
                             (output, requeue)
                         };
                         let state = state.into_parts().0;
                         match &output {
                             Poll::Ready(_) => state.discard(),
-                            Poll::Pending if requeue => drop(state.enqueue()),
+                            Poll::Pending if requeue == context::Requeue::Requested => {
+                                drop(state.enqueue())
+                            }
                             Poll::Pending => drop(state.idle()),
                         }
                         let Poll::Ready(output) = output else {

@@ -15,12 +15,19 @@ use sark_http::{
         text,
     },
     method,
+    request::Tag,
     payload::response::status::Code,
 };
 
-use sark_http::request as header;
-
 pub mod incoming;
+
+#[derive(Debug)]
+pub enum FieldError<E> {
+    BadRequest,
+    Storage(Fault),
+    Slot(Tag),
+    Schema(E),
+}
 
 /// Terminal semantic failure while preparing a request head.
 #[derive(PartialEq, Eq)]
@@ -32,7 +39,7 @@ pub enum HeadError<C = Infallible> {
     Method(method::Error),
     Bind(crate::request::BindError),
     Storage(Fault),
-    Slot(header::Tag),
+    Slot(Tag),
     NotFound,
     Schema(C),
 }

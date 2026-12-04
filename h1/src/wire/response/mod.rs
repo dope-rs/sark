@@ -10,9 +10,43 @@ use crate::wire::head::Connection;
 
 pub(in crate::wire) mod consts;
 pub mod framing;
-mod head;
+mod writer;
 
-pub use head::{Count, Writer};
+pub use writer::Writer;
+
+pub trait Count: Copy + Default {
+    fn add(&mut self) -> Result<(), Error>;
+}
+
+impl Count for () {
+    fn add(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl Count for bool {
+    fn add(&mut self) -> Result<(), Error> {
+        *self = true;
+        Ok(())
+    }
+}
+
+impl Count for usize {
+    fn add(&mut self) -> Result<(), Error> {
+        let current = *self;
+        *self = current
+            .checked_add(1)
+            .ok_or(Error::EncodingOverflow { current })?;
+        Ok(())
+    }
+}
+
+fn count_field<C: Count>(total: &mut C, name: &[u8]) -> Result<(), Error> {
+    if name == b"content-encoding" {
+        total.add()?;
+    }
+    Ok(())
+}
 
 /// Request semantics and persistence retained until the corresponding response is emitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

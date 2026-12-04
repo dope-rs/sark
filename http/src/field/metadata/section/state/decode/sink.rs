@@ -182,9 +182,9 @@ impl<P: rules::Plan, C: block::Initial> Sink<P, C> for state::Decoder<P, C> {
     }
 }
 
-impl<P, C: block::Initial> Sink<P, C> for fixed::Raw<C>
+impl<P, C: block::Initial, S: rules::RawSelection> Sink<P, C> for fixed::Raw<C, S>
 where
-    P: section::Policy<Selection = (), Block: storage::Block<Format = storage::Raw>>,
+    P: section::Policy<Selection = S, Block: storage::Block<Format = storage::Raw>>,
 {
     type Error = Infallible;
     type Rule = head::Name;
@@ -284,7 +284,7 @@ where
         let outcome = C::finish(self.core.control);
         Ok(Final::new(
             writer.finish(),
-            (),
+            self.selection,
             block::Validation::Valid,
             outcome,
             self.core.control.framing(),

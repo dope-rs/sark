@@ -2,7 +2,7 @@ use crate::{
     app::{
         serve::{
             self, duplex,
-            handle::{decode, dispatch, head},
+            handle::{decode, dispatch, head::plan},
         },
         spec,
     },
@@ -34,7 +34,7 @@ pub(in crate::app) fn build(
         .fold(duplex::Connect::Disabled, |connect, item| {
             connect.register(item.entry)
         });
-    let head = head::Head::build(paths, spec, &methods, entries, connect);
+    let head = plan::build(paths, spec, &methods, entries, connect);
     let decode = decode::Decode::build(paths, spec, &head, entries);
     let vis = &spec.vis;
     let state_ty = spec.state.ty();

@@ -28,10 +28,10 @@ impl Wire for Stream<'_> {
     fn encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
         match self {
             Self::Control(first) => {
-                STREAM_TYPE_CONTROL.encode(out)?;
+                out.write_slice(STREAM_TYPE_CONTROL.pack().as_ref())?;
                 first.encode(out)
             }
-            Self::QpackEncoder => STREAM_TYPE_QPACK_ENCODER.encode(out),
+            Self::QpackEncoder => out.write_slice(STREAM_TYPE_QPACK_ENCODER.pack().as_ref()),
         }
     }
 }

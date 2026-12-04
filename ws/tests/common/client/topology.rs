@@ -16,7 +16,7 @@ use dope::manifold::client::session::{
     codec::{self, staging},
     ingress,
 };
-use dope::manifold::client::{app, side};
+use dope::manifold::client::{app, app::connect::Full, side};
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::wire;
 use dope::manifold::service::{bindings::failures, discover, health, sync};
@@ -130,6 +130,7 @@ impl Plan {
                 wire::Identity,
                 KeyTag<0>,
                 Codec: codec::Codec<Staging = staging::Buffered>,
+                Connect = Full,
                 Send = Shared,
             > + app::Connected<'d, 'd, wire::Identity, KeyTag<0>>
             + app::Requests<'d, 'd, wire::Identity, KeyTag<0>>

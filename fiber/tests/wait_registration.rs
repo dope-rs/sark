@@ -8,7 +8,7 @@ use common::client::runtime::{
     calls::{Cancel, Reconnect, WAIT_PATHS, WAIT_RESPONSE},
     origins, peer, pools,
 };
-use dope::core::executor::task::{Join, PollFn, batch, context::wake::Waker, race::Race};
+use dope::core::executor::task::{Join, PollFn, Race, batch, context::wake::Waker};
 use dope_test::harness::peer::{AcceptScript, TcpAcceptor};
 use o3::base::Either;
 use sark_client::protocol::response;

@@ -248,7 +248,11 @@ fn rejected_calls_reset() {
                 |native| native.expect("native gRPC runtime"),
             )
             .expect("gRPC client runtime");
-        assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
+        assert!(
+            retired.0.is_none(),
+            "unexpected client retirement: {:?}",
+            retired.0
+        );
     }
 }
 
@@ -260,7 +264,7 @@ fn sender_cancel_progress() {
         grpc::native::{CancelSender, Peer, Sender, ZERO_WINDOW},
         messages::{Observed, Probe},
     };
-    use dope::core::executor::task::{self, PollFn, batch, race::Race};
+    use dope::core::executor::task::{self, PollFn, Race, batch};
     use dope::core::io::socket::Listener;
     use sark_h2::frame::payload::Payload;
 
@@ -378,7 +382,11 @@ fn sender_cancel_progress() {
                 |native| native.expect("native gRPC runtime"),
             )
             .expect("gRPC client runtime");
-        assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
+        assert!(
+            retired.0.is_none(),
+            "unexpected client retirement: {:?}",
+            retired.0
+        );
     }
 }
 
@@ -440,7 +448,11 @@ fn cancel_before_refill() {
             |native| native.expect("native gRPC runtime"),
         )
         .expect("gRPC client runtime");
-    assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
+    assert!(
+        retired.0.is_none(),
+        "unexpected client retirement: {:?}",
+        retired.0
+    );
 }
 
 #[test]
@@ -523,6 +535,10 @@ fn split_cancel_reuse() {
                 |native| native.expect("native gRPC runtime"),
             )
             .expect("gRPC client runtime");
-        assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
+        assert!(
+            retired.0.is_none(),
+            "unexpected client retirement: {:?}",
+            retired.0
+        );
     }
 }

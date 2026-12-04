@@ -1,9 +1,10 @@
+use dope::manifold::network::conn::egress::metadata;
+use o3::buffer::storage::Shared;
 use std::task;
 
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::ready::wake;
-use dope::manifold::client::{conn, open};
-use dope::manifold::network::conn::egress;
+use dope::manifold::client::{conn, conn::open};
 use o3::base::cell::{local, region};
 
 use crate::client::{self, channel, plan};
@@ -80,11 +81,10 @@ impl<B: ?Sized, ID: Identity> Drop for Driver<'_, '_, '_, B, ID> {
     }
 }
 
-const _: () =
-    assert!(size_of::<Driver<'static, 'static, 'static, ()>>() == size_of::<usize>());
+const _: () = assert!(size_of::<Driver<'static, 'static, 'static, ()>>() == size_of::<usize>());
 
 pub struct Sender<'a, 'd, ID: Identity = KeyTag<0>> {
-    sink: egress::Queue<'a, 'd>,
+    sink: metadata::Queue<'a, 'd, Shared>,
     port: &'a channel::Port<'d, ID>,
     region: &'a mut region::Token<region::Identity<'d>>,
     conn: conn::Id<'d, ID>,
@@ -93,7 +93,7 @@ pub struct Sender<'a, 'd, ID: Identity = KeyTag<0>> {
 impl<'a, 'd, ID: Identity> Sender<'a, 'd, ID> {
     pub(super) fn new(
         conn: conn::Id<'d, ID>,
-        sink: egress::Queue<'a, 'd>,
+        sink: metadata::Queue<'a, 'd, Shared>,
         port: &'a channel::Port<'d, ID>,
         region: &'a mut region::Token<region::Identity<'d>>,
     ) -> Self {
@@ -115,6 +115,9 @@ impl<'a, 'd, ID: Identity> Sender<'a, 'd, ID> {
     }
 
     pub(super) fn reply(&mut self, reply: crate::inbound::Reply<'_>) -> Result<(), client::Error> {
+        if reply.opcode() == 0x8 && self.port.shared.is_closing(self.conn) {
+            return Ok(());
+        }
         self.send(plan::Plan::one(reply.opcode(), reply.payload())?)
     }
 

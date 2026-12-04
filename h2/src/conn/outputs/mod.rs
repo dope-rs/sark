@@ -3,11 +3,11 @@ use o3::{
     buffer::{bytes::window::reserve, pool, storage::inline, write::consume},
     depot::{capacity::Count, queue::group::capacity},
 };
-use sark_http::payload::compress::dynamic;
+use sark_http::{payload::compress::dynamic, preface::CLIENT_PREFACE};
 
 use crate::conn::{self, build};
 
-pub(crate) mod headers;
+pub mod headers;
 pub(crate) mod limits;
 pub(crate) mod modes;
 pub(crate) mod payloads;
@@ -57,7 +57,7 @@ pub(crate) struct Egress<'d> {
 }
 
 pub(crate) struct Outbound<'d> {
-    pub(in crate::conn) bytes: reserve::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
+    pub(in crate::conn) bytes: reserve::raw::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
     pub(in crate::conn) payloads: payloads::Ledger<'d>,
     pub(in crate::conn) head: payloads::Mark,
     terminal_barrier: Barrier,
@@ -71,7 +71,7 @@ const _: () = {
     assert!(
         size_of::<Outbound<'static>>()
             == size_of::<(
-                reserve::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
+                reserve::raw::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
                 group::Ledger<payloads::Shared<'static>, 1>,
                 usize,
                 usize,
@@ -106,7 +106,7 @@ impl<'d> Outbound<'d> {
     ) -> Result<Self, build::Outbound> {
         let (capacity, settings, target) = initial.into_parts();
         let mut outbound = Self {
-            bytes: reserve::Ring::try_new(capacity.storage()).map_err(build::Outbound::Buffer)?,
+            bytes: reserve::raw::Ring::try_new(capacity.storage()).map_err(build::Outbound::Buffer)?,
             payloads: payloads::Ledger::try_new(capacity::Count::new(payloads))
                 .map_err(build::Outbound::Payloads)?,
             head: payloads::Mark::ZERO,
@@ -219,7 +219,7 @@ impl<'d> Outbound<'d> {
             .wire_bytes()
         });
         let preface: &[u8] = match crate::Endpoint::of::<R>() {
-            Endpoint::Client => conn::CLIENT_PREFACE,
+            Endpoint::Client => CLIENT_PREFACE,
             Endpoint::Server => &[],
         };
         let window = match window.as_ref() {

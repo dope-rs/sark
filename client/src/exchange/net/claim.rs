@@ -113,7 +113,7 @@ where
 
     pub(crate) fn lane(
         &self,
-    ) -> reply::Lane<
+    ) -> reply::raw::Lane<
         's,
         'd,
         net::Outcome<'d, F::Stored>,

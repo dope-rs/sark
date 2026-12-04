@@ -1,7 +1,11 @@
 use std::{iter, ops};
 
 use active::{Active, Source};
-use o3::buffer::{pool, resident, storage::Shared, write::consume::Consume as _};
+use o3::{
+    base::Either,
+    buffer::{pool, resident, storage::Shared, write::consume::Consume as _},
+    mem,
+};
 use sark_core::{
     life::session,
     manifold::stream::{Boundary, Section},
@@ -11,20 +15,16 @@ use sark_http::{
     field::metadata::{
         block,
         hpack::decode,
-        section::{rules, state::Selected, storage},
+        section::{rules, state::decode::Final, storage},
     },
     payload::compress::dynamic::{mode, plan},
 };
-use state::Mode;
 
 use crate::{
     conn,
     conn::{
-        build, event,
-        ingress::{
-            events, header,
-            input::{self, Source as _},
-        },
+        HeaderPhase, build,
+        ingress::{header, input},
         registry,
     },
     frame::numbers,
@@ -32,10 +32,6 @@ use crate::{
 };
 
 mod active;
-mod fragment;
-mod state;
-
-pub(crate) use fragment::Fragment;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -67,12 +63,51 @@ pub(crate) struct Pending {
     pub(crate) continuations: Continuation,
 }
 
+type Idle = (decode::Decoder, storage::Scratch);
+type Mode<P, K> = Either<Idle, Active<P, K>>;
+
 pub(crate) struct Blocks<P: rules::Policy, K: crate::Role> {
     header_pool: pool::Growing,
     header_slots: usize,
-    decoder: Mode<P, K>,
+    decoder: mem::raw::Storage<Mode<P, K>>,
     header_cap: usize,
     connect: block::Connect,
+}
+
+fn fault(expected: HeaderPhase, actual: HeaderPhase) -> conn::Error {
+    conn::Error::HeaderState(conn::HeaderState { expected, actual })
+}
+
+fn take_idle<P: rules::Policy, K: crate::Role>(
+    store: &mut mem::raw::Storage<Mode<P, K>>,
+) -> Result<(Idle, mem::raw::Vacant<'_, Mode<P, K>>), conn::Error> {
+    let (mode, slot) = store
+        .occupied()
+        .ok_or(fault(HeaderPhase::Idle, HeaderPhase::Failed))?
+        .take();
+    match mode {
+        Either::Left(idle) => Ok((idle, slot)),
+        Either::Right(active) => {
+            slot.insert(Either::Right(active));
+            Err(fault(HeaderPhase::Idle, HeaderPhase::Active))
+        }
+    }
+}
+
+fn take_active<P: rules::Policy, K: crate::Role>(
+    store: &mut mem::raw::Storage<Mode<P, K>>,
+) -> Result<(Active<P, K>, mem::raw::Vacant<'_, Mode<P, K>>), conn::Error> {
+    let (mode, slot) = store
+        .occupied()
+        .ok_or(fault(HeaderPhase::Active, HeaderPhase::Failed))?
+        .take();
+    match mode {
+        Either::Right(active) => Ok((active, slot)),
+        Either::Left(idle) => {
+            slot.insert(Either::Left(idle));
+            Err(fault(HeaderPhase::Active, HeaderPhase::Idle))
+        }
+    }
 }
 
 impl Continuation {
@@ -93,10 +128,37 @@ impl Continuation {
 
 impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
     pub(crate) fn acknowledge(&mut self, maximum: usize) -> Result<(), conn::Error> {
-        let (mut decoder, scratch) = self.decoder.take_idle()?;
-        decoder.set_max_size(maximum);
-        self.decoder = Mode::Idle(decoder, scratch);
-        Ok(())
+        match self.decoder.get_mut() {
+            Some(Either::Left((decoder, _))) => {
+                decoder.set_max_size(maximum);
+                Ok(())
+            }
+            Some(Either::Right(_)) => Err(fault(HeaderPhase::Idle, HeaderPhase::Active)),
+            None => Err(fault(HeaderPhase::Idle, HeaderPhase::Failed)),
+        }
+    }
+
+    pub(crate) fn pending(&self) -> Option<Pending> {
+        match self.decoder.get()? {
+            Either::Right(active) => Some(active.pending),
+            Either::Left(_) => None,
+        }
+    }
+
+    pub(crate) fn try_pending(&self) -> Result<Pending, conn::Error> {
+        match self.decoder.get() {
+            Some(Either::Right(active)) => Ok(active.pending),
+            Some(Either::Left(_)) => Err(fault(HeaderPhase::Active, HeaderPhase::Idle)),
+            None => Err(fault(HeaderPhase::Active, HeaderPhase::Failed)),
+        }
+    }
+
+    pub(crate) fn try_head_mut(&mut self) -> Result<&mut Pending, conn::Error> {
+        match self.decoder.get_mut() {
+            Some(Either::Right(active)) => Ok(&mut active.pending),
+            Some(Either::Left(_)) => Err(fault(HeaderPhase::Active, HeaderPhase::Idle)),
+            None => Err(fault(HeaderPhase::Active, HeaderPhase::Failed)),
+        }
     }
 
     pub(crate) fn try_new(
@@ -113,7 +175,10 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
         Ok(Self {
             header_pool: pool::Growing::try_new(plan).map_err(build::Ingress::Pool)?,
             header_slots: plan.slots() as usize,
-            decoder: Mode::Idle(dec, storage::Scratch::default()),
+            decoder: mem::raw::Storage::filled(
+                Either::Left((dec, storage::Scratch::default())),
+                (),
+            ),
             header_cap: cap,
             connect,
         })
@@ -130,45 +195,40 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
         Ok(used + incoming)
     }
 
-    pub(crate) fn begin<
-        'd,
-        C: session::Storage + Into<Shared<resident::State<'d>>>,
-        A: rules::Push,
-    >(
+    pub(crate) fn begin<C: session::Storage, A: rules::Push>(
         &mut self,
         kind: Option<block::Kind>,
         head: Pending,
-        input: &mut header::Input<'_, '_, 'd, C>,
-        part: Fragment,
+        input: header::Input<'_, '_, C>,
     ) -> Result<(), conn::Error> {
         self.start_mode(kind, head)?;
-        let bytes = input.get(part.range())?;
+        let bytes = input.get()?;
         self.feed_parts::<A>(bytes.len(), bytes.fragments())?;
-        input.consume(part.total)
+        input.consume()
     }
 
     fn start_mode(&mut self, kind: Option<block::Kind>, head: Pending) -> Result<(), conn::Error> {
-        let (decoder, scratch) = self.decoder.take_idle()?;
+        let ((decoder, scratch), slot) = take_idle(&mut self.decoder)?;
         let source = match kind {
             Some(kind) => {
                 let lease = match self.header_pool.try_acquire() {
                     Ok(Some(lease)) => lease,
                     Ok(None) => {
-                        self.decoder = Mode::Idle(decoder, scratch);
+                        slot.insert(Either::Left((decoder, scratch)));
                         return Err(conn::Error::HeaderDecodeFull {
                             used: self.header_slots,
                             limit: self.header_slots,
                         });
                     }
                     Err(cause) => {
-                        self.decoder = Mode::Idle(decoder, scratch);
+                        slot.insert(Either::Left((decoder, scratch)));
                         return Err(cause.into());
                     }
                 };
                 let header = match decode::Header::try_new(lease, kind, self.connect, scratch) {
                     Ok(header) => header,
                     Err((scratch, cause)) => {
-                        self.decoder = Mode::Idle(decoder, scratch);
+                        slot.insert(Either::Left((decoder, scratch)));
                         return Err(conn::Error::Header(cause));
                     }
                 };
@@ -176,23 +236,21 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
             }
             None => Source::Discard(decode::Discard::new(decoder), scratch),
         };
-        self.decoder = Mode::Active(Active {
+        slot.insert(Either::Right(Active {
             pending: head,
             source,
             wire_len: 0,
-        });
+        }));
         Ok(())
     }
 
-    pub(crate) fn discard<'d, C: session::Storage + Into<Shared<resident::State<'d>>>>(
+    pub(crate) fn discard<C: session::Storage>(
         &mut self,
-        input: &mut header::Input<'_, '_, 'd, C>,
-        part: Fragment,
+        input: header::Input<'_, '_, C>,
     ) -> Result<(), conn::Error> {
-        let total = part.total;
-        let bytes = input.get(part.range())?;
+        let bytes = input.get()?;
         Self::admit(0, bytes.len(), self.header_cap)?;
-        let (decoder, scratch) = self.decoder.take_idle()?;
+        let ((decoder, scratch), slot) = take_idle(&mut self.decoder)?;
         let (first, rest) = bytes.split();
         let decoded = match rest {
             None => decoder.discard(first),
@@ -204,26 +262,17 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
             }
         };
         let decoder = decoded.map_err(conn::Error::Hpack)?;
-        self.decoder = Mode::Idle(decoder, scratch);
-        input.consume(total)
+        slot.insert(Either::Left((decoder, scratch)));
+        input.consume()
     }
 
-    pub(crate) fn prepare<
-        'a,
-        'd,
-        C: session::Storage + Into<Shared<resident::State<'d>>>,
-        A: rules::Push,
-        E: event::Evidence,
-    >(
+    pub(in crate::conn) fn prepare<C: session::Storage, A: rules::Push>(
         &mut self,
-        input: &'a mut header::Input<'_, '_, 'd, C>,
-        events: &'a mut events::Events<'d, K, Selected<P>, P::Block, E>,
-        part: Fragment,
-    ) -> Result<header::Prepared<'a, 'd, P, C, E, K>, conn::Error> {
-        let total = part.total;
-        let event = events.vacant()?;
-        Self::admit(0, part.len, self.header_cap)?;
-        let bytes = input.get(part.range())?;
+        input: &header::Input<'_, '_, C>,
+        kind: block::Kind,
+    ) -> Result<(Final<P, K>, decode::Admission), conn::Error> {
+        Self::admit(0, input.len(), self.header_cap)?;
+        let bytes = input.get()?;
         let lease = self
             .header_pool
             .try_acquire()?
@@ -231,25 +280,22 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
                 used: self.header_slots,
                 limit: self.header_slots,
             })?;
-        let (decoder, scratch) = self.decoder.take_idle()?;
-        let header = match decode::Header::try_new(lease, part.kind, self.connect, scratch) {
+        let ((decoder, scratch), slot) = take_idle(&mut self.decoder)?;
+        let header = match decode::Header::try_new(lease, kind, self.connect, scratch) {
             Ok(header) => header,
             Err((scratch, cause)) => {
-                self.decoder = Mode::Idle(decoder, scratch);
+                slot.insert(Either::Left((decoder, scratch)));
                 return Err(conn::Error::Header(cause));
             }
         };
         let (first, rest) = bytes.split();
-        let (decoder, scratch, head, admit) = match rest {
-            None => header.decode::<A>(decoder, first)?,
+        match rest {
+            None => header.decode::<A, _>(decoder, first, slot),
             Some(rest) => header
                 .into_block(decoder)
                 .feed_all::<A>(iter::once(first).chain(rest))?
-                .finish()?,
-        };
-        self.decoder = Mode::Idle(decoder, scratch);
-        let frame = input.prepare(total)?;
-        Ok(header::Prepared::new(frame, event, head, admit))
+                .finish(slot),
+        }
     }
 
     pub(crate) fn feed_range<
@@ -280,15 +326,15 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
         len: usize,
         parts: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<(), conn::Error> {
-        let active = self.decoder.take_active()?;
+        let (active, slot) = take_active(&mut self.decoder)?;
         let wire_len = match Self::admit(active.wire_len, len, self.header_cap) {
             Ok(wire_len) => wire_len,
             Err(error) => {
-                self.decoder = Mode::Active(active);
+                slot.insert(Either::Right(active));
                 return Err(error);
             }
         };
-        self.decoder = Mode::Active(active.decode::<A>(parts, wire_len)?);
+        slot.insert(Either::Right(active.decode::<A>(parts, wire_len)?));
         Ok(())
     }
 
@@ -299,39 +345,28 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
         self.feed_parts::<A>(part.len(), [part])
     }
 
-    pub(crate) fn resume<
-        'a,
+    pub(in crate::conn) fn resume<
         'd,
         C: session::Storage + Into<Shared<resident::State<'d>>>,
         A: rules::Push,
-        E: event::Evidence,
     >(
         &mut self,
-        input: &'a mut input::FrameInput<'d, C>,
-        events: &'a mut events::Events<'d, K, Selected<P>, P::Block, E>,
+        input: &input::FrameInput<'d, C>,
         range: ops::Range<usize>,
-        total: usize,
-    ) -> Result<header::Prepared<'a, 'd, P, C, E, K>, conn::Error> {
-        let event = events.vacant()?;
+    ) -> Result<(Final<P, K>, decode::Admission), conn::Error> {
         self.feed_range::<C, A>(input, range)?;
-        let active = self.decoder.take_active()?;
-        let (head, admit) = match active.source {
-            Source::Store(block) => {
-                let (decoder, scratch, head, admit) = block.finish()?;
-                self.decoder = Mode::Idle(decoder, scratch);
-                (head, admit)
-            }
+        let (active, slot) = take_active(&mut self.decoder)?;
+        match active.source {
+            Source::Store(block) => block.finish(slot),
             Source::Discard(block, scratch) => {
                 let decoder = block.finish().map_err(conn::Error::Hpack)?;
-                self.decoder = Mode::Idle(decoder, scratch);
-                return Err(conn::Error::HeaderState(conn::HeaderState {
+                slot.insert(Either::Left((decoder, scratch)));
+                Err(conn::Error::HeaderState(conn::HeaderState {
                     expected: conn::HeaderPhase::Store,
                     actual: conn::HeaderPhase::Discard,
-                }));
+                }))
             }
-        };
-        let frame = input.prepare(total)?;
-        Ok(header::Prepared::new(frame, event, head, admit))
+        }
     }
 
     pub(crate) fn finish_drop<
@@ -345,15 +380,15 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
         total: usize,
     ) -> Result<(), conn::Error> {
         self.feed_range::<C, A>(input, range)?;
-        let active = self.decoder.take_active()?;
+        let (active, slot) = take_active(&mut self.decoder)?;
         match active.source {
             Source::Discard(block, scratch) => {
                 let decoder = block.finish().map_err(conn::Error::Hpack)?;
-                self.decoder = Mode::Idle(decoder, scratch);
+                slot.insert(Either::Left((decoder, scratch)));
             }
             Source::Store(block) => {
                 let (decoder, scratch) = block.discard().map_err(conn::Error::Hpack)?;
-                self.decoder = Mode::Idle(decoder, scratch);
+                slot.insert(Either::Left((decoder, scratch)));
                 return Err(conn::Error::HeaderState(conn::HeaderState {
                     expected: conn::HeaderPhase::Discard,
                     actual: conn::HeaderPhase::Store,
@@ -365,18 +400,6 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
             .try_consume(total)
             .map_err(conn::Error::Consume)?;
         Ok(())
-    }
-
-    pub(crate) fn pending(&self) -> Option<Pending> {
-        self.decoder.active().map(|active| active.pending)
-    }
-
-    pub(crate) fn try_pending(&self) -> Result<Pending, conn::Error> {
-        Ok(self.decoder.try_active()?.pending)
-    }
-
-    pub(crate) fn try_head_mut(&mut self) -> Result<&mut Pending, conn::Error> {
-        Ok(&mut self.decoder.try_mut()?.pending)
     }
 }
 

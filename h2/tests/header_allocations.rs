@@ -1,7 +1,4 @@
-use common::{
-    headers::{Frames, Response},
-    protocol::Session,
-};
+use common::{headers::Frames, protocol::Session};
 use o3::buffer::storage::Shared;
 use sark_h2::conn::event::Event;
 
@@ -36,12 +33,15 @@ fn writes_generated() {
         .expect("matching generated length");
 
     let mut server = Connection::<ServerRole>::try_new().expect("server allocation");
-    server
+    let _ = server
         .ingress()
         .ingest(client.output().0)
         .expect("generated request frame");
     let headers = loop {
-        let event = server.ingress().poll_event().expect("request event");
+        let event = Session::new(&mut server)
+            .try_event()
+            .expect("decode input")
+            .expect("request event");
         if let Event::Head { head, .. } = event {
             let (headers, _, _) = head.into_parts();
             break headers;
@@ -67,11 +67,12 @@ fn fragment_has_no_alloc() {
         .expect("fixture stream")
         .try_split()
         .expect("header fixture construction");
-    conn.ingress().ingest_owned(first).expect("first fragment");
-    conn.ingress()
+    let _ = conn.ingress().ingest_owned(first).expect("first fragment");
+    let _ = conn
+        .ingress()
         .ingest_owned(second)
         .expect("second fragment");
-    Response::new(&mut conn)
+    Session::new(&mut conn)
         .try_finish()
         .ok()
         .expect("request must accept a terminal response");
@@ -81,11 +82,12 @@ fn fragment_has_no_alloc() {
         .try_split()
         .expect("header fixture construction");
     let (count, _) = Tracker::during(|| {
-        conn.ingress().ingest_owned(first).expect("first fragment");
-        conn.ingress()
+        let _ = conn.ingress().ingest_owned(first).expect("first fragment");
+        let _ = conn
+            .ingress()
             .ingest_owned(second)
             .expect("second fragment");
-        Response::new(&mut conn)
+        Session::new(&mut conn)
             .try_finish()
             .ok()
             .expect("request must accept a terminal response");
@@ -115,10 +117,12 @@ fn atomic_has_no_alloc() {
             .expect("fixture stream")
             .try_split()
             .expect("header fixture construction");
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest_owned(Shared::<resident::State<'_>>::from(first))
             .expect("first fragment");
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest_owned(Shared::<resident::State<'_>>::from(second))
             .expect("second fragment");
         Session::new(&mut conn)
@@ -130,10 +134,12 @@ fn atomic_has_no_alloc() {
             .try_split()
             .expect("header fixture construction");
         let (count, _) = Tracker::during(|| {
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest_owned(Shared::<resident::State<'_>>::from(first))
                 .expect("first fragment");
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest_owned(Shared::<resident::State<'_>>::from(second))
                 .expect("second fragment");
             Session::new(&mut conn)
@@ -160,9 +166,9 @@ fn owners_have_no_alloc() {
         .expect("header fixture construction");
     assert!(frames.len() > 16 && frames.len() <= 65);
     for frame in frames {
-        conn.ingress().ingest_owned(frame).expect("owner frame");
+        let _ = conn.ingress().ingest_owned(frame).expect("owner frame");
     }
-    Response::new(&mut conn)
+    Session::new(&mut conn)
         .try_finish()
         .ok()
         .expect("request must accept a terminal response");
@@ -174,9 +180,9 @@ fn owners_have_no_alloc() {
     assert!(frames.len() > 16 && frames.len() <= 65);
     let (count, _) = Tracker::during(|| {
         for frame in frames {
-            conn.ingress().ingest_owned(frame).expect("owner frame");
+            let _ = conn.ingress().ingest_owned(frame).expect("owner frame");
         }
-        Response::new(&mut conn)
+        Session::new(&mut conn)
             .try_finish()
             .ok()
             .expect("request must accept a terminal response");
@@ -200,9 +206,9 @@ fn borrowed_allocates_two() {
         .expect("header fixture construction");
     assert!(frames.len() > 16 && frames.len() <= 65);
     for frame in frames {
-        conn.ingress().ingest(&frame).expect("borrowed frame");
+        let _ = conn.ingress().ingest(&frame).expect("borrowed frame");
     }
-    Response::new(&mut conn)
+    Session::new(&mut conn)
         .try_finish()
         .ok()
         .expect("request must accept a terminal response");
@@ -214,9 +220,9 @@ fn borrowed_allocates_two() {
     assert!(frames.len() > 16 && frames.len() <= 65);
     let (count, _) = Tracker::during(|| {
         for frame in &frames {
-            conn.ingress().ingest(frame).expect("borrowed frame");
+            let _ = conn.ingress().ingest(frame).expect("borrowed frame");
         }
-        Response::new(&mut conn)
+        Session::new(&mut conn)
             .try_finish()
             .ok()
             .expect("request must accept a terminal response");
@@ -235,7 +241,8 @@ fn push_has_no_alloc() {
     Session::new(&mut conn)
         .try_start()
         .expect("client request stream must start");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest_owned(
             Frames::try_new(1)
                 .expect("fixture stream")
@@ -244,7 +251,7 @@ fn push_has_no_alloc() {
         )
         .expect("warm push promise");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::PushPromise { .. })
     ));
 
@@ -257,10 +264,14 @@ fn push_has_no_alloc() {
         .expect("header fixture construction");
     let mut accepted = false;
     let (count, _) = Tracker::during(|| {
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest_owned(wire)
             .expect("measured push promise");
-        accepted = matches!(conn.ingress().poll_event(), Some(Event::PushPromise { .. }));
+        accepted = matches!(
+            Session::new(&mut conn).try_event().expect("decode input"),
+            Some(Event::PushPromise { .. })
+        );
     });
 
     assert_eq!(count, 0);

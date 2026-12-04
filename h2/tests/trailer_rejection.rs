@@ -24,14 +24,15 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn rejects_complete() {
-    let mut conn = trailers::try_server().expect("bounded server connection");
+    let mut conn = Session::try_trailers().expect("bounded server connection");
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
     let mut enc = Encoder::try_new(4096).expect("HPACK encoder");
     enc.set_mode(Mode::Plain);
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &capacity::Fields::new(Id::FIRST_CLIENT, &trailers::REQUEST)
                 .try_headers(&mut enc, Boundary::More)
@@ -39,7 +40,10 @@ fn rejects_complete() {
         )
         .expect("initial request");
     {
-        let held = conn.ingress().poll_event().expect("request event");
+        let held = Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .expect("request event");
         assert!(matches!(&held, Event::Head { .. }));
 
         let block = Fields::new(&trailers::FIELDS)
@@ -53,14 +57,15 @@ fn rejects_complete() {
         lease.try_append(&wire).expect("receive bytes").commit();
         let retained = lease.freeze().into_shared();
         let (_, alloc) = Tracker::usage(|| {
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest_owned(retained)
                 .expect("decode-only trailer rejection");
         });
         assert_eq!(alloc, (0, 0));
         assert!(pool.acquire().is_some(), "invalid trailer owner returned");
         assert!(
-            matches!(conn.ingress().poll_event(), Some(Event::StreamReset {
+            matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::StreamReset {
                 stream_id: id,
                 error: ErrorCode::ProtocolError,
                 ..
@@ -89,30 +94,35 @@ fn rejects_complete() {
     let next = Frame::new(3, &block)
         .try_headers(Boundary::End, Block::End)
         .expect("dynamic follow-up request");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&next)
         .expect("HPACK state remains synchronized");
     assert!(
-        matches!(conn.ingress().poll_event(), Some(Event::Head { stream_id: id, .. }) if id == Id::new(3).expect("next stream"))
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Head { stream_id: id, .. }) if id == Id::new(3).expect("next stream"))
     );
 }
 
 #[test]
 fn rejects_fragments() {
-    let mut conn = trailers::try_server().expect("bounded server connection");
+    let mut conn = Session::try_trailers().expect("bounded server connection");
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
     let mut enc = Encoder::try_new(4096).expect("HPACK encoder");
     enc.set_mode(Mode::Plain);
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &capacity::Fields::new(Id::FIRST_CLIENT, &trailers::REQUEST)
                 .try_headers(&mut enc, Boundary::More)
                 .expect("initial request fixture"),
         )
         .expect("initial request");
-    let held = conn.ingress().poll_event().expect("request event");
+    let held = Session::new(&mut conn)
+        .try_event()
+        .expect("decode input")
+        .expect("request event");
     assert!(matches!(&held, Event::Head { .. }));
 
     let block = Fields::new(&trailers::FIELDS)
@@ -123,19 +133,21 @@ fn rejects_fragments() {
     let first = Frame::new(1, &block[..split])
         .try_headers(Boundary::More, Block::More)
         .expect("fragmented invalid trailers");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&first)
         .expect("begin decode-only trailer block");
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 
     let tail = Frame::new(1, &block[split..])
         .try_continue(Block::End)
         .expect("final continuation");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&tail)
         .expect("finish decode-only trailer block");
     assert!(
-        matches!(conn.ingress().poll_event(), Some(Event::StreamReset {
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::StreamReset {
             stream_id: id,
             error: ErrorCode::ProtocolError,
             ..

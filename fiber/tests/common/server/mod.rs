@@ -1,3 +1,4 @@
+use dope_tls::rustls;
 use std::{convert::Infallible, net, ops::ControlFlow, time};
 
 use dope::{
@@ -192,7 +193,7 @@ fn listener(bind: net::SocketAddr) -> config::Prepared<sark_fiber::Tcp> {
             no_delay: Some(Switch::On),
             ..Default::default()
         },
-        transport: tcp::Config::for_tcp(Some(socket::Reuse::Port), None),
+        transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
         egress: Default::default(),
     }
 }
@@ -203,7 +204,7 @@ use std::cell::Cell;
 
 use dope::manifold::network::listener::conn::Id;
 use dope::manifold::network::wire;
-use dope_tls::tls::{self, roles};
+use dope_tls::tls::{self};
 use sark_h1::server::listener::failure;
 use wire::{open, terminal};
 
@@ -220,10 +221,10 @@ pub enum Failure {
     },
 }
 
-impl failure::Policy<tls::Tls<roles::Server>> for State<'_> {
-    fn open_failed<'w>(&self, cause: open::Error<'w, tls::Tls<roles::Server>>)
+impl failure::Policy<tls::Tls<rustls::ServerConnection>> for State<'_> {
+    fn open_failed<'w>(&self, cause: open::Error<'w, tls::Tls<rustls::ServerConnection>>)
     where
-        tls::Tls<roles::Server>: 'w,
+        tls::Tls<rustls::ServerConnection>: 'w,
     {
         self.0.push(Failure::Open(cause.into_cause()));
     }
@@ -231,7 +232,7 @@ impl failure::Policy<tls::Tls<roles::Server>> for State<'_> {
     fn wire_failed<'w, 'd: 'w, ID: Identity>(
         &self,
         conn: Id<'d, ID>,
-        cause: terminal::Error<'w, tls::Tls<roles::Server>>,
+        cause: terminal::Error<'w, tls::Tls<rustls::ServerConnection>>,
     ) {
         let (cause, closing) = cause.into_parts();
         if !matches!(&cause, dope_tls::Error::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof)

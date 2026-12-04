@@ -1,6 +1,6 @@
 use dope_core::driver::schedule::app;
 
-use crate::manifold::server::{self, Event, drain, drain::Progress};
+use crate::manifold::server::drain::Progress;
 
 #[doc(hidden)]
 pub struct Events<'turn, 'd> {
@@ -27,12 +27,6 @@ impl<'turn, 'd> Events<'turn, 'd> {
                 None
             }
         }
-    }
-
-    pub fn next<'source, C: server::Connection<'source>>(&mut self, conn: &mut C) -> Option<Event<'source, C>> {
-        let ready = conn.ready()?;
-        let _permit = self.permit()?;
-        Some(drain::Ready::take(ready))
     }
 
     pub fn finish(self) -> Progress {

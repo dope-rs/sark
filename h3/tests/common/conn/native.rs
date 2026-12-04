@@ -1,4 +1,5 @@
 use dope::core::driver::schedule::clock;
+use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
     conn::{
         id, scope,
@@ -12,17 +13,19 @@ use dope_quic::{
             self,
             handler::{self, writable},
         },
+        receive::{Policy, Retained},
     },
     rustls,
-    stream::{RecvBuffer, release},
+    stream::release,
     wire::stream::Id,
 };
 use o3::buffer::hold::evidence;
 use sark_h3::manifold::{self, Notification, Session};
 use sark_http::field::metadata::{block, section::rules};
-use std::{cell::Cell, net::SocketAddr, pin::Pin};
+use std::{cell::Cell, pin::Pin};
 
 pub const CODE: Code = Code::from_u16(42);
+type Buffer<'d> = <Retained as Policy>::Buffer<'d>;
 
 pub struct Receiver<'d, H: block::Initial> {
     pub session: Option<Session<'d, rules::RetainRaw, H>>,
@@ -50,37 +53,42 @@ impl<'d, H: block::Initial> Receiver<'d, H> {
     }
 }
 
-impl<'d, H: block::Initial, const ID: u8> handler::Handler<'d, ID, RecvBuffer<'d>, id::Driver<'d>>
+impl<'d, H: block::Initial, const ID: u8> handler::Handler<'d, ID, Buffer<'d>, id::Driver<'d>>
     for Receiver<'d, H>
 {
     type Connection = Session<'d, rules::RetainRaw, H>;
     type Writable = writable::Off;
 
     const ESTABLISHED: bool = true;
-    const STREAMS: bool = true;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
-        _: scope::Access<'scope, 'd, ID, RecvBuffer<'d>>,
+        _: scope::Access<'scope, 'd, ID, Buffer<'d>>,
         _: id::Handle<id::Driver<'d>, ID>,
     ) -> Result<Self::Connection, handler::Rejected> {
         self.get_mut().session.take().ok_or(handler::Rejected)
     }
 
-    fn established<'scope>(
+    fn transition<'scope>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut Self::Connection,
-        _: scope::Access<'scope, 'd, ID, RecvBuffer<'d>>,
+        _: scope::Access<'scope, 'd, ID, Buffer<'d>>,
         _: id::Handle<id::Driver<'d>, ID>,
-        _: clock::Moment<'d>,
-    ) {
-        self.get_mut().ready = true;
+        change: Change<clock::Moment<'d>>,
+    ) -> Disposition {
+        match change {
+            Change::Established(_) => {
+                self.get_mut().ready = true;
+            }
+            _ => {}
+        }
+        Disposition::Accept
     }
 
-    fn stream<'scope>(
+    fn stream<'scope, const READY: bool>(
         self: Pin<&'scope mut Self>,
         h3: &'scope mut Self::Connection,
-        mut quic: scope::Access<'scope, 'd, ID, RecvBuffer<'d>>,
+        mut quic: scope::Access<'scope, 'd, ID, Buffer<'d>>,
         _: id::Handle<id::Driver<'d>, ID>,
         event: BoundEvent<'scope>,
         _: clock::Moment<'d>,
@@ -97,15 +105,14 @@ impl<'d, H: block::Initial, const ID: u8> handler::Handler<'d, ID, RecvBuffer<'d
                 id,
                 error_code: code,
             } => {
-                assert!(quic.view().is_ready());
-                let send = match quic.resolve_send(id) {
-                    Ok(send) => send,
+                assert!(quic.view().output().lifecycle.state.is_ready());
+                match quic.view().try_stopped(id) {
+                    Ok(found) => assert_eq!(found, Some(CODE)),
                     Err(error) => {
                         this.failure.get_mut().get_or_insert(error.into());
                         return mux::Disposition::Accept;
                     }
-                };
-                assert_eq!(quic.stopped(send), Some(CODE));
+                }
                 this.terminal = Some((id, code, event.key()));
                 this.terminals += 1;
             }
@@ -134,15 +141,8 @@ impl<'d, H: block::Initial, const ID: u8> release::Sink<id::Handle<id::Driver<'d
     type Mode = evidence::Off;
 }
 
-impl<'peer, 'd, H: block::Initial, const ID: u8>
-    events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr> for Pin<&mut Receiver<'d, H>>
-{
-    fn certificate(
-        &mut self,
-        _: id::Handle<id::Driver<'d>, ID>,
-        _: &'peer SocketAddr,
-        _: &rustls::Error,
-    ) {
+impl<'d, I, P, H: block::Initial> events::Certificate<I, P> for Pin<&mut Receiver<'d, H>> {
+    fn certificate(&mut self, _: I, _: P, _: &rustls::Error) {
         self.as_mut().get_mut().certificate_failed = true;
     }
 }
@@ -153,8 +153,8 @@ impl<'peer, 'd, H: block::Initial, const ID: u8>
 pub struct Native<'d> {
     #[pin]
     #[app(control)]
-    pub client: Endpoint<'d, 1, Receiver<'d, block::Response>, RecvBuffer<'d>>,
+    pub client: Endpoint<'d, 1, Receiver<'d, block::Response>, Buffer<'d>>,
     #[pin]
     #[app(control)]
-    pub server: Endpoint<'d, 2, Receiver<'d, block::Plan>, RecvBuffer<'d>>,
+    pub server: Endpoint<'d, 2, Receiver<'d, block::Plan>, Buffer<'d>>,
 }

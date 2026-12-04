@@ -1,5 +1,5 @@
-use o3::buffer::storage::Shared;
 use core::num::NonZero;
+use o3::buffer::storage::Shared;
 
 use dope_net::link::egress::data;
 use o3::{depot, depot::arena::slab::key};
@@ -8,7 +8,10 @@ use super::Content;
 use data::position::State as _;
 use o3::{
     base::Either,
-    buffer::{self, hold, resident, segments},
+    buffer::{
+        self, hold, resident,
+        segments::{self, scatter},
+    },
 };
 
 /// One-word generation-bearing identity for a connection-local slot.
@@ -32,7 +35,7 @@ unsafe impl<Tag, const MAX: u32> Key for key::Handle<Tag, MAX> {
 // SAFETY: each variant retains its immutable bytes, charge, and cursor.
 // Shared access fixes the selected owner until native retirement.
 unsafe impl<'d, S: data::raw::Payload<'d>> data::raw::Payload<'d> for Content<'d, S> {
-    type Position = data::position::Saved;
+    type Position = (scatter::raw::Position, ());
     type Cursor<'a>
         = Either<
         &'a [u8],
@@ -72,15 +75,15 @@ unsafe impl<'d, S: data::raw::Payload<'d>> data::raw::Payload<'d> for Content<'d
         }
     }
 
-    fn resident_bytes(&self) -> usize {
+    fn retained(&self) -> usize {
         match self {
             Self::Owned(body) => body.as_inner().capacity(),
             Self::Allocated(body) => body.capacity(),
             Self::Complete(body) => body.as_ref().len(),
-            Self::Retained(body) => data::raw::Payload::resident_bytes(body),
+            Self::Retained(body) => data::raw::Payload::retained(body),
             Self::Frozen(body) => buffer::Residency::resident(body),
             Self::Fixed(_) => 0,
-            Self::Stream(body) => body.resident_bytes(),
+            Self::Stream(body) => body.retained(),
         }
     }
 

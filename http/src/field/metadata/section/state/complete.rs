@@ -81,9 +81,9 @@ impl<P: rules::Plan, C: block::Initial> Sink<P, C> for state::Decoder<P, C> {
     }
 }
 
-impl<P, C: block::Initial> Sink<P, C> for fixed::Raw<C>
+impl<P, C: block::Initial, S: rules::RawSelection> Sink<P, C> for fixed::Raw<C, S>
 where
-    P: section::Policy<Selection = (), Block: storage::Block<Format = storage::Raw>>,
+    P: section::Policy<Selection = S, Block: storage::Block<Format = storage::Raw>>,
 {
     type Error = Infallible;
     type Rejected = plain::Error;
@@ -92,6 +92,7 @@ where
     fn h3(kind: block::Kind, connect: block::Connect) -> Self {
         Self {
             core: state::Core::new(kind, connect, block::Version::Three),
+            selection: S::default(),
         }
     }
 
@@ -124,7 +125,7 @@ where
         let sealed = outcome.validation();
         Ok(Final::new(
             writer.finish(),
-            (),
+            self.selection,
             sealed,
             outcome,
             self.core.control.framing(),

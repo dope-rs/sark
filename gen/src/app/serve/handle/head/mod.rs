@@ -1,14 +1,15 @@
 use crate::{
     app::{
         route::Method,
-        serve::{self, duplex, handle::dispatch},
+        serve,
         spec,
     },
     runtime::paths::Paths,
 };
 
 mod names;
-mod plan;
+pub(super) mod plan;
+mod target;
 
 pub(super) use names::Names;
 
@@ -20,150 +21,6 @@ pub(super) struct Head {
 }
 
 impl Head {
-    pub(super) fn build<M>(
-        paths: &Paths,
-        spec: &spec::Spec,
-        methods: &dispatch::Methods,
-        entries: &[serve::RouteSpec<'_, M>],
-        connect: duplex::Connect,
-    ) -> Self {
-        let symbols = &spec.state_generics;
-        let [n_name, n_slot] = symbols.locals(["__name", "__slot"]);
-        use quote::{format_ident, quote};
-
-        let ns_core = &paths.core;
-        let ns_http = &paths.http;
-        let vis = &spec.vis;
-        let prepared = format_ident!("{}Head", spec.name);
-        let policy = format_ident!("{}Policy", spec.name);
-        let choice = format_ident!("{}HeadRoute", spec.name);
-        let select = format_ident!("{}HeadSelection", spec.name);
-        let cause_id = format_ident!("{}HeadCause", spec.name);
-        let env = symbols.lifetime("env");
-        let requests: Vec<_> = entries
-            .iter()
-            .map(|item| item.entry.schema(paths, spec.state.ty(), &env))
-            .collect();
-        let params: Vec<_> = entries
-            .iter()
-            .enumerate()
-            .map(|(index, _)| symbols.ident(&format!("__HeadRequest{index}")))
-            .collect();
-        let decls = (!params.is_empty()).then(|| quote!(<#( #params: #ns_core::route::Schema, )*>));
-        let args = (!params.is_empty()).then(|| quote!(<#( #params, )*>));
-        let policy_t = match requests.is_empty() {
-            true => quote!(#policy),
-            false => quote!(#policy<#( #requests, )*>),
-        };
-        let mut bounds = proc_macro2::TokenStream::new();
-        let defs: Vec<_> = entries
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let variant = &item.prepared;
-                let param = &params[index];
-                let captures = spec.route_plan.capture_type(paths, index);
-                if spec.route_plan.has_params(index) {
-                    bounds.extend(quote! {
-                        <#param as #ns_core::route::Schema>::RawParams:
-                            #ns_core::route::Params<Captures = #captures>,
-                    });
-                } else {
-                    bounds.extend(quote!(#param: #ns_core::route::Schema<RawParams = ()>,));
-                }
-                quote! {
-                    #variant {
-                        path_end: ::core::primitive::usize,
-                        captures: <<#param as #ns_core::route::Schema>::RawParams
-                            as #ns_core::route::RawParams>::Captures,
-                    },
-                }
-            })
-            .collect();
-        let mut causes_t = Vec::new();
-        let mut causes_a = Vec::new();
-        let causes: Vec<_> = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                let variant = &item.prepared;
-                let request = &requests[index];
-                item.entry.request.any().then(|| {
-                    let param = symbols.ident(&format!("__Cause{index}"));
-                    causes_a.push(quote!(<#request as #ns_http::request::Fields>::Error));
-                    causes_t.push(param.clone());
-                    quote!(#variant(#param),)
-                })
-            })
-            .collect();
-        let cause = if causes.is_empty() {
-            quote!(::core::convert::Infallible)
-        } else {
-            quote!(#cause_id<#( #causes_a, )*>)
-        };
-        let cause_ty = (!causes.is_empty()).then(|| {
-            quote! {
-                #[doc(hidden)]
-                #[derive(::core::fmt::Debug)]
-                #vis enum #cause_id<#( #causes_t, )*> {
-                    #( #causes )*
-                }
-            }
-        });
-        let variants: Vec<_> = entries.iter().map(|item| &item.prepared).collect();
-        let heads = spec.route_plan.compile(paths, symbols, &choice, &variants);
-        let dispo: Vec<proc_macro2::TokenStream> = entries
-            .iter()
-            .zip(&params)
-            .map(|(item, request)| {
-                let variant = &item.prepared;
-                quote! {
-                    ::core::option::Option::Some(#choice::#variant { .. }) => {
-                        let ::core::option::Option::Some(#n_slot) =
-                            <#request as #ns_http::request::Fields>::span(#n_name)
-                        else {
-                            return #ns_http::field::metadata::section::rules::Disposition::Discard;
-                        };
-                        let #n_slot =
-                            <<#request as #ns_http::request::Fields>::Header
-                                as #ns_http::request::Slot>::into_tag(#n_slot);
-                        #ns_http::field::metadata::section::rules::Disposition::Tagged(
-                            #ns_http::field::metadata::section::storage::Tag::user(#n_slot),
-                        )
-                    }
-                }
-            })
-            .collect();
-        let names = Names {
-            prepared_ident: prepared,
-            head_plan_ident: policy,
-            head_plan: policy_t,
-            head_route_ident: choice,
-            head_selection_ident: select,
-            cause,
-        };
-        let built = plan::Plan {
-            spec,
-            variants: &defs,
-            names: &names,
-            matcher: &heads,
-            connect,
-            arms: &dispo,
-            method: &methods.head_method_key,
-            requests: &params,
-            declaration: decls.as_ref(),
-            arguments: args.as_ref(),
-            bounds: &bounds,
-        }
-        .build(paths);
-        Self {
-            names,
-            plan: built,
-            causes: quote!(#cause_ty),
-            method: methods.head_method_key.clone(),
-        }
-    }
-
     pub(super) fn parse<M>(
         &self,
         paths: &Paths,
@@ -185,15 +42,11 @@ impl Head {
             "__authority_range",
             "__host_range",
         ]);
-        let [iter, first, field, range, value, tag, slot, span] = symbols.locals([
+        let [iter, first, field, range] = symbols.locals([
             "__field_iter",
             "__first_regular",
             "__field",
             "__range",
-            "__value",
-            "__tag",
-            "__slot",
-            "__span",
         ]);
         let [
             raw,
@@ -201,7 +54,6 @@ impl Head {
             length,
             path_end,
             captures,
-            query,
             error,
             code,
             outcome,
@@ -211,7 +63,6 @@ impl Head {
             "__content_length",
             "__path_end",
             "__captures",
-            "__query",
             "__error",
             "__head_status",
             "__head_outcome",
@@ -233,10 +84,9 @@ impl Head {
             "__route_protocol",
             "__target",
         ]);
-        let [bad, storage, bad_slot, bind, schema, bad_len] = symbols.lives([
+        let [bad, storage, bind, schema, bad_len] = symbols.lives([
             "__head_status",
             "__head_storage",
-            "__head_slot",
             "__head_bind",
             "__head_schema",
             "__head_length",
@@ -246,8 +96,6 @@ impl Head {
         let policy = &self.names.head_plan;
         let cause = quote::format_ident!("{}HeadCause", spec.name);
         let env = symbols.lifetime("env");
-        let length_k = quote!(const { #http::field::head::Name::ContentLength.wire() });
-        let host_id = quote!(const { #http::field::head::Name::Host.wire() });
         let fail = |missing: bool| {
             if native.is_some() {
                 let status = if missing {
@@ -275,7 +123,6 @@ impl Head {
         let bad_req = fail(false);
         let missing = fail(true);
         let store_e = typed(&storage, quote!(Storage));
-        let slot_e = typed(&bad_slot, quote!(Slot));
         let bind_e = typed(&bind, quote!(Bind));
         let len_e = if native.is_some() {
             quote!(break #bad_len #http::field::text::IntError::Overflow;)
@@ -298,194 +145,6 @@ impl Head {
                 return #outcome;
             }
         };
-        let arms = entries.iter().enumerate().map(|(index, item)| {
-            let request = item.entry.schema(paths, spec.state.ty(), &env);
-            let variant = &item.prepared;
-            let schema_e = if !item.entry.request.any() {
-                quote!(match #error {})
-            } else if native.is_some() {
-                quote!(break #schema #error;)
-            } else {
-                quote!(return ::core::result::Result::Err(#core::decode::HeadError::Schema(#cause::#variant(#error)));)
-            };
-            let check = |op: proc_macro2::TokenStream| {
-                if native.is_some() && item.entry.request.any() {
-                    quote! {
-                        let #error = #op;
-                        if #error.is_err() {
-                            break #schema #error;
-                        }
-                    }
-                } else {
-                    quote! {
-                        if let ::core::result::Result::Err(#error) = #op {
-                            #schema_e
-                        }
-                    }
-                }
-            };
-            let checked = check(quote!(
-                <#request as #http::request::Fields>::set(&mut #headers, #slot, #value, #span)
-            ));
-            let set = |input: proc_macro2::TokenStream| quote! {
-                let #value = #input;
-                let #span = match #http::request::span::Span::checked(#range.start, #value.len()) {
-                    ::core::result::Result::Ok(#span) => #span,
-                    ::core::result::Result::Err(_) => { #bad_req }
-                };
-                #checked
-            };
-            let named = |name: &proc_macro2::TokenStream| {
-                let set = set(quote!(#value));
-                quote! {
-                    if let ::core::option::Option::Some(#slot) = <#request as #http::request::Fields>::slice(#name) {
-                        #set
-                    }
-                }
-            };
-            let read = if planned {
-                let set_len = named(&length_k);
-                let set_host = named(&host_id);
-                let set = set(quote!(#value));
-                quote! {
-                    for #field in #iter {
-                        let (#tag, #range, #value) = match #field {
-                            ::core::result::Result::Ok(#field) => #field,
-                            ::core::result::Result::Err(#error) => { #store_e }
-                        };
-                        if #tag == #http::field::metadata::section::storage::Tag::CONTENT_LENGTH {
-                            #set_len
-                            continue;
-                        }
-                        if #tag == #http::field::metadata::section::storage::Tag::AUTHORITY
-                            || #tag == #http::field::metadata::section::storage::Tag::PROTOCOL
-                        {
-                            continue;
-                        }
-                        if #tag == #http::field::metadata::section::storage::Tag::HOST {
-                            #set_host
-                            continue;
-                        }
-                        let #slot = match #tag.user_slot() {
-                            ::core::option::Option::Some(#slot) => #slot,
-                            ::core::option::Option::None => { #bad_req }
-                        };
-                        let #slot = match <<#request as #http::request::Fields>::Header
-                            as #http::request::Slot>::from_tag(#slot)
-                        {
-                            ::core::result::Result::Ok(#slot) => #slot,
-                            ::core::result::Result::Err(#error) => { #slot_e }
-                        };
-                        #set
-                    }
-                }
-            } else {
-                let set = set(quote!(#field.value));
-                quote! {
-                    for (#field, #range) in #first.into_iter().chain(#iter) {
-                        if #field.name == #host_id {
-                            #host = ::core::option::Option::Some(#range.clone());
-                        }
-                        if let ::core::option::Option::Some(#slot) = <#request as #http::request::Fields>::slice(#field.name) {
-                            #set
-                        }
-                    }
-                }
-            };
-            let params = if spec.route_plan.has_params(index) {
-                quote!(<<#request as #core::route::Schema>::RawParams
-                    as #core::route::Params>::from_match(#captures))
-            } else {
-                quote!(())
-            };
-            let query = item.entry.request.query.then(|| {
-                let checked = check(quote!(
-                    <<#request as #core::route::Schema>::Query
-                        as #core::route::field::query::Fields<#request>
-                    >::parse(&mut #headers, #query)
-                ));
-                quote! {
-                    if ::core::matches!(
-                        #plan.form(),
-                        #http::field::metadata::block::Form::Path
-                            | #http::field::metadata::block::Form::ExtendedConnect
-                    ) && let ::core::option::Option::Some(#query) = #target.after(#path_end) {
-                        #checked
-                    }
-                }
-            });
-            let bytes = (!planned).then(|| quote! {
-                let #head = #core::request::Head::<
-                    #http::field::metadata::section::storage::Bytes, _,
-                >::from(#head);
-            });
-            let project = item.entry.guards.is_empty().then(|| quote! {
-                let #head = <<#request as #core::route::Schema>::Head
-                    as #core::request::Read<#request>>::project(#head);
-            });
-            let finish = match native {
-                Some((leaves, _)) => {
-                    let leaf = &leaves[index];
-                    quote!(return { #leaf };)
-                },
-                None => quote!(return ::core::result::Result::Ok(#prepared::#variant(#head, #length));),
-            };
-            let body = quote! {
-                let #raw = #params;
-                let mut #headers = <<#request as #http::request::Fields>::RawHeaders
-                    as ::core::default::Default>::default();
-                let #length = match #head.control().content_length()
-                    .map(<::core::primitive::usize as ::core::convert::TryFrom<::core::primitive::u64>>::try_from).transpose()
-                {
-                    ::core::result::Result::Ok(#length) => #length,
-                    ::core::result::Result::Err(_) => { #len_e }
-                };
-                #read
-                #query
-                // SAFETY: native iteration or the closed policy's Commit supplied
-                // these ranges for this original head and its unchanged target.
-                let #head = match unsafe {
-                    #core::request::raw::Bind::try_head::<
-                        <#request as #core::route::Schema>::Frame,
-                    >(#head, #path_r, ::core::option::Option::Some(#path_end), #peer, #host)
-                } {
-                    ::core::result::Result::Ok(#head) => #head,
-                    ::core::result::Result::Err(#error) => { #bind_e }
-                };
-                #bytes
-                // SAFETY: this route produced both field sets from this unchanged head.
-                let #head = unsafe {
-                    #core::request::raw::Parsed::<_, #request>::new(#head, #raw, #headers)
-                };
-                #project
-                #finish
-            };
-            let body = if item.entry.request.any() {
-                reject(body, &schema, true)
-            } else {
-                body
-            };
-            if planned {
-                let form = match item.entry.method {
-                    Method::Connect if item.entry.protocol.is_some() => quote!(ExtendedConnect),
-                    Method::Connect => quote!(Connect),
-                    Method::Options if item.entry.path.value() == "*" => quote!(Asterisk),
-                    _ => quote!(Path),
-                };
-                quote! {
-                    ::core::option::Option::Some(#choice::#variant { path_end: #path_end, captures: #captures }) => {
-                        let #path_end = *#path_end;
-                        let #captures = *#captures;
-                        if #plan.form() != #http::field::metadata::block::Form::#form {
-                            #missing
-                        }
-                        #body
-                    }
-                }
-            } else {
-                quote!(#choice::#variant { path_end: #path_end, captures: #captures } => { #body })
-            }
-        });
         let target_s = quote! {
             let #target_r = match match #plan.form() {
                 #http::field::metadata::block::Form::Connect => #peer.clone(),
@@ -499,13 +158,11 @@ impl Head {
                 ::core::option::Option::None => { #bad_req }
             };
         };
-        let select = if planned {
+        let picked = quote::format_ident!("{}HeadPath", spec.name);
+        let input = symbols.local("__head_input");
+        let tagged = planned.then(|| {
             let start = symbols.local("__fields_start");
             quote! {
-                let #select = #head.selection().as_ref();
-                let #path_r = #select.target.clone();
-                let #peer = #select.authority.clone();
-                let #host = #select.host.clone();
                 #target_s
                 let #start = if #plan.form() == #http::field::metadata::block::Form::Connect {
                     0
@@ -516,9 +173,145 @@ impl Head {
                     ::core::result::Result::Ok(#iter) => #iter,
                     ::core::result::Result::Err(#error) => { #store_e }
                 };
-                match #select.route.as_ref() {
+            }
+        });
+        let split = planned.then(|| quote! {
+            let (#head, #select) = #head.split_selection();
+            let #select = #select.into_inner();
+        });
+        let arms = entries.iter().enumerate().map(|(index, item)| {
+            let request = item.entry.schema(paths, spec.state.ty(), &env);
+            let variant = &item.prepared;
+            let fault = quote!(#core::decode::FieldError);
+            let schema_e = if item.entry.request.any() {
+                quote!(#core::decode::HeadError::Schema(#cause::#variant(#error)))
+            } else {
+                quote!(match #error {})
+            };
+            let query = item.entry.request.query;
+            let read = if planned {
+                quote!(#core::request::raw::Parsed::<_, #request>::tagged::<#query>(
+                    &mut #headers, #iter, #plan.form(), &#target, #path_end,
+                ))
+            } else {
+                quote!(#core::request::raw::Parsed::<_, #request>::named::<#query>(
+                    &mut #headers, #first.into_iter().chain(#iter), &mut #host,
+                    #plan.form(), &#target, #path_end,
+                ))
+            };
+            let field_e = if native.is_some() {
+                quote!(break #schema #error;)
+            } else {
+                quote!(return ::core::result::Result::Err(match #error {
+                    #fault::BadRequest => #core::decode::HeadError::BadRequest,
+                    #fault::Storage(#error) => #core::decode::HeadError::Storage(#error),
+                    #fault::Slot(#error) => #core::decode::HeadError::Slot(#error),
+                    #fault::Schema(#error) => #schema_e,
+                });)
+            };
+            let params = if spec.route_plan.has_params(index) {
+                quote!(<<#request as #core::route::Schema>::RawParams
+                    as #core::route::Params>::from_match(#captures))
+            } else {
+                quote!(())
+            };
+            let reader = if item.entry.guards.is_empty() {
+                quote!(<#request as #core::route::Schema>::Head)
+            } else {
+                quote!(#core::request::Wire)
+            };
+            let finish = match native {
+                Some((leaves, _)) => {
+                    let leaf = &leaves[index];
+                    quote!(return { #leaf };)
+                },
+                None => quote!(return ::core::result::Result::Ok(#prepared::#variant(#head, #length));),
+            };
+            let project = quote! {{
+                #tagged
+                let #raw = #params;
+                let mut #headers = <<#request as #http::request::Fields>::RawHeaders
+                    as ::core::default::Default>::default();
+                if let ::core::result::Result::Err(#error) = #read { #field_e }
+                // SAFETY: the sealed decoder owns the unchanged field ranges and schema input.
+                match unsafe {
+                    <#reader as #core::request::raw::Compressed<#request>>::compressed(
+                        #head, #path_r, #path_end, #peer, #host, #raw, #headers,
+                    )
+                } {
+                    ::core::result::Result::Ok(#head) => #head,
+                    ::core::result::Result::Err(#error) => { #bind_e }
+                }
+            }};
+            let project = if planned && target::is_scalar(item.entry) {
+                let invalid = if !item.entry.request.any() {
+                    quote!(match #error {})
+                } else if native.is_some() {
+                    quote!(break #schema #fault::Schema(#error);)
+                } else {
+                    quote!(return ::core::result::Result::Err(#schema_e);)
+                };
+                quote! {
+                    match #input {
+                        ::core::ops::ControlFlow::Break(values) => {
+                            match <#reader as #core::request::raw::Compressed<#request>>::from_query(values) {
+                                ::core::result::Result::Ok(values) => {
+                                    ::core::mem::drop(#head);
+                                    values
+                                }
+                                ::core::result::Result::Err(#error) => { #invalid }
+                            }
+                        }
+                        ::core::ops::ControlFlow::Continue((#path_end, #captures, #path_r)) => #project,
+                    }
+                }
+            } else {
+                project
+            };
+            let body = quote! {
+                let #length = match #plan.content_length()
+                    .map(<::core::primitive::usize as ::core::convert::TryFrom<::core::primitive::u64>>::try_from).transpose()
+                {
+                    ::core::result::Result::Ok(#length) => #length,
+                    ::core::result::Result::Err(_) => { #len_e }
+                };
+                let #head = #project;
+                #finish
+            };
+            let body = reject(body, &schema, true);
+            if planned {
+                let form = quote!(#http::field::metadata::block::Form);
+                let expected = match item.entry.method {
+                    Method::Connect if item.entry.protocol.is_some() => quote!(#form::ExtendedConnect),
+                    Method::Connect => quote!(#form::Connect),
+                    Method::Options => {
+                        let star = item.entry.paths.0.value() == "*";
+                        if item.entry.paths.1.iter().any(|path| (path.value() == "*") != star) {
+                            quote!(if #path_r.as_ref().and_then(|r| #fields.as_bytes().get(r.clone())) == ::core::option::Option::Some(&b"*"[..]) { #form::Asterisk } else { #form::Path })
+                        } else if star { quote!(#form::Asterisk) } else { quote!(#form::Path) }
+                    }
+                    _ => quote!(#form::Path),
+                };
+                let pattern = if target::is_scalar(item.entry) { quote!(#input) } else { quote!((#path_end, #captures, #path_r)) };
+                quote! {
+                    #picked::#variant(#pattern) => {
+                        if #plan.form() != (#expected) {
+                            #missing
+                        }
+                        #body
+                    }
+                }
+            } else {
+                quote!(#choice::#variant { path_end: #path_end, captures: #captures } => { #body })
+            }
+        });
+        let select = if planned {
+            quote! {
+                let #peer = #select.authority;
+                let #host = #select.host;
+                match #select.target {
                     #(#arms,)*
-                    ::core::option::Option::None => { #missing }
+                    #picked::Waiting(_) | #picked::Missing => { #missing }
                 }
             }
         } else {
@@ -595,7 +388,7 @@ impl Head {
             #select
         };
         let Some((_, reject_s)) = native else {
-            return body;
+            return quote!(#split #body);
         };
         let body = quote! {
             let #code = #bad: { #body };
@@ -608,19 +401,15 @@ impl Head {
             reject(body, &bad_len, true)
         };
         let body = if planned {
-            let body = if entries.is_empty() {
-                body
-            } else {
-                reject(body, &bad_slot, true)
-            };
             reject(body, &storage, true)
         } else {
             body
         };
-        if entries.is_empty() {
+        let body = if entries.is_empty() {
             body
         } else {
             reject(body, &bind, false)
-        }
+        };
+        quote!(#split #body)
     }
 }

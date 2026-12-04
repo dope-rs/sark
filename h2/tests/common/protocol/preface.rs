@@ -1,7 +1,10 @@
+use sark_http::preface::CLIENT_PREFACE;
 use sark_h2::{
     ClientRole, ServerRole,
-    conn::{self, CLIENT_PREFACE, event::Event, machine::Connection},
+    conn::{self, event::Event, machine::Connection},
 };
+
+use crate::common::protocol::Session;
 
 #[derive(Debug)]
 pub enum Error {
@@ -20,12 +23,18 @@ impl<'a> Preface<'a> {
         conn.transfer().drain(usize::MAX);
         let mut preface = CLIENT_PREFACE.to_vec();
         preface.extend_from_slice(self.0);
-        conn.ingress().ingest(&preface).map_err(Error::Transfer)?;
-        match conn.ingress().poll_event() {
+        let _ = conn.ingress().ingest(&preface).map_err(Error::Transfer)?;
+        match Session::new(&mut *conn)
+            .try_event()
+            .map_err(Error::Transfer)?
+        {
             Some(Event::PrefaceComplete) => (),
             _ => return Err(Error::Preface),
         }
-        match conn.ingress().poll_event() {
+        match Session::new(&mut *conn)
+            .try_event()
+            .map_err(Error::Transfer)?
+        {
             Some(Event::SettingsApplied) => (),
             _ => return Err(Error::Settings),
         }
@@ -34,13 +43,19 @@ impl<'a> Preface<'a> {
     }
 
     pub fn try_client(self, conn: &mut Connection<ClientRole>) -> Result<(), Error> {
-        match conn.ingress().poll_event() {
+        match Session::new(&mut *conn)
+            .try_event()
+            .map_err(Error::Transfer)?
+        {
             Some(Event::PrefaceComplete) => (),
             _ => return Err(Error::Preface),
         }
         conn.transfer().drain(usize::MAX);
-        conn.ingress().ingest(self.0).map_err(Error::Transfer)?;
-        match conn.ingress().poll_event() {
+        let _ = conn.ingress().ingest(self.0).map_err(Error::Transfer)?;
+        match Session::new(&mut *conn)
+            .try_event()
+            .map_err(Error::Transfer)?
+        {
             Some(Event::SettingsApplied) => (),
             _ => return Err(Error::Settings),
         }

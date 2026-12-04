@@ -2,11 +2,11 @@ use core::mem;
 
 use dope::core::Errno;
 use o3::{alloc, depot::capacity};
-use sark_core::manifold::{schedule, stream};
+use sark_core::manifold::schedule;
 
 use crate::{
     Endpoint,
-    stream::{Id, Key, State},
+    stream::{Id, State},
 };
 
 pub mod build;
@@ -15,7 +15,6 @@ mod error;
 pub mod event;
 pub(crate) mod ingress;
 pub mod machine;
-pub(crate) use sark_http::preface;
 pub mod outputs;
 pub mod registry;
 
@@ -101,36 +100,6 @@ pub enum Association {
     Tunnel(Id),
 }
 
-/// Packed H2 stream identity and END_STREAM marker.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Message(crate::stream::raw::Marked);
-
-impl Message {
-    pub(crate) fn new(key: Key, boundary: stream::Boundary) -> Self {
-        Self(crate::stream::raw::Marked::new(
-            key,
-            matches!(boundary, stream::Boundary::End),
-        ))
-    }
-}
-
-impl stream::Message for Message {
-    type Key = Key;
-
-    fn key(self) -> Self::Key {
-        self.0.key()
-    }
-
-    fn boundary(self) -> stream::Boundary {
-        if self.0.marked() {
-            stream::Boundary::End
-        } else {
-            stream::Boundary::More
-        }
-    }
-}
-
 /// The resource that prevented an outbound DATA transaction from committing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataBlock {
@@ -154,14 +123,11 @@ impl schedule::Block for DataBlock {
 #[doc(hidden)]
 pub const MAX_MATERIALIZED_RESPONSE_TAIL: usize = payloads::Ledger::<'_>::MAX_MATERIALIZED_TAIL;
 
-pub use sark_http::preface::CLIENT_PREFACE;
 /// Connection security bound for peer-initiated stream resets.
 /// Cancellation-heavy callers must rotate before crossing it.
 pub const MAX_PEER_RESETS_PER_CONNECTION: u32 = 100;
 
 const _: () = {
-    assert!(mem::size_of::<Message>() == mem::size_of::<Key>());
-    assert!(mem::size_of::<Option<Message>>() == mem::size_of::<Message>());
     assert!(mem::size_of::<Admission>() <= 4 * mem::size_of::<usize>());
     assert!(mem::size_of::<Continuation>() <= 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<HeaderPhase>() == 1);

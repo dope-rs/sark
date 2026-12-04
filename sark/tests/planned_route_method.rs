@@ -1,121 +1,110 @@
 pub mod common;
 
-use std::iter;
+use std::ptr;
 
-use common::router::{ProbeRouter, ProbeRouterHead};
+use common::router::{EchoRequestIdentity, ProbeRouter, ProbeRouterHead, ProbeRouterHeadCause};
 use sark_core::{
     decode::{Decode, HeadError},
     manifold::stream::Boundary,
+    request::field::Error,
+    route,
 };
 use sark_h2::{
     ClientRole, ServerRole,
-    conn::{
-        config::{Config, Validated},
-        event::Event,
-        machine::Connection,
-    },
+    conn::{event::Event, machine::Connection},
+    frame::numbers::ErrorCode,
 };
-use sark_http::field;
-
-#[test]
-fn misses_valid_method() {
-    let router = ProbeRouter::new();
-    for method in [b"GET".as_slice(), b"FROB"] {
-        let mut client = Connection::<ClientRole>::try_new().expect("client");
-        let mut server: Connection<ServerRole, <ProbeRouter as Decode<'_>>::Plan> =
-            Validated::new(Config::default())
-                .expect("server configuration")
-                .open()
-                .expect("server");
-        let fields = [
-            field::Entry::pseudo(
-                field::Pseudo::Method,
-                field::Value::try_bytes(method).expect("method"),
-            ),
-            field::Entry::pseudo(
-                field::Pseudo::Scheme,
-                field::Value::try_bytes(b"https").expect("scheme"),
-            ),
-            field::Entry::pseudo(
-                field::Pseudo::Authority,
-                field::Value::try_bytes(b"example.test").expect("authority"),
-            ),
-            field::Entry::pseudo(
-                field::Pseudo::Path,
-                field::Value::try_bytes(b"/probe").expect("path"),
-            ),
-        ];
-        client
-            .streams()
-            .headers()
-            .request(fields, Boundary::End)
-            .expect("request");
-        server
-            .ingress()
-            .ingest(client.output().0)
-            .expect("request ingress");
-        let head = iter::from_fn(|| server.ingress().poll_event())
-            .find_map(|event| match event {
-                Event::Head { head, .. } => Some(head),
-                _ => None,
-            })
-            .expect("admitted native head");
-        assert!(matches!(router.try_head(head), Err(HeadError::NotFound)));
-    }
-}
+use sark_http::field::{
+    self, Entry, Lower, Pseudo, Value, metadata::section::storage::Tag, text::IntError,
+};
 
 #[test]
 fn admitted_content_length() {
     let router = ProbeRouter::new();
-    let mut client = Connection::<ClientRole>::try_new().expect("client");
-    let mut server: Connection<ServerRole, <ProbeRouter as Decode<'_>>::Plan> =
-        Validated::new(Config::default())
-            .expect("server configuration")
-            .open()
-            .expect("server");
-    let fields = [
-        field::Entry::pseudo(
-            field::Pseudo::Method,
-            field::Value::try_bytes(b"POST").expect("method"),
-        ),
-        field::Entry::pseudo(
-            field::Pseudo::Scheme,
-            field::Value::try_bytes(b"https").expect("scheme"),
-        ),
-        field::Entry::pseudo(
-            field::Pseudo::Authority,
-            field::Value::try_bytes(b"example.test").expect("authority"),
-        ),
-        field::Entry::pseudo(
-            field::Pseudo::Path,
-            field::Value::try_bytes(b"/probe").expect("path"),
-        ),
-        field::Entry::new(
-            field::Lower::try_bytes(b"content-length").expect("name"),
-            field::Value::try_bytes(b"7, 7").expect("length"),
-        ),
-        field::Entry::new(
-            field::Lower::try_bytes(b"content-length").expect("name"),
-            field::Value::try_bytes(b"07").expect("length"),
-        ),
-    ];
-    client
-        .streams()
-        .headers()
-        .request(fields, Boundary::More)
-        .expect("request");
-    server
-        .ingress()
-        .ingest(client.output().0)
-        .expect("request ingress");
-    let head = iter::from_fn(|| server.ingress().poll_event())
-        .find_map(|event| match event {
-            Event::Head { head, .. } => Some(head),
-            _ => None,
-        })
-        .expect("admitted native head");
-    assert!(matches!(
-        router.try_head(head),
-        Ok(ProbeRouterHead::R0000(_, Some(7)))
-    ));
+    let length = field::literal!(Lower::try_bytes(b"content-length"));
+    'case: for (method, path, reversed, last) in [
+        (b"GET".as_slice(), b"/probe".as_slice(), false, None),
+        (b"FROB", b"/probe", false, None),
+        (b"POST", b"/probe?n=9", false, Some(b"07".as_slice())),
+        (b"POST", b"/probe?n=x", false, Some(b"07")),
+        (b"POST", b"/probe?n=x", true, Some(b"07")),
+        (b"POST", b"/probe?n=x", false, Some(b"08")),
+    ] {
+        let mut fields = [
+            Entry::pseudo(Pseudo::Method, Value::try_bytes(method).expect("method")),
+            Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"https"))),
+            Entry::pseudo(
+                Pseudo::Authority,
+                field::literal!(Value::try_bytes(b"example.test")),
+            ),
+            Entry::pseudo(Pseudo::Path, Value::try_bytes(path).expect("path")),
+            Entry::new(length, field::literal!(Value::try_bytes(b"7, 7"))),
+            Entry::new(length, Value::try_bytes(last.unwrap_or(b"")).expect("length")),
+        ];
+        if reversed {
+            fields.swap(0, 3);
+        }
+        let (fields, boundary) = if last.is_some() {
+            (fields.as_slice(), Boundary::More)
+        } else {
+            (&fields[..4], Boundary::End)
+        };
+        let mut client = Connection::<ClientRole>::try_new().expect("client");
+        let mut server =
+            Connection::<ServerRole, <ProbeRouter as Decode<'_>>::Plan>::try_new().expect("server");
+        client.streams().headers().request(fields, boundary).expect("request");
+        let (first, second) = client.output();
+        for bytes in [first, second] {
+            let _ = server.ingress().ingest(bytes).expect("request ingress");
+        }
+        while server.has_event() || server.ingress().resume().expect("request ingress").is_ready() {
+            let Some(mut incoming) = server.next() else { continue };
+            // SAFETY: move the head once and release the original slot with its terminal notice.
+            let Event::Head { stream_id: id, head, boundary } = (unsafe { incoming.get_mut() }) else {
+                incoming.discard();
+                continue;
+            };
+            let key = (*boundary == Boundary::End).then_some(*id);
+            let head = unsafe { ptr::read(head) };
+            unsafe { incoming.finish::<false>(key) };
+            if last.is_none() {
+                assert!(matches!(router.try_head(head), Err(HeadError::NotFound)));
+                continue 'case;
+            }
+            assert_ne!(last, Some(b"08".as_slice()));
+            let retained = head.fields().iter_from(0).expect("fields")
+                .any(|field| field.expect("complete field record").0 == Tag::PATH);
+            assert_eq!(retained, reversed);
+            let result = router.try_head(head);
+            if path.ends_with(b"9") {
+                assert!(matches!(result, Ok(ProbeRouterHead::R0000((9,), Some(7)))));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(HeadError::Schema(ProbeRouterHeadCause::R0000(route::Error::Query {
+                        field: EchoRequestIdentity::Query0,
+                        cause: Error::Integer { start, end, cause: IntError::InvalidByte },
+                    }))) if start == Tag::PREFIX_LEN + 9 && end == start + 1
+                ));
+            }
+            continue 'case;
+        }
+        assert_eq!(last, Some(b"08".as_slice()));
+        let (first, second) = server.output();
+        for bytes in [first, second] {
+            let _ = client.ingress().ingest(bytes).expect("response ingress");
+        }
+        loop {
+            if let Some(incoming) = client.next() {
+                if let Event::StreamReset { error, .. } = incoming.get() {
+                    assert_eq!(*error, ErrorCode::ProtocolError);
+                    incoming.discard();
+                    continue 'case;
+                }
+                incoming.discard();
+            } else {
+                assert!(client.ingress().resume().expect("reset on wire").is_ready());
+            }
+        }
+    }
 }

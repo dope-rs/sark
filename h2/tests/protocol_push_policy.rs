@@ -61,7 +61,8 @@ fn accepts_push_before_ack() {
     .try_encode()
     .expect("protocol fixture");
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_push(2, frame::Block::End)
@@ -70,7 +71,7 @@ fn accepts_push_before_ack() {
         .expect("protocol scenario precondition");
 
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::PushPromise { .. })
     ));
     assert!(matches!(
@@ -95,7 +96,8 @@ fn rejects_push_after_ack() {
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Controls::new(Ack::Complete)
                 .try_settings(&[])
@@ -103,7 +105,7 @@ fn rejects_push_after_ack() {
         )
         .expect("protocol scenario precondition");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::SettingsAck)
     ));
 
@@ -137,7 +139,7 @@ fn rejects_push_after_ack() {
             .get(Id::new(2).expect("fixture domain"))
             .is_none()
     );
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }
 
 #[test]
@@ -161,14 +163,16 @@ fn push_respects_capacity() {
     conn.transfer().drain(usize::MAX);
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block[..1])
                 .try_push(2, frame::Block::More)
                 .expect("protocol fixture"),
         )
         .expect("protocol scenario precondition");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block[1..])
                 .try_continue(frame::Block::End)
@@ -183,8 +187,9 @@ fn push_respects_capacity() {
         Some((_, value)) if value.state() == stream::State::ReservedRemote
     ));
 
-    while conn.ingress().poll_event().is_some() {}
-    conn.ingress()
+    Session::new(&mut conn).try_drain().expect("drain input");
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_push(4, frame::Block::End)
@@ -226,15 +231,17 @@ fn all_push_hpack_splits() {
             .try_start()
             .expect("protocol scenario precondition");
 
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(1, &block[..split])
                     .try_push(2, frame::Block::More)
                     .expect("protocol fixture"),
             )
             .expect("protocol scenario precondition");
-        assert!(conn.ingress().poll_event().is_none());
-        conn.ingress()
+        assert!(conn.next().is_none());
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(1, &block[split..])
                     .try_continue(frame::Block::End)
@@ -242,9 +249,9 @@ fn all_push_hpack_splits() {
             )
             .expect("protocol scenario precondition");
 
-        let (pushed, headers) = match conn
-            .ingress()
-            .poll_event()
+        let (pushed, headers) = match Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
             .expect("each HPACK boundary must emit PushPromise")
         {
             Event::PushPromise {

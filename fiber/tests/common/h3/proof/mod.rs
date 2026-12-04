@@ -3,6 +3,8 @@ use std::{iter, num};
 
 use dope::core::executor::task::time::sleep;
 use o3::{alloc, buffer::storage::range};
+use sark_core::life::{Event, Outcome, exchange};
+use sark_h3::qpack::stream::Error;
 use sark_h3::{conn, conn::options, manifold};
 use sark_http::field::{self, metadata::block};
 mod charge;
@@ -10,7 +12,15 @@ pub mod ledger;
 pub mod request;
 use std::{cell, cell::Cell, net, rc, rc::Rc, time::Instant};
 
-use crate::common::{chunks, h3::proof::request::Spec};
+use crate::common::Reported;
+use crate::common::h3::sessions::{self, ConfigError};
+use crate::common::{
+    chunks,
+    h3::{apps::StoragePlan, proof::request::Spec},
+};
+use dope::core::Errno;
+use dope::core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
+use dope::core::driver::route::{KeyTag, Route, Tag};
 use dope::{
     core::{
         driver::result::SubmitError,
@@ -19,6 +29,12 @@ use dope::{
     },
     manifold::network::datagram::RejectCause,
 };
+use dope_quic::conn::life::options::Options;
+use dope_quic::runtime::{
+    endpoint::{config::Config, server::Plan},
+    receive, routing,
+};
+use dope_quic::rustls::ServerConfig;
 use dope_quic::{
     conn::{id, life::tls::clients::Authority, output::transmit, stream},
     errors,
@@ -29,7 +45,7 @@ use dope_test::{
     fibers,
     harness::{observe::VecCellExt as _, peer, signals::Progress},
 };
-use ledger::Trace;
+use ledger::{Trace, Verification};
 
 pub(crate) const LISTENER: u8 = 17;
 
@@ -211,6 +227,22 @@ pub struct Replies {
     pub completion_order: Vec<usize>,
 }
 
+impl CancelAction {
+    pub fn decoder(self, stream: Id) -> Option<Error> {
+        match self {
+            Self::QpackIncrement => Some(Error::IncrementBeyondTable {
+                known: 0,
+                increment: 1,
+                inserted: 0,
+            }),
+            Self::QpackAcknowledgment => Some(Error::UnknownSection {
+                stream_id: stream.get(),
+            }),
+            _ => None,
+        }
+    }
+}
+
 pub struct Cancel {
     pub(crate) request: Option<Cancellation>,
     pub(crate) ready: bool,
@@ -240,7 +272,194 @@ pub(crate) struct Endpoint {
     pub(crate) closed: bool,
 }
 
+impl Endpoint {
+    pub(crate) const ROUTES: [Route; 2] = [
+        <KeyTag<LISTENER> as Tag>::ROUTE,
+        <KeyTag<DIALER> as Tag>::ROUTE,
+    ];
+
+    pub(crate) fn reclaimed(events: &[Reported]) -> Result<(), sessions::Error<'_>> {
+        use sessions::Error;
+        let routes = Self::ROUTES;
+        if events
+            .iter()
+            .filter(|event| {
+                !matches!(event,
+                    Reclaimed::RecvRoute { target, result: Ok(_), flow: Flow::More }
+                    if routes.contains(&target.route())
+                )
+            })
+            .count()
+            != routes.len()
+            || routes.iter().any(|route| {
+                events.iter().filter(|event| matches!(event,
+                Reclaimed::RecvRoute { target, result: Err(Errno::CANCELED), flow: Flow::Last }
+                if target.route() == *route
+            )).count() != 1
+            })
+        {
+            return Err(Error::Reclaimed(events));
+        }
+        Ok(())
+    }
+}
+
+impl Network {
+    pub(crate) fn limits(
+        streams: u64,
+        send: Option<num::NonZero<usize>>,
+    ) -> Result<Options, ConfigError> {
+        let params = param::Set::builder()
+            .idle_ms(30_000)
+            .initial_data(1 << 20)
+            .local_bidi(1 << 20)
+            .remote_bidi(1 << 20)
+            .stream_uni(1 << 20)
+            .bidi_count(streams)
+            .uni_count(8)
+            .try_build()
+            .map_err(ConfigError::Params)?;
+        use dope_quic::conn::life::options::Config;
+        let mut options = Config::default();
+        options.path.params = params;
+        if let Some(limit) = send {
+            options.streams.max_send_bytes = limit.get();
+        }
+        Options::try_from(options).map_err(ConfigError::Options)
+    }
+
+    pub(crate) fn plain<'g>(
+        (address, port): (net::SocketAddr, net::UdpSocket),
+        tls: ServerConfig,
+        options: Options,
+        endpoint: Config,
+    ) -> Result<
+        (
+            Plan<'g, LISTENER, receive::Retained, routing::Plain>,
+            net::UdpSocket,
+        ),
+        sessions::Error<'g>,
+    > {
+        use sessions::Error;
+        let plan = Plan::new(address, tls, options, endpoint).map_err(Error::Endpoint)?;
+        Ok((plan, port))
+    }
+}
+
+impl Proof<'_> {
+    pub fn stream_count(&self, polls: usize, drops: usize) {
+        assert_eq!(self.stream.polls.get(), polls);
+        assert_eq!(self.stream.drops.get(), drops);
+        assert!(!self.stream.moved.get());
+    }
+
+    pub fn exchange(&self, slot: usize) -> Option<exchange::Id<ConnKey, Id>> {
+        self.replies.streams[slot].map(|(conn, stream)| exchange::Id::new(conn, stream))
+    }
+
+    pub fn is_pre_task(&self, slot: usize, head: bool, outcome: Outcome) -> bool {
+        let Some(id) = self.exchange(slot) else {
+            return false;
+        };
+        let events = &self.trace.events;
+        events.contains(&Event::HeadAdmitted(id)) == head
+            && !events.contains(&Event::TaskAdmitted(id))
+            && events.contains(&Event::Terminal {
+                exchange: id,
+                outcome,
+            })
+    }
+}
+
 impl<'a> Proof<'a> {
+    pub(crate) fn responses(&self) -> Result<(), sessions::Error<'_>> {
+        use sessions::Error;
+        for (slot, request) in self.requests.iter().enumerate() {
+            match request.expect.body {
+                Some(body) => {
+                    if !self.replies.status_ok[slot]
+                        || !self.replies.finished[slot]
+                        || self.replies.bodies[slot] != body
+                    {
+                        return Err(Error::Response {
+                            slot,
+                            actual: &self.replies.bodies[slot],
+                            expected: body,
+                        });
+                    }
+                }
+                None if request.expect.error.is_some() || request.expect.connection_closed => {
+                    if !self.replies.error_ok[slot] || !self.replies.finished[slot] {
+                        return Err(Error::Verification(Verification::ResponseError));
+                    }
+                }
+                None if self.cancel.request.is_none() => {
+                    return Err(Error::Verification(Verification::MissingOracle));
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn verify(
+        &self,
+        linked: usize,
+        ahead: Option<usize>,
+        observed: bool,
+    ) -> Result<(), sessions::Error<'_>> {
+        use sessions::Error;
+        let errors = self.network.failures.values.take();
+        if !errors.is_empty() {
+            return Err(Error::Fixture(errors));
+        }
+        if self.network.rejected != 0 {
+            return Err(Error::Verification(Verification::Count {
+                property: Metric::RejectedPeers,
+                actual: self.network.rejected,
+                expected: 0,
+            }));
+        }
+        self.responses()?;
+        if let Some(slot) = ahead {
+            let order = &self.replies.completion_order;
+            if !order
+                .iter()
+                .position(|item| *item == slot)
+                .is_some_and(|position| position + 1 < order.len())
+            {
+                return Err(Error::Verification(Verification::Fairness));
+            }
+        }
+        if !observed {
+            return if self.trace.events.is_empty() && self.trace.audits.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::Proof(Failure::Scenario(
+                    "quiet lifecycle events".to_owned(),
+                )))
+            };
+        }
+        self.trace
+            .verify(
+                &self.network.endpoint,
+                linked,
+                self.requests
+                    .iter()
+                    .zip(&self.replies.streams)
+                    .map(|(request, stream)| (*stream, request.expect.input_finished)),
+            )
+            .map_err(Error::Verification)?;
+        Ok(())
+    }
+
+    pub(crate) fn storage(&self) -> StoragePlan {
+        StoragePlan {
+            cancel_dropped: Rc::clone(&self.cancel.dropped),
+            errors: Rc::clone(&self.network.failures),
+            stream: Rc::clone(&self.stream),
+        }
+    }
+
     pub(crate) fn new(
         requests: Vec<Spec<'a>>,
         deadline: Instant,
@@ -328,7 +547,7 @@ impl<'a> Proof<'a> {
         self.network.failures.fail(error);
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.cancel.issued && self.cancel.retired
     }
 
@@ -382,7 +601,6 @@ pub enum Metric {
     TaskEdges,
     Linked,
     InputFinished,
-    Oracles,
     RejectedPeers,
     RequestSlots,
     OutgoingBytes,

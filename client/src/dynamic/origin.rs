@@ -78,12 +78,12 @@ impl<'d, ID: Identity> PoolTag<'d, ID> for Index<ID> {
         wake: &wake::Waker<'d>,
     ) -> Result<(), queue::Error> {
         // SAFETY: registration admitted this index against this exact queue.
-        queue::Queue::try_keep(
-            unsafe { depot::raw::Proof::<_, capacity::Physical>::new((queue, self.get())) },
-            entry,
-            wake,
-        )
-        .map_err(Into::into)
+        entry
+            .try_keep(
+                unsafe { depot::raw::Proof::<_, capacity::Physical>::new((queue, self.get())) },
+                wake,
+            )
+            .map_err(Into::into)
     }
 }
 

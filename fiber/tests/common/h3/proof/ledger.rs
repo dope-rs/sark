@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use dope_quic::wire::stream::Id;
 use o3::buffer::{hold, segments};
-use sark_core::life::{Event, Outcome, audit};
+use sark_core::{
+    deadline::Phase,
+    life::{Event, Outcome, audit},
+};
 use sark_http::owner::Change;
 
 use crate::common::h3::proof::{ConnKey, Endpoint, Metric, charge};
@@ -232,6 +235,7 @@ pub enum Verification {
     NoExchanges,
     ExtraExchanges,
     NoRequests,
+    NoBinding,
     RetainedScenario,
     ResponseError,
     MissingOracle,
@@ -251,6 +255,65 @@ pub struct Trace {
 }
 
 impl Trace {
+    pub fn deadlines(&self) -> impl Iterator<Item = (Id, Phase)> + '_ {
+        self.events.iter().filter_map(|event| match event {
+            Event::ExchangeDeadlineExpired { exchange, phase } => Some((exchange.stream(), *phase)),
+            _ => None,
+        })
+    }
+
+    pub fn polls(&self, stream: Id) -> impl Iterator<Item = bool> + '_ {
+        self.events.iter().filter_map(move |event| match event {
+            Event::TaskPollReady(exchange) if exchange.stream() == stream => Some(true),
+            Event::TaskPollPending(exchange) if exchange.stream() == stream => Some(false),
+            _ => None,
+        })
+    }
+
+    pub fn scalar_fin(&self, stream: Id) {
+        let finished = self
+            .events
+            .iter()
+            .position(|event| matches!(event, Event::InputFinished(id) if id.stream() == stream));
+        let commit = self.events.iter().position(|event| {
+            matches!(event,
+                Event::ResponseCommitted { exchange, .. } if exchange.stream() == stream
+            )
+        });
+        assert!(
+            finished
+                .zip(commit)
+                .is_some_and(|(fin, commit)| fin < commit)
+        );
+        assert!(!self.events.iter().any(|event| matches!(event,
+            Event::PreAdmissionReserved { exchange, .. } if exchange.stream() == stream
+        )));
+    }
+
+    pub fn owners(&self, required: audit::Capability) -> Result<(), Verification> {
+        if self
+            .audits
+            .iter()
+            .any(|(_, snapshot)| !snapshot.is_zero(required))
+        {
+            return Err(Verification::ConnectionOwners);
+        }
+        Ok(())
+    }
+    pub fn retired(&self) -> impl Iterator<Item = Id> + '_ {
+        self.events.iter().filter_map(|event| match event {
+            Event::ExchangeRetired(id) => Some(id.stream()),
+            _ => None,
+        })
+    }
+
+    pub fn commits(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|event| matches!(event, Event::ResponseCommitted { .. }))
+            .count()
+    }
+
     pub(crate) fn verify(
         &self,
         endpoint: &Endpoint,
@@ -300,11 +363,7 @@ impl Trace {
             .union(Capability::REQUEST_OWNERS)
             .union(Capability::CONNECTION_READY_ENTRIES)
             .union(Capability::H3_RESPONSE_OWNER_BYTES);
-        for (_, snapshot) in audits {
-            if !snapshot.is_zero(required) {
-                return Err(Verification::ConnectionOwners);
-            }
-        }
+        self.owners(required)?;
         for (property, actual) in [
             (Metric::EndpointOwners, endpoint.owners),
             (Metric::EndpointBytes, endpoint.bytes),

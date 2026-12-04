@@ -86,7 +86,7 @@ fn push_id_retirement() {
         .expect("response headers");
     let prefix = VarInt::MAX_VALUE.try_stream(&[]).expect("push prefix");
     let promise = VarInt::MAX_VALUE
-        .try_promise(&Authority.try_request().expect("promised request"))
+        .try_promise(&Authority.try_block().expect("promised request"))
         .expect("promise");
     for (boundary, reset) in [
         (Boundary::More, false),
@@ -157,7 +157,7 @@ fn push_history_capacity() {
     config.streams.capacity = 1;
     let mut conn = plan::Config::new(config)
         .expect("config")
-        .build::<rules::RetainRaw, Authority>(Role::Client)
+        .build::<rules::RetainRaw, Authority, block::Response>()
         .expect("connection");
     conn.allow_push(Role::Client, 1).expect("push grant");
     Send::new(&mut conn)
@@ -170,7 +170,7 @@ fn push_history_capacity() {
         .owned(
             Id::ZERO,
             VarInt::ZERO
-                .try_promise(&Authority.try_request().expect("promised request"))
+                .try_promise(&Authority.try_block().expect("promised request"))
                 .expect("promise"),
             Boundary::End,
         )
@@ -218,7 +218,7 @@ fn push_history_capacity() {
 #[test]
 fn repeated_push_promises() {
     let promise = VarInt::ZERO
-        .try_promise(&Authority.try_request().expect("promised request"))
+        .try_promise(&Authority.try_block().expect("promised request"))
         .expect("promise");
     let mut conn =
         Connection::<_, _, block::Response>::with_push::<Authority>().expect("connection");

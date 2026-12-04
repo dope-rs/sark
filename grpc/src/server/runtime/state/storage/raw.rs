@@ -1,7 +1,7 @@
 use crate::server::{
     config::Limits,
     input,
-    runtime::state::{self, Error, lanes, store::Store},
+    runtime::state::{self, Error, lanes},
 };
 use o3::{buffer::segments, depot::capacity::Count};
 use sark_core::manifold::schedule;
@@ -20,16 +20,16 @@ struct Ready<T> {
     value: T,
 }
 
-impl<'d, R, P: Iterator, T> Lazy<Store<'d, R, P, T>> {
+impl<'d, R, P: Iterator, T> Lazy<state::raw::Store<'d, R, P, T>> {
     /// # Safety
     /// This is the original Cold connection. Supply its saved capacity and bank limits.
     pub(in crate::server) unsafe fn insert(
         &mut self,
         limits: &Limits,
         cap: Capacity,
-    ) -> Result<&mut Store<'d, R, P, T>, Error> {
+    ) -> Result<&mut state::raw::Store<'d, R, P, T>, Error> {
         let input = limits.input();
-        *self = Self::Ready(Store {
+        *self = Self::Ready(state::raw::Store {
             rows: schedule::Runtime::try_bounded(cap.streams(), cap.streams())
                 .map_err(Error::Storage)?,
             io: state::raw::Io {
@@ -48,7 +48,7 @@ impl<'d, R, P: Iterator, T> Lazy<Store<'d, R, P, T>> {
                 call_deadlines: None,
             },
         });
-        let ptr = ptr::from_mut(self).cast::<Ready<Store<'d, R, P, T>>>();
+        let ptr = ptr::from_mut(self).cast::<Ready<state::raw::Store<'d, R, P, T>>>();
         Ok(unsafe { &mut (*ptr).value })
     }
 }

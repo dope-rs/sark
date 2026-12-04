@@ -56,11 +56,13 @@ fn construction_owns_alloc() {
                         .expect("resources");
                     let events = Cell::new(Vec::new());
                     let mut causes = Vec::new();
+                    let mut reports =
+                        Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                     context.run(
                         layout,
                         (),
                         (),
-                        &mut (),
+                        &mut reports,
                         |(), _, session| {
                             Token::scope(|brand| {
                                 {
@@ -109,7 +111,7 @@ fn construction_owns_alloc() {
                                                 };
                                                 Tracker::count(|| {
                                                     Application::<KeyTag<0>>::connection(
-                                                        handler, &seed,
+                                                        handler, &seed, None,
                                                     )
                                                     .map(drop)
                                                     .expect("connection")
@@ -127,6 +129,7 @@ fn construction_owns_alloc() {
                         },
                         |native| native.expect("native lifecycle"),
                     );
+                    assert!(reports.events().expect("reclaimed resources").is_empty());
                     assert_eq!(causes, [expected]);
                     Ok::<_, Infallible>(())
                 },
@@ -241,8 +244,8 @@ fn stream_failure_isolated() {
                 while !done.iter().all(|done| *done) {
                     let read = socket.read(&mut input).expect("responses");
                     assert_ne!(read, 0, "connection remains open");
-                    client.ingress().ingest(&input[..read]).expect("ingress");
-                    while let Some(event) = client.ingress().poll_event() {
+                    let _ = client.ingress().ingest(&input[..read]).expect("ingress");
+                    while let Some(event) = Peer::try_event(&mut client).expect("decode input") {
                         match event {
                             Event::Head {
                                 stream_id: id,

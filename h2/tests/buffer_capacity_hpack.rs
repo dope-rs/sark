@@ -1,5 +1,5 @@
 use crate::common::capacity::POST;
-use std::{cell::Cell, iter, ops::ControlFlow};
+use std::{cell::Cell, ops::ControlFlow};
 
 use sark_h2::conn::event::Event;
 
@@ -49,22 +49,22 @@ fn rejection_keeps_hpack() {
         ..Config::default()
     })
     .expect("construct the constrained HPACK server");
-    client
+    let _ = client
         .ingress()
         .ingest(server.output().0)
         .expect("ingest the server SETTINGS frame");
-    while client.ingress().poll_event().is_some() {}
+    Session::new(&mut client).try_drain().expect("drain input");
     server.transfer().drain(usize::MAX);
-    server
+    let _ = server
         .ingress()
         .ingest(client.output().0)
         .expect("ingest the request HEADERS frame");
-    while server.ingress().poll_event().is_some() {}
-    client
+    Session::new(&mut server).try_drain().expect("drain input");
+    let _ = client
         .ingress()
         .ingest(server.output().0)
         .expect("ingest the server SETTINGS acknowledgement");
-    while client.ingress().poll_event().is_some() {}
+    Session::new(&mut client).try_drain().expect("drain input");
     server.transfer().drain(usize::MAX);
 
     server.control().ping([1; 8]).expect("queue ping one");
@@ -96,17 +96,18 @@ fn rejection_keeps_hpack() {
     let frame = Header::parse(wire).expect("parse the accepted response HEADERS frame");
     assert!((frame.kind) == (Type::Headers));
     assert_ne!(wire[frame::HEADER_LEN] & 0xe0, 0x20);
-    client
+    let _ = client
         .ingress()
         .ingest(wire)
         .expect("decode the accepted response HEADERS frame");
-    let decoded = iter::from_fn(|| client.ingress().poll_event()).find_map(|event| match event {
-        Event::Head { head, .. } => Some(head.into_parts().0),
-        _ => None,
-    });
+    let Some(Event::Head { head, .. }) = Session::new(&mut client)
+        .try_event()
+        .expect("decode response")
+    else {
+        panic!("response head");
+    };
     assert!(
-        decoded
-            .expect("observe the decoded response headers")
+        head.fields()
             .iter()
             .any(|header| { header.name == b"x-backpressure" && header.value == b"retained" })
     );
@@ -127,11 +128,11 @@ fn prepared_header_owner() {
             .headers()
             .request(POST, Boundary::More)
             .expect("second request");
-        server
+        let _ = server
             .ingress()
             .ingest(client.output().0)
             .expect("second request headers");
-        while server.ingress().poll_event().is_some() {}
+        Session::new(&mut server).try_drain().expect("drain input");
         let streams = server.status().streams();
         let key = streams.get(id).map(|(key, _)| key).expect("first stream");
         let next = streams
@@ -198,7 +199,7 @@ fn prepared_header_owner() {
         }
         server.transfer().drain(usize::MAX);
         let expected = if discard {
-            server.ingress().resume().expect("settings after discard");
+            let _ = server.ingress().resume().expect("settings after discard");
             let (writer, result) = Writer::headers(
                 &mut server,
                 next,
@@ -218,41 +219,106 @@ fn prepared_header_owner() {
                 server.streams().headers().try_commit(key),
                 Ok(ControlFlow::Continue(()))
             ));
-            server.ingress().resume().expect("settings after commit");
+            let _ = server.ingress().resume().expect("settings after commit");
             id
         };
         assert_eq!(server.encoder().max_size(), 2048);
         assert_eq!((calls.get(), emits.get()), (1, usize::from(discard)));
         let (first, second) = server.output();
         for wire in [first, second] {
-            client
+            let _ = client
                 .ingress()
                 .ingest(wire)
                 .expect("decode accepted headers");
         }
-        let mut decoded: Vec<_> = iter::from_fn(|| client.ingress().poll_event())
-            .filter_map(|event| match event {
-                Event::Head {
-                    stream_id: stream,
-                    head,
-                    ..
-                } => Some((stream, head.into_parts().0)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(decoded.len(), 1);
-        let (stream, fields) = decoded.pop().expect("one accepted header block");
-        assert_eq!(stream.id(), expected);
-        assert_eq!(
-            fields
-                .iter()
-                .map(|field| (field.name, field.value))
-                .collect::<Vec<_>>(),
-            [
-                (b":status".as_slice(), b"200".as_slice()),
-                (b"x-backpressure".as_slice(), b"retained".as_slice())
-            ]
-        );
+        let mut count = 0;
+        while let Some(event) = Session::new(&mut client)
+            .try_event()
+            .expect("decode response")
+        {
+            if let Event::Head {
+                stream_id: sid,
+                head,
+                ..
+            } = &event
+            {
+                count += 1;
+                assert_eq!(sid.id(), expected);
+                assert_eq!(
+                    head.fields()
+                        .iter()
+                        .map(|field| (field.name, field.value))
+                        .collect::<Vec<_>>(),
+                    [
+                        (b":status".as_slice(), b"200".as_slice()),
+                        (b"x-backpressure".as_slice(), b"retained".as_slice())
+                    ]
+                );
+            }
+        }
+        assert_eq!(count, 1);
+    }
+}
+
+#[test]
+fn section_hint() {
+    use sark_core::manifold::client::io::Output;
+    use sark_h2::conn::config::capacity::Encoder;
+
+    for (value, retained) in [(b"~".as_slice(), false), (&[b'~'; 320][..], true)] {
+        let (mut client, mut server, id) = capacity::Upload::new(Config {
+            hpack_encoder: Encoder {
+                header_list: 512,
+                ..Default::default()
+            },
+            outbound_capacity: 4096,
+            ..Config::default()
+        })
+        .try_connect()
+        .expect("request stream");
+        Session::new(&mut client)
+            .try_prime()
+            .expect("peer settings");
+        let key = server.status().streams().get(id).expect("live stream").0;
+        let calls = Cell::new(0);
+        let fields = Counted {
+            calls: &calls,
+            source: [
+                field::literal!(entry(b":status", b"200")),
+                entry(b"x-value", value).expect("header value"),
+            ],
+        };
+        let (writer, result) = Writer::headers(&mut server, key, fields, Boundary::End, &mut false)
+            .expect("admitted stream");
+        assert!(matches!(result, Ok(ControlFlow::Continue(()))));
+        writer.finish().expect("finish stream");
+        let mut buf = [0; 512];
+        let wire = server
+            .transfer()
+            .take_write(&mut buf)
+            .expect("published response");
+        let bytes = match &wire {
+            Output::Buffered(len) => {
+                assert!(!retained);
+                &buf[..*len]
+            }
+            Output::Split {
+                prefix_len: prefix,
+                body,
+            } => {
+                assert!(retained);
+                assert_eq!(*prefix, 0);
+                body.contiguous().expect("retained HPACK span")
+            }
+        };
+        let _ = client.ingress().ingest(bytes).expect("decode HPACK");
+        let Some(Event::Head { head, .. }) =
+            Session::new(&mut client).try_event().expect("response")
+        else {
+            panic!("head")
+        };
+        assert_eq!(head.fields().get(b"x-value"), Some(value));
+        assert_eq!(calls.get(), 1);
     }
 }
 
@@ -319,25 +385,24 @@ fn oversize_keeps_encoder() {
         assert!(matches!(result, Ok(ControlFlow::Continue(()))));
         let (first, second) = server.output();
         for wire in [first, second] {
-            client
+            let _ = client
                 .ingress()
                 .ingest(wire)
                 .expect("decode the response after HPACK rollback");
         }
-        let decoded = iter::from_fn(|| client.ingress().poll_event())
-            .find_map(|event| match event {
-                Event::Head {
-                    stream_id: stream,
-                    head,
-                    ..
-                } => Some((stream, head.into_parts().0)),
-                _ => None,
-            })
-            .expect("one accepted response");
-        assert_eq!(decoded.0.id(), id);
+        let Some(Event::Head {
+            stream_id: sid,
+            head,
+            ..
+        }) = Session::new(&mut client)
+            .try_event()
+            .expect("decode response")
+        else {
+            panic!("accepted response");
+        };
+        assert_eq!(sid.id(), id);
         assert_eq!(
-            decoded
-                .1
+            head.fields()
                 .iter()
                 .map(|field| (field.name, field.value))
                 .collect::<Vec<_>>(),
@@ -374,7 +439,7 @@ fn reset_commits_hpack_once() {
         Entry::new(b":path", b"/"),
         Entry::new(b"x-base", b"good"),
     ];
-    server
+    let _ = server
         .ingress()
         .ingest(
             &capacity::Fields::new(Id::FIRST_CLIENT, &valid)
@@ -382,7 +447,7 @@ fn reset_commits_hpack_once() {
                 .expect("capacity fixture"),
         )
         .expect("ingest the initial valid header block");
-    while server.ingress().poll_event().is_some() {}
+    Session::new(&mut server).try_drain().expect("drain input");
 
     let invalid = [Entry::new(b"x-shift", b"discarded")];
     assert!(
@@ -404,7 +469,7 @@ fn reset_commits_hpack_once() {
         1
     );
     server.transfer().drain(usize::MAX);
-    server
+    let _ = server
         .ingress()
         .resume()
         .expect("resume after emitting the stream reset");
@@ -413,20 +478,25 @@ fn reset_commits_hpack_once() {
     let next = capacity::Fields::new(Id::new(5).expect("construct stream five"), &valid)
         .try_encode(&mut encoder)
         .expect("capacity fixture");
-    server
+    let _ = server
         .ingress()
         .ingest(&next)
         .expect("decode the next valid header block");
-    let headers = iter::from_fn(|| server.ingress().poll_event()).find_map(|event| match event {
-        Event::Head { head, .. } => Some(head.into_parts().0),
-        _ => None,
-    });
-    assert!(
-        headers
-            .expect("observe the decoded valid headers")
-            .iter()
-            .any(|header| header.name == b"x-base" && header.value == b"good")
-    );
+    let mut found = false;
+    while let Some(event) = Session::new(&mut server)
+        .try_event()
+        .expect("decode headers")
+    {
+        if let Event::Head { head, .. } = &event {
+            assert!(
+                head.fields()
+                    .iter()
+                    .any(|header| { header.name == b"x-base" && header.value == b"good" })
+            );
+            found = true;
+        }
+    }
+    assert!(found);
 }
 
 #[test]
@@ -448,7 +518,7 @@ fn refusal_advances_hpack() {
         Entry::new(b":path", b"/"),
         Entry::new(b"x-base", b"good"),
     ];
-    server
+    let _ = server
         .ingress()
         .ingest(
             &capacity::Fields::new(Id::FIRST_CLIENT, &base)
@@ -457,10 +527,10 @@ fn refusal_advances_hpack() {
         )
         .expect("ingest the admitted header block");
     assert!(matches!(
-        server.ingress().poll_event(),
-        Some(Event::Head { stream_id, .. }) if stream_id.id() == Id::FIRST_CLIENT
+        Session::new(&mut server).try_event().expect("decode input"),
+        Some(Event::Head { stream_id: sid, .. }) if sid.id() == Id::FIRST_CLIENT
     ));
-    assert!(server.ingress().poll_event().is_none());
+    assert!(server.next().is_none());
 
     let refused = [
         Entry::new(b":method", b"GET"),
@@ -477,7 +547,7 @@ fn refusal_advances_hpack() {
             .try_ping(*b"refused!")
             .expect("following control"),
     );
-    server
+    let _ = server
         .ingress()
         .ingest(&input)
         .expect("decode and refuse the excess stream");
@@ -492,12 +562,12 @@ fn refusal_advances_hpack() {
         1
     );
     assert!(matches!(
-        server.ingress().poll_event(),
+        Session::new(&mut server).try_event().expect("decode input"),
         Some(Event::Ping { ack: Ack::Required, opaque }) if opaque == *b"refused!"
     ));
-    assert!(server.ingress().poll_event().is_none());
+    assert!(server.next().is_none());
     server.transfer().drain(usize::MAX);
-    server
+    let _ = server
         .ingress()
         .ingest(
             &Frame::new(id.into_u32(), b"in flight")
@@ -505,7 +575,7 @@ fn refusal_advances_hpack() {
                 .expect("late refused DATA"),
         )
         .expect("discard late refused DATA");
-    assert!(server.ingress().poll_event().is_none());
+    assert!(server.next().is_none());
     assert_eq!(
         Wire::new(server.output().0).try_reset().expect("reset"),
         Some((id, ErrorCode::StreamClosed))
@@ -523,7 +593,7 @@ fn refusal_advances_hpack() {
         .expect("finish the admitted stream");
     server.transfer().drain(usize::MAX);
 
-    server
+    let _ = server
         .ingress()
         .ingest(
             &capacity::Fields::new(Id::new(5).expect("construct stream five"), &base)
@@ -531,16 +601,21 @@ fn refusal_advances_hpack() {
                 .expect("capacity fixture"),
         )
         .expect("decode the header block after refusal");
-    let headers = iter::from_fn(|| server.ingress().poll_event()).find_map(|event| match event {
-        Event::Head { head, .. } => Some(head.into_parts().0),
-        _ => None,
-    });
-    assert!(
-        headers
-            .expect("observe headers decoded after refusal")
-            .iter()
-            .any(|header| header.name == b"x-base" && header.value == b"good")
-    );
+    let mut found = false;
+    while let Some(event) = Session::new(&mut server)
+        .try_event()
+        .expect("decode headers")
+    {
+        if let Event::Head { head, .. } = &event {
+            assert!(
+                head.fields()
+                    .iter()
+                    .any(|header| { header.name == b"x-base" && header.value == b"good" })
+            );
+            found = true;
+        }
+    }
+    assert!(found);
 }
 
 #[test]
@@ -581,12 +656,12 @@ fn fragments_precede_reset() {
         .encode(&mut last)
         .expect("frame allocation");
 
-    server
+    let _ = server
         .ingress()
         .ingest(&first)
         .expect("ingest the first refused header fragment");
     assert_eq!(server.queued(), 0);
-    server
+    let _ = server
         .ingress()
         .ingest(&last)
         .expect("finish the refused header block");
@@ -596,5 +671,5 @@ fn fragments_precede_reset() {
             .expect("capacity fixture"),
         1
     );
-    assert!(server.ingress().poll_event().is_none());
+    assert!(server.next().is_none());
 }

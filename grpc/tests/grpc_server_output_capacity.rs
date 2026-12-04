@@ -130,8 +130,8 @@ fn released_waiters() {
                 let mut heads = [false; 2];
                 while !heads.into_iter().all(|seen| seen) {
                     peer.try_read().expect("response headers");
-                    while let Some(event) = peer.client.ingress().poll_event() {
-                        match event {
+                    while let Some(event) = peer.client.next() {
+                        match event.get() {
                             Event::Head { stream_id: stream, .. } => {
                                 let index = ids.iter().position(|id| id.id() == stream.id())
                                     .expect("response stream");
@@ -141,6 +141,7 @@ fn released_waiters() {
                             Event::StreamReset { .. } => panic!("unexpected reset"),
                             _ => {}
                         }
+                        event.discard();
                     }
                     peer.try_flush().expect("settings acknowledgement");
                 }
@@ -154,8 +155,8 @@ fn released_waiters() {
                 let mut done = [cancel, false];
                 while !done.into_iter().all(|seen| seen) {
                     peer.try_read().expect("resumed output");
-                    while let Some(event) = peer.client.ingress().poll_event() {
-                        match event {
+                    while let Some(event) = peer.client.next() {
+                        match event.get() {
                             Event::Data { stream_id: stream, data, .. } => {
                                 let index = ids.iter().position(|id| id.id() == stream.id())
                                     .expect("response stream");
@@ -176,6 +177,7 @@ fn released_waiters() {
                             Event::StreamReset { .. } => panic!("unexpected reset"),
                             _ => {}
                         }
+                        event.discard();
                     }
                     peer.try_flush().expect("response credit");
                 }

@@ -16,7 +16,7 @@ use crate::manifold::Credit;
 
 pub(super) struct Entry {
     stream_id: Id,
-    credit: credit::Detached<credit::Local>,
+    credit: credit::Detached<false>,
 }
 
 /// Fixed, connection-lifetime bridge between QUIC's linear receive-credit
@@ -32,11 +32,11 @@ impl Ledger {
         })
     }
 
-    pub(super) fn try_hold<'scope, 'd, const ID: u8, B: stream::Recv>(
+    pub(super) fn try_hold<'scope, 'd, const ID: u8, B: stream::Recv, const TRACKED: usize>(
         &mut self,
         id: Id,
         credit: credit::Credit<'scope>,
-        recv: &mut scope::Access<'scope, 'd, ID, B>,
+        recv: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
     ) -> Result<(), Credit> {
         let hash = id.number();
         match self.entries.try_entry(hash, |entry| entry.stream_id == id) {
@@ -75,7 +75,7 @@ impl Ledger {
         &mut self,
         id: Id,
         bytes: NonZero<usize>,
-    ) -> Result<credit::Detached<credit::Local>, Credit> {
+    ) -> Result<credit::Detached<false>, Credit> {
         let hash = id.number();
         let mut entry = self
             .entries
@@ -100,7 +100,7 @@ impl Ledger {
         Ok(credit)
     }
 
-    pub(super) fn remove(&mut self, id: Id) -> Option<credit::Detached<credit::Local>> {
+    pub(super) fn remove(&mut self, id: Id) -> Option<credit::Detached<false>> {
         self.entries
             .remove(id.number(), |entry| entry.stream_id == id)
             .map(|entry| entry.credit)

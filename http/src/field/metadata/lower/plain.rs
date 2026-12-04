@@ -19,7 +19,7 @@ pub enum Error {
     Write(consume::Error),
 }
 
-impl<C: block::Initial> fixed::Raw<C> {
+impl<C: block::Initial, S: rules::RawSelection> fixed::Raw<C, S> {
     pub(in crate::field::metadata) fn push_field<A: rules::Push>(
         &mut self,
         lease: &mut pool::Span,

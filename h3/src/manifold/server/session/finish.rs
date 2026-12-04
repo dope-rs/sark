@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 
-use conn::scope;
+use conn::{scope, stream::resident::Bound};
 use dope::core::driver::schedule::clock;
 use dope_quic::{
     conn,
@@ -79,24 +79,26 @@ where
     let resident = h3.bind(quic, id.local()).map_err(Retire::Target)?;
     if discard {
         let eof = quic
-            .try_recv_eof(resident)
+            .registry().try_recv_eof(resident)
             .map_err(|error| Retire::Target(error.into()))?;
         h3.ingress()
             .reject(quic, id.stream_id())
             .map_err(Retire::Target)?;
         if !eof {
             let code = errors::Code::from_u16(frame::ErrorCode::RequestCancelled.wire_code());
-            quic.try_stop(resident, code)
+            quic.sender().try_stop(resident, code)
                 .map_err(|error| Retire::Target(error.into()))?;
         }
     }
     let rejected = schedule::Status::new(h3.h3()).rejected(id.stream_id());
-    let result = if rejected {
-        quic.try_unbind(resident, id.slot())
+    let bound =
+        Bound::try_new(quic, resident, id.slot()).map_err(|error| Retire::Target(error.into()))?;
+    if rejected {
+        bound.unbind();
     } else {
-        quic.try_retire(resident, id.slot())
-    };
-    result.map_err(|error| Retire::Target(error.into()))
+        bound.retire();
+    }
+    Ok(())
 }
 
 pub(in crate::manifold) fn duplex<'d, P, E, const ID: u8, O, R>(
@@ -127,7 +129,7 @@ where
             Err(error) => break 'close Err(error),
         };
         if result.is_ok() {
-            match quic.try_recv_eof(resident) {
+            match quic.registry().try_recv_eof(resident) {
                 Ok(true) => break 'close Ok(()),
                 Ok(false) => {}
                 Err(error) => break 'close Err(error.into()),
@@ -138,7 +140,7 @@ where
             Err(code) => code,
         };
         let app = errors::Code::from_u16(code.wire_code());
-        if let Err(error) = quic.try_stop(resident, app) {
+        if let Err(error) = quic.sender().try_stop(resident, app) {
             break 'close Err(error.into());
         }
         if result.is_err() {
@@ -159,7 +161,7 @@ where
     if let Err(error) = retired {
         manifold::close_connection_scoped(quic, error.code());
     }
-    if result.is_ok() && !quic.view().is_closing() {
+    if result.is_ok() && !quic.view().output().lifecycle.state.is_closing() {
         ControlFlow::Continue(())
     } else {
         ControlFlow::Break(())

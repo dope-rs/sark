@@ -1,4 +1,5 @@
 use crate::common::capacity::POST;
+use common::protocol::Session;
 use std::ops::ControlFlow;
 
 use sark_h2::{
@@ -113,14 +114,15 @@ fn data_ignores_headroom() {
         .streams()
         .try_send(id, b"small", Boundary::More)
         .expect("queue data that needs no window update"), ControlFlow::Continue(n) if n == 5));
-    server
+    let _ = server
         .ingress()
         .ingest(client.output().0)
         .expect("ingest data without consuming egress headroom");
     assert_eq!(server.queued(), out_len);
-    assert!(
-        matches!(server.ingress().poll_event(), Some(Event::Data { data, .. }) if data.chunks().flatten().eq(b"small".iter()))
-    );
+    assert!(matches!(
+        Session::new(&mut server).try_event().expect("decode input"),
+        Some(Event::Data { ref data, .. }) if data.chunks().flatten().eq(b"small".iter())
+    ));
 }
 
 #[test]
@@ -147,7 +149,7 @@ fn end_reserves_conn_update() {
         .streams()
         .try_send(id, &[7; 10], Boundary::End)
         .expect("queue the final data frame"), ControlFlow::Continue(n) if n == 10));
-    server
+    let _ = server
         .ingress()
         .ingest(client.output().0)
         .expect("ingest final data with one window update");
@@ -212,10 +214,10 @@ fn window_batch_is_atomic() {
     let active = server.status().streams().get(id);
     assert!((active.map(|(_, value)| value.recv_window())) == (Some(flow)));
     assert!((active.map(|(_, value)| value.state())) == (state));
-    assert!(server.ingress().poll_event().is_none());
+    assert!(server.next().is_none());
 
     server.transfer().drain(usize::MAX);
-    server
+    let _ = server
         .ingress()
         .resume()
         .expect("commit both window updates after releasing output");
@@ -234,7 +236,8 @@ fn window_batch_is_atomic() {
             .map(|(_, value)| value.recv_window()))
             == (Some(flow))
     );
-    assert!(
-        matches!(server.ingress().poll_event(), Some(Event::Data { data, .. }) if data.chunks().flatten().eq([9; 10].iter()))
-    );
+    assert!(matches!(
+        Session::new(&mut server).try_event().expect("decode input"),
+        Some(Event::Data { ref data, .. }) if data.chunks().flatten().eq([9; 10].iter())
+    ));
 }

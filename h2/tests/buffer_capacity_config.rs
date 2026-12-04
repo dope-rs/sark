@@ -59,13 +59,6 @@ fn payload_bounds() {
 fn config_checks_bounds() {
     assert!(matches!(
         config::Validated::<ServerRole>::new(Config {
-            event_capacity: 0,
-            ..Config::default()
-        }),
-        Err(config::Error::ZeroCapacity(config::Field::Event))
-    ));
-    assert!(matches!(
-        config::Validated::<ServerRole>::new(Config {
             recv_window_target: 0x8000_0000,
             ..Config::default()
         }),

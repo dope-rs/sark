@@ -9,4 +9,5 @@ pub enum Axis {
     Fields,
     Name,
     Size,
+    ForbiddenContent,
 }

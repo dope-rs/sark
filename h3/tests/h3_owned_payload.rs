@@ -1,9 +1,9 @@
 use dope_quic::stream::send::Buffer;
-use sark_http::field::literal;
 use sark_http::field::metadata::block;
+use sark_http::field::{self, literal};
 
 use crate::common::{
-    conn::{next_event, payload::Write as _, request},
+    conn::{build::Fields as _, next_event, payload::Write as _},
     field::entry,
     stream::Stream as _,
 };
@@ -23,6 +23,13 @@ use sark_h3::{
     },
     frame::{Header, Payload, TYPE_DATA, TYPE_HEADERS, TYPE_PUSH_PROMISE},
 };
+
+const UPLOAD: [field::Entry<'static>; 4] = [
+    literal!(entry(b":method", b"POST")),
+    literal!(entry(b":scheme", b"https")),
+    literal!(entry(b":authority", b"example.test")),
+    literal!(entry(b":path", b"/upload")),
+];
 
 #[test]
 fn owned_data_segments() {
@@ -176,7 +183,9 @@ fn owned_event_keeps_alloc() {
     let mut sender = Connection::<_, _, block::Response>::new()
         .expect("fixed owned-payload scenario must succeed");
     let mut receiver = Connection::<_, _, block::Plan>::new().expect("request server");
-    request(&mut sender, &mut receiver);
+    UPLOAD
+        .try_deliver(&mut sender, &mut receiver)
+        .expect("request HEADERS bytes");
 
     Send::new(&mut sender)
         .data(stream, b"transport-owned", Boundary::More)
@@ -186,7 +195,8 @@ fn owned_event_keeps_alloc() {
         .poll_write()
         .expect("fixed owned-payload scenario must succeed")
         .expect("fixed owned-payload scenario must succeed")
-        .into_bytes();
+        .try_bytes()
+        .expect("H3 wire bytes");
     let head_len = Header::parse(&wire)
         .expect("fixed owned-payload scenario must succeed")
         .header_len;
@@ -218,7 +228,9 @@ fn fragment_keeps_alloc() {
     {
         let mut sender = Connection::<_, _, block::Response>::new().expect("request client");
         receiver = Connection::<_, _, block::Plan>::new().expect("request server");
-        request(&mut sender, &mut receiver);
+        UPLOAD
+            .try_deliver(&mut sender, &mut receiver)
+            .expect("request HEADERS bytes");
     }
     let mut wire = Vec::with_capacity(128);
     Payload::encode(TYPE_DATA, b"fragmented-body", &mut wire)
@@ -270,7 +282,9 @@ fn adjacent_events_share() {
     {
         let mut sender = Connection::<_, _, block::Response>::new().expect("request client");
         receiver = Connection::<_, _, block::Plan>::new().expect("request server");
-        request(&mut sender, &mut receiver);
+        UPLOAD
+            .try_deliver(&mut sender, &mut receiver)
+            .expect("request HEADERS bytes");
     }
     let first = vec![b'a'; 300];
     let second = vec![b'b'; 300];

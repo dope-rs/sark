@@ -1,6 +1,6 @@
 use crate::{macros::tokens::local, request::fields, runtime::paths::Paths, types};
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{ToTokens, quote};
 
 fn defaults(
     paths: &Paths,
@@ -133,6 +133,7 @@ pub(super) struct Binding {
     pub(super) view: TokenStream,
     pub(super) kinds: Vec<types::ValueKind>,
     pub(super) projection: TokenStream,
+    pub(super) scalar: TokenStream,
     pub(super) wire: bool,
     pub(super) capture: TokenStream,
 }
@@ -168,6 +169,7 @@ pub(super) fn build<'a>(
             } else {
                 quote!(Values<()>)
             },
+            scalar: (!needs_head).into_token_stream(),
             capture: quote!(()),
             wire: needs_head,
         });
@@ -205,14 +207,26 @@ pub(super) fn build<'a>(
             .zip(&locals)
             .map(|(name, value)| quote::quote!(#name: #value)),
     );
+    let bytes = kinds.iter().any(|kind| matches!(kind, types::ValueKind::Bytes));
+    let (early, scalar) = if !needs_head && !bytes && fields.headers.is_empty() {
+        let values = tys.iter().map(|ty| types::View::new(ty).value());
+        (quote! {
+            impl #raw {
+                const SCALAR_QUERY: ::core::primitive::bool = true
+                    #(&& <#values as #ns_core::request::field::Path>::EARLY_QUERY)*;
+            }
+        }, quote!(#raw::SCALAR_QUERY))
+    } else {
+        (TokenStream::new(), quote!(false))
+    };
     let declaration = quote! {
         #vis type #inner<'d> = (#(#modes,)*);
         #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::default::Default)]
         #vis struct #raw { #( #names: #raw_ty, )* #state }
+        #early
     };
     let pattern = quote!(#raw { #(#names: #locals,)* .. });
     let task = local("request");
-    let bytes = kinds.iter().any(|kind| matches!(kind, types::ValueKind::Bytes));
     let (code, view, capture, projection) = if bytes {
         let frame = quote!(<#schema<'static> as #ns_core::route::Schema>::Frame);
         let read = quote!(let #pattern = *#req.headers(););
@@ -256,6 +270,7 @@ pub(super) fn build<'a>(
         view,
         kinds,
         projection,
+        scalar,
         capture,
         wire: needs_head || bytes,
     })

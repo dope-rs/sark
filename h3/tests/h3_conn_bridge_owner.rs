@@ -3,7 +3,7 @@ use sark_http::field::literal;
 use sark_http::field::metadata::block;
 
 use crate::common::{
-    conn::bridge::{Pair, certificate, try_receive, try_send},
+    conn::bridge::{Pair, Releases},
     field::entry,
 };
 
@@ -12,19 +12,16 @@ pub mod common;
 use std::time::{Duration, Instant};
 
 use dope_quic::{
-    conn::stream::{self, access::bindings},
+    conn::stream::{self, resident},
     wire::stream::Id,
 };
 use dope_test::alloc::Tracker;
-use sark_core::manifold::stream::Boundary;
+use o3::buffer::pool::Pool;
+use sark_core::{life::mode::Observed, manifold::stream::Boundary};
 use sark_h3::{
     conn::{event::Event, io::Step, options},
     manifold,
-    manifold::Session,
-};
-use sark_http::{
-    owner::{Change, cause},
-    payload::response::Body as _,
+    manifold::{Session, owners::Projection},
 };
 
 #[global_allocator]
@@ -36,33 +33,33 @@ fn settings_round_trip() {
         mut server,
         mut client,
         mut space,
-    } = Pair::try_new(certificate).expect("QUIC bridge fixture");
+    } = Pair::try_new().expect("QUIC bridge fixture");
     let mut h3 = Session::<_, block::Plan>::new()
         .expect("fixed bridge scenario must create a server session");
     let mut peer = Session::<_, block::Response>::new()
         .expect("fixed bridge scenario must create a client session");
 
-    h3.egress()
-        .start(&mut server)
+    server
+        .access(|mut scope| h3.egress().start_scope(&mut scope))
         .expect("server control stream must be admissible");
-    peer.egress()
-        .start(&mut client)
+    client
+        .access(|mut scope| peer.egress().start_scope(&mut scope))
         .expect("client control stream must be admissible");
 
     let t1 = Instant::now();
-    try_send(&mut space, &mut client, &mut server, t1, certificate).expect("QUIC bridge transfer");
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
-    try_send(&mut space, &mut server, &mut client, t1, certificate).expect("QUIC bridge transfer");
-    try_receive(&mut peer, &mut client).expect("HTTP/3 bridge ingress");
+    Pair::try_send(&mut space, &mut client, &mut server, t1).expect("QUIC bridge transfer");
+    Pair::try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
+    Pair::try_send(&mut space, &mut server, &mut client, t1).expect("QUIC bridge transfer");
+    Pair::try_receive(&mut peer, &mut client).expect("HTTP/3 bridge ingress");
 
-    server.with_scope(|mut scope| {
+    server.access(|mut scope| {
         let settings = h3
             .ingress()
             .consume(&mut scope, |event| matches!(event, Event::Settings(_)))
             .expect("server SETTINGS");
         assert!(matches!(settings, Step::Item(true)));
     });
-    client.with_scope(|mut scope| {
+    client.access(|mut scope| {
         let settings = peer
             .ingress()
             .consume(&mut scope, |event| matches!(event, Event::Settings(_)))
@@ -70,12 +67,11 @@ fn settings_round_trip() {
         assert!(matches!(settings, Step::Item(true)));
     });
 
-    let target = peer
-        .egress()
-        .open(&mut client)
+    let target = client
+        .access(|mut scope| peer.egress().open_scope(&mut scope))
         .expect("request stream must be admissible");
     let stream = target.stream_id();
-    let client_key = target.local().key();
+    let peer_key = target.local().key();
     let mut target = peer
         .send()
         .bind(target)
@@ -95,22 +91,21 @@ fn settings_round_trip() {
         .data(b"hello", Boundary::End)
         .expect("request body must be encodable");
     assert!(peer.h3().retained(stream).expect("original header charge") == charge);
-    peer.egress()
-        .settle(&mut client)
+    client
+        .access(|mut scope| peer.egress().settle_scope(&mut scope))
         .expect("request output must settle");
 
     let t2 = Instant::now();
-    try_send(&mut space, &mut client, &mut server, t2, certificate).expect("QUIC bridge transfer");
-    let key = server.with_scope(|mut scope| {
+    Pair::try_send(&mut space, &mut client, &mut server, t2).expect("QUIC bridge transfer");
+    let key = server.access(|scope| {
         scope
-            .streams()
-            .resident()
-            .key(stream)
+            .registry()
+            .resident_key(stream)
             .expect("resident request stream")
     });
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
+    Pair::try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
 
-    server.with_scope(|mut scope| {
+    server.access(|mut scope| {
         let headers = h3.ingress().consume(&mut scope, |event| {
             matches!(event, Event::Headers { message, .. } if message.stream_id() == Id::ZERO)
         }).expect("request headers");
@@ -131,40 +126,44 @@ fn settings_round_trip() {
                 .expect("server events"),
             Step::Idle
         ));
-        let mut streams = scope.streams();
-        let handle = streams
-            .resident()
+        let handle = scope
+            .registry()
             .handle_key(key)
             .expect("response resident");
         assert_eq!(handle.id(), stream);
         assert_eq!(
-            streams.binding().try_slot(handle).expect("app binding"),
+            handle.try_slot(&scope).expect("app binding"),
             None
         );
         assert!(matches!(
-            streams.binding().try_release(handle),
-            Ok(bindings::Release::Vacant)
+            handle.try_release(&mut scope),
+            Ok(resident::Release::Vacant)
         ));
     });
 
     let ack_at = t2 + Duration::from_millis(30);
-    try_send(&mut space, &mut server, &mut client, ack_at, certificate)
+    Pair::try_send(&mut space, &mut server, &mut client, ack_at)
         .expect("request ACK precedes response");
-    client.with_scope(|mut scope| {
-        let streams = scope.streams();
-        let view = streams.view();
-        let send = view.resolve_send(stream).expect("request send identity");
-        assert_eq!(view.buffered(send), 0);
-        assert!(streams.resident().handle_key(client_key).is_some());
+    client.access(|scope| {
+        assert_eq!(
+            scope
+                .view()
+                .try_buffered(stream)
+                .expect("request send identity"),
+            0
+        );
+        assert!(scope.registry().handle_key(peer_key).is_some());
     });
 
     h3.send()
         .headers(stream, [literal!(entry(b":status", b"200"))], Boundary::End)
         .expect("response headers");
-    h3.egress().settle(&mut server).expect("response output");
-    try_send(&mut space, &mut server, &mut client, ack_at, certificate).expect("response transfer");
-    try_receive(&mut peer, &mut client).expect("response keeps request identity");
-    client.with_scope(|mut scope| {
+    server
+        .access(|mut scope| h3.egress().settle_scope(&mut scope))
+        .expect("response output");
+    Pair::try_send(&mut space, &mut server, &mut client, ack_at).expect("response transfer");
+    Pair::try_receive(&mut peer, &mut client).expect("response keeps request identity");
+    client.access(|mut scope| {
         let response = peer
             .ingress()
             .consume(&mut scope, |event| {
@@ -173,11 +172,10 @@ fn settings_round_trip() {
             })
             .expect("response completion");
         assert!(matches!(response, Step::Item(true)));
-        let mut streams = scope.streams();
-        if let Some(handle) = streams.resident().handle_key(client_key) {
+        if let Some(handle) = scope.registry().handle_key(peer_key) {
             assert!(matches!(
-                streams.binding().try_release(handle),
-                Ok(bindings::Release::Vacant)
+                handle.try_release(&mut scope),
+                Ok(resident::Release::Vacant)
             ));
         }
     });
@@ -190,7 +188,7 @@ fn qpack_limits() {
             mut server,
             mut client,
             mut space,
-        } = Pair::try_new(certificate).expect("QUIC bridge fixture");
+        } = Pair::try_new().expect("QUIC bridge fixture");
         let mut config = options::Config::default();
         config.qpack.encoder.table_bytes = 4096;
         config.qpack.decoder.table_bytes = 8192;
@@ -199,21 +197,15 @@ fn qpack_limits() {
         config.qpack.decoder.table_bytes = decoder;
         let mut h3 =
             Session::<_, block::Plan>::with_config(config).expect("asymmetric QPACK configuration");
-        h3.egress()
-            .start(&mut server)
+        server
+            .access(|mut scope| h3.egress().start_scope(&mut scope))
             .expect("server control stream");
-        peer.egress()
-            .start(&mut client)
+        client
+            .access(|mut scope| peer.egress().start_scope(&mut scope))
             .expect("peer control stream");
-        try_send(
-            &mut space,
-            &mut client,
-            &mut server,
-            Instant::now(),
-            certificate,
-        )
-        .expect("peer SETTINGS transfer");
-        try_receive(&mut h3, &mut server).expect("encoder negotiates its own allocation");
+        Pair::try_send(&mut space, &mut client, &mut server, Instant::now())
+            .expect("peer SETTINGS transfer");
+        Pair::try_receive(&mut h3, &mut server).expect("encoder negotiates its own allocation");
     }
 }
 
@@ -221,24 +213,23 @@ fn qpack_limits() {
 fn foreign_target_rejected() {
     let Pair {
         client: mut first, ..
-    } = Pair::try_new(certificate).expect("QUIC bridge fixture");
+    } = Pair::try_new().expect("QUIC bridge fixture");
     let Pair {
         client: mut second, ..
-    } = Pair::try_new(certificate).expect("QUIC bridge fixture");
+    } = Pair::try_new().expect("QUIC bridge fixture");
     let mut h3 = Session::<_, block::Response>::new()
         .expect("fixed bridge scenario must create a client session");
     let mut peer = Session::<_, block::Response>::new()
         .expect("fixed bridge scenario must create a peer session");
-    let target = h3
-        .egress()
-        .open(&mut first)
+    let target = first
+        .access(|mut scope| h3.egress().open_scope(&mut scope))
         .expect("owned request stream must be admissible");
 
-    peer.egress()
-        .start(&mut second)
+    second
+        .access(|mut scope| peer.egress().start_scope(&mut scope))
         .expect("peer control stream must be admissible");
     let expected = target.origin();
-    let found = second.with_scope(|mut scope| scope.streams().resident().origin());
+    let found = second.access(|scope| scope.registry().origin());
     let old_wire = peer.h3().wire_len();
     let old_size = peer.h3().resident_len();
     assert!(matches!(
@@ -256,25 +247,21 @@ fn foreign_target_rejected() {
 fn target_keeps_owner() {
     let Pair {
         client: mut first, ..
-    } = Pair::try_new(certificate).expect("QUIC bridge fixture");
+    } = Pair::try_new().expect("QUIC bridge fixture");
     let mut h3 = Session::<_, block::Response>::new()
         .expect("fixed bridge scenario must create a client session");
-    let target = h3
-        .egress()
-        .open(&mut first)
+    let target = first
+        .access(|mut scope| h3.egress().open_scope(&mut scope))
         .expect("owned request stream must be admissible");
     let origin = target.origin();
     let local = target.local();
 
     assert!(target.stream_id() == local.id());
-    first.with_scope(|mut scope| {
-        let streams = scope.streams();
-        let resident = streams.resident();
-        let owner = resident
-            .owner(origin)
+    first.access(|scope| {
+        let owner = resident::Owner::try_new(&scope, origin)
             .expect("origin must identify its opening connection");
-        resident
-            .bind(owner, local)
+        owner
+            .bind(&scope, local)
             .expect("original owner binds its resident stream");
     });
 }
@@ -283,15 +270,14 @@ fn target_keeps_owner() {
 fn foreign_flush_is_atomic() {
     let Pair {
         client: mut first, ..
-    } = Pair::try_new(certificate).expect("QUIC bridge fixture");
+    } = Pair::try_new().expect("QUIC bridge fixture");
     let Pair {
         client: mut second, ..
-    } = Pair::try_new(certificate).expect("QUIC bridge fixture");
+    } = Pair::try_new().expect("QUIC bridge fixture");
     let mut h3 = Session::<_, block::Response>::new()
         .expect("fixed bridge scenario must create a client session");
-    let target = h3
-        .egress()
-        .open(&mut first)
+    let target = first
+        .access(|mut scope| h3.egress().open_scope(&mut scope))
         .expect("owned request stream must be admissible");
     let stream = target.stream_id();
     let mut target = h3
@@ -312,7 +298,7 @@ fn foreign_flush_is_atomic() {
     assert!(retained > 0);
 
     assert!(matches!(
-        h3.egress().flush(&mut second),
+        second.access(|mut scope| h3.egress().flush_scope(&mut scope)),
         Err(manifold::Error::Foreign(_)),
     ));
     assert_eq!(h3.h3().wire_len(), retained);
@@ -323,8 +309,8 @@ fn foreign_flush_is_atomic() {
             == charge
     );
 
-    h3.egress()
-        .settle(&mut first)
+    first
+        .access(|mut scope| h3.egress().settle_scope(&mut scope))
         .expect("owner connection must settle retained output");
     assert_eq!(h3.h3().wire_len(), 0);
     assert!(
@@ -338,17 +324,23 @@ fn foreign_flush_is_atomic() {
 fn failed_flush_keeps_owner() {
     let Pair {
         client: mut quic, ..
-    } = Pair::try_new(certificate).expect("QUIC bridge fixture");
+    } = Pair::try_new().expect("QUIC bridge fixture");
     let mut h3 = Session::<_, block::Response>::new().expect("client session");
     let id = Id::new(3).expect("remote unidirectional stream");
+    let pool = Pool::try_new(1, 3).expect("payload pool");
+    let payload = pool
+        .try_copy(&[1, 2, 3])
+        .expect("payload fits")
+        .expect("payload slot");
     h3.send()
-        .owned(id, vec![1, 2, 3], Boundary::End)
+        .shared(id, payload.into_shared(), Boundary::End)
         .expect("staged body");
     let charge = h3.h3().retained(id).expect("staged charge");
+    assert_eq!(charge.owners, 1);
     let wire = h3.h3().wire_len();
     for _ in 0..2 {
         assert!(matches!(
-            h3.egress().flush(&mut quic),
+            quic.access(|mut scope| h3.egress().flush_scope(&mut scope)),
             Err(manifold::Error::Resident(stream::resident::Error::Stream(
                 stream::Error::InvalidDirection
             )))
@@ -356,23 +348,18 @@ fn failed_flush_keeps_owner() {
         assert_eq!(h3.h3().wire_len(), wire);
         assert_eq!(h3.h3().resident_len(), charge.resident_bytes);
         assert_eq!(h3.h3().retained(id).expect("restored charge"), charge);
+        assert_eq!(pool.available(), 0);
     }
-    let mut released = 0;
-    h3.close(|effect| {
-        assert_eq!(*effect.key(), id);
-        assert_eq!(effect.charge(), charge);
-        assert!(matches!(
-            effect.change(),
-            Change::StagingReleased(cause::Staging::Closed)
-        ));
-        released += 1;
-    });
-    assert_eq!(released, 1);
+    let origin = quic.access(|scope| scope.registry().origin());
+    let mut observer = Observed::new(Releases::default());
+    let _closed = Projection::new(&mut observer, origin).close(h3);
+    assert!(observer.into_inner().0.is_empty());
+    assert_eq!(pool.available(), 1);
 }
 
 #[test]
 fn decoder_control_is_exact() {
-    let Pair { mut server, .. } = Pair::try_new(certificate).expect("QUIC bridge fixture");
+    let Pair { mut server, .. } = Pair::try_new().expect("QUIC bridge fixture");
     let mut h3 = Session::<_, block::Plan>::with_config(options::Config {
         qpack: options::Qpack {
             decoder: options::Decode {
@@ -385,9 +372,8 @@ fn decoder_control_is_exact() {
     })
     .expect("fixed QPACK decoder configuration must be valid");
 
-    let control = h3
-        .egress()
-        .start(&mut server)
+    let control = server
+        .access(|mut scope| h3.egress().start_scope(&mut scope))
         .expect("server control stream must be admissible");
 
     assert_eq!(control.get(), 3);
@@ -395,11 +381,12 @@ fn decoder_control_is_exact() {
 
 #[test]
 fn control_has_no_alloc() {
-    let Pair { mut server, .. } = Pair::try_new(certificate).expect("QUIC bridge fixture");
+    let Pair { mut server, .. } = Pair::try_new().expect("QUIC bridge fixture");
     let mut h3 = Session::<_, block::Plan>::new()
         .expect("fixed bridge scenario must create a server session");
 
-    let (control, allocs) = Tracker::count(|| h3.egress().start(&mut server));
+    let (control, allocs) =
+        Tracker::count(|| server.access(|mut scope| h3.egress().start_scope(&mut scope)));
 
     assert_eq!(
         control

@@ -4,19 +4,14 @@ use quote::quote;
 use crate::{
     app::serve::{
         duplex, flat,
-        handle::{
-            self,
-            dispatch::Dispatch,
-            h1::{plan, route},
-            head::Names,
-            task::body::{Phase, Stage},
-        },
+        handle::{self, dispatch::Dispatch, head::Names},
     },
     macros::tokens::local,
     runtime::paths::Paths,
 };
 
 mod chunk;
+mod input;
 pub(super) mod task;
 
 pub(super) fn build(
@@ -34,6 +29,7 @@ pub(super) fn build(
     let h1 = &paths.h1;
     let fiber = &paths.fiber;
     let listener = quote!(#fiber::dope::manifold::network::listener);
+    let events = quote!(#listener::handler::events);
     let spec = context.plan.spec;
     let state_ty = spec.state.ty();
     let name = &context.name;
@@ -46,11 +42,9 @@ pub(super) fn build(
     let base = &dispatch.shape.base_bounds;
     let storage = &plan.state.bounds;
     let items = context.exec.stream_reqs(paths, spec);
-    let params = |clock: bool, life: bool| {
+    let params = |clock: bool| {
         let clock = clock.then_some(&clock_lt);
         let clock = clock.as_slice();
-        let modes = life.then_some(&mode);
-        let modes = modes.as_slice();
         quote! {
             #brand: #env,
             #env,
@@ -60,12 +54,12 @@ pub(super) fn build(
             #(#defs,)*
             #identity: #fiber::Identity,
             #wire: #fiber::dope::manifold::network::wire::Spec + 'd,
-            #(#modes,)*
+            #mode,
             #tasks
         }
     };
-    let app_defs = params(true, true);
-    let raw_defs = params(false, true);
+    let app_defs = params(true);
+    let raw_defs = params(false);
     let raw_args = dispatch
         .shape
         .core
@@ -126,15 +120,12 @@ pub(super) fn build(
         &quote!(()),
         true,
     );
-    let recv_req = quote! {
+    let bounds = quote! {
         #invoke
         #task_req #prod_req
         #base
         #storage
         #(#items)*
-    };
-    let bounds = quote! {
-        #recv_req
         #mode: #core::life::sequence::Mode<#id_type, TransportTag: 'd>
             + #h1::server::deadline::Mode<'d, #identity>,
     };
@@ -148,7 +139,6 @@ pub(super) fn build(
         app,
         id,
         cause,
-        error,
         body,
         out_tag,
         outcome,
@@ -161,7 +151,6 @@ pub(super) fn build(
         "app",
         "id",
         "cause",
-        "error",
         "body",
         "transport_tag",
         "disposition",
@@ -220,18 +209,6 @@ pub(super) fn build(
             let #date = #this.#f_stamp;
         }
     });
-    let eof = quote! {
-        #project
-        #state.eof(&mut #ctx, #driver, #scratch);
-    };
-    let drain = quote! {
-        #project
-        #state.drain(&mut #ctx, #driver, #scratch)
-    };
-    let close = quote! {
-        let #this = self.as_mut().project();
-        #state.close::<#identity, #wire, _, _>(#this.#f_core, #this.#f_life, #id);
-    };
     let pending = names.local("pending");
     let blocked =
         enabled.then(|| quote!(<_ as #h1::switch::Engine<'d>>::is_blocked(&#state.transitions) ||));
@@ -263,43 +240,37 @@ pub(super) fn build(
     let result = quote!(::core::ops::ControlFlow<
         ::core::result::Result<
             ::core::result::Result<#h1::session::Flow,
-                #fiber::dope::manifold::network::listener::conn::write::body::Failure>,
+                #fiber::dope::manifold::network::conn::egress::Failure>,
             #h1::pump::Reject,
         >, #empty,
     >);
-    let entry = quote! {
+    let arguments = quote! {
+        #req: &mut #req_ty,
+        #turn: &mut #h1::session::raw::Turn<
+            '_, 'd, #activity, #session, #switch, #capture,
+        >,
+        #life: &mut #mode,
+        #clock: &#h1::server::date::Clock,
+        #id: #id_type,
+        #native_v: #empty,
+    };
+    let routes = quote! {
         fn dispatch<#out_lt, #ctx_lt, #ctx_wire>(
             self: ::core::pin::Pin<&mut Self>,
             #input: &mut #h1::Cursor<'_, '_>,
-            #req: &mut #req_ty,
-            #turn: &mut #h1::session::raw::Turn<
-                '_, 'd, #activity, #session, #switch, #capture,
-            >,
-            #life: &mut #mode,
-            #clock: &#h1::server::date::Clock,
-            #id: #id_type,
-            #native_v: #empty,
+            #arguments
         ) -> #result
         where 'd: #ctx_lt + #ctx_wire
-    };
-    let route_fn = quote! {
+        { let #req = ::core::ptr::from_mut(#req); #req_body }
         fn route<#input_lt, #cur_lt, #fresh_lt, #out_lt, #ctx_lt, #ctx_wire>(
             self: ::core::pin::Pin<&mut Self>,
             #line: #http::h1::head::line::Request<
                 &#input_lt mut #h1::Cursor<#cur_lt, #fresh_lt>,
             >,
-            #req: &mut #req_ty,
-            #turn: &mut #h1::session::raw::Turn<
-                '_, 'd, #activity, #session, #switch, #capture,
-            >,
-            #life: &mut #mode,
-            #clock: &#h1::server::date::Clock,
-            #id: #id_type,
-            #native_v: #empty,
+            #arguments
         ) -> #result
         where 'd: #ctx_lt + #ctx_wire
-    };
-    let saved_fn = quote! {
+        { let #req = ::core::ptr::from_mut(#req); #routed }
         fn route_stored<#out_lt, #ctx_lt, #ctx_wire>(
             self: ::core::pin::Pin<&mut Self>,
             #line: #http::h1::head::line::Request<
@@ -308,16 +279,10 @@ pub(super) fn build(
                 }>,
             >,
             #input: &mut #h1::Cursor<'_, '_>,
-            #req: &mut #req_ty,
-            #turn: &mut #h1::session::raw::Turn<
-                '_, 'd, #activity, #session, #switch, #capture,
-            >,
-            #life: &mut #mode,
-            #clock: &#h1::server::date::Clock,
-            #id: #id_type,
-            #native_v: #empty,
+            #arguments
         ) -> #result
         where 'd: #ctx_lt + #ctx_wire
+        { let #req = ::core::ptr::from_mut(#req); #stored }
     };
     let task_api = task::methods(paths, context, plan, direct, &native);
     let native = quote!(
@@ -325,8 +290,8 @@ pub(super) fn build(
             '_, #wire_lt, 'd, #identity, #wire, #output, #tag, #exec
         >
     );
-    let (recv_api, recv_def) = self::input(
-        paths, context, plan, &app_defs, &app_ty, &bounds, &native, &tag, &exec,
+    let (recv_api, recv_def) = input::receive(
+        paths, context, plan, &app_defs, &app_ty, &bounds, &native, &tag,
     );
     let new_defs = &dispatch.shape.core_generic_def;
     let new_req = spec.requests(paths, spec.route_specs.iter());
@@ -341,7 +306,11 @@ pub(super) fn build(
         &quote!(#new_req #(#futures)*),
         false,
     );
-    let audit = audit(paths, context, plan);
+    let audit = input::audit(paths, context, plan);
+    let application = quote!(
+        for #app_ty where #bounds 'd: #wire_lt,
+        #state_ty: #h1::server::listener::failure::Policy<#wire>,
+    );
     quote! {
         #ctors
         #bindings
@@ -355,9 +324,7 @@ pub(super) fn build(
             type Frame = #frame;
             type Mode = #exec;
             const METHODS: u8 = #methods;
-            #entry { let #req = ::core::ptr::from_mut(#req); #req_body }
-            #route_fn { let #req = ::core::ptr::from_mut(#req); #routed }
-            #saved_fn { let #req = ::core::ptr::from_mut(#req); #stored }
+            #routes
             #task_api
             fn cancel_input(#request: &mut Self::Request, #life: &mut #mode) {
                 #cancel
@@ -366,14 +333,14 @@ pub(super) fn build(
         }
 
         impl<#wire_lt, #app_defs> #listener::handler::Application<#wire_lt, 'd, #identity>
-            for #app_ty
-        where #bounds 'd: #wire_lt,
-            #state_ty: #h1::server::listener::failure::Policy<#wire>,
+            #application
         {
             type Conn = #conn;
             type Build = ::core::convert::Infallible;
             type Wire = #wire;
             type WireFailure = Self;
+            type Activity = #events::Enabled;
+            type Closing = #events::Enabled;
             type Egress = #output;
             type EgressTag = #tag;
             type EgressMode = #exec;
@@ -381,12 +348,8 @@ pub(super) fn build(
             const NOTIFY: bool = true;
 
             fn connection(
-                self: ::core::pin::Pin<&Self>, _: &#fiber::dope::core::driver::Seed,
+                self: ::core::pin::Pin<&Self>, _: &#fiber::dope::core::driver::Seed, _: Option<&::std::net::IpAddr>,
             ) -> Result<Self::Conn, Self::Build> { Ok(#initial) }
-
-            fn build_failed(self: ::core::pin::Pin<&mut Self>, #error: Self::Build) {
-                match #error {}
-            }
 
             fn accept(
                 self: ::core::pin::Pin<&mut Self>, _: &mut Self::Conn, #ctx: #native,
@@ -398,23 +361,6 @@ pub(super) fn build(
                 #fiber::dope::manifold::app::receive::Outcome::Continue
             }
 
-            fn discarded(
-                mut self: ::core::pin::Pin<&mut Self>, _: &mut Self::Conn,
-                mut #ctx: #native,
-                #driver: &mut #fiber::dope::core::driver::Local<'d>,
-            ) {
-                let #this = self.as_mut().project();
-                let #id = #ctx.id();
-                let #now = #this.#f_life.begin(#driver.driver_ref().clock().now());
-                let #deadline = #this.#f_life.finish(
-                    #id, #now, #h1::server::deadline::Head::Ready,
-                    #h1::server::deadline::Body::None,
-                );
-                if let Err(#cause) = #deadline.try_apply(&mut #ctx, #now) {
-                    #ctx.reject(#listener::conn::Failure::Deadline(#cause));
-                }
-            }
-
             fn timeout(
                 self: ::core::pin::Pin<&mut Self>, _: &mut Self::Conn,
                 #ctx: #native, #driver: &mut #fiber::dope::core::driver::Local<'d>,
@@ -424,25 +370,14 @@ pub(super) fn build(
                 #this.#f_life.timeout(#ctx.id(), #now).resolve(#this.#f_life, #now)
             }
 
-            fn activate(
-                mut self: ::core::pin::Pin<&mut Self>, #state: &mut Self::Conn,
-                mut #ctx: #native,
-                #driver: &mut #fiber::dope::core::driver::Local<'d>,
-            ) {
-                #activate
-            }
-
-            fn eof(
-                mut self: ::core::pin::Pin<&mut Self>, #state: &mut Self::Conn,
-                mut #ctx: #native, _: #fiber::dope::manifold::app::receive::End,
-                #driver: &mut #fiber::dope::core::driver::Local<'d>,
-            ) { #eof }
-
             fn drain(
                 mut self: ::core::pin::Pin<&mut Self>, #state: &mut Self::Conn,
                 mut #ctx: #native,
                 #driver: &mut #fiber::dope::core::driver::Local<'d>,
-            ) -> #listener::handler::Drain { #drain }
+            ) -> #listener::handler::Drain {
+                #project
+                #state.drain(&mut #ctx, #driver, #scratch)
+            }
 
             fn close_gate(
                 self: ::core::pin::Pin<&Self>, #state: &Self::Conn, _: #ctx_ref,
@@ -457,12 +392,6 @@ pub(super) fn build(
                 #blocked
                 matches!(#pending, #fiber::dope::manifold::network::conn::egress::Pending::Present)
                     && !#state.can_receive()
-            }
-
-            fn close(
-                mut self: ::core::pin::Pin<&mut Self>, #state: &mut Self::Conn, #id: #id_type,
-            ) {
-                #close
             }
 
             fn released(
@@ -481,47 +410,78 @@ pub(super) fn build(
                 }
             }
 
-            fn send(
-                mut self: ::core::pin::Pin<&mut Self>, #state: &mut Self::Conn,
-                mut #ctx: #native,
-                #driver: &mut #fiber::dope::core::driver::Local<'d>,
-            ) {
-                #send
-            }
-
-            fn retired(
-                self: ::core::pin::Pin<&mut Self>,
-                #state: &mut #conn,
-                #ctx: #listener::conn::Retired<'_, 'd, #identity>,
-            ) {
-                let #this = self.project();
-                #state.retired::<#identity, #wire, _, #raw_ty>(#this.#f_life, #ctx);
-            }
-
             #recv_api
+        }
+
+        impl<#wire_lt, #app_defs> #events::Activity<#wire_lt, 'd, #identity, Self>
+            #application
+        {
+            fn wake(
+                mut self: ::core::pin::Pin<&mut Self>, #state: &mut #conn, mut #ctx: #native,
+                #driver: &mut #fiber::dope::core::driver::Local<'d>, #cause: #events::Wake,
+            ) {
+                match #cause {
+                    #events::Wake::Activate => { #activate }
+                    #events::Wake::Sent => { #send }
+                    #events::Wake::Discarded => {
+                        let #this = self.as_mut().project();
+                        let #id = #ctx.id();
+                        let #now = #this.#f_life.begin(#driver.driver_ref().clock().now());
+                        let #deadline = #this.#f_life.finish(
+                            #id, #now, #h1::server::deadline::Head::Ready,
+                            #h1::server::deadline::Body::None,
+                        );
+                        if let Err(#cause) = #deadline.try_apply(&mut #ctx, #now) {
+                            #ctx.reject(#listener::conn::Failure::Deadline(#cause));
+                        }
+                    }
+                    #events::Wake::Eof(_) => {
+                        #project
+                        #state.eof(&mut #ctx, #driver, #scratch);
+                    }
+                }
+            }
+        }
+
+        impl<#wire_lt, #app_defs> #events::Closing<#wire_lt, 'd, #identity, Self>
+            #application
+        {
+            fn closing(
+                mut self: ::core::pin::Pin<&mut Self>, #state: &mut #conn,
+                #cause: #events::End<'_, 'd, #identity>,
+            ) {
+                match #cause {
+                    #events::End::Closing(#id) => {
+                        let #this = self.as_mut().project();
+                        #state.close::<#identity, #wire, _, _>(#this.#f_core, #this.#f_life, #id);
+                    }
+                    #events::End::Retired(#ctx) => {
+                        let #this = self.project();
+                        #state.retired::<#identity, #wire, _, #raw_ty>(#this.#f_life, #ctx);
+                    }
+                }
+            }
         }
 
         impl<#wire_lt, #app_defs> #listener::handler::failures::Policy<
             #wire_lt, 'd, Self, #identity,
-        > for #app_ty
-        where #bounds 'd: #wire_lt,
-            #state_ty: #h1::server::listener::failure::Policy<#wire>,
+        > #application
         {
             fn open_failed(
                 #app: ::core::pin::Pin<&mut Self>,
-                #cause: #fiber::dope::manifold::network::wire::open::Error<#wire_lt, #wire>,
+                #cause: #listener::handler::failures::Open<#wire_lt, #wire>,
             ) {
-                let #this = #app.project().#f_core.project();
-                #h1::server::listener::failure::Policy::open_failed(
-                    *#this.#f_state, #cause,
-                );
+                if let #listener::handler::failures::Open::Wire(#cause) = #cause {
+                    let #this = #app.project().#f_core.project();
+                    #h1::server::listener::failure::Policy::open_failed(
+                        *#this.#f_state, #cause,
+                    );
+                }
             }
 
             fn wire_failed(
                 #app: ::core::pin::Pin<&mut Self>, _: &mut #conn,
-                #ctx: #listener::conn::Ctx<
-                    '_, #wire_lt, 'd, #identity, #wire, #output, #tag, #exec,
-                >,
+                #ctx: #native,
                 #cause: #fiber::dope::manifold::network::wire::terminal::Error<#wire_lt, #wire>,
             ) {
                 let #this = #app.project().#f_core.project();
@@ -532,299 +492,5 @@ pub(super) fn build(
         }
 
         #recv_def
-    }
-}
-
-fn input(
-    paths: &Paths,
-    context: &handle::Context<'_, '_, '_>,
-    plan: &handle::H1Plan<'_, '_>,
-    defs: &TokenStream,
-    app_ty: &TokenStream,
-    bounds: &TokenStream,
-    native: &TokenStream,
-    tag: &TokenStream,
-    exec: &TokenStream,
-) -> (TokenStream, TokenStream) {
-    let names = &context.plan.spec.state_generics;
-    let state_ty = context.plan.spec.state.ty();
-    let h1 = &paths.h1;
-    let http = &paths.http;
-    let fiber = &paths.fiber;
-    let identity = names.ident("__ID");
-    let wire = names.ident("__W");
-    let retained = names.ident("__Retained");
-    let [scope_lt, wire_lt] = names.lives(["__scope", "__wire"]);
-    let [
-        state,
-        ctx,
-        driver,
-        this,
-        date,
-        input,
-        head,
-        bytes,
-        tail,
-        flow,
-        buffer,
-    ] = names.locals([
-        "app_state",
-        "ctx",
-        "driver",
-        "this",
-        "date",
-        "input",
-        "head",
-        "__bytes",
-        "__tail",
-        "__flow",
-        "__scratch",
-    ]);
-    let [f_core, f_life, f_stamp] = ["core", "lifecycle", "stamp"].map(local);
-    let enabled = matches!(plan.source.duplex.state(), duplex::State::Enabled);
-    let output = plan.output(paths);
-    let ctx_type = quote! {
-        #fiber::dope::manifold::network::listener::conn::Ctx<
-            '_, #wire_lt, 'd, #identity, #wire, #output, #tag, #exec
-        >
-    };
-    let receive = quote!(#fiber::dope::manifold::app::receive);
-    let scoped = quote!(#fiber::dope::manifold::network::wire::receive::scoped);
-    let clockref = if enabled {
-        quote!(&#date.0)
-    } else {
-        quote!(&*#date)
-    };
-    let scratch = if plan.upgrade {
-        quote!([&mut #date.2])
-    } else if enabled {
-        quote!([&mut #buffer])
-    } else {
-        quote!([])
-    };
-    let storage =
-        (enabled && !plan.upgrade).then(|| quote!(let mut #buffer = ::std::vec::Vec::new();));
-    let recv_fn = if enabled {
-        quote! {
-            fn retention(&self) -> #receive::limits::Budget { self.#f_stamp.1 }
-            fn receive<#scope_lt, #retained: #http::o3::buffer::bytes::TryRetain>(
-                self: ::core::pin::Pin<&mut Self>, #state: &mut Self::Conn,
-                #ctx: #ctx_type,
-                #input: #scoped::Input<#scope_lt, #wire_lt, 'd, #wire>,
-                #driver: &mut #fiber::dope::core::driver::Local<'d>,
-            ) -> Result<#receive::Outcome, #scoped::Pending<#scope_lt>>
-            where #wire_lt: #scope_lt {
-                let #this = self.project();
-                let #date = #this.#f_stamp;
-                let Some(#head) = #input.head() else {
-                    return Ok(#receive::Outcome::Continue);
-                };
-                #storage
-                #state.receive_head(
-                    #this.#f_core, #this.#f_life, #clockref, #ctx, #head, #driver, #scratch,
-                )
-            }
-        }
-    } else {
-        quote! {
-            fn receive<#scope_lt, #retained: #http::o3::buffer::bytes::TryRetain>(
-                self: ::core::pin::Pin<&mut Self>, #state: &mut Self::Conn,
-                mut #ctx: #native, #input: #retained,
-                #driver: &mut #fiber::dope::core::driver::Local<'d>,
-            ) -> #receive::Outcome
-            where #wire_lt: #scope_lt {
-                let #this = self.project();
-                let #date = #this.#f_stamp;
-                let #bytes = #input.as_ref();
-                let mut #tail = #h1::pump::Tail::Empty;
-                let #flow = #state.receive(
-                    #this.#f_core, #this.#f_life, *#clockref, &mut #ctx, #bytes,
-                    #driver, &mut #tail,
-                );
-                match (#flow, #tail) {
-                    (#h1::session::Flow::Closed, _) => #receive::Outcome::CloseAfter,
-                    (_, #h1::pump::Tail::Empty) => #receive::Outcome::Continue,
-                    (_, #h1::pump::Tail::Handoff { staged, .. }) => match staged {},
-                }
-            }
-        }
-    };
-    let h2c = plan.cleartext.map(|h2| {
-        let prefix = names.local("prefix");
-        let request = &plan.state.name;
-        let initial = plan.connection(
-            paths,
-            quote! {
-                if #prefix.as_ref().is_empty() {
-                    #request::Empty
-                } else {
-                    #request::Prefix { prefix: #prefix }
-                }
-            },
-        );
-        quote! {
-            impl<#wire_lt, #defs> #h2::server::runtime::app::Http1<
-                #wire_lt, 'd, #identity,
-            > for #app_ty
-            where #bounds 'd: #wire_lt,
-                #state_ty: #h1::server::listener::failure::Policy<#wire>,
-            {
-                type TransportTag = #tag;
-                fn prefixed(#prefix: #http::preface::Prefix) -> Self::Conn { #initial }
-                fn receive_head<#scope_lt>(
-                    self: ::core::pin::Pin<&mut Self>, #state: &mut Self::Conn,
-                    #ctx: #ctx_type,
-                    #head: #scoped::Head<#scope_lt, #wire_lt, 'd, #wire>,
-                    #driver: &mut #fiber::dope::core::driver::Local<'d>,
-                ) -> Result<#receive::Outcome, #scoped::Pending<#scope_lt>> {
-                    let #this = self.project();
-                    let #date = #this.#f_stamp;
-                    #storage
-                    #state.receive_head(
-                        #this.#f_core, #this.#f_life, #clockref, #ctx, #head, #driver, #scratch,
-                    )
-                }
-            }
-        }
-    });
-    (recv_fn, quote!(#h2c))
-}
-
-fn audit(
-    paths: &Paths,
-    context: &handle::Context<'_, '_, '_>,
-    plan: &handle::H1Plan<'_, '_>,
-) -> TokenStream {
-    let names = &context.plan.spec.state_generics;
-    let core = &paths.core;
-    let h1 = &paths.h1;
-    let fiber = &paths.fiber;
-    let state_ty = context.plan.spec.state.ty();
-    let env = names.lifetime("env");
-    let state = &plan.state.name;
-    let [
-        r_state,
-        running,
-        header,
-        head,
-        source,
-        prefix,
-        bytes,
-        chunks,
-        ingress,
-        pending,
-    ] = names.locals([
-        "state_value",
-        "active_value",
-        "header",
-        "head",
-        "source",
-        "prefix",
-        "bytes",
-        "chunks",
-        "ingress",
-        "pending",
-    ]);
-    let heads = plan.heads().map(|(index, item)| {
-        let variant = plan::State::head(index);
-        let request = item.entry.schema(paths, state_ty, &env);
-        let line = route::line_type(paths, &request, item.entry);
-        let project = route::projection(paths, &request, item.entry.mode.is_upgrade());
-        quote! {
-            #state::#variant { header: #header } => {
-                let (#bytes, #chunks) = <#project as
-                    #h1::wire::raw::Storage<#request, #line>>::retained(
-                        &#header.source, &#header.token,
-                    );
-                (1, #bytes, #chunks)
-            }
-        }
-    });
-    let bodies = plan
-        .heads()
-        .filter(|(_, item)| !item.entry.mode.is_upgrade())
-        .flat_map(|(index, item)| {
-            Stage::h1(&item.mode, item.is_bodyless())
-                .map(|(phase, stage, _)| {
-                    let variant = quote::format_ident!("{phase}{index:04}");
-                    let empty = matches!(stage, Stage::Receiving(Phase::Finished) | Stage::BufferedFinish) || matches!(&item.mode,
-                        crate::app::serve::Mode::Fiber { fiber, .. }
-                            if matches!(fiber.body, crate::app::inputs::Body::Discarded));
-                    let field = (!empty).then(|| quote!(ingress: #ingress,));
-                    let schema = item.entry.schema(paths, state_ty, &env);
-                    let codec = if matches!(item.mode, crate::app::serve::Mode::Fiber { .. }) {
-                        quote!(<#schema as #core::route::Own<'d>>::Codec)
-                    } else {
-                        quote!(<#schema as #core::route::Schema>::Body)
-                    };
-                    let buffer = quote!(<#codec as #core::body::flow::raw::Codec<'d>>::Buffer);
-                    let ing_ty = quote!(<#buffer as #core::body::flow::raw::Buffer<'d>>::Ingress);
-                    let retained = if empty {
-                        quote!(0)
-                    } else {
-                        quote!(<#ing_ty as #core::body::flow::raw::Ingress<'d, #buffer>>::retained_len(#ingress))
-                    };
-                    let parts = if empty {
-                        quote!(0)
-                    } else {
-                        quote!(<#ing_ty as #core::body::flow::raw::Ingress<'d, #buffer>>::audit_chunks(#ingress))
-                    };
-                    if matches!(item.mode, crate::app::serve::Mode::Fiber { .. }) {
-                        quote!(#state::#variant { #field .. } => (1, #retained, #parts))
-                    } else {
-                        let request = item.entry.schema(paths, state_ty, &env);
-                        let project = quote!(<#request as #core::route::Schema>::Head);
-                        quote! {
-                            #state::#variant { request: #core::decode::incoming::raw::Buffered { head: #head, .. }, #field .. } => {
-                                let #bytes = <#project as
-                                    #core::request::Projection<#request>>::retained(#head);
-                                (1, #bytes + #retained, usize::from(#bytes != 0) + #parts)
-                            }
-                        }
-                    }
-                })
-                .collect::<Vec<_>>()
-        });
-    let prefixes = plan.cleartext.map(|_| {
-        quote! {
-            #state::Prefix { prefix: #prefix } => (1, #prefix.as_ref().len(), 1),
-        }
-    });
-    let active = if !plan.has_tasks() {
-        quote!((0, 0))
-    } else if plan.streaming {
-        let active = &plan.state.active;
-        quote! {
-            match #running {
-                #active::Idle => (0, 0),
-                #active::Task { .. } => (1, 0),
-                #active::Pending { value: #pending, .. } => (
-                    1,
-                    #fiber::dope::core::io::transfer::Len::from_nonzero(
-                        #pending.0.geometry().wire(),
-                    ).into_raw(),
-                ),
-            }
-        }
-    } else {
-        quote!((usize::from(#running.is_some()), 0))
-    };
-    quote! {
-        fn audit_input(#r_state: &Self::Request) -> (usize, usize, usize) {
-            match #r_state {
-                #state::Empty => (0, 0, 0),
-                #state::Line { source: #source } => (1, #core::o3::buffer::write::consume::Consume::remaining(#source), 1),
-                #state::Unrouted { header: #header } => {
-                    let #bytes = #header.token.as_ref().len();
-                    (1, #bytes, usize::from(#bytes != 0))
-                }
-                #prefixes
-                #(#heads,)*
-                #(#bodies,)*
-            }
-        }
-        fn audit_active(#running: &Self::Activity) -> (usize, usize) {
-            #active
-        }
     }
 }

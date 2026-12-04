@@ -16,6 +16,58 @@ use dope::core::io::socket::option::Buffer;
 use dope_test::harness::{peer, server::Pair};
 
 #[test]
+fn empty_chunked_routes() {
+    let pair = Pair::bind().expect("listener");
+    let plan = Plan::new(pair.addr(), Duration::from_secs(10)).build();
+    pair.run(
+        |context, listener| {
+            let failures = Default::default();
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            ChunkedDispatch::serve(
+                plan.with_bound(listener),
+                context,
+                retained::State(&failures),
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut reports,
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("serve");
+            reports.events().expect("retirement");
+            assert!(failures.take().is_empty());
+            Ok::<(), Infallible>(())
+        },
+        |bind| -> Result<(), Error> {
+            let mut peer = Peer::try_connect(bind)?;
+            peer.socket.write_all(b"GET /ping HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n")?;
+            assert_eq!(peer.try_response()?.0, 100);
+            peer.socket.write_all(b"0\r\nX-Note: ok\r\n\r\nGET /ping HTTP/1.1\r\nHost: local\r\n\r\n")?;
+            assert_eq!(peer.try_text()?, (200, "pong".into()));
+            assert_eq!(peer.try_text()?, (200, "pong".into()));
+
+            peer.socket.write_all(b"HEAD /async/discard HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")?;
+            assert_eq!(peer.try_response()?.0, 100);
+            peer.socket.write_all(b"0\r\n\r\n")?;
+            let mut head = Vec::new();
+            peer.socket.read_to_end(&mut head)?;
+            assert!(head.starts_with(b"HTTP/1.1 200 "));
+            assert_eq!(head.windows(4).position(|end| end == b"\r\n\r\n"), head.len().checked_sub(4));
+
+            let mut peer = Peer::try_connect(bind)?;
+            assert_eq!(peer.try_exchange(b"GET /ping HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")?, (200, b"pong".to_vec()));
+            peer.socket.write_all(b"GET /ping HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n")?;
+            assert_eq!(peer.try_response()?.0, 100);
+            peer.socket.write_all(b"1\r\nx\r\n0\r\n\r\n")?;
+            assert_eq!(peer.try_response()?.0, 400);
+            assert!(matches!(peer.try_response(), Err(Error::Closed { buffered: 0 })));
+            Ok(())
+        },
+    )
+    .expect("listener")
+    .expect("client");
+}
+
+#[test]
 fn chunked_body_contracts() {
     enum Case {
         Waits,
@@ -74,16 +126,18 @@ fn chunked_body_contracts() {
         pair.run(
             |context, listener| {
                 let failures = &Default::default();
+                let mut reports = Plan::try_reports(&plan).expect(name);
                 ChunkedDispatch::serve(
                     plan.with_bound(listener),
                     context,
                     retained::State(failures),
                     sark_fiber::Config::new(MAX_CONNECTIONS),
-                    &mut (),
+                    &mut reports,
                 )
                 .as_ref()
                 .map_err(|error| error.cause())
                 .expect(name);
+                reports.events().expect(name);
                 let failures = failures.take();
                 assert!(failures.is_empty(), "{name}: retention: {failures:?}");
                 Ok::<(), Infallible>(())

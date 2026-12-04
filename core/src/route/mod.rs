@@ -34,6 +34,9 @@ pub trait Schema: request::Fields + Sized {
     /// Whether the generated handler projects the effective request
     /// authority and therefore requires compressed protocols to retain it.
     const AUTHORITY: bool = false;
+    /// Initialization, query parsing and result drop may precede admission without external effects.
+    /// Values and errors must remain valid after releasing the field bytes.
+    const SCALAR_QUERY: bool = false;
 }
 
 pub trait Fields: Schema<Error = Error<Self::Identity>> {
@@ -96,6 +99,7 @@ impl RawParams for () {
 }
 
 impl Schema for () {
+    const SCALAR_QUERY: bool = true;
     type Head = Values<()>;
     type Query = Discard;
     type RawParams = ();

@@ -49,7 +49,7 @@ fn static_uses_zero_flights() {
                 no_delay: Some(Switch::On),
                 ..Default::default()
             },
-            transport: tcp::Config::for_tcp(Some(socket::Reuse::Port), None),
+            transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
             egress: Default::default(),
         },
         settings::Receive::fixed::<2, { 16 << 10 }>(),

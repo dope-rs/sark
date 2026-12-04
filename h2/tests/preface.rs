@@ -1,9 +1,9 @@
 use sark_h2::{
     ClientRole, ServerRole,
-    conn::{CLIENT_PREFACE, config, machine::Connection},
+    conn::{config, machine::Connection},
     frame::{HEADER_LEN, controls::Settings, layout::Header, numbers::SettingId},
 };
-use sark_http::field::metadata::block::Connect;
+use sark_http::{field::metadata::block::Connect, preface::CLIENT_PREFACE};
 
 fn settings(bytes: &[u8]) -> Settings<'_> {
     let header = Header::parse(bytes).expect("initial frame header");

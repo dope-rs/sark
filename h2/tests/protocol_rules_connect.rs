@@ -22,16 +22,17 @@ fn uses_local_policy() {
     .try_encode()
     .expect("protocol fixture");
     let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &standard)
                 .try_headers(Boundary::More, Block::End)
                 .expect("protocol wire fixture"),
         )
         .expect("standard CONNECT HEADERS frame fits ingress");
-    let control = match conn
-        .ingress()
-        .poll_event()
+    let control = match Session::new(&mut conn)
+        .try_event()
+        .expect("decode input")
         .expect("standard CONNECT must be admitted")
     {
         Event::Head { head, .. } => Some(head.into_parts().2),
@@ -50,7 +51,7 @@ fn uses_local_policy() {
     .try_encode()
     .expect("protocol fixture");
     let mut disabled = Session::<ServerRole>::try_connect().expect("protocol fixture");
-    disabled
+    let _ = disabled
         .ingress()
         .ingest(
             &Frame::new(1, &extended)
@@ -58,12 +59,12 @@ fn uses_local_policy() {
                 .expect("protocol wire fixture"),
         )
         .expect("disabled extended CONNECT frame fits ingress");
-    assert!(disabled.ingress().poll_event().is_none());
+    assert!(disabled.next().is_none());
 
     let mut enabled: Connection<ServerRole> = Settings::extended()
         .try_connect()
         .expect("protocol fixture");
-    enabled
+    let _ = enabled
         .ingress()
         .ingest(
             &Frame::new(1, &extended)
@@ -71,9 +72,9 @@ fn uses_local_policy() {
                 .expect("protocol wire fixture"),
         )
         .expect("enabled extended CONNECT frame fits ingress");
-    let control = match enabled
-        .ingress()
-        .poll_event()
+    let control = match Session::new(&mut enabled)
+        .try_event()
+        .expect("decode input")
         .expect("enabled Extended CONNECT must be admitted")
     {
         Event::Head { head, .. } => Some(head.into_parts().2),

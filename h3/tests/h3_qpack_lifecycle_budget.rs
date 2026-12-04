@@ -2,7 +2,7 @@ use std::num::NonZero;
 
 use dope_quic::errors::Code;
 use sark_h3::conn::Error;
-use sark_http::field::literal;
+use sark_http::field::{literal, metadata::block};
 
 use crate::common::{
     conn::payload::Write as _,
@@ -23,7 +23,7 @@ use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
         Connection,
-        event::{Event, Role},
+        event::Event,
         io::{Receive, Step},
         options::{Config, Decode, Egress, Ingress, Qpack},
     },
@@ -33,19 +33,16 @@ use sark_h3::{
 };
 
 #[test]
-fn decoder_prefix_retains_wire_budget() {
+fn decoder_prefix_budget() {
     let id = Id::new(64).expect("request id");
     let code = Code::from_u16(42);
-    let mut receiver = Connection::with_config(
-        Role::Server,
-        Config {
-            egress: Egress {
-                wire_bytes: 2,
-                ..Egress::default()
-            },
-            ..Config::qpack()
+    let mut receiver = Connection::<_, _, block::Plan>::with_config(Config {
+        egress: Egress {
+            wire_bytes: 2,
+            ..Egress::default()
         },
-    )
+        ..Config::qpack()
+    })
     .expect("connection");
     assert!(matches!(
         Receive::new(&mut receiver).reset(id, None, code),
@@ -73,7 +70,8 @@ fn decoder_prefix_retains_wire_budget() {
             .poll_write()
             .expect("decoder write")
             .expect("decoder prefix")
-            .into_bytes(),
+            .try_bytes()
+            .expect("H3 wire bytes"),
         [3]
     );
     assert!(Receive::new(&mut receiver).reset(id, None, code).is_ok());
@@ -83,25 +81,23 @@ fn decoder_prefix_retains_wire_budget() {
             .poll_write()
             .expect("decoder write")
             .expect("stream cancellation")
-            .into_bytes(),
+            .try_bytes()
+            .expect("H3 wire bytes"),
         [0x7f, 0x01]
     );
 }
 
 #[test]
-fn feedback_exceeding_budget_is_rejected() {
+fn rejects_excess_feedback() {
     let id = Id::new(16384).expect("request id");
     let (block, wire) = Kind::Request.try_blocked(id).expect("dynamic request");
-    let mut receiver = Connection::with_config(
-        Role::Server,
-        Config {
-            egress: Egress {
-                wire_bytes: 2,
-                ..Egress::default()
-            },
-            ..Config::qpack()
+    let mut receiver = Connection::<_, _, block::Plan>::with_config(Config {
+        egress: Egress {
+            wire_bytes: 2,
+            ..Egress::default()
         },
-    )
+        ..Config::qpack()
+    })
     .expect("connection");
     receiver
         .control()
@@ -151,19 +147,16 @@ fn blocked_limit_is_exact() {
     assert!(first.is_dynamic());
     assert!(second.is_dynamic());
 
-    let mut receiver = Connection::with_config(
-        Role::Server,
-        Config {
-            qpack: Qpack {
-                decoder: Decode {
-                    table_bytes: 256,
-                    blocked_streams: 1,
-                },
-                ..Qpack::default()
+    let mut receiver = Connection::<_, _, block::Plan>::with_config(Config {
+        qpack: Qpack {
+            decoder: Decode {
+                table_bytes: 256,
+                blocked_streams: 1,
             },
-            ..Config::default()
+            ..Qpack::default()
         },
-    )
+        ..Config::default()
+    })
     .expect("fixed H3 QPACK scenario must succeed");
     Receive::new(&mut receiver)
         .owned(
@@ -175,43 +168,37 @@ fn blocked_limit_is_exact() {
             Boundary::More,
         )
         .expect("fixed H3 QPACK scenario must succeed");
-    let error = Receive::new(&mut receiver)
-        .owned(
-            Id::new(4).expect("stream id"),
-            second
-                .into_wire()
-                .try_frame(TYPE_HEADERS)
-                .expect("HEADERS frame"),
-            Boundary::More,
-        )
-        .expect_err("second blocked stream exceeds the configured limit");
-    assert!(matches!(error,
-        Error::Qpack(decoder::Error::BlockedLimit {
-            stream_id,
+    let result = Receive::new(&mut receiver).owned(
+        Id::new(4).expect("stream id"),
+        second
+            .into_wire()
+            .try_frame(TYPE_HEADERS)
+            .expect("HEADERS frame"),
+        Boundary::More,
+    );
+    assert!(matches!(result,
+        Err(Error::Qpack(decoder::Error::BlockedLimit {
+            stream_id: 4,
             required,
             limit: 1,
-        }) if stream_id == Id::new(4).expect("stream id").get() && required.required() == NonZero::<u64>::MIN
+        })) if required.required() == NonZero::<u64>::MIN
     ));
 }
 
 #[test]
 fn reset_reuses_budget() {
-    let mut receiver = Connection::with_config(
-        Role::Server,
-        Config {
-            ingress: Ingress {
-                retained_bytes: 1,
-                ..Ingress::default()
-            },
-            ..Config::default()
+    let mut receiver = Connection::<_, _, block::Plan>::with_config(Config {
+        ingress: Ingress {
+            retained_bytes: 1,
+            ..Ingress::default()
         },
-    )
+        ..Config::default()
+    })
     .expect("fixed H3 QPACK scenario must succeed");
+    let header = TYPE_HEADERS.pack();
+    assert_eq!(header.len(), 1);
     let partial = || {
-        let mut bytes = Vec::new();
-        TYPE_HEADERS.encode(&mut bytes).expect("varint");
-        assert_eq!(bytes.len(), 1);
-        storage::Shared::try_from(&mut bytes).map(storage::Shared::<resident::State<'_>>::from)
+        storage::Shared::try_copy(header.as_ref()).map(storage::Shared::<resident::State<'_>>::from)
     };
 
     let first = (partial()).expect("first partial header must retain its owner");

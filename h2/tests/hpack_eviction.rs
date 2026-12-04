@@ -26,9 +26,9 @@ fn evicts_oldest() {
     let first = Frame::new(1, &bytes)
         .try_headers(Boundary::End, Block::End)
         .expect("HEADERS");
-    conn.ingress().ingest(&first).expect("first table entries");
+    let _ = conn.ingress().ingest(&first).expect("first table entries");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::Head { .. })
     ));
     let next = Frame::new(
@@ -39,18 +39,20 @@ fn evicts_oldest() {
     )
     .try_headers(Boundary::End, Block::End)
     .expect("HEADERS");
-    conn.ingress().ingest(&next).expect("eviction");
+    let _ = conn.ingress().ingest(&next).expect("eviction");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::Head { .. })
     ));
     let retained = Frame::new(5, &[0x82, 0x86, 0x84, 0xbe, 0xbf])
         .try_headers(Boundary::End, Block::End)
         .expect("HEADERS");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&retained)
         .expect("remaining indexed fields");
-    let Some(Event::Head { head, .. }) = conn.ingress().poll_event() else {
+    let Some(Event::Head { head, .. }) = Session::new(&mut conn).try_event().expect("decode head")
+    else {
         panic!("head");
     };
     let (fields, _, _) = head.into_parts();
@@ -84,8 +86,9 @@ fn zero_update_clears() {
     )
     .try_headers(Boundary::End, Block::End)
     .expect("HEADERS");
-    conn.ingress().ingest(&first).expect("indexed literal");
-    let Some(Event::Head { head, .. }) = conn.ingress().poll_event() else {
+    let _ = conn.ingress().ingest(&first).expect("indexed literal");
+    let Some(Event::Head { head, .. }) = Session::new(&mut conn).try_event().expect("decode head")
+    else {
         panic!("head");
     };
     let (fields, _, _) = head.into_parts();

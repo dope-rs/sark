@@ -1,6 +1,6 @@
 use common::{
     capacity::{POST, Upload},
-    protocol::session::Frame,
+    protocol::{Session, session::Frame},
 };
 use std::ops::ControlFlow;
 
@@ -33,12 +33,12 @@ fn padded_is_zero_alloc() {
     let mut received = false;
 
     let (allocs, _) = Tracker::during(|| {
-        server
+        let _ = server
             .ingress()
             .ingest_owned(wire)
             .expect("ingest padded DATA");
         received = matches!(
-            server.ingress().poll_event(),
+            Session::new(&mut server).try_event().expect("decode data"),
             Some(Event::Data { data, .. }) if data.chunks().flatten().eq(b"abcdefghijkl".iter())
         );
     });
@@ -65,13 +65,13 @@ fn segments_are_zero_alloc() {
 
     let (allocs, _) = Tracker::during(|| {
         for chunk in chunks {
-            server
+            let _ = server
                 .ingress()
                 .ingest_owned(chunk)
                 .expect("ingest DATA segment");
         }
         received = matches!(
-            server.ingress().poll_event(),
+            Session::new(&mut server).try_event().expect("decode data"),
             Some(Event::Data { data, .. })
                 if data.count() == segments::Count::new(4) && data.chunks().flatten().eq(b"abcdefghijkl".iter())
         );
@@ -99,23 +99,26 @@ fn key_send_is_zero_alloc() {
     assert!(matches!(sent, ControlFlow::Continue(4)));
 
     let mut server = Connection::<ServerRole>::try_new().expect("server connection");
-    server
+    let _ = server
         .ingress()
         .ingest(client.output().0)
         .expect("ingest keyed upload");
-    let mut payload = None;
-    while let Some(event) = server.ingress().poll_event() {
+    let mut received = false;
+    while let Some(event) = Session::new(&mut server)
+        .try_event()
+        .expect("decode upload")
+    {
         if let Event::Data {
-            stream_id: id,
+            stream_id: sid,
             data,
             boundary,
-        } = event
+        } = &event
         {
-            payload = Some((id, data, boundary));
+            assert_eq!(sid.id(), key.id());
+            assert_eq!(*boundary, Boundary::End);
+            assert!(data.chunks().flatten().eq(b"abcd"));
+            received = true;
         }
     }
-    let (stream, data, boundary) = payload.expect("one DATA event");
-    assert!((stream.id()) == (key.id()));
-    assert!(matches!(boundary, Boundary::End));
-    assert!(data.chunks().flatten().eq(b"abcd"));
+    assert!(received);
 }

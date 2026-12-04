@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::{convert::Infallible, pin::Pin};
 
 use dope::core::driver;
@@ -6,7 +7,7 @@ use dope::core::driver::route::KeyTag;
 use dope::manifold::app::receive;
 use dope::manifold::network::conn::egress::exec::Fallible;
 use dope::manifold::network::conn::slot::types::CloseGate;
-use dope::manifold::network::listener::handler::{Application, failures};
+use dope::manifold::network::listener::handler::{Application, events, failures};
 use dope::manifold::network::listener::{conn, handler};
 use dope::manifold::network::wire;
 use dope_test::alloc::Tracker;
@@ -27,20 +28,21 @@ impl<'a, 'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Observed<'a> {
     type Build = Infallible;
     type Wire = wire::Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = ();
     type Egress = storage::Shared;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Coupled;
     const NOTIFY: bool = true;
-    const TIMING: handler::Timing =
-        <App<Echo<'a>> as Application<'w, 'd, KeyTag<0>>>::TIMING;
+    const TIMING: handler::Timing = <App<Echo<'a>> as Application<'w, 'd, KeyTag<0>>>::TIMING;
 
-    fn connection(self: Pin<&Self>, seed: &Seed) -> Result<Self::Conn, Self::Build> {
-        Application::<KeyTag<0>>::connection(Pin::new(&self.inner), seed)
-    }
-
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
+    fn connection(
+        self: Pin<&Self>,
+        seed: &Seed,
+        peer: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
+        Application::<KeyTag<0>>::connection(Pin::new(&self.inner), seed, peer)
     }
 
     fn accept(
@@ -86,47 +88,6 @@ impl<'a, 'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Observed<'a> {
         Application::close_gate(Pin::new(&self.inner), state, conn)
     }
 
-    fn activate(
-        self: Pin<&mut Self>,
-        state: &mut Self::Conn,
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            KeyTag<0>,
-            Self::Wire,
-            Self::Egress,
-            Self::EgressTag,
-            Self::EgressMode,
-        >,
-        driver: &mut driver::Local<'d>,
-    ) {
-        Application::activate(Pin::new(&mut self.get_mut().inner), state, conn, driver)
-    }
-
-    fn eof(
-        self: Pin<&mut Self>,
-        state: &mut Self::Conn,
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            KeyTag<0>,
-            Self::Wire,
-            Self::Egress,
-            Self::EgressTag,
-            Self::EgressMode,
-        >,
-        end: receive::End,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let this = self.get_mut();
-        Application::eof(Pin::new(&mut this.inner), state, conn, end, driver);
-        if let Some(ended) = this.ended.take() {
-            ended();
-        }
-    }
-
     fn receive<'call, R: bytes::TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
@@ -158,33 +119,49 @@ impl<'a, 'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Observed<'a> {
         };
         let length = chunk.as_ref().len();
         let (outcome, allocs) = Tracker::usage(|| {
-            Application::receive::<R>(
-                Pin::new(&mut this.inner),
-                state,
-                conn,
-                chunk,
-                driver,
-            )
+            Application::receive::<R>(Pin::new(&mut this.inner), state, conn, chunk, driver)
         });
         received(length, allocs);
         outcome
     }
+}
 
-    fn send(
+impl<'a, 'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for Observed<'a> {
+    fn wake(
         self: Pin<&mut Self>,
-        state: &mut Self::Conn,
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            KeyTag<0>,
-            Self::Wire,
-            Self::Egress,
-            Self::EgressTag,
-            Self::EgressMode,
-        >,
+        state: &mut ConnState,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, wire::Identity, storage::Shared, (), Fallible>,
         driver: &mut driver::Local<'d>,
+        reason: events::Wake,
     ) {
-        Application::send(Pin::new(&mut self.get_mut().inner), state, conn, driver);
+        match reason {
+            events::Wake::Activate => events::Wake::Activate.dispatch::<KeyTag<0>, _>(
+                Pin::new(&mut self.get_mut().inner),
+                state,
+                conn,
+                driver,
+            ),
+            events::Wake::Sent => {
+                events::Wake::Sent.dispatch::<KeyTag<0>, _>(
+                    Pin::new(&mut self.get_mut().inner),
+                    state,
+                    conn,
+                    driver,
+                );
+            }
+            events::Wake::Eof(end) => {
+                let this = self.get_mut();
+                events::Wake::Eof(end).dispatch::<KeyTag<0>, _>(
+                    Pin::new(&mut this.inner),
+                    state,
+                    conn,
+                    driver,
+                );
+                if let Some(ended) = this.ended.take() {
+                    ended();
+                }
+            }
+            _ => {}
+        }
     }
 }

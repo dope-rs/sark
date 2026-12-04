@@ -2,6 +2,8 @@ use sark::http::payload::response::status::Code;
 
 #[sark::request]
 pub struct EchoRequest {
+    #[query("n", default = "0")]
+    pub n: u64,
     #[raw_body]
     pub payload: storage::Shared,
 }
@@ -30,6 +32,6 @@ pub fn probe<#[body] B>(req: EchoRequest) -> EchoResponse<B> {
 
 sark::define_router! {
     pub ProbeRouter => {
-        POST "/probe" => probe,
+        POST "/probe" => request(query) probe,
     }
 }

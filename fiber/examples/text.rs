@@ -83,7 +83,7 @@ pub(super) fn list<'d>(rows: &Collection<'_, 'd, User>) -> Result<String, Error<
     let max = usage
         .bytes()
         .get()
-        .saturating_add(usage.values().get().saturating_mul(5));
+        .saturating_add(usage.values().saturating_mul(5));
     if let Err(error) = text.try_reserve_exact(max) {
         for row in rows.iter() {
             row?;

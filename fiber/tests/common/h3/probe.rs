@@ -92,6 +92,42 @@ impl<I: Copy, D: Fn(&dyn fmt::Debug), const ID: u8> failure::Sink<id::Handle<I, 
 impl<'d, D: Fn(&dyn fmt::Debug), const ID: u8> server::Mode<'d, ID> for Stream<'_, D> {}
 
 impl<D> Probe<'_, D> {
+    pub fn no_fields(self) -> Result<Observed<Self>, Failure> {
+        self.0.write()?.network.protocol.ingress.field_section_bytes = 0;
+        Ok(Observed::new(self))
+    }
+
+    pub fn block_uni(self) -> Result<Observed<Self>, Failure> {
+        {
+            let mut proof = self.0.write()?;
+            let params = &mut proof.network.connect[0].params;
+            *params = params
+                .to_builder()
+                .stream_uni(0)
+                .try_build()
+                .map_err(Failure::Params)?;
+            assert_eq!(params.flow().stream_uni().get(), 0);
+        }
+        Ok(Observed::new(self))
+    }
+
+    pub fn limit_uni(self, streams: u64) -> Result<failure::Quiet<Self>, Failure> {
+        use sark_h3::manifold::server::failure::Quiet;
+        {
+            let mut proof = self.0.write()?;
+            if streams == 1 {
+                proof.network.protocol.qpack.decoder.table_bytes = 1024;
+            }
+            let params = &mut proof.network.connect[0].params;
+            *params = params
+                .to_builder()
+                .uni_count(streams)
+                .try_build()
+                .map_err(Failure::Params)?;
+        }
+        Ok(Quiet::new(self))
+    }
+
     pub fn qpack(self) -> Result<Observed<Self>, Failure> {
         {
             let mut proof = self.0.write()?;

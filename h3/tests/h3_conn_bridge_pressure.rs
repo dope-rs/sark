@@ -2,12 +2,11 @@ use sark_h3::conn::Error;
 use sark_http::field::literal;
 use sark_http::field::metadata::block;
 
-use crate::common::{
-    conn::bridge::{Pair, certificate, try_receive, try_send},
-    field::entry,
-};
+use crate::common::{conn::bridge::Pair, field::entry};
 
 pub mod common;
+
+use dope_quic::conn::life::options::{Config, Options};
 
 use std::time::{Duration, Instant};
 
@@ -17,52 +16,54 @@ use sark_h3::{
     link::Flush,
     manifold::Session,
 };
-use sark_http::payload::response::Body as _;
 
 #[test]
-fn settle_preserves_write_quantum() {
-    for (limit, flush, remaining) in [(192, Flush::Blocked, 1), (195, Flush::Drained, 0)] {
-        let options = Pair::try_config()
-            .expect("QUIC options")
-            .into_builder()
-            .send_bytes(limit)
-            .try_build()
-            .expect("write budget");
+fn settle_honors_quantum() {
+    for (limit, flush, staged) in [(192, Flush::Blocked, 1), (195, Flush::Drained, 0)] {
+        let mut options = Config::from(Pair::try_config().expect("QUIC options"));
+        options.streams.max_send_bytes = limit;
+        let options = Options::try_from(options).expect("write budget");
         let Pair {
             client: mut quic, ..
-        } = Pair::try_with(
-            Pair::try_config().expect("QUIC options"),
-            options,
-            certificate,
-        )
-        .expect("QUIC pair");
-        let mut session = Session::new().expect("H3 session");
-        let target = session.egress().open(&mut quic).expect("request stream");
-        let id = target.stream_id();
-        {
-            let mut stream = session.send().bind(target).expect("request owner");
-            for _ in 0..65 {
-                stream
-                    .owned(vec![1], Boundary::More)
-                    .expect("staged output");
+        } = Pair::try_with(Pair::try_config().expect("QUIC options"), options).expect("QUIC pair");
+        let mut session = Session::<_, block::Response>::new().expect("H3 session");
+        quic.access(|mut scope| {
+            let target = session
+                .egress()
+                .open_scope(&mut scope)
+                .expect("request stream");
+            let id = target.stream_id();
+            {
+                let mut stream = session.send().bind(target).expect("request owner");
+                for _ in 0..65 {
+                    stream
+                        .owned(vec![1], Boundary::More)
+                        .expect("staged output");
+                }
             }
-        }
-        assert!(matches!(
-            session.egress().flush(&mut quic),
-            Ok(Flush::Pending)
-        ));
-        let held = session.h3().retained(id).expect("pending ownership");
-        assert_eq!(
-            (held.logical_bytes, held.resident_bytes, held.owners),
-            (33, 33, 33)
-        );
-        assert!(session.egress().settle(&mut quic).expect("settled output") == flush);
-        let held = session.h3().retained(id).expect("remaining ownership");
-        assert_eq!(
-            (held.logical_bytes, held.resident_bytes, held.owners),
-            (remaining, remaining, remaining)
-        );
-        assert_eq!(session.h3().wire_len(), 3 * remaining);
+            assert!(matches!(
+                session.egress().flush_scope(&mut scope),
+                Ok(Flush::Pending)
+            ));
+            let held = session.h3().retained(id).expect("pending ownership");
+            assert_eq!(
+                (held.logical_bytes, held.resident_bytes, held.owners),
+                (33, 33, 33)
+            );
+            assert!(
+                session
+                    .egress()
+                    .settle_scope(&mut scope)
+                    .expect("settled output")
+                    == flush
+            );
+            let held = session.h3().retained(id).expect("remaining ownership");
+            assert_eq!(
+                (held.logical_bytes, held.resident_bytes, held.owners),
+                (staged, staged, staged)
+            );
+            assert_eq!(session.h3().wire_len(), 3 * staged);
+        });
     }
 }
 
@@ -70,24 +71,17 @@ fn settle_preserves_write_quantum() {
 fn ack_wakes_retry() {
     const DATA_WIRE_BYTES: usize = 10;
 
-    let opts = Pair::try_config()
-        .expect("bridge options")
-        .into_builder()
-        .send_bytes(DATA_WIRE_BYTES)
-        .resident(64)
-        .send_parts(4)
-        .try_build()
-        .expect("bridge backpressure stream limits");
+    let mut opts = Config::from(Pair::try_config().expect("bridge options"));
+    opts.streams.max_send_bytes = DATA_WIRE_BYTES;
+    opts.streams.max_send_resident = 64;
+    opts.streams.send_segments = 4;
+    let opts = Options::try_from(opts).expect("bridge backpressure stream limits");
     let Pair {
         mut server,
         mut client,
         mut space,
-    } = Pair::try_with(
-        opts,
-        Pair::try_config().expect("bridge options"),
-        certificate,
-    )
-    .expect("QUIC bridge fixture");
+    } = Pair::try_with(opts, Pair::try_config().expect("bridge options"))
+        .expect("QUIC bridge fixture");
     let mut h3 = Session::<_, block::Plan>::with_config(options::Config {
         ingress: options::Ingress {
             field_section_bytes: 16_383,
@@ -103,41 +97,35 @@ fn ack_wakes_retry() {
     let mut peer = Session::<_, block::Response>::new()
         .expect("fixed bridge scenario must create a client session");
 
-    h3.egress()
-        .start(&mut server)
+    server
+        .access(|mut scope| h3.egress().start_scope(&mut scope))
         .expect("server control stream must be admissible");
-    peer.egress()
-        .start(&mut client)
+    client
+        .access(|mut scope| peer.egress().start_scope(&mut scope))
         .expect("client control stream must be admissible");
     let set_at = Instant::now() + Duration::from_secs(1);
-    try_send(&mut space, &mut client, &mut server, set_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
-    try_send(&mut space, &mut server, &mut client, set_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut peer, &mut client).expect("HTTP/3 bridge ingress");
+    Pair::try_send(&mut space, &mut client, &mut server, set_at).expect("QUIC bridge transfer");
+    Pair::try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
+    Pair::try_send(&mut space, &mut server, &mut client, set_at).expect("QUIC bridge transfer");
+    Pair::try_receive(&mut peer, &mut client).expect("HTTP/3 bridge ingress");
     let set_ack = client.view().send_at(set_at + Duration::from_millis(1));
-    try_send(&mut space, &mut client, &mut server, set_ack, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
+    Pair::try_send(&mut space, &mut client, &mut server, set_ack).expect("QUIC bridge transfer");
+    Pair::try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
+    assert_eq!(server.view().send().charge().wire_bytes, 0);
     assert_eq!(
-        server.view().with_streams(|view| view.usage().wire_bytes()),
-        0
-    );
-    assert_eq!(
-        server.view().with_streams(|view| view.usage().cached()),
+        server.view().send().cached(),
         0,
         "H3 ownership-transfer output must never enter QUIC's copy cache",
     );
 
-    server.with_scope(|mut scope| {
+    server.access(|mut scope| {
         let settings = h3
             .ingress()
             .consume(&mut scope, |event| matches!(event, Event::Settings(_)))
             .expect("server SETTINGS");
         assert!(matches!(settings, Step::Item(true)));
     });
-    client.with_scope(|mut scope| {
+    client.access(|mut scope| {
         let settings = peer
             .ingress()
             .consume(&mut scope, |event| matches!(event, Event::Settings(_)))
@@ -145,9 +133,8 @@ fn ack_wakes_retry() {
         assert!(matches!(settings, Step::Item(true)));
     });
 
-    let target = peer
-        .egress()
-        .open(&mut client)
+    let target = client
+        .access(|mut scope| peer.egress().open_scope(&mut scope))
         .expect("request stream must be admissible");
     let request = target.stream_id();
     let mut target = peer
@@ -172,14 +159,16 @@ fn ack_wakes_retry() {
             == charge
     );
     assert!(
-        matches!(peer.egress().flush(&mut client), Ok(Flush::Drained)),
+        matches!(
+            client.access(|mut scope| peer.egress().flush_scope(&mut scope)),
+            Ok(Flush::Drained)
+        ),
         "request headers must flush"
     );
     let req_at = set_ack + Duration::from_millis(1);
-    try_send(&mut space, &mut client, &mut server, req_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
-    server.with_scope(|mut scope| {
+    Pair::try_send(&mut space, &mut client, &mut server, req_at).expect("QUIC bridge transfer");
+    Pair::try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
+    server.access(|mut scope| {
         let headers = h3
             .ingress()
             .consume(&mut scope, |event| {
@@ -206,23 +195,21 @@ fn ack_wakes_retry() {
         .expect("response headers must be encodable");
     assert!(h3.h3().retained(request).expect("original retained charge") == charge);
     assert!(
-        matches!(h3.egress().flush(&mut server), Ok(Flush::Drained)),
+        matches!(
+            server.access(|mut scope| h3.egress().flush_scope(&mut scope)),
+            Ok(Flush::Drained)
+        ),
         "response headers must flush"
     );
     let head_at = req_at + Duration::from_millis(1);
-    try_send(&mut space, &mut server, &mut client, head_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut peer, &mut client).expect("HTTP/3 bridge ingress");
+    Pair::try_send(&mut space, &mut server, &mut client, head_at).expect("QUIC bridge transfer");
+    Pair::try_receive(&mut peer, &mut client).expect("HTTP/3 bridge ingress");
     let head_ack = client.view().send_at(head_at + Duration::from_millis(1));
-    try_send(&mut space, &mut client, &mut server, head_ack, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
-    assert_eq!(
-        server.view().with_streams(|view| view.usage().wire_bytes()),
-        0
-    );
-    assert_eq!(server.view().with_streams(|view| view.usage().cached()), 0);
-    client.with_scope(|mut scope| {
+    Pair::try_send(&mut space, &mut client, &mut server, head_ack).expect("QUIC bridge transfer");
+    Pair::try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
+    assert_eq!(server.view().send().charge().wire_bytes, 0);
+    assert_eq!(server.view().send().cached(), 0);
+    client.access(|mut scope| {
         let headers = peer.ingress().consume(&mut scope, |event| {
             matches!(event, Event::Headers { message, .. } if message.stream_id() == request)
         }).expect("response headers");
@@ -233,33 +220,27 @@ fn ack_wakes_retry() {
         .owned(request, vec![1; 8], Boundary::More)
         .expect("first response segment must be admissible");
     assert!(
-        matches!(h3.egress().flush(&mut server), Ok(Flush::Drained)),
+        matches!(
+            server.access(|mut scope| h3.egress().flush_scope(&mut scope)),
+            Ok(Flush::Drained)
+        ),
         "first response segment must flush"
     );
-    assert_eq!(
-        server.view().with_streams(|view| view.usage().wire_bytes()),
-        10
-    );
-    assert_eq!(
-        server.view().with_streams(|view| view.usage().segments()),
-        2
-    );
+    assert_eq!(server.view().send().charge().wire_bytes, 10);
+    assert_eq!(server.view().send().charge().segments, 2);
 
     h3.send()
         .owned(request, vec![2; 8], Boundary::More)
         .expect("second response segment must enter H3 staging");
     assert!(
-        matches!(h3.egress().flush(&mut server), Ok(Flush::Blocked)),
+        matches!(
+            server.access(|mut scope| h3.egress().flush_scope(&mut scope)),
+            Ok(Flush::Blocked)
+        ),
         "saturated response flush must report backpressure"
     );
-    assert_eq!(
-        server.view().with_streams(|view| view.usage().wire_bytes()),
-        10
-    );
-    assert_eq!(
-        server.view().with_streams(|view| view.usage().segments()),
-        2
-    );
+    assert_eq!(server.view().send().charge().wire_bytes, 10);
+    assert_eq!(server.view().send().charge().segments, 2);
     assert_eq!(h3.h3().wire_len(), 10);
     assert_eq!(h3.h3().resident_len(), 8);
     let held = h3
@@ -269,143 +250,86 @@ fn ack_wakes_retry() {
     assert_eq!(held.logical_bytes, 8);
     assert_eq!(held.resident_bytes, 8);
     assert_eq!(held.owners, 1);
-    assert!(
-        h3.send().owned(request, vec![3], Boundary::End)
-            == Err(Error::BudgetWire {
-                retained: 10,
-                additional: 3,
-                limit: DATA_WIRE_BYTES + 1,
-            }),
+    assert_eq!(
+        h3.send().owned(request, vec![3], Boundary::End),
+        Err(Error::BudgetWire {
+            retained: 10,
+            additional: 3,
+            limit: DATA_WIRE_BYTES + 1,
+        }),
         "the owner waiting below QUIC must remain charged to H3",
     );
     assert!(h3.h3().retained(request).expect("original retained charge") == held);
 
-    let first_at = head_ack + Duration::from_millis(1);
-    try_send(&mut space, &mut server, &mut client, first_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut peer, &mut client).expect("HTTP/3 bridge ingress");
-    client.with_scope(|mut scope| {
-        let data = peer
-            .ingress()
-            .consume(&mut scope, |event| {
-                matches!(event, Event::Data { message, data }
-                if message.stream_id() == request
-                    && message.boundary() == Boundary::More
-                    && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq([1; 8].iter().copied()))
-            })
-            .expect("first response segment");
-        assert!(matches!(data, Step::Item(true)));
-    });
-    let ack_one = client.view().send_at(first_at + Duration::from_millis(1));
-    try_send(&mut space, &mut client, &mut server, ack_one, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
-    assert_eq!(
-        server.view().with_streams(|view| view.usage().wire_bytes()),
-        10
-    );
-    assert_eq!(
-        server.view().with_streams(|view| view.usage().cached()),
-        0,
-        "ACK must release the first H3 owners instead of retaining them as cache",
-    );
-    assert_eq!(h3.h3().wire_len(), 0);
-    assert_eq!(h3.h3().resident_len(), 0);
-    assert!(
-        h3.h3()
-            .retained(request)
-            .is_ok_and(|charge| charge.is_empty())
-    );
-    assert!(
-        matches!(h3.egress().flush(&mut server), Ok(Flush::Drained)),
-        "ACK retry must flush"
-    );
+    let mut ack = head_ack;
+    let flights: [(&[u8], Boundary, usize); 3] = [
+        (&[1; 8], Boundary::More, 10),
+        (&[2; 8], Boundary::More, 3),
+        (&[3], Boundary::End, 0),
+    ];
+    for (turn, (expected, boundary, wire)) in flights.into_iter().enumerate() {
+        let at = ack + Duration::from_millis(1);
+        Pair::try_send(&mut space, &mut server, &mut client, at).expect("response transfer");
+        Pair::try_receive(&mut peer, &mut client).expect("response ingress");
+        client.access(|mut scope| {
+            let received = peer
+                .ingress()
+                .consume(&mut scope, |event| {
+                    matches!(event, Event::Data { message, data: Some(data) }
+                    if message.stream_id() == request && message.boundary() == boundary
+                        && data.into_iter().flatten().eq(expected))
+                })
+                .expect("response DATA");
+            assert!(matches!(received, Step::Item(true)));
+            if boundary == Boundary::End {
+                assert!(matches!(
+                    peer.ingress()
+                        .consume(&mut scope, |_| ())
+                        .expect("client events"),
+                    Step::Idle
+                ));
+            }
+        });
 
-    h3.send()
-        .owned(request, vec![3], Boundary::End)
-        .expect("the accepted retry releases its exact H3 staging charge");
-    assert!(
-        matches!(h3.egress().flush(&mut server), Ok(Flush::Blocked)),
-        "terminal response segment must report backpressure"
-    );
-    let tail = h3
-        .h3()
-        .retained(request)
-        .expect("terminal response owner charge must be measurable");
-    assert_eq!(tail.logical_bytes, 1);
-    assert_eq!(tail.resident_bytes, 1);
-    assert_eq!(tail.owners, 1);
+        ack = client.view().send_at(at + Duration::from_millis(1));
+        Pair::try_send(&mut space, &mut client, &mut server, ack).expect("ACK transfer");
+        Pair::try_receive(&mut h3, &mut server).expect("ACK ingress");
+        assert_eq!(server.view().send().charge().wire_bytes, wire);
+        assert_eq!(server.view().send().cached(), 0);
+        assert!(
+            h3.h3()
+                .retained(request)
+                .expect("released H3 owner")
+                .is_empty()
+        );
 
-    let next_at = ack_one + Duration::from_millis(1);
-    try_send(&mut space, &mut server, &mut client, next_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut peer, &mut client).expect("HTTP/3 bridge ingress");
-    client.with_scope(|mut scope| {
-        let data = peer
-            .ingress()
-            .consume(&mut scope, |event| {
-                matches!(event, Event::Data { message, data }
-                if message.stream_id() == request
-                    && message.boundary() == Boundary::More
-                    && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq([2; 8].iter().copied()))
-            })
-            .expect("second response segment");
-        assert!(matches!(data, Step::Item(true)));
-    });
-    let ack_two = client.view().send_at(next_at + Duration::from_millis(1));
-    try_send(&mut space, &mut client, &mut server, ack_two, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
-    assert_eq!(
-        server.view().with_streams(|view| view.usage().wire_bytes()),
-        3
-    );
-    assert_eq!(server.view().with_streams(|view| view.usage().cached()), 0);
+        if turn == 0 {
+            assert_eq!(h3.h3().wire_len(), 0);
+            assert_eq!(h3.h3().resident_len(), 0);
+            server.access(|mut scope| {
+                assert!(matches!(
+                    h3.egress().flush_scope(&mut scope),
+                    Ok(Flush::Drained)
+                ));
+                h3.send()
+                    .owned(request, vec![3], Boundary::End)
+                    .expect("the accepted retry releases its exact H3 staging charge");
+                assert!(matches!(
+                    h3.egress().flush_scope(&mut scope),
+                    Ok(Flush::Blocked)
+                ));
+            });
+            let tail = h3.h3().retained(request).expect("staged terminal owner");
+            assert_eq!(
+                (tail.logical_bytes, tail.resident_bytes, tail.owners),
+                (1, 1, 1)
+            );
+        }
+    }
+    assert_eq!(server.view().send().charge().resident_bytes, 0);
+    assert!(server.access(|scope| scope.registry().handle(request).is_none()));
     assert!(
-        h3.h3()
-            .retained(request)
-            .is_ok_and(|charge| charge.is_empty())
+        server.view().output().lifecycle.state.is_ready()
+            && client.view().output().lifecycle.state.is_ready()
     );
-
-    let last_at = ack_two + Duration::from_millis(1);
-    try_send(&mut space, &mut server, &mut client, last_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut peer, &mut client).expect("HTTP/3 bridge ingress");
-    client.with_scope(|mut scope| {
-        let data = peer
-            .ingress()
-            .consume(&mut scope, |event| {
-                matches!(event, Event::Data { message, data }
-                if message.stream_id() == request
-                    && matches!(message.boundary(), Boundary::End)
-                    && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq([3].iter().copied()))
-            })
-            .expect("terminal response segment");
-        assert!(matches!(data, Step::Item(true)));
-        assert!(matches!(
-            peer.ingress()
-                .consume(&mut scope, |_| ())
-                .expect("client events"),
-            Step::Idle
-        ));
-    });
-    let ack_last = client.view().send_at(last_at + Duration::from_millis(1));
-    try_send(&mut space, &mut client, &mut server, ack_last, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
-    assert_eq!(
-        server.view().with_streams(|view| view.usage().wire_bytes()),
-        0
-    );
-    assert_eq!(server.view().with_streams(|view| view.usage().active()), 0);
-    assert_eq!(server.view().with_streams(|view| view.usage().cached()), 0);
-    server.with_scope(|mut scope| {
-        assert!(scope.streams().resident().handle(request).is_none());
-    });
-    assert!(
-        h3.h3()
-            .retained(request)
-            .is_ok_and(|charge| charge.is_empty())
-    );
-    assert!(server.view().lifecycle().is_ready() && client.view().lifecycle().is_ready());
 }

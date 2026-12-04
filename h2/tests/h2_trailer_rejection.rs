@@ -11,7 +11,6 @@ use common::session::{Connect, Serve};
 use dope_test::harness::server::Pair;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    conn::CLIENT_PREFACE,
     frame::{
         Block,
         controls::RstStream,
@@ -21,7 +20,7 @@ use sark_h2::{
     hpack::encode::{Encoder, Mode},
     stream::Id,
 };
-use sark_http::field::metadata::map::record::Entry;
+use sark_http::{field::metadata::map::record::Entry, preface::CLIENT_PREFACE};
 
 use crate::common::{
     INITIAL_SETTINGS,

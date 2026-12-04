@@ -169,14 +169,16 @@ fn window_resumes_data() {
     }
     assert_eq!(sent, 65_535);
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Control::new(0)
                 .try_window(100_000)
                 .expect("protocol fixture"),
         )
         .expect("protocol scenario precondition");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Control::new(id.into_u32())
                 .try_window(100_000)
@@ -196,7 +198,8 @@ fn settings_adjust_window() {
     let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_headers(Boundary::More, frame::Block::End)
@@ -204,10 +207,14 @@ fn settings_adjust_window() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(3, &block)
                 .try_headers(Boundary::More, frame::Block::End)
@@ -215,7 +222,10 @@ fn settings_adjust_window() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
 
@@ -234,7 +244,8 @@ fn settings_adjust_window() {
     let peer = Controls::new(Ack::Required)
         .try_settings(&[(SettingId::InitialWindowSize as u16, 100_000)])
         .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&peer)
         .expect("protocol scenario precondition");
 

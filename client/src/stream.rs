@@ -1,4 +1,4 @@
-use std::{convert::Infallible, num::NonZero, task};
+use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, task};
 
 use crate::{Error, Failure, Safety, capacity, protocol::response, timeout};
 use dope::core::driver::schedule::clock::Check;
@@ -15,8 +15,8 @@ use dope::{
         port::{self, Slot, error::Write},
     },
 };
-use dope_fiber::reply::recv;
-use o3::buffer::pool;
+use dope_fiber::reply::{self, recv, usage::Usage};
+use o3::{buffer::pool, mem::slot};
 
 use crate::{
     config::report,
@@ -38,13 +38,14 @@ pub struct Stream<
 > {
     conn: conn::Id<'d, ID>,
     reply: Option<
-        recv::Registration<
-            'app,
-            'd,
-            net::Outcome<'d, <F as report::Policy<E>>::Stored>,
-            dope_fiber::reply::usage::Usage,
-            net::Outcome<'d, <F as report::Policy<E>>::Stored>,
-            Kind,
+        reply::raw::Receiver<
+            &'app reply::raw::Arena<
+                'd,
+                net::Outcome<'d, <F as report::Policy<E>>::Stored>,
+                Usage,
+                net::Outcome<'d, <F as report::Policy<E>>::Stored>,
+                Kind,
+            >,
         >,
     >,
     io: &'app port::Port<'d, pool::Cursor, ID>,
@@ -93,14 +94,14 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Stream<'app, 'd, B, ID> {
         let conn = claim.connection();
         let lane = claim.lane();
         let (wire, kind) = req.into_parts();
-        let mut slot_storage = std::mem::MaybeUninit::uninit();
+        let mut storage = MaybeUninit::uninit();
         let item = match Slot::try_new(
             io,
             claim.region(),
             conn,
             wire,
             (),
-            o3::mem::slot::raw::Vacant::new(&mut slot_storage),
+            slot::raw::Vacant::new(&mut storage),
         ) {
             Ok(item) => item,
             Err(rejected) => {
@@ -124,9 +125,13 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Stream<'app, 'd, B, ID> {
         check
             .check()
             .map_err(|elapsed| Error::Timeout(timeout::Phase::Dispatch.expire(elapsed)))?;
-        let reply = lane
-            .register(item.get_mut().token(), [recv::Accepted::Payload], kind)
-            .map_err(Error::Reply)?;
+        let reply = reply::raw::Receiver::try_new(
+            lane,
+            item.get_mut().token(),
+            [recv::Accepted::Payload],
+            kind,
+        )
+        .map_err(Error::Reply)?;
         let stream = Stream {
             conn,
             reply: Some(reply),

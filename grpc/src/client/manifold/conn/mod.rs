@@ -7,7 +7,7 @@ use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::ready;
 use dope::core::{driver, driver::Seed};
 use dope::manifold::client::app::request;
-use dope::manifold::client::session::response::flow;
+use dope::manifold::client::session::response;
 use dope::manifold::client::{close, conn};
 use dope::manifold::network::conn::egress::pair;
 use o3::buffer::{pool, resident, segments};
@@ -137,8 +137,8 @@ impl<'d, ID: Identity> ops::DerefMut for State<'d, ID> {
     }
 }
 impl<'d> Pending<'d> {
-    pub(in crate::client::manifold) fn resume<ID: Identity>(
-        pending: &mut flow::Pending<Self>,
+    pub(in crate::client::manifold) fn settle<ID: Identity>(
+        mut pending: response::raw::Ready<'_, Self>,
         port: &Port<'d, ID>,
         conn: conn::Id<'d, ID>,
         close: &impl close::Request,
@@ -147,16 +147,10 @@ impl<'d> Pending<'d> {
         let shared = &port.shared;
         let state = driver.state_token().borrow_mut(&shared.state);
         port.shared.drain(state);
-        let item = match pending {
-            flow::Pending::Ready(item) | flow::Pending::Blocked(item) => item,
-            _ => return,
-        };
+        let item = pending.get_mut();
         if let Some(active) = state.phase.get_mut(conn) {
             let output = active.has_output();
-            let result = match item {
-                Self::Owner(_) => active.session.ingest(item, &shared.completion_waiters),
-                Self::Resume => active.session.resume(&shared.completion_waiters),
-            };
+            let result = active.session.ingest(item, &shared.completion_waiters);
             if !output && active.has_output() {
                 active.wake();
             }
@@ -167,20 +161,20 @@ impl<'d> Pending<'d> {
                     } else if active.session.ingress.closed
                         && active.session.calls.responses().next().is_none()
                     {
-                        *pending = flow::Pending::default();
+                        pending.clear();
                         close.request(close::Directive::reconnect(close::Reason::Remote));
                     } else {
-                        *pending = flow::Pending::default();
+                        pending.clear();
                     }
                 }
                 Err(status) => {
-                    *pending = flow::Pending::default();
+                    pending.clear();
                     state.fail(conn, error::Error::Protocol(status));
                     close.request(close::Directive::reconnect(close::Reason::Protocol));
                 }
             }
         } else {
-            *pending = flow::Pending::default();
+            pending.clear();
         }
         port.shared.wake();
         port.shared.wake_space(state);

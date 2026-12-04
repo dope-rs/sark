@@ -17,6 +17,7 @@ pub mod common;
 use std::num::NonZero;
 
 use dope_quic::wire::stream::Id;
+use o3::buffer::write::Sink as _;
 use o3::depot::{capacity, queue::group};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
@@ -258,18 +259,19 @@ fn dynamic_batch_decodes() {
                 .headers(Id::ZERO, Authority, Boundary::End)
                 .expect("originating request");
             let mut wire = Vec::new();
-            STREAM_TYPE_QPACK_ENCODER.encode(&mut wire).expect("varint");
+            wire.write_slice(STREAM_TYPE_QPACK_ENCODER.pack().as_ref())
+                .expect("encoder stream prefix");
             Instruction::Capacity(256)
                 .try_encode(&mut wire)
                 .expect("QPACK fixture");
-            wire.extend(qpack.into_bytes());
+            wire.extend(qpack.try_bytes().expect("H3 wire bytes"));
             Receive::new(&mut receiver)
                 .owned(Id::new(3).expect("stream id"), wire, Boundary::More)
                 .expect("fixed atomic QPACK scenario must succeed");
             Receive::new(&mut receiver)
                 .owned(
                     Id::new(0).expect("stream id"),
-                    headers.into_bytes(),
+                    headers.try_bytes().expect("H3 wire bytes"),
                     Boundary::More,
                 )
                 .expect("fixed atomic QPACK scenario must succeed");

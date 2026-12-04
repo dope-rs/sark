@@ -2,8 +2,11 @@ use std::num::NonZero;
 
 use dope::core::driver::settings;
 use dope::manifold::app::receive::limits::Budget;
-use sark_core::body::{self, credit::Limits};
-use sark_http::field::metadata::block;
+use sark_core::{
+    body::{self, credit::Limits},
+    request, route,
+};
+use sark_http::field::metadata::{block, section::storage};
 #[doc(hidden)]
 pub use target::Target;
 
@@ -22,6 +25,10 @@ pub mod service;
 pub mod state;
 mod target;
 pub mod task;
+
+type RequestHead<Q> = <<Q as route::Schema>::Head as request::Projection<Q>>::Data<storage::Bytes>;
+type ParsedHead<Q> =
+    request::raw::Parsed<request::Head<storage::Bytes, <Q as route::Schema>::Frame>, Q>;
 
 /// HTTP/2 request, connection, and outbound bounds.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,8 +67,6 @@ impl Config {
     }
 }
 
-const EVENT_CAPACITY: usize = 64;
-
 /// Server limits and protocol settings awaiting joint connection admission.
 pub struct Plan<I = settings::Receive, L = Config, P = config::Config> {
     config: L,
@@ -74,10 +79,7 @@ impl Plan {
         Ok(Self {
             config: config.validate()?,
             receive,
-            protocol: config::Config {
-                event_capacity: EVENT_CAPACITY,
-                ..config::Config::default()
-            },
+            protocol: config::Config::default(),
         })
     }
 

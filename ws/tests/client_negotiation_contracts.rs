@@ -1,7 +1,8 @@
-use dope::core::platform::thread;
-use dope::runtime::process;
 use common::client::Failure;
 use common::client::Goal;
+use dope::core::platform::thread;
+use dope::runtime::process;
+use dope_test::reclaim;
 pub mod common;
 
 use common::client::Probe;
@@ -40,18 +41,21 @@ fn handshake_error_survives() -> Result<(), Failure> {
             .expect("read timeout");
         assert_eq!(stream.read(&mut [0; 1]).expect("closed handshake"), 0);
     };
-    thread::raw::scope(peer, process::STACK, |join| {
+    thread::Join::scope(peer, process::STACK, |join| {
         let result = (|| {
             let config = client::Config::new("localhost", "/");
             let config = config.expect("endpoint");
             let probe = Probe::new(address, config)
                 .with_headers(vec![("X-Large".into(), "x".repeat(16 * 1024))]);
             let probe = probe.expect("headers");
-            let seen = probe.run(Goal::Close, &mut (), |native| {
-                native.expect("native WebSocket runtime")
+            let mut retired = reclaim::Events::default();
+            let seen = probe.run(Goal::Close, &mut retired, |native| {
+                native
+                    .expect("native WebSocket runtime")
                     .expect("WebSocket connector")
                     .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause()))
             })?;
+            retired.assert_stop();
             assert!(matches!(
                 seen.close(),
                 Some(client::CloseReason::Handshake(client::Error::Header(

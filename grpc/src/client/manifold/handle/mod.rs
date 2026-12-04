@@ -320,9 +320,8 @@ where
     'd: 'target,
 {
     if result.is_pending() {
-        port.shared
-            .sender_waiters
-            .try_register::<0>(lease, wake)
+        lease
+            .try_register::<0>(&port.shared.sender_waiters, wake)
             .map_err(error::Error::Sender)?;
     }
     result

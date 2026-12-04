@@ -48,7 +48,7 @@ fn selected_stops_redial() {
         );
     };
 
-    thread::raw::scope(peer, process::STACK, |join| {
+    thread::Join::scope(peer, process::STACK, |join| {
         let result = (|| {
             let events = Trace::new();
             let closed = Gate::new();
@@ -109,9 +109,14 @@ fn selected_stops_redial() {
                             .expect("peer completed send");
                     },
                     &mut (),
-                    |native| native.expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
+                    |native| {
+                        native
+                            .expect("native WebSocket runtime")
+                            .expect("WebSocket connector")
+                            .unwrap_or_else(|error| {
+                                panic!("WebSocket session: {:?}", error.cause())
+                            })
+                    },
                 )
                 .expect("client setup");
         })();

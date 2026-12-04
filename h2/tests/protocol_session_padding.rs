@@ -37,17 +37,22 @@ fn padding_debits_wire() {
         .try_prime()
         .expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(1, &block)
             .try_headers(Boundary::More, Block::End)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    assert!(conn.ingress().poll_event().is_some());
+    assert!(
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some()
+    );
     conn.transfer().drain(usize::MAX);
     let conn_old = conn.status().flow().recv_window().value();
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(1, b"x")
             .try_padded(Boundary::End, 2)
             .expect("protocol fixture"),
@@ -55,12 +60,14 @@ fn padding_debits_wire() {
     .as_ref()
     .expect("test operation must succeed");
 
-    assert!(matches!(conn.ingress().poll_event(), Some(Event::Data {
+    assert!(
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Data {
             data,
             boundary: Boundary::End,
             ..
         })
-            if data.chunks().flatten().eq(b"x".iter())));
+            if data.chunks().flatten().eq(b"x".iter()))
+    );
     assert_eq!(conn.status().flow().recv_window().value(), conn_old - 4);
     assert_eq!(
         conn.status()
@@ -87,17 +94,22 @@ fn padding_resets_stream() {
         .try_prime()
         .expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(1, &block)
             .try_headers(Boundary::More, Block::End)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    assert!(conn.ingress().poll_event().is_some());
+    assert!(
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some()
+    );
     conn.transfer().drain(usize::MAX);
     let conn_old = conn.status().flow().recv_window().value();
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(1, b"x")
             .try_padded(Boundary::More, 2)
             .expect("protocol fixture"),
@@ -113,22 +125,21 @@ fn padding_resets_stream() {
     );
     assert_eq!(conn.status().flow().recv_window().value(), conn_old - 4);
     assert!(
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::StreamReset {
+        stream_id,
+        error: ErrorCode::FlowControl,
+        retired: None,
+        validation: None,
+    }) if stream_id.id() == Id::FIRST_CLIENT)
+    );
+    assert!(
         !conn
             .status()
             .streams()
             .get(Id::new(1).expect("fixture domain"))
             .is_some()
     );
-    assert!(matches!(
-        conn.ingress().poll_event(),
-        Some(Event::StreamReset {
-            stream_id,
-            error: ErrorCode::FlowControl,
-            retired: None,
-            validation: None,
-        }) if stream_id.id() == Id::FIRST_CLIENT
-    ));
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }
 
 #[test]
@@ -146,14 +157,19 @@ fn padding_overflows_conn() {
         .try_prime()
         .expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(1, &block)
             .try_headers(Boundary::More, Block::End)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    assert!(conn.ingress().poll_event().is_some());
+    assert!(
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some()
+    );
     conn.transfer().drain(usize::MAX);
     let content = vec![0; 65_534];
     assert!(matches!(
@@ -167,7 +183,7 @@ fn padding_overflows_conn() {
             amount: 65_536,
         }))
     ));
-    (conn.ingress().resume())
+    let _ = (conn.ingress().resume())
         .as_ref()
         .expect("test operation must succeed");
 }

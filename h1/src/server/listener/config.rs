@@ -52,7 +52,7 @@ where
                     no_delay: Some(Switch::On),
                     ..Default::default()
                 },
-                transport: tcp::Config::for_tcp(Some(socket::Reuse::Port), None),
+                transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
                 egress: Default::default(),
             },
             head,

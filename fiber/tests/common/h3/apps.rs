@@ -103,21 +103,23 @@ pub(crate) struct MetadataReq {
 
 #[sark_fiber::response(raw)]
 #[header("content-type", "text/plain")]
-pub(crate) struct Metadata<'a> {
+pub(crate) struct Metadata<'d> {
     status: status::Code,
-    body: &'a [u8],
+    body: fixed::Body<'d>,
 }
 
 #[sark_fiber::handler]
 pub(crate) fn metadata(request: MetadataReq) -> Metadata<'d> {
-    Metadata {
-        status: status::Code::OK,
-        body: if request.authority == b"x" && request.name == b"alice" && request.length == Some(0)
-        {
+    let body = fixed::Body::new(
+        if request.authority == b"x" && request.name == b"alice" && request.length == Some(0) {
             b"hello-h3"
         } else {
             b"missing-header"
         },
+    );
+    Metadata {
+        status: status::Code::OK,
+        body,
     }
 }
 
@@ -129,8 +131,8 @@ pub(crate) fn stop_stream<'d, const DOMAIN: u8, B: Recv>(
     code: frame::ErrorCode,
 ) -> Result<(), Error> {
     let code = Code::from_u16(code.wire_code());
-    let stream = conn.resolve_recv(id)?;
-    conn.stop(stream, code)
+    let stream = conn.registry().resolve_recv(id)?;
+    conn.sender().stop(stream, code)
 }
 
 pub(crate) fn cancel_stream<'d, const DOMAIN: u8, B: Recv>(
@@ -139,10 +141,10 @@ pub(crate) fn cancel_stream<'d, const DOMAIN: u8, B: Recv>(
     code: frame::ErrorCode,
 ) -> Result<(), Error> {
     let code = Code::from_u16(code.wire_code());
-    let send = conn.resolve_send(id)?;
-    let receive = conn.resolve_recv(id)?;
-    conn.reset(send, code)?;
-    conn.stop(receive, code)
+    let send = conn.registry().resolve_send(id)?;
+    let receive = conn.registry().resolve_recv(id)?;
+    conn.sender().reset(send, code, &mut ())?;
+    conn.sender().stop(receive, code)
 }
 
 pub(crate) struct State<'d> {
@@ -720,8 +722,8 @@ pub(crate) fn duplex_start_h<'state>(_: EmptyReq, state: &State<'state>) -> Dupl
 sark_fiber::define_task_route! {
 pub(crate) SrvApp: State<'_> => {
         GET "/metadata" => request(header) metadata,
-        POST "/decimal" => request(query) crate::common::route::body::decimal::sum,
-        GET "/pipeline" => crate::common::route::body::Full,
+        POST "/decimal" => request(query) crate::common::route::baseline::sum,
+        GET "/pipeline" => crate::common::route::baseline::Full,
         POST "/body" => body_h,
         HEAD "/body" => body_h,
         POST "/segmented" => segmented_h,

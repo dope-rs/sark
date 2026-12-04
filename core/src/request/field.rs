@@ -7,8 +7,11 @@ use o3::{
     buffer::{storage, write::consume},
 };
 use sark_http::{
-    field::text::{Ascii, IntError},
-    request::span,
+    field::{
+        head,
+        text::{Ascii, IntError},
+    },
+    request::{query::Entry, span},
 };
 
 use crate::request::path;
@@ -29,7 +32,7 @@ pub enum Error {
         start: usize,
         end: usize,
     },
-    AcceptEncoding(sark_http::field::head::Error),
+    AcceptEncoding(head::Error),
 }
 
 impl From<storage::AllocError> for Error {
@@ -46,6 +49,17 @@ pub trait Value: Sized {
 }
 
 pub trait Path: Sized {
+    /// Parsing and dropping the result have no external effects and require no retained wire bytes.
+    const EARLY_QUERY: bool = false;
+
+    fn parse_query<const WIRE: bool>(entry: &Entry<'_, WIRE>) -> Result<Self, Error> {
+        let bytes = entry.as_bytes();
+        if !WIRE || bytes.is_empty() {
+            entry.try_span().map_err(Error::Span)?;
+        }
+        Self::parse(path::Capture::new(bytes, entry.start()))
+    }
+
     fn try_parse(path: &path::Target<'_>, range: ops::Range<usize>) -> Result<Self, Error> {
         Self::parse(path.try_capture(range).map_err(Error::Path)?)
     }
@@ -66,6 +80,8 @@ impl Value for u8 {
 }
 
 impl Path for u8 {
+    const EARLY_QUERY: bool = true;
+
     fn parse(capture: path::Capture<'_>) -> Result<Self, Error> {
         integer(Ascii::new(capture.as_bytes()).parse_u8(), capture.range())
     }
@@ -78,6 +94,8 @@ impl Value for u16 {
 }
 
 impl Path for u16 {
+    const EARLY_QUERY: bool = true;
+
     fn parse(capture: path::Capture<'_>) -> Result<Self, Error> {
         integer(Ascii::new(capture.as_bytes()).parse_u16(), capture.range())
     }
@@ -93,6 +111,8 @@ impl Value for usize {
 }
 
 impl Path for usize {
+    const EARLY_QUERY: bool = true;
+
     fn parse(capture: path::Capture<'_>) -> Result<Self, Error> {
         integer(
             Ascii::new(capture.as_bytes()).parse_usize(),
@@ -111,6 +131,8 @@ impl Value for u64 {
 }
 
 impl Path for u64 {
+    const EARLY_QUERY: bool = true;
+
     fn parse(capture: path::Capture<'_>) -> Result<Self, Error> {
         integer(Ascii::new(capture.as_bytes()).parse_u64(), capture.range())
     }
@@ -123,6 +145,8 @@ impl Value for bool {
 }
 
 impl Path for bool {
+    const EARLY_QUERY: bool = true;
+
     fn parse(capture: path::Capture<'_>) -> Result<Self, Error> {
         boolean(capture.as_bytes(), capture.range())
     }

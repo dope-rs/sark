@@ -3,7 +3,7 @@ use std::{mem, ptr};
 use dope::core::driver::Seed;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::ready;
-use dope::manifold::client::open;
+use dope::manifold::client::conn::open;
 use dope::manifold::client::{close, conn};
 
 use crate::client::{

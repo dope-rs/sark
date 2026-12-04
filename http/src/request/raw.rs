@@ -4,7 +4,7 @@ use crate::{
     field::metadata::{
         packed,
         section::{
-            self, rules,
+            rules,
             state::{RetainedHead, Selected},
             storage::{self, Block},
         },
@@ -16,9 +16,9 @@ use crate::{
 pub trait Bind: Sized {
     type Owner: Source;
 
-    ///
     /// # Safety
-    /// Self must come from the native decoder and a closed policy preserving native value and final section admission; these exact original field ranges must come from its native iteration or private selection populated only by that decoder's Commit values tagging actual wire names.
+    /// Use the sealed native head and its closed policy. Each range must be the exact
+    /// committed value of the corresponding wire field in this head's immutable storage.
     unsafe fn try_bind(
         self,
         path: Option<ops::Range<usize>>,
@@ -28,10 +28,10 @@ pub trait Bind: Sized {
     ) -> Result<Bound<Self::Owner>, Error>;
 }
 
-impl<const PREFIX: usize> Bind
+impl<const PREFIX: usize, S: rules::RawSelection> Bind
     for RetainedHead<
         packed::Decoded<o3::buffer::pool::Span, PREFIX>,
-        Selected<rules::RetainRaw<PREFIX>>,
+        Selected<rules::RetainRaw<PREFIX, S>>,
     >
 {
     type Owner = packed::Decoded<o3::buffer::pool::Span, PREFIX>;
@@ -49,9 +49,7 @@ impl<const PREFIX: usize> Bind
     }
 }
 
-impl<P: section::Policy<Block = storage::Fields>> Bind
-    for RetainedHead<storage::Fields, Selected<P>>
-{
+impl<S> Bind for RetainedHead<storage::Fields, S> {
     type Owner = storage::Bytes;
 
     unsafe fn try_bind(

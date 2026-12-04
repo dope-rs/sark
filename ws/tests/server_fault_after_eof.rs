@@ -1,3 +1,5 @@
+use dope::core::dope_sys::io::reactor::event::Reclaimed;
+use dope_test::reclaim::Events;
 use sark_ws::fragment::Utf8;
 use common::server::Plan;
 use std::{
@@ -117,6 +119,7 @@ fn fault_survives_eof() {
                 option::Buffer::try_from(1024_usize).expect("buffer"),
             )
             .expect("listener plan");
+            let mut reports = Events::default();
             plan.run(
                 App::new(sink, "/".into(), 16 * 1024 * 1024, 16 * 1024 * 1024),
                 bound,
@@ -129,7 +132,7 @@ fn fault_survives_eof() {
                     socket.write_all(OPENING).expect("opening");
                     socket.set_nonblocking(true).expect("nonblocking peer");
                     let mut buffered = Vec::new();
-                    buffered = peer::try_poll(app, &mut || socket.try_upgrade(&mut buffered))
+                    buffered = TcpStream::try_poll(app, &mut || socket.try_upgrade(&mut buffered))
                         .expect("upgrade");
                     let ping = [0x5a; 125];
                     let mut batch = b"start".try_masked(0x2, true).expect("request");
@@ -142,36 +145,37 @@ fn fault_survives_eof() {
                     socket.shutdown(Shutdown::Write).expect("peer EOF");
                     socket.set_nonblocking(true).expect("nonblocking peer");
                     assert_eq!(
-                        peer::try_poll(app, &mut || { socket.try_next(&mut buffered) })
+                        TcpStream::try_poll(app, &mut || { socket.try_next(&mut buffered) })
                             .expect("large response"),
                         (0x2, vec![0xa7; 4 * 1024 * 1024])
                     );
                     for _ in 0..129 {
                         assert_eq!(
-                            peer::try_poll(app, &mut || { socket.try_next(&mut buffered) })
+                            TcpStream::try_poll(app, &mut || { socket.try_next(&mut buffered) })
                                 .expect("ordered pong"),
                             (0xa, ping.to_vec())
                         );
                     }
                     if expected.is_some() {
                         assert_eq!(
-                            peer::try_poll(app, &mut || { socket.try_next(&mut buffered) })
+                            TcpStream::try_poll(app, &mut || { socket.try_next(&mut buffered) })
                                 .expect("protocol close"),
                             (0x8, 1002u16.to_be_bytes().to_vec())
                         );
                     }
                     assert!(buffered.is_empty());
                     assert_eq!(
-                        peer::try_poll(app, &mut || {
+                        TcpStream::try_poll(app, &mut || {
                             socket.read(&mut [0; 1]).map_err(peer::Read::Io)
                         })
                         .expect("server EOF"),
                         0
                     );
                 },
-                &mut (),
+                &mut reports,
                 |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
+            assert!(reports.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)), "{:?}", reports.0);
             assert_eq!(calls.get(), 1);
             assert_eq!(failure.get(), expected);
         })
@@ -218,6 +222,7 @@ fn overflow_survives_eof() {
                 option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
             )
             .expect("listener plan");
+            let mut reports = Events::default();
             plan.run(
                 app,
                 bound,
@@ -239,21 +244,21 @@ fn overflow_survives_eof() {
                         }
                         stream.set_nonblocking(true).expect("nonblocking peer");
                         if upgrade {
-                            *pending = peer::try_poll(app, &mut || stream.try_upgrade(pending))
+                            *pending = TcpStream::try_poll(app, &mut || stream.try_upgrade(pending))
                                 .expect("upgrade");
                         }
                     }
                     Backend::set(held.as_fd(), Kind::RecvBuffer, &Value::new(256 * 1024))
                         .expect("bounded receive window");
                     assert!(response.is_empty());
-                    peer::try_write(
+                    TcpStream::try_write(
                         app,
                         &held,
                         &b"start".try_masked(0x2, true).expect("request"),
                     )
                     .expect("start held response");
                     let mut header = (&held).take(10);
-                    peer::try_poll(app, &mut || {
+                    TcpStream::try_poll(app, &mut || {
                         header.read_to_end(&mut response).map_err(peer::Read::Io)
                     })
                     .expect("held frame header");
@@ -266,7 +271,7 @@ fn overflow_survives_eof() {
                         input.truncate(length);
                         input
                     };
-                    peer::try_write(app, &socket, &input)
+                    TcpStream::try_write(app, &socket, &input)
                         .expect("overflow the blocked accumulator");
                     let end = socket.shutdown(Shutdown::Write);
                     if upgraded {
@@ -277,18 +282,18 @@ fn overflow_survives_eof() {
                         .expect("input settled before releasing output");
 
                     assert_eq!(
-                        peer::try_poll(app, &mut || held.try_next(&mut response))
+                        TcpStream::try_poll(app, &mut || held.try_next(&mut response))
                             .expect("held response"),
                         (0x2, vec![0xa7; 4 * 1024 * 1024])
                     );
                     if upgraded {
                         assert_eq!(
-                            peer::try_poll(app, &mut || { socket.try_next(&mut buffered) })
+                            TcpStream::try_poll(app, &mut || { socket.try_next(&mut buffered) })
                                 .expect("message-too-big close"),
                             (0x8, 1009u16.to_be_bytes().to_vec())
                         );
                     } else {
-                        let (head, tail) = peer::try_poll(app, &mut || {
+                        let (head, tail) = TcpStream::try_poll(app, &mut || {
                             socket.try_head(&mut buffered).map_err(peer::Read::Io)
                         })
                         .expect("deferred opening rejection");
@@ -297,16 +302,17 @@ fn overflow_survives_eof() {
                     }
                     assert!(buffered.is_empty());
                     assert_eq!(
-                        peer::try_poll(app, &mut || {
+                        TcpStream::try_poll(app, &mut || {
                             socket.read(&mut [0; 1]).map_err(peer::Read::Io)
                         })
                         .expect("server EOF"),
                         0
                     );
                 },
-                &mut (),
+                &mut reports,
                 |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
+            assert!(reports.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)), "{:?}", reports.0);
             assert_eq!(calls.get(), 1);
             let failure = failure.take();
             if upgraded {

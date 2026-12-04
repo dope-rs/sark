@@ -1,3 +1,5 @@
+use dope::core::dope_sys::io::reactor::event::Reclaimed;
+use dope_test::reclaim::Events;
 use common::server::Plan;
 use std::{
     cell::Cell,
@@ -75,6 +77,7 @@ fn opening_survives_eof() {
                 option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
             )
             .expect("listener plan");
+            let mut reports = Events::default();
             plan.run(
                 app,
                 bound,
@@ -85,39 +88,39 @@ fn opening_survives_eof() {
                     held.write_all(OPENING).expect("held opening");
                     held.set_nonblocking(true).expect("nonblocking peer");
                     let mut head = Vec::new();
-                    let mut response = peer::try_poll(app, &mut || held.try_upgrade(&mut head))
+                    let mut response = TcpStream::try_poll(app, &mut || held.try_upgrade(&mut head))
                         .expect("held upgrade");
                     let mut socket = TcpStream::try_socket(bind).expect("opening connection");
                     socket.set_nonblocking(true).expect("nonblocking opening");
                     Backend::set(held.as_fd(), Kind::RecvBuffer, &Value::new(256 * 1024))
                         .expect("bounded receive window");
                     assert!(response.is_empty());
-                    peer::try_write(
+                    TcpStream::try_write(
                         app,
                         &held,
                         &b"start".try_masked(0x2, true).expect("request"),
                     )
                     .expect("start held response");
                     let mut prefix = (&held).take(10);
-                    peer::try_poll(app, &mut || {
+                    TcpStream::try_poll(app, &mut || {
                         prefix.read_to_end(&mut response).map_err(peer::Read::Io)
                     })
                     .expect("held frame header");
                     assert_eq!(response, [0x82, 127, 0, 0, 0, 0, 0, 64, 0, 0]);
 
-                    peer::try_write(app, &socket, request).expect("opening request");
+                    TcpStream::try_write(app, &socket, request).expect("opening request");
                     socket.shutdown(Shutdown::Write).expect("opening EOF");
                     fibers::TEST
                         .try_wait(app, &observed.handle(), 1)
                         .expect("real app consumed EOF before releasing output");
 
                     assert_eq!(
-                        peer::try_poll(app, &mut || held.try_next(&mut response))
+                        TcpStream::try_poll(app, &mut || held.try_next(&mut response))
                             .expect("held response"),
                         (0x2, vec![0xa7; 4 * 1024 * 1024])
                     );
                     if reject {
-                        let (head, tail) = peer::try_poll(app, &mut || {
+                        let (head, tail) = TcpStream::try_poll(app, &mut || {
                             socket.try_head(&mut head).map_err(peer::Read::Io)
                         })
                         .expect("deferred rejection");
@@ -125,16 +128,17 @@ fn opening_survives_eof() {
                         assert!(tail.is_empty());
                     }
                     assert_eq!(
-                        peer::try_poll(app, &mut || {
+                        TcpStream::try_poll(app, &mut || {
                             socket.read(&mut [0; 1]).map_err(peer::Read::Io)
                         })
                         .expect("server EOF"),
                         0
                     );
                 },
-                &mut (),
+                &mut reports,
                 |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
+            assert!(reports.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)), "{:?}", reports.0);
             assert_eq!(calls.get(), 1);
             assert_eq!(errors.get(), usize::from(reject));
             let failure = failure.take();

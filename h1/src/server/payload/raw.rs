@@ -1,12 +1,12 @@
 use std::num;
 
 use dope::net::link::egress::data;
-use o3::buffer::{self, hold};
+use o3::buffer::{self, hold, storage::inline};
 
 use crate::server::payload::{Cursor, Frame, Inner, PREFIX_CAPACITY, State};
 
-pub(super) fn prefix(len: usize) -> data::Inline<PREFIX_CAPACITY> {
-    let mut output = data::Inline::<PREFIX_CAPACITY>::new();
+pub(super) fn prefix(len: usize) -> inline::Bytes<PREFIX_CAPACITY, u16> {
+    let mut output = inline::Bytes::<PREFIX_CAPACITY, u16>::new();
     let digits = (usize::BITS / 4 - len.leading_zeros() / 4) as usize;
     // SAFETY: digits <= usize::BITS / 4 == 2 * size_of::<usize>();
     // the fixed backing has exactly that maximum plus two CRLF bytes.

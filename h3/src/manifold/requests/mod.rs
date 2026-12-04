@@ -20,7 +20,6 @@ use sark_core::{
 
 use crate::{frame::ErrorCode, stream::Target};
 
-pub(in crate::manifold) mod duplex;
 pub(in crate::manifold) mod exchange;
 
 #[derive(Debug)]

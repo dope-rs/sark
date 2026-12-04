@@ -1,7 +1,7 @@
+use common::client::Goal;
 use dope::core::platform::thread;
 use dope::runtime::process;
 use dope_test::reclaim;
-use common::client::Goal;
 use std::{io::Read, net::TcpListener, str};
 
 use common::{app, client::Probe, upgrade::OWNED_HEADERS};
@@ -85,7 +85,7 @@ fn owned_headers_are_unique() {
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind handshake probe");
         let addr = sock.local_addr().expect("handshake probe address");
-        let ((), req) = thread::raw::scope(
+        let ((), req) = thread::Join::scope(
             move || {
                 let (mut stream, _) = sock.accept().expect("accept handshake probe");
                 let req = app::Upgrade::new(&stream).try_head().expect("request head");
@@ -117,9 +117,14 @@ fn owned_headers_are_unique() {
                     drop(probe.omit(vec!["x-removed".into()]).run(
                         Goal::Open,
                         &mut retired,
-                        |native| native.expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
+                        |native| {
+                            native
+                                .expect("native WebSocket runtime")
+                                .expect("WebSocket connector")
+                                .unwrap_or_else(|error| {
+                                    panic!("WebSocket session: {:?}", error.cause())
+                                })
+                        },
                     ));
                 })();
                 (result, join.finish())
